@@ -62,6 +62,7 @@ namespace {
 constexpr unsigned long kSiocSa80211 = 0x802869c8UL; // _IOW('i', 200, apple80211req)
 constexpr unsigned long kSiocGa80211 = 0xc02869c9UL; // _IOWR('i', 201, apple80211req)
 constexpr int32_t  kA80211IocCardCaps         = 12;
+constexpr int32_t  kA80211IocCipherKey        = 3;
 constexpr int32_t  kA80211IocVirtualIfCreate  = 94;
 constexpr int32_t  kA80211IocVirtualIfDelete  = 95;
 constexpr int32_t  kA80211IocGatewayAddress   = 450;
@@ -381,7 +382,8 @@ public:
             if (!((isSet || code == kSiocGa80211) && length <= kDataMax && sent <= kDataMax)) {
                 sm8845_usbcon_printf("[wifi-uc] REJECT proc=%s(%d) bad args code=0x%x type=%d sent=%u len=%u room=%u\r\n",
                                      fProc, fPid, code, reqType, sent, length, room);
-            } else if (isSet && !fAdmin) {
+            } else if (isSet && !fAdmin &&
+                       !(reqType == kA80211IocCipherKey && strcmp(fProc, "eapolclient") == 0)) {
                 result = kIOReturnNotPrivileged;
                 sm8845_usbcon_printf("[wifi-uc] REJECT NotPrivileged proc=%s(%d) admin=%u SET type=%d sent=%u len=%u\r\n",
                                      fProc, fPid, fAdmin ? 1u : 0u, reqType, sent, length);
