@@ -57,6 +57,16 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDUpdateStateCore.swift" \
   "$SCRIPT_DIR/OPDUpdateStore.swift" \
   "$SCRIPT_DIR/OPDUpdateView.swift" \
+  "$SCRIPT_DIR/PhoneLink/OPDPhoneLinkCore.swift" \
+  "$SCRIPT_DIR/PhoneLink/OPDOtpExtractor.swift" \
+  "$SCRIPT_DIR/PhoneLink/OPDPhoneLinkCrypto.swift" \
+  "$SCRIPT_DIR/PhoneLink/OPDNotificationHUD.swift" \
+  "$SCRIPT_DIR/PhoneLink/OPDLinkLocalServer.swift" \
+  "$SCRIPT_DIR/PhoneLink/OPDiPhoneNativeObserver.swift" \
+  "$SCRIPT_DIR/PhoneLink/OPDLinkDaemonClient.swift" \
+  "$SCRIPT_DIR/PhoneLink/OPDBleLinkClient.swift" \
+  "$SCRIPT_DIR/PhoneLink/OPDPhoneLinkStore.swift" \
+  "$SCRIPT_DIR/PhoneLink/OPDPhoneLinkView.swift" \
   "$SCRIPT_DIR/ControlWidgetReload.swift" \
   "$SCRIPT_DIR/Keyboard/OPDInputSourceManager.swift" \
   "$SCRIPT_DIR/Keyboard/OPDKeyboardEngine.swift" \
@@ -77,6 +87,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \
   -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon \
   -framework ApplicationServices -framework AVFoundation -framework CryptoKit -framework UniformTypeIdentifiers \
+  -framework CoreBluetooth -framework Network -framework CoreImage -framework Security \
   -Xlinker -lc++ \
   -o "$APP/Contents/MacOS/OPDTouchControl"
 
@@ -113,6 +124,14 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>OPPO Pad 控制中心需要蓝牙权限以低功耗连接已配对的手机，实现无网验证码同步与一键热点控制。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>OPPO Pad 控制中心需要本地网络权限以接收局域网内的加密手机通知、验证码与扫码配对请求。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_opdlink._tcp</string>
+    </array>
 </dict>
 </plist>
 PLIST
@@ -238,7 +257,16 @@ cp "$REPO_ROOT/scripts/prepare_esp_upgrade.py" "$APP/Contents/Resources/ota/prep
 chmod 644 "$APP/Contents/Resources/ota/ota_local_build.py" "$APP/Contents/Resources/ota/prepare_esp_upgrade.py"
 cp "$UPDATER_STAGE/org.unixnu.opd-updaterd.plist" "$APP/Contents/Library/LaunchDaemons/org.unixnu.opd-updaterd.plist"
 
-echo "==> [5/5] Signing appex, opd-updater helper & app..."
+echo "==> [4.6/5] Building & bundling opd-linkd + opd-tun2socks + LaunchDaemon plist..."
+LINKD_STAGE="$OUT_DIR/OPDLinkDaemon"
+bash "$REPO_ROOT/tools/tablet/OPDLinkDaemon/build_and_install.sh" "$LINKD_STAGE"
+cp "$LINKD_STAGE/opd-linkd" "$APP/Contents/Helpers/opd-linkd"
+if [ -f "$LINKD_STAGE/opd-tun2socks" ]; then
+  cp "$LINKD_STAGE/opd-tun2socks" "$APP/Contents/Helpers/opd-tun2socks"
+fi
+cp "$LINKD_STAGE/org.unixnu.opd-linkd.plist" "$APP/Contents/Library/LaunchDaemons/org.unixnu.opd-linkd.plist"
+
+echo "==> [5/5] Signing appex, helpers & app..."
 # Prefer a stable local signing identity so macOS TCC (Accessibility / Device Control)
 # binds by Team ID + Bundle ID instead of volatile ad-hoc CDHash across rebuilds.
 # Override explicitly via OPD_CODESIGN_ID="-" for ad-hoc or a specific SHA-1/name.
@@ -258,6 +286,10 @@ if [ -z "$SIGN_ID" ]; then
 fi
 echo "    Signing mode: $SIGN_DESC"
 codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-updater"
+codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-linkd"
+if [ -f "$APP/Contents/Helpers/opd-tun2socks" ]; then
+  codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-tun2socks"
+fi
 codesign --force --sign "$SIGN_ID" --entitlements "$OUT_DIR/widget.entitlements" "$APPEX"
 codesign --force --sign "$SIGN_ID" "$APP"
 

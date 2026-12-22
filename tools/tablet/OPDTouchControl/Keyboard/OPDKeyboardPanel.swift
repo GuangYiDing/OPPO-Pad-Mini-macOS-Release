@@ -2235,11 +2235,67 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             let partialCount = quickType.currentPartialWord.count
             keyView.replaceTrailingPartialWord(charsToDelete: partialCount, with: text)
             quickType.clear()
+        case .otpSuggestion(let code, _):
+            injectOtpViaHid(code)
+            topBarView.otpSuggestion = nil
+            onOtpAutofilled?(code)
         case .openMoreMenu:
             keyboardViewDidRequestComboDeck(anchorRectInScreen: anchorRectInScreen)
         case .spacer:
             break
         }
+    }
+
+    var onOtpAutofilled: ((String) -> Void)?
+
+    /// Surface a 60s OTP AutoFill capsule in the virtual keyboard top bar (docs/38 PL1.2).
+    func setOtpSuggestion(code: String?, source: String?) {
+        if let code, !code.isEmpty {
+            topBarView.otpSuggestion = (code: code, source: source ?? "")
+        } else {
+            topBarView.otpSuggestion = nil
+        }
+    }
+
+    /// Injects an ASCII OTP string directly via kernel HID Report ID 7 key pulses (zero clipboard pollution).
+    func injectOtpViaHid(_ code: String) {
+        guard !code.isEmpty else { return }
+        guard let br = bridge, br.hidConnected else {
+            keyboardViewDidTypeUnicodeText(code)
+            return
+        }
+        let chars = Array(code.unicodeScalars)
+        for (idx, sc) in chars.enumerated() {
+            guard let (mods, usage) = Self.hidKeyForAscii(sc) else { continue }
+            let delay = Double(idx) * 0.018
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak br] in
+                var k = usage
+                _ = br?.sendKeyStateMods(mods, keys: &k, count: 1)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.008) { [weak br] in
+                    _ = br?.sendKeyStateMods(0, keys: nil, count: 0)
+                }
+            }
+        }
+    }
+
+    private static func hidKeyForAscii(_ sc: UnicodeScalar) -> (UInt8, UInt8)? {
+        let v = sc.value
+        if v >= 0x31 && v <= 0x39 { // '1'..'9'
+            return (0, UInt8(0x1E + (v - 0x31)))
+        }
+        if v == 0x30 { // '0'
+            return (0, 0x27)
+        }
+        if v >= 0x61 && v <= 0x7A { // 'a'..'z'
+            return (0, UInt8(0x04 + (v - 0x61)))
+        }
+        if v >= 0x41 && v <= 0x5A { // 'A'..'Z'
+            return (OPDHidMod.shift, UInt8(0x04 + (v - 0x41)))
+        }
+        if v == 0x2D { // '-'
+            return (0, OPDHidKey.minus)
+        }
+        return nil
     }
 
     func topBarDidSelectCandidate(index: Int, generation: UInt64) {

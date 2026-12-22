@@ -1400,7 +1400,10 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
 - (void)syncControlWidgetStateWithKeyboardVisible:(BOOL)kbdVis
                                         alsEnable:(BOOL)als
                                     chargeLimitOn:(BOOL)chgOn
-                                   chargeLimitPct:(int32_t)chgPct {
+                                   chargeLimitPct:(int32_t)chgPct
+                                   phoneNetActive:(BOOL)phoneNet
+                                        phoneName:(NSString *)phoneName
+                                    phoneNetLabel:(NSString *)phoneNetLabel {
     static NSString *sLastJson = nil;
     NSString *modeName = (_mode == opd2515_touch::kModeTrackpad) ? @"trackpad"
                        : (_mode == opd2515_touch::kModeMouse ? @"mouse" : @"touch");
@@ -1413,6 +1416,9 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
         @"alsEnable": @(als),
         @"chargeLimitOn": @(chgOn),
         @"chargeLimitPct": @(chgPct > 0 ? chgPct : 80),
+        @"phoneNetActive": @(phoneNet),
+        @"phoneName": phoneName.length > 0 ? phoneName : @"手机网络",
+        @"phoneNetLabel": phoneNetLabel.length > 0 ? phoneNetLabel : @"未连接",
     };
     NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingSortedKeys error:nil];
     if (!data) return;

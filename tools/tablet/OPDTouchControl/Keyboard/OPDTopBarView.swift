@@ -98,6 +98,13 @@ final class OPDTopBarView: NSView {
     var isGridExpanded: Bool = false { didSet { if oldValue != isGridExpanded { needsDisplay = true } } }
     var highlightUndo: Bool = false { didSet { if oldValue != highlightUndo { rebuildItems() } } }
     var quickTypeCandidates: [String] = [] { didSet { if oldValue != quickTypeCandidates { rebuildItems() } } }
+    var otpSuggestion: (code: String, source: String)? = nil {
+        didSet {
+            if oldValue?.code != otpSuggestion?.code || oldValue?.source != otpSuggestion?.source {
+                rebuildItems()
+            }
+        }
+    }
 
     var candidateState: OPDCandidateSnapshot = .empty {
         didSet {
@@ -329,7 +336,8 @@ final class OPDTopBarView: NSView {
             isChinese: isChineseActive,
             quickTypeCandidates: quickTypeCandidates,
             compact: isFloating,
-            highlightUndo: highlightUndo
+            highlightUndo: highlightUndo,
+            otpSuggestion: otpSuggestion
         )
         let padX: CGFloat = isFloating ? 7 : 10
         let gap: CGFloat = isFloating ? 4 : 6

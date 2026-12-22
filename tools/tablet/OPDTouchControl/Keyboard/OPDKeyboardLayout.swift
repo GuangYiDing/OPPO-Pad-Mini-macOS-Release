@@ -218,6 +218,7 @@ enum OPDTopBarAction: Equatable {
     case pasteAndGo
     case clearField
     case quickType(index: Int, text: String)
+    case otpSuggestion(code: String, source: String)
     case openMoreMenu
     case spacer
 }
@@ -257,8 +258,35 @@ enum OPDKeyboardLayoutBuilder {
         isChinese: Bool,
         quickTypeCandidates: [String],
         compact: Bool,
-        highlightUndo: Bool = false
+        highlightUndo: Bool = false,
+        otpSuggestion: (code: String, source: String)? = nil
     ) -> [OPDTopBarItem] {
+        if let otp = otpSuggestion, !otp.code.isEmpty {
+            let label = compact
+                ? "填 \(otp.code)"
+                : (otp.source.isEmpty ? "填入验证码 \(otp.code)" : "填入 \(otp.code) · \(otp.source)")
+            return [
+                OPDTopBarItem(id: "otp_sp_l", action: .spacer, isFlexible: true, minWidth: 6),
+                OPDTopBarItem(
+                    id: "otp_autofill",
+                    label: label,
+                    symbol: "key.fill",
+                    action: .otpSuggestion(code: otp.code, source: otp.source),
+                    isEmphasized: true,
+                    isFlexible: true,
+                    minWidth: compact ? 104 : 156
+                ),
+                OPDTopBarItem(id: "otp_sp_r", action: .spacer, isFlexible: true, minWidth: 6),
+                OPDTopBarItem(
+                    id: "otp_paste",
+                    label: compact ? "" : "粘贴",
+                    symbol: "doc.on.clipboard",
+                    action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v),
+                    minWidth: compact ? 44 : 58
+                ),
+                OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44),
+            ]
+        }
         switch context {
         case .password:
             // Strictly hide ALL predictions & candidates in password fields!

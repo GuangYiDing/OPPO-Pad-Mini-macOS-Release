@@ -120,7 +120,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)syncControlWidgetStateWithKeyboardVisible:(BOOL)kbdVis
                                         alsEnable:(BOOL)als
                                     chargeLimitOn:(BOOL)chgOn
-                                   chargeLimitPct:(int32_t)chgPct;
+                                   chargeLimitPct:(int32_t)chgPct
+                                   phoneNetActive:(BOOL)phoneNet
+                                        phoneName:(NSString *)phoneName
+                                    phoneNetLabel:(NSString *)phoneNetLabel;
 
 @end
 

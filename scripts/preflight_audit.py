@@ -831,6 +831,37 @@ def gate_c_host_unit_test(
             )
         )
 
+    phone_link_dir = ROOT / "tools/tablet/OPDTouchControl/PhoneLink"
+    phone_link_srcs = [
+        phone_link_dir / "OPDPhoneLinkCore.swift",
+        phone_link_dir / "OPDOtpExtractor.swift",
+        phone_link_dir / "OPDPhoneLinkCrypto.swift",
+        ROOT / "tests/phone_link_swift_test.swift",
+    ]
+    if all(s.is_file() for s in phone_link_srcs):
+        jobs.append(
+            lambda: _run_swift(
+                "phone_link_swift_test",
+                phone_link_srcs,
+                frameworks=["Foundation", "CryptoKit", "Security"],
+            )
+        )
+
+    opd_linkd_test = ROOT / "tests/test_opd_linkd.py"
+    if sys.platform == "darwin" and opd_linkd_test.is_file():
+        linkd_watched = [
+            phone_link_dir / "OPDPhoneLinkCore.swift",
+            ROOT / "tools/tablet/OPDLinkDaemon/OPDLinkDaemonSystem.swift",
+            ROOT / "tools/tablet/OPDLinkDaemon/main.swift",
+        ]
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_opd_linkd",
+                opd_linkd_test,
+                linkd_watched,
+            )
+        )
+
     ota_pipeline_test = ROOT / "tests/test_ota_pipeline.py"
     if sys.platform == "darwin" and ota_pipeline_test.is_file():
         ota_watched = [

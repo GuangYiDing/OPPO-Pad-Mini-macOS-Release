@@ -20,6 +20,9 @@ private struct OPDControlStateSnapshot: Codable {
     var alsEnable: Bool = false
     var chargeLimitOn: Bool = false
     var chargeLimitPct: Int = 80
+    var phoneNetActive: Bool = false
+    var phoneName: String = "手机网络"
+    var phoneNetLabel: String = "未连接"
 }
 
 private func readControlState() -> OPDControlStateSnapshot {
@@ -328,6 +331,57 @@ struct OPDChargeLimitControlWidget: ControlWidget {
     }
 }
 
+// MARK: - 7. Phone Network Sharing (OPDLink)
+
+@available(macOS 26.0, *)
+struct ToggleOPDPhoneNetIntent: SetValueIntent {
+    static var title: LocalizedStringResource = "切换手机网络共享"
+    static var description = IntentDescription("一键开启或断开已配对手机的 OPDLink 网络共享。")
+
+    @Parameter(title: "手机网络")
+    var value: Bool
+
+    func perform() async throws -> some IntentResult {
+        let v = value ? "1" : "0"
+        writeControlStateAndPost(mutate: { $0.phoneNetActive = value }, action: "phone_net", value: v)
+        return .result()
+    }
+}
+
+@available(macOS 26.0, *)
+struct OPDPhoneNetState: Equatable {
+    let active: Bool
+    let name: String
+    let label: String
+}
+
+@available(macOS 26.0, *)
+struct OPDPhoneNetProvider: ControlValueProvider {
+    var previewValue: OPDPhoneNetState { OPDPhoneNetState(active: false, name: "手机网络", label: "5G") }
+    func currentValue() async throws -> OPDPhoneNetState {
+        let st = readControlState()
+        return OPDPhoneNetState(active: st.phoneNetActive, name: st.phoneName, label: st.phoneNetLabel)
+    }
+}
+
+@available(macOS 26.0, *)
+struct OPDPhoneNetworkControlWidget: ControlWidget {
+    static let kind: String = "org.unixnu.OPDTouchControl.PhoneNetToggle"
+
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: Self.kind, provider: OPDPhoneNetProvider()) { state in
+            ControlWidgetToggle(state.name, isOn: state.active, action: ToggleOPDPhoneNetIntent()) { isOn in
+                Label(
+                    isOn ? "已连 · \(state.label)" : state.name,
+                    systemImage: isOn ? "personalhotspot" : "iphone.radiowaves.left.and.right"
+                )
+            }
+        }
+        .displayName("OPD 手机网络")
+        .description("一键开启或关闭已配对手机的 OPDLink 网络共享")
+    }
+}
+
 // MARK: - Widget Bundle
 
 @available(macOS 26.0, *)
@@ -340,5 +394,6 @@ struct OPDTouchControlWidgetBundle: WidgetBundle {
         OPDAutoRotateControlWidget()
         OPDAutoBrightnessControlWidget()
         OPDChargeLimitControlWidget()
+        OPDPhoneNetworkControlWidget()
     }
 }

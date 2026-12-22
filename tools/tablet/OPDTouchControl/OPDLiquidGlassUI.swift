@@ -458,6 +458,7 @@ final class OPDGlassPanelController {
 
     init(store: TouchControlStore,
          telemetry: OPDTelemetryStore,
+         phoneLink: OPDPhoneLinkStore,
          onOpenMainWindow: @escaping (OPDControlCenterSection) -> Void,
          onDismiss: @escaping () -> Void,
          onVisibilityChanged: @escaping (Bool) -> Void) {
@@ -480,6 +481,7 @@ final class OPDGlassPanelController {
         let root = OPDPopoverView(
             store: store,
             telemetry: telemetry,
+            phoneLink: phoneLink,
             onDismiss: onDismiss,
             onOpenMainWindow: onOpenMainWindow,
             onHeightChange: { h in onHeight?(h) }
@@ -574,6 +576,7 @@ final class OPDGlassPanelController {
 final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private let store = TouchControlStore()
     private let telemetry = OPDTelemetryStore()
+    private let phoneLink = OPDPhoneLinkStore()
     private var kbdController: OPDKeyboardController?
     private var focusMonitor: OPDFocusMonitor?
     private var statusItem: NSStatusItem?
@@ -650,7 +653,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         let adapter = OPDRotationWindowAdapter()
         adapter.isEnabled = store.autoResizeWindowOnRotation
         windowAdapter = adapter
-        mainWindowController = OPDMainWindowController(store: store, kbd: kbd, telemetry: telemetry) { [weak self] vis in
+        mainWindowController = OPDMainWindowController(store: store, kbd: kbd, telemetry: telemetry, phoneLink: phoneLink) { [weak self] vis in
             self?.telemetry.setMainWindowVisible(vis)
             self?.mainWindowVisible = vis
             self?.reconcileActivationPolicy()
@@ -690,6 +693,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         panelController = OPDGlassPanelController(
             store: store,
             telemetry: telemetry,
+            phoneLink: phoneLink,
             onOpenMainWindow: { [weak self] sec in self?.mainWindowController?.show(section: sec) },
             onDismiss: { [weak self] in self?.panelController?.hide() },
             onVisibilityChanged: { [weak self] vis in self?.telemetry.setPopoverVisible(vis) }
@@ -751,10 +755,26 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 self.telemetry.setAlsEnable(value == "1")
             case "charge_limit":
                 self.telemetry.setChargeLimit(enabled: value == "1")
+            case "phone_net":
+                self.phoneLink.togglePhoneNetwork(enable: value == "1")
             default:
                 break
             }
             self.syncControlWidgets()
+        }
+
+        // Wire OPDLink phone notifications & OTP autofill to Virtual Keyboard + Control Widgets
+        phoneLink.onTypeOtp = { [weak self] code in
+            self?.kbdController?.injectOtpViaHid(code)
+        }
+        phoneLink.onActiveOtpSuggestionChanged = { [weak self] suggestion in
+            self?.kbdController?.setOtpSuggestion(code: suggestion?.code, source: suggestion?.source)
+        }
+        kbd.onOtpAutofilled = { [weak self] _ in
+            self?.phoneLink.consumeActiveOtpSuggestion()
+        }
+        phoneLink.onPhoneNetStateChanged = { [weak self] in
+            self?.syncControlWidgets()
         }
 
         let dnc = DistributedNotificationCenter.default()
@@ -835,11 +855,18 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 self?.onboardingController?.dismiss(markCompleted: true, launchOPDMark: false)
             }
         }
+        dnc.addObserver(forName: Notification.Name("org.unixnu.opdlink.SimulateOtp"), object: nil, queue: .main) { [weak self] note in
+            let code = (note.object as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { @MainActor [weak self] in
+                self?.phoneLink.simulateSampleOtp(code: (code?.isEmpty == false) ? code! : "482910", sender: "OPDLink 测试")
+            }
+        }
 
         store.start()
         adapter.start()
         kbd.start()
         focus.start()
+        phoneLink.start()
         telemetry.reconcilePolling()
         syncControlWidgets()
         updateKeyboardStatusItem()
@@ -864,12 +891,14 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleScreenIsLockedNotification(_ note: Notification) {
         Task { @MainActor [weak self] in
+            self?.phoneLink.isScreenLocked = true
             self?.redirectNativeLockToOPDUnlock(source: "dist_screenIsLocked")
         }
     }
 
     @objc private func handleScreenIsUnlockedNotification(_ note: Notification) {
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            self?.phoneLink.isScreenLocked = false
             if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
                let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
                !onConsole {
@@ -900,6 +929,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             keyboardStatusItem = nil
         }
         telemetry.stop()
+        phoneLink.stop()
         focusMonitor?.stop()
         kbdController?.stop()
         windowAdapter?.stop()
@@ -919,7 +949,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             withKeyboardVisible: kbdController?.isVisible ?? false,
             alsEnable: telemetry.alsEnable,
             chargeLimitOn: telemetry.chargeLimitOn,
-            chargeLimitPct: Int32(telemetry.chargeLimitPct)
+            chargeLimitPct: Int32(telemetry.chargeLimitPct),
+            phoneNetActive: phoneLink.isPhoneNetworkActive,
+            phoneName: phoneLink.activeDevice?.name ?? "手机网络",
+            phoneNetLabel: phoneLink.activeTelemetry.netType.badgeText
         )
     }
 
@@ -1073,8 +1106,12 @@ struct OPDTouchControlMain {
         if args.count >= 2 && args[1] == "--toggle-keyboard" {
             OPDTouchBridge.postRemoteCommand("org.unixnu.opdkbd.Command", object: "toggle"); return
         }
-        if args.count >= 3 && args[1] == "--kbd-cmd" {
+        if args.count >= 2 && args[1] == "--kbd-cmd" && args.count >= 3 {
             OPDTouchBridge.postRemoteCommand("org.unixnu.opdkbd.Command", object: args[2]); return
+        }
+        if args.count >= 2 && args[1] == "--simulate-otp" {
+            let code = args.count >= 3 ? args[2] : "482910"
+            OPDTouchBridge.postRemoteCommand("org.unixnu.opdlink.SimulateOtp", object: code); return
         }
         if #available(macOS 26.0, *) {
             redirectLogsIfNeeded()

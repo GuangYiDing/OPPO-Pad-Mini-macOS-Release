@@ -10,6 +10,7 @@ import SwiftUI
 
 enum OPDControlCenterSection: String, CaseIterable, Identifiable {
     case overview
+    case phoneLink
     case touch
     case keyboard
     case display
@@ -19,22 +20,24 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .overview: return "硬件总览"
-        case .touch:    return "触控与手势"
-        case .keyboard: return "虚拟键盘"
-        case .display:  return "显示与传感"
-        case .power:    return "电源与系统"
-        case .update:   return "系统更新"
+        case .overview:  return "硬件总览"
+        case .phoneLink: return "手机互联"
+        case .touch:     return "触控与手势"
+        case .keyboard:  return "虚拟键盘"
+        case .display:   return "显示与传感"
+        case .power:     return "电源与系统"
+        case .update:    return "系统更新"
         }
     }
     var symbol: String {
         switch self {
-        case .overview: return "gauge.with.dots.needle.67percent"
-        case .touch:    return "hand.point.up.left.and.text"
-        case .keyboard: return "keyboard"
-        case .display:  return "display"
-        case .power:    return "battery.75percent"
-        case .update:   return "arrow.triangle.2.circlepath.circle"
+        case .overview:  return "gauge.with.dots.needle.67percent"
+        case .phoneLink: return "iphone.radiowaves.left.and.right"
+        case .touch:     return "hand.point.up.left.and.text"
+        case .keyboard:  return "keyboard"
+        case .display:   return "display"
+        case .power:     return "battery.75percent"
+        case .update:    return "arrow.triangle.2.circlepath.circle"
         }
     }
 }
@@ -160,15 +163,17 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
     private let store: TouchControlStore
     private let kbd: OPDKeyboardController
     private let telemetry: OPDTelemetryStore
+    private let phoneLink: OPDPhoneLinkStore
     private let updateStore = OPDUpdateStore()
     private let rootContainer = OPDPersistentDetailRootView()
     private var controllers: [OPDControlCenterSection: NSViewController] = [:]
     private(set) var activeSection: OPDControlCenterSection?
 
-    init(store: TouchControlStore, kbd: OPDKeyboardController, telemetry: OPDTelemetryStore) {
+    init(store: TouchControlStore, kbd: OPDKeyboardController, telemetry: OPDTelemetryStore, phoneLink: OPDPhoneLinkStore) {
         self.store = store
         self.kbd = kbd
         self.telemetry = telemetry
+        self.phoneLink = phoneLink
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -225,6 +230,8 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
                 store.unlockStore.refresh()
             } else if section == .update {
                 updateStore.refreshStatus()
+            } else if section == .phoneLink {
+                phoneLink.refreshAllOnDemand()
             }
         }
     }
@@ -233,6 +240,8 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
         switch section {
         case .overview:
             return NSHostingController(rootView: AnyView(OPDHardwareMonitorView(telemetry: telemetry)))
+        case .phoneLink:
+            return NSHostingController(rootView: AnyView(OPDPhoneLinkView(linkStore: phoneLink)))
         case .touch:
             return NSHostingController(rootView: AnyView(OPDTouchSettingsView(store: store, kbd: kbd)))
         case .keyboard:
@@ -266,16 +275,19 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     private let store: TouchControlStore
     private let kbd: OPDKeyboardController
     private let telemetry: OPDTelemetryStore
+    private let phoneLink: OPDPhoneLinkStore
     private var currentSection: OPDControlCenterSection = .overview
     private var onVisibilityChanged: (Bool) -> Void
 
     init(store: TouchControlStore,
          kbd: OPDKeyboardController,
          telemetry: OPDTelemetryStore,
+         phoneLink: OPDPhoneLinkStore,
          onVisibilityChanged: @escaping (Bool) -> Void) {
         self.store = store
         self.kbd = kbd
         self.telemetry = telemetry
+        self.phoneLink = phoneLink
         self.onVisibilityChanged = onVisibilityChanged
         super.init()
 
@@ -322,7 +334,7 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         let rect = NSRect(x: vf.midX - w * 0.5, y: vf.midY - h * 0.5, width: w, height: h)
 
         let sidebar = OPDSidebarViewController()
-        let detail = OPDPersistentTabDetailViewController(store: store, kbd: kbd, telemetry: telemetry)
+        let detail = OPDPersistentTabDetailViewController(store: store, kbd: kbd, telemetry: telemetry, phoneLink: phoneLink)
         sidebar.onSelect = { [weak self] sec in
             guard let self else { return }
             self.currentSection = sec
