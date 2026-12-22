@@ -10,6 +10,10 @@
 //      rejection, JSON round-trip & malformed/truncated JSON resilience
 //   6) Anti-bruteforce lockout state machine: 5 (30s) / 8 (300s) / 10 (forceNative),
 //      clock-rollback guard, success reset, JSON round-trip
+//   7) kcpassword decode + cold-boot dev autologin policy gate (boot-arg token matching, 4-guard policy)
+//   8) Display orientation alignment: rotation lock, desktop resume reconciliation, JSON round-trip
+//   9) AuthDB backup planning: native/plugin-ized console validity gates, inverse-substitution
+//      rebuild, plist-shape gate (real host `security authorizationdb read` captures)
 
 #include <cstdio>
 #include <cstdlib>
@@ -532,6 +536,149 @@ static void testDisplayOrientationAlignment() {
     ++gPassed;
 }
 
+// -----------------------------------------------------------------------------
+// Suite 9: AuthDB backup planning (pure logic in OPDUnlockCore.h)
+//
+// Authoritative vectors: real `security authorizationdb read` captures from a
+// stock macOS host — system.login.console (native evaluate-mechanisms plist,
+// loginwindow:login inside the 16-entry mechanisms array) and
+// system.login.screensaver (rule-class plist). The plugin-ized console vector
+// is derived by inverting the mechanism substitution that enableAuthDb()
+// performs (OPDUnlockPlugin:pin <-> loginwindow:login), so the plist shape
+// still comes from the authoritative host capture.
+// -----------------------------------------------------------------------------
+
+static const char *kHostConsoleNativePlist = R"PLIST(<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>class</key>
+	<string>evaluate-mechanisms</string>
+	<key>comment</key>
+	<string>Login mechanism based rule.  Not for general use, yet.</string>
+	<key>created</key>
+	<real>802944827.96594799</real>
+	<key>mechanisms</key>
+	<array>
+		<string>builtin:prelogin</string>
+		<string>builtin:policy-banner</string>
+		<string>loginwindow:login</string>
+		<string>builtin:login-begin</string>
+		<string>builtin:reset-password,privileged</string>
+		<string>loginwindow:FDESupport,privileged</string>
+		<string>builtin:forward-login,privileged</string>
+		<string>builtin:auto-login,privileged</string>
+		<string>builtin:authenticate,privileged</string>
+		<string>builtin:login-success</string>
+		<string>loginwindow:success</string>
+		<string>HomeDirMechanism:login,privileged</string>
+		<string>HomeDirMechanism:status</string>
+		<string>MCXMechanism:login</string>
+		<string>CryptoTokenKit:login</string>
+		<string>loginwindow:done</string>
+	</array>
+	<key>modified</key>
+	<real>814526744.15666103</real>
+	<key>shared</key>
+	<true/>
+	<key>tries</key>
+	<integer>10000</integer>
+	<key>version</key>
+	<integer>12</integer>
+</dict>
+</plist>
+)PLIST";
+
+static const char *kHostScreensaverPlist = R"SS(<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>class</key>
+	<string>rule</string>
+	<key>comment</key>
+	<string>The owner or any administrator can unlock the screensaver, set rule to "authenticate-session-owner-or-admin" to enable SecurityAgent.</string>
+	<key>created</key>
+	<real>802944827.96594799</real>
+	<key>k-of-n</key>
+	<integer>1</integer>
+	<key>modified</key>
+	<real>802951464.57824504</real>
+	<key>rule</key>
+	<array>
+		<string>com.openai.sky.CUAService.AuthorizationPlugin.remote</string>
+		<string>use-login-window-ui</string>
+	</array>
+	<key>version</key>
+	<integer>1</integer>
+</dict>
+</plist>
+)SS";
+
+static std::string replaceAllSubstring(std::string s, const std::string &from, const std::string &to) {
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+    return s;
+}
+
+static void testAuthDbBackupPlanning() {
+    const std::string native = kHostConsoleNativePlist;
+    const std::string pluginized =
+        replaceAllSubstring(native, "<string>loginwindow:login</string>",
+                            "<string>OPDUnlockPlugin:pin</string>");
+
+    // 1. Real host capture: a native console backup is valid as-is
+    CHECK(authDbConsoleBackupIsNative(native), "host capture: native console backup passes the validity gate");
+    CHECK(!authDbConsoleBackupIsRebuildable(native), "host capture: native console needs no rebuild");
+    CHECK(authDbConsoleBackupRebuildFromPluginized(native).empty(), "host capture: native console yields no rebuild payload");
+    CHECK(authDbBackupHasPlistShape(native), "host console capture has plist shape");
+
+    // 2. Plugin-ized live AuthDB (re-enable over an already swapped console):
+    //    reconstruct the native backup by inverse substitution
+    CHECK(!authDbConsoleBackupIsNative(pluginized), "plugin-ized console is not a native backup");
+    CHECK(authDbConsoleBackupIsRebuildable(pluginized), "plugin-ized console with mechanisms array is rebuildable");
+    std::string rebuilt = authDbConsoleBackupRebuildFromPluginized(pluginized);
+    CHECK(rebuilt.find(kAuthDbNativeMechanism) != std::string::npos, "rebuilt backup restores loginwindow:login");
+    CHECK(rebuilt.find(kAuthDbPluginMechanism) == std::string::npos, "rebuilt backup leaves no plugin mechanism");
+    CHECK(rebuilt.find("<key>class</key>") != std::string::npos &&
+          rebuilt.find("<key>mechanisms</key>") != std::string::npos,
+          "rebuilt backup keeps class + mechanisms structure");
+    CHECK(rebuilt.find("builtin:prelogin") != std::string::npos &&
+          rebuilt.find("loginwindow:done") != std::string::npos,
+          "rebuilt backup preserves sibling mechanisms");
+    CHECK(authDbConsoleBackupIsNative(rebuilt), "rebuilt backup passes the native validity gate");
+
+    // 3. Empty / garbage input: every gate rejects cleanly
+    CHECK(!authDbConsoleBackupIsNative("") && !authDbConsoleBackupIsRebuildable(""), "empty console rejected");
+    CHECK(authDbConsoleBackupRebuildFromPluginized("").empty(), "empty console yields no rebuild");
+    CHECK(!authDbConsoleBackupIsNative("not a plist") && !authDbConsoleBackupIsRebuildable("not a plist"),
+          "garbage console rejected");
+    CHECK(authDbConsoleBackupRebuildFromPluginized("not a plist").empty(), "garbage console yields no rebuild");
+    CHECK(!authDbBackupHasPlistShape("") && !authDbBackupHasPlistShape("not a plist"), "non-plist shape rejected");
+
+    // 4. Mechanism strings without a mechanisms array are not enough
+    CHECK(!authDbConsoleBackupIsNative(
+              "<plist version=\"1.0\"><dict><key>rule</key><array><string>loginwindow:login</string></array></dict></plist>"),
+          "native mechanism without mechanisms array rejected");
+    CHECK(!authDbConsoleBackupIsRebuildable(
+              "<plist version=\"1.0\"><dict><key>rule</key><array><string>OPDUnlockPlugin:pin</string></array></dict></plist>"),
+          "plugin mechanism without mechanisms array not rebuildable");
+
+    // 5. Mixed native + plugin console is ambiguous -> no automatic rebuild
+    std::string mixed = replaceAllSubstring(
+        native, "<string>builtin:prelogin</string>",
+        "<string>builtin:prelogin</string>\n\t<string>OPDUnlockPlugin:pin</string>");
+    CHECK(!authDbConsoleBackupIsNative(mixed), "mixed native+plugin console is not a clean native backup");
+    CHECK(!authDbConsoleBackupIsRebuildable(mixed), "mixed console is ambiguous -> no rebuild");
+
+    // 6. Screensaver capture (rule-class plist) passes the shape gate
+    CHECK(authDbBackupHasPlistShape(kHostScreensaverPlist), "host screensaver capture has plist shape");
+
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -541,12 +688,13 @@ int main() {
     testLockoutStateMachine();
     testColdBootDevAutoLogin();
     testDisplayOrientationAlignment();
+    testAuthDbBackupPlanning();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/8 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/9 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AuthDbBackup + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

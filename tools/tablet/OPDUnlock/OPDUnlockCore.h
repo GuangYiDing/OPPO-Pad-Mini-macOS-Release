@@ -1229,4 +1229,58 @@ inline bool parseDisplayStateJson(const std::string &json, DisplayAlignState &ou
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// AuthDB backup planning (pure, zero file IO)
+//
+// OPDUnlockSystem.h wires these gates into enableAuthDb()/disableAuthDb() so
+// the native AuthDB backups under <kBaseDir>/backup/ are self-healed before
+// they gate the mechanism swap, keeping restore_authdb.sh armed even when the
+// kit was installed without ever capturing backups. Locked by
+// tests/unlock_host_test.cpp (Suite 9) against real host captures.
+// -----------------------------------------------------------------------------
+
+static constexpr const char *kAuthDbNativeMechanism = "loginwindow:login";
+static constexpr const char *kAuthDbPluginMechanism = "OPDUnlockPlugin:pin";
+
+// A console backup is usable-native iff it carries the `mechanisms` array with
+// the native `loginwindow:login` mechanism and is NOT already plugin-ized.
+inline bool authDbConsoleBackupIsNative(const std::string &content) {
+    if (content.empty()) return false;
+    if (content.find("<key>mechanisms</key>") == std::string::npos) return false;
+    if (content.find(kAuthDbNativeMechanism) == std::string::npos) return false;
+    return content.find(kAuthDbPluginMechanism) == std::string::npos;
+}
+
+// Live console already plugin-ized (re-enable over a swapped AuthDB, or an
+// install that skipped backup capture): a native backup can be reconstructed
+// by inverse substitution only when the mechanisms array is present and the
+// substitution is unambiguous (native mechanism absent).
+inline bool authDbConsoleBackupIsRebuildable(const std::string &content) {
+    if (content.empty()) return false;
+    if (content.find("<key>mechanisms</key>") == std::string::npos) return false;
+    if (content.find(kAuthDbPluginMechanism) == std::string::npos) return false;
+    return content.find(kAuthDbNativeMechanism) == std::string::npos;
+}
+
+// Inverse substitution: OPDUnlockPlugin:pin -> loginwindow:login.
+// Returns "" when the content is not rebuildable.
+inline std::string authDbConsoleBackupRebuildFromPluginized(const std::string &content) {
+    if (!authDbConsoleBackupIsRebuildable(content)) return std::string();
+    std::string out = content;
+    const size_t fromLen = std::strlen(kAuthDbPluginMechanism);
+    const size_t toLen = std::strlen(kAuthDbNativeMechanism);
+    size_t pos = 0;
+    while ((pos = out.find(kAuthDbPluginMechanism, pos)) != std::string::npos) {
+        out.replace(pos, fromLen, kAuthDbNativeMechanism);
+        pos += toLen;
+    }
+    return out;
+}
+
+// Generic backup sanity gate (screensaver / any captured plist): the content
+// must look like an XML property list.
+inline bool authDbBackupHasPlistShape(const std::string &content) {
+    return content.find("<plist version=\"1.0\">") != std::string::npos;
+}
+
 } // namespace opd_unlock

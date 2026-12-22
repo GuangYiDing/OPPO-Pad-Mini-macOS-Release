@@ -145,9 +145,9 @@ try:
     cmd = r'''
 rm -rf /tmp/opd_unlock_stage && mkdir -p /tmp/opd_unlock_stage && tar -xf - -C /tmp/opd_unlock_stage
 echo macos | sudo -S sh -c '
-  mkdir -p "/Library/Application Support/org.unixnu.OPDUnlock" /usr/local/bin /Library/Security/SecurityAgentPlugins
-  chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock"
-  chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock"
+  mkdir -p "/Library/Application Support/org.unixnu.OPDUnlock" "/Library/Application Support/org.unixnu.OPDUnlock/backup" /usr/local/bin /Library/Security/SecurityAgentPlugins
+  chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock" "/Library/Application Support/org.unixnu.OPDUnlock/backup"
+  chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock" "/Library/Application Support/org.unixnu.OPDUnlock/backup"
 
   rm -rf /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
   cp -R /tmp/opd_unlock_stage/OPDUnlockPlugin.bundle /Library/Security/SecurityAgentPlugins/

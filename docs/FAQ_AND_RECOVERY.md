@@ -65,6 +65,7 @@
   sudo bash /path/to/restore_authdb.sh
   ```
   1 秒内即可恢复 macOS 原生 `authorizationdb`。
+- 该脚本所需的 `backup/system.login.console.plist` 与 `backup/system.login.screensaver.plist` 会在首次启用/停用触控解锁时自动生成（已启用设备若备份缺失也会自动补齐），无需手动准备。
 
 ### Q5：如何确认系统所有硬件均处于零错误健康态？
 - 通过 USB-C 串口运行 `sys snap`，检查末尾 **`smmu_err=0`**、`cb3_fsr=0x400`、`cb0_fsr=0x0` 即代表全系统 SMMU 与显示/存储/GPU 零异常运行。

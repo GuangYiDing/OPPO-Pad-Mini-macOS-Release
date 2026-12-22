@@ -4,7 +4,7 @@
 //   - IOPlatformUUID hardware binding AAD
 //   - CSPRNG salt/IV generation (SecRandomCopyBytes)
 //   - Atomic 0600 root:wheel Vault & Lockout persistence
-//   - AuthorizationDB backup/enable/disable with SHA-256 verification
+//   - AuthorizationDB backup self-heal + enable/disable (restore_authdb.sh escape hatch)
 //   - Zero-TCC root IOKit HID kDevControl (0x27c6:0x9969) touch mode save/restore
 
 #pragma once
@@ -36,7 +36,7 @@ static constexpr const char *kSockPath            = "/var/run/org.unixnu.opdunlo
 static constexpr const char *kBootAutoLoginMarker = "/var/run/org.unixnu.opdunlock.boot_autologin_done";
 static constexpr const char *kKcPasswordPath      = "/etc/kcpassword";
 static constexpr const char *kPluginBundle        = "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle";
-static constexpr const char *kPluginMechanism     = "OPDUnlockPlugin:pin";
+static constexpr const char *kPluginMechanism     = opd_unlock::kAuthDbPluginMechanism;
 
 inline std::string getHardwareUuid() {
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
@@ -328,6 +328,77 @@ inline bool isAuthDbEnabled() {
     }
 }
 
+// Capture the live AuthDB state into <kBackupDir>/backup/*.plist (0600 root:wheel)
+// so enableAuthDb()/disableAuthDb()/restore_authdb.sh always have native
+// backups to work from. Valid existing backups are never overwritten. When the
+// live console is already plugin-ized (re-enable after a manual swap, or an
+// install that skipped backup capture), the native console backup is
+// reconstructed by inverse substitution of the plugin mechanism.
+// Returns the number of backups written, or -1 on failure (errMsg set).
+inline int ensureAuthDbBackups(std::string &errMsg) {
+    int written = 0;
+    @autoreleasepool {
+        struct stat st = {};
+        if (stat(kBackupDir, &st) != 0) {
+            if (!ensureBaseDir() || mkdir(kBackupDir, 0700) != 0) {
+                errMsg = "Failed to create backup dir";
+                return -1;
+            }
+        }
+        chmod(kBackupDir, 0700);
+        chown(kBackupDir, 0, 0);
+
+        // system.login.console: keep a valid native backup, otherwise capture
+        // (or inverse-substitution rebuild) the live state
+        std::string consolePath = std::string(kBackupDir) + "/system.login.console.plist";
+        std::string existingConsole;
+        if (!readTextFile(consolePath.c_str(), existingConsole) ||
+            !opd_unlock::authDbConsoleBackupIsNative(existingConsole)) {
+            std::string live;
+            if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"read", @"system.login.console"], nil, &live) || live.empty()) {
+                errMsg = "security authorizationdb read system.login.console failed";
+                return -1;
+            }
+            std::string content;
+            if (opd_unlock::authDbConsoleBackupIsNative(live)) {
+                content = live;
+            } else if (opd_unlock::authDbConsoleBackupIsRebuildable(live)) {
+                content = opd_unlock::authDbConsoleBackupRebuildFromPluginized(live);
+            } else {
+                errMsg = "system.login.console has no recognizable mechanisms array";
+                return -1;
+            }
+            if (!writeTextFileAtomic(consolePath.c_str(), content, 0600)) {
+                errMsg = "Failed to write backup system.login.console.plist";
+                return -1;
+            }
+            ++written;
+        }
+
+        // system.login.screensaver: keep a valid plist backup, otherwise capture
+        std::string screensaverPath = std::string(kBackupDir) + "/system.login.screensaver.plist";
+        std::string existingScreensaver;
+        if (!readTextFile(screensaverPath.c_str(), existingScreensaver) ||
+            !opd_unlock::authDbBackupHasPlistShape(existingScreensaver)) {
+            std::string live;
+            if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"read", @"system.login.screensaver"], nil, &live) || live.empty()) {
+                errMsg = "security authorizationdb read system.login.screensaver failed";
+                return -1;
+            }
+            if (!opd_unlock::authDbBackupHasPlistShape(live)) {
+                errMsg = "system.login.screensaver is not a plist";
+                return -1;
+            }
+            if (!writeTextFileAtomic(screensaverPath.c_str(), live, 0600)) {
+                errMsg = "Failed to write backup system.login.screensaver.plist";
+                return -1;
+            }
+            ++written;
+        }
+        return written;
+    }
+}
+
 inline bool getAutoLoginUser(std::string &outUser) {
     outUser.clear();
     @autoreleasepool {
@@ -415,6 +486,14 @@ inline bool enableAuthDb(std::string &errMsg) {
             errMsg = "OPDUnlockPlugin.bundle is not installed in /Library/Security/SecurityAgentPlugins/";
             return false;
         }
+        // Self-heal native AuthDB backups first (also reconstructs the native
+        // backup when the live console is already plugin-ized), so the backup
+        // gate below always has something valid and restore_authdb.sh stays armed.
+        std::string bakErr;
+        if (ensureAuthDbBackups(bakErr) < 0) {
+            errMsg = bakErr;
+            return false;
+        }
         NSString *bakPath = [NSString stringWithFormat:@"%s/system.login.console.plist", kBackupDir];
         NSData *bakData = [NSData dataWithContentsOfFile:bakPath];
         if (!bakData) {
@@ -444,7 +523,7 @@ inline bool enableAuthDb(std::string &errMsg) {
         }
 
         // Replace loginwindow:login with OPDUnlockPlugin:pin
-        NSUInteger idx = [mechs indexOfObject:@"loginwindow:login"];
+        NSUInteger idx = [mechs indexOfObject:@(opd_unlock::kAuthDbNativeMechanism)];
         if (idx == NSNotFound) {
             errMsg = "loginwindow:login not found in backup mechanisms";
             return false;
@@ -471,6 +550,12 @@ inline bool enableAuthDb(std::string &errMsg) {
 
 inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg) {
     @autoreleasepool {
+        // Self-heal backups so the restore below always has valid native plists
+        std::string bakErr;
+        if (ensureAuthDbBackups(bakErr) < 0) {
+            errMsg = bakErr;
+            return false;
+        }
         NSString *bakConsole = [NSString stringWithFormat:@"%s/system.login.console.plist", kBackupDir];
         NSString *bakSS = [NSString stringWithFormat:@"%s/system.login.screensaver.plist", kBackupDir];
         NSData *cData = [NSData dataWithContentsOfFile:bakConsole];
