@@ -154,14 +154,15 @@ final class OPDLinkLocalServer {
 
     private func acceptConnection(_ conn: NWConnection) {
         conn.start(queue: queue)
-        // Peek first 2 bytes to distinguish HTTP ("GE"/"PO") vs Binary ("OP")
-        conn.receive(minimumIncompleteLength: 2, maximumLength: 2) { [weak self] data, _, isComplete, err in
-            guard let self, let prefix = data, prefix.count == 2, err == nil else {
+        // Peek first 3 bytes so HTTP "OPTIONS" (0x4F 0x50 0x54) is never confused with
+        // OPDLink binary protocol "OP\x01" (0x4F 0x50 0x01).
+        conn.receive(minimumIncompleteLength: 3, maximumLength: 3) { [weak self] data, _, isComplete, err in
+            guard let self, let prefix = data, prefix.count == 3, err == nil else {
                 conn.cancel()
                 return
             }
-            if prefix[0] == 0x4F && prefix[1] == 0x50 { // "OP" binary protocol
-                self.readBinaryLoop(conn: conn, buffer: Data(), deviceId: nil, cipher: nil, alreadyConsumedMagic: true)
+            if prefix[0] == 0x4F && prefix[1] == 0x50 && prefix[2] == OPDLinkConstants.protocolVersion {
+                self.readBinaryLoop(conn: conn, buffer: Data(), deviceId: nil, cipher: nil, consumedPrefixBytes: 3)
             } else {
                 self.readHttpRequest(conn: conn, accum: prefix)
             }
@@ -234,15 +235,15 @@ final class OPDLinkLocalServer {
             }
         }
 
-        // Pairing handshake is gated by active QR pairing session + X25519 salt (no bearer token needed)
-        if method == "POST" && path == "/v1/pair/hello" {
-            handlePairHello(conn: conn, body: body)
+        // Rate limit check (10 req/min) applies to all endpoints including /v1/pair/hello
+        if !rateLimiter.allow() {
+            sendHttpJSON(conn: conn, status: 429, object: ["ok": false, "error": "rate_limited"])
             return
         }
 
-        // Rate limit check (10 req/min)
-        if !rateLimiter.allow() {
-            sendHttp(conn: conn, status: 429, body: #"{"ok":false,"error":"rate_limited"}"#)
+        // Pairing handshake is gated by active QR pairing session + X25519 salt (no bearer token needed)
+        if method == "POST" && path == "/v1/pair/hello" {
+            handlePairHello(conn: conn, body: body)
             return
         }
 
@@ -255,17 +256,17 @@ final class OPDLinkLocalServer {
         let auth = headers["authorization"] ?? ""
         let providedTok = auth.hasPrefix("Bearer ") ? String(auth.dropFirst(7)).trimmingCharacters(in: .whitespaces) : ""
         guard !expectedTok.isEmpty, OPDLinkCrypto.constantTimeEqual(providedTok, expectedTok) else {
-            sendHttp(conn: conn, status: 401, body: #"{"ok":false,"error":"unauthorized"}"#)
+            sendHttpJSON(conn: conn, status: 401, object: ["ok": false, "error": "unauthorized"])
             return
         }
 
         if method == "GET" && path == "/v1/ping" {
-            sendHttp(conn: conn, status: 200, body: #"{"ok":true,"pad_id":"\#(pid)","version":1}"#)
+            sendHttpJSON(conn: conn, status: 200, object: ["ok": true, "pad_id": pid, "version": 1])
             return
         }
 
         guard method == "POST" else {
-            sendHttp(conn: conn, status: 405, body: #"{"ok":false,"error":"method_not_allowed"}"#)
+            sendHttpJSON(conn: conn, status: 405, object: ["ok": false, "error": "method_not_allowed"])
             return
         }
 
@@ -283,7 +284,7 @@ final class OPDLinkLocalServer {
                 }
             }
             guard !code.isEmpty else {
-                sendHttp(conn: conn, status: 200, body: #"{"ok":true,"matched":false}"#)
+                sendHttpJSON(conn: conn, status: 200, object: ["ok": true, "matched": false])
                 return
             }
             let msg = OPDOtpMessage(
@@ -296,7 +297,7 @@ final class OPDLinkLocalServer {
             DispatchQueue.main.async { [weak self] in
                 self?.onOtpReceived?(msg, nil)
             }
-            sendHttp(conn: conn, status: 200, body: #"{"ok":true,"matched":true,"code":"\#(code)"}"#)
+            sendHttpJSON(conn: conn, status: 200, object: ["ok": true, "matched": true, "code": code])
             return
         }
 
@@ -321,11 +322,11 @@ final class OPDLinkLocalServer {
             DispatchQueue.main.async { [weak self] in
                 self?.onNotificationReceived?(notif, nil)
             }
-            sendHttp(conn: conn, status: 200, body: #"{"ok":true,"key":"\#(key)"}"#)
+            sendHttpJSON(conn: conn, status: 200, object: ["ok": true, "key": key])
             return
         }
 
-        sendHttp(conn: conn, status: 404, body: #"{"ok":false,"error":"not_found"}"#)
+        sendHttpJSON(conn: conn, status: 404, object: ["ok": false, "error": "not_found"])
     }
 
     private func handlePairHello(conn: NWConnection, body: Data) {
@@ -336,7 +337,7 @@ final class OPDLinkLocalServer {
         lock.unlock()
 
         guard let priv, let salt else {
-            sendHttp(conn: conn, status: 403, body: #"{"ok":false,"error":"pairing_not_open"}"#)
+            sendHttpJSON(conn: conn, status: 403, object: ["ok": false, "error": "pairing_not_open"])
             return
         }
         guard let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
@@ -344,7 +345,7 @@ final class OPDLinkLocalServer {
               let name = obj["name"] as? String, !name.isEmpty,
               let pkStr = obj["pk"] as? String,
               let peerPk = Data(opdBase64URLEncoded: pkStr), peerPk.count == 32 else {
-            sendHttp(conn: conn, status: 400, body: #"{"ok":false,"error":"invalid_pair_hello"}"#)
+            sendHttpJSON(conn: conn, status: 400, object: ["ok": false, "error": "invalid_pair_hello"])
             return
         }
         let platStr = (obj["platform"] as? String) ?? "android"
@@ -371,10 +372,21 @@ final class OPDLinkLocalServer {
             DispatchQueue.main.async { [weak self] in
                 self?.onPairingRequestReceived?(req)
             }
-            sendHttp(conn: conn, status: 200, body: #"{"ok":true,"pad_id":"\#(pid)","sas":"\#(sas)","status":"pending_confirm"}"#)
+            sendHttpJSON(conn: conn, status: 200, object: [
+                "ok": true,
+                "pad_id": pid,
+                "sas": sas,
+                "status": "pending_confirm",
+            ])
         } catch {
-            sendHttp(conn: conn, status: 400, body: #"{"ok":false,"error":"key_agreement_failed"}"#)
+            sendHttpJSON(conn: conn, status: 400, object: ["ok": false, "error": "key_agreement_failed"])
         }
+    }
+
+    private func sendHttpJSON(conn: NWConnection, status: Int, object: [String: Any]) {
+        let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{\"ok\":false}".utf8)
+        let bodyStr = String(data: data, encoding: .utf8) ?? "{\"ok\":false}"
+        sendHttp(conn: conn, status: status, body: bodyStr)
     }
 
     private func sendHttp(conn: NWConnection, status: Int, body: String) {
@@ -428,36 +440,42 @@ final class OPDLinkLocalServer {
                                 buffer: Data,
                                 deviceId: String?,
                                 cipher: OPDLinkCipherSession?,
-                                alreadyConsumedMagic: Bool) {
-        let headerNeeded = alreadyConsumedMagic ? 6 : 8
+                                consumedPrefixBytes: Int) {
+        let headerNeeded = 8 - consumedPrefixBytes
         conn.receive(minimumIncompleteLength: headerNeeded, maximumLength: headerNeeded) { [weak self] hdrData, _, _, err in
             guard let self, let hdrData, hdrData.count == headerNeeded, err == nil else {
                 self?.cleanupTcpPeer(deviceId: deviceId, conn: conn)
                 return
             }
-            let off = alreadyConsumedMagic ? 0 : 2
-            if !alreadyConsumedMagic {
-                guard hdrData[0] == 0x4F && hdrData[1] == 0x50 else {
+            let msgTypeByte: UInt8
+            let lenOff: Int
+            if consumedPrefixBytes == 3 {
+                // "OP" + ver(1) already validated in acceptConnection
+                msgTypeByte = hdrData[0]
+                lenOff = 1
+            } else {
+                guard hdrData[0] == 0x4F && hdrData[1] == 0x50,
+                      hdrData[2] == OPDLinkConstants.protocolVersion else {
                     self.cleanupTcpPeer(deviceId: deviceId, conn: conn)
                     return
                 }
+                msgTypeByte = hdrData[3]
+                lenOff = 4
             }
-            let ver = hdrData[off]
-            guard ver == OPDLinkConstants.protocolVersion,
-                  let msgType = OPDLinkMsgType(rawValue: hdrData[off + 1]) else {
+            guard let msgType = OPDLinkMsgType(rawValue: msgTypeByte) else {
                 self.cleanupTcpPeer(deviceId: deviceId, conn: conn)
                 return
             }
-            let len = (UInt32(hdrData[off + 2]) << 24)
-                | (UInt32(hdrData[off + 3]) << 16)
-                | (UInt32(hdrData[off + 4]) << 8)
-                | UInt32(hdrData[off + 5])
+            let len = (UInt32(hdrData[lenOff]) << 24)
+                | (UInt32(hdrData[lenOff + 1]) << 16)
+                | (UInt32(hdrData[lenOff + 2]) << 8)
+                | UInt32(hdrData[lenOff + 3])
             guard len <= 131072 else {
                 self.cleanupTcpPeer(deviceId: deviceId, conn: conn)
                 return
             }
             if len == 0 {
-                self.readBinaryLoop(conn: conn, buffer: Data(), deviceId: deviceId, cipher: cipher, alreadyConsumedMagic: false)
+                self.readBinaryLoop(conn: conn, buffer: Data(), deviceId: deviceId, cipher: cipher, consumedPrefixBytes: 0)
                 return
             }
             conn.receive(minimumIncompleteLength: Int(len), maximumLength: Int(len)) { [weak self] payload, _, _, perr in
@@ -484,7 +502,7 @@ final class OPDLinkLocalServer {
                     self.peerSessions[devId] = (conn, session)
                     self.lock.unlock()
                     conn.send(content: Self.encodeBinaryFrame(msgType: .hello, payload: ackEnc), completion: .contentProcessed { _ in })
-                    self.readBinaryLoop(conn: conn, buffer: Data(), deviceId: devId, cipher: session, alreadyConsumedMagic: false)
+                    self.readBinaryLoop(conn: conn, buffer: Data(), deviceId: devId, cipher: session, consumedPrefixBytes: 0)
                     return
                 }
 
@@ -494,7 +512,7 @@ final class OPDLinkLocalServer {
                     return
                 }
                 self.dispatchEncryptedMessage(deviceId: devId, msgType: msgType, plaintext: plain)
-                self.readBinaryLoop(conn: conn, buffer: Data(), deviceId: devId, cipher: activeCipher, alreadyConsumedMagic: false)
+                self.readBinaryLoop(conn: conn, buffer: Data(), deviceId: devId, cipher: activeCipher, consumedPrefixBytes: 0)
             }
         }
     }
@@ -533,7 +551,8 @@ final class OPDLinkLocalServer {
                 }
             }
         case .notifDismiss:
-            if let env = try? dec.decode(OPDCtrlEnvelope.self, from: plaintext), let k = env.key {
+            if let obj = (try? JSONSerialization.jsonObject(with: plaintext)) as? [String: Any],
+               let k = obj["key"] as? String, !k.isEmpty {
                 DispatchQueue.main.async { [weak self] in
                     self?.onNotificationDismissedFromPhone?(k, deviceId)
                 }

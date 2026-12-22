@@ -55,10 +55,12 @@ struct OPDLinkDaemonCLI {
 
         case "daemon":
             let mockState = flag("--mock-state") ?? ProcessInfo.processInfo.environment["OPD_LINKD_MOCK_STATE"]
+            let mockRedacted = rest.contains("--mock-redacted-ssid")
+                || ProcessInfo.processInfo.environment["OPD_LINKD_MOCK_REDACTED_SSID"] == "1"
             let backend: OPDLinkNetworkBackend
             let allowSameUid: Bool
             if let mockState, !mockState.isEmpty {
-                backend = OPDMockNetworkBackend(stateFile: mockState)
+                backend = OPDMockNetworkBackend(stateFile: mockState, simulateRedactedSSID: mockRedacted)
                 allowSameUid = true
             } else {
                 backend = OPDMacOSNetworkBackend()
@@ -135,40 +137,114 @@ struct OPDLinkDaemonCLI {
         _ = chown(dstDir.path, 0, 0)
 
         func installAtomic(src: URL, dst: URL, mode: mode_t) throws {
-            let tmp = dst.deletingLastPathComponent().appendingPathComponent(".\(dst.lastPathComponent).stage")
+            let tmp = dst.deletingLastPathComponent().appendingPathComponent(".\(dst.lastPathComponent).stage.\(getpid())")
             try? fm.removeItem(at: tmp)
             try fm.copyItem(at: src, to: tmp)
             _ = chmod(tmp.path, mode)
             _ = chown(tmp.path, 0, 0)
-            if fm.fileExists(atPath: dst.path) {
-                try fm.removeItem(at: dst)
+            // POSIX rename(2) atomically replaces dst with zero missing-file window.
+            if Darwin.rename(tmp.path, dst.path) != 0 {
+                let err = errno
+                try? fm.removeItem(at: tmp)
+                throw OPDLinkDaemonError.commandFailed("rename(\(dst.path))", err, String(cString: strerror(err)))
             }
-            try fm.moveItem(at: tmp, to: dst)
         }
 
-        try installAtomic(src: srcDaemon, dst: dstDir.appendingPathComponent("opd-linkd"), mode: 0o755)
+        let installedDaemon = dstDir.appendingPathComponent("opd-linkd")
+        try installAtomic(src: srcDaemon, dst: installedDaemon, mode: 0o755)
         if fm.isExecutableFile(atPath: srcTun.path) {
             try installAtomic(src: srcTun, dst: dstDir.appendingPathComponent("opd-tun2socks"), mode: 0o755)
         }
         let dstPlist = URL(fileURLWithPath: "/Library/LaunchDaemons/org.unixnu.opd-linkd.plist")
         try installAtomic(src: srcPlist, dst: dstPlist, mode: 0o644)
 
-        func runLaunchctl(_ args: [String]) -> Int32 {
+        // Expose CLI convenience symlink at /usr/local/bin/opd-linkd (matching opd-updater).
+        let cliDir = URL(fileURLWithPath: "/usr/local/bin")
+        try? fm.createDirectory(at: cliDir, withIntermediateDirectories: true)
+        let cliLink = cliDir.appendingPathComponent("opd-linkd")
+        try? fm.removeItem(at: cliLink)
+        try? fm.createSymbolicLink(at: cliLink, withDestinationURL: installedDaemon)
+
+        func runLaunchctl(_ args: [String]) -> (Int32, String) {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
             p.arguments = args
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            try? p.run()
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            p.standardOutput = outPipe
+            p.standardError = errPipe
+            do {
+                try p.run()
+            } catch {
+                return (-1, error.localizedDescription)
+            }
+            let o = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let e = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             p.waitUntilExit()
-            return p.terminationStatus
+            return (p.terminationStatus, (e + " " + o).trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
         _ = runLaunchctl(["bootout", "system/org.unixnu.opd-linkd"])
-        let rc = runLaunchctl(["bootstrap", "system", dstPlist.path])
-        if rc != 0 {
-            _ = runLaunchctl(["load", "-w", dstPlist.path])
+        // Wait briefly for launchd to finish tearing down any prior instance before bootstrap.
+        let bootoutDeadline = Date().addingTimeInterval(2.0)
+        while Date() < bootoutDeadline {
+            let (prc, _) = runLaunchctl(["print", "system/org.unixnu.opd-linkd"])
+            if prc != 0 { break }
+            usleep(100_000)
         }
-        _ = runLaunchctl(["kickstart", "-k", "system/org.unixnu.opd-linkd"])
+
+        var bootRc: Int32 = -1
+        var bootMsg = ""
+        for attempt in 0..<3 {
+            let (rc, msg) = runLaunchctl(["bootstrap", "system", dstPlist.path])
+            bootRc = rc
+            bootMsg = msg
+            if rc == 0 { break }
+            if attempt < 2 { usleep(250_000) }
+        }
+        if bootRc != 0 {
+            let (lrc, lmsg) = runLaunchctl(["load", "-w", dstPlist.path])
+            if lrc != 0 {
+                throw OPDLinkDaemonError.commandFailed("launchctl bootstrap", bootRc, "\(bootMsg); fallback load: \(lmsg)")
+            }
+        }
+        let (krc, kmsg) = runLaunchctl(["kickstart", "-k", "system/org.unixnu.opd-linkd"])
+        if krc != 0 {
+            throw OPDLinkDaemonError.commandFailed("launchctl kickstart", krc, kmsg)
+        }
+
+        // Wait up to 4s until /var/run/opd-linkd.sock responds to status so callers see immediate readiness.
+        let readyDeadline = Date().addingTimeInterval(4.0)
+        var ready = false
+        while Date() < readyDeadline {
+            if fm.fileExists(atPath: OPDLinkConstants.daemonSocketPath) {
+                let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+                if fd >= 0 {
+                    var addr = sockaddr_un()
+                    addr.sun_family = sa_family_t(AF_UNIX)
+                    let bytes = OPDLinkConstants.daemonSocketPath.utf8CString
+                    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+                    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                        ptr.withMemoryRebound(to: CChar.self, capacity: maxLen) { dst in
+                            for i in 0..<Swift.min(bytes.count, maxLen - 1) { dst[i] = bytes[i] }
+                        }
+                    }
+                    let crc = withUnsafePointer(to: &addr) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+                        }
+                    }
+                    Darwin.close(fd)
+                    if crc == 0 {
+                        ready = true
+                        break
+                    }
+                }
+            }
+            usleep(100_000)
+        }
+        if !ready {
+            throw OPDLinkDaemonError.socketFailed("opd-linkd launched but \(OPDLinkConstants.daemonSocketPath) did not become ready within 4s")
+        }
     }
 }

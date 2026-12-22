@@ -791,41 +791,50 @@ struct OPDPopoverView: View {
         let devName = phoneLink.activeDevice?.name ?? "手机网络"
         let tel = phoneLink.activeTelemetry
         let accent: Color = active ? .green : (phoneLink.bleConnectedDeviceId != nil ? .cyan : .white.opacity(0.78))
-        return HStack(spacing: 8) {
-            Image(systemName: active ? "personalhotspot" : "iphone.radiowaves.left.and.right")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(accent)
-            Text(devName)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.92))
-                .lineLimit(1)
-            if tel.batteryPct >= 0 {
-                Text("\(tel.netType.badgeText) · \(tel.batteryPct)%")
-                    .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: active ? "personalhotspot" : "iphone.radiowaves.left.and.right")
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(accent)
+                Text(devName)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
                     .lineLimit(1)
-            } else {
-                Text(phoneLink.shortStatusSummary)
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(active ? accent : .white.opacity(0.68))
+                if tel.batteryPct >= 0 {
+                    Text("\(tel.netType.badgeText) · \(tel.batteryPct)%")
+                        .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(accent)
+                        .lineLimit(1)
+                } else {
+                    Text(phoneLink.shortStatusSummary)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(active ? accent : .white.opacity(0.68))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    phoneLink.togglePhoneNetwork(enable: !active)
+                } label: {
+                    Text(active ? "已开启" : "开启")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .frame(height: 22)
+                        .background(
+                            (active ? Color.green.opacity(0.85) : Color.white.opacity(0.16)),
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            if let err = phoneLink.lastError, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(Color.orange.opacity(0.95))
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            Spacer(minLength: 4)
-            Button {
-                phoneLink.togglePhoneNetwork(enable: !active)
-            } label: {
-                Text(active ? "已开启" : "开启")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .frame(height: 22)
-                    .background(
-                        (active ? Color.green.opacity(0.85) : Color.white.opacity(0.16)),
-                        in: Capsule()
-                    )
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)

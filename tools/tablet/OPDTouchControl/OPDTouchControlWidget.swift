@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Native macOS 27 Control Center Widgets (6 ControlWidget tiles + AppIntents)
+// Native macOS 27 Control Center Widgets (7 ControlWidget tiles + AppIntents)
 // Allows adding frequently used OPD2515 hardware toggles directly into Control Center & Menu Bar.
 
 import AppIntents

@@ -43,6 +43,12 @@ class OpdNotificationListener : NotificationListenerService() {
         super.onListenerDisconnected()
     }
 
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        val key = sbn?.key ?: return
+        if (sbn.packageName in defaultDenylist) return
+        OpdLinkForegroundService.instance?.pushNotificationDismissed(key)
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         sbn ?: return
         val pkg = sbn.packageName ?: return

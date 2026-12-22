@@ -1376,7 +1376,11 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     [self setRotationAnimationValue:[obj isEqualToString:@"1"]];
 }
 
+static NSString *sLastControlWidgetJson = nil;
+
 - (void)onExternalControlAction:(NSNotification *)note {
+    // Clear cached JSON so Control Center widget optimistic writes reconcile even on rejected toggles.
+    sLastControlWidgetJson = nil;
     NSString *obj = [note.object isKindOfClass:[NSString class]] ? (NSString *)note.object : nil;
     if (!obj) return;
     NSRange eq = [obj rangeOfString:@"="];
@@ -1404,7 +1408,6 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
                                    phoneNetActive:(BOOL)phoneNet
                                         phoneName:(NSString *)phoneName
                                     phoneNetLabel:(NSString *)phoneNetLabel {
-    static NSString *sLastJson = nil;
     NSString *modeName = (_mode == opd2515_touch::kModeTrackpad) ? @"trackpad"
                        : (_mode == opd2515_touch::kModeMouse ? @"mouse" : @"touch");
     NSDictionary *dict = @{
@@ -1423,8 +1426,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingSortedKeys error:nil];
     if (!data) return;
     NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (sLastJson && [sLastJson isEqualToString:json]) return;
-    sLastJson = json;
+    if (sLastControlWidgetJson && [sLastControlWidgetJson isEqualToString:json]) return;
+    sLastControlWidgetJson = json;
     [data writeToFile:kControlStatePath options:NSDataWritingAtomic error:nil];
     opd_reload_control_center();
 }

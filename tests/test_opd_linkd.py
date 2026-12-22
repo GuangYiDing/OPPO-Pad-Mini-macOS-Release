@@ -58,6 +58,7 @@ class TestOpdLinkDaemon(unittest.TestCase):
             "-framework", "Foundation",
             "-framework", "Security",
             "-framework", "SystemConfiguration",
+            "-framework", "CoreWLAN",
             "-o", str(cls.bin_path),
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
@@ -69,13 +70,16 @@ class TestOpdLinkDaemon(unittest.TestCase):
         if hasattr(cls, "_td"):
             cls._td.cleanup()
 
-    def _start_daemon(self, name: str):
+    def _start_daemon(self, name: str, extra_args: list[str] | None = None):
         # Keep Unix socket path short (<104 bytes on macOS)
         sock_dir = Path(tempfile.mkdtemp(prefix="ol-", dir="/tmp"))
         sock_path = str(sock_dir / f"{name}.sock")
         mock_state = str(sock_dir / f"{name}.json")
+        argv = [str(self.bin_path), "daemon", "--socket", sock_path, "--mock-state", mock_state]
+        if extra_args:
+            argv.extend(extra_args)
         proc = subprocess.Popen(
-            [str(self.bin_path), "daemon", "--socket", sock_path, "--mock-state", mock_state],
+            argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -218,6 +222,46 @@ time.sleep(60)
             self.assertFalse(after_rpc["status"]["proxyActive"])
             self.assertFalse(after_rpc["status"]["utunActive"])
             self.assertGreaterEqual(after_rpc["status"]["watchdogRecoveries"], 1)
+
+            # Verify SIGKILL watchdog ALSO restored Wi-Fi instead of leaving tablet on dead hotspot
+            final_st = json.loads(Path(mock_state).read_text())
+            self.assertEqual(final_st["ssid"], "HomeWiFi-5G")
+            self.assertTrue(any(ev.startswith("wifi_restore:") for ev in final_st["events"]), final_st["events"])
+        finally:
+            self._stop_daemon(proc, sock_dir)
+
+    def test_03_redacted_ssid_macos27_no_self_teardown_and_clean_boot(self) -> None:
+        proc, sock_path, mock_state, sock_dir = self._start_daemon("redact", extra_args=["--mock-redacted-ssid"])
+        try:
+            # Verify clean startup did NOT wipe user proxy when no crash sentinel existed
+            boot_st = json.loads(Path(mock_state).read_text())
+            self.assertNotIn("proxy_clear", boot_st["events"])
+
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as keep:
+                keep.connect(sock_path)
+                keep.sendall(b'{"cmd":"heartbeat"}\n')
+                keep.recv(4096)
+
+                r1 = rpc_call(sock_path, {"cmd": "wifi_join", "ssid": "AndroidShare_27", "psk": "pass1234"})
+                self.assertTrue(r1["ok"], r1)
+                self.assertIsNone(r1["status"].get("savedWifiSSID"))
+
+                r2 = rpc_call(sock_path, {
+                    "cmd": "proxy_apply",
+                    "http_host": "192.168.43.1",
+                    "http_port": 10809,
+                    "socks_host": "192.168.43.1",
+                    "socks_port": 10808,
+                })
+                self.assertTrue(r2["ok"], r2)
+                self.assertTrue(r2["status"]["proxyActive"])
+
+                r3 = rpc_call(sock_path, {"cmd": "proxy_clear"})
+                self.assertTrue(r3["ok"], r3)
+                r4 = rpc_call(sock_path, {"cmd": "wifi_restore"})
+                self.assertTrue(r4["ok"], r4)
+                final_st = json.loads(Path(mock_state).read_text())
+                self.assertEqual(final_st["ssid"], "HomeWiFi-5G")
         finally:
             self._stop_daemon(proc, sock_dir)
 

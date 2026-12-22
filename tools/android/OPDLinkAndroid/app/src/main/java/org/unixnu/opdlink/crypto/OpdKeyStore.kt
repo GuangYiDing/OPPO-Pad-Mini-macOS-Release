@@ -7,6 +7,7 @@ import android.security.keystore.KeyProperties
 import org.unixnu.opdlink.protocol.base64UrlDecode
 import org.unixnu.opdlink.protocol.base64UrlEncode
 import java.security.KeyStore
+import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -66,7 +67,7 @@ class OpdKeyStore(context: Context) {
 
     fun getOrCreateDeviceId(): String {
         prefs.getString("device_id", null)?.let { if (it.isNotEmpty()) return it }
-        val fresh = OpdLinkCrypto.randomBytes(6).joinToString("") { "%02x".format(it) }
+        val fresh = OpdLinkCrypto.randomBytes(6).joinToString("") { String.format(Locale.US, "%02x", it.toInt() and 0xFF) }
         prefs.edit().putString("device_id", fresh).apply()
         return fresh
     }

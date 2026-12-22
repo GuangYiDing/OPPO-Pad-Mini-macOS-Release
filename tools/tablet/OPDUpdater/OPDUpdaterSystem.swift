@@ -1389,7 +1389,7 @@ public final class OPDUpdaterEngine {
                 toReload.append(execName)
             }
 
-            // Keep root LaunchDaemon / CLI binary & helper scripts synced with newly committed OPDTouchControl.app
+            // Keep root LaunchDaemons (opd-updaterd + opd-linkd) & helper scripts synced with newly committed OPDTouchControl.app
             if app.bundleId == OPDUpdaterConstants.trustedClientBundleID && geteuid() == 0 {
                 let bundledHelper = targetURL.appendingPathComponent("Contents/Helpers/opd-updater")
                 let installDir = URL(fileURLWithPath: "/Library/Application Support/org.unixnu.OPDUpdater")
@@ -1417,6 +1417,45 @@ public final class OPDUpdaterEngine {
                                 _ = chmod(tmpS.path, 0o644)
                                 _ = try? FileManager.default.replaceItemAt(dstScript, withItemAt: tmpS)
                             }
+                        }
+                    }
+                }
+
+                // Also sync opd-linkd + opd-tun2socks + LaunchDaemon plist if opd-linkd is installed.
+                let linkInstallDir = URL(fileURLWithPath: "/Library/Application Support/org.unixnu.OPDLink")
+                if FileManager.default.fileExists(atPath: linkInstallDir.path) {
+                    var linkUpdated = false
+                    for binName in ["opd-linkd", "opd-tun2socks"] {
+                        let src = targetURL.appendingPathComponent("Contents/Helpers/\(binName)")
+                        let dst = linkInstallDir.appendingPathComponent(binName)
+                        if FileManager.default.isExecutableFile(atPath: src.path) {
+                            let oldSha = try? OPDOtaCrypto.sha256Hex(fileURL: dst)
+                            let newSha = try? OPDOtaCrypto.sha256Hex(fileURL: src)
+                            let tmp = linkInstallDir.appendingPathComponent(".\(binName).ota-tmp")
+                            try? FileManager.default.removeItem(at: tmp)
+                            if (try? FileManager.default.copyItem(at: src, to: tmp)) != nil {
+                                _ = chmod(tmp.path, 0o755)
+                                _ = chown(tmp.path, 0, 0)
+                                if Darwin.rename(tmp.path, dst.path) == 0, oldSha != newSha {
+                                    linkUpdated = true
+                                }
+                            }
+                        }
+                    }
+                    let srcPlist = targetURL.appendingPathComponent("Contents/Library/LaunchDaemons/org.unixnu.opd-linkd.plist")
+                    let dstPlist = URL(fileURLWithPath: "/Library/LaunchDaemons/org.unixnu.opd-linkd.plist")
+                    if FileManager.default.isReadableFile(atPath: srcPlist.path) {
+                        let tmpP = dstPlist.deletingLastPathComponent().appendingPathComponent(".org.unixnu.opd-linkd.plist.ota-tmp")
+                        try? FileManager.default.removeItem(at: tmpP)
+                        if (try? FileManager.default.copyItem(at: srcPlist, to: tmpP)) != nil {
+                            _ = chmod(tmpP.path, 0o644)
+                            _ = chown(tmpP.path, 0, 0)
+                            _ = Darwin.rename(tmpP.path, dstPlist.path)
+                        }
+                    }
+                    if linkUpdated && reloadProcesses && ProcessInfo.processInfo.environment["OPD_OTA_ALLOW_ADHOC_TEST"] != "1" {
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 1.8) {
+                            _ = try? OPDProcessRunner.run("/bin/launchctl", ["kickstart", "-k", "system/org.unixnu.opd-linkd"])
                         }
                     }
                 }

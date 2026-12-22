@@ -5,7 +5,7 @@ data class OtpMatch(val code: String, val sender: String?)
 
 /**
  * Local CN/EN OTP extractor mirrored 1:1 with macOS OPDOtpExtractor.swift
- * (context keyword required + currency/phone/date/order/hotline false-positive exclusion).
+ * (context keyword required + currency/phone/date/time/order/hotline false-positive exclusion).
  */
 object OpdOtpExtractor {
     private val cnKeywords = listOf(
@@ -21,11 +21,12 @@ object OpdOtpExtractor {
     )
     private val badPrefixes = listOf(
         "尾号", "卡号", "账号", "订单号", "订单", "运单号", "快递单号", "单号",
-        "余额", "消费", "支出", "收入", "转账", "实付", "金额", "元", "¥", "￥", "$",
-        "电话", "热线", "客服", "致电", "拨打", "order #", "invoice", "tracking", "ending"
+        "余额", "消费", "支出", "收入", "转账", "实付", "金额", "扣款", "付款",
+        "人民币", "rmb", "cny", "usd", "元", "¥", "￥", "$",
+        "电话", "热线", "客服", "致电", "拨打", "order #", "order ", "invoice", "tracking", "ending"
     )
     private val badSuffixes = listOf(
-        "元", "块", "万", "年", "月", "日", "号", "分", "秒", "gb", "mb", "kb", "%", "折"
+        "元", "块", "万", "年", "月", "日", "号", "分钟", "小时", "天", "分", "秒", "gb", "mb", "kb", "%", "折"
     )
     private val hotlines = setOf("10086", "10010", "10000", "12306", "12315", "12345")
     private val candidateRegex = Regex("""(?<![A-Za-z0-9/.])(?<!\d-)(\d{3}-\d{3}|\d{4,8}|[A-Z0-9]{6})(?![A-Za-z0-9/]|-\d|\.\d)""")
@@ -76,6 +77,11 @@ object OpdOtpExtractor {
             val pre16 = combined.substring(maxOf(0, start - 16), start).lowercase()
             val post10 = combined.substring(end, minOf(combined.length, end + 10)).lowercase().trimStart()
 
+            // Exclude HH:MM timestamps (e.g., 14:30)
+            if (start > 0 && combined[start - 1] == ':' && start >= 2 && combined[start - 2].isDigit()) continue
+            if (end < combined.length && combined[end] == ':' && end + 1 < combined.length && combined[end + 1].isDigit()) continue
+
+            // Exclude 4-digit years (1990..2099) unless directly preceded by OTP delimiter
             if (!hasLetter && norm.length == 4) {
                 val yr = norm.toIntOrNull()
                 if (yr != null && yr in 1990..2099) {
@@ -83,6 +89,14 @@ object OpdOtpExtractor {
                     if (!tight.contains(":") && !tight.contains("：") && !tight.endsWith("为") && !tight.endsWith("是")) continue
                 }
             }
+            // Exclude 8-digit YYYYMMDD dates (e.g. 20261221)
+            if (!hasLetter && norm.length == 8) {
+                val yr = norm.substring(0, 4).toIntOrNull()
+                val mo = norm.substring(4, 6).toIntOrNull()
+                val dy = norm.substring(6, 8).toIntOrNull()
+                if (yr != null && yr in 1990..2099 && mo != null && mo in 1..12 && dy != null && dy in 1..31) continue
+            }
+
             if (pre16.trimEnd().let { it.endsWith("¥") || it.endsWith("￥") || it.endsWith("$") }) continue
             if (badSuffixes.any { post10.startsWith(it) }) continue
 
@@ -101,6 +115,10 @@ object OpdOtpExtractor {
                     else -> continue
                 }
                 if (!hasLetter && norm.length == 6) score += 45
+                val tightPre = pre16.trimEnd().takeLast(2)
+                if (tightPre.endsWith(":") || tightPre.endsWith("：") || tightPre.endsWith("是") || tightPre.endsWith("为")) {
+                    score += 60
+                }
                 if (score > bestScore) {
                     bestScore = score
                     bestCode = norm

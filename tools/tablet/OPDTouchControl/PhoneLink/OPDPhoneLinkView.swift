@@ -15,8 +15,9 @@ import SwiftUI
 struct OPDPhoneLinkView: View {
     @ObservedObject var linkStore: OPDPhoneLinkStore
     @State private var selectedPlatformTab: Int = 0 // 0=总览与配对, 1=iPhone, 2=通知与隐私
-    @State private var showQrSheet: Bool = false
     @State private var copiedFeedback: String? = nil
+    @State private var expandedDeviceId: String? = nil
+    @State private var newDenylistPkg: String = ""
 
     var body: some View {
         ScrollView {
@@ -179,8 +180,11 @@ struct OPDPhoneLinkView: View {
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Button {
-                            linkStore.pushCurrentClipboardToActivePhone()
-                            flashCopied("已推送平板剪贴板至手机")
+                            if linkStore.pushCurrentClipboardToActivePhone() {
+                                flashCopied("已推送平板剪贴板至手机")
+                            } else {
+                                flashCopied("剪贴板为空或手机未在线")
+                            }
                         } label: {
                             Label("发送剪贴板", systemImage: "doc.on.clipboard")
                         }
@@ -244,49 +248,123 @@ struct OPDPhoneLinkView: View {
 
     private func deviceRow(_ dev: OPDPairedPhoneDevice) -> some View {
         let isActive = (linkStore.activeDevice?.id == dev.id)
+        let isExpanded = (expandedDeviceId == dev.id)
         let tel = linkStore.telemetryByDevice[dev.id] ?? OPDPhoneTelemetry()
         let bleLive = (linkStore.bleConnectedDeviceId == dev.id)
         let tcpLive = linkStore.localServer.hasActiveTcpSession(for: dev.id)
 
-        return HStack(spacing: 10) {
-            Image(systemName: dev.platform == .android ? "smartphone" : "iphone")
-                .font(.title3)
-                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                .frame(width: 28)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: dev.platform == .android ? "iphone.gen3" : "iphone")
+                    .font(.title3)
+                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                    .frame(width: 28)
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(dev.name)
-                        .font(.subheadline.weight(.semibold))
-                    if isActive {
-                        statusBadge(text: "当前主力", color: .blue)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(dev.name)
+                            .font(.subheadline.weight(.semibold))
+                        if isActive {
+                            statusBadge(text: "当前主力", color: .blue)
+                        }
+                        if bleLive {
+                            statusBadge(text: "BLE 在线", color: .green)
+                        } else if tcpLive {
+                            statusBadge(text: "LAN 加密在线", color: .mint)
+                        }
                     }
-                    if bleLive {
-                        statusBadge(text: "BLE 在线", color: .green)
-                    } else if tcpLive {
-                        statusBadge(text: "LAN 加密在线", color: .mint)
+                    let bat = tel.batteryPct >= 0 ? "电量 \(tel.batteryPct)%\(tel.charging ? " 充电中" : "")" : "等待遥测"
+                    let l3 = tel.capabilitySet.contains(.nativeL3Tether) ? " · 支持真 L3" : " · 免 Root 转发"
+                    Text("\(dev.platform.displayName) · \(tel.netType.badgeText) · \(bat)\(l3)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if !isActive {
+                    Button("设为当前") { linkStore.activeDeviceId = dev.id }
+                        .controlSize(.small)
+                }
+                Button {
+                    expandedDeviceId = isExpanded ? nil : dev.id
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.up" : "slider.horizontal.3")
+                }
+                .controlSize(.small)
+                .help("设备网络与隐私策略")
+
+                Button(role: .destructive) {
+                    linkStore.removePairedDevice(id: dev.id)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .controlSize(.small)
+                .help("解除配对并删除 Keychain 密钥")
+            }
+
+            if isExpanded {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("使用透明隧道（utun + opd-tun2socks，接管终端/非代理 App）", isOn: Binding(
+                        get: { dev.allowUtunTunnel },
+                        set: { val in linkStore.updateDeviceSettings(id: dev.id) { $0.allowUtunTunnel = val } }
+                    ))
+                    .font(.caption)
+
+                    Toggle("优先使用真 L3 热点（手机已 Root 时自动升格）", isOn: Binding(
+                        get: { dev.preferNativeL3 },
+                        set: { val in linkStore.updateDeviceSettings(id: dev.id) { $0.preferNativeL3 = val } }
+                    ))
+                    .font(.caption)
+
+                    Toggle("允许加密双向剪贴板同步", isOn: Binding(
+                        get: { dev.allowClipboardSync },
+                        set: { val in linkStore.updateDeviceSettings(id: dev.id) { $0.allowClipboardSync = val } }
+                    ))
+                    .font(.caption)
+
+                    Toggle("平板断网时自动向该手机借网（需 BLE 在线）", isOn: Binding(
+                        get: { dev.autoTetherOnOffline },
+                        set: { val in linkStore.updateDeviceSettings(id: dev.id) { $0.autoTetherOnOffline = val } }
+                    ))
+                    .font(.caption)
+
+                    HStack(spacing: 6) {
+                        TextField("屏蔽通知包名（如 com.example.app）", text: $newDenylistPkg)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                        Button("屏蔽") {
+                            let pkg = newDenylistPkg.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !pkg.isEmpty else { return }
+                            linkStore.updateDeviceSettings(id: dev.id) {
+                                if !$0.packageDenylist.contains(pkg) { $0.packageDenylist.append(pkg) }
+                            }
+                            newDenylistPkg = ""
+                        }
+                        .controlSize(.mini)
+                    }
+
+                    if !dev.packageDenylist.isEmpty {
+                        HStack(spacing: 6) {
+                            Text("已屏蔽：").font(.caption2).foregroundStyle(.secondary)
+                            ForEach(dev.packageDenylist, id: \.self) { pkg in
+                                Button {
+                                    linkStore.updateDeviceSettings(id: dev.id) {
+                                        $0.packageDenylist.removeAll { $0 == pkg }
+                                    }
+                                } label: {
+                                    Label(pkg, systemImage: "xmark.circle.fill")
+                                        .font(.caption2)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
                     }
                 }
-                let bat = tel.batteryPct >= 0 ? "电量 \(tel.batteryPct)%\(tel.charging ? " 充电中" : "")" : "等待遥测"
-                let l3 = tel.capabilitySet.contains(.nativeL3Tether) ? " · 支持真 L3" : " · 免 Root 转发"
-                Text("\(dev.platform.displayName) · \(tel.netType.badgeText) · \(bat)\(l3)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .padding(.top, 2)
             }
-
-            Spacer()
-
-            if !isActive {
-                Button("设为当前") { linkStore.activeDeviceId = dev.id }
-                    .controlSize(.small)
-            }
-            Button(role: .destructive) {
-                linkStore.removePairedDevice(id: dev.id)
-            } label: {
-                Image(systemName: "trash")
-            }
-            .controlSize(.small)
-            .help("解除配对并删除 Keychain 密钥")
         }
         .padding(8)
         .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
@@ -296,7 +374,7 @@ struct OPDPhoneLinkView: View {
 
     private var iphoneContinuitySection: some View {
         let r = linkStore.iphoneReadiness
-        let host = r.currentLanIP
+        let host = r.preferredShortcutHost
         let port = linkStore.serverPort > 0 ? linkStore.serverPort : OPDLinkConstants.defaultLocalPort
         let endpoint = OPDiPhoneNativeObserver.otpShortcutEndpointURL(host: host, port: port)
 

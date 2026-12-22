@@ -5,6 +5,7 @@ import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
@@ -149,7 +150,7 @@ object OpdLinkCrypto {
         md.update(phonePublicKey)
         val d = md.digest()
         val top20 = ((d[0].toInt() and 0xFF) shl 12) or ((d[1].toInt() and 0xFF) shl 4) or ((d[2].toInt() and 0xFF) ushr 4)
-        return String.format("%06d", top20 % 1_000_000)
+        return String.format(Locale.US, "%06d", top20 % 1_000_000)
     }
 
     fun deriveSessionKeys(masterKey: ByteArray, sessionNonce: ByteArray, isPadRole: Boolean): Pair<ByteArray, ByteArray> {
@@ -163,7 +164,7 @@ object OpdLinkCrypto {
         val d = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
         val sb = StringBuilder(bytes * 2)
         for (i in 0 until minOf(bytes, d.size)) {
-            sb.append(String.format("%02x", d[i].toInt() and 0xFF))
+            sb.append(String.format(Locale.US, "%02x", d[i].toInt() and 0xFF))
         }
         return sb.toString()
     }

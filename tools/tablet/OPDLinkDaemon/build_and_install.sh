@@ -23,16 +23,28 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
   "$REPO_ROOT/tools/tablet/OPDTouchControl/PhoneLink/OPDPhoneLinkCore.swift" \
   "$SCRIPT_DIR/OPDLinkDaemonSystem.swift" \
   "$SCRIPT_DIR/main.swift" \
-  -framework Foundation -framework Security -framework SystemConfiguration \
+  -framework Foundation -framework Security -framework SystemConfiguration -framework CoreWLAN \
   -o "$BIN"
 
 cp "$SCRIPT_DIR/org.unixnu.opd-linkd.plist" "$PLIST_OUT"
 
 echo "==> [2/3] Compiling opd-tun2socks (PL3.1 utun transparent tunnel helper)..."
-if command -v go >/dev/null 2>&1 && [ -f "$SCRIPT_DIR/tun2socks/main.go" ]; then
-  (cd "$SCRIPT_DIR/tun2socks" && GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TUN_BIN" .)
+GO_BIN="$(command -v go 2>/dev/null || true)"
+if [ -z "$GO_BIN" ]; then
+  for cand in "$HOME/.local/go/bin/go" "/opt/homebrew/bin/go" "/usr/local/go/bin/go" "/usr/local/bin/go"; do
+    if [ -x "$cand" ]; then
+      GO_BIN="$cand"
+      break
+    fi
+  done
+fi
+if [ -n "$GO_BIN" ] && [ -f "$SCRIPT_DIR/tun2socks/main.go" ]; then
+  (cd "$SCRIPT_DIR/tun2socks" && GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 "$GO_BIN" build -trimpath -ldflags="-s -w" -o "$TUN_BIN" .)
+elif [ "${OPD_SKIP_TUN2SOCKS:-0}" = "1" ]; then
+  echo "    WARN: OPD_SKIP_TUN2SOCKS=1 set; skipping opd-tun2socks build"
 else
-  echo "    WARN: go toolchain not found; skipping opd-tun2socks build"
+  echo "ERROR: go toolchain not found (checked PATH, ~/.local/go/bin, /opt/homebrew/bin, /usr/local/go/bin); cannot build opd-tun2socks" >&2
+  exit 1
 fi
 
 echo "==> [3/3] Signing opd-linkd & opd-tun2socks..."

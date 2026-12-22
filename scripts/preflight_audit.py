@@ -862,6 +862,37 @@ def gate_c_host_unit_test(
             )
         )
 
+    tun2socks_dir = ROOT / "tools/tablet/OPDLinkDaemon/tun2socks"
+    if (tun2socks_dir / "main_test.go").is_file():
+        def _run_tun2socks_go_test():
+            go_bin = shutil.which("go")
+            if not go_bin:
+                for cand in (
+                    Path.home() / ".local/go/bin/go",
+                    Path("/opt/homebrew/bin/go"),
+                    Path("/usr/local/go/bin/go"),
+                    Path("/usr/local/bin/go"),
+                ):
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        go_bin = str(cand)
+                        break
+            if not go_bin:
+                return ("opd_tun2socks_go_test", "SKIP", "SKIP: opd_tun2socks_go_test (go toolchain not installed)", False)
+            res = subprocess.run(
+                [go_bin, "test", "-race", "./..."],
+                cwd=str(tun2socks_dir),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            msg = (res.stdout + "\n" + res.stderr).strip()
+            last_line = msg.splitlines()[-1] if msg else "ok"
+            if res.returncode == 0:
+                return ("opd_tun2socks_go_test", "PASS", f"PASS: opd_tun2socks_go_test ({last_line})", False)
+            return ("opd_tun2socks_go_test", "FAIL", f"opd_tun2socks_go_test failed:\n{msg}", False)
+
+        jobs.append(_run_tun2socks_go_test)
+
     ota_pipeline_test = ROOT / "tests/test_ota_pipeline.py"
     if sys.platform == "darwin" and ota_pipeline_test.is_file():
         ota_watched = [

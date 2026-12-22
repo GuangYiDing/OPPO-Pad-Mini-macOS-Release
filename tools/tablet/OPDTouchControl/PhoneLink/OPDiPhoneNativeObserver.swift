@@ -5,6 +5,7 @@
 
 import Darwin
 import Foundation
+import SystemConfiguration
 
 struct OPDiPhoneContinuityReadiness: Equatable {
     var appleIdSignedIn: Bool = false
@@ -13,12 +14,19 @@ struct OPDiPhoneContinuityReadiness: Equatable {
     var awdlPresent: Bool = false
     var wifiAssociated: Bool = false
     var usbNcmDetected: Bool = false
-    var currentLanIP: String = "opd-pad.local"
-    var localHostname: String = "opd-pad.local"
+    var currentLanIP: String = "OPPO-Pad-Mini.local"
+    var localHostname: String = "OPPO-Pad-Mini.local"
     var checkedAt: Date = Date()
 
     var nativeInstantHotspotReady: Bool {
         appleIdSignedIn && sharingdActive && bluetoothActive && awdlPresent
+    }
+
+    var preferredShortcutHost: String {
+        if !localHostname.isEmpty && localHostname != "localhost.local" {
+            return localHostname
+        }
+        return currentLanIP
     }
 
     var summaryText: String {
@@ -52,7 +60,7 @@ enum OPDiPhoneNativeObserver {
             }
         }
 
-        // 2. Check interfaces (awdl0, en0, USB NCM) via getifaddrs
+        // 2. Check interfaces (awdl0, en0, iPhone USB NCM) via getifaddrs
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         if getifaddrs(&ifaddr) == 0, let first = ifaddr {
             defer { freeifaddrs(ifaddr) }
@@ -68,29 +76,48 @@ enum OPDiPhoneNativeObserver {
                    let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
                     r.wifiAssociated = true
                 }
-                if name.hasPrefix("en") && name != "en0" && name != "en1" && up && (flags & IFF_RUNNING) != 0 {
-                    // Additional USB Ethernet / iPhone USB NCM interface
-                    if let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
-                        r.usbNcmDetected = true
-                    }
-                }
                 ptr = cur.pointee.ifa_next
             }
         }
+        r.usbNcmDetected = detectIphoneUsbInterface()
 
-        // 3. Check bluetoothd & sharingd processes lightweight via pgrep
-        r.bluetoothActive = processExists("bluetoothd")
+        // 3. Check bluetoothd & sharingd + Bluetooth power state
+        let btDaemon = processExists("bluetoothd")
+        let btPrefs = NSDictionary(contentsOfFile: "/Library/Preferences/com.apple.Bluetooth.plist") as? [String: Any]
+        let btPowerOn = (btPrefs?["ControllerPowerState"] as? Int ?? 1) != 0
+        r.bluetoothActive = btDaemon && btPowerOn
         r.sharingdActive = processExists("sharingd")
 
         if let ip = OPDLinkLocalServer.currentLanIPv4() {
             r.currentLanIP = ip
         }
-        let host = ProcessInfo.processInfo.hostName
-        if !host.isEmpty {
-            r.localHostname = host.hasSuffix(".local") ? host : "\(host).local"
+        if let localName = SCDynamicStoreCopyLocalHostName(nil) as String?, !localName.isEmpty {
+            r.localHostname = localName.hasSuffix(".local") ? localName : "\(localName).local"
+        } else {
+            let host = ProcessInfo.processInfo.hostName
+            if !host.isEmpty {
+                r.localHostname = host.hasSuffix(".local") ? host : "\(host).local"
+            }
         }
         r.checkedAt = Date()
         return r
+    }
+
+    private static func detectIphoneUsbInterface() -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+        p.arguments = ["-listallhardwareports"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            p.waitUntilExit()
+            return out.contains("iPhone USB") || out.contains("USB 10/100/1000") || out.contains("CDC NCM")
+        } catch {
+            return false
+        }
     }
 
     private static func processExists(_ name: String) -> Bool {
@@ -118,17 +145,18 @@ enum OPDiPhoneNativeObserver {
         let url = otpShortcutEndpointURL(host: host, port: port)
         return """
         【iPhone 快捷指令 1：自动转发验证码（免装 App）】
-        1. 打开 iPhone「快捷指令」→「自动化」→「+」→「信息」→ 选择「信息包含：验证码」（勾选立即运行）。
+        1. 打开 iPhone「快捷指令」→「自动化」→「+」→「信息」→ 选择「信息包含：验证码」，勾选「立即运行」。
         2. 添加操作「获取 URL 内容」：
            - URL: \(url)
            - 方法: POST
-           - 标头: Authorization = Bearer \(token)
-           - 标头: Content-Type = application/json
-           - 请求体 (JSON): { "text": [快捷指令输入], "sender": "iPhone" }
+           - 标头 1: Authorization = Bearer \(token)
+           - 标头 2: Content-Type = application/json
+           - 请求体选择「JSON」，新增 2 个文本字段：
+             • text = [快捷指令输入]（点选“信息内容”）
+             • sender = iPhone
 
-        【iPhone 快捷指令 2：蓝牙连平板自动开热点】
-        1.「自动化」→「蓝牙」→ 选择 OPPO Pad Mini（连接时立即运行）→ 添加「设定个人热点：开启」。
-        2. 另建一条断开时「设定个人热点：关闭」（或直接用 USB-C 线直连）。
+        【iPhone 热点共享（异账号兜底）】
+        • 推荐在 iPhone 控制中心/锁屏快捷指令一键开启「个人热点」（或直接用 USB-C 线连接平板），平板连接热点后即可自动经 Bonjour (\(host)) 接收验证码。
         """
     }
 

@@ -5,6 +5,7 @@ import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.BindException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -17,14 +18,18 @@ import javax.net.SocketFactory
 /**
  * Lightweight zero-dependency SOCKS5 (RFC 1928) + HTTP CONNECT proxy forwarder
  * for Mode A-1 (rootless WifiManager.startLocalOnlyHotspot, docs/38 PL2.3).
- * Accepts an optional upstream SocketFactory (e.g. cellularNetwork.socketFactory)
- * so all forwarded connections egress over 4G/5G while the hotspot serves the Pad.
+ *
+ * Accepts BOTH an upstream SocketFactory AND a DNS resolver (e.g. cellularNetwork::getByName)
+ * so both DNS lookup and TCP egress bind cleanly to 4G/5G cellular rather than looping back
+ * to the local hotspot Wi-Fi interface.
  */
 class LocalProxyServer(
     private val socksPort: Int = 10808,
     private val httpPort: Int = 10809,
     private val bindAddress: InetAddress? = null,
-    private val upstreamSocketFactory: SocketFactory = SocketFactory.getDefault()
+    private val upstreamSocketFactory: SocketFactory = SocketFactory.getDefault(),
+    private val dnsResolver: (String) -> InetAddress = { InetAddress.getByName(it) },
+    private val onActivity: (() -> Unit)? = null
 ) {
     private val running = AtomicBoolean(false)
     private var socksServer: ServerSocket? = null
@@ -34,13 +39,27 @@ class LocalProxyServer(
     val actualSocksPort: Int get() = socksServer?.localPort ?: socksPort
     val actualHttpPort: Int get() = httpServer?.localPort ?: httpPort
 
+    private fun openServerSocket(preferredPort: Int): ServerSocket {
+        return try {
+            ServerSocket(preferredPort, 64, bindAddress)
+        } catch (_: BindException) {
+            if (preferredPort == 0) throw BindException("ephemeral bind failed")
+            ServerSocket(0, 64, bindAddress)
+        }
+    }
+
     fun start() {
         if (!running.compareAndSet(false, true)) return
         val exec = Executors.newCachedThreadPool()
         pool = exec
 
-        socksServer = ServerSocket(socksPort, 64, bindAddress)
-        httpServer = ServerSocket(httpPort, 64, bindAddress)
+        try {
+            socksServer = openServerSocket(socksPort)
+            httpServer = openServerSocket(httpPort)
+        } catch (e: Exception) {
+            stop()
+            throw e
+        }
 
         exec.execute { acceptLoop(socksServer!!, isSocks = true) }
         exec.execute { acceptLoop(httpServer!!, isSocks = false) }
@@ -67,7 +86,7 @@ class LocalProxyServer(
                 client.use { c ->
                     try {
                         c.tcpNoDelay = true
-                        c.soTimeout = 30_000
+                        c.soTimeout = 300_000 // 5 min idle timeout for SSH/WebSocket/long-poll
                         if (isSocks) handleSocks5(c) else handleHttp(c)
                     } catch (_: Exception) {
                     }
@@ -130,7 +149,7 @@ class LocalProxyServer(
         out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
         out.flush()
         upstream.use { up ->
-            relayBidirectional(inp, out, up.getInputStream(), up.getOutputStream())
+            relayBidirectional(client, inp, out, up)
         }
     }
 
@@ -151,9 +170,7 @@ class LocalProxyServer(
         val target = parts[1]
 
         if (method == "CONNECT") {
-            val hostPort = target.split(":")
-            val host = hostPort[0]
-            val port = hostPort.getOrNull(1)?.toIntOrNull() ?: 443
+            val (host, port) = parseHostPort(target, defaultPort = 443) ?: return
             val upstream = try {
                 connectUpstream(host, port)
             } catch (_: Exception) {
@@ -164,7 +181,7 @@ class LocalProxyServer(
             out.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
             out.flush()
             upstream.use { up ->
-                relayBidirectional(inp, out, up.getInputStream(), up.getOutputStream())
+                relayBidirectional(client, inp, out, up)
             }
         } else {
             // Plain HTTP proxy request: http://host[:port]/path
@@ -178,37 +195,46 @@ class LocalProxyServer(
                 val sb = StringBuilder()
                 sb.append("$method $path ${parts[2]}\r\n")
                 for (h in headers) {
-                    if (!h.lowercase().startsWith("proxy-")) {
+                    val lower = h.lowercase()
+                    if (!lower.startsWith("proxy-") && !lower.startsWith("connection:")) {
                         sb.append("$h\r\n")
                     }
                 }
-                sb.append("\r\n")
+                sb.append("Connection: close\r\n\r\n")
                 upOut.write(sb.toString().toByteArray(Charsets.UTF_8))
                 upOut.flush()
-                relayBidirectional(inp, out, up.getInputStream(), upOut)
+                relayBidirectional(client, inp, out, up)
             }
         }
     }
 
     private fun connectUpstream(host: String, port: Int): Socket {
+        // Resolve DNS strictly via injected cellular dnsResolver instead of process-default network!
+        val resolved = dnsResolver(host)
         val sock = upstreamSocketFactory.createSocket()
         sock.tcpNoDelay = true
-        sock.connect(InetSocketAddress(host, port), 8_000)
+        sock.soTimeout = 300_000
+        sock.connect(InetSocketAddress(resolved, port), 8_000)
         return sock
     }
 
-    private fun relayBidirectional(cIn: InputStream, cOut: OutputStream, uIn: InputStream, uOut: OutputStream) {
+    private fun relayBidirectional(client: Socket, cIn: InputStream, cOut: OutputStream, upstream: Socket) {
+        val uIn = upstream.getInputStream()
+        val uOut = upstream.getOutputStream()
         val t = pool?.submit {
             try {
                 copyStream(uIn, cOut)
             } catch (_: Exception) {
+            } finally {
+                try { client.shutdownOutput() } catch (_: Exception) {}
             }
         }
         try {
             copyStream(cIn, uOut)
         } catch (_: Exception) {
         } finally {
-            t?.cancel(true)
+            try { upstream.shutdownOutput() } catch (_: Exception) {}
+            try { t?.get() } catch (_: Exception) {}
         }
     }
 
@@ -219,6 +245,7 @@ class LocalProxyServer(
             if (n <= 0) break
             dst.write(buf, 0, n)
             dst.flush()
+            onActivity?.invoke()
         }
     }
 
@@ -234,5 +261,29 @@ class LocalProxyServer(
             sb.append(b.toChar())
         }
         return sb.toString()
+    }
+
+    companion object {
+        /** Bracket-aware host:port parser supporting IPv4, domains, and IPv6 literals ([::1]:443). */
+        fun parseHostPort(target: String, defaultPort: Int = 443): Pair<String, Int>? {
+            val s = target.trim()
+            if (s.isEmpty()) return null
+            if (s.startsWith("[")) {
+                val close = s.indexOf(']')
+                if (close <= 1) return null
+                val host = s.substring(1, close)
+                val rest = s.substring(close + 1)
+                val port = if (rest.startsWith(":")) rest.substring(1).toIntOrNull() ?: return null else defaultPort
+                return if (port in 1..65535) Pair(host, port) else null
+            }
+            val colon = s.lastIndexOf(':')
+            return if (colon > 0 && s.indexOf(':') == colon) {
+                val host = s.substring(0, colon)
+                val port = s.substring(colon + 1).toIntOrNull() ?: return null
+                if (host.isNotEmpty() && port in 1..65535) Pair(host, port) else null
+            } else {
+                Pair(s, defaultPort)
+            }
+        }
     }
 }

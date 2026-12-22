@@ -8,6 +8,7 @@ import Combine
 import CoreBluetooth
 import CryptoKit
 import Foundation
+import Network
 
 @available(macOS 26.0, *)
 @MainActor
@@ -82,6 +83,10 @@ final class OPDPhoneLinkStore: ObservableObject {
     private var otpDedup = OPDOtpDeduplicator(suggestionTTL: OPDLinkConstants.defaultOtpSuggestionTTL)
     private var notifBuffer = OPDNotificationRingBuffer(capacity: OPDLinkConstants.maxNotificationRingCount)
     private var otpExpireTimer: Timer?
+    private var netStartTimeoutTimer: Timer?
+    private var netIdleTimer: Timer?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathSatisfied: Bool = true
     private var sleepObserver: NSObjectProtocol?
     private var activePairingPrivKey: Curve25519.KeyAgreement.PrivateKey?
     private var activePairingSalt: Data?
@@ -180,6 +185,7 @@ final class OPDPhoneLinkStore: ObservableObject {
                 self?.handleSystemWillSleep()
             }
         }
+        startPathMonitor()
         refreshDaemonStatusAsync()
     }
 
@@ -188,8 +194,14 @@ final class OPDPhoneLinkStore: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             sleepObserver = nil
         }
+        pathMonitor?.cancel()
+        pathMonitor = nil
         otpExpireTimer?.invalidate()
         otpExpireTimer = nil
+        netStartTimeoutTimer?.invalidate()
+        netStartTimeoutTimer = nil
+        netIdleTimer?.invalidate()
+        netIdleTimer = nil
         if isPhoneNetworkActive {
             _ = daemonClient.utunStop()
             _ = daemonClient.proxyClear()
@@ -199,6 +211,33 @@ final class OPDPhoneLinkStore: ObservableObject {
         bleClient.disconnect()
         localServer.stop()
         hudController.hide()
+    }
+
+    private func startPathMonitor() {
+        guard pathMonitor == nil else { return }
+        let mon = NWPathMonitor()
+        mon.pathUpdateHandler = { [weak self] path in
+            let satisfied = (path.status == .satisfied)
+            let usesWifi = path.usesInterfaceType(.wifi)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasSatisfied = self.lastPathSatisfied
+                self.lastPathSatisfied = satisfied
+                // Auto-tether when Wi-Fi goes offline and active paired phone opted in.
+                if wasSatisfied && !satisfied,
+                   self.stateMachine.state == .bleIdle,
+                   let dev = self.activeDevice,
+                   dev.autoTetherOnOffline,
+                   self.bleConnectedDeviceId == dev.id {
+                    self.togglePhoneNetwork(enable: true)
+                } else if satisfied && usesWifi && self.stateMachine.state == .netActive {
+                    // Refresh daemon status so Watchdog Wi-Fi drift changes reflect immediately.
+                    self.refreshDaemonStatusAsync()
+                }
+            }
+        }
+        mon.start(queue: DispatchQueue.global(qos: .utility))
+        pathMonitor = mon
     }
 
     func refreshAllOnDemand() {
@@ -220,6 +259,10 @@ final class OPDPhoneLinkStore: ObservableObject {
                 guard let self else { return }
                 if let st = resp.status {
                     self.daemonStatus = st
+                    // Reconcile if opd-linkd watchdog tore down proxy/utun due to Wi-Fi switch.
+                    if self.stateMachine.state == .netActive && !st.proxyActive && !st.utunActive && st.activeHotspotSSID == nil {
+                        self.handleKnownWifiRestored()
+                    }
                 } else {
                     self.daemonStatus = OPDLinkDaemonStatus(daemonRunning: false)
                 }
@@ -256,16 +299,32 @@ final class OPDPhoneLinkStore: ObservableObject {
                 try proc.run()
                 proc.waitUntilExit()
                 if proc.terminationStatus == 0 {
-                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    // Poll status up to 2.5s until socket responds cleanly.
+                    var readyStatus: OPDLinkDaemonStatus? = nil
+                    for _ in 0..<10 {
+                        let resp = self.daemonClient.fetchStatus()
+                        if resp.ok, let st = resp.status {
+                            readyStatus = st
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                    }
+                    let finalReadyStatus = readyStatus
                     await MainActor.run {
                         self.isInstallingDaemon = false
-                        self.refreshDaemonStatusAsync()
-                        self.hudController.showStatus(
-                            icon: "shield.checkered",
-                            title: "opd-linkd 已就绪",
-                            subtitle: "断网 1 秒自动清理代理 Watchdog 已启动",
-                            accent: "green"
-                        )
+                        if let st = finalReadyStatus {
+                            self.daemonStatus = st
+                            self.hudController.showStatus(
+                                icon: "shield.checkered",
+                                title: "opd-linkd 已就绪",
+                                subtitle: "断网 1 秒自动清理代理 Watchdog 已启动",
+                                accent: "green"
+                            )
+                        } else {
+                            self.refreshDaemonStatusAsync()
+                            self.lastError = "opd-linkd 已安装但暂未响应，请稍候点击刷新"
+                        }
+                        self.onPhoneNetStateChanged?()
                     }
                 } else {
                     let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
@@ -309,7 +368,12 @@ final class OPDPhoneLinkStore: ObservableObject {
 
     func confirmPendingPairing() {
         guard let req = pendingPairRequest else { return }
-        try? keychain.saveSecret(req.masterKeyData, account: "master:\(req.id)")
+        do {
+            try keychain.saveSecret(req.masterKeyData, account: "master:\(req.id)")
+        } catch {
+            lastError = "保存密钥至钥匙串失败（请确认登录钥匙串已解锁）：\(error.localizedDescription)"
+            return
+        }
         let dev = OPDPairedPhoneDevice(
             id: req.id,
             name: req.name,
@@ -322,7 +386,8 @@ final class OPDPhoneLinkStore: ObservableObject {
         persistPairedDevices()
         activeDeviceId = dev.id
         pendingPairRequest = nil
-        localServer.setActivePairingSession(privateKey: nil, salt: nil)
+        // Immediately rotate pairing QR so the old single-use salt cannot be reused or hit 403.
+        regeneratePairingQR()
         hudController.showStatus(
             icon: "checkmark.shield.fill",
             title: "已配对 \(dev.name)",
@@ -333,6 +398,13 @@ final class OPDPhoneLinkStore: ObservableObject {
 
     func rejectPendingPairing() {
         pendingPairRequest = nil
+    }
+
+    func updateDeviceSettings(id: String, modify: (inout OPDPairedPhoneDevice) -> Void) {
+        guard let idx = pairedDevices.firstIndex(where: { $0.id == id }) else { return }
+        modify(&pairedDevices[idx])
+        persistPairedDevices()
+        onPhoneNetStateChanged?()
     }
 
     func removePairedDevice(id: String) {
@@ -364,29 +436,47 @@ final class OPDPhoneLinkStore: ObservableObject {
         if enable {
             guard let dev = activeDevice else {
                 lastError = "请先配对 Android 手机，或使用 iPhone 原生 Instant Hotspot"
+                onPhoneNetStateChanged?()
+                return
+            }
+            if !daemonStatus.daemonRunning {
+                lastError = "请先在「手机互联」顶栏点击「安装并启动」启用 opd-linkd 守护进程"
+                onPhoneNetStateChanged?()
                 return
             }
             if stateMachine.state == .disconnected {
-                // Allow direct trigger if connected over LAN/BLE or retry BLE first
-                if bleConnectedDeviceId == dev.id {
+                if bleConnectedDeviceId == dev.id && bleClient.isReadyForControl {
                     _ = stateMachine.handle(.bleConnected)
                 } else {
                     bleClient.triggerReconnectNow()
-                    lastError = "正在唤醒与 \(dev.name) 的 BLE 通道，请稍候重试"
+                    lastError = "正在唤醒与 \(dev.name) 的 BLE 加密通道，请稍候重试"
+                    onPhoneNetStateChanged?()
                     return
                 }
             }
+            guard bleClient.isReadyForControl else {
+                bleClient.triggerReconnectNow()
+                lastError = "与 \(dev.name) 的 BLE 加密握手尚未完成，请稍候重试"
+                onPhoneNetStateChanged?()
+                return
+            }
+            lastError = nil
             let prefer = dev.preferNativeL3 ? "auto" : "local_proxy"
             let actions = stateMachine.handle(.requestStartNet(prefer: prefer))
             sessionState = stateMachine.state
+            armNetStartTimeout()
             execute(actions: actions, for: dev)
         } else {
+            netStartTimeoutTimer?.invalidate()
+            netStartTimeoutTimer = nil
+            netIdleTimer?.invalidate()
+            netIdleTimer = nil
             let actions = stateMachine.handle(.requestStopNet(reason))
             sessionState = stateMachine.state
             if actions.isEmpty {
-                // Even if state machine was idle, ensure daemon cleans up any stale proxy/utun
+                // Ensure daemon cleans up any stale proxy/utun without corrupting disconnected state.
                 execute(actions: [.clearDaemonNetworkAndRestoreWifi], for: activeDevice)
-                sessionState = .bleIdle
+                sessionState = stateMachine.state
             } else {
                 execute(actions: actions, for: activeDevice)
             }
@@ -395,6 +485,10 @@ final class OPDPhoneLinkStore: ObservableObject {
     }
 
     func handleSystemWillSleep() {
+        netStartTimeoutTimer?.invalidate()
+        netStartTimeoutTimer = nil
+        netIdleTimer?.invalidate()
+        netIdleTimer = nil
         let actions = stateMachine.handle(.systemWillSleep)
         sessionState = stateMachine.state
         if !actions.isEmpty {
@@ -406,39 +500,100 @@ final class OPDPhoneLinkStore: ObservableObject {
 
     func handleKnownWifiRestored() {
         guard stateMachine.state == .netActive else { return }
+        netIdleTimer?.invalidate()
+        netIdleTimer = nil
         let actions = stateMachine.handle(.knownWifiRestored)
         sessionState = stateMachine.state
         execute(actions: actions, for: activeDevice)
+    }
+
+    private func armNetStartTimeout() {
+        netStartTimeoutTimer?.invalidate()
+        netStartTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.stateMachine.state == .netStarting else { return }
+                let acts = self.stateMachine.handle(.netStartFailed("手机热点启动超时（15s），请确认手机亮屏或已授予位置/附近设备权限"))
+                self.sessionState = self.stateMachine.state
+                self.lastError = "手机热点启动超时（15s），请确认手机端 OPDLink 服务正在运行"
+                self.execute(actions: acts, for: self.activeDevice)
+                self.onPhoneNetStateChanged?()
+            }
+        }
+    }
+
+    private func armNetIdleTimeout() {
+        netIdleTimer?.invalidate()
+        let sec = TimeInterval(OPDLinkConstants.defaultNetIdleTimeoutSec)
+        netIdleTimer = Timer.scheduledTimer(withTimeInterval: sec, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.stateMachine.state == .netActive else { return }
+                let acts = self.stateMachine.handle(.idleTimeout)
+                self.sessionState = self.stateMachine.state
+                self.execute(actions: acts, for: self.activeDevice)
+                self.onPhoneNetStateChanged?()
+            }
+        }
+    }
+
+    nonisolated private static func waitForWifiIPv4(timeoutSec: TimeInterval = 5.0) {
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        while Date() < deadline {
+            if let ip = OPDLinkLocalServer.currentLanIPv4(), !ip.hasPrefix("169.254.") {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
     }
 
     private func execute(actions: [OPDLinkStateAction], for device: OPDPairedPhoneDevice?) {
         for act in actions {
             switch act {
             case .sendBleStartNet(let prefer, let idleSec):
-                bleClient.sendControlCommand(.startNet(prefer: prefer, idleTimeoutSec: idleSec))
+                if !bleClient.sendControlCommand(.startNet(prefer: prefer, idleTimeoutSec: idleSec)) {
+                    netStartTimeoutTimer?.invalidate()
+                    netStartTimeoutTimer = nil
+                    let rollback = stateMachine.handle(.netStartFailed("BLE 通道发送失败"))
+                    sessionState = stateMachine.state
+                    lastError = "BLE 通道未就绪，无法发送开启热点指令"
+                    execute(actions: rollback, for: device)
+                }
             case .applyDaemonNetwork(let cfg):
                 let wantUtun = device?.allowUtunTunnel ?? false
                 let client = daemonClient
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     let joinResp = client.wifiJoin(ssid: cfg.ssid, psk: cfg.psk)
                     var finalResp = joinResp
-                    if joinResp.ok && cfg.mode == .localProxy {
-                        if wantUtun {
-                            finalResp = client.utunStart(socksAddr: "\(cfg.gw):\(cfg.socksPort)", gw: cfg.gw)
-                        } else {
-                            finalResp = client.proxyApply(
-                                httpHost: cfg.gw,
-                                httpPort: cfg.httpPort,
-                                socksHost: cfg.gw,
-                                socksPort: cfg.socksPort
-                            )
+                    if joinResp.ok {
+                        // Wait briefly for DHCP lease on en0 before installing proxy or utun routes.
+                        Self.waitForWifiIPv4(timeoutSec: 5.0)
+                        if cfg.mode == .localProxy {
+                            if wantUtun {
+                                finalResp = client.utunStart(socksAddr: "\(cfg.gw):\(cfg.socksPort)", gw: cfg.gw)
+                            } else {
+                                finalResp = client.proxyApply(
+                                    httpHost: cfg.gw,
+                                    httpPort: cfg.httpPort,
+                                    socksHost: cfg.gw,
+                                    socksPort: cfg.socksPort
+                                )
+                            }
                         }
+                    }
+                    if !finalResp.ok {
+                        // Roll back partial Wi-Fi / proxy / utun changes immediately on failure.
+                        _ = client.utunStop()
+                        _ = client.proxyClear()
+                        _ = client.wifiRestore()
                     }
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
+                        self.netStartTimeoutTimer?.invalidate()
+                        self.netStartTimeoutTimer = nil
                         if let st = finalResp.status { self.daemonStatus = st }
                         if finalResp.ok {
                             self.lastError = nil
+                            self.sessionState = self.stateMachine.state
+                            self.armNetIdleTimeout()
                             let modeLabel = cfg.mode == .nativeL3 ? "原生 L3 热点" : (wantUtun ? "透明隧道" : "本地安全代理")
                             self.hudController.showStatus(
                                 icon: "antenna.radiowaves.left.and.right",
@@ -447,7 +602,13 @@ final class OPDPhoneLinkStore: ObservableObject {
                                 accent: "green"
                             )
                         } else {
-                            self.lastError = finalResp.detail ?? finalResp.error ?? "opd-linkd 网络切换失败"
+                            // Transition out of .netActive and tell phone to stop its hotspot too.
+                            let errText = finalResp.detail ?? finalResp.error ?? "opd-linkd 网络切换失败"
+                            self.lastError = errText
+                            _ = self.bleClient.sendControlCommand(.stopNet(reason: .user))
+                            _ = self.stateMachine.handle(.requestStopNet(.user))
+                            _ = self.stateMachine.handle(.netStopped)
+                            self.sessionState = self.stateMachine.state
                         }
                         self.onPhoneNetStateChanged?()
                     }
@@ -461,14 +622,17 @@ final class OPDPhoneLinkStore: ObservableObject {
                     _ = client.proxyClear()
                     let resp = client.wifiRestore()
                     DispatchQueue.main.async { [weak self] in
-                        if let st = resp.status { self?.daemonStatus = st }
-                        self?.onPhoneNetStateChanged?()
+                        guard let self else { return }
+                        if let st = resp.status { self.daemonStatus = st }
+                        if self.stateMachine.state == .netStopping {
+                            _ = self.stateMachine.handle(.netStopped)
+                            self.sessionState = self.stateMachine.state
+                        }
+                        self.onPhoneNetStateChanged?()
                     }
                 }
             case .sendBleStopNet(let reason):
-                bleClient.sendControlCommand(.stopNet(reason: reason))
-                _ = stateMachine.handle(.netStopped)
-                sessionState = stateMachine.state
+                _ = bleClient.sendControlCommand(.stopNet(reason: reason))
             case .closeLocalTls:
                 break
             }
@@ -483,14 +647,17 @@ final class OPDPhoneLinkStore: ObservableObject {
         onActiveOtpSuggestionChanged?(activeOtp)
         scheduleOtpExpiryTimer()
 
-        if autoCopyOtp && !(redactWhenLocked && isScreenLocked) {
+        let shouldRedact = redactWhenLocked && isScreenLocked
+        let didAutoCopy = autoCopyOtp && !shouldRedact
+        if didAutoCopy {
             OPDClipboardSafetyGuard.shared.copyTemporarily(
                 msg.code,
-                clearAfter: TimeInterval(clipboardClearSec)
+                clearAfter: TimeInterval(clipboardClearSec),
+                concealed: true
             )
         }
         if showNotificationHUD {
-            hudController.showOtp(msg, autoCopied: autoCopyOtp, clearSec: clipboardClearSec)
+            hudController.showOtp(msg, autoCopied: didAutoCopy, clearSec: clipboardClearSec, redacted: shouldRedact)
         }
 
         // Also record in the in-memory ring buffer (never persisted to disk)
@@ -501,7 +668,7 @@ final class OPDPhoneLinkStore: ObservableObject {
             title: msg.sender.isEmpty ? "手机验证码" : msg.sender,
             body: msg.preview.isEmpty ? "验证码：\(msg.code)" : msg.preview,
             ts: msg.ts,
-            sensitive: false,
+            sensitive: shouldRedact,
             has_otp: true,
             extractedCode: msg.code,
             deviceId: deviceId
@@ -546,7 +713,7 @@ final class OPDPhoneLinkStore: ObservableObject {
         let targetId = removed?.deviceId ?? activeDeviceId
         if let devId = targetId, let data = try? JSONEncoder().encode(env) {
             if !localServer.sendEncryptedFrame(toDeviceId: devId, msgType: .notifDismiss, plaintext: data) {
-                bleClient.sendControlCommand(env)
+                _ = bleClient.sendControlCommand(env)
             }
         }
     }
@@ -564,23 +731,24 @@ final class OPDPhoneLinkStore: ObservableObject {
         otpExpireTimer = nil
     }
 
-    func pushCurrentClipboardToActivePhone() {
+    @discardableResult
+    func pushCurrentClipboardToActivePhone() -> Bool {
         guard let dev = activeDevice, dev.allowClipboardSync,
               let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
-            return
+            return false
         }
         let hash = OPDLinkCrypto.sha256HexPrefix(text)
-        if hash == lastReceivedClipboardHash { return }
+        if hash == lastReceivedClipboardHash { return false }
         let clip = OPDClipboardSyncPayload(
             text: String(text.prefix(4096)),
             originDeviceId: padIdHex,
             sha256Prefix: hash
         )
-        if let data = try? JSONEncoder().encode(clip) {
-            if !localServer.sendEncryptedFrame(toDeviceId: dev.id, msgType: .clipboard, plaintext: data) {
-                bleClient.sendClipboard(clip)
-            }
+        guard let data = try? JSONEncoder().encode(clip) else { return false }
+        if localServer.sendEncryptedFrame(toDeviceId: dev.id, msgType: .clipboard, plaintext: data) {
+            return true
         }
+        return bleClient.sendClipboard(clip)
     }
 
     func simulateSampleOtp(code: String = "482910", sender: String = "中国移动") {
@@ -615,7 +783,7 @@ final class OPDPhoneLinkStore: ObservableObject {
         }
         hudController.onCopyOtp = { [weak self] code in
             let sec = self?.clipboardClearSec ?? Int(OPDLinkConstants.defaultClipboardClearSeconds)
-            OPDClipboardSafetyGuard.shared.copyTemporarily(code, clearAfter: TimeInterval(sec))
+            OPDClipboardSafetyGuard.shared.copyTemporarily(code, clearAfter: TimeInterval(sec), concealed: true)
         }
         hudController.onDismissNotif = { [weak self] key in
             if let k = key {
@@ -668,12 +836,15 @@ final class OPDPhoneLinkStore: ObservableObject {
             guard let self else { return }
             if let cfg = OPDNetReadyConfig.from(envelope: env) {
                 let acts = self.stateMachine.handle(.netReady(cfg))
-                self.sessionState = self.stateMachine.state
+                // Keep UI showing .netStarting until opd-linkd finishes wifi_join + proxy/utun!
+                self.sessionState = .netStarting
                 self.execute(actions: acts, for: self.activeDevice)
             } else if env.cmd == "RSP_OK" {
                 _ = self.stateMachine.handle(.netStopped)
                 self.sessionState = self.stateMachine.state
             } else if let err = env.error {
+                self.netStartTimeoutTimer?.invalidate()
+                self.netStartTimeoutTimer = nil
                 let acts = self.stateMachine.handle(.netStartFailed(err))
                 self.sessionState = self.stateMachine.state
                 self.lastError = err
@@ -703,7 +874,8 @@ final class OPDPhoneLinkStore: ObservableObject {
         }
         if clip.originDeviceId == padIdHex { return }
         lastReceivedClipboardHash = clip.sha256Prefix
-        OPDClipboardSafetyGuard.shared.copyTemporarily(clip.text, clearAfter: TimeInterval(max(clipboardClearSec, 60)))
+        // Normal user-synced phone clipboard stays in pasteboard (not wiped like temporary OTPs).
+        OPDClipboardSafetyGuard.shared.copyPermanent(clip.text)
         if showNotificationHUD {
             hudController.showStatus(
                 icon: "doc.on.clipboard.fill",

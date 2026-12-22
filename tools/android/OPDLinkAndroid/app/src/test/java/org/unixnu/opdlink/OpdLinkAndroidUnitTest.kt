@@ -121,6 +121,94 @@ class OpdLinkAndroidUnitTest {
 
         assertNull(OpdOtpExtractor.extract("【招商银行】您尾号4829的银行卡消费人民币1280.00元，余额9500元。"))
         assertNull(OpdOtpExtractor.extract("【顺丰速运】您的快递运单号 88392019 已派送，电话 13812345678。"))
+        // Parity checks with Swift OPDOtpExtractor: YYYYMMDD date, HH:MM time, 扣款/分钟 exclusions
+        assertNull(OpdOtpExtractor.extract("您的验证码有效期截至 20261221，请于 14:30 前处理扣款 1999 元。"))
+        val m3 = OpdOtpExtractor.extract("【支付宝】20261221 14:30 登录校验码：519204，5分钟内有效，请勿泄露。")
+        assertEquals("519204", m3?.code)
+    }
+
+    @Test
+    fun testLocaleSafetyAndIpv6ProxyParser() {
+        val prevLocale = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale("ar", "EG"))
+            val mk = ByteArray(32) { it.toByte() }
+            val pk1 = ByteArray(32) { (it + 1).toByte() }
+            val pk2 = ByteArray(32) { (it + 2).toByte() }
+            val sas = OpdLinkCrypto.computeSasCode(mk, pk1, pk2)
+            assertTrue("SAS must use ASCII digits under Arabic locale, got $sas", sas.matches(Regex("^[0-9]{6}$")))
+            val h = OpdLinkCrypto.sha256HexPrefix("hello")
+            assertTrue("hex prefix must be ASCII hex, got $h", h.matches(Regex("^[0-9a-f]{16}$")))
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+
+        assertEquals(Pair("::1", 443), LocalProxyServer.parseHostPort("[::1]:443"))
+        assertEquals(Pair("2001:db8::1", 8443), LocalProxyServer.parseHostPort("[2001:db8::1]:8443"))
+        assertEquals(Pair("example.com", 443), LocalProxyServer.parseHostPort("example.com:443"))
+        assertEquals(Pair("example.com", 443), LocalProxyServer.parseHostPort("example.com", 443))
+        assertNull(LocalProxyServer.parseHostPort("[bad-ipv6"))
+
+        // MTU=23 default BLE fragmentation round-trip (12B payload per chunk)
+        val payload = ByteArray(95) { (it * 7 + 1).toByte() }
+        val pkts = BleFragmentCodec.encode(OpdMsgType.HELLO, 7, payload, maxPacketSize = 20)
+        assertTrue(pkts.all { it.size <= 20 })
+        val re = BleFragmentReassembler()
+        var out = re.ingest(pkts.first())
+        for (i in 1 until pkts.size) out = re.ingest(pkts[i])
+        assertNotNull(out)
+        assertArrayEquals(payload, out!!.payload)
+    }
+
+    @Test
+    fun testCustomDnsResolverAndActivityCallbackInProxy() {
+        val echoSrv = ServerSocket(0, 8, InetAddress.getLoopbackAddress())
+        val echoPort = echoSrv.localPort
+        val echoThread = thread {
+            try {
+                echoSrv.accept().use { sock ->
+                    val data = sock.getInputStream().readBytes() // tests clean half-close EOF!
+                    sock.getOutputStream().write("OK:".toByteArray() + data)
+                    sock.getOutputStream().flush()
+                }
+            } catch (_: Exception) {
+            }
+        }
+        var resolvedHost: String? = null
+        var activityCount = 0
+        val proxy = LocalProxyServer(
+            socksPort = 0,
+            httpPort = 0,
+            bindAddress = InetAddress.getLoopbackAddress(),
+            dnsResolver = { host ->
+                resolvedHost = host
+                InetAddress.getLoopbackAddress()
+            },
+            onActivity = { activityCount++ }
+        )
+        proxy.start()
+        try {
+            Socket("127.0.0.1", proxy.actualHttpPort).use { s ->
+                val out = s.getOutputStream()
+                val inp = s.getInputStream()
+                out.write("CONNECT custom.cell.test:$echoPort HTTP/1.1\r\nHost: custom.cell.test:$echoPort\r\n\r\n".toByteArray())
+                out.flush()
+                val hdrBuf = ByteArray(128)
+                val hn = inp.read(hdrBuf)
+                assertTrue(String(hdrBuf, 0, hn).contains("200 Connection Established"))
+                out.write("PING".toByteArray())
+                out.flush()
+                s.shutdownOutput() // half-close client write side, expect full upstream response!
+                val resp = inp.readBytes()
+                assertEquals("OK:PING", String(resp))
+            }
+            assertEquals("custom.cell.test", resolvedHost)
+            assertTrue("expected onActivity callback to fire", activityCount > 0)
+        } finally {
+            proxy.stop()
+            echoSrv.close()
+            echoThread.join(1000)
+        }
     }
 
     @Test

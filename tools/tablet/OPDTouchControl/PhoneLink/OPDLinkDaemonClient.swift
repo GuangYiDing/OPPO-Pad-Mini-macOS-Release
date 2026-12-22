@@ -8,7 +8,8 @@ import Foundation
 
 final class OPDLinkDaemonClient: @unchecked Sendable {
     let socketPath: String
-    private let lock = NSLock()
+    // Dedicated serial queue serializes ALL keepalive connect / heartbeat / close ops (no fd close race).
+    private let keepaliveQueue = DispatchQueue(label: "org.unixnu.opdlink.daemon.keepalive", qos: .utility)
     private var keepaliveFd: Int32 = -1
     private var heartbeatTimer: DispatchSourceTimer?
 
@@ -17,7 +18,9 @@ final class OPDLinkDaemonClient: @unchecked Sendable {
     }
 
     deinit {
-        stopKeepaliveSession()
+        let fd = keepaliveFd
+        heartbeatTimer?.cancel()
+        if fd >= 0 { Darwin.close(fd) }
     }
 
     var isSocketPresent: Bool {
@@ -41,46 +44,41 @@ final class OPDLinkDaemonClient: @unchecked Sendable {
 
     /// Opens a persistent keepalive socket to `opd-linkd` so EOF immediately triggers the 1s watchdog.
     func startKeepaliveSession() {
-        lock.lock()
-        if keepaliveFd >= 0 {
-            lock.unlock()
-            return
+        keepaliveQueue.async { [weak self] in
+            guard let self, self.keepaliveFd < 0 else { return }
+            let fd = Self.connectUnixSocket(path: self.socketPath, timeoutSec: 5)
+            guard fd >= 0 else { return }
+            self.keepaliveFd = fd
+            let timer = DispatchSource.makeTimerSource(queue: self.keepaliveQueue)
+            timer.schedule(deadline: .now() + 2.0, repeating: 5.0)
+            timer.setEventHandler { [weak self] in
+                self?.sendKeepaliveHeartbeatLocked()
+            }
+            self.heartbeatTimer = timer
+            timer.resume()
         }
-        let fd = Self.connectUnixSocket(path: socketPath, timeoutSec: 5)
-        guard fd >= 0 else {
-            lock.unlock()
-            return
-        }
-        keepaliveFd = fd
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + 2.0, repeating: 5.0)
-        timer.setEventHandler { [weak self] in
-            self?.sendKeepaliveHeartbeat()
-        }
-        heartbeatTimer = timer
-        timer.resume()
-        lock.unlock()
     }
 
     func stopKeepaliveSession() {
-        lock.lock()
+        keepaliveQueue.async { [weak self] in
+            self?.stopKeepaliveLocked()
+        }
+    }
+
+    private func stopKeepaliveLocked() {
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
         if keepaliveFd >= 0 {
             Darwin.close(keepaliveFd)
             keepaliveFd = -1
         }
-        lock.unlock()
     }
 
-    private func sendKeepaliveHeartbeat() {
-        lock.lock()
-        let fd = keepaliveFd
-        lock.unlock()
-        guard fd >= 0 else { return }
-        let resp = Self.exchange(fd: fd, request: OPDLinkDaemonRequest(cmd: "heartbeat"))
+    private func sendKeepaliveHeartbeatLocked() {
+        guard keepaliveFd >= 0 else { return }
+        let resp = Self.exchange(fd: keepaliveFd, request: OPDLinkDaemonRequest(cmd: "heartbeat"))
         if !resp.ok {
-            stopKeepaliveSession()
+            stopKeepaliveLocked()
         }
     }
 
