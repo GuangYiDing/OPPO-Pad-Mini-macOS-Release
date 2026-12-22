@@ -66,7 +66,7 @@ struct Opd2515WifiStatus {
     bool     inMission;
     bool     dpReady;
     bool     eapolDone;
-    uint8_t  akmSuite;   // 0=Open, 2=WPA2-PSK, 6=WPA2-SHA256, 8=WPA3-SAE
+    uint8_t  akmSuite;   // 0=Open, 1=WPA2-EAP/802.1X, 2=WPA2-PSK, 6=WPA2-SHA256, 8=WPA3-SAE
     uint8_t  pmfActive;  // 1 if 802.11w PMF active
     uint8_t  phyMode;    // 0=legacy, 1=11n, 2=11ac, 3=11ax(HE)
     uint8_t  bwMhz;      // 20, 40, 80, 160

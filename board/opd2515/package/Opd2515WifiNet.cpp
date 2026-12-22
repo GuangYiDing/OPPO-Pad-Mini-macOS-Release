@@ -927,12 +927,24 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
         case kOpMode:
             rc = answerValue(rq, 1u); // station
             break;
-        case kAuthType:
+        case kAuthType: {
             w[0] = 1u; w[1] = 1u;
-            w[2] = (st.state == OPD_STA_UP && st.akmSuite == 8u) ? 0x40u : (gNet.keyed ? 0x10u : 0u);
+            // eapolclient's association-state gate accepts only the Apple80211
+            // AUTH_UPPER values that denote an EAP/802.1X upper authentication
+            // suite.  WPA2-Enterprise is the 0x0080 member; returning zero for
+            // an enterprise join makes eapolclient clear its "auth supported"
+            // byte and skip Apple80211Set(CIPHER_KEY) after EAP-TLS succeeds.
+            if (st.akmSuite == 1u) {
+                w[2] = 0x0080u;
+            } else if (st.state == OPD_STA_UP && st.akmSuite == 8u) {
+                w[2] = 0x40u;
+            } else {
+                w[2] = gNet.keyed ? 0x10u : 0u;
+            }
             w[3] = 0u;
             rc = copyOutReq(rq, w, 16u);
             break;
+        }
         case kPowerSave:
             rc = answerValue(rq, gNet.powerSaveMode);
             break;
