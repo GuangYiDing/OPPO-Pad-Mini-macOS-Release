@@ -413,6 +413,7 @@ inline bool aesKeyWrap(const uint8_t kek[16], const uint8_t *plain, size_t plain
 constexpr uint8_t kRsnCipherTkip  = 2u;
 constexpr uint8_t kRsnCipherCcmp  = 4u;
 constexpr uint8_t kRsnCipherBip   = 6u; // BIP-CMAC-128 (00:0f:ac:06)
+constexpr uint8_t kRsnAkmEap      = 1u; // WPA/WPA2 802.1X/EAP (00:0f:ac:01)
 constexpr uint8_t kRsnAkmPsk      = 2u; // WPA2-PSK (HMAC-SHA1)
 constexpr uint8_t kRsnAkmPskSha256= 6u; // WPA2-PSK-SHA256 (PMF)
 constexpr uint8_t kRsnAkmSae      = 8u; // WPA3-SAE (PMF mandatory)
@@ -420,6 +421,7 @@ constexpr uint8_t kRsnAkmSae      = 8u; // WPA3-SAE (PMF mandatory)
 struct ApSecurityInfo {
     uint8_t groupCipher;
     bool    hasRsn;
+    bool    hasAkmEap;
     bool    hasAkmPsk;
     bool    hasAkmPskSha256;
     bool    hasAkmSae;
@@ -464,6 +466,7 @@ inline ApSecurityInfo parseApSecurity(const uint8_t *ies, uint32_t ieLen) {
                 uint16_t ac = rdLe16(b + p); p += 2u;
                 for (uint16_t i = 0u; i < ac && p + 4u <= elen; ++i, p += 4u) {
                     if (b[p] == 0x00u && b[p + 1u] == 0x0fu && b[p + 2u] == 0xacu) {
+                        if (b[p + 3u] == kRsnAkmEap)       info.hasAkmEap = true;
                         if (b[p + 3u] == kRsnAkmPsk)       info.hasAkmPsk = true;
                         if (b[p + 3u] == kRsnAkmPskSha256) info.hasAkmPskSha256 = true;
                         if (b[p + 3u] == kRsnAkmSae)       info.hasAkmSae = true;
@@ -525,7 +528,8 @@ inline uint8_t parseRsnGroupCipher(const uint8_t *ies, uint32_t ieLen) {
 inline uint32_t fillRsnIe(uint8_t *out, uint8_t groupCipher, uint8_t akmSuite,
                           bool pmfCap, bool pmfReq, uint16_t rsnCapOverride = 0xffffu) {
     const uint8_t grp = (groupCipher == kRsnCipherTkip) ? kRsnCipherTkip : kRsnCipherCcmp;
-    const uint8_t akm = (akmSuite == kRsnAkmSae || akmSuite == kRsnAkmPskSha256) ? akmSuite : kRsnAkmPsk;
+    const uint8_t akm = (akmSuite == kRsnAkmEap || akmSuite == kRsnAkmSae || akmSuite == kRsnAkmPskSha256)
+        ? akmSuite : kRsnAkmPsk;
     const bool usePmf = pmfCap || pmfReq || (akm == kRsnAkmSae);
     const uint16_t cap = (rsnCapOverride != 0xffffu)
         ? rsnCapOverride

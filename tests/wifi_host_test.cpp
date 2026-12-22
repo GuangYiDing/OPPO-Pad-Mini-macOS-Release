@@ -1224,6 +1224,32 @@ static void testWpa3SaePmfAndHe160() {
     assert(sec.heMacCap0 == 0x1a080001u && sec.heMacCap1 == 0x1044u);
     assert(sec.hePhyCap[0] == 0x9202600eu && sec.hePhyCap[1] == 0x10af126eu && sec.hePhyCap[2] == 0x00000c00u);
 
+    // IEEE 802.11 RSN AKM suite 00-0F-AC:1 is WPA/WPA2 802.1X/EAP. This is the
+    // authoritative AKM value used by enterprise SSIDs such as Inspire Creativity.
+    const uint8_t wpa2EnterpriseIes[] = {
+        48u, 20u, 1u, 0u, 0x00,0x0f,0xac,0x04, 1u,0u, 0x00,0x0f,0xac,0x04,
+        1u,0u, 0x00,0x0f,0xac,0x01, 0x00u,0x00u,
+    };
+    auto entSec = parseApSecurity(wpa2EnterpriseIes, sizeof(wpa2EnterpriseIes));
+    assert(entSec.hasRsn && entSec.hasAkmEap && !entSec.hasAkmPsk && !entSec.hasAkmSae);
+    uint8_t assocEnterprise[256] = {};
+    uint32_t entLen = buildAssocReqFrame(assocEnterprise, sizeof(assocEnterprise), staMac, apMac,
+                                        ssid, 12u, true, true, 5u, kRsnCipherCcmp,
+                                        false, kRsnAkmEap, false, false, false, false);
+    assert(entLen >= 80u && entLen < 224u);
+    bool foundEapAkm = false;
+    for (uint32_t o = 28u; o + 2u <= entLen; ) {
+        uint8_t tag = assocEnterprise[o], elen = assocEnterprise[o + 1u];
+        if (tag == 48u && elen >= 20u) {
+            // RSN AKM suite starts after version(2)+group(4)+pairwise count(2)+pairwise(4)+AKM count(2)
+            const uint8_t *akm = assocEnterprise + o + 2u + 14u;
+            if (akm[0] == 0x00u && akm[1] == 0x0fu && akm[2] == 0xacu && akm[3] == kRsnAkmEap)
+                foundEapAkm = true;
+        }
+        o += 2u + elen;
+    }
+    assert(foundEapAkm);
+
     uint8_t assocHe160[256] = {};
     uint32_t aLen = buildAssocReqFrame(assocHe160, sizeof(assocHe160), staMac, apMac, ssid, 12u,
                                        true, true, 5u, kRsnCipherCcmp, true, kRsnAkmSae, true, true, true, true);
