@@ -3027,6 +3027,7 @@ sources = [
     wifi_net_src,
     wifi_awdl_src,
     KITS / 'Opd2515Wifi.h',
+    KITS / 'Opd2515WifiRecoveryProto.h',
     KITS / 'Opd2515WifiProto.h',
     KITS / 'Opd2515WifiDpProto.h',
     KITS / 'Opd2515WifiDiagProto.h',

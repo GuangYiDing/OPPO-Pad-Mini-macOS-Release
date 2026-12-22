@@ -9,6 +9,7 @@
 //   - Opd2515Wpa2.h        : IEEE 802.11 Auth/Assoc + WPA2-PSK 4-way & Group Key handshake
 
 #include "Opd2515Wifi.h"
+#include "Opd2515WifiRecoveryProto.h"
 #include "Opd2515WifiProto.h"
 #include "Opd2515WifiDpProto.h"
 #include "Opd2515WifiScan.h"
@@ -31,7 +32,6 @@ extern "C" int  opd2515_wpss_smp2p_soc_wake(int wake);
 extern "C" int  opd2515_wpss_restart(void);
 extern "C" int  opd2515_wpss_is_fatal(void);
 extern "C" void opd2515_wpss_dump_crash_reason(void);
-extern "C" void opd2515_wifi_net_notify_recovered(void);
 extern "C" uint32_t opd2515_rpmh_get_done0_count(void);
 
 namespace {
@@ -2932,7 +2932,8 @@ void dpReapTxCompLocked() {
 }
 
 int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t *outSlot = nullptr) {
-    if (!gWifi.dpReady || !frame || len < 14u || len > kDpBufStride) return EINVAL;
+    if (!OpdWifiRecovery::dataReady(recovering(), gWifi.dpReady, ringFaulted())) return ENETDOWN;
+    if (!frame || len < 14u || len > kDpBufStride) return EINVAL;
     if (!forceEapol && gWifi.staState != OPD_STA_UP) return ENOBUFS;
 
     wifiEnsureLocks();
@@ -3740,6 +3741,17 @@ void wifiStopActiveScan(uint32_t waitMs) {
 }
 
 // ---- Peer REO RX Reorder Queue Setup (WMI 0x6026, hal_reo_qdesc_setup_be @ 0x423030) ----
+// Keep queue preparation and the 15-entry WMI array in separate frames.
+__attribute__((noinline))
+void wifiSendReoTids(uint32_t vdev, const uint8_t mac[6], const uint64_t iovas[15]) {
+    PeerReoQueueParam tids[15];
+    for (uint16_t t = 1; t <= 15; ++t) {
+        tids[t - 1u] = { t, iovas[t - 1u], t, 1u, 1u };
+    }
+    uint32_t len = buildWmiPeerMultiReoSetupCmd(gWifi.wmiTlvBuf, sizeof(gWifi.wmiTlvBuf), vdev, mac, tids, 15u);
+    if (len) (void)wmiSendCmd(kWmiCmdPeerMultiReoSetup, gWifi.wmiTlvBuf, len);
+}
+
 __attribute__((noinline))
 void wifiSetupPeerReoQueues() {
     // Allocate 17 non-overlapping descriptors (TID 16 + TID 0..15) from staReoPool so
@@ -3762,13 +3774,13 @@ void wifiSetupPeerReoQueues() {
     PeerReoQueueParam tid0 = { 0u, gWifi.hw.dmaIova + tid0Off, 0u, 1u, 1u };
 
     // 3. TIDs 1..15 (15 * 512 B)
-    PeerReoQueueParam tids[15];
+    uint64_t iovas[15];
     for (uint32_t t = 1u; t <= 15u; ++t) {
         const uint32_t tOff = gWifi.staReoPool.allocForTid(t);
         if (!tOff || tOff + kFreshReoStride > gWifi.hw.dmaSize) return;
         encodeReoQdescBe(reinterpret_cast<uint32_t *>(gWifi.hw.dmaVa + tOff), t, 1u, 0u);
         wifiCleanInvDcache(gWifi.hw.dmaVa + tOff, kFreshReoStride);
-        tids[t - 1u] = { t, gWifi.hw.dmaIova + tOff, static_cast<uint16_t>(t), 1u, 1u };
+        iovas[t - 1u] = gWifi.hw.dmaIova + tOff;
     }
 
     uint8_t rbuf[0x18u];
@@ -3779,8 +3791,7 @@ void wifiSetupPeerReoQueues() {
     if (len) (void)wmiSendCmd(kWmiCmdPeerMultiReoSetup, gWifi.wmiTlvBuf, len);
     len = buildWmiPeerMultiReoSetupCmd(gWifi.wmiTlvBuf, sizeof(gWifi.wmiTlvBuf), 0u, gWifi.connBssid, &tid0, 1u);
     if (len) (void)wmiSendCmd(kWmiCmdPeerMultiReoSetup, gWifi.wmiTlvBuf, len);
-    len = buildWmiPeerMultiReoSetupCmd(gWifi.wmiTlvBuf, sizeof(gWifi.wmiTlvBuf), 0u, gWifi.connBssid, tids, 15u);
-    if (len) (void)wmiSendCmd(kWmiCmdPeerMultiReoSetup, gWifi.wmiTlvBuf, len);
+    wifiSendReoTids(0u, gWifi.connBssid, iovas);
     sm8845_usbcon_printf("[wifi] WMI PEER_MULTI_REO_SETUP (0x6026) sent for TID 16 + 0..15 (slot=%u/%u, defRoute=%u)\r\n",
                          gWifi.staReoPool.cursor, gWifi.staReoPool.capacity, routeOk ? 1u : 0u);
 }
@@ -3926,10 +3937,10 @@ bool wifiAwdlSetupPeerReo(uint32_t slot, const uint8_t peerMac[6]) {
     PeerReoQueueParam tid0 = { 0u, baseIova + off, 0u, 1u, 1u };
     off += reoQdescSizeForTid(0u);
 
-    PeerReoQueueParam tids[15];
+    uint64_t iovas[15];
     for (uint32_t t = 1u; t <= 15u; ++t) {
         encodeReoQdescBe(reinterpret_cast<uint32_t *>(baseVa + off), t, 1u, 0u);
-        tids[t - 1u] = { t, baseIova + off, static_cast<uint16_t>(t), 1u, 1u };
+        iovas[t - 1u] = baseIova + off;
         off += reoQdescSizeForTid(t);
     }
     wifiCleanInvDcache(baseVa, off);
@@ -3938,8 +3949,7 @@ bool wifiAwdlSetupPeerReo(uint32_t slot, const uint8_t peerMac[6]) {
     if (len) (void)wmiSendCmd(kWmiCmdPeerMultiReoSetup, gWifi.wmiTlvBuf, len);
     len = buildWmiPeerMultiReoSetupCmd(gWifi.wmiTlvBuf, sizeof(gWifi.wmiTlvBuf), 1u, peerMac, &tid0, 1u);
     if (len) (void)wmiSendCmd(kWmiCmdPeerMultiReoSetup, gWifi.wmiTlvBuf, len);
-    len = buildWmiPeerMultiReoSetupCmd(gWifi.wmiTlvBuf, sizeof(gWifi.wmiTlvBuf), 1u, peerMac, tids, 15u);
-    if (len) (void)wmiSendCmd(kWmiCmdPeerMultiReoSetup, gWifi.wmiTlvBuf, len);
+    wifiSendReoTids(1u, peerMac, iovas);
     return true;
 }
 
@@ -5390,7 +5400,7 @@ fail_join:
 // or the firmware boot sequence, which can sleep for several seconds.
 __attribute__((noinline))
 void recoverWifi() {
-    __atomic_store_n(&gRecovering, true, __ATOMIC_RELEASE);
+    const uint32_t epoch = opd2515_wifi_net_begin_recovery();
     const int isFatal = opd2515_wpss_is_fatal();
     opd_wifi_fault_note(WF_RESET, ringFaulted(), opd2515_wifi_teardown_pending());
     sm8845_usbcon_printf("[wifi] WPSS fault: fatal=%d invalid_ring=%u; dumping SMEM and stopping data path\r\n",
@@ -5402,9 +5412,10 @@ void recoverWifi() {
     const bool scanning = gWifi.scanActive || gWifi.pendScan.pending;
     const bool joining = gWifi.pendConn.pending || gWifi.staState == OPD_STA_KEYS;
     const uint32_t gen = gWifi.pendConn.pending ? gWifi.pendConn.gen : gWifi.activeConnGen;
-    const bool wasAwdl = gWifi.awdlEnabled;
-    uint8_t savedAwdlMac[6] = {};
-    memcpy(savedAwdlMac, gWifi.awdlMac, 6u);
+    // Keep the normal configure slot writable throughout SSR so a later stop wins.
+    gWifi.pendAwdlCfg = opdWifiResumeAwdl(gWifi.awdlVdevUp, gWifi.pendAwdlCfg,
+                                         gWifi.pendAwdlCfgEn, gWifi.pendAwdlCfgMode,
+                                         gWifi.pendAwdlCfgHasMac);
     gWifi.numAps = 0u;
     gWifi.scanRefresh.cancel();
     IOLockUnlock(gWifi.lock);
@@ -5425,25 +5436,21 @@ void recoverWifi() {
         if (gWifi.cb.onScanDone) gWifi.cb.onScanDone(false);
     }
 
-    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    const bool ready = opdWifiRetry([](unsigned attempt) {
         opd2515_wifi_invalidate_mission();
         opd_wifi_fault_note(WF_RESTART, attempt + 1u);
         IOSleep(500u << attempt);
-        if (opd2515_wpss_restart() == 0 && opd2515_wifi_ensure_mission() &&
-            wifiRunWmiInitAndVdev() && gWifi.dpReady && gWifi.httVerOk &&
-            !ringFaulted() && !opd2515_wpss_is_fatal()) {
-            gWifi.autoInitDone = true;
-            break;
-        }
+        const bool mission = opd2515_wpss_restart() == 0 && opd2515_wifi_ensure_mission();
+        if (mission && wifiRunWmiInitAndVdev() &&
+            opdWifiReady(mission, gWifi.wmiReady, gWifi.httVerOk, gWifi.dpReady, gWifi.vdevCreated,
+                         ringFaulted(), opd2515_wpss_is_fatal())) return true;
         opd2515_wifi_reset_state();
-    }
+        return false;
+    });
+    gWifi.autoInitDone = ready;
     sm8845_usbcon_printf("[wifi] WPSS recovery: %s\r\n", gWifi.autoInitDone ? "ready" : "offline");
-    __atomic_store_n(&gRecovering, false, __ATOMIC_RELEASE);
+    opd2515_wifi_net_end_recovery(epoch, ready);
     opd2515_wifi_release_recovery();
-    if (gWifi.autoInitDone) {
-        if (wasAwdl) opd2515_wifi_awdl_start(savedAwdlMac);
-        opd2515_wifi_net_notify_recovered();
-    }
 }
 
 // ---- Main Wi-Fi background worker thread ----
@@ -5481,13 +5488,15 @@ void wifiWorkerLoop(void *, wait_result_t) {
     unsigned busyBatches = 0;
     uint64_t nextRecovery = 0;
     for (;;) {
-        if (!__atomic_load_n(&gWifi.ceReady, __ATOMIC_ACQUIRE)) {
+        // Failed SSR clears ceReady. Explicit retries must still reach the worker.
+        const bool retry = opd2515_wifi_net_retry_pending();
+        if (!retry && !__atomic_load_n(&gWifi.ceReady, __ATOMIC_ACQUIRE)) {
             IOSleep(50);
             continue;
         }
 
-        if (ringFaulted() || opd2515_wpss_is_fatal()) {
-            if (wifiNowMs() < nextRecovery || !opd2515_wifi_claim_recovery()) {
+        if (retry || ringFaulted() || opd2515_wpss_is_fatal()) {
+            if ((!retry && wifiNowMs() < nextRecovery) || !opd2515_wifi_claim_recovery()) {
                 IOSleep(100);
                 continue;
             }
@@ -5668,6 +5677,10 @@ void wifiPrintScanTable() {
 } // namespace
 
 // ---- Public C API ----
+extern "C" void opd2515_wifi_set_recovering(bool active) {
+    __atomic_store_n(&gRecovering, active, __ATOMIC_RELEASE);
+}
+
 extern "C" void opd2515_wifi_autostart(void) {
     wifiEnsureLocks();
     if (__atomic_exchange_n(&gWifi.workerStarted, true, __ATOMIC_ACQ_REL)) return;
@@ -5748,7 +5761,7 @@ extern "C" int opd2515_wifi_req_scan_multi(const uint8_t (*ssids)[32], const uin
     if (!gWifi.vdevCreated || recovering()) return ENETDOWN;
     wifiEnsureLocks();
     IOLockLock(gWifi.lock);
-    if (recovering() || !gWifi.vdevCreated) {
+    if (recovering() || !gWifi.vdevCreated || !gWifi.dpReady) {
         IOLockUnlock(gWifi.lock);
         return ENETDOWN;
     }
@@ -5817,11 +5830,11 @@ extern "C" void opd2515_wifi_req_abort_scan(void) {
 
 extern "C" int opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
                                            const char *pass, uint32_t passLen, bool isRawPmk) {
-    if (!gWifi.vdevCreated || recovering()) return ENETDOWN;
+    if (recovering() || !gWifi.vdevCreated || !gWifi.dpReady) return ENETDOWN;
     if (!ssid || ssidLen == 0u || ssidLen > 32u || passLen > 64u) return EINVAL;
     wifiEnsureLocks();
     IOLockLock(gWifi.lock);
-    if (recovering() || !gWifi.vdevCreated) {
+    if (recovering() || !gWifi.vdevCreated || !gWifi.dpReady) {
         IOLockUnlock(gWifi.lock);
         return ENETDOWN;
     }
@@ -6374,6 +6387,10 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         return true;
     }
     if (strcmp(subcmd, "recover") == 0) {
+        if (opd2515_wifi_net_retry_offline()) {
+            sm8845_usbcon_printf("[wifi] offline WPSS retry queued on worker thread\r\n");
+            return true;
+        }
         if (!__atomic_load_n(&gWifi.ceReady, __ATOMIC_ACQUIRE)) {
             sm8845_usbcon_printf("[wifi] recover ignored (ceReady=0)\r\n");
             return true;
@@ -6500,6 +6517,10 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
         if (subcmd[3] == ' ' && subcmd[4] >= '0' && subcmd[4] <= '3') {
             gWifi.vdevPdevId = static_cast<uint32_t>(subcmd[4] - '0');
             gWifi.vdevCreated = false;
+        }
+        if (opd2515_wifi_net_retry_offline()) {
+            sm8845_usbcon_printf("[wifi] offline WPSS retry queued on worker thread\r\n");
+            return;
         }
         if (opd2515_wifi_ensure_mission()) (void)wifiRunWmiInitAndVdev();
         return;

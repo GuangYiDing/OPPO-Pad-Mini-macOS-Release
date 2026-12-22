@@ -12,6 +12,7 @@
 
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515Wifi.h"
+#include "Opd2515WifiRecoveryProto.h"
 #include "Opd2515WifiDpProto.h"
 #include "Opd2515WifiProto.h"
 #include "Opd2515WifiScan.h"
@@ -1878,8 +1879,120 @@ static void testBssPrimaryChannelAndBleed() {
     assert(c6g233.primaryFreqMhz == 7115u && c6g233.primaryChan == 233u && !c6g233.fromIe && !c6g233.offChannelBleed);
 }
 
+static void testWifiRecovery() {
+    using Recovery = OpdWifiRecovery;
+    bool suppressed = true;
+    bool hasMac = true;
+    assert(!opdWifiResumeAwdl(false, false, 1, 1, hasMac));
+    assert(opdWifiResumeAwdl(true, false, 1, 1, hasMac) && !hasMac); // retain rotated MAC
+    assert(!opdWifiResumeAwdl(true, false, 0, 0, hasMac));
+    hasMac = true;
+    assert(opdWifiResumeAwdl(true, true, 1, 1, hasMac) && hasMac); // newer config wins
+    assert(opdWifiResumeAwdl(true, true, 0, 0, hasMac)); // pending stop remains queued
+
+    {
+        Recovery m;
+        const auto epoch = m.begin(), intent = m.intent;
+        assert(m.associateError(true) == ENETDOWN);
+        assert(m.intent == intent && !m.cancelled);
+        const bool announce = m.finish(epoch, true, true, suppressed);
+        int available = 0, changed = 0;
+        opdWifiNotify(announce, true, [&](bool up) { available += up ? 1 : -1; }, [&] { ++changed; });
+        assert(available == 1 && changed == 1 && !suppressed && m.allowOpen(true));
+        assert(!m.powerOn(true, false)); // a subsequent real OFF must not be masked
+        assert(m.associateError(true) == 0 && m.selectNetwork() != intent && !m.cancelled);
+        m.disconnect();
+        m.setPower(true); // already logically on
+        assert(!m.cancelled && m.allowOpen(true));
+    }
+    {
+        Recovery m;
+        unsigned calls = 0;
+        auto epoch = m.begin();
+        suppressed = true;
+        bool ok = opdWifiRetry([&](unsigned) { ++calls; return false; });
+        assert(calls == 2 && !m.finish(epoch, ok, true, suppressed) && m.offline());
+        assert(m.associateError(true) == ENETDOWN && !m.powerOn(true, true));
+        m.setPower(true);
+        assert(m.retryPending() && !m.offline() && !m.acceptsRequests(true));
+        assert(!m.finish(epoch, true, true, suppressed) && suppressed);
+        m.setPower(false);
+        assert(m.offline() && !m.retryPending());
+        m.setPower(true);
+        auto retry = m.begin();
+        assert(retry != epoch && !m.retryPending() && !m.acceptsRequests(true));
+        assert(m.finish(retry, true, true, suppressed) && !suppressed);
+        assert(m.powerOn(true, true) && m.associateError(true) == 0);
+    }
+    for (bool power : {false, true}) {
+        Recovery m{};
+        auto epoch = m.begin();
+        assert(m.powerOn(power, false) == power); // R05, raw OFF
+        assert(!m.allowOpen(power)); // R06
+        assert(!m.acceptsRequests(power) && !m.dataReady(m.transient(), true, false));
+        assert(!m.finish(epoch - 1, true, power, suppressed));
+        assert(m.transient());
+        assert(m.finish(epoch, true, power, suppressed) == power);
+        assert(!m.finish(epoch, true, power, suppressed));
+        assert(m.acceptsRequests(power) == power && !m.dataReady(false, true, true));
+        assert(!m.dataReady(false, false, false) && m.dataReady(false, true, false));
+        assert(m.allowOpen(power) == power);
+        const auto newer = m.begin();
+        assert(!m.finish(epoch, true, power, suppressed) && m.transient());
+        assert(!m.finish(newer, false, power, suppressed) && !m.powerOn(power, true));
+        assert(!m.acceptsRequests(power) && !m.allowOpen(power) && !m.finish(newer, true, power, suppressed));
+    }
+    for (unsigned action = 0; action < 2; ++action) {
+        Recovery m{};
+        auto epoch = m.begin();
+        if (action == 0) m.setPower(false);
+        if (action == 1) m.disconnect();
+        const bool power = action != 0;
+        assert(m.powerOn(power, false) == power);
+        assert(!m.finish(epoch, true, power, suppressed) && m.cancelled);
+        assert(!m.allowOpen(power));
+        m.setPower(true);
+        assert(!m.cancelled && m.acceptsRequests(true));
+    }
+    for (unsigned success = 1; success <= 3; ++success) {
+        Recovery m{};
+        const auto epoch = m.begin();
+        unsigned calls = 0;
+        const bool ok = opdWifiRetry([&](unsigned index) {
+            assert(index == calls && m.transient());
+            return ++calls == success;
+        });
+        assert(calls == (success == 1 ? 1u : 2u));
+        assert(m.finish(epoch, ok, true, suppressed) == (success <= 2));
+        assert(!m.powerOn(true, false) && m.powerOn(true, true) == (success <= 2));
+        std::vector<int> events;
+        opdWifiNotify(ok, ok, [&](bool up) { events.push_back(up ? 55 : -55); },
+                      [&]() { events.push_back(1); });
+        opdWifiNotify(false, true, [&](bool) { assert(false); }, []() { assert(false); });
+        assert(events.size() == 2 && events[0] == (ok ? 55 : -55) && events[1] == 1);
+    }
+    for (unsigned bits = 0; bits < 128; ++bits) {
+        assert(opdWifiReady(bits & 1, bits & 2, bits & 4, bits & 8, bits & 16,
+                            bits & 32, bits & 64) == (bits == 31));
+    }
+    Recovery m{};
+    auto old = m.scheduleCached();
+    auto epoch = m.begin();
+    assert(!m.completeCached(old));
+    assert(m.finish(epoch, true, true, suppressed));
+    auto fresh = m.scheduleCached();
+    assert(!m.completeCached(old) && m.completeCached(fresh) && !m.completeCached(fresh));
+    auto aborted = m.scheduleCached();
+    m.invalidateCached();
+    assert(!m.completeCached(aborted));
+    auto intent = m.selectNetwork();
+    m.disconnect();
+    assert(intent != m.intent && m.cancelled);
+}
+
 int main() {
     testJoinBssSelection();
+    testWifiRecovery();
     testScanCacheRefresh();
     testScanCoverage();
     testBssPrimaryChannelAndBleed();
