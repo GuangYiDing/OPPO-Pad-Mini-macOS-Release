@@ -3058,6 +3058,7 @@ sources = [
     audio_dev_src,
     KITS / 'Opd2515AudioVolume.h',
     KITS / 'Opd2515Rproc.h',
+    KITS / 'Opd2515WpssProto.h',
     geni_spi_src,
     touch_probe_src,
     touch_hid_src,

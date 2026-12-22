@@ -13,6 +13,7 @@
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiRecoveryProto.h"
+#include "Opd2515WpssProto.h"
 #include "Opd2515WifiDpProto.h"
 #include "Opd2515WifiProto.h"
 #include "Opd2515WifiScan.h"
@@ -1990,8 +1991,72 @@ static void testWifiRecovery() {
     assert(intent != m.intent && m.cancelled);
 }
 
+static void testBootAndRestartTickets() {
+    using State = OpdWpssState;
+    OpdWpssTickets q;
+    auto poll = [&](uint32_t ticket, bool up, bool fatal) {
+        return q.state(ticket, q.completed(), up, up ? 13 : 0, up ? 9 : 0, fatal);
+    };
+    // A kCmdWpss queued behind a previous crash must not fail on poll 0.
+    const auto boot = q.issue();
+    assert(poll(boot, false, true) == State::Waiting);
+    q.complete(true);
+    assert(poll(boot, true, false) == State::Ready);
+    const auto restart = q.issue();
+    assert(poll(restart, true, false) == State::Waiting);
+    q.complete(false); // runWpssBringup failed without setting kSmp2pFatal
+    assert(poll(restart, false, false) == State::Failed);
+    assert(poll(restart, true, false) == State::Failed);
+    const auto first = q.issue();
+    const auto second = q.issue();
+    q.complete(false);
+    assert(poll(first, false, false) == State::Failed);
+    assert(poll(second, false, true) == State::Waiting);
+    q.complete(true);
+    assert(poll(second, true, false) == State::Ready);
+}
+
+static void testWpssRestart() {
+    // R07. A previously healthy endpoint never proves completion of our ticket.
+    using State = OpdWpssState;
+    assert(opdWpssState(34, 34, 33, true, 13, 9, false, true) == State::Waiting);
+    assert(opdWpssState(34, 34, 33, true, 13, 9, true, true) == State::Waiting); // old crash
+    assert(opdWpssState(34, 35, 34, true, 13, 9, false, true) == State::Failed);
+    assert(opdWpssState(34, 34, 34, true, 13, 9, true, true) == State::Failed);
+    assert(opdWpssState(34, 34, 34, false, 13, 9, false, true) == State::Waiting);
+    assert(opdWpssState(34, 34, 34, true, 13, 0, false, true) == State::Waiting);
+    assert(opdWpssState(34, 34, 34, true, 0, 9, false, true) == State::Waiting);
+    assert(opdWpssState(34, 34, 34, true, 13, 9, false, true) == State::Ready);
+    assert(opdWpssState(0, 0, UINT32_MAX, true, 13, 9, false, true) == State::Waiting);
+    assert(opdWpssState(0, 0, 0, true, 13, 9, false, true) == State::Ready);
+
+    const OpdWlfwEndpoint ep{34, 13, 9};
+    assert(ep.matches(34, 13, 9));
+    assert(!ep.matches(33, 13, 9) && !ep.matches(34, 99, 9) && !ep.matches(34, 13, 10));
+    assert(opdWlfwReply(2, 32, 10, 32, 10));
+    assert(!opdWlfwReply(4, 32, 10, 32, 10));
+    assert(!opdWlfwReply(2, 33, 10, 32, 10));
+    assert(!opdWlfwReply(2, 32, 11, 32, 10));
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        unsigned ticks = 0;
+        bool healthy = true;
+        auto result = opdWlfwWait([&]() { return healthy; },
+                                  [&]() { return ticks >= 350; }, [&]() {
+            ++ticks;
+            if (scenario == 0 || scenario == 1) healthy = false;
+            if (scenario == 2) healthy = ep.matches(35, 13, 9);
+            return scenario == 1 || scenario == 3; // fatal racing a matching response
+        });
+        if (scenario < 3) assert(result == OpdWlfwResult::Aborted && ticks == 1);
+        if (scenario == 3) assert(result == OpdWlfwResult::Done && ticks == 1);
+        if (scenario == 4) assert(result == OpdWlfwResult::Timeout && ticks == 350); // busy queue
+    }
+}
+
 int main() {
     testJoinBssSelection();
+    testBootAndRestartTickets();
+    testWpssRestart();
     testWifiRecovery();
     testScanCacheRefresh();
     testScanCoverage();
@@ -2005,6 +2070,6 @@ int main() {
     testWpa3SaePmfAndHe160();
     testWifiFirstFault();
     testWifiDiagAndVrmAgg();
-    std::printf("PASS: real-source Mac host suite (CE/HTC/WMI 13 cmds + DP/HTT + REO-ADDBA + WPA2/WPA3-SAE/PMF + HE160 + Apple80211 26C5035r) 100%% GREEN!\n");
+    std::printf("PASS: real-source Mac host suite (CE/HTC/WMI 13 cmds + DP/HTT + REO-ADDBA + WPA2/WPA3-SAE/PMF + HE160 + Apple80211 26C5035r + first fault + SSR/AWDL + WPSS boot/restart/WLFW) 100%% GREEN!\n");
     return 0;
 }
