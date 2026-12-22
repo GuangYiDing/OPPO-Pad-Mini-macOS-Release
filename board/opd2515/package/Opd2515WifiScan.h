@@ -259,6 +259,23 @@ static_assert(sizeof(AssocReqLegacy) == 592 && __builtin_offsetof(AssocReqLegacy
               __builtin_offsetof(AssocReqLegacy, network.bssid) == 0x30,
               "AssocReqLegacy ABI layout");
 
+// Apple80211 SET(APPLE80211_IOC_CIPHER_KEY=3) descriptor used by macOS
+// eapolclient after WPA2-Enterprise EAP success. The 64-byte MSK starts at
+// offset 0x10; RSN PMK is the first 32 bytes. Disassembly of the macOS 27
+// eapolclient confirms a 0x94-byte Apple80211Set payload with this layout.
+struct Apple80211CipherKey {
+    uint32_t version;
+    uint32_t key_length;
+    uint32_t cipher;
+    uint16_t flags;
+    uint16_t index;
+    uint8_t  key[128];
+    uint8_t  tail[0x94u - 0x10u - 128u];
+};
+static_assert(sizeof(Apple80211CipherKey) == 0x94u, "Apple80211CipherKey ABI size");
+static_assert(__builtin_offsetof(Apple80211CipherKey, key_length) == 0x04u, "key_length offset");
+static_assert(__builtin_offsetof(Apple80211CipherKey, key) == 0x10u, "key offset");
+
 struct AssocReq27 {
     uint32_t    version;
     uint16_t    mode;

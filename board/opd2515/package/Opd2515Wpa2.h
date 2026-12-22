@@ -524,6 +524,30 @@ inline uint8_t parseRsnGroupCipher(const uint8_t *ies, uint32_t ieLen) {
     return parseApSecurity(ies, ieLen).groupCipher;
 }
 
+// EAPOL protocol versions/types are defined by IEEE 802.1X. The custom driver
+// owns only EAPOL-Key (type 3) for its software RSN handshake. In enterprise
+// mode, EAP-Packet/Start/Logoff frames must be delivered to macOS eapolclient
+// through the normal BSD/NDRV input path.
+constexpr uint8_t kEapolTypeEapPacket = 0u;
+constexpr uint8_t kEapolTypeStart     = 1u;
+constexpr uint8_t kEapolTypeLogoff    = 2u;
+constexpr uint8_t kEapolTypeKey       = 3u;
+
+inline bool isEapolFrame(const uint8_t *eth, uint32_t len) {
+    return eth && len >= 16u && eth[12] == 0x88u && eth[13] == 0x8eu;
+}
+
+inline uint8_t eapolType(const uint8_t *eth, uint32_t len) {
+    return isEapolFrame(eth, len) ? eth[15] : 0xffu;
+}
+
+inline bool isEapSupplicantFrame(const uint8_t *eth, uint32_t len) {
+    if (!isEapolFrame(eth, len)) return false;
+    const uint8_t type = eth[15];
+    return type == kEapolTypeEapPacket || type == kEapolTypeStart ||
+           type == kEapolTypeLogoff;
+}
+
 // Build RSN IE: returns 22 bytes (no PMF) or 28 bytes (PMF: RSN Cap MFPC/MFPR + PMKID cnt=0 + BIP-CMAC-128)
 inline uint32_t fillRsnIe(uint8_t *out, uint8_t groupCipher, uint8_t akmSuite,
                           bool pmfCap, bool pmfReq, uint16_t rsnCapOverride = 0xffffu) {

@@ -254,6 +254,16 @@ void cachedScanDoneCb(thread_call_param_t, thread_call_param_t arg) {
 void onConnectDone(int result) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
+    if (result == OPD_WIFI_RES_ASSOC_ACCEPTED) {
+        // Enterprise L2 association is complete. airportd/eapolclient must run
+        // EAP before the driver can post final link-up after the RSN 4-way.
+        gNet.assocResult = kAssocOk;
+        const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
+        if (pending) postAssocResult();
+        sm8845_usbcon_printf("[wifi-net] enterprise assoc accepted; waiting for EAP/MSK\r\n");
+        IOLockUnlock(gNet.ioctlLock);
+        return;
+    }
     const bool manual = __atomic_exchange_n(&gNet.manualJoinActive, false, __ATOMIC_ACQ_REL);
     const uint32_t doneGen = opd2515_wifi_get_done_join_gen();
     opd_wifi_fault_note(WF_ASSOC_DONE, doneGen, result);
@@ -856,10 +866,21 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
         case kLocale:
         case kCountryCode:
         case kAuthType:
-        case kCipherKey:
             // Configuration setters are not cancellation requests.
             rc = 0;
             break;
+        case kCipherKey: {
+            // macOS eapolclient injects the 64-byte enterprise MSK after EAP.
+            const uint32_t want = rq.req_len < sizeof(Apple80211CipherKey)
+                ? rq.req_len : static_cast<uint32_t>(sizeof(Apple80211CipherKey));
+            if (copyInReq(rq, outp->raw, want)) {
+                rc = EFAULT;
+            } else {
+                rc = opd2515_wifi_set_enterprise_msk(outp->raw, want);
+                sm8845_usbcon_printf("[wifi-net] CIPHER_KEY/MSK set len=%u rc=%d\r\n", rq.req_len, rc);
+            }
+            break;
+        }
         case kScanCacheClear:
             opd2515_wifi_forget_scan_coverage();
             gNet.scanCursor = 0u;

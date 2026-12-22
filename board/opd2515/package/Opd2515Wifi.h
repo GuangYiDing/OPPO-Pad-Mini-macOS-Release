@@ -33,6 +33,8 @@ enum Opd2515WifiResult {
     OPD_WIFI_RES_FAIL    = 1,
     OPD_WIFI_RES_TIMEOUT = 2,
     OPD_WIFI_RES_BAD_KEY = 3,
+    // L2 association accepted for enterprise; EAP/4-way completion still pending.
+    OPD_WIFI_RES_ASSOC_ACCEPTED = 4,
 };
 
 struct Opd2515WifiBss {
@@ -126,6 +128,7 @@ int  opd2515_wifi_req_connect(const uint8_t *ssid, uint8_t ssidLen, const uint8_
                               const char *pass, uint32_t passLen);
 int  opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
                                  const char *pass, uint32_t passLen, bool isRawPmk);
+int  opd2515_wifi_set_enterprise_msk(const uint8_t *descriptor, uint32_t descriptorLen);
 bool opd2515_wifi_has_pending_connect(void);
 uint32_t opd2515_wifi_get_queued_join_gen(void);
 uint32_t opd2515_wifi_get_done_join_gen(void);

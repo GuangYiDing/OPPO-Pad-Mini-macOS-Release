@@ -1250,6 +1250,19 @@ static void testWpa3SaePmfAndHe160() {
     }
     assert(foundEapAkm);
 
+    uint8_t eapStart[20] = {};
+    eapStart[12] = 0x88; eapStart[13] = 0x8e; eapStart[15] = kEapolTypeStart;
+    assert(isEapolFrame(eapStart, sizeof(eapStart)) && eapolType(eapStart, sizeof(eapStart)) == kEapolTypeStart);
+    assert(isEapSupplicantFrame(eapStart, sizeof(eapStart)));
+    uint8_t eapKey[20] = {};
+    eapKey[12] = 0x88; eapKey[13] = 0x8e; eapKey[15] = kEapolTypeKey;
+    assert(isEapolFrame(eapKey, sizeof(eapKey)) && !isEapSupplicantFrame(eapKey, sizeof(eapKey)));
+    uint8_t nonEapol[20] = {};
+    assert(!isEapolFrame(nonEapol, sizeof(nonEapol)) && eapolType(nonEapol, sizeof(nonEapol)) == 0xff);
+    static_assert(sizeof(Apple80211CipherKey) == 0x94u, "MSK descriptor ABI");
+    static_assert(__builtin_offsetof(Apple80211CipherKey, key_length) == 4u, "MSK length offset");
+    static_assert(__builtin_offsetof(Apple80211CipherKey, key) == 16u, "MSK key offset");
+
     uint8_t assocHe160[256] = {};
     uint32_t aLen = buildAssocReqFrame(assocHe160, sizeof(assocHe160), staMac, apMac, ssid, 12u,
                                        true, true, 5u, kRsnCipherCcmp, true, kRsnAkmSae, true, true, true, true);
