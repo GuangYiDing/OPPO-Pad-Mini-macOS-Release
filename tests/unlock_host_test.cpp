@@ -530,6 +530,50 @@ static void testDisplayOrientationAlignment() {
     CHECK(!parseDisplayStateJson("{\"scaleMilli\":2500}", bad) && !bad.hasSaved,
           "missing rotationDeg rejected");
 
+    // 6. DisplayAnyUserSets -> DisplaySets candidate selection (real-device regression:
+    //    trailing Configs[2] 1680x2520 Scale=1 multi-display entry must NEVER overwrite
+    //    Configs[0] 840x1260 Scale=2 single-display desktop HiDPI entry!)
+    {
+        std::vector<DisplayConfigCandidate> realDevice = {
+            // Configs[0]: active desktop single-display 2.0x HiDPI (840x1260, Scale=2)
+            {840u, 1260u, 2u, 1u, 0u},
+            // Configs[1]: external display session 2.0x HiDPI (840x1260, Scale=2, 2 displays)
+            {840u, 1260u, 2u, 2u, 1u},
+            // Configs[2]: stale virtual-display 1x unscaled native (1680x2520, Scale=1, 2 displays)
+            {1680u, 2520u, 1u, 2u, 2u},
+        };
+        CHECK(selectPreferredDisplayCandidateIndex(realDevice, 2000u) == 0,
+              "real-device vector picks Configs[0] 840x1260 Scale=2 over trailing 1680x2520 Scale=1");
+        CHECK(selectPreferredDisplayCandidateIndex(realDevice, 0u) == 0,
+              "unspecified scale still prefers MRU HiDPI single-display Configs[0]");
+
+        // If desktop uses 2.5x (672x1008 Scale=2) and DisplayAnyUserSets has 2.0x then 2.5x,
+        // exact scale match selects 2.5x!
+        std::vector<DisplayConfigCandidate> multiHiDpi = {
+            {840u, 1260u, 2u, 1u, 0u},
+            {672u, 1008u, 2u, 1u, 1u},
+            {1680u, 2520u, 1u, 2u, 2u},
+        };
+        CHECK(selectPreferredDisplayCandidateIndex(multiHiDpi, 2500u) == 1,
+              "exact targetScaleMilli=2500 picks 672x1008 Scale=2");
+        CHECK(selectPreferredDisplayCandidateIndex(multiHiDpi, 2000u) == 0,
+              "exact targetScaleMilli=2000 picks 840x1260 Scale=2");
+
+        // Intentional 1x desktop (targetScaleMilli=1000) selects 1x entry cleanly
+        CHECK(selectPreferredDisplayCandidateIndex(realDevice, 1000u) == 2,
+              "explicit 1.0x desktop picks 1680x2520 Scale=1");
+
+        // Invalid dimensions (<= 100) are skipped
+        std::vector<DisplayConfigCandidate> withBogus = {
+            {1u, 1u, 1u, 1u, 0u},
+            {840u, 1260u, 2u, 1u, 1u},
+        };
+        CHECK(selectPreferredDisplayCandidateIndex(withBogus, 2000u) == 1,
+              "bogus 1x1 candidate skipped");
+        CHECK(selectPreferredDisplayCandidateIndex({}, 2000u) == -1,
+              "empty candidate list returns -1");
+    }
+
     ++gPassed;
 }
 

@@ -463,11 +463,11 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                    (int)next.rotationLocked, (int)next.dynamicVolumeKeys, peer.pid);
         }
         bool wsChanged = false;
-        bool wsOk = syncSystemWindowServerDisplayRotation(next.rotationDeg, &wsChanged);
+        bool wsOk = syncSystemWindowServerDisplayRotation(next.rotationDeg, next.scaleMilli, &wsChanged);
         if (wsChanged || !wsOk) {
             os_log(OS_LOG_DEFAULT,
-                   "[opd-unlockd] sync_windowserver_displays rot=%u ok=%d changed=%d",
-                   next.rotationDeg, wsOk ? 1 : 0, wsChanged ? 1 : 0);
+                   "[opd-unlockd] sync_windowserver_displays rot=%u scale=%u ok=%d changed=%d",
+                   next.rotationDeg, next.scaleMilli, wsOk ? 1 : 0, wsChanged ? 1 : 0);
         }
         return buildDisplayStateJson();
     }
@@ -857,6 +857,18 @@ int main() {
     sigaction(SIGINT, &sa, nullptr);
 
     ensureBaseDir();
+    {
+        DisplayAlignState bootDst;
+        if (loadDisplayState(bootDst)) {
+            bool wsChanged = false;
+            bool wsOk = syncSystemWindowServerDisplayRotation(bootDst.rotationDeg, bootDst.scaleMilli, &wsChanged);
+            if (wsChanged || !wsOk) {
+                os_log(OS_LOG_DEFAULT,
+                       "[opd-unlockd] startup sync_windowserver_displays rot=%u scale=%u ok=%d changed=%d",
+                       bootDst.rotationDeg, bootDst.scaleMilli, wsOk ? 1 : 0, wsChanged ? 1 : 0);
+            }
+        }
+    }
     gAudioSpinGuard.start();
 
     unlink(kSockPath);
