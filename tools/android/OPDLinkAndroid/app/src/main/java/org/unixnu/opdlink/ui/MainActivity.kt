@@ -106,6 +106,21 @@ class MainActivity : Activity() {
 
         setContentView(root)
         updateStatus()
+        handleIncomingPairingIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        handleIncomingPairingIntent(intent)
+    }
+
+    private fun handleIncomingPairingIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme == "opdlink" && data.host == "pair") {
+            val uriText = data.toString()
+            uriInput.setText(uriText)
+            performPairing(uriText)
+        }
     }
 
     private fun updateStatus(extra: String? = null) {

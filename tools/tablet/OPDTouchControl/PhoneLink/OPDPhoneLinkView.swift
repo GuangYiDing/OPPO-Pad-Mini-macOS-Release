@@ -106,6 +106,14 @@ struct OPDPhoneLinkView: View {
                     )
                     .font(.caption2)
                     .foregroundStyle(linkStore.daemonStatus.daemonRunning ? .green : .orange)
+
+                    if !linkStore.daemonStatus.daemonRunning {
+                        Button(linkStore.isInstallingDaemon ? "安装中…" : "安装并启动") {
+                            linkStore.installLinkDaemon()
+                        }
+                        .controlSize(.mini)
+                        .disabled(linkStore.isInstallingDaemon)
+                    }
                 }
             }
 

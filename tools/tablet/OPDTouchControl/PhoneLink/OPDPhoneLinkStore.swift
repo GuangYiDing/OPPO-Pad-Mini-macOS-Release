@@ -50,6 +50,7 @@ final class OPDPhoneLinkStore: ObservableObject {
     @Published var pendingPairRequest: OPDPendingPairRequest? = nil
     @Published var bluetoothState: CBManagerState = .unknown
     @Published var isScreenLocked: Bool = false
+    @Published var isInstallingDaemon: Bool = false
 
     @Published var autoCopyOtp: Bool {
         didSet { UserDefaults.standard.set(autoCopyOtp, forKey: Self.autoCopyOtpKey) }
@@ -223,6 +224,61 @@ final class OPDPhoneLinkStore: ObservableObject {
                     self.daemonStatus = OPDLinkDaemonStatus(daemonRunning: false)
                 }
                 self.onPhoneNetStateChanged?()
+            }
+        }
+    }
+
+    /// One-click privileged installation of bundled `opd-linkd` + `opd-tun2socks` LaunchDaemon
+    /// (mirrors `OPDUpdateStore.upgradeDaemon()`).
+    func installLinkDaemon() {
+        guard !isInstallingDaemon else { return }
+        let appPath = Bundle.main.bundlePath
+        let binPath = (appPath as NSString).appendingPathComponent("Contents/Helpers/opd-linkd")
+        guard FileManager.default.isExecutableFile(atPath: binPath) else {
+            lastError = "未找到内置 opd-linkd 可执行文件"
+            return
+        }
+        isInstallingDaemon = true
+        lastError = nil
+        let escapedBin = binPath.replacingOccurrences(of: "'", with: "'\\''")
+        let escapedApp = appPath.replacingOccurrences(of: "'", with: "'\\''")
+        let shellCmd = "'\(escapedBin)' install-daemon --app '\(escapedApp)'"
+        let appleScript = "do shell script \"\(shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
+
+        Task.detached(priority: .userInitiated) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", appleScript]
+            let errPipe = Pipe()
+            proc.standardOutput = Pipe()
+            proc.standardError = errPipe
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                if proc.terminationStatus == 0 {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    await MainActor.run {
+                        self.isInstallingDaemon = false
+                        self.refreshDaemonStatusAsync()
+                        self.hudController.showStatus(
+                            icon: "shield.checkered",
+                            title: "opd-linkd 已就绪",
+                            subtitle: "断网 1 秒自动清理代理 Watchdog 已启动",
+                            accent: "green"
+                        )
+                    }
+                } else {
+                    let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    await MainActor.run {
+                        self.isInstallingDaemon = false
+                        self.lastError = "安装 opd-linkd 失败：\(errStr.trimmingCharacters(in: .whitespacesAndNewlines))"
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.isInstallingDaemon = false
+                    self.lastError = "无法启动提权安装：\(error.localizedDescription)"
+                }
             }
         }
     }

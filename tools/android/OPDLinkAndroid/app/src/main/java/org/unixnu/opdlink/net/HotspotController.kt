@@ -108,7 +108,7 @@ class HotspotController(private val context: Context) {
                         val cfg: SoftApConfiguration? = res.softApConfiguration
                         val ssid = cfg?.ssid ?: "OPDLinkHotspot"
                         val psk = cfg?.passphrase ?: ""
-                        val gw = detectHotspotGatewayIp() ?: "192.168.43.1"
+                        val gw = detectHotspotGatewayIp() ?: "192.168.43.1" // pr-hygiene: allow (Android SoftAP default gw)
 
                         val srv = LocalProxyServer(
                             socksPort = OpdLinkConstants.DEFAULT_SOCKS_PORT,
@@ -220,7 +220,7 @@ class HotspotController(private val context: Context) {
             val cmd = "cmd wifi start-softap $ssid wpa2 $psk -b 5"
             val p = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
             if (p.waitFor() != 0) return null
-            val gw = detectHotspotGatewayIp() ?: "192.168.43.1"
+            val gw = detectHotspotGatewayIp() ?: "192.168.43.1" // pr-hygiene: allow (Android SoftAP default gw)
             HotspotReadyInfo(
                 mode = "native_l3",
                 ssid = ssid,

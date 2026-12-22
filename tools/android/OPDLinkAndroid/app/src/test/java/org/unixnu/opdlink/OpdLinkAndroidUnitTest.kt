@@ -56,7 +56,7 @@ class OpdLinkAndroidUnitTest {
         val phonePub = X25519.publicKeyFromPrivate(phonePriv)
         val salt = OpdLinkCrypto.randomBytes(16)
 
-        val uri = "opdlink://pair?v=1&id=001122334455&pk=${base64UrlEncode(padPub)}&salt=${base64UrlEncode(salt)}&port=18615&host=192.168.1.11"
+        val uri = "opdlink://pair?v=1&id=001122334455&pk=${base64UrlEncode(padPub)}&salt=${base64UrlEncode(salt)}&port=18615&host=192.0.2.11"
         val parsed = PairingUri.parse(uri)
         assertNotNull(parsed)
         assertEquals("001122334455", parsed!!.padIdHex)

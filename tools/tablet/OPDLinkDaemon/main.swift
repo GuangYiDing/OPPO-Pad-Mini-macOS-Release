@@ -11,6 +11,7 @@ private func usage() {
 
     Commands:
       daemon [--socket <path>] [--mock-state <file>]
+      install-daemon --app <OPDTouchControl.app>
       status [--socket <path>]
       proxy-clear [--socket <path>]
       utun-stop [--socket <path>]
@@ -35,6 +36,23 @@ struct OPDLinkDaemonCLI {
         let sock = flag("--socket") ?? OPDLinkConstants.daemonSocketPath
 
         switch cmd {
+        case "install-daemon":
+            guard geteuid() == 0 else {
+                fputs("ERROR [opd-linkd]: install-daemon requires root privileges\n", stderr)
+                exit(1)
+            }
+            guard let appPath = flag("--app"), !appPath.isEmpty else {
+                fputs("ERROR [opd-linkd]: install-daemon requires --app <OPDTouchControl.app>\n", stderr)
+                exit(2)
+            }
+            do {
+                try installLaunchDaemon(fromApp: appPath)
+                print(#"{"ok":true,"cmd":"install-daemon","label":"org.unixnu.opd-linkd"}"#)
+            } catch {
+                fputs("ERROR [opd-linkd]: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+
         case "daemon":
             let mockState = flag("--mock-state") ?? ProcessInfo.processInfo.environment["OPD_LINKD_MOCK_STATE"]
             let backend: OPDLinkNetworkBackend
@@ -94,5 +112,63 @@ struct OPDLinkDaemonCLI {
             usage()
             exit(2)
         }
+    }
+
+    private static func installLaunchDaemon(fromApp appPath: String) throws {
+        let fm = FileManager.default
+        let appURL = URL(fileURLWithPath: appPath)
+        let helpersDir = appURL.appendingPathComponent("Contents/Helpers")
+        let srcDaemon = helpersDir.appendingPathComponent("opd-linkd")
+        let srcTun = helpersDir.appendingPathComponent("opd-tun2socks")
+        let srcPlist = appURL.appendingPathComponent("Contents/Library/LaunchDaemons/org.unixnu.opd-linkd.plist")
+
+        guard fm.isExecutableFile(atPath: srcDaemon.path) else {
+            throw OPDLinkDaemonError.invalidArgs("missing helper \(srcDaemon.path)")
+        }
+        guard fm.fileExists(atPath: srcPlist.path) else {
+            throw OPDLinkDaemonError.invalidArgs("missing plist \(srcPlist.path)")
+        }
+
+        let dstDir = URL(fileURLWithPath: OPDLinkConstants.daemonSupportDir)
+        try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        _ = chmod(dstDir.path, 0o755)
+        _ = chown(dstDir.path, 0, 0)
+
+        func installAtomic(src: URL, dst: URL, mode: mode_t) throws {
+            let tmp = dst.deletingLastPathComponent().appendingPathComponent(".\(dst.lastPathComponent).stage")
+            try? fm.removeItem(at: tmp)
+            try fm.copyItem(at: src, to: tmp)
+            _ = chmod(tmp.path, mode)
+            _ = chown(tmp.path, 0, 0)
+            if fm.fileExists(atPath: dst.path) {
+                try fm.removeItem(at: dst)
+            }
+            try fm.moveItem(at: tmp, to: dst)
+        }
+
+        try installAtomic(src: srcDaemon, dst: dstDir.appendingPathComponent("opd-linkd"), mode: 0o755)
+        if fm.isExecutableFile(atPath: srcTun.path) {
+            try installAtomic(src: srcTun, dst: dstDir.appendingPathComponent("opd-tun2socks"), mode: 0o755)
+        }
+        let dstPlist = URL(fileURLWithPath: "/Library/LaunchDaemons/org.unixnu.opd-linkd.plist")
+        try installAtomic(src: srcPlist, dst: dstPlist, mode: 0o644)
+
+        func runLaunchctl(_ args: [String]) -> Int32 {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            p.arguments = args
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            p.waitUntilExit()
+            return p.terminationStatus
+        }
+
+        _ = runLaunchctl(["bootout", "system/org.unixnu.opd-linkd"])
+        let rc = runLaunchctl(["bootstrap", "system", dstPlist.path])
+        if rc != 0 {
+            _ = runLaunchctl(["load", "-w", dstPlist.path])
+        }
+        _ = runLaunchctl(["kickstart", "-k", "system/org.unixnu.opd-linkd"])
     }
 }
