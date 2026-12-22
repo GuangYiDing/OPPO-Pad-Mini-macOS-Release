@@ -935,11 +935,11 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             // an enterprise join makes eapolclient clear its "auth supported"
             // byte and skip Apple80211Set(CIPHER_KEY) after EAP-TLS succeeds.
             if (st.akmSuite == 1u) {
-                w[2] = 0x0080u;
+                w[2] = kAuthUpperWpa2Enterprise;
             } else if (st.state == OPD_STA_UP && st.akmSuite == 8u) {
-                w[2] = 0x40u;
+                w[2] = kAuthUpperWpa3Sae;
             } else {
-                w[2] = gNet.keyed ? 0x10u : 0u;
+                w[2] = gNet.keyed ? kAuthUpperWpa2Psk : 0u;
             }
             w[3] = 0u;
             rc = copyOutReq(rq, w, 16u);

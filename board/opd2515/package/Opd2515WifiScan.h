@@ -103,6 +103,14 @@ inline int selectJoinBss(const Opd2515WifiBss *aps, uint32_t count, const uint8_
     return best;
 }
 
+// Apple80211 AUTH_UPPER values returned by IOC_AUTH_TYPE.  The macOS 27
+// eapolclient association gate accepts the EAP/802.1X family below; 0x0080 is
+// the observed WPA2-Enterprise member required before CIPHER_KEY/MSK delivery.
+constexpr uint32_t kAuthUpperWpa2Psk       = 0x0010u;
+constexpr uint32_t kAuthUpperWpa3Sae       = 0x0040u;
+constexpr uint32_t kAuthUpperWpa2Enterprise = 0x0080u;
+constexpr uint32_t kAuthUpperEapFamilyMask = 0x8000u | 0x4000u | 0x0800u | 0x0080u | 0x0004u | 0x0001u;
+
 // A completion alone does not say whether any BSS was refreshed. Access
 // under the Wi-Fi lock. Cached replies never begin a firmware scan.
 struct ScanCacheRefresh {

@@ -1262,6 +1262,11 @@ static void testWpa3SaePmfAndHe160() {
     static_assert(sizeof(Apple80211CipherKey) == 0x94u, "MSK descriptor ABI");
     static_assert(__builtin_offsetof(Apple80211CipherKey, key_length) == 4u, "MSK length offset");
     static_assert(__builtin_offsetof(Apple80211CipherKey, key) == 16u, "MSK key offset");
+    // Reverse-engineered from macOS 27 eapolclient's AUTH_UPPER acceptance
+    // branch; the live WPA2-Enterprise join required 0x80 to pass that gate.
+    assert(kAuthUpperWpa2Enterprise == 0x0080u);
+    assert((kAuthUpperEapFamilyMask & kAuthUpperWpa2Enterprise) != 0u);
+    assert(kAuthUpperWpa2Psk == 0x0010u && kAuthUpperWpa3Sae == 0x0040u);
 
     uint8_t assocHe160[256] = {};
     uint32_t aLen = buildAssocReqFrame(assocHe160, sizeof(assocHe160), staMac, apMac, ssid, 12u,
