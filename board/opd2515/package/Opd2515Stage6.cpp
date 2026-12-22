@@ -311,9 +311,11 @@ bool sendQmiWlfwSync(uint32_t node, uint32_t port, uint16_t txn, uint16_t msgId,
     pkt[5] = static_cast<uint8_t>(tlvLen); pkt[6] = static_cast<uint8_t>(tlvLen >> 8);
     if (tlvLen && tlvs) memcpy(pkt + 7u, tlvs, tlvLen);
 
+    opd_wifi_fault_note(WF_QMI, msgId, txn);
     int rc = opd2515_wpss_qrtr_send(node, port, kWifiClientPort, pkt, total);
     IOFreeData(pkt, total);
     if (rc != 0) {
+        opd_wifi_fault_note(WF_QMI_FAILED, msgId, txn, UINT32_MAX, rc);
         if (label) sm8845_usbcon_printf("[s6] QMI %s send failed rc=%d\r\n", label, rc);
         return false;
     }
@@ -352,6 +354,7 @@ bool sendQmiWlfwSync(uint32_t node, uint32_t port, uint16_t txn, uint16_t msgId,
             idle++;
         }
     }
+    opd_wifi_fault_note(gotResp && !res ? WF_QMI_DONE : WF_QMI_FAILED, msgId, txn, res, err);
     if (outRes) *outRes = res;
     if (outErr) *outErr = err;
     if (!gotResp && label) sm8845_usbcon_printf("[s6] QMI %s (0x%04x): TIMEOUT\r\n", label, msgId);

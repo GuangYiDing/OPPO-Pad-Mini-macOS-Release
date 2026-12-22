@@ -3029,6 +3029,7 @@ sources = [
     KITS / 'Opd2515Wifi.h',
     KITS / 'Opd2515WifiProto.h',
     KITS / 'Opd2515WifiDpProto.h',
+    KITS / 'Opd2515WifiDiagProto.h',
     KITS / 'Opd2515WifiScan.h',
     KITS / 'Opd2515Wpa2.h',
     KITS / 'Opd2515AwdlProto.h',

@@ -111,9 +111,9 @@ void opd2515_wifi_get_mac(uint8_t out[6]);
 bool opd2515_wifi_get_country(char out[3]);
 int  opd2515_wifi_bss_count(void);
 bool opd2515_wifi_bss_get(int idx, struct Opd2515WifiBss *out);
-int  opd2515_wifi_req_scan(const uint8_t *ssid, uint8_t ssidLen, const uint32_t *freqs, uint32_t numFreqs);
+int  opd2515_wifi_req_scan(const uint8_t *ssid, uint8_t ssidLen, const uint32_t *freqs, uint32_t numFreqs, uint32_t requestSeq);
 int  opd2515_wifi_req_scan_multi(const uint8_t (*ssids)[32], const uint8_t *ssidLens, uint32_t numSsids,
-                                 bool wildcard, const uint32_t *freqs, uint32_t numFreqs);
+                                 bool wildcard, const uint32_t *freqs, uint32_t numFreqs, uint32_t requestSeq);
 bool opd2515_wifi_scan_covers(const uint32_t *freqs, uint32_t count, uint64_t now);
 void opd2515_wifi_forget_scan_coverage(void);
 void opd2515_wifi_req_abort_scan(void);

@@ -119,13 +119,15 @@ void postEvent(uint32_t code, const void *payload, size_t length) {
     msg.dv[1].data_length = static_cast<uint32_t>(length);
     msg.dv[1].data_ptr = const_cast<void *>(payload);
     int rc = opd2515_kev_post(&msg);
+    if (code == kEvPowerChanged) opd_wifi_fault_note(WF_POWER_CHANGED, gNet.power, rc);
     if (rc != 0 || code == kEvDriverAvailable || code == kEvAssocDone || code == kEvPowerChanged) {
         sm8845_usbcon_printf("[wifi-net] kev_post code=%u len=%u -> %d\r\n",
                              code, static_cast<uint32_t>(length), rc);
     }
 }
 
-void postDriverAvailable(bool avail) {
+void postDriverAvailable(bool avail, bool fromOpen = false) {
+    opd_wifi_fault_note(fromOpen ? WF_AVAILABLE_OPEN : WF_AVAILABLE_READY, avail);
     memset(&gNet.availEvTmp, 0, sizeof(gNet.availEvTmp));
     // macOS 27.3 DRIVER_AVAILABLE (event 55, 248B): offset +0 must stay 0; only +8 carries available flag.
     gNet.availEvTmp.available = avail ? 1u : 0u;
@@ -244,6 +246,7 @@ void onConnectDone(int result) {
     IOLockLock(gNet.ioctlLock);
     const bool manual = __atomic_exchange_n(&gNet.manualJoinActive, false, __ATOMIC_ACQ_REL);
     const uint32_t doneGen = opd2515_wifi_get_done_join_gen();
+    opd_wifi_fault_note(WF_ASSOC_DONE, doneGen, result);
     if (!manual && gNet.expectedJoinGen != 0u && doneGen != 0u && doneGen != gNet.expectedJoinGen) {
         sm8845_usbcon_printf("[wifi-net] onConnectDone res=%d ignoring stale gen=%u (want=%u)\r\n",
                              result, doneGen, gNet.expectedJoinGen);
@@ -297,6 +300,7 @@ void onConnectDone(int result) {
 }
 
 void onLinkLost(int reason) {
+    opd_wifi_fault_note(WF_LINK_LOST, reason);
     opd2515_wifi_forget_scan_coverage();
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
@@ -432,8 +436,9 @@ int copyInReq(const Apple80211Req &rq, void *dst, size_t size) {
     return copyin(static_cast<user_addr_t>(rq.req_data), dst, n);
 }
 
-void visibleStatus(Opd2515WifiStatus &st) {
+uint32_t visibleStatus(Opd2515WifiStatus &st) {
     opd2515_wifi_get_status(&st);
+    const auto raw = st.state;
     if (gNet.power && gNet.linkSuppressed && st.state < OPD_STA_AUTH && !opd2515_wifi_teardown_pending()) {
         gNet.linkSuppressed = false;
     }
@@ -445,6 +450,7 @@ void visibleStatus(Opd2515WifiStatus &st) {
         st.freqMhz = 0u;
         st.rssiDbm = 0;
     }
+    return raw;
 }
 
 uint32_t mapAppleState(uint32_t s) {
@@ -567,11 +573,11 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
 
     // Announce DRIVER_AVAILABLE (event 55, available=1) on first request after each UserClient open
     if (__atomic_exchange_n(&gNet.announceDriver, false, __ATOMIC_ACQ_REL)) {
-        postDriverAvailable(true);
+        postDriverAvailable(true, true);
     }
 
     Opd2515WifiStatus st;
-    visibleStatus(st);
+    const uint32_t rawState = visibleStatus(st);
     const int32_t type = rq.req_type;
     const uint32_t inLen = rq.req_len;
     uint32_t *w = reinterpret_cast<uint32_t *>(outp->raw);
@@ -645,7 +651,9 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                                  type, scanType, ssidLen, nNamed, scanWildcard ? 1u : 0u, nFreqs,
                                  gNet.ioctlScanLogCnt, opd2515_wifi_bss_count());
             int bssCnt = opd2515_wifi_bss_count();
+            opd_wifi_fault_note(WF_REQUEST, gNet.ioctlScanLogCnt, scanType, nFreqs, bssCnt);
             if (scanType == kScanTypeCached && bssCnt > 0) {
+                opd_wifi_fault_note(WF_CACHE_HIT, gNet.ioctlScanLogCnt);
                 gNet.scanCursor = 0u;
                 rc = 0;
                 break;
@@ -659,6 +667,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
                     gNet.scanStartMs = 0u;
                 } else {
+                    opd_wifi_fault_note(WF_COALESCED, gNet.ioctlScanLogCnt);
                     gNet.scanCursor = 0u;
                     rc = 0;
                     break;
@@ -670,6 +679,8 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             bool recentScan = st.state == OPD_STA_UP && bssCnt > 0 && !targetedScan &&
                               opd2515_wifi_scan_covers(gNet.scanFreqsTmp, nFreqs, now);
             if (joining || freshLink || recentScan) {
+                opd_wifi_fault_note(joining ? WF_JOIN_GUARD : freshLink ? WF_FRESH_LINK_GUARD : WF_COVERAGE_HIT,
+                                    gNet.ioctlScanLogCnt);
                 if (!gNet.cachedScanCall) gNet.cachedScanCall = thread_call_allocate(cachedScanDoneCb, nullptr);
                 if (gNet.cachedScanCall) {
                     __atomic_store_n(&gNet.scanning, 1u, __ATOMIC_RELEASE);
@@ -691,11 +702,11 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             if (type == kScanReqMultiple && gNet.scanMultTmp.named > 0u) {
                 rc = opd2515_wifi_req_scan_multi(gNet.scanMultTmp.ssid, gNet.scanMultTmp.length,
                                                  gNet.scanMultTmp.named, scanWildcard,
-                                                 nFreqs ? gNet.scanFreqsTmp : nullptr, nFreqs);
+                                                 nFreqs ? gNet.scanFreqsTmp : nullptr, nFreqs, gNet.ioctlScanLogCnt);
             } else {
                 rc = opd2515_wifi_req_scan((ssid && ssidLen && ssidLen <= 32u) ? ssid : nullptr,
                                            static_cast<uint8_t>(ssidLen <= 32u ? ssidLen : 0u),
-                                           nFreqs ? gNet.scanFreqsTmp : nullptr, nFreqs);
+                                           nFreqs ? gNet.scanFreqsTmp : nullptr, nFreqs, gNet.ioctlScanLogCnt);
             }
             if (rc != 0) {
                 __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
@@ -1028,6 +1039,13 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             firstSeen = true;
         }
     }
+    // Record the value passed to copyOutReq, not the unrelated rq.req_val.
+    if (!isSet && type == kPower)
+        opd_wifi_fault_note(WF_GET_POWER, w[2], rawState, st.state, rc);
+    if (isSet && type == kPower) opd_wifi_fault_note(WF_SET_POWER, gNet.power, rc);
+    if (isSet && (type == kDisassociate || type == kDeauth))
+        opd_wifi_fault_note(WF_DISCONNECT, type, opd2515_wifi_teardown_pending(), rc);
+    if (isSet && type == kAssociate) opd_wifi_fault_note(WF_ASSOC_REQUEST, gNet.expectedJoinGen, rc);
     const bool alwaysLogSet = isSet && (type == kPower || type == kScanReq || type == kScanReqMultiple ||
                                         type == kAssociate || type == kDisassociate || type == kDeauth);
     const bool expectedUnsupported = (!isSet && rc == EOPNOTSUPP &&

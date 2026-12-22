@@ -516,20 +516,15 @@ void dumpCrashReason(const char *tag, uint16_t itemId, const QcomSmemPartition *
     for (uint32_t i = 0; i < copyLen; ++i) raw[i] = gSmemW.va[at + i];
 
     char text[129];
-    size_t out = 0;
-    uint32_t lastPrint = 0;
-    for (uint32_t i = 0; i < copyLen; ++i) {
-        if (raw[i] >= 32u && raw[i] < 127u) lastPrint = i + 1u;
-    }
-    for (uint32_t i = 0; i < lastPrint && out < sizeof(text) - 1u; ++i) {
-        const uint8_t b = raw[i];
-        if (b >= 32u && b < 127u) text[out++] = static_cast<char>(b);
-        else if (out > 0u && text[out - 1u] != ' ') text[out++] = ' ';
-    }
-    text[out] = 0;
+    const size_t out = opd_crash_text(text, sizeof(text), raw, copyLen, itemId == kWpssCrashItem);
     sm8845_usbcon_printf("[rproc] %s crash reason (item %u %s sz=%u): '%s'\r\n",
                          tag, itemId, where, sz, out ? text : "<empty>");
     uint32_t hexLen = copyLen < 64u ? copyLen : 64u;
+    if (itemId == kWpssCrashItem) {
+        for (uint32_t i = 0; i < hexLen; ++i) {
+            if (raw[i] == 0) { hexLen = i + 1u; break; }
+        }
+    }
     sm8845_usbcon_printf("[rproc] %s item %u hex(%uB):", tag, itemId, hexLen);
     for (uint32_t i = 0; i < hexLen; ++i) {
         sm8845_usbcon_printf(" %02x", raw[i]);
@@ -918,6 +913,9 @@ void serviceEdgeSmp2p(EdgeState &e) {
     }
     if (changed) {
         sm8845_usbcon_printf("[rproc] %s SMP2P slave-kernel=0x%x (chg=0x%x)\r\n", e.label, val, changed);
+        if (e.id == OPD_EDGE_WPSS) {
+            opd_wifi_fault_note((val & kSmp2pFatal) ? WF_FATAL : WF_SLAVE, val, gWpssInWlanLast);
+        }
     }
     e.slaveBits = val;
     if ((changed & val & kSmp2pFatal)) {
@@ -936,6 +934,7 @@ void serviceEdgeSmp2p(EdgeState &e) {
             const uint32_t wChg = wVal ^ gWpssInWlanLast;
             if (wChg) {
                 gWpssInWlanLast = wVal;
+                opd_wifi_fault_note(WF_WLAN, wVal, val);
                 sm8845_usbcon_printf("[rproc] wpss SMP2P in 'wlan'=0x%x (chg=0x%x)\r\n", wVal, wChg);
             }
         }
@@ -4227,6 +4226,7 @@ extern "C" void opd2515_rproc_init(void) {
     static bool sStarted = false;
     if (sStarted) return;
     sStarted = true;
+    opd_wifi_fault_init();
     gClientLock = IOLockAlloc();
     gRpmhLock = IOLockAlloc();
     gCmdLock = IOSimpleLockAlloc();

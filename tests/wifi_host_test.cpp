@@ -1386,6 +1386,83 @@ static void testWpa3SaePmfAndHe160() {
     assert(m2Tr[113u + 28u] == 244u && m2Tr[113u + 29u] == 1u && m2Tr[113u + 30u] == 0x20u);
 }
 
+static void testWifiFirstFault() {
+    const char *const labels[] = {"none", "BAR"};
+    assert(!strcmp(opd_fault_label(labels, 2, 1), "BAR"));
+    assert(!strcmp(opd_fault_label(labels, 2, 2), "unknown"));
+    assert(!strcmp(opd_fault_label(labels, 2, UINT32_MAX), "unknown"));
+    assert(opd_fault_advance(0, 0, 7) == 0 && opd_fault_advance(0, 1, 7) == 0);
+    assert(opd_fault_advance(3, 8, -1) == 3 && opd_fault_advance(3, 8, 0) == 3);
+    assert(opd_fault_advance(3, 8, 2) == 5 && opd_fault_advance(3, 8, 100) == 7);
+    assert(opd_fault_advance(UINT32_MAX - 2u, UINT32_MAX, 10) == UINT32_MAX - 1u);
+
+    // R01, SMEM 626 L2190 tail. The suffix belongs to the preceding GLINK crash.
+    const uint8_t item[] = "PCSS IU: \0 failed";
+    char text[64];
+    assert(opd_crash_text(text, sizeof(text), item, sizeof(item), true) == 9);
+    assert(!strcmp(text, "PCSS IU: "));
+    assert(opd_crash_text(text, 4, item, sizeof(item), true) == 3 && !strcmp(text, "PCS"));
+    assert(opd_crash_text(text, 1, item, sizeof(item), true) == 0 && !text[0]);
+    assert(opd_crash_text(nullptr, 0, nullptr, 0, true) == 0);
+    assert(opd_crash_text(text, sizeof(text), item + 9, 7, true) == 0);
+    const uint8_t binary[] = {1, 'a', 2, 3, 'b', 127};
+    assert(opd_crash_text(text, sizeof(text), binary, sizeof(binary), true) == 3);
+    assert(!strcmp(text, "a b"));
+
+    OpdWifiRecorder f = {};
+    auto mark = [](uint64_t ms, uint32_t a, uint32_t b = 0) {
+        return OpdFaultMark{ms, 0, 0, a, b, 0, 0, 5180, 5745, 0, 1};
+    };
+    f.note(WF_WMI_SUBMIT, mark(2, 12, 0xa001));
+    f.note(opd_scan_milestone(1, 7), mark(3, 12, 0xa001));
+    f.note(opd_scan_milestone(8, 7), mark(4, 12, 0xa001));
+    f.note(opd_scan_milestone(4, 7), mark(5, 12, 0xa001));
+    f.note(opd_scan_milestone(2, 0), mark(6, 12, 0xa001));
+    f.note(WF_CACHE_HIT, mark(7, 13)); // new request, no submit
+    assert(opd_scan_milestone(2, 1) == WF_ABORTED && opd_scan_milestone(16, 7) == WF_START_FAILED);
+    assert(opd_scan_milestone(0, 0) == WF_COUNT);
+    f.note(WF_SLAVE, mark(8, 0x106));
+    auto ba = mark(9, 5);
+    ba.d = 97;
+    f.note(WF_ADDBA, ba);
+    f.note(WF_MGMT, mark(10, 97, 4));
+    f.note(WF_MGMT, mark(11, 98));
+    // R02/R03, valid DMA with a dead BAR, followed by another invalid ring.
+    auto src = invalidRingHead(4, UINT32_MAX, 2, 128, 2);
+    assert(src == RingBar && invalidRingHead(1, 4, 2, 128, 2) == RingDma);
+    assert(invalidRingHead(4, 4, 1, 128, 2) == RingSoftware);
+    assert(ringFailure(128, 128, 2) == RingRange && ringFailure(3, 128, 2) == RingAlignment);
+    f.invalid(12, {WF_REO_RING, 1, src, ringFailure(UINT32_MAX, 128, 2), 4, UINT32_MAX, 2, 128, 2});
+    f.invalid(13, {WF_MGMT_RX, 4, RingDma, RingRange, 256, 0, 0, 256, 2});
+    const auto &s = f.saved;
+    assert(s.rings == 2 && s.ringMs == 12 && s.ring.source == RingBar && s.ring.failure == RingAllOnes);
+    assert(s.ring.kind == WF_REO_RING && s.ring.reg == UINT32_MAX && s.ring.dma == 4);
+    assert(s.marks[WF_ADDBA_DONE].b == 4 && s.marks[WF_MGMT].a == 98);
+    assert(s.marks[WF_COMPLETED].ms == 6 && s.marks[WF_CACHE_HIT].a == 13);
+    assert(s.marks[WF_WMI_SUBMIT].a == 12 && s.marks[WF_FOREIGN_CHANNEL].b == 0xa001);
+    // R04, retain the two SMP2P stages and the first GET despite retry and polling.
+    f.note(WF_FATAL, mark(14, 0x107));
+    f.note(WF_RESET, mark(15, 1));
+    f.note(WF_GET_POWER, mark(16, 1));
+    f.note(WF_GET_POWER, mark(17, 0));
+    f.note(WF_FATAL, mark(18, 1));
+    f.note(WF_RESULT, mark(19, 1));
+    f.note(WF_TIMEOUT, mark(20, 14));
+    assert(!f.active && s.epoch == 1 && s.ms == 12);
+    assert(s.marks[WF_SLAVE].a == 0x106 && s.marks[WF_FATAL].a == 0x107);
+    assert(s.marks[WF_GET_POWER].a == 1 && s.marks[WF_GET_OFF].ms == 17);
+    assert(s.marks[WF_GET_POWER].order < s.marks[WF_RESULT].order && !s.marks[WF_TIMEOUT].ms);
+    f.note(WF_FATAL, mark(21, 0x107));
+    assert(f.active && s.epoch == 2 && s.ms == 21 && !s.rings && !s.marks[WF_GET_POWER].ms);
+    assert(s.marks[WF_TIMEOUT].a == 14 && !s.marks[WF_COMPLETED].ms);
+    f.note(WF_RESULT, mark(22, 0));
+    f.invalid(23, {WF_CE_RX, 2, RingDma, RingRange, 128, 4, 2, 128, 2});
+    f.note(WF_SLAVE, mark(24, 0x106));
+    f.note(WF_FATAL, mark(25, 0x107));
+    f.note(WF_SLAVE, mark(26, 0));
+    assert(s.marks[WF_SLAVE].a == 0x106 && s.marks[WF_FATAL].a == 0x107);
+}
+
 static void testWifiDiagAndVrmAgg() {
     // 1. Multi-client RPMh VRM max-aggregator (BT vs Wi-Fi shared rails: S2D_E0 / S4F_E0 / S4D_E0)
     OpdVrmAggregator agg = {};
@@ -1813,6 +1890,7 @@ int main() {
     testHttAddbaAndReoCmd();
     testWpa3Interop();
     testWpa3SaePmfAndHe160();
+    testWifiFirstFault();
     testWifiDiagAndVrmAgg();
     std::printf("PASS: real-source Mac host suite (CE/HTC/WMI 13 cmds + DP/HTT + REO-ADDBA + WPA2/WPA3-SAE/PMF + HE160 + Apple80211 26C5035r) 100%% GREEN!\n");
     return 0;
