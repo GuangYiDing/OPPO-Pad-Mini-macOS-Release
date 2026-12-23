@@ -134,12 +134,153 @@ static void testNativeBrightness() {
     }
 }
 
+static void test_dpu_vblank_irq_state_machine() {
+    // Independent hardware truth assertions from alor-sde-common.dtsi & DPU 13.0 INTF_1 map:
+    static_assert(kMdssGicSpi == 83u && kMdssGicIntId == 115u, "MDSS GIC SPI 83 -> INTID 115");
+    static_assert(kMdssHwIntrStatusOff == 0x00010u && kMdssIntrMdpBit == 0x1u, "MDSS HW_INTR_STATUS");
+    static_assert(kIntf1TearIntrEnOff == 0x18f800u && kIntf1TearIntrStatOff == 0x18f804u &&
+                  kIntf1TearIntrClrOff == 0x18f808u, "SM8845P INTF_1 TEAR IRQ offsets");
+    static_assert(kIntf1TearIrqRdPtr == (1u << 2), "INTF_TEAR RD_PTR = BIT(2)");
+
+    struct MockHw {
+        uint32_t hwIntrStatus = 0u;
+        uint32_t tearEn = 0x09u; // pre-existing unrelated bits (BIT(0) | BIT(3)) must be preserved
+        uint32_t tearStat = 0u;
+        uint32_t tearClrWrites = 0u;
+        uint32_t lastTearClr = 0u;
+        bool gicMasked = true;
+        uint32_t maskCalls = 0u;
+        uint32_t barriers = 0u;
+        uint64_t clock = 1000000ULL;
+        uint32_t cbCount = 0u;
+    } hw;
+
+    DpuVblankIo io = {
+        &hw,
+        [](void *c, uint32_t off) -> uint32_t {
+            auto *m = static_cast<MockHw *>(c);
+            if (off == kMdssHwIntrStatusOff) return m->hwIntrStatus;
+            if (off == kIntf1TearIntrEnOff) return m->tearEn;
+            if (off == kIntf1TearIntrStatOff) return m->tearStat;
+            return 0u;
+        },
+        [](void *c, uint32_t off, uint32_t val) {
+            auto *m = static_cast<MockHw *>(c);
+            if (off == kIntf1TearIntrEnOff) {
+                m->tearEn = val;
+            } else if (off == kIntf1TearIntrClrOff) {
+                m->tearClrWrites++;
+                m->lastTearClr = val;
+                m->tearStat &= ~val;
+            }
+        },
+        [](void *c, bool masked) {
+            auto *m = static_cast<MockHw *>(c);
+            m->gicMasked = masked;
+            m->maskCalls++;
+        },
+        [](void *c) -> uint64_t {
+            return static_cast<MockHw *>(c)->clock;
+        },
+        [](void *c) {
+            static_cast<MockHw *>(c)->barriers++;
+        },
+    };
+
+    auto onVblank = [](void *ctx) {
+        static_cast<MockHw *>(ctx)->cbCount++;
+    };
+
+    DpuVblankState st = {};
+    vblankInit(&st, io);
+
+    // 1. Before attach: register must fail, arm must not touch hardware registers.
+    assert(vblankRegister(&st, onVblank, &hw) == -1);
+    vblankArm(&st, true);
+    assert(hw.tearEn == 0x09u && hw.gicMasked && hw.maskCalls == 0u);
+
+    // 2. Attach & register: arm(true) sets only BIT(2) via RMW and unmasks GIC.
+    st.attached = 1u;
+    assert(vblankRegister(&st, onVblank, &hw) == 0);
+    vblankArm(&st, true);
+    assert(hw.tearEn == (0x09u | kIntf1TearIrqRdPtr));
+    assert(!hw.gicMasked && hw.lastTearClr == kIntf1TearIrqRdPtr && hw.barriers >= 2u);
+
+    // 3. Valid INTF_1 TEAR RD_PTR interrupt: clears only BIT(2), timestamps, invokes callback.
+    hw.hwIntrStatus = kMdssIntrMdpBit | (1u << 4);
+    hw.tearStat = kIntf1TearIrqRdPtr | kIntf1TearIrqWrPtr;
+    hw.clock = 2500000ULL;
+    vblankHandleIrq(&st);
+    assert(hw.cbCount == 1u);
+    assert(st.irqCount == 1ULL && vblankLastAbs(&st) == 2500000ULL);
+    assert(hw.lastTearClr == kIntf1TearIrqRdPtr);
+    assert(hw.tearStat == kIntf1TearIrqWrPtr); // unrelated WR_PTR bit untouched
+    assert(st.spuriousStreak == 0u);
+
+    // 4. Non-MDP shared MDSS IRQ (e.g. DP hwirq 12 / DSI0 hwirq 4): must not clear TEAR or invoke callback.
+    const uint32_t clrBefore = hw.tearClrWrites;
+    hw.hwIntrStatus = (1u << 12) | (1u << 4);
+    hw.tearStat = kIntf1TearIrqRdPtr;
+    vblankHandleIrq(&st);
+    assert(hw.cbCount == 1u && hw.tearClrWrites == clrBefore);
+    assert(st.nonMdpIrqs == 1u && st.spuriousTotal == 1u && st.spuriousStreak == 1u);
+
+    // 5. Next valid RD_PTR resets spuriousStreak while preserving spuriousTotal.
+    hw.hwIntrStatus = kMdssIntrMdpBit;
+    hw.tearStat = kIntf1TearIrqRdPtr;
+    hw.clock = 3333333ULL;
+    vblankHandleIrq(&st);
+    assert(hw.cbCount == 2u && st.spuriousStreak == 0u && st.spuriousTotal == 1u);
+    assert(vblankLastAbs(&st) == 3333333ULL);
+
+    // 6. Suspend / Resume (DSI ULPS / panel sleep): suspends HW cleanly, defers arm(true), restores on resume.
+    vblankSuspend(&st);
+    assert(hw.tearEn == 0x09u && hw.gicMasked);
+    vblankArm(&st, true); // armed intent recorded, HW stays masked while suspended
+    assert(hw.tearEn == 0x09u && hw.gicMasked);
+    vblankResume(&st);
+    assert(hw.tearEn == (0x09u | kIntf1TearIrqRdPtr) && !hw.gicMasked);
+
+    // 7. Soft hot-toggle off/on (dpu vblank off / on) for A/B testing without reboot.
+    vblankSetSoftEnable(&st, false);
+    assert(hw.tearEn == 0x09u && hw.gicMasked);
+    vblankSetSoftEnable(&st, true);
+    assert(hw.tearEn == (0x09u | kIntf1TearIrqRdPtr) && !hw.gicMasked);
+
+    // 8. Late RD_PTR received while disarmed: clears pending, re-disables RD_PTR, no callback.
+    vblankArm(&st, false);
+    assert(hw.tearEn == 0x09u && hw.gicMasked);
+    hw.hwIntrStatus = kMdssIntrMdpBit;
+    hw.tearStat = kIntf1TearIrqRdPtr;
+    vblankHandleIrq(&st);
+    assert(hw.cbCount == 2u && st.disarmedIrqs == 1u && hw.tearEn == 0x09u);
+
+    // 9. Spurious storm guard trips at > kVblankMaxSpurious and latches faulted=1 permanently.
+    vblankArm(&st, true);
+    assert(!hw.gicMasked);
+    hw.hwIntrStatus = kMdssIntrMdpBit;
+    hw.tearStat = kIntf1TearIrqWrPtr; // MDP set, but no RD_PTR
+    for (uint32_t i = 0; i <= kVblankMaxSpurious; ++i) {
+        vblankHandleIrq(&st);
+    }
+    assert(st.faulted == 1u && hw.tearEn == 0x09u && hw.gicMasked);
+    vblankArm(&st, true);
+    vblankResume(&st);
+    assert(hw.tearEn == 0x09u && hw.gicMasked); // faulted guard stays latched
+
+    // 10. Wedge recovery predicate (retireSwap failure must clear transferred iff retirement is enabled).
+    assert(!shouldReleaseWedgedSwap(false, false));
+    assert(!shouldReleaseWedgedSwap(true, true));
+    assert(shouldReleaseWedgedSwap(true, false));
+}
+
 int main() {
     testNativeBrightness();
     test_fps_modes_and_batches();
     test_ulps_helpers();
     testScreenOffPacing();
     test_dci_p3_edid_chromaticity();
-    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID)\n");
+    test_dpu_vblank_irq_state_machine();
+    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ)\n");
     return 0;
 }

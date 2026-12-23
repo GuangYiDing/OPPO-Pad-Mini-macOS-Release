@@ -295,4 +295,200 @@ constexpr uint32_t kIntf1TearAutoref   = 0x18f2b4u;
 constexpr uint32_t kDsiBlNormalMax     = 0x0dbbu; // 3515 (100% SDR)
 constexpr uint32_t kDsiBlHbmMax        = 0x0ffeu; // 4094 (HBM peak)
 
+// ============================================================================
+// 6. DPU 13.0 (SM8845P / alor) INTF_1 CMD-Mode Hardware VBlank IRQ Protocol
+// ============================================================================
+// Hardware constants verified against alor-sde-common.dtsi & Boot #44 live MMIO:
+//   - mdss_mdp@9800000: GIC_SPI 83 (INTID 115), level-high; HW_INTR_STATUS (+0x10) bit 0 = MDP
+//   - INTF_1 (DSI0): +0x18f000; qcom,sde-intf-tear-irq-off[1] = +0x18f800 (EN=+0, STAT=+4, CLR=+8)
+//   - INTF_TEAR_IRQ bits: BIT(0)=AUTOREFRESH_DONE, BIT(1)=WR_PTR, BIT(2)=RD_PTR, BIT(3)=TE_DETECTED
+constexpr uint32_t kMdssGicSpi            = 83u;
+constexpr uint32_t kMdssGicIntId          = 32u + kMdssGicSpi; // 115
+constexpr uint32_t kMdssHwIntrStatusOff   = 0x00010u;
+constexpr uint32_t kMdssIntrMdpBit        = 1u << 0;
+
+constexpr uint32_t kIntf1TearIntrBase     = 0x18f800u;
+constexpr uint32_t kIntf1TearIntrEnOff    = kIntf1TearIntrBase + 0x00u;
+constexpr uint32_t kIntf1TearIntrStatOff  = kIntf1TearIntrBase + 0x04u;
+constexpr uint32_t kIntf1TearIntrClrOff   = kIntf1TearIntrBase + 0x08u;
+
+constexpr uint32_t kIntf1TearIrqAutoref   = 1u << 0;
+constexpr uint32_t kIntf1TearIrqWrPtr     = 1u << 1;
+constexpr uint32_t kIntf1TearIrqRdPtr     = 1u << 2;
+constexpr uint32_t kIntf1TearIrqTe        = 1u << 3;
+
+constexpr uint32_t kVblankMaxSpurious     = 4096u;
+constexpr uint64_t kVblankWatchdogNs      = 25000000ULL; // 25 ms software fallback while HW VBlank drives vsync
+
+struct DpuVblankIo {
+    void *cookie;
+    uint32_t (*rdMdss)(void *cookie, uint32_t offset);
+    void (*wrMdss)(void *cookie, uint32_t offset, uint32_t value);
+    void (*maskGic)(void *cookie, bool masked);
+    uint64_t (*nowAbs)(void *cookie);
+    void (*barrier)(void *cookie);
+};
+
+typedef void (*DpuVblankCallback)(void *ctx);
+
+struct DpuVblankState {
+    DpuVblankIo io;
+    uint32_t attached;
+    uint32_t armed;
+    uint32_t suspended;
+    uint32_t softDisabled;
+    uint32_t faulted;
+    uint32_t spuriousTotal;
+    uint32_t spuriousStreak;
+    uint32_t nonMdpIrqs;
+    uint32_t disarmedIrqs;
+    uint64_t irqCount;
+    uint64_t lastVblankAbs;
+    DpuVblankCallback cb;
+    void *cbCtx;
+};
+
+inline void vblankInit(DpuVblankState *st, const DpuVblankIo &io) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->io = io;
+}
+
+inline void vblankWriteRdPtrMask(DpuVblankState *st, bool enable, bool clearPending) {
+    if (!st || !st->io.rdMdss || !st->io.wrMdss) return;
+    const uint32_t cur = st->io.rdMdss(st->io.cookie, kIntf1TearIntrEnOff);
+    if (enable) {
+        if (clearPending) {
+            st->io.wrMdss(st->io.cookie, kIntf1TearIntrClrOff, kIntf1TearIrqRdPtr);
+            if (st->io.barrier) st->io.barrier(st->io.cookie);
+        }
+        st->io.wrMdss(st->io.cookie, kIntf1TearIntrEnOff, cur | kIntf1TearIrqRdPtr);
+        if (st->io.barrier) st->io.barrier(st->io.cookie);
+        if (st->io.maskGic) st->io.maskGic(st->io.cookie, false);
+    } else {
+        st->io.wrMdss(st->io.cookie, kIntf1TearIntrEnOff, cur & ~kIntf1TearIrqRdPtr);
+        if (clearPending) {
+            st->io.wrMdss(st->io.cookie, kIntf1TearIntrClrOff, kIntf1TearIrqRdPtr);
+        }
+        if (st->io.barrier) st->io.barrier(st->io.cookie);
+        if (st->io.maskGic) st->io.maskGic(st->io.cookie, true);
+    }
+}
+
+inline bool vblankCanRunHw(const DpuVblankState *st) {
+    if (!st) return false;
+    return __atomic_load_n(&st->attached, __ATOMIC_ACQUIRE) != 0u &&
+           __atomic_load_n(&st->suspended, __ATOMIC_ACQUIRE) == 0u &&
+           __atomic_load_n(&st->softDisabled, __ATOMIC_ACQUIRE) == 0u &&
+           __atomic_load_n(&st->faulted, __ATOMIC_ACQUIRE) == 0u;
+}
+
+inline int vblankRegister(DpuVblankState *st, DpuVblankCallback cb, void *ctx) {
+    if (!st || __atomic_load_n(&st->attached, __ATOMIC_ACQUIRE) == 0u) return -1;
+    if (!cb) {
+        __atomic_store_n(&st->cb, static_cast<DpuVblankCallback>(nullptr), __ATOMIC_RELEASE);
+        __atomic_store_n(&st->cbCtx, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
+        return 0;
+    }
+    __atomic_store_n(&st->cbCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->cb, cb, __ATOMIC_RELEASE);
+    return 0;
+}
+
+inline void vblankArm(DpuVblankState *st, bool enable) {
+    if (!st) return;
+    __atomic_store_n(&st->armed, enable ? 1u : 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&st->attached, __ATOMIC_ACQUIRE) == 0u) return;
+    if (enable) {
+        if (vblankCanRunHw(st)) {
+            vblankWriteRdPtrMask(st, true, true);
+        }
+    } else {
+        vblankWriteRdPtrMask(st, false, true);
+    }
+}
+
+inline void vblankSuspend(DpuVblankState *st) {
+    if (!st) return;
+    __atomic_store_n(&st->suspended, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&st->attached, __ATOMIC_ACQUIRE) == 0u) return;
+    vblankWriteRdPtrMask(st, false, true);
+}
+
+inline void vblankResume(DpuVblankState *st) {
+    if (!st) return;
+    __atomic_store_n(&st->suspended, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&st->attached, __ATOMIC_ACQUIRE) == 0u) return;
+    if (__atomic_load_n(&st->armed, __ATOMIC_ACQUIRE) != 0u && vblankCanRunHw(st)) {
+        vblankWriteRdPtrMask(st, true, true);
+    }
+}
+
+inline void vblankSetSoftEnable(DpuVblankState *st, bool enable) {
+    if (!st) return;
+    __atomic_store_n(&st->softDisabled, enable ? 0u : 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&st->attached, __ATOMIC_ACQUIRE) == 0u) return;
+    if (enable) {
+        if (__atomic_load_n(&st->armed, __ATOMIC_ACQUIRE) != 0u && vblankCanRunHw(st)) {
+            vblankWriteRdPtrMask(st, true, true);
+        }
+    } else {
+        vblankWriteRdPtrMask(st, false, true);
+    }
+}
+
+inline uint64_t vblankLastAbs(const DpuVblankState *st) {
+    return st ? __atomic_load_n(&st->lastVblankAbs, __ATOMIC_ACQUIRE) : 0ULL;
+}
+
+inline void vblankTripSpuriousGuard(DpuVblankState *st) {
+    const uint32_t streak = __atomic_fetch_add(&st->spuriousStreak, 1u, __ATOMIC_RELAXED) + 1u;
+    __atomic_fetch_add(&st->spuriousTotal, 1u, __ATOMIC_RELAXED);
+    if (streak > kVblankMaxSpurious) {
+        __atomic_store_n(&st->faulted, 1u, __ATOMIC_RELEASE);
+        vblankWriteRdPtrMask(st, false, true);
+    }
+}
+
+// Primary ISR for MDSS GIC SPI 83 (INTID 115). Never clears non-RD_PTR bits.
+inline void vblankHandleIrq(DpuVblankState *st) {
+    if (!st || !st->io.rdMdss || !st->io.wrMdss) return;
+    if (__atomic_load_n(&st->attached, __ATOMIC_ACQUIRE) == 0u) return;
+
+    const uint32_t hwStat = st->io.rdMdss(st->io.cookie, kMdssHwIntrStatusOff);
+    if ((hwStat & kMdssIntrMdpBit) == 0u) {
+        __atomic_fetch_add(&st->nonMdpIrqs, 1u, __ATOMIC_RELAXED);
+        vblankTripSpuriousGuard(st);
+        return;
+    }
+
+    const uint32_t tearStat = st->io.rdMdss(st->io.cookie, kIntf1TearIntrStatOff);
+    if ((tearStat & kIntf1TearIrqRdPtr) != 0u) {
+        st->io.wrMdss(st->io.cookie, kIntf1TearIntrClrOff, kIntf1TearIrqRdPtr);
+        if (st->io.barrier) st->io.barrier(st->io.cookie);
+        const uint64_t ts = st->io.nowAbs ? st->io.nowAbs(st->io.cookie) : 0ULL;
+        __atomic_store_n(&st->lastVblankAbs, ts, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->spuriousStreak, 0u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&st->irqCount, 1u, __ATOMIC_RELAXED);
+
+        if (__atomic_load_n(&st->armed, __ATOMIC_ACQUIRE) != 0u && vblankCanRunHw(st)) {
+            DpuVblankCallback cb = __atomic_load_n(&st->cb, __ATOMIC_ACQUIRE);
+            void *ctx = __atomic_load_n(&st->cbCtx, __ATOMIC_ACQUIRE);
+            if (cb) cb(ctx);
+        } else {
+            __atomic_fetch_add(&st->disarmedIrqs, 1u, __ATOMIC_RELAXED);
+            vblankWriteRdPtrMask(st, false, false);
+        }
+        return;
+    }
+
+    vblankTripSpuriousGuard(st);
+}
+
+// Helper for NativeLegacyDisplay retireSwap() wedge recovery:
+// clear transferred/timedKickDeferred whenever retirement is active even if retireSwap() returns false.
+inline bool shouldReleaseWedgedSwap(bool retirementEnabled, bool retired) {
+    return retirementEnabled && !retired;
+}
+
 } // namespace opd2515_disp
