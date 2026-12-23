@@ -14,6 +14,7 @@
 #include <sys/proc.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/ucred.h>
 #include <sys/un.h>
 #include <time.h>
@@ -40,6 +41,30 @@ volatile sig_atomic_t gRunning = 1;
 
 void onSignal(int) {
     gRunning = 0;
+}
+
+void notifyKernelLockState(int32_t locked) {
+    (void)sysctlbyname("kern.opd2515_lock_state", nullptr, nullptr, &locked, sizeof(locked));
+}
+
+void applyWakePrefsToKernel(bool tapWakeEnable, uint32_t lockIdleSec) {
+    int32_t tw = tapWakeEnable ? 1 : 0;
+    int32_t idle = static_cast<int32_t>(clampLockIdleAutoOffSec(lockIdleSec));
+    (void)sysctlbyname("kern.opd2515_tap_wake", nullptr, nullptr, &tw, sizeof(tw));
+    (void)sysctlbyname("kern.opd2515_lock_idle_sec", nullptr, nullptr, &idle, sizeof(idle));
+}
+
+void readWakePrefsFromKernel(bool &tapWakeEnable, uint32_t &lockIdleSec) {
+    int32_t v = 0;
+    size_t sz = sizeof(v);
+    if (sysctlbyname("kern.opd2515_tap_wake", &v, &sz, nullptr, 0) == 0) {
+        tapWakeEnable = (v != 0);
+    }
+    v = 0;
+    sz = sizeof(v);
+    if (sysctlbyname("kern.opd2515_lock_idle_sec", &v, &sz, nullptr, 0) == 0 && v >= 0) {
+        lockIdleSec = clampLockIdleAutoOffSec(static_cast<uint32_t>(v));
+    }
 }
 
 class AudioSpinGuardRuntime {
@@ -80,6 +105,7 @@ public:
         dispatch_sync(queue_, ^{
             started_ = true;
             consoleIsUid0_ = queryConsoleIsUid0Locked(/*fallbackValue=*/false);
+            notifyKernelLockState(consoleIsUid0_ ? 1 : 0);
             AudioMxdProbe p = probeAudioMxdLocked(/*needCpuTime=*/false);
             AudioSpinDecision d = guard_.onDaemonStartup(consoleIsUid0_, p.pid, p.isStopped);
             applyDecisionLocked(d, "startup");
@@ -230,6 +256,7 @@ private:
         if (!consoleIsUid0_) {
             touchAcquired_ = false;
         }
+        notifyKernelLockState((consoleIsUid0_ || touchAcquired_) ? 1 : 0);
         AudioMxdProbe p = probeAudioMxdLocked(/*needCpuTime=*/false);
         AudioSpinDecision d = guard_.onConsoleUserChanged(consoleIsUid0_, p.pid, p.isStopped);
         applyDecisionLocked(d, "console_user_changed");
@@ -357,6 +384,9 @@ std::string buildStatusJson() {
     LockoutDecision dec = evaluateLockout(lst, static_cast<int64_t>(std::time(nullptr)));
     DisplayAlignState dst;
     bool dstPresent = loadDisplayState(dst);
+    bool tapWakeLive = dstPresent ? dst.tapToWakeEnable : false;
+    uint32_t lockIdleLive = dstPresent ? clampLockIdleAutoOffSec(dst.lockIdleAutoOffSec) : 0u;
+    readWakePrefsFromKernel(tapWakeLive, lockIdleLive);
 
     std::string resp = "{";
     resp += "\"ok\":true";
@@ -383,6 +413,8 @@ std::string buildStatusJson() {
     resp += ",\"autoRotateEnable\":" + jsonBool(dstPresent ? dst.autoRotateEnable : true);
     resp += ",\"rotationLocked\":" + jsonBool(dstPresent ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(dstPresent ? dst.dynamicVolumeKeys : true);
+    resp += ",\"tapToWakeEnable\":" + jsonBool(tapWakeLive);
+    resp += ",\"lockIdleAutoOffSec\":" + std::to_string(lockIdleLive);
     resp += "}";
     return resp;
 }
@@ -390,6 +422,9 @@ std::string buildStatusJson() {
 std::string buildDisplayStateJson() {
     DisplayAlignState dst;
     bool present = loadDisplayState(dst);
+    bool tapWakeLive = present ? dst.tapToWakeEnable : false;
+    uint32_t lockIdleLive = present ? clampLockIdleAutoOffSec(dst.lockIdleAutoOffSec) : 0u;
+    readWakePrefsFromKernel(tapWakeLive, lockIdleLive);
     std::string resp = "{";
     resp += "\"ok\":true";
     resp += ",\"present\":" + jsonBool(present);
@@ -398,6 +433,8 @@ std::string buildDisplayStateJson() {
     resp += ",\"autoRotateEnable\":" + jsonBool(present ? dst.autoRotateEnable : true);
     resp += ",\"rotationLocked\":" + jsonBool(present ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(present ? dst.dynamicVolumeKeys : true);
+    resp += ",\"tapToWakeEnable\":" + jsonBool(tapWakeLive);
+    resp += ",\"lockIdleAutoOffSec\":" + std::to_string(lockIdleLive);
     resp += "}";
     return resp;
 }
@@ -526,6 +563,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         LockoutState lst = loadLockout();
         recordSuccessfulAuth(lst, now);
         saveLockout(lst);
+        notifyKernelLockState(0);
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] try_boot_autologin OK for user=%{public}s (autologin=1 cold boot)",
                user.c_str());
 
@@ -540,6 +578,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return errJson("unauthorized");
         }
         uint32_t prev = gHidGuard.acquireDirectTouch();
+        notifyKernelLockState(1);
         gAudioSpinGuard.notifyTouchAcquire();
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] touch_acquire prevMode=%u (pid=%d)", prev, peer.pid);
         return "{\"ok\":true,\"prevMode\":" + std::to_string(prev) + "}";
@@ -550,6 +589,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return errJson("unauthorized");
         }
         gAudioSpinGuard.notifyTouchRelease();
+        notifyKernelLockState(0);
         uint32_t restored = gHidGuard.releaseDirectTouch();
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] touch_release restoredMode=%u (pid=%d)", restored, peer.pid);
         return "{\"ok\":true,\"restoredMode\":" + std::to_string(restored) + "}";
@@ -637,6 +677,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(env.username) + "\"";
         // ONLY release decrypted password to verified SecurityAgentHelper-arm64 (never to normal userland apps!)
         if (peer.isSecurityAgentHelper) {
+            notifyKernelLockState(0);
             resp += ",\"password\":\"" + json_detail::escape(plainPass) + "\"";
         }
         resp += "}";
@@ -657,6 +698,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             LockoutState lst = loadLockout();
             recordSuccessfulAuth(lst, now);
             saveLockout(lst);
+            notifyKernelLockState(0);
             os_log(OS_LOG_DEFAULT, "[opd-unlockd] verify_native OK for user=%{public}s; lockout cleared", user.c_str());
             return "{\"ok\":true}";
         }
@@ -761,6 +803,37 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return buildStatusJson();
     }
 
+    if (cmd == "set_wake_prefs") {
+        if (!peer.isTrustedUi) {
+            return errJson("unauthorized");
+        }
+        DisplayAlignState prev;
+        bool hadPrev = loadDisplayState(prev);
+        DisplayAlignState next = hadPrev ? prev : DisplayAlignState{};
+
+        bool b = false;
+        uint64_t u64 = 0;
+        if (json_detail::findJsonBool(req, "tapToWakeEnable", b)) {
+            next.tapToWakeEnable = b;
+        }
+        if (json_detail::findJsonU64(req, "lockIdleAutoOffSec", u64)) {
+            next.lockIdleAutoOffSec = clampLockIdleAutoOffSec(
+                (u64 > 300ULL) ? 300u : static_cast<uint32_t>(u64));
+        }
+        next.hasSaved = true;
+
+        if (!hadPrev || !displayAlignStatesEqual(prev, next)) {
+            if (!saveDisplayState(next)) {
+                return errJson("display_state_save_failed");
+            }
+        }
+        applyWakePrefsToKernel(next.tapToWakeEnable, next.lockIdleAutoOffSec);
+        os_log(OS_LOG_DEFAULT,
+               "[opd-unlockd] set_wake_prefs tapWake=%d lockIdleSec=%u (pid=%d)",
+               (int)next.tapToWakeEnable, next.lockIdleAutoOffSec, peer.pid);
+        return buildStatusJson();
+    }
+
     if (cmd == "enable_authdb") {
         if (!peer.isRoot) {
             std::string user, pass;
@@ -860,6 +933,11 @@ int main() {
     {
         DisplayAlignState bootDst;
         if (loadDisplayState(bootDst)) {
+            // Only push persisted opt-in wake preferences when enabled so an older
+            // display_state.json never clobbers an explicit `tapwake=1` boot-arg.
+            if (bootDst.tapToWakeEnable || bootDst.lockIdleAutoOffSec > 0u) {
+                applyWakePrefsToKernel(bootDst.tapToWakeEnable, bootDst.lockIdleAutoOffSec);
+            }
             bool wsChanged = false;
             bool wsOk = syncSystemWindowServerDisplayRotation(bootDst.rotationDeg, bootDst.scaleMilli, &wsChanged);
             if (wsChanged || !wsOk) {
@@ -904,6 +982,7 @@ int main() {
     }
 
     gAudioSpinGuard.shutdown();
+    notifyKernelLockState(0);
     close(sfd);
     unlink(kSockPath);
     return 0;
