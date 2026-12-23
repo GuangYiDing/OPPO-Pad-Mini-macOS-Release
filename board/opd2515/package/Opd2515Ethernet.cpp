@@ -379,11 +379,13 @@ public:
                 else if (room != 0u && room != 4u) length = room < kDataMax ? room : static_cast<uint32_t>(kDataMax);
                 memcpy(input + kRequestAt + 24u, &length, 4u);
             }
+            const bool enterpriseMskWindow = !fIsAwdl &&
+                reqType == kA80211IocCipherKey &&
+                opd2515_wifi_enterprise_msk_window_open();
             if (!((isSet || code == kSiocGa80211) && length <= kDataMax && sent <= kDataMax)) {
                 sm8845_usbcon_printf("[wifi-uc] REJECT proc=%s(%d) bad args code=0x%x type=%d sent=%u len=%u room=%u\r\n",
                                      fProc, fPid, code, reqType, sent, length, room);
-            } else if (isSet && !fAdmin &&
-                       !(reqType == kA80211IocCipherKey && strcmp(fProc, "eapolclient") == 0)) {
+            } else if (isSet && !fAdmin && !enterpriseMskWindow) {
                 result = kIOReturnNotPrivileged;
                 sm8845_usbcon_printf("[wifi-uc] REJECT NotPrivileged proc=%s(%d) admin=%u SET type=%d sent=%u len=%u\r\n",
                                      fProc, fPid, fAdmin ? 1u : 0u, reqType, sent, length);

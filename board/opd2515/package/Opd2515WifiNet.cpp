@@ -9,6 +9,7 @@
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515WifiScan.h"
+#include "Opd2515Wpa2.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -870,6 +871,13 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             rc = 0;
             break;
         case kCipherKey: {
+            // Personal WPA2/WPA3 and disconnected sessions historically accept
+            // this setter as a no-op.  Only the enterprise EAP state may arm the
+            // software RSN engine from eapolclient's MSK descriptor.
+            if (st.akmSuite != opd2515_wpa2::kRsnAkmEap || st.state != OPD_STA_KEYS) {
+                rc = 0;
+                break;
+            }
             // macOS eapolclient injects the 64-byte enterprise MSK after EAP.
             const uint32_t want = rq.req_len < sizeof(Apple80211CipherKey)
                 ? rq.req_len : static_cast<uint32_t>(sizeof(Apple80211CipherKey));
@@ -934,7 +942,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             // suite.  WPA2-Enterprise is the 0x0080 member; returning zero for
             // an enterprise join makes eapolclient clear its "auth supported"
             // byte and skip Apple80211Set(CIPHER_KEY) after EAP-TLS succeeds.
-            if (st.akmSuite == 1u) {
+            if (st.state >= OPD_STA_ASSOC && st.akmSuite == opd2515_wpa2::kRsnAkmEap) {
                 w[2] = kAuthUpperWpa2Enterprise;
             } else if (st.state == OPD_STA_UP && st.akmSuite == 8u) {
                 w[2] = kAuthUpperWpa3Sae;

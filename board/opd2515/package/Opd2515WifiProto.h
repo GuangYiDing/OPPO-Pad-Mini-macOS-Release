@@ -226,7 +226,11 @@ constexpr uint32_t kVdevParamTxEncapType      = 0x30u; // 2 = ETHERNET
 constexpr uint32_t kVdevParamRxDecapType      = 0x5bu; // 2 = ETHERNET
 constexpr uint32_t kVdevParamRsnCap           = 0xa0u; // WMI_VDEV_PARAM_RSN_CAP (cm_csr_connect_done_ind @ 0x34cdb4, trace seq 910)
 constexpr uint32_t kWmiPdevParamPmfQos        = 0x22u; // WMI_PDEV_PARAM_PMF_QOS (wma_send_peer_assoc_req @ 0x370174, trace seq 862)
-constexpr uint32_t kWmiAuthWpa2Eap           = 0x0cu; // Candidate 802.1X/EAP mode; verify against stock WCN7750 mapping
+// QCA cm_crypto_authmode_to_wmi_authmode() maps WLAN_CRYPTO_KEY_MGMT_IEEE8021X
+// to WMI_AUTH_RSNA.  The WCN7750-era WMI auth enumeration places RSNA at 0x0a;
+// 0x0b is RSNA_PSK (matching the verified stock peer-assoc trace) and 0x0c is
+// CCKM_RSNA.  Source mapping: qcacld wlan_cm_roam_offload.c cm_get_rsn_wmi_auth_type().
+constexpr uint32_t kWmiAuthWpa2Eap           = 0x0au;
 constexpr uint32_t kWmiAuthWpa2Psk            = 0x0bu; // cm_crypto_authmode_to_wmi_authmode @ 0x190df4
 constexpr uint32_t kWmiAuthWpa2PskSha256      = 0x0eu;
 constexpr uint32_t kWmiAuthWpa3Sae            = 0x0fu;

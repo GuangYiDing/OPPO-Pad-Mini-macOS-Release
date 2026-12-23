@@ -113,6 +113,8 @@ void opd2515_wifi_set_recovering(bool active);
 // Implemented in Opd2515Wifi.cpp:
 void opd2515_wifi_autostart(void);
 void opd2515_wifi_set_callbacks(const struct Opd2515WifiNetCallbacks *cb);
+int  opd2515_wifi_set_enterprise_msk(const uint8_t *descriptor, uint32_t descriptorLen);
+bool opd2515_wifi_enterprise_msk_window_open(void);
 void opd2515_wifi_get_status(struct Opd2515WifiStatus *out);
 void opd2515_wifi_get_mac(uint8_t out[6]);
 bool opd2515_wifi_get_country(char out[3]);
@@ -128,7 +130,6 @@ int  opd2515_wifi_req_connect(const uint8_t *ssid, uint8_t ssidLen, const uint8_
                               const char *pass, uint32_t passLen);
 int  opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
                                  const char *pass, uint32_t passLen, bool isRawPmk);
-int  opd2515_wifi_set_enterprise_msk(const uint8_t *descriptor, uint32_t descriptorLen);
 bool opd2515_wifi_has_pending_connect(void);
 uint32_t opd2515_wifi_get_queued_join_gen(void);
 uint32_t opd2515_wifi_get_done_join_gen(void);

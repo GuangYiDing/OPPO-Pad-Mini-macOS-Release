@@ -983,15 +983,25 @@ static void testWpa3Interop() {
         {kRsnAkmSae,       false, 0x0088, 141, "c55228aed7aa5b4e6b365987f5dca5a9"},
         {kRsnAkmSae,       true,  0x0088, 144, "f20803947cb53a3a5c081f5724fe8f62"},
         {kRsnAkmPskSha256, false, 0x008b, 141, "f31a5531de18f0322f19b9d7d916f499"},
+        {kRsnAkmEap,       false, 0x008a, 135, "c977316e427329efa334ee5b3aa6cdde"},
         {kRsnAkmPsk,       false, 0x008a, 135, "2b04071e9f0eb4c3e060beaf0f511f6e"}
     };
     for (const auto &v : cases) {
         Wpa2Session s{};
         uint8_t reply[256] = {}, scratch[512] = {};
-        wpa2InitSession(&s, sta, ap, pmk, sn, kRsnCipherCcmp, v.akm, v.akm != kRsnAkmPsk, v.h2e);
+        // PMF is an explicit AKM property for SAE/PSK-SHA256; ordinary WPA2-EAP
+        // follows the AP RSN capability and is false for the MFPC-only enterprise AP.
+        const bool pmfEnabled = (v.akm == kRsnAkmSae || v.akm == kRsnAkmPskSha256);
+        wpa2InitSession(&s, sta, ap, pmk, sn, kRsnCipherCcmp, v.akm, pmfEnabled, v.h2e);
         wrBe16(m1+19, v.info);
         auto a = wpa2ProcessEapol(&s, m1, sizeof(m1), reply, sizeof(reply), scratch);
         assert(a.sendReply && a.replyLen == v.len && hexEq(reply+95, v.mic, 16));
+        if (v.akm == kRsnAkmEap) {
+            // M2 must advertise 00:0F:AC:01 (802.1X/EAP), not clamp to PSK suite 02.
+            assert(reply[113u] == 48u && reply[114u] == 20u);
+            assert(reply[113u + 16u] == 0x00u && reply[113u + 17u] == 0x0fu &&
+                   reply[113u + 18u] == 0xacu && reply[113u + 19u] == kRsnAkmEap);
+        }
         if (v.akm == kRsnAkmSae) {
             // Independent M3/M4 fixture. AES key wrap of GTK 00..0f, replay counter 2.
             const uint8_t m3Body[] = {
@@ -1249,6 +1259,13 @@ static void testWpa3SaePmfAndHe160() {
         o += 2u + elen;
     }
     assert(foundEapAkm);
+    // QCA WMI auth enumeration: RSNA/802.1X=0x0a, RSNA_PSK=0x0b, CCKM_RSNA=0x0c.
+    assert(kWmiAuthWpa2Eap == 0x0au && kWmiAuthWpa2Psk == 0x0bu);
+    uint8_t paEap[512] = {};
+    assert(buildWmiPeerAssocCmd(paEap, sizeof(paEap), 0u, apMac, 4u, 0x0431u,
+                                true, true, true, false, false, false, false,
+                                0u, nullptr, kWmiAuthWpa2Eap) > 0u);
+    assert(opd2515_wmi::rdLe32(paEap + 0x0acu) == kWmiAuthWpa2Eap);
 
     uint8_t eapStart[20] = {};
     eapStart[12] = 0x88; eapStart[13] = 0x8e; eapStart[15] = kEapolTypeStart;
@@ -1267,6 +1284,9 @@ static void testWpa3SaePmfAndHe160() {
     assert(kAuthUpperWpa2Enterprise == 0x0080u);
     assert((kAuthUpperEapFamilyMask & kAuthUpperWpa2Enterprise) != 0u);
     assert(kAuthUpperWpa2Psk == 0x0010u && kAuthUpperWpa3Sae == 0x0040u);
+    assert(enterpriseRsnCapForPmf(false, false) == 0x000cu);
+    assert(enterpriseRsnCapForPmf(true, false) == 0x008cu);
+    assert(enterpriseRsnCapForPmf(true, true) == 0x00ccu);
 
     uint8_t assocHe160[256] = {};
     uint32_t aLen = buildAssocReqFrame(assocHe160, sizeof(assocHe160), staMac, apMac, ssid, 12u,

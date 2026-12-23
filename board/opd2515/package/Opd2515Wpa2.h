@@ -577,6 +577,14 @@ inline void fillWpa2RsnIe(uint8_t out[22], uint8_t groupCipher = kRsnCipherCcmp)
     (void)fillRsnIe(out, groupCipher, kRsnAkmPsk, false, false);
 }
 
+// Enterprise join RSN-capability selection.  The existing QCA trace/parser
+// convention in this tree labels 0x0080 as the MFP-capable bit and 0x0040 as
+// MFP-required.  Do not advertise that bit unless the BIP/PMF path is armed.
+inline uint16_t enterpriseRsnCapForPmf(bool pmfArmed, bool pmfRequired) {
+    if (!pmfArmed) return 0x000cu;
+    return pmfRequired ? 0x00ccu : 0x008cu;
+}
+
 inline const uint8_t *wpa2RsnIe() {
     static const uint8_t kRsn[22] = {
         0x30, 0x14,
@@ -928,7 +936,7 @@ struct Wpa2Session {
     uint8_t gtkLen;
     uint8_t gtkKeyIdx;
     uint8_t groupCipher;  // kRsnCipherCcmp (4) or kRsnCipherTkip (2)
-    uint8_t akmSuite;     // kRsnAkmPsk (2), kRsnAkmPskSha256 (6), or kRsnAkmSae (8)
+    uint8_t akmSuite;     // kRsnAkmEap (1), kRsnAkmPsk (2), kRsnAkmPskSha256 (6), or kRsnAkmSae (8)
     bool    pmfEnabled;
     bool    h2eEnabled;
     bool    useSha256;    // PTK derivation only; the EAPOL MIC is selected by AKM
@@ -973,7 +981,8 @@ inline void wpa2InitSession(Wpa2Session *s, const uint8_t staMac[6], const uint8
     memcpy(s->pmk, pmk, 32u);
     memcpy(s->snonce, snonce, 32u);
     s->groupCipher = (groupCipher == kRsnCipherTkip) ? kRsnCipherTkip : kRsnCipherCcmp;
-    s->akmSuite    = (akmSuite == kRsnAkmSae || akmSuite == kRsnAkmPskSha256) ? akmSuite : kRsnAkmPsk;
+    s->akmSuite    = (akmSuite == kRsnAkmEap || akmSuite == kRsnAkmSae || akmSuite == kRsnAkmPskSha256)
+                     ? akmSuite : kRsnAkmPsk;
     s->pmfEnabled  = pmfEnabled || (s->akmSuite == kRsnAkmSae);
     s->h2eEnabled  = h2eEnabled && (s->akmSuite == kRsnAkmSae);
     s->useSha256   = (s->akmSuite == kRsnAkmSae || s->akmSuite == kRsnAkmPskSha256);
