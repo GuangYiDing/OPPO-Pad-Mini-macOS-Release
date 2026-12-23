@@ -29,6 +29,8 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/sysctl.h>
+#include <sys/systm.h>
 
 #include "Opd2515TouchProto.h"
 #include "Opd2515TouchHbp.h"
@@ -81,6 +83,10 @@ volatile uint32_t opd2515_touch_rotation = 0u;
 volatile uint64_t opd2515_touch_capture_abs = 0;
 volatile uint32_t opd2515_touch_max_x = 1680;
 volatile uint32_t opd2515_touch_max_y = 2520;
+void opd2515_buttons_request_touch_wake(void);
+void opd2515_buttons_notify_user_activity(void);
+void opd2515_buttons_set_default_lock_idle_sec(uint32_t sec);
+
 static volatile uint32_t gTouchSleeping = 0;
 void opd2515_touch_set_sleep(int sleep) {
     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
@@ -94,6 +100,23 @@ void opd2515_touch_set_sink(void (*sink)(void *), void *ctx) {
 }
 
 namespace {
+
+static volatile uint32_t gTouchTapWakeEnable = 0u; // Default OFF to preserve stock 539 mW ULPS sleep baseline
+static struct sysctl_oid gOidTapWake;
+static bool gTapWakeSysctlReg = false;
+
+static int sysctlTapWake(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(__atomic_load_n(&gTouchTapWakeEnable, __ATOMIC_ACQUIRE));
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        const uint32_t en = (val != 0) ? 1u : 0u;
+        __atomic_store_n(&gTouchTapWakeEnable, en, __ATOMIC_RELEASE);
+        if (en != 0u) {
+            opd2515_buttons_set_default_lock_idle_sec(opd2515_touch::kLockIdleDefaultSec);
+        }
+    }
+    return err;
+}
 
 constexpr uint64_t kGccPhys       = 0x00100000ULL;
 constexpr uint64_t kQupWrap1Phys  = 0x00ac0000ULL;
@@ -2113,10 +2136,27 @@ void touchBringupThread(void *, wait_result_t) {
     uint32_t prevCount = 0;
     uint32_t moveSeq = 0;
     bool desktopRecalDone = false;
+    bool wasSleeping = false;
+    opd2515_touch::TapWakeState tapWake = {};
+    opd2515_touch::tapWakeReset(tapWake);
     for (;;) {
-        if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
+        const bool sleeping = (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u);
+        if (sleeping && __atomic_load_n(&gTouchTapWakeEnable, __ATOMIC_ACQUIRE) == 0u) {
+            wasSleeping = false;
+            opd2515_touch::tapWakeReset(tapWake);
             IOSleep(200);
             continue;
+        }
+        if (sleeping && !wasSleeping) {
+            wasSleeping = true;
+            uint64_t enterNs = 0ULL;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &enterNs);
+            opd2515_touch::tapWakeOnEnterSleep(tapWake, enterNs);
+            prevCount = 0;
+            opd2515_touch::resetHbpTracks(s->hbp);
+        } else if (!sleeping && wasSleeping) {
+            wasSleeping = false;
+            opd2515_touch::tapWakeOnExitSleep(tapWake);
         }
         gLastIrqIo = s->tlmmIrq.rd32(0x04);
         gLastRstIo = s->tlmmRst.rd32(0x04);
@@ -2296,25 +2336,30 @@ void touchBringupThread(void *, wait_result_t) {
 
         // Short 16-byte header poll (~20 us @ 9.6-10 MHz, matching stock brld_get_framedata)
         // avoids wasting 2.5-5.1 ms reading the full 3092 B matrix when no new frame is ready!
-        uint8_t hdrPeek[16] = {};
-        if (!goodixSpiRead(*s, s->frameDataAddr, hdrPeek, sizeof(hdrPeek), s->dummyLen)) {
-            gTouchSpiErr = gTouchSpiErr + 1;
-            IOSleep(4);
-            continue;
-        }
-        uint16_t peekSeq = le16(hdrPeek + 12);
-        if (hdrPeek[0] != 0x80u || peekSeq == s->lastFrameSeq) {
-            gHdrPollMisses = gHdrPollMisses + 1;
-            uint64_t retryAbs = 0ULL;
-            nanoseconds_to_absolutetime(500000ULL, &retryAbs); // 500 us fine poll
-            clock_delay_until(mach_absolute_time() + retryAbs);
-            continue;
-        }
+        uint16_t peekFlen = 0u;
+        bool isPenOrUplink = false;
+        bool wantPenTrace = false;
+        if (!sleeping) {
+            uint8_t hdrPeek[16] = {};
+            if (!goodixSpiRead(*s, s->frameDataAddr, hdrPeek, sizeof(hdrPeek), s->dummyLen)) {
+                gTouchSpiErr = gTouchSpiErr + 1;
+                IOSleep(4);
+                continue;
+            }
+            uint16_t peekSeq = le16(hdrPeek + 12);
+            if (hdrPeek[0] != 0x80u || peekSeq == s->lastFrameSeq) {
+                gHdrPollMisses = gHdrPollMisses + 1;
+                uint64_t retryAbs = 0ULL;
+                nanoseconds_to_absolutetime(500000ULL, &retryAbs); // 500 us fine poll
+                clock_delay_until(mach_absolute_time() + retryAbs);
+                continue;
+            }
 
-        const uint16_t peekFlen = le16(hdrPeek + 6);
-        const bool isPenOrUplink = (hdrPeek[1] == 0x05u) || ((hdrPeek[9] & 0x10u) != 0u);
-        const bool wantPenTrace = (__atomic_load_n(&gPenTrace, __ATOMIC_ACQUIRE) > 0u) &&
-                                  (isPenOrUplink || __atomic_load_n(&gPenTraceAll, __ATOMIC_ACQUIRE) != 0u);
+            peekFlen = le16(hdrPeek + 6);
+            isPenOrUplink = (hdrPeek[1] == 0x05u) || ((hdrPeek[9] & 0x10u) != 0u);
+            wantPenTrace = (__atomic_load_n(&gPenTrace, __ATOMIC_ACQUIRE) > 0u) &&
+                           (isPenOrUplink || __atomic_load_n(&gPenTraceAll, __ATOMIC_ACQUIRE) != 0u);
+        }
         size_t reqReadLen = GoodixSession::kFrameReadLen;
         if ((wantPenTrace || isPenOrUplink) && peekFlen > 0u) {
             reqReadLen = (peekFlen <= GoodixSession::kFrameMaxReadLen)
@@ -2354,6 +2399,7 @@ void touchBringupThread(void *, wait_result_t) {
         const uint8_t *fbuf = s->frameRx + prefix;
         uint16_t seq = le16(fbuf + 12);
         if (fbuf[0] != 0x80u || seq == s->lastFrameSeq) {
+            if (sleeping) IOSleep(100);
             continue;
         }
         s->lastFrameSeq = seq;
@@ -2410,7 +2456,10 @@ void touchBringupThread(void *, wait_result_t) {
                     gStylusLastTx = filt.tiltX; gStylusLastTy = filt.tiltY;
                     uint32_t ec = gStylusEmitCnt + 1u;
                     gStylusEmitCnt = ec;
-                    opd2515_touch_hid_stylus(fl, filt.x, filt.y, filt.pressure, filt.tiltX, filt.tiltY, captureAbs);
+                    if (!sleeping) {
+                        if (filt.tipDown) opd2515_buttons_notify_user_activity();
+                        opd2515_touch_hid_stylus(fl, filt.x, filt.y, filt.pressure, filt.tiltX, filt.tiltY, captureAbs);
+                    }
                     if (ec <= 6u || (ec % 300u) == 0u || !filt.inRange) {
                         sm8845_usbcon_printf("[touch-pen] S #%u r=%u t=%u xy=(%u,%u) p=%u tilt=(%d,%d) pk=(%d,%d)\r\n",
                                              ec, filt.inRange ? 1u : 0u, filt.tipDown ? 1u : 0u,
@@ -2439,6 +2488,21 @@ void touchBringupThread(void *, wait_result_t) {
 
         const uint8_t *mat = fbuf + GoodixSession::kFrameHdrLen;
         constexpr uint32_t kN = GoodixSession::kMaxTaxels; // 1536
+
+        if (sleeping) {
+            if (s->baseReady) {
+                uint64_t capNsSleep = 0ULL;
+                absolutetime_to_nanoseconds(captureAbs, &capNsSleep);
+                const int32_t sgn = gSign ? gSign : gHbpAutoSign;
+                const uint32_t hitCells = opd2515_touch::tapWakeFastScanHits(mat, s->baseFp, kN, sgn, gThresh);
+                if (opd2515_touch::tapWakeStepSleep(tapWake, hitCells, capNsSleep)) {
+                    opd2515_buttons_request_touch_wake();
+                }
+            }
+            prevCount = 0;
+            IOSleep(100);
+            continue;
+        }
 
         if (!s->baseReady) {
             // Discard first 40 warm-up frames after reset/recal so AFE settles completely (~0.4s),
@@ -2567,6 +2631,15 @@ void touchBringupThread(void *, wait_result_t) {
         const uint32_t valid = s->hbpOut.count;
         const uint32_t cancelMask = s->hbpOut.cancelMask;
 
+        if (opd2515_touch::tapWakeFilterAwakeFrame(tapWake, valid)) {
+            prevCount = 0;
+            IOSleep(8);
+            continue;
+        }
+        if (valid > 0u) {
+            opd2515_buttons_notify_user_activity();
+        }
+
         if (valid > 0u || prevCount > 0u || cancelMask != 0u) {
             gTouchEvents = gTouchEvents + 1;
             gTouchValid = gTouchValid + 1;
@@ -2692,6 +2765,25 @@ extern "C" void opd2515_touch_probe(void) {
     dumpCmdDbAndRsc();
     dumpSmmuSid();
     IOLog("OPD2515-TOUCH: === Read-Only Survey DONE ===\n");
+
+    if (!gTapWakeSysctlReg) {
+        uint32_t bootTapWake = 0u;
+        if (PE_parse_boot_argn("tapwake", &bootTapWake, sizeof(bootTapWake)) && bootTapWake != 0u) {
+            __atomic_store_n(&gTouchTapWakeEnable, 1u, __ATOMIC_RELEASE);
+            opd2515_buttons_set_default_lock_idle_sec(opd2515_touch::kLockIdleDefaultSec);
+        }
+        memset(&gOidTapWake, 0, sizeof(gOidTapWake));
+        gOidTapWake.oid_parent  = &sysctl__kern_children;
+        gOidTapWake.oid_number  = OID_AUTO;
+        gOidTapWake.oid_kind    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gOidTapWake.oid_name    = "opd2515_tap_wake";
+        gOidTapWake.oid_handler = sysctlTapWake;
+        gOidTapWake.oid_fmt     = "I";
+        gOidTapWake.oid_descr   = "OPD2515 opt-in low-power tap-to-wake (0=OFF default, 1=ON)";
+        gOidTapWake.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gOidTapWake);
+        gTapWakeSysctlReg = true;
+    }
 
     if (level >= 2) {
         sm8845_usbcon_register_cmd(opd2515TouchUsbconCmd);
