@@ -26,10 +26,10 @@ typedef struct {
 } OpdBiquadCoeffs;
 
 typedef enum {
-    OPD_PRESET_NATURAL_MUSIC = 0, // Media bank + gentle PowerBass + light musical compression (default)
+    OPD_PRESET_NATURAL_MUSIC = 0, // Media bank + warm body + PowerBass + musical loudness (default)
     OPD_PRESET_PURE_HIFI     = 1, // Media bank + subtle warmth + ZERO compression (peak safety limiter only)
-    OPD_PRESET_CINEMA_FULL   = 2, // Media bank + fuller PowerBass + cinema loudness + subtle width
-    OPD_PRESET_VOCAL_CLEAR   = 3, // Vocal bank + gentle voice leveling
+    OPD_PRESET_CINEMA_FULL   = 2, // Media bank + fuller PowerBass + ColorOS-like loudness + subtle width
+    OPD_PRESET_VOCAL_CLEAR   = 3, // Vocal bank + voice presence & leveling
 } OpdAudioPreset;
 
 typedef enum {
@@ -45,17 +45,26 @@ typedef enum {
     OPD_BASS_STRONG = 3,
 } OpdBassLevel;
 
+typedef enum {
+    OPD_PROTECT_OFF      = 0, // No hardware-volume ceiling scaling (standard -0.5 dBFS peak limiter only)
+    OPD_PROTECT_RELAXED  = 1, // -10.5 dB safe hardware peak ceiling (louder max, slight headroom)
+    OPD_PROTECT_STANDARD = 2, // -12.0 dB safe hardware peak ceiling + adaptive excursion HPF (default)
+    OPD_PROTECT_STRICT   = 3, // -13.0 dB safe hardware peak ceiling (extra clean margin at 16/16 max)
+} OpdProtectLevel;
+
 typedef struct {
     int preset;        // OpdAudioPreset
     int comp_level;    // OpdCompLevel
     int bass_level;    // OpdBassLevel
     int bypass;        // 1 = bit-exact bypass (for glitch-free A/B)
+    int protect_level; // OpdProtectLevel
 } OpdDspParams;
 
 typedef struct {
     float input_rms_db;
     float output_rms_db;
     float gain_reduction_db;
+    float active_ceiling_db; // <= 0.0 dBFS digital ceiling enforced by hardware-volume protection
     uint64_t frames_processed;
     uint64_t callbacks_count;
 } OpdDspMeters;
@@ -73,6 +82,8 @@ void opd_dsp_init(double sample_rate);
 void opd_dsp_reset(void);
 void opd_dsp_set_params(OpdDspParams params);
 OpdDspParams opd_dsp_get_params(void);
+void opd_dsp_set_hw_volume_db(float hw_vol_db);
+float opd_dsp_get_hw_volume_db(void);
 void opd_dsp_get_meters(OpdDspMeters *out_meters);
 
 // Runtime dynamic speaker calibration filter bank API (lock-free seqlock handoff to audio thread).

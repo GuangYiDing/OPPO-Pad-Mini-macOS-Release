@@ -12,7 +12,7 @@
   2. **用户态菜单栏宿主（`tools/tablet/OPDTune/`）**：
      - 启动时动态读取 `~/Library/Application Support/OPDTune/speaker_calib.json`（若未放置则安全退化为直通 EQ，不崩溃）；
      - 采用 **分离双 IOProc 架构**（独立 Tap-Only Private AggregateDevice 锁定 `ClockDevice = "Speaker"` + 直接 `Speaker` 硬件 IOProc，由无锁 C11 SPSC 环形缓冲桥接），规避单 AggregateDevice 在 `Speaker` 16-bit PCM 流上无 Float32 转换器导致静音的问题；
-     - 串联 **PowerBass 心理声学低音谐波**、**300 Hz Linkwitz-Riley 双频轻柔动态**（相比原厂重压限更保留音乐动态，并支持 `0% 压限` 纯净原声模式）与 **防削波安全限幅器**；
+     - 串联 **左右严格同相对称的纯线性声学校准链**（`125 Hz` 冲程保护高通 + 动态加载 `BQFB` 逆滤波并自动对齐左右声道为同一最小相位参考组，确保 20 Hz–20 kHz 全频段 `0.0°` 左右相位差与 `0.0 dB` 左右电平差，锁死正中人声结像 + `230 Hz / 2 kHz / 4.6 kHz` 三段轻柔线性平衡）、**针对 `45–130 Hz` 低频触发的纯净二次倍频虚拟低音**（输出严格带通在 `120–250 Hz`）、可选宽带轻柔响度增强，以及 **纯线性硬件音量联动防破音保护**（满格时纯线性降增益至 `-12 dB` 安全区，0% 削波与互调失真，支持可选锁定系统音量 ≤ 13/16 格）；
      - 检测到耳机 / AirPods / USB-C DAC / DisplayPort 音频时自动旁路，零内核改动，随系统 OTA 保留。
 
 ---
@@ -48,10 +48,10 @@ scp vendor-fw-out/opdtune/speaker_calib.json \
 bash tools/tablet/OPDTune/build_and_install.sh --launch
 ```
 
-首次开启时，macOS 会弹出「录屏与系统音频录制」授权提示（用于 CoreAudio `ProcessTap`），点击允许后即可实时生效。菜单栏图标支持随时：
-- 一键开启/关闭（瞬时切回裸放直通）；
-- 切换 4 档预设（自然音乐 / 纯净原声零压限 / 影院饱满 / 人声清晰）及独立微调压限与低音；
-- 热重载 `speaker_calib.json`；
+首次开启时，macOS 会弹出「录屏与系统音频录制」授权提示（用于 CoreAudio `ProcessTap`），点击允许后即可实时生效。扁平一级菜单栏支持触控一键操作：
+- 一键开启/关闭外放校准（瞬时切回裸放直通）；
+- 勾选开启/关闭 **虚拟低音增强（MaxxBass）**；
+- 勾选开启/关闭 **满格防破音保护（`-12 dB` 联动限幅）** 及可选 **锁定系统音量上限（≤ 13/16 格）**；
 - 开启/关闭登录后自动启动（写入 `~/Library/LaunchAgents/org.unixnu.opdtune.plist`）。
 
 ---

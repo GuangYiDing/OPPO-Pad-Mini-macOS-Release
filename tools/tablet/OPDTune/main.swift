@@ -209,8 +209,12 @@ final class OPDAudioTapHost {
     private var tapIOProcID: AudioDeviceIOProcID?
     private var isRunning = false
     private var wantEnabled = false
+    private var hardVolumeCapEnabled = false
+    private let hardVolumeCapScalar: Float32 = 0.8125 // 13/16 (-12.0 dB clean threshold)
     private var watchdogTimer: DispatchSourceTimer?
     private var defaultListenerInstalled = false
+    private var volumeListenerDevID: AudioDeviceID = kAudioObjectUnknown
+    private var volumeListenerBlock: AudioObjectPropertyListenerBlock?
 
     init() {
         opd_dsp_init(48000.0)
@@ -235,6 +239,70 @@ final class OPDAudioTapHost {
         guard wantEnabled else { return }
         stopTap(setState: false)
         evaluateAndStartIfNeeded()
+    }
+
+    func setHardVolumeCap(_ enabled: Bool) {
+        hardVolumeCapEnabled = enabled
+        if spkDevID != kAudioObjectUnknown {
+            syncSpeakerHardwareVolume(devID: spkDevID)
+        }
+    }
+
+    private func installSpeakerVolumeListener(devID: AudioDeviceID) {
+        removeSpeakerVolumeListener()
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.syncSpeakerHardwareVolume(devID: devID)
+        }
+        if AudioObjectAddPropertyListenerBlock(devID, &addr, DispatchQueue.main, block) == noErr {
+            volumeListenerDevID = devID
+            volumeListenerBlock = block
+        }
+        syncSpeakerHardwareVolume(devID: devID)
+    }
+
+    private func removeSpeakerVolumeListener() {
+        guard volumeListenerDevID != kAudioObjectUnknown, let block = volumeListenerBlock else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectRemovePropertyListenerBlock(volumeListenerDevID, &addr, DispatchQueue.main, block)
+        volumeListenerDevID = kAudioObjectUnknown
+        volumeListenerBlock = nil
+    }
+
+    private func syncSpeakerHardwareVolume(devID: AudioDeviceID) {
+        if hardVolumeCapEnabled {
+            var scAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var sc: Float32 = 0
+            var scSz = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectGetPropertyData(devID, &scAddr, 0, nil, &scSz, &sc) == noErr,
+               sc > hardVolumeCapScalar + 0.005 {
+                var capped = hardVolumeCapScalar
+                _ = AudioObjectSetPropertyData(devID, &scAddr, 0, nil, scSz, &capped)
+            }
+        }
+        var dbAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeDecibels,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var db: Float32 = -12.0
+        var dbSz = UInt32(MemoryLayout<Float32>.size)
+        if AudioObjectGetPropertyData(devID, &dbAddr, 0, nil, &dbSz, &db) == noErr {
+            opd_dsp_set_hw_volume_db(db)
+        }
     }
 
     private func installDefaultDeviceListener() {
@@ -450,6 +518,7 @@ final class OPDAudioTapHost {
         isRunning = true
         state = .active
 
+        installSpeakerVolumeListener(devID: speakerDeviceID)
         startWatchdog()
     }
 
@@ -487,6 +556,7 @@ final class OPDAudioTapHost {
     private func stopTap(setState: Bool) {
         watchdogTimer?.cancel()
         watchdogTimer = nil
+        removeSpeakerVolumeListener()
         if let tapProc = tapIOProcID, aggID != kAudioObjectUnknown {
             AudioDeviceStop(aggID, tapProc)
             AudioDeviceDestroyIOProcID(aggID, tapProc)
@@ -605,7 +675,7 @@ enum OPDLaunchAgentHelper {
     }
 }
 
-// MARK: - Menu-Bar App Controller
+// MARK: - Menu-Bar App Controller (Minimal Flat Touch-Friendly UI)
 
 final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
@@ -613,16 +683,18 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let ud = UserDefaults.standard
 
     private let kAudioEnabledKey = "OPDTuneAudioEnabled"
-    private let kPresetKey       = "OPDTunePreset"
-    private let kCompKey         = "OPDTuneCompLevel"
-    private let kBassKey         = "OPDTuneBassLevel"
+    private let kSubBassKey      = "OPDTuneSubBass2nd"
+    private let kLoudnessKey     = "OPDTuneGentleLoudness"
+    private let kAntiDistortKey  = "OPDTuneAntiDistort"
+    private let kHardCapKey      = "OPDTuneHardVolCap"
     private let kColorKey        = "OPDTuneColorProfile"
 
     private var calibStatus: OPDCalibrationStatus = .missing(path: OPDCalibrationLoader.calibFileURL.path)
     private var audioEnabled: Bool = true
-    private var preset: OpdAudioPreset = OPD_PRESET_NATURAL_MUSIC
-    private var compLevel: OpdCompLevel = OPD_COMP_LIGHT
-    private var bassLevel: OpdBassLevel = OPD_BASS_MEDIUM
+    private var subBassEnabled: Bool = true
+    private var gentleLoudness: Bool = false
+    private var antiDistortEnabled: Bool = true
+    private var hardVolCap: Bool = false
     private var colorChoice: OPDColorProfileChoice = .displayP3
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -634,18 +706,22 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if ud.object(forKey: kAudioEnabledKey) != nil {
             audioEnabled = ud.bool(forKey: kAudioEnabledKey)
         }
-        if ud.object(forKey: kPresetKey) != nil {
-            preset = OpdAudioPreset(rawValue: UInt32(ud.integer(forKey: kPresetKey)))
+        if ud.object(forKey: kSubBassKey) != nil {
+            subBassEnabled = ud.bool(forKey: kSubBassKey)
         }
-        if ud.object(forKey: kCompKey) != nil {
-            compLevel = OpdCompLevel(rawValue: UInt32(ud.integer(forKey: kCompKey)))
+        if ud.object(forKey: kLoudnessKey) != nil {
+            gentleLoudness = ud.bool(forKey: kLoudnessKey)
         }
-        if ud.object(forKey: kBassKey) != nil {
-            bassLevel = OpdBassLevel(rawValue: UInt32(ud.integer(forKey: kBassKey)))
+        if ud.object(forKey: kAntiDistortKey) != nil {
+            antiDistortEnabled = ud.bool(forKey: kAntiDistortKey)
+        }
+        if ud.object(forKey: kHardCapKey) != nil {
+            hardVolCap = ud.bool(forKey: kHardCapKey)
         }
         if let rawC = ud.string(forKey: kColorKey), let c = OPDColorProfileChoice(rawValue: rawC) {
             colorChoice = c
         }
+        audioHost.setHardVolumeCap(hardVolCap)
 
         pushDspParams()
 
@@ -681,16 +757,18 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func pushDspParams() {
         let p = OpdDspParams(
-            preset: Int32(preset.rawValue),
-            comp_level: Int32(compLevel.rawValue),
-            bass_level: Int32(bassLevel.rawValue),
-            bypass: 0
+            preset: Int32(OPD_PRESET_NATURAL_MUSIC.rawValue),
+            comp_level: Int32((gentleLoudness ? OPD_COMP_LIGHT : OPD_COMP_OFF).rawValue),
+            bass_level: Int32((subBassEnabled ? OPD_BASS_MEDIUM : OPD_BASS_OFF).rawValue),
+            bypass: 0,
+            protect_level: Int32((antiDistortEnabled ? OPD_PROTECT_STANDARD : OPD_PROTECT_OFF).rawValue)
         )
         opd_dsp_set_params(p)
         ud.set(audioEnabled, forKey: kAudioEnabledKey)
-        ud.set(Int(preset.rawValue), forKey: kPresetKey)
-        ud.set(Int(compLevel.rawValue), forKey: kCompKey)
-        ud.set(Int(bassLevel.rawValue), forKey: kBassKey)
+        ud.set(subBassEnabled, forKey: kSubBassKey)
+        ud.set(gentleLoudness, forKey: kLoudnessKey)
+        ud.set(antiDistortEnabled, forKey: kAntiDistortKey)
+        ud.set(hardVolCap, forKey: kHardCapKey)
         ud.set(colorChoice.rawValue, forKey: kColorKey)
     }
 
@@ -725,18 +803,18 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         case .active:
             var m = OpdDspMeters()
             opd_dsp_get_meters(&m)
-            let grStr = m.gain_reduction_db < -0.1 ? String(format: " · 压限 %.1f dB", m.gain_reduction_db) : ""
-            if case .loaded(let mediaN, _, _) = calibStatus {
-                statusLine = "● 外放声学校准运行中（\(mediaN) 段 EQ\(grStr)）"
+            let protTag = m.active_ceiling_db < -1.0 ? " · 防破音生效中" : ""
+            if case .loaded = calibStatus {
+                statusLine = "● 外放校准运行中\(protTag)"
             } else {
-                statusLine = "● 外放引擎运行中（未加载校准 JSON，仅动态/低音）"
+                statusLine = "● 外放引擎运行中（未加载校准 JSON）"
             }
         case .disabled:
-            statusLine = "○ 外放声学校准已关闭（纯直通）"
+            statusLine = "○ 外放校准已关闭（裸放直通）"
         case .bypassedExternal(let dev):
-            statusLine = "◐ 已自动旁路（当前输出：\(dev)）"
+            statusLine = "◐ 已自动旁路（当前：\(dev)）"
         case .awaitingPermission:
-            statusLine = "⚠️ 等待授权「系统音频录制」权限（点弹窗允许）"
+            statusLine = "⚠️ 等待授权「系统音频录制」权限"
         case .error(let msg):
             statusLine = "✕ 异常：\(msg)"
         }
@@ -744,125 +822,90 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         header.isEnabled = false
         menu.addItem(header)
 
-        // 2. Calibration File Status
-        let calibLine: String
+        // Only surface calibration file actions when missing/invalid (zero clutter in normal use)
         switch calibStatus {
-        case .loaded(let mediaN, let vocalN, let src):
-            calibLine = "✓ 校准文件已加载：\(src)（Media \(mediaN) / Vocal \(vocalN) 段）"
+        case .loaded:
+            break
         case .missing:
-            calibLine = "⚠️ 未找到 speaker_calib.json（请运行 extract_speaker_acdb.py 提取）"
+            let warn = NSMenuItem(title: "⚠️ 未找到 speaker_calib.json（请运行 extract_speaker_acdb.py）", action: nil, keyEquivalent: "")
+            warn.isEnabled = false
+            menu.addItem(warn)
+            let reload = NSMenuItem(title: "重新加载校准文件", action: #selector(onReloadCalibration), keyEquivalent: "")
+            reload.target = self
+            menu.addItem(reload)
+            let openDir = NSMenuItem(title: "打开校准文件目录", action: #selector(onOpenCalibDir), keyEquivalent: "")
+            openDir.target = self
+            menu.addItem(openDir)
         case .invalid(let reason):
-            calibLine = "✕ speaker_calib.json 无效：\(reason)"
+            let warn = NSMenuItem(title: "✕ speaker_calib.json 无效：\(reason)", action: nil, keyEquivalent: "")
+            warn.isEnabled = false
+            menu.addItem(warn)
+            let reload = NSMenuItem(title: "重新加载校准文件", action: #selector(onReloadCalibration), keyEquivalent: "")
+            reload.target = self
+            menu.addItem(reload)
         }
-        let calibHeader = NSMenuItem(title: calibLine, action: nil, keyEquivalent: "")
-        calibHeader.isEnabled = false
-        menu.addItem(calibHeader)
 
         if case .awaitingPermission = audioHost.state {
-            let retry = NSMenuItem(title: "↻ 已点允许，立即重新连接外放引擎", action: #selector(onRetryTap), keyEquivalent: "")
+            let retry = NSMenuItem(title: "↻ 已点允许，立即重新连接", action: #selector(onRetryTap), keyEquivalent: "")
             retry.target = self
             menu.addItem(retry)
-            let openPrivacy = NSMenuItem(title: "打开「系统设置 → 隐私与安全性 → 录屏与系统录音」", action: #selector(onOpenAudioPrivacy), keyEquivalent: "")
+            let openPrivacy = NSMenuItem(title: "打开「系统设置 → 录屏与系统录音」", action: #selector(onOpenAudioPrivacy), keyEquivalent: "")
             openPrivacy.target = self
             menu.addItem(openPrivacy)
         }
 
         menu.addItem(.separator())
 
-        // 3. Master Audio Toggle
+        // 2. Flat One-Tap Audio Controls (no preset bloat, no nested submenus)
         let toggleItem = NSMenuItem(
-            title: audioEnabled ? "关闭外放校准（切回裸放直通）" : "开启外放校准",
+            title: audioEnabled ? "关闭外放校准（切回裸放）" : "开启外放校准",
             action: #selector(onToggleAudio),
             keyEquivalent: ""
         )
         toggleItem.target = self
         menu.addItem(toggleItem)
 
-        menu.addItem(.separator())
+        let vbItem = NSMenuItem(title: "虚拟低音增强（45–130 Hz 纯净倍频）", action: #selector(onToggleSubBass), keyEquivalent: "")
+        vbItem.target = self
+        vbItem.state = subBassEnabled ? .on : .off
+        menu.addItem(vbItem)
 
-        // 4. Audio Presets
-        let presetTitle = NSMenuItem(title: "外放调音模式", action: nil, keyEquivalent: "")
-        presetTitle.isEnabled = false
-        menu.addItem(presetTitle)
+        let loudItem = NSMenuItem(title: "轻柔响度增强（宽带微压缩）", action: #selector(onToggleLoudness), keyEquivalent: "")
+        loudItem.target = self
+        loudItem.state = gentleLoudness ? .on : .off
+        menu.addItem(loudItem)
 
-        let presets: [(OpdAudioPreset, String)] = [
-            (OPD_PRESET_NATURAL_MUSIC, "自然音乐（推荐 · 轻压限保留动态）"),
-            (OPD_PRESET_PURE_HIFI,     "纯净原声（零压限 · 纯频响校准）"),
-            (OPD_PRESET_CINEMA_FULL,   "影院饱满（高响度与轻度声场）"),
-            (OPD_PRESET_VOCAL_CLEAR,   "人声清晰（播客 · 网课）"),
-        ]
-        for (pVal, label) in presets {
-            let item = NSMenuItem(title: label, action: #selector(onSelectPreset(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = Int(pVal.rawValue)
-            item.state = (preset == pVal) ? .on : .off
-            menu.addItem(item)
-        }
+        let protItem = NSMenuItem(title: "满格防破音保护（-12 dB 纯线性限幅）", action: #selector(onToggleAntiDistort), keyEquivalent: "")
+        protItem.target = self
+        protItem.state = antiDistortEnabled ? .on : .off
+        menu.addItem(protItem)
 
-        // Fine-tuning submenus
-        let compSub = NSMenu()
-        for (cVal, label) in [
-            (OPD_COMP_OFF,   "关闭（0% 压限，仅防削波限幅）"),
-            (OPD_COMP_LIGHT, "轻柔（推荐，保留人声与鼓点动态）"),
-            (OPD_COMP_FULL,  "饱满（接近原厂响度）")
-        ] {
-            let it = NSMenuItem(title: label, action: #selector(onSelectComp(_:)), keyEquivalent: "")
-            it.target = self
-            it.tag = Int(cVal.rawValue)
-            it.state = (compLevel == cVal) ? .on : .off
-            compSub.addItem(it)
-        }
-        let compItem = NSMenuItem(title: "压限强度微调", action: nil, keyEquivalent: "")
-        compItem.submenu = compSub
-        menu.addItem(compItem)
+        let hardCapItem = NSMenuItem(title: "锁定系统音量上限（≤ 13/16 格）", action: #selector(onToggleHardCap), keyEquivalent: "")
+        hardCapItem.target = self
+        hardCapItem.state = hardVolCap ? .on : .off
+        menu.addItem(hardCapItem)
 
-        let bassSub = NSMenu()
-        for (bVal, label) in [
-            (OPD_BASS_OFF,    "关闭"),
-            (OPD_BASS_GENTLE, "柔和"),
-            (OPD_BASS_MEDIUM, "适中（推荐）"),
-            (OPD_BASS_STRONG, "澎湃")
-        ] {
-            let it = NSMenuItem(title: label, action: #selector(onSelectBass(_:)), keyEquivalent: "")
-            it.target = self
-            it.tag = Int(bVal.rawValue)
-            it.state = (bassLevel == bVal) ? .on : .off
-            bassSub.addItem(it)
-        }
-        let bassItem = NSMenuItem(title: "低音增强（PowerBass 谐波）", action: nil, keyEquivalent: "")
-        bassItem.submenu = bassSub
-        menu.addItem(bassItem)
+        // 3. Optional Display Color Profile Switcher (only show profiles installed on this machine)
+        let installedColors = OPDColorProfileChoice.allCases.filter { $0.isAvailable && $0 != .systemDefault }
+        if installedColors.count > 1 {
+            menu.addItem(.separator())
+            let colorTitle = NSMenuItem(title: "屏幕色彩", action: nil, keyEquivalent: "")
+            colorTitle.isEnabled = false
+            menu.addItem(colorTitle)
 
-        let reloadCalib = NSMenuItem(title: "重新加载校准文件 (speaker_calib.json)", action: #selector(onReloadCalibration), keyEquivalent: "")
-        reloadCalib.target = self
-        menu.addItem(reloadCalib)
-
-        let openCalibDir = NSMenuItem(title: "打开校准文件目录", action: #selector(onOpenCalibDir), keyEquivalent: "")
-        openCalibDir.target = self
-        menu.addItem(openCalibDir)
-
-        menu.addItem(.separator())
-
-        // 5. Optional Display Color Profile Switcher
-        let colorTitle = NSMenuItem(title: "屏幕色彩描述文件（可选）", action: nil, keyEquivalent: "")
-        colorTitle.isEnabled = false
-        menu.addItem(colorTitle)
-
-        for choice in OPDColorProfileChoice.allCases {
-            let avail = choice.isAvailable
-            let label = avail ? choice.title : "\(choice.title) [未安装]"
-            let item = NSMenuItem(title: label, action: avail ? #selector(onSelectColor(_:)) : nil, keyEquivalent: "")
-            item.target = self
-            item.representedObject = choice.rawValue
-            item.isEnabled = avail
-            item.state = (colorChoice == choice && avail) ? .on : .off
-            menu.addItem(item)
+            for choice in installedColors {
+                let item = NSMenuItem(title: choice.title, action: #selector(onSelectColor(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = choice.rawValue
+                item.state = (colorChoice == choice) ? .on : .off
+                menu.addItem(item)
+            }
         }
 
         menu.addItem(.separator())
 
-        // 6. Autostart & Quit
-        let autoItem = NSMenuItem(title: "开机自动启动 OPDTune", action: #selector(onToggleAutostart), keyEquivalent: "")
+        // 4. Autostart & Quit
+        let autoItem = NSMenuItem(title: "开机自动启动", action: #selector(onToggleAutostart), keyEquivalent: "")
         autoItem.target = self
         autoItem.state = OPDLaunchAgentHelper.isEnabled ? .on : .off
         menu.addItem(autoItem)
@@ -877,6 +920,27 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         pushDspParams()
         audioHost.setEnabled(audioEnabled)
         updateStatusIcon()
+    }
+
+    @objc private func onToggleSubBass() {
+        subBassEnabled.toggle()
+        pushDspParams()
+    }
+
+    @objc private func onToggleLoudness() {
+        gentleLoudness.toggle()
+        pushDspParams()
+    }
+
+    @objc private func onToggleAntiDistort() {
+        antiDistortEnabled.toggle()
+        pushDspParams()
+    }
+
+    @objc private func onToggleHardCap() {
+        hardVolCap.toggle()
+        audioHost.setHardVolumeCap(hardVolCap)
+        pushDspParams()
     }
 
     @objc private func onRetryTap() {
@@ -898,43 +962,6 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let dir = OPDCalibrationLoader.supportDirURL
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
-    }
-
-    @objc private func onSelectPreset(_ sender: NSMenuItem) {
-        let p = OpdAudioPreset(rawValue: UInt32(sender.tag))
-        preset = p
-        switch p {
-        case OPD_PRESET_NATURAL_MUSIC:
-            compLevel = OPD_COMP_LIGHT
-            bassLevel = OPD_BASS_MEDIUM
-        case OPD_PRESET_PURE_HIFI:
-            compLevel = OPD_COMP_OFF
-            bassLevel = OPD_BASS_GENTLE
-        case OPD_PRESET_CINEMA_FULL:
-            compLevel = OPD_COMP_FULL
-            bassLevel = OPD_BASS_STRONG
-        case OPD_PRESET_VOCAL_CLEAR:
-            compLevel = OPD_COMP_LIGHT
-            bassLevel = OPD_BASS_GENTLE
-        default:
-            break
-        }
-        if !audioEnabled {
-            audioEnabled = true
-            audioHost.setEnabled(true)
-        }
-        pushDspParams()
-        updateStatusIcon()
-    }
-
-    @objc private func onSelectComp(_ sender: NSMenuItem) {
-        compLevel = OpdCompLevel(rawValue: UInt32(sender.tag))
-        pushDspParams()
-    }
-
-    @objc private func onSelectBass(_ sender: NSMenuItem) {
-        bassLevel = OpdBassLevel(rawValue: UInt32(sender.tag))
-        pushDspParams()
     }
 
     @objc private func onSelectColor(_ sender: NSMenuItem) {

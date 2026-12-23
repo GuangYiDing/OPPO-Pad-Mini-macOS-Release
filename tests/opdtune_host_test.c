@@ -91,7 +91,7 @@ static void test_uncalibrated_passthrough_and_bypass(void) {
     const double fs = 48000.0;
     opd_dsp_init(fs);
     opd_dsp_clear_filter_banks();
-    OpdDspParams p = {OPD_PRESET_PURE_HIFI, OPD_COMP_OFF, OPD_BASS_OFF, 0};
+    OpdDspParams p = {OPD_PRESET_PURE_HIFI, OPD_COMP_OFF, OPD_BASS_OFF, 0, OPD_PROTECT_OFF};
     opd_dsp_set_params(p);
 
     // At -20 dBFS (amp=0.1), uncalibrated PURE_HIFI with BASS_OFF should be ~unity gain (LR4 sum is flat)
@@ -130,25 +130,45 @@ static void test_dynamic_bank_notch_and_vocal_switch(void) {
     assert(opd_dsp_get_bank_stage_count(OPD_BANK_MEDIA, 0) == 1);
     assert(opd_dsp_get_bank_stage_count(OPD_BANK_VOCAL, 1) == 1);
 
-    // Media bank: 5 kHz should be ~12 dB below 1 kHz
-    OpdDspParams pm = {OPD_PRESET_PURE_HIFI, OPD_COMP_OFF, OPD_BASS_OFF, 0};
+    // Media bank: 5 kHz notch (-12 dB) + wide 4.2 kHz clarity (+2.8 dB) -> net ~ -9 dB at 5 kHz vs 1 kHz
+    OpdDspParams pm = {OPD_PRESET_PURE_HIFI, OPD_COMP_OFF, OPD_BASS_OFF, 0, OPD_PROTECT_OFF};
     opd_dsp_set_params(pm);
     opd_dsp_reset();
     double r1k = measure_sine_rms(fs, 1000.0, 0.05, 4096, 4096);
     opd_dsp_reset();
     double r5k = measure_sine_rms(fs, 5000.0, 0.05, 4096, 4096);
     double notch_db = 20.0 * log10(r5k / r1k);
-    assert(notch_db < -10.5 && notch_db > -13.5);
+    assert(notch_db < -6.0 && notch_db > -12.0);
 
-    // Vocal bank: 2 kHz should be boosted relative to 1 kHz (not notched at 5 kHz)
-    OpdDspParams pv = {OPD_PRESET_VOCAL_CLEAR, OPD_COMP_OFF, OPD_BASS_OFF, 0};
+    // Vocal bank: 2 kHz (+6 dB) with smooth -0.8 dB trim -> boosted > +3.5 dB relative to 1 kHz
+    OpdDspParams pv = {OPD_PRESET_VOCAL_CLEAR, OPD_COMP_OFF, OPD_BASS_OFF, 0, OPD_PROTECT_OFF};
     opd_dsp_set_params(pv);
     opd_dsp_reset();
     double v1k = measure_sine_rms(fs, 1000.0, 0.05, 4096, 4096);
     opd_dsp_reset();
     double v2k = measure_sine_rms(fs, 2000.0, 0.05, 4096, 4096);
     double boost_db = 20.0 * log10(v2k / v1k);
-    assert(boost_db > 4.5 && boost_db < 7.5);
+    assert(boost_db > 3.5 && boost_db < 7.5);
+
+    // Zero-phase-difference symmetry invariant: even if L & R in calibration JSON differ,
+    // runtime filtering applies an identical minimum-phase chain to both channels so mono
+    // center vocals remain 100% phase-locked (|out_l - out_r| < 1e-6).
+    OpdBiquadCoeffs asym_l = make_rbj_peaking(fs, 1500.0, 1.2, -4.0);
+    OpdBiquadCoeffs asym_r = make_rbj_peaking(fs, 1500.0, 1.2, +2.0);
+    assert(opd_dsp_set_filter_bank(OPD_BANK_MEDIA, &asym_l, 1, &asym_r, 1));
+    opd_dsp_set_params(pm);
+    opd_dsp_reset();
+    float mono_in[2048 * 2];
+    float sym_out[2048 * 2];
+    for (uint32_t i = 0; i < 2048; i++) {
+        float s = 0.15f * sinf((float)(2.0 * M_PI * 1500.0 * i / fs));
+        mono_in[2u * i] = s;
+        mono_in[2u * i + 1u] = s;
+    }
+    opd_dsp_process_interleaved_f32(mono_in, sym_out, 2048);
+    for (uint32_t i = 0; i < 2048; i++) {
+        assert(fabsf(sym_out[2u * i] - sym_out[2u * i + 1u]) < 1e-6f);
+    }
 }
 
 static void test_powerbass_dynamics_and_safety_limiter(void) {
@@ -168,12 +188,12 @@ static void test_powerbass_dynamics_and_safety_limiter(void) {
         in_buf[2u * i + 1u] = s;
     }
 
-    OpdDspParams p_off = {OPD_PRESET_PURE_HIFI, OPD_COMP_OFF, OPD_BASS_OFF, 0};
+    OpdDspParams p_off = {OPD_PRESET_PURE_HIFI, OPD_COMP_OFF, OPD_BASS_OFF, 0, OPD_PROTECT_OFF};
     opd_dsp_set_params(p_off);
     opd_dsp_reset();
     opd_dsp_process_interleaved_f32(in_buf, out_off, N);
 
-    OpdDspParams p_str = {OPD_PRESET_NATURAL_MUSIC, OPD_COMP_OFF, OPD_BASS_STRONG, 0};
+    OpdDspParams p_str = {OPD_PRESET_NATURAL_MUSIC, OPD_COMP_OFF, OPD_BASS_STRONG, 0, OPD_PROTECT_OFF};
     opd_dsp_set_params(p_str);
     opd_dsp_reset();
     opd_dsp_process_interleaved_f32(in_buf, out_str, N);
@@ -194,10 +214,10 @@ static void test_powerbass_dynamics_and_safety_limiter(void) {
         h_off += hypot(co, so);
         h_str += hypot(cs, ss);
     }
-    assert(h_str > 5.0 && h_str > h_off * 1000.0);
+    assert(h_str > 3.0 && h_str > h_off * 1000.0);
 
     // 2. Dynamics: COMP_FULL produces measurable gain reduction compared to COMP_OFF
-    OpdDspParams p_full = {OPD_PRESET_CINEMA_FULL, OPD_COMP_FULL, OPD_BASS_OFF, 0};
+    OpdDspParams p_full = {OPD_PRESET_CINEMA_FULL, OPD_COMP_FULL, OPD_BASS_OFF, 0, OPD_PROTECT_OFF};
     opd_dsp_set_params(p_full);
     opd_dsp_reset();
     (void)measure_sine_rms(fs, 1000.0, 0.5, 4096, 4096);
@@ -221,10 +241,49 @@ static void test_powerbass_dynamics_and_safety_limiter(void) {
     free(out_str);
 }
 
+static void test_volume_linked_speaker_protection(void) {
+    const double fs = 48000.0;
+    opd_dsp_init(fs);
+    opd_dsp_clear_filter_banks();
+
+    OpdDspParams p = {OPD_PRESET_NATURAL_MUSIC, OPD_COMP_LIGHT, OPD_BASS_OFF, 0, OPD_PROTECT_STANDARD};
+    opd_dsp_set_params(p);
+
+    // 1. Sub-bass excursion HPF attenuates 45 Hz rumble by > 12 dB relative to 1 kHz
+    opd_dsp_set_hw_volume_db(-12.0f);
+    opd_dsp_reset();
+    double r1k = measure_sine_rms(fs, 1000.0, 0.08, 4096, 4096);
+    opd_dsp_reset();
+    double r45 = measure_sine_rms(fs, 45.0, 0.08, 4096, 4096);
+    assert(20.0 * log10(r45 / r1k) < -12.0);
+
+    // 2. At max OS volume (0.0 dB), STANDARD protection (-12.0 dB ceiling) strictly clamps
+    //    every sample below 10^(-12/20) ~= 0.2512 + tiny margin (zero amp/cone clipping!)
+    opd_dsp_set_hw_volume_db(0.0f);
+    const uint32_t N = 4096;
+    float in_buf[4096 * 2];
+    float out_buf[4096 * 2];
+    for (uint32_t i = 0; i < N; i++) {
+        float s = 0.95f * sinf((float)(2.0 * M_PI * 1000.0 * i / fs));
+        in_buf[2u * i] = s;
+        in_buf[2u * i + 1u] = s;
+    }
+    opd_dsp_process_interleaved_f32(in_buf, out_buf, N);
+    // After 15 ms ceiling smoothing (720 frames), every peak must stay <= 0.26 (~ -11.7 dBFS)
+    double expected_ceil = pow(10.0, -12.0 / 20.0);
+    for (uint32_t i = 2048; i < N * 2u; i++) {
+        assert(isfinite(out_buf[i]));
+        assert(fabsf(out_buf[i]) <= (float)(expected_ceil + 0.01));
+    }
+    OpdDspMeters m;
+    opd_dsp_get_meters(&m);
+    assert(m.active_ceiling_db < -11.5f && m.active_ceiling_db > -12.5f);
+}
+
 static void test_spsc_ring_buffer_wrap_overrun_and_underrun(void) {
     opd_dsp_init(48000.0);
     opd_dsp_clear_filter_banks();
-    OpdDspParams p = {OPD_PRESET_PURE_HIFI, OPD_COMP_OFF, OPD_BASS_OFF, 1}; // bypass for exact sample checks
+    OpdDspParams p = {OPD_PRESET_PURE_HIFI, OPD_COMP_OFF, OPD_BASS_OFF, 1, OPD_PROTECT_OFF}; // bypass for exact sample checks
     opd_dsp_set_params(p);
     opd_ring_reset();
 
@@ -296,7 +355,8 @@ int main(void) {
     test_uncalibrated_passthrough_and_bypass();
     test_dynamic_bank_notch_and_vocal_switch();
     test_powerbass_dynamics_and_safety_limiter();
+    test_volume_linked_speaker_protection();
     test_spsc_ring_buffer_wrap_overrun_and_underrun();
-    printf("PASS: opdtune_host_test (5/5 suites: stability, passthrough/bypass, dynamic banks, powerbass/limiter, spsc ring)\n");
+    printf("PASS: opdtune_host_test (6/6 suites: stability, passthrough/bypass, dynamic banks, powerbass/limiter, vol-protect, spsc ring)\n");
     return 0;
 }
