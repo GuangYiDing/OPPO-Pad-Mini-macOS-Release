@@ -294,6 +294,31 @@ static void testWiseRgbLux() {
     CHECK(!wiseRgbMilliLux(m, &mlux) && mlux == -1, "short event has no lux");
 }
 
+static void testAutoOrientFailover() {
+    // 1. Auto mode + device_orient subscribed but NEVER emitted a valid 0..3 event -> accel MUST take over!
+    CHECK(shouldPublishAccelOrient(0u, true, false, -1, 0ULL, 1, 1000ULL),
+          "auto mode fails over to accel when device_orient never emitted valid orient");
+    // 2. Auto mode + device_orient inactive -> accel allowed
+    CHECK(shouldPublishAccelOrient(0u, false, false, -1, 0ULL, 0, 1000ULL),
+          "auto mode uses accel when device_orient inactive");
+    // 3. Auto mode + device_orient fresh & agrees -> no duplicate accel publish
+    CHECK(!shouldPublishAccelOrient(0u, true, true, 0, 5000ULL, 0, 5500ULL),
+          "auto mode avoids duplicate publish when accel matches device_orient");
+    // 4. Auto mode + device_orient fresh (< 2s) & differs -> defer to device_orient briefly
+    CHECK(!shouldPublishAccelOrient(0u, true, true, 0, 5000ULL, 1, 6500ULL),
+          "auto mode lets fresh device_orient settle before failover");
+    // 5. Auto mode + device_orient stale (>= 2s) & differs -> accel fails over cleanly!
+    CHECK(shouldPublishAccelOrient(0u, true, true, 0, 5000ULL, 1, 7000ULL),
+          "auto mode fails over to accel when device_orient goes stale");
+    // 6. Explicit mode overrides (1 = do-only, 2 = accel-only) + invalid accel bounds
+    CHECK(!shouldPublishAccelOrient(1u, false, false, -1, 0ULL, 1, 10000ULL),
+          "do-only mode never publishes accel");
+    CHECK(shouldPublishAccelOrient(2u, true, true, 0, 5000ULL, 0, 5000ULL),
+          "accel-only mode always publishes valid accel");
+    CHECK(!shouldPublishAccelOrient(2u, false, false, -1, 0ULL, -1, 5000ULL),
+          "invalid accel orient rejected");
+}
+
 int main() {
     testSmmuGuard();
     testPathMappingAndArchive();
@@ -302,8 +327,9 @@ int main() {
     testSnsQmiAndProtobuf();
     testOrientDebounceStateMachine();
     testWiseRgbLux();
+    testAutoOrientFailover();
     if (gFails == 0) {
-        std::printf("orient_host_test: ALL 7 SUITES PASS\n");
+        std::printf("orient_host_test: ALL 8 SUITES PASS\n");
         return 0;
     }
     std::fprintf(stderr, "orient_host_test: %d FAILURES\n", gFails);

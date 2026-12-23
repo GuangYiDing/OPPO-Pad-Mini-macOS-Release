@@ -960,4 +960,29 @@ static inline int32_t mapDeviceOrientMilli(int32_t valMilli, bool oneBased, uint
     return q;
 }
 
+// Auto-mode (`orientSource == 0`) arbitration between ADSP `device_orient` and
+// local `accel` debounce filter:
+//   - orientSource == 2: always allow accel.
+//   - orientSource == 1: device_orient only (never accel).
+//   - orientSource == 0 (auto): allow accel when device_orient is inactive,
+//     OR has never emitted a valid 0..3 orientation yet (`!devOrientHasValid`),
+//     OR has gone stale (`nowMs - devOrientLastValidMs >= staleMs`) while accel
+//     detected a different quadrant (`accelOrient != lastDevOrient`).
+static inline bool shouldPublishAccelOrient(uint32_t orientSource,
+                                            bool devOrientActive,
+                                            bool devOrientHasValid,
+                                            int32_t lastDevOrient,
+                                            uint64_t devOrientLastValidMs,
+                                            int32_t accelOrient,
+                                            uint64_t nowMs,
+                                            uint64_t staleMs = 2000ULL) {
+    if (accelOrient < 0 || accelOrient > 3) return false;
+    if (orientSource == 2u) return true;
+    if (orientSource != 0u) return false;
+    if (!devOrientActive) return true;
+    if (!devOrientHasValid) return true;
+    if (accelOrient == lastDevOrient) return false;
+    return (nowMs >= devOrientLastValidMs && (nowMs - devOrientLastValidMs) >= staleMs);
+}
+
 } // namespace opd2515_orient
