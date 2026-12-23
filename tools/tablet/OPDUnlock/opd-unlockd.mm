@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 #import <os/log.h>
+#include <IOKit/IOKitLib.h>
 #include <libproc.h>
 #include <mach/mach_time.h>
 #include <pwd.h>
@@ -19,6 +20,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <atomic>
 #include <cstring>
 #include <ctime>
 #include <mutex>
@@ -43,8 +45,44 @@ void onSignal(int) {
     gRunning = 0;
 }
 
-void notifyKernelLockState(int32_t locked) {
-    (void)sysctlbyname("kern.opd2515_lock_state", nullptr, nullptr, &locked, sizeof(locked));
+std::atomic<int32_t> gLastKernelLockState{-1};
+
+void notifyKernelLockState(int32_t locked, bool force = false) {
+    int32_t val = locked ? 1 : 0;
+    const int32_t prev = gLastKernelLockState.exchange(val, std::memory_order_acq_rel);
+    if (!force && prev == val) return;
+    (void)sysctlbyname("kern.opd2515_lock_state", nullptr, nullptr, &val, sizeof(val));
+}
+
+// Root-safe IORegistry lock detection: catches in-place macOS Lock Screen and
+// PR #57 idle OLED lock where SCDynamicStore console user remains UID 501.
+bool isIORegistryScreenLocked() {
+    @autoreleasepool {
+        io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
+        if (!root) return false;
+        id lockedProp = CFBridgingRelease(
+            IORegistryEntryCreateCFProperty(root, CFSTR("IOConsoleLocked"), kCFAllocatorDefault, 0));
+        id usersProp = CFBridgingRelease(
+            IORegistryEntryCreateCFProperty(root, CFSTR("IOConsoleUsers"), kCFAllocatorDefault, 0));
+        IOObjectRelease(root);
+
+        if ([lockedProp isKindOfClass:NSNumber.class] && [lockedProp boolValue]) {
+            return true;
+        }
+        if ([usersProp isKindOfClass:NSArray.class]) {
+            for (id item in (NSArray *)usersProp) {
+                if (![item isKindOfClass:NSDictionary.class]) continue;
+                NSDictionary *u = (NSDictionary *)item;
+                id onConsole = u[@"kCGSSessionOnConsoleKey"];
+                if ([onConsole isKindOfClass:NSNumber.class] && ![onConsole boolValue]) continue;
+                id screenLocked = u[@"CGSSessionScreenIsLocked"];
+                if ([screenLocked isKindOfClass:NSNumber.class] && [screenLocked boolValue]) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 }
 
 void applyWakePrefsToKernel(bool tapWakeEnable, uint32_t lockIdleSec) {
@@ -104,11 +142,28 @@ public:
 
         dispatch_sync(queue_, ^{
             started_ = true;
+            bool tapWakeLive = false;
+            uint32_t lockIdleLive = 0u;
+            readWakePrefsFromKernel(tapWakeLive, lockIdleLive);
+            lockIdleWatch_ = (lockIdleLive > 0u);
             consoleIsUid0_ = queryConsoleIsUid0Locked(/*fallbackValue=*/false);
-            notifyKernelLockState(consoleIsUid0_ ? 1 : 0);
+            notifyKernelLockState((consoleIsUid0_ || isIORegistryScreenLocked()) ? 1 : 0, /*force=*/true);
             AudioMxdProbe p = probeAudioMxdLocked(/*needCpuTime=*/false);
             AudioSpinDecision d = guard_.onDaemonStartup(consoleIsUid0_, p.pid, p.isStopped);
             applyDecisionLocked(d, "startup");
+            reconcileTimerLocked();
+        });
+    }
+
+    void setLockIdleWatch(bool active) {
+        if (!queue_) return;
+        dispatch_async(queue_, ^{
+            if (!started_) return;
+            lockIdleWatch_ = active;
+            if (active) {
+                const bool ioLocked = isIORegistryScreenLocked();
+                notifyKernelLockState((consoleIsUid0_ || touchAcquired_ || ioLocked) ? 1 : 0);
+            }
             reconcileTimerLocked();
         });
     }
@@ -256,7 +311,7 @@ private:
         if (!consoleIsUid0_) {
             touchAcquired_ = false;
         }
-        notifyKernelLockState((consoleIsUid0_ || touchAcquired_) ? 1 : 0);
+        notifyKernelLockState((consoleIsUid0_ || touchAcquired_ || isIORegistryScreenLocked()) ? 1 : 0);
         AudioMxdProbe p = probeAudioMxdLocked(/*needCpuTime=*/false);
         AudioSpinDecision d = guard_.onConsoleUserChanged(consoleIsUid0_, p.pid, p.isStopped);
         applyDecisionLocked(d, "console_user_changed");
@@ -269,17 +324,20 @@ private:
         if (!consoleIsUid0_) {
             touchAcquired_ = false;
         }
-        AudioMxdProbe p = probeAudioMxdLocked(/*needCpuTime=*/consoleIsUid0_);
-        AudioSpinSample s;
-        s.nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        s.consoleIsUid0 = consoleIsUid0_;
-        s.touchAcquired = touchAcquired_;
-        s.targetPid = p.pid;
-        s.targetCpuTimeNs = p.cpuTimeNs;
-        s.targetCpuTimeValid = p.hasCpuTime;
-        s.targetIsStopped = p.isStopped;
-        AudioSpinDecision d = guard_.evaluateSample(s);
-        applyDecisionLocked(d, "tick");
+        notifyKernelLockState((consoleIsUid0_ || touchAcquired_ || isIORegistryScreenLocked()) ? 1 : 0);
+        if (guard_.shouldPoll(consoleIsUid0_, touchAcquired_)) {
+            AudioMxdProbe p = probeAudioMxdLocked(/*needCpuTime=*/consoleIsUid0_);
+            AudioSpinSample s;
+            s.nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            s.consoleIsUid0 = consoleIsUid0_;
+            s.touchAcquired = touchAcquired_;
+            s.targetPid = p.pid;
+            s.targetCpuTimeNs = p.cpuTimeNs;
+            s.targetCpuTimeValid = p.hasCpuTime;
+            s.targetIsStopped = p.isStopped;
+            AudioSpinDecision d = guard_.evaluateSample(s);
+            applyDecisionLocked(d, "tick");
+        }
         reconcileTimerLocked();
     }
 
@@ -307,7 +365,7 @@ private:
 
     void reconcileTimerLocked() {
         if (!timer_) return;
-        const bool wantPoll = guard_.shouldPoll(consoleIsUid0_, touchAcquired_);
+        const bool wantPoll = guard_.shouldPoll(consoleIsUid0_, touchAcquired_) || lockIdleWatch_;
         if (wantPoll && !timerArmed_) {
             dispatch_source_set_timer(timer_,
                                       dispatch_time(DISPATCH_TIME_NOW, 100LL * NSEC_PER_MSEC),
@@ -327,6 +385,7 @@ private:
     AudioSpinGuard            guard_;
     bool                      touchAcquired_ = false;
     bool                      consoleIsUid0_ = false;
+    bool                      lockIdleWatch_ = false;
     bool                      timerArmed_    = false;
     bool                      started_       = false;
     int32_t                   cachedPid_     = -1;
@@ -828,6 +887,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             }
         }
         applyWakePrefsToKernel(next.tapToWakeEnable, next.lockIdleAutoOffSec);
+        gAudioSpinGuard.setLockIdleWatch(next.lockIdleAutoOffSec > 0u);
         os_log(OS_LOG_DEFAULT,
                "[opd-unlockd] set_wake_prefs tapWake=%d lockIdleSec=%u (pid=%d)",
                (int)next.tapToWakeEnable, next.lockIdleAutoOffSec, peer.pid);
@@ -982,7 +1042,7 @@ int main() {
     }
 
     gAudioSpinGuard.shutdown();
-    notifyKernelLockState(0);
+    notifyKernelLockState(0, /*force=*/true);
     close(sfd);
     unlink(kSockPath);
     return 0;
