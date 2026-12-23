@@ -88,6 +88,9 @@ final class OPDFocusMonitor {
     private(set) var lastInputContextKind: OPDInputContextKind = .normal
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
     var onScreenLockedDetected: (() -> Void)?
+    /// Receives taps while the keyboard serves the stock lock screen; the argument tells whether
+    /// the tap landed on the keyboard itself.
+    var onLockScreenTouch: ((Bool) -> Void)?
     private var wasScreenLocked: Bool = false
 
     private var hideWork: DispatchWorkItem?
@@ -468,12 +471,17 @@ final class OPDFocusMonitor {
     /// the password prompt closes (true -> false).
     private func checkSecureInputTransition(trigger: String) {
         let nowSecure = IsSecureEventInputEnabled()
+        if let keyboard, keyboard.isLockScreenActive {
+            // OPDLockScreenCoordinator owns visibility here.
+            wasSecureInputActive = nowSecure
+            wasScreenLocked = true
+            return
+        }
         let locked = nowSecure && isSessionScreenLocked()
         let prevLocked = wasScreenLocked
         wasScreenLocked = locked
-        // If native LockScreen (e.g. Ctrl+Cmd+Q) is active, notify on rising edge ONLY
-        // (fallback in case distnoted delayed com.apple.screenIsLocked) and skip showing
-        // the hidden Aqua keyboard.
+        // On the native LockScreen, notify on the rising edge only (fallback in case distnoted
+        // delayed com.apple.screenIsLocked). OPDUnlock or OPDLockScreenCoordinator takes over.
         if locked {
             wasSecureInputActive = nowSecure
             if !prevLocked {
@@ -506,11 +514,29 @@ final class OPDFocusMonitor {
             )
             lastAutoShowTime = now
             kbd.show(animated: true, perfContext: ctx)
-        } else if prev && !nowSecure && openedBySecureInput {
+        } else if prev && !nowSecure {
+            let opened = openedBySecureInput
             openedBySecureInput = false
-            if let kbd = keyboard, kbd.isVisible && currentFocusedHash == 0 {
+            if NSApp.keyWindow != nil {
+                followOwnWindowFocus(openedBySecureInput: opened, attemptsLeft: 12)
+            } else if opened, let kbd = keyboard, kbd.isVisible && currentFocusedHash == 0 {
                 scheduleAutoHide()
             }
+        }
+    }
+
+    /// The AX observer does not watch this process, and in this app's window the next field takes focus some time
+    /// after the password field has given it up. Wait up to 0.6 s for it before hiding the keyboard.
+    private func followOwnWindowFocus(openedBySecureInput opened: Bool, attemptsLeft: Int) {
+        guard let kbd = keyboard, kbd.isVisible, !IsSecureEventInputEnabled() else { return }
+        if OPDOwnWindowKeys.focusedTextView != nil {
+            onFocusedElementChanged?(.normal)
+        } else if attemptsLeft > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.followOwnWindowFocus(openedBySecureInput: opened, attemptsLeft: attemptsLeft - 1)
+            }
+        } else if opened && currentFocusedHash == 0 {
+            scheduleAutoHide()
         }
     }
 
@@ -631,6 +657,10 @@ final class OPDFocusMonitor {
             lastHidTouchDownTime = timestamp
         }
         guard let kbd = keyboard else { return }
+        if kbd.isLockScreenActive, let onLockScreenTouch {
+            onLockScreenTouch(kbd.containsScreenPoint(loc))
+            return
+        }
         if kbd.containsScreenPoint(loc) {
             doubleTapDetector.reset()
             cancelDoubleTapBurst()
@@ -1126,7 +1156,7 @@ final class OPDFocusMonitor {
         }
 
         if res.editable {
-            // Never pop the Aqua-session virtual keyboard over macOS's native LockScreen
+            // Desktop focus rules do not apply to the native LockScreen
             // (e.g. spurious AXTextField focus on loginwindow while switching to OPDUnlock).
             if (trigger == "ax_focus" || IsSecureEventInputEnabled()) && isSessionScreenLocked() {
                 return false
@@ -1361,6 +1391,9 @@ final class OPDFocusMonitor {
         let work = DispatchWorkItem { [weak self] in
             guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled else { return }
             if IsSecureEventInputEnabled() || kbd.isTypingRecently { return }
+            // This app's panels take the keyboard focus without becoming the front app, so the front app
+            // reports no text field while one of ours is being edited.
+            if OPDOwnWindowKeys.focusedTextView != nil { return }
             opdKbdPerfLog("[kbd-focus] autoHide firing activePID=\(self.activePID) lastFocusedPID=\(self.lastFocusedPID)")
             kbd.hide(animated: true, manual: false)
         }
