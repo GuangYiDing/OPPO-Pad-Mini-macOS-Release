@@ -1259,8 +1259,9 @@ static void testWpa3SaePmfAndHe160() {
         o += 2u + elen;
     }
     assert(foundEapAkm);
-    // QCA WMI auth enumeration: RSNA/802.1X=0x0a, RSNA_PSK=0x0b, CCKM_RSNA=0x0c.
-    assert(kWmiAuthWpa2Eap == 0x0au && kWmiAuthWpa2Psk == 0x0bu);
+    // WCN7750 WMI auth enum from qca_cld3 disassembly/CLO fw-api:
+    // RSNA/EAP=0x06 and RSNA_PSK=0x0b.
+    assert(kWmiAuthWpa2Eap == 0x06u && kWmiAuthWpa2Psk == 0x0bu);
     uint8_t paEap[512] = {};
     assert(buildWmiPeerAssocCmd(paEap, sizeof(paEap), 0u, apMac, 4u, 0x0431u,
                                 true, true, true, false, false, false, false,
