@@ -88,41 +88,49 @@ enum PwrMode : uint32_t {
 volatile uint32_t gScreenOff = 0;
 volatile uint64_t gScreenOffSinceAbs = 0ULL;
 static volatile uint32_t gTouchWakeReq = 0u;
-static volatile uint64_t gTouchWakeSinceAbs = 0ULL;
-static volatile uint32_t gLockScreenActive = 0u;
-static volatile uint32_t gLockIdleSec = 0u; // 0 = off by default; set via sysctl or enabled with tapwake=1
+static opd2515_touch::LockIdleState gLockIdle = {};
+static IOLock *gLockIdleLock = nullptr;
 static struct sysctl_oid gOidLockState;
 static struct sysctl_oid gOidLockIdleSec;
 static bool gLockSysctlRegistered = false;
 
+static uint64_t nowMonotonicNs() {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
 static int sysctlLockState(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    int32_t val = static_cast<int32_t>(__atomic_load_n(&gLockScreenActive, __ATOMIC_ACQUIRE));
+    int32_t val = 0;
+    if (gLockIdleLock) {
+        IOLockLock(gLockIdleLock);
+        val = gLockIdle.lockScreenActive ? 1 : 0;
+        IOLockUnlock(gLockIdleLock);
+    }
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
-    if (err == 0 && req->newptr != USER_ADDR_NULL) {
-        const uint32_t next = (val != 0) ? 1u : 0u;
-        __atomic_store_n(&gLockScreenActive, next, __ATOMIC_RELEASE);
-        if (next == 0u) {
-            __atomic_store_n(&gTouchWakeSinceAbs, 0ULL, __ATOMIC_RELEASE);
-        } else if (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) == 0u &&
-                   __atomic_load_n(&gLockIdleSec, __ATOMIC_ACQUIRE) > 0u) {
-            __atomic_store_n(&gTouchWakeSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
-        }
+    if (err == 0 && req->newptr != USER_ADDR_NULL && gLockIdleLock) {
+        const uint64_t nowNs = nowMonotonicNs();
+        IOLockLock(gLockIdleLock);
+        opd2515_touch::lockIdleSetLockState(gLockIdle, val != 0, nowNs);
+        IOLockUnlock(gLockIdleLock);
     }
     return err;
 }
 
 static int sysctlLockIdleSec(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    int32_t val = static_cast<int32_t>(__atomic_load_n(&gLockIdleSec, __ATOMIC_ACQUIRE));
+    int32_t val = 0;
+    if (gLockIdleLock) {
+        IOLockLock(gLockIdleLock);
+        val = static_cast<int32_t>(gLockIdle.idleTimeoutSec);
+        IOLockUnlock(gLockIdleLock);
+    }
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
-    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+    if (err == 0 && req->newptr != USER_ADDR_NULL && gLockIdleLock) {
         const uint32_t clamped = opd2515_touch::clampLockIdleSec(val);
-        __atomic_store_n(&gLockIdleSec, clamped, __ATOMIC_RELEASE);
-        if (clamped == 0u) {
-            __atomic_store_n(&gTouchWakeSinceAbs, 0ULL, __ATOMIC_RELEASE);
-        } else if (__atomic_load_n(&gLockScreenActive, __ATOMIC_ACQUIRE) != 0u &&
-                   __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) == 0u) {
-            __atomic_store_n(&gTouchWakeSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
-        }
+        const uint64_t nowNs = nowMonotonicNs();
+        IOLockLock(gLockIdleLock);
+        opd2515_touch::lockIdleSetTimeoutSec(gLockIdle, clamped, nowNs);
+        IOLockUnlock(gLockIdleLock);
     }
     return err;
 }
@@ -309,7 +317,11 @@ void applyScreenOffState(bool wantOff, const char *reason) {
     if (wantOff == wasOff) { IOLockUnlock(gScreenLock); return; }
     const char *src = reason ? reason : "btn";
     if (wantOff) {
-        __atomic_store_n(&gTouchWakeSinceAbs, 0ULL, __ATOMIC_RELEASE);
+        if (gLockIdleLock) {
+            IOLockLock(gLockIdleLock);
+            opd2515_touch::lockIdleOnScreenOff(gLockIdle);
+            IOLockUnlock(gLockIdleLock);
+        }
         uint32_t ka = opd2515_kbd_get_keepalive();
         if (ka > 0) __atomic_store_n(&gSavedKeepalive, ka, __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOffSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
@@ -351,10 +363,11 @@ void applyScreenOffState(bool wantOff, const char *reason) {
         opd2515_dp_set_screen_off(0);      // Resume external DP display if still connected
         opd2515_kbd_send_wake();           // Full macOS display wake
         const bool fromTouchWake = (reason && strcmp(reason, "touch_wake") == 0);
-        if (fromTouchWake ||
-            (__atomic_load_n(&gLockScreenActive, __ATOMIC_ACQUIRE) != 0u &&
-             __atomic_load_n(&gLockIdleSec, __ATOMIC_ACQUIRE) > 0u)) {
-            __atomic_store_n(&gTouchWakeSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+        if (gLockIdleLock) {
+            const uint64_t nowNs = nowMonotonicNs();
+            IOLockLock(gLockIdleLock);
+            opd2515_touch::lockIdleOnScreenOn(gLockIdle, fromTouchWake, nowNs);
+            IOLockUnlock(gLockIdleLock);
         }
         if (gBtn.logEdges) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN ON (OLED restored + IMU resumed + full wake)\r\n", src);
@@ -364,14 +377,7 @@ void applyScreenOffState(bool wantOff, const char *reason) {
 }
 
 void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
-    if (__atomic_load_n(&gLockScreenActive, __ATOMIC_ACQUIRE) != 0u) {
-        if (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) == 0u &&
-            __atomic_load_n(&gLockIdleSec, __ATOMIC_ACQUIRE) > 0u) {
-            __atomic_store_n(&gTouchWakeSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
-        }
-    } else {
-        __atomic_store_n(&gTouchWakeSinceAbs, 0ULL, __ATOMIC_RELEASE);
-    }
+    opd2515_buttons_notify_user_activity();
     const uint32_t pressed  = now & ~prev;
     const uint32_t released = prev & ~now;
     const bool pwrHeld = (now & 1u) != 0u;
@@ -476,23 +482,15 @@ void buttonPollThread(void *, wait_result_t) {
                 applyScreenOffState(false, "touch_wake");
             }
         }
-        const uint64_t wakeSince = __atomic_load_n(&gTouchWakeSinceAbs, __ATOMIC_ACQUIRE);
-        if (wakeSince != 0ULL) {
-            if (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u) {
-                __atomic_store_n(&gTouchWakeSinceAbs, 0ULL, __ATOMIC_RELEASE);
-            } else {
-                const uint64_t nowAbs = mach_absolute_time();
-                if (nowAbs > wakeSince) {
-                    uint64_t elapsedNs = 0ULL;
-                    absolutetime_to_nanoseconds(nowAbs - wakeSince, &elapsedNs);
-                    const uint32_t cfgSec = __atomic_load_n(&gLockIdleSec, __ATOMIC_ACQUIRE);
-                    const uint32_t effSec = (cfgSec > 0u) ? cfgSec : opd2515_touch::kLockIdleDefaultSec;
-                    if (elapsedNs >= static_cast<uint64_t>(effSec) * 1000ULL * NSEC_PER_MSEC) {
-                        __atomic_store_n(&gTouchWakeSinceAbs, 0ULL, __ATOMIC_RELEASE);
-                        applyScreenOffState(true, "touch_idle");
-                    }
-                }
-            }
+        bool lockIdleTimedOut = false;
+        if (gLockIdleLock) {
+            const uint64_t nowNs = nowMonotonicNs();
+            IOLockLock(gLockIdleLock);
+            lockIdleTimedOut = opd2515_touch::lockIdleCheckTimeout(gLockIdle, nowNs);
+            IOLockUnlock(gLockIdleLock);
+        }
+        if (lockIdleTimedOut) {
+            applyScreenOffState(true, "touch_idle");
         }
         const bool lpmSleep = (opd2515_lpm_is_sleeping() != 0);
         const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
@@ -769,21 +767,21 @@ extern "C" void opd2515_buttons_request_touch_wake(void) {
 }
 
 extern "C" void opd2515_buttons_notify_user_activity(void) {
-    if (__atomic_load_n(&gLockScreenActive, __ATOMIC_ACQUIRE) != 0u) {
-        if (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) == 0u &&
-            __atomic_load_n(&gLockIdleSec, __ATOMIC_ACQUIRE) > 0u) {
-            __atomic_store_n(&gTouchWakeSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
-        }
-    } else if (__atomic_load_n(&gTouchWakeSinceAbs, __ATOMIC_ACQUIRE) != 0ULL) {
-        __atomic_store_n(&gTouchWakeSinceAbs, 0ULL, __ATOMIC_RELEASE);
-    }
+    if (!gLockIdleLock) return;
+    const uint64_t nowNs = nowMonotonicNs();
+    IOLockLock(gLockIdleLock);
+    opd2515_touch::lockIdleOnUserActivity(gLockIdle, nowNs);
+    IOLockUnlock(gLockIdleLock);
 }
 
 extern "C" void opd2515_buttons_set_default_lock_idle_sec(uint32_t sec) {
-    uint32_t expected = 0u;
-    (void)__atomic_compare_exchange_n(&gLockIdleSec, &expected,
-                                      opd2515_touch::clampLockIdleSec(static_cast<int32_t>(sec)),
-                                      false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (gLockIdleLock) {
+        IOLockLock(gLockIdleLock);
+        opd2515_touch::lockIdleSetDefaultTimeoutSec(gLockIdle, sec);
+        IOLockUnlock(gLockIdleLock);
+    } else {
+        opd2515_touch::lockIdleSetDefaultTimeoutSec(gLockIdle, sec);
+    }
 }
 
 // Delay aggressive 2 fps lock-screen pacing & 1.2 GHz CPU ceiling for 3 s after
@@ -819,6 +817,12 @@ extern "C" void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVo
 
 extern "C" void opd2515_buttons_init(void) {
     if (!gScreenLock) gScreenLock = IOLockAlloc();
+    if (!gLockIdleLock) {
+        const uint32_t preBootTimeout = gLockIdle.idleTimeoutSec;
+        opd2515_touch::lockIdleInit(gLockIdle);
+        gLockIdle.idleTimeoutSec = preBootTimeout;
+        gLockIdleLock = IOLockAlloc();
+    }
     if (!gLockSysctlRegistered) {
         memset(&gOidLockState, 0, sizeof(gOidLockState));
         gOidLockState.oid_parent  = &sysctl__kern_children;

@@ -86,6 +86,7 @@ volatile uint32_t opd2515_touch_max_y = 2520;
 void opd2515_buttons_request_touch_wake(void);
 void opd2515_buttons_notify_user_activity(void);
 void opd2515_buttons_set_default_lock_idle_sec(uint32_t sec);
+int  opd2515_lpm_is_sleeping(void);
 
 static volatile uint32_t gTouchSleeping = 0;
 void opd2515_touch_set_sleep(int sleep) {
@@ -2141,7 +2142,8 @@ void touchBringupThread(void *, wait_result_t) {
     opd2515_touch::tapWakeReset(tapWake);
     for (;;) {
         const bool sleeping = (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u);
-        if (sleeping && __atomic_load_n(&gTouchTapWakeEnable, __ATOMIC_ACQUIRE) == 0u) {
+        const bool lpmSleep = (opd2515_lpm_is_sleeping() != 0);
+        if (lpmSleep || (sleeping && __atomic_load_n(&gTouchTapWakeEnable, __ATOMIC_ACQUIRE) == 0u)) {
             wasSleeping = false;
             opd2515_touch::tapWakeReset(tapWake);
             IOSleep(200);
@@ -2317,7 +2319,7 @@ void touchBringupThread(void *, wait_result_t) {
         }
 
         // 40 ms lift timeout if stylus leaves proximity and GT9966 stops emitting type=0x05 frames
-        if (gStylusFilter.active) {
+        if (!sleeping && gStylusFilter.active) {
             uint64_t nowAbs = mach_absolute_time();
             uint64_t lastAbs = gStylusLastAbs;
             if (nowAbs > lastAbs) {
@@ -2387,7 +2389,7 @@ void touchBringupThread(void *, wait_result_t) {
         __atomic_store_n(&gInFrameDma, 0u, __ATOMIC_RELEASE);
         if (frc != 0) {
             gTouchSpiErr = gTouchSpiErr + 1;
-            IOSleep(4);
+            IOSleep(sleeping ? 100 : 4);
             continue;
         }
         const uint64_t captureAbs = mach_absolute_time();
@@ -2417,6 +2419,24 @@ void touchBringupThread(void *, wait_result_t) {
         // Ack frame flag byte immediately so GT9966 starts capturing the next capacitive frame
         uint8_t zero = 0;
         goodixSpiWrite(*s, s->frameDataAddr, &zero, 1);
+
+        // Low-power sleep early exit: skip all stylus parsing, uplink extraction, logging, and HBP.
+        if (sleeping) {
+            if (fbuf[1] != 0x05u && reqReadLen >= GoodixSession::kFrameReadLen && s->baseReady) {
+                const uint8_t *mat = fbuf + GoodixSession::kFrameHdrLen;
+                constexpr uint32_t kN = GoodixSession::kMaxTaxels; // 1536
+                uint64_t capNsSleep = 0ULL;
+                absolutetime_to_nanoseconds(captureAbs, &capNsSleep);
+                const int32_t sgn = gSign ? gSign : gHbpAutoSign;
+                const uint32_t hitCells = opd2515_touch::tapWakeFastScanHits(mat, s->baseFp, kN, sgn, gThresh);
+                if (opd2515_touch::tapWakeStepSleep(tapWake, hitCells, capNsSleep)) {
+                    opd2515_buttons_request_touch_wake();
+                }
+            }
+            prevCount = 0;
+            IOSleep(100);
+            continue;
+        }
 
         if (fbuf[1] == 0x05u) {
             gPenFrameCnt = gPenFrameCnt + 1u;
@@ -2456,10 +2476,8 @@ void touchBringupThread(void *, wait_result_t) {
                     gStylusLastTx = filt.tiltX; gStylusLastTy = filt.tiltY;
                     uint32_t ec = gStylusEmitCnt + 1u;
                     gStylusEmitCnt = ec;
-                    if (!sleeping) {
-                        if (filt.tipDown) opd2515_buttons_notify_user_activity();
-                        opd2515_touch_hid_stylus(fl, filt.x, filt.y, filt.pressure, filt.tiltX, filt.tiltY, captureAbs);
-                    }
+                    if (filt.tipDown) opd2515_buttons_notify_user_activity();
+                    opd2515_touch_hid_stylus(fl, filt.x, filt.y, filt.pressure, filt.tiltX, filt.tiltY, captureAbs);
                     if (ec <= 6u || (ec % 300u) == 0u || !filt.inRange) {
                         sm8845_usbcon_printf("[touch-pen] S #%u r=%u t=%u xy=(%u,%u) p=%u tilt=(%d,%d) pk=(%d,%d)\r\n",
                                              ec, filt.inRange ? 1u : 0u, filt.tipDown ? 1u : 0u,
@@ -2488,21 +2506,6 @@ void touchBringupThread(void *, wait_result_t) {
 
         const uint8_t *mat = fbuf + GoodixSession::kFrameHdrLen;
         constexpr uint32_t kN = GoodixSession::kMaxTaxels; // 1536
-
-        if (sleeping) {
-            if (s->baseReady) {
-                uint64_t capNsSleep = 0ULL;
-                absolutetime_to_nanoseconds(captureAbs, &capNsSleep);
-                const int32_t sgn = gSign ? gSign : gHbpAutoSign;
-                const uint32_t hitCells = opd2515_touch::tapWakeFastScanHits(mat, s->baseFp, kN, sgn, gThresh);
-                if (opd2515_touch::tapWakeStepSleep(tapWake, hitCells, capNsSleep)) {
-                    opd2515_buttons_request_touch_wake();
-                }
-            }
-            prevCount = 0;
-            IOSleep(100);
-            continue;
-        }
 
         if (!s->baseReady) {
             // Discard first 40 warm-up frames after reset/recal so AFE settles completely (~0.4s),

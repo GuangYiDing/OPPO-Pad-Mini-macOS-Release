@@ -509,6 +509,21 @@ inline uint32_t clampLockIdleSec(int32_t sec) {
     return (u > kLockIdleMaxSec) ? kLockIdleMaxSec : u;
 }
 
+inline void lockIdleSetTimeoutSec(LockIdleState &st, uint32_t sec, uint64_t nowNs) {
+    st.idleTimeoutSec = clampLockIdleSec(static_cast<int32_t>(sec));
+    if (st.idleTimeoutSec == 0u) {
+        st.idleSinceNs = 0ULL;
+    } else if (st.lockScreenActive && !st.screenOff) {
+        st.idleSinceNs = nowNs;
+    }
+}
+
+inline void lockIdleSetDefaultTimeoutSec(LockIdleState &st, uint32_t sec) {
+    if (st.idleTimeoutSec == 0u) {
+        st.idleTimeoutSec = clampLockIdleSec(static_cast<int32_t>(sec));
+    }
+}
+
 inline void lockIdleSetLockState(LockIdleState &st, bool locked, uint64_t nowNs) {
     st.lockScreenActive = locked;
     if (!locked) {
@@ -525,7 +540,7 @@ inline void lockIdleOnScreenOff(LockIdleState &st) {
 
 inline void lockIdleOnScreenOn(LockIdleState &st, bool fromTouchWake, uint64_t nowNs) {
     st.screenOff = false;
-    if ((st.lockScreenActive && st.idleTimeoutSec > 0u) || fromTouchWake) {
+    if (st.idleTimeoutSec > 0u && (st.lockScreenActive || fromTouchWake)) {
         st.idleSinceNs = nowNs;
     } else {
         st.idleSinceNs = 0ULL;
@@ -544,15 +559,17 @@ inline void lockIdleOnUserActivity(LockIdleState &st, uint64_t nowNs) {
 }
 
 inline bool lockIdleCheckTimeout(LockIdleState &st, uint64_t nowNs) {
-    if (st.idleSinceNs == 0ULL) return false;
+    if (st.idleSinceNs == 0ULL || st.idleTimeoutSec == 0u) {
+        st.idleSinceNs = 0ULL;
+        return false;
+    }
     if (st.screenOff) {
         st.idleSinceNs = 0ULL;
         return false;
     }
-    const uint32_t effSec = (st.idleTimeoutSec > 0u) ? st.idleTimeoutSec : kLockIdleDefaultSec;
     if (nowNs <= st.idleSinceNs) return false;
     const uint64_t elapsedNs = nowNs - st.idleSinceNs;
-    const uint64_t limitNs   = static_cast<uint64_t>(effSec) * 1000000000ULL;
+    const uint64_t limitNs   = static_cast<uint64_t>(st.idleTimeoutSec) * 1000000000ULL;
     if (elapsedNs >= limitNs) {
         st.idleSinceNs = 0ULL;
         return true;
