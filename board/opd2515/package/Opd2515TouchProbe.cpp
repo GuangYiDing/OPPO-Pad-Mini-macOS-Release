@@ -87,7 +87,6 @@ void opd2515_buttons_request_touch_wake(void);
 void opd2515_buttons_notify_user_activity(void);
 void opd2515_buttons_set_default_lock_idle_sec(uint32_t sec);
 int  opd2515_lpm_is_sleeping(void);
-
 static volatile uint32_t gTouchSleeping = 0;
 void opd2515_touch_set_sleep(int sleep) {
     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
@@ -102,7 +101,7 @@ void opd2515_touch_set_sink(void (*sink)(void *), void *ctx) {
 
 namespace {
 
-static volatile uint32_t gTouchTapWakeEnable = 0u; // Default OFF to preserve stock 539 mW ULPS sleep baseline
+static volatile uint32_t gTouchTapWakeEnable = 0u; // Default OFF to preserve stock ULPS sleep baseline
 static struct sysctl_oid gOidTapWake;
 static bool gTapWakeSysctlReg = false;
 
@@ -2399,7 +2398,7 @@ void touchBringupThread(void *, wait_result_t) {
         }
 
         // Drain 8-slot lock-free pen downlink command queue (handles rapid BLE notify bursts like 6a 02 + 69 03 + 6d 41)
-        while (__atomic_load_n(&gPenCmdHead, __ATOMIC_RELAXED) != __atomic_load_n(&gPenCmdTail, __ATOMIC_ACQUIRE)) {
+        while (!sleeping && __atomic_load_n(&gPenCmdHead, __ATOMIC_RELAXED) != __atomic_load_n(&gPenCmdTail, __ATOMIC_ACQUIRE)) {
             uint32_t h = gPenCmdHead & 7u;
             uint8_t clen = gPenCmdQ[h].len;
             uint8_t cbuf[16];
@@ -2429,8 +2428,8 @@ void touchBringupThread(void *, wait_result_t) {
             }
         }
 
-        // Short 16-byte header poll (~20 us @ 9.6-10 MHz, matching stock brld_get_framedata)
-        // avoids wasting 2.5-5.1 ms reading the full 3092 B matrix when no new frame is ready!
+        // Short 16-byte header poll (~20 us @ 9.6-10 MHz, matching stock HBP framing)
+        // avoids wasting 1.3-2.6 ms reading the full 3092 B matrix when no new frame is ready!
         uint16_t peekFlen = 0u;
         bool isPenOrUplink = false;
         bool wantPenTrace = false;
@@ -2442,6 +2441,59 @@ void touchBringupThread(void *, wait_result_t) {
                 continue;
             }
             uint16_t peekSeq = le16(hdrPeek + 12);
+            peekFlen = le16(hdrPeek + 6);
+            isPenOrUplink = (hdrPeek[1] == 0x05u) || ((hdrPeek[9] & 0x10u) != 0u);
+            if (gCsumStrict != 0u) {
+                const opd2515_touch::GoodixHbpHeader ph = opd2515_touch::parseGoodixHbpHeader(
+                    hdrPeek, s->hbpProto, static_cast<uint16_t>(GoodixSession::kFrameMaxReadLen));
+                if (ph.status == opd2515_touch::kHbpHdrNotReady) {
+                    gHdrPollMisses = gHdrPollMisses + 1;
+                    uint64_t retryAbs = 0ULL;
+                    nanoseconds_to_absolutetime(500000ULL, &retryAbs); // 500 us fine poll
+                    clock_delay_until(mach_absolute_time() + retryAbs);
+                    continue;
+                }
+                if (ph.status == opd2515_touch::kHbpHdrBadChecksum) {
+                    uint32_t errCnt = gHdrCsumErr + 1u;
+                    gHdrCsumErr = errCnt;
+                    if (errCnt <= 5u || (errCnt & 0xffu) == 0u) {
+                        IOLog("OPD2515-TOUCH: HBP header checksum mismatch #%u (proto=%u): %02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                              errCnt, static_cast<unsigned>(s->hbpProto),
+                              hdrPeek[0], hdrPeek[1], hdrPeek[2], hdrPeek[3], hdrPeek[4], hdrPeek[5], hdrPeek[6], hdrPeek[7],
+                              hdrPeek[8], hdrPeek[9], hdrPeek[10], hdrPeek[11], hdrPeek[12], hdrPeek[13], hdrPeek[14], hdrPeek[15]);
+                    }
+                    uint64_t retryAbs = 0ULL;
+                    nanoseconds_to_absolutetime(500000ULL, &retryAbs);
+                    clock_delay_until(mach_absolute_time() + retryAbs);
+                    continue;
+                }
+                if (ph.status == opd2515_touch::kHbpHdrBadLength) {
+                    uint32_t lenErr = gHdrLenErr + 1u;
+                    gHdrLenErr = lenErr;
+                    if (lenErr <= 5u || (lenErr & 0xffu) == 0u) {
+                        IOLog("OPD2515-TOUCH: HBP header invalid length=%u #%u (proto=%u type=0x%02x)\n",
+                              static_cast<unsigned>(ph.frameLen), lenErr,
+                              static_cast<unsigned>(ph.proto), static_cast<unsigned>(ph.frameType));
+                    }
+                    uint64_t retryAbs = 0ULL;
+                    nanoseconds_to_absolutetime(500000ULL, &retryAbs);
+                    clock_delay_until(mach_absolute_time() + retryAbs);
+                    continue;
+                }
+                gHbpProtoVer = static_cast<uint32_t>(ph.proto);
+                if (ph.hasReset) {
+                    if (handleGoodixResetFlag(s)) {
+                        prevCount = 0u;
+                        IOSleep(10);
+                        continue;
+                    }
+                    IOSleep(2);
+                    continue;
+                }
+                peekSeq = ph.seqTag;
+                peekFlen = ph.frameLen;
+                isPenOrUplink = (ph.frameType == 0x05u) || ph.hasUplink;
+            }
             if (hdrPeek[0] != 0x80u || peekSeq == s->lastFrameSeq) {
                 gHdrPollMisses = gHdrPollMisses + 1;
                 uint64_t retryAbs = 0ULL;
@@ -2449,9 +2501,6 @@ void touchBringupThread(void *, wait_result_t) {
                 clock_delay_until(mach_absolute_time() + retryAbs);
                 continue;
             }
-
-            peekFlen = le16(hdrPeek + 6);
-            isPenOrUplink = (hdrPeek[1] == 0x05u) || ((hdrPeek[9] & 0x10u) != 0u);
             wantPenTrace = (__atomic_load_n(&gPenTrace, __ATOMIC_ACQUIRE) > 0u) &&
                            (isPenOrUplink || __atomic_load_n(&gPenTraceAll, __ATOMIC_ACQUIRE) != 0u);
         }
@@ -2506,19 +2555,24 @@ void touchBringupThread(void *, wait_result_t) {
                 if (errCnt <= 5u || (errCnt & 0xffu) == 0u) {
                     IOLog("OPD2515-TOUCH: full-frame header checksum mismatch #%u\n", errCnt);
                 }
+                if (sleeping) IOSleep(100);
                 continue;
             }
             if (fh.status == opd2515_touch::kHbpHdrBadLength) {
                 gHdrLenErr = gHdrLenErr + 1u;
+                if (sleeping) IOSleep(100);
                 continue;
             }
             if (fh.status != opd2515_touch::kHbpHdrOk) {
+                if (sleeping) IOSleep(100);
                 continue;
             }
             if (fh.hasReset) {
                 if (handleGoodixResetFlag(s)) {
                     prevCount = 0u;
-                    IOSleep(10);
+                    IOSleep(sleeping ? 100 : 10);
+                } else if (sleeping) {
+                    IOSleep(100);
                 }
                 continue;
             }

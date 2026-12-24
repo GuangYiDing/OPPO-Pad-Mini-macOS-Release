@@ -23,8 +23,13 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include "Opd2515IdleDisplay.h"
+#include "Opd2515Dp.h"
+#include "Opd2515Sensors.h"
+#include "Opd2515Camera.h"
 #include "Opd2515TouchProto.h"
 
 extern "C" {
@@ -92,6 +97,8 @@ static IOLock *gLockIdleLock = nullptr;
 static struct sysctl_oid gOidLockState;
 static struct sysctl_oid gOidLockIdleSec;
 static bool gLockSysctlRegistered = false;
+IOLock *gScreenLock = nullptr;
+volatile uint32_t gSavedKeepalive = 45u;
 
 static uint64_t nowMonotonicNs() {
     uint64_t ns = 0ULL;
@@ -133,8 +140,6 @@ static int sysctlLockIdleSec(struct sysctl_oid *, void *, int, struct sysctl_req
     }
     return err;
 }
-IOLock *gScreenLock = nullptr;
-volatile uint32_t gSavedKeepalive = 45u;
 
 // Low two bits are the mode. Off -> on invalidates old work, including
 // a lock intent in flight when the mode changes twice between polls.
@@ -326,7 +331,7 @@ extern "C" void opd2515_buttons_notify_user_activity(void);
 extern "C" void opd2515_buttons_set_default_lock_idle_sec(uint32_t sec);
 
 // Caller owns gScreenLock for the entire transition. Only the idle worker
-// has already confirmed a locked session in the daemon.
+// or lockscreen idle auto-off (already on lockscreen) sets skipLock=true.
 bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLock) {
     const bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
     if (wantOff == wasOff) return false;
@@ -344,17 +349,14 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         __atomic_store_n(&gScreenOffSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOff, 1u, __ATOMIC_RELEASE);
         opd2515_kbd_set_keepalive(0u);
-        const bool isTouchIdle = (reason && strcmp(reason, "touch_idle") == 0);
-        bool usedUnlockAction = (opd2515_touch_ctrl_active() != 0);
-        if (!isTouchIdle) {
-            if (usedUnlockAction) {
-                // Path 2B: let OPDTouchControl invoke SACSwitchToLoginWindow() (when OPDUnlock ON)
-                // or SACLockScreenImmediate() (when OFF) — avoids Ctrl+Cmd+Q double-lock!
-                opd2515_touch_post_lock_action();
-                IOSleep(150);
-            } else {
-                opd2515_hid_key_tap(0x09u, 0x14u); // Fallback Ctrl+Cmd+Q lock screen
-            }
+        bool usedUnlockAction = !skipLock && (opd2515_touch_ctrl_active() != 0);
+        if (usedUnlockAction) {
+            // Path 2B: let OPDTouchControl invoke SACSwitchToLoginWindow() (when OPDUnlock ON)
+            // or SACLockScreenImmediate() (when OFF) — avoids Ctrl+Cmd+Q double-lock!
+            opd2515_touch_post_lock_action();
+            IOSleep(150);
+        } else if (!skipLock) {
+            opd2515_hid_key_tap(0x09u, 0x14u); // Fallback Ctrl+Cmd+Q lock screen
         }
         opd2515_touch_set_sleep(1);
         panelOk = opd2515_dpu_panel_transition(true, epoch);
@@ -365,8 +367,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         opd2515_dp_set_screen_off(1);      // Pause external DP stream & audio cleanly on sleep
         if (gBtn.logEdges) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN OFF (%s + panel sleep requested + touch/IMU paused)\r\n",
-                                 src, isTouchIdle ? "lock-idle"
-                                                  : (usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q"));
+                                 src, skipLock ? "lock confirmed" : usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
         }
     } else {
         uint32_t ka = __atomic_load_n(&gSavedKeepalive, __ATOMIC_ACQUIRE);
@@ -394,14 +395,18 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
     return panelOk;
 }
 
-void applyScreenOffState(bool wantOff, const char *reason) {
+void applyScreenOffStateEx(bool wantOff, const char *reason, bool skipLock) {
     if (!gScreenLock) return;
     __atomic_fetch_add(&gManualTransitions, 1u, __ATOMIC_ACQ_REL);
     recordInput(); // invalidate any stale request, including a redundant Hall wake
     IOLockLock(gScreenLock);
-    applyScreenOffHardwareLocked(wantOff, reason, false);
+    applyScreenOffHardwareLocked(wantOff, reason, skipLock);
     IOLockUnlock(gScreenLock);
     __atomic_fetch_sub(&gManualTransitions, 1u, __ATOMIC_RELEASE);
+}
+
+void applyScreenOffState(bool wantOff, const char *reason) {
+    applyScreenOffStateEx(wantOff, reason, false);
 }
 
 // Poll without allocating the capture ring (get_caps would allocate it).
@@ -468,6 +473,7 @@ void idleWorker(void *, wait_result_t) {
 }
 
 void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
+    recordInput();
     opd2515_buttons_notify_user_activity();
     const uint32_t pressed  = now & ~prev;
     const uint32_t released = prev & ~now;
@@ -583,7 +589,7 @@ void buttonPollThread(void *, wait_result_t) {
             IOLockUnlock(gLockIdleLock);
         }
         if (lockIdleTimedOut) {
-            applyScreenOffState(true, "touch_idle");
+            applyScreenOffStateEx(true, "touch_idle", /*skipLock=*/true);
         }
         const bool lpmSleep = (opd2515_lpm_is_sleeping() != 0);
         const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
@@ -958,6 +964,7 @@ extern "C" void opd2515_buttons_init(void) {
 
         gLockSysctlRegistered = true;
     }
+    __atomic_store_n(&gLastWakeAbs, mach_absolute_time(), __ATOMIC_RELEASE);
     sm8845_usbcon_register_cmd(opd2515BtnUsbconCmd);
     thread_t th = nullptr;
     if (kernel_thread_start(btnAutoInitThread, nullptr, &th) == KERN_SUCCESS) {
