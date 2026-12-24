@@ -376,7 +376,8 @@ opd_idle::Hardware idleHardware(bool camera) {
 int rejectIdle(opd_idle::Reject why) {
     __atomic_store_n(&gLastReject, static_cast<uint32_t>(why), __ATOMIC_RELEASE);
     __atomic_fetch_add(&gRejected, 1u, __ATOMIC_RELAXED);
-    return why == opd_idle::Reject::Invalid ? EINVAL : EAGAIN;
+    // Use EBUSY because XNU's userland_sysctl() retries EAGAIN indefinitely without checking signals.
+    return why == opd_idle::Reject::Invalid ? EINVAL : EBUSY;
 }
 
 opd_idle::Reject checkIdle(const opd_idle::Request &r, bool camera) {
