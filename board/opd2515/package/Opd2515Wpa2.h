@@ -548,6 +548,17 @@ inline bool isEapSupplicantFrame(const uint8_t *eth, uint32_t len) {
            type == kEapolTypeLogoff;
 }
 
+// Userspace EAPOL injection policy (review round 2): eapolclient may transmit
+// only the supplicant EAP exchange while an enterprise 802.1X join is in the
+// KEYS window. EAPOL-Key (type 3) is owned by this driver's RSN engine and is
+// sent through the forceEapol internal path; personal/disconnected sessions
+// must not accept injected EAPOL at all. The state argument is the kernel STA
+// state compared by the caller (OPD_STA_KEYS).
+inline bool enterpriseUserspaceEapolTxAllowed(bool connEnterprise, bool staKeys,
+                                              bool supplicantFrame) {
+    return connEnterprise && staKeys && supplicantFrame;
+}
+
 // Build RSN IE: returns 22 bytes (no PMF) or 28 bytes (PMF: RSN Cap MFPC/MFPR + PMKID cnt=0 + BIP-CMAC-128)
 inline uint32_t fillRsnIe(uint8_t *out, uint8_t groupCipher, uint8_t akmSuite,
                           bool pmfCap, bool pmfReq, uint16_t rsnCapOverride = 0xffffu) {

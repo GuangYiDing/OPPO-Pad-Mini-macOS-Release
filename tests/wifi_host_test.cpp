@@ -1277,6 +1277,13 @@ static void testWpa3SaePmfAndHe160() {
     assert(isEapolFrame(eapKey, sizeof(eapKey)) && !isEapSupplicantFrame(eapKey, sizeof(eapKey)));
     uint8_t nonEapol[20] = {};
     assert(!isEapolFrame(nonEapol, sizeof(nonEapol)) && eapolType(nonEapol, sizeof(nonEapol)) == 0xff);
+    // Round-2 TX gate: only enterprise + KEYS + supplicant EAP is allowed.
+    // EAPOL-Key (supplicant=false), personal PSK, and non-KEYS states reject.
+    assert(enterpriseUserspaceEapolTxAllowed(true, true, true));
+    assert(!enterpriseUserspaceEapolTxAllowed(true, true, false)); // EAPOL-Key
+    assert(!enterpriseUserspaceEapolTxAllowed(false, true, true)); // personal session
+    assert(!enterpriseUserspaceEapolTxAllowed(true, false, true)); // already UP / not KEYS
+    assert(!enterpriseUserspaceEapolTxAllowed(false, false, false));
     static_assert(sizeof(Apple80211CipherKey) == 0x94u, "MSK descriptor ABI");
     static_assert(__builtin_offsetof(Apple80211CipherKey, key_length) == 4u, "MSK length offset");
     static_assert(__builtin_offsetof(Apple80211CipherKey, key) == 16u, "MSK key offset");

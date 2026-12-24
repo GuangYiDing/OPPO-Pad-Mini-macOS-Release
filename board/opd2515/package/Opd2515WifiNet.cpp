@@ -53,6 +53,12 @@ struct WifiNetState {
     volatile bool announceDriver = false;
     volatile bool manualJoinActive = false;
     volatile bool joinPending = false;
+    // Enterprise two-phase join: the L2 association was accepted and the
+    // early kAssocDone(kAssocOk) event was delivered so eapolclient can run.
+    // joinPending stays set until the final OPD_WIFI_RES_OK/failure so the
+    // #55 stale-OK guard does not drop the enterprise link-up. This bit tells
+    // the terminal path not to post a second association-done event.
+    volatile bool enterpriseAssocAccepted = false;
     uint32_t expectedJoinGen = 0u;
     volatile uint32_t scanning = 0u;
     uint64_t scanStartMs = 0u;
@@ -258,9 +264,12 @@ void onConnectDone(int result) {
     if (result == OPD_WIFI_RES_ASSOC_ACCEPTED) {
         // Enterprise L2 association is complete. airportd/eapolclient must run
         // EAP before the driver can post final link-up after the RSN 4-way.
+        // Deliver the association-accepted event now, but keep joinPending
+        // set until the terminal OK/failure so the final OK is not treated as
+        // stale (see the #55 joinPending guard and enterpriseAssocAccepted).
         gNet.assocResult = kAssocOk;
-        const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
-        if (pending) postAssocResult();
+        __atomic_store_n(&gNet.enterpriseAssocAccepted, true, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&gNet.joinPending, __ATOMIC_ACQUIRE)) postAssocResult();
         sm8845_usbcon_printf("[wifi-net] enterprise assoc accepted; waiting for EAP/MSK\r\n");
         IOLockUnlock(gNet.ioctlLock);
         return;
@@ -308,12 +317,15 @@ void onConnectDone(int result) {
                      : (result == OPD_WIFI_RES_TIMEOUT) ? kAssocTimeout
                      : kAssocFailed;
     const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
+    const bool entAccepted = __atomic_exchange_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_ACQ_REL);
     if (result == OPD_WIFI_RES_OK) {
         if (++gNet.connectionId == 0u) gNet.connectionId = 1u;
         opd2515_ethernet_wifi_speed(1000ULL * 1000 * 1000);
     }
     postLink(result == OPD_WIFI_RES_OK);
-    if (pending) postAssocResult();
+    // Enterprise already delivered kAssocOk at ASSOC_ACCEPTED; only post the
+    // terminal association result for the single-phase PSK/open paths.
+    if (pending && !entAccepted) postAssocResult();
     if (result == OPD_WIFI_RES_OK) {
         postEvent(kEvSsidChanged, nullptr, 0u);
         postEvent(kEvBssidChanged, nullptr, 0u);
@@ -336,10 +348,11 @@ void onLinkLost(int reason) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
     const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
+    const bool entAccepted = __atomic_exchange_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_ACQ_REL);
     gNet.linkSuppressed = true;
     gNet.assocResult = kAssocFailed;
     postLinkDown(true, reason);
-    if (pending) postAssocResult();
+    if (pending && !entAccepted) postAssocResult();
     IOLockUnlock(gNet.ioctlLock);
 }
 
@@ -577,6 +590,7 @@ void disconnectUser() {
     gNet.recovery.invalidateCached();
     opd2515_wifi_forget_scan_coverage();
     const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
+    const bool entAccepted = __atomic_exchange_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_ACQ_REL);
     gNet.expectedJoinGen = 0u;
     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
     gNet.scanStartMs = 0u;
@@ -584,7 +598,7 @@ void disconnectUser() {
     gNet.assocResult = kAssocFailed;
     opd2515_wifi_req_disconnect();
     postLinkDown(false, 0);
-    if (pending) postAssocResult();
+    if (pending && !entAccepted) postAssocResult();
 }
 
 int handleApple80211(bool isSet, Apple80211Req &rq) {
@@ -814,6 +828,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             gNet.linkSuppressed = false;
             gNet.keyed = (passLen > 0u);
             __atomic_store_n(&gNet.manualJoinActive, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_RELEASE);
             __atomic_store_n(&gNet.joinPending, true, __ATOMIC_RELEASE);
             const bool isRawPmk = (ap->key_cipher == 6u && ap->key_length == 32u);
             sm8845_usbcon_printf("[wifi-net] airportd JOIN hasBssid=%u cipher=%u\r\n",
@@ -1177,6 +1192,7 @@ extern "C" void opd2515_wifi_net_on_manual_leave(void) {
     gNet.recovery.disconnect();
     gNet.assocResult = kAssocPending;
     __atomic_store_n(&gNet.joinPending, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gNet.manualJoinActive, false, __ATOMIC_RELEASE);
     postLinkDown(false, 3);
     IOLockUnlock(gNet.ioctlLock);

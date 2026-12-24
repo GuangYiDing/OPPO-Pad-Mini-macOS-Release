@@ -418,6 +418,7 @@ struct WifiCtrlState {
     bool     enterpriseMskPending = false; // ioctl thread stored MSK; worker applies it
     bool     enterpriseMskReady = false;  // worker has initialized the EAP 4-way session
     uint32_t enterpriseEarlyKeyDrops = 0u;
+    uint32_t enterpriseEapolTxReject = 0u; // userspace EAPOL injection rejected by the narrow TX gate
     uint8_t  connGroupCipher = opd2515_wpa2::kRsnCipherCcmp;
     uint8_t  connAkm = opd2515_wpa2::kRsnAkmPsk;
     bool     connPmf = false;
@@ -2941,8 +2942,29 @@ int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t
     if (!OpdWifiRecovery::dataReady(recovering(), gWifi.dpReady, ringFaulted())) return ENETDOWN;
     if (!frame || len < 14u || len > kDpBufStride) return EINVAL;
     const bool eapolFrame = opd2515_wpa2::isEapolFrame(frame, len);
-    // eapolclient must transmit EAP-Start/Response during AUTH/ASSOC/KEYS, before link UP.
-    if (!forceEapol && !eapolFrame && gWifi.staState != OPD_STA_UP) return ENOBUFS;
+    // Userspace (eapolclient) may only inject the supplicant EAP exchange
+    // (EAP-Packet/Start/Logoff) during an enterprise 802.1X KEYS window, before
+    // link UP. EAPOL-Key frames are owned by this driver's software RSN engine
+    // and are sent with forceEapol=true. Reject every other pre-UP injection,
+    // including EAPOL-Key and EAPOL from a personal/disconnected session.
+    if (!forceEapol) {
+        if (eapolFrame) {
+            const bool supplicantEap = opd2515_wpa2::isEapSupplicantFrame(frame, len);
+            const bool allowed = opd2515_wpa2::enterpriseUserspaceEapolTxAllowed(
+                gWifi.connEnterprise, gWifi.staState == OPD_STA_KEYS, supplicantEap);
+            if (!allowed) {
+                gWifi.enterpriseEapolTxReject++;
+                sm8845_usbcon_printf("[wifi] reject userspace EAPOL TX type=%u ent=%u state=%u (reject=%u)\r\n",
+                                     opd2515_wpa2::eapolType(frame, len),
+                                     gWifi.connEnterprise ? 1u : 0u,
+                                     static_cast<uint32_t>(gWifi.staState),
+                                     gWifi.enterpriseEapolTxReject);
+                return EACCES;
+            }
+        } else if (gWifi.staState != OPD_STA_UP) {
+            return ENOBUFS;
+        }
+    }
 
     wifiEnsureLocks();
     IOLockLock(gWifi.txLock);
@@ -5088,6 +5110,16 @@ extern "C" int opd2515_wifi_set_enterprise_msk(const uint8_t *descriptor, uint32
                              gWifi.connEnterprise ? 1u : 0u, static_cast<uint32_t>(gWifi.staState));
         return EPERM;
     }
+    // One MSK arms one RSN session. Reject a second CIPHER_KEY write (retry or
+    // a rogue client) instead of re-arming/overwriting the PMK mid-handshake.
+    if (gWifi.enterpriseMskPending || gWifi.enterpriseMskReady) {
+        if (gWifi.lock) IOLockUnlock(gWifi.lock);
+        memset(pmk, 0, sizeof(pmk));
+        sm8845_usbcon_printf("[wifi] ENTERPRISE MSK duplicate write rejected (pending=%u ready=%u)\r\n",
+                             gWifi.enterpriseMskPending ? 1u : 0u,
+                             gWifi.enterpriseMskReady ? 1u : 0u);
+        return EBUSY;
+    }
     memcpy(gWifi.enterprisePmk, pmk, sizeof(gWifi.enterprisePmk));
     gWifi.enterpriseMskLen = keyLength;
     gWifi.enterpriseMskPending = true;
@@ -6101,6 +6133,7 @@ extern "C" void opd2515_wifi_reset_state(void) {
     gWifi.enterpriseMskReady = false;
     gWifi.enterpriseMskLen = 0u;
     gWifi.enterpriseEarlyKeyDrops = 0u;
+    gWifi.enterpriseEapolTxReject = 0u;
     memset(gWifi.enterprisePmk, 0, sizeof(gWifi.enterprisePmk));
     gWifi.connBwMhz = 20u;
     gWifi.connHe = false;
@@ -6625,7 +6658,7 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
     if (strcmp(subcmd, "ce dump") == 0) { wifiDumpCeRegs("manual"); return; }
     if (strcmp(subcmd, "dp dump") == 0) { wifiDumpDpRegs("manual"); return; }
     if (strcmp(subcmd, "status") == 0) {
-        sm8845_usbcon_printf("[wifi] state=%u ce=%u htc=%u wmi=%u dp=%u htt=%u aps=%u mgmt=%u(drop=%u/%u/%u/%u,offCh=%u) ssid='%.*s' freq=%u bw=%u he=%u akm=%u pmf=%u igtk=%u rssi=%d aid=%u tx=%llu/%llu(r0=%u,re=%u) rx=%llu eapol=%u/%u saq=%u\r\n",
+        sm8845_usbcon_printf("[wifi] state=%u ce=%u htc=%u wmi=%u dp=%u htt=%u aps=%u mgmt=%u(drop=%u/%u/%u/%u,offCh=%u) ssid='%.*s' freq=%u bw=%u he=%u akm=%u pmf=%u igtk=%u rssi=%d aid=%u tx=%llu/%llu(r0=%u,re=%u) rx=%llu eapol=%u/%u saq=%u entEarlyDrop=%u entTxRej=%u\r\n",
                              gWifi.staState, gWifi.ceReady ? 1u : 0u, gWifi.htcReady ? 1u : 0u,
                              gWifi.wmiReady ? 1u : 0u, gWifi.dpReady ? 1u : 0u, gWifi.httVerOk ? 1u : 0u,
                              gWifi.numAps, gWifi.mgmtRxCount,
@@ -6639,7 +6672,7 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
                              gWifi.txRelHist[0],
                              static_cast<uint32_t>(gWifi.dpTxComp) - gWifi.txRelHist[0],
                              (unsigned long long)gWifi.dpRxOk, gWifi.eapolRxCount, gWifi.eapolTxCount,
-                             gWifi.rxSaQueryCount);
+                             gWifi.rxSaQueryCount, gWifi.enterpriseEarlyKeyDrops, gWifi.enterpriseEapolTxReject);
         wifiDumpEventStats();
         static char sDiagBuf[512];
         opd2515_wifi_format_diag(sDiagBuf, sizeof(sDiagBuf));
