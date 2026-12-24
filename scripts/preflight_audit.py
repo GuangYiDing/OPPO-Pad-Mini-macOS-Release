@@ -76,6 +76,7 @@ CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 AGX_NM_FALLBACK_HOST_TEST_CPP = ROOT / "tests/agx_nm_fallback_host_test.cpp"
+AGX_SURFACE_HOST_TEST_CPP = ROOT / "tests/agx_surface_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 TFA9866_CNT_HOST_TEST_CPP = ROOT / "tests/tfa9866_cnt_host_test.cpp"
 AUDIOX_HOST_TEST_C = ROOT / "tests/audiox_host_test.c"
@@ -732,6 +733,7 @@ def gate_c_host_unit_test(
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
         ("agx_nm_fallback_host_test", AGX_NM_FALLBACK_HOST_TEST_CPP),
+        ("agx_surface_host_test", AGX_SURFACE_HOST_TEST_CPP),
         ("tfa9866_host_test", TFA9866_HOST_TEST_CPP),
         ("audio_host_test", AUDIO_HOST_TEST_CPP),
         ("power_thermal_sim_host_test", POWER_THERMAL_SIM_HOST_TEST_CPP),
