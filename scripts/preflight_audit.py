@@ -74,6 +74,7 @@ AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
+OPDTUNE_HOST_TEST_C = ROOT / "tests/opdtune_host_test.c"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
 BOOT_IMG = ROOT / "out/opd2515-stage6b.img"
@@ -691,6 +692,36 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_opdtune():
+        label = "opdtune_host_test"
+        opdtune_dir = ROOT / "tools/tablet/OPDTune"
+        srcs = [
+            OPDTUNE_HOST_TEST_C,
+            opdtune_dir / "dsp_engine.c",
+        ]
+        inc_dirs = [opdtune_dir]
+        flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
+        cc = _host_cc(cxx=False)
+        deps = _collect_local_includes(srcs, inc_dirs)
+        key = _compute_cache_key(label, deps, [cc, *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            cmd = [cc, *flags, "-pthread", "-I", str(opdtune_dir), *(str(s) for s in srcs), "-lm", "-o", str(exe)]
+            c = subprocess.run(cmd, capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_swift(label: str, srcs: list[Path], frameworks: list[str] | None = None, pass_tmpdir: bool = False):
         key = _compute_cache_key(label, srcs, ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
         if use_cache:
@@ -817,6 +848,8 @@ def gate_c_host_unit_test(
                 jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
         if IRIS_SESSION_HOST_TEST_C.is_file():
             jobs.append(_run_iris)
+        if OPDTUNE_HOST_TEST_C.is_file():
+            jobs.append(_run_opdtune)
 
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
     swift_engine = kbd_dir / "OPDKeyboardEngine.swift"
@@ -1026,6 +1059,16 @@ def gate_c_host_unit_test(
                 "test_build_shngroot",
                 shng_test,
                 [ROOT / "scripts/build_shngroot.py"],
+            )
+        )
+
+    spk_acdb_test = ROOT / "tests/test_speaker_acdb_extractor.py"
+    if run_portable and spk_acdb_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_speaker_acdb_extractor",
+                spk_acdb_test,
+                [ROOT / "scripts/extract_speaker_acdb.py"],
             )
         )
 
