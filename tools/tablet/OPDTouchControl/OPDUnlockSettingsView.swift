@@ -501,6 +501,15 @@ final class OPDUnlockSettingsStore: ObservableObject {
         }
     }
 
+    private static func formatDaemonError(_ resp: [String: Any]?, fallback: String = "daemon_unreachable") -> String {
+        let err = (resp?["error"] as? String) ?? fallback
+        if let detail = (resp?["detail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !detail.isEmpty, detail != err {
+            return "\(err)（\(detail)）"
+        }
+        return err
+    }
+
     /// The service wants the macOS password for this, as for switching on.
     func disableUnlock(password: String, reenableAutoLogin: Bool = false, completion: @escaping (Bool, String) -> Void) {
         let user = username
@@ -521,7 +530,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     completion(true, self.feedbackText)
                 } else {
                     let err = (resp?["error"] as? String) ?? "服务未响应"
-                    let msg = (err == "invalid_macos_password") ? "系统登录密码不正确" : "停用失败：\(err)"
+                    let msg = (err == "invalid_macos_password") ? "系统登录密码不正确" : "停用失败：\(Self.formatDaemonError(resp, fallback: "服务未响应"))"
                     self.feedbackIsError = true
                     self.feedbackText = msg
                     completion(false, msg)
@@ -548,7 +557,9 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     completion(true, self.feedbackText)
                 } else {
                     let err = (resp?["error"] as? String) ?? "daemon_unreachable"
-                    let msg = (err == "invalid_macos_password") ? "系统登录密码不正确" : "启用失败：\(err)"
+                    let msg = (err == "invalid_macos_password")
+                        ? "系统登录密码不正确"
+                        : "启用失败：\(Self.formatDaemonError(resp))"
                     self.feedbackIsError = true
                     self.feedbackText = msg
                     completion(false, msg)
@@ -583,8 +594,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     } else {
                         self.apply(resp)
                         if enResp == nil { self.daemonReachable = false }
-                        let err = (enResp?["error"] as? String) ?? "daemon_unreachable"
-                        let msg = "已保存 \(pin.count) 位 PIN，但未能启用触控锁屏：\(err)"
+                        let msg = "已保存 \(pin.count) 位 PIN，但未能启用触控锁屏：\(Self.formatDaemonError(enResp))"
                         self.feedbackIsError = true
                         self.feedbackText = msg
                         completion(false, msg)
@@ -601,7 +611,9 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     completion(true, self.feedbackText)
                 } else {
                     let err = (resp?["error"] as? String) ?? "daemon_unreachable"
-                    let msg = (err == "invalid_macos_password") ? "系统登录密码错误" : "保存失败：\(err)"
+                    let msg = (err == "invalid_macos_password")
+                        ? "系统登录密码错误"
+                        : "保存失败：\(Self.formatDaemonError(resp))"
                     self.feedbackIsError = true
                     self.feedbackText = msg
                     completion(false, msg)
@@ -637,8 +649,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     } else {
                         self.apply(resp)
                         if enResp == nil { self.daemonReachable = false }
-                        let err = (enResp?["error"] as? String) ?? "daemon_unreachable"
-                        let msg = "已保存手势，但未能启用触控锁屏：\(err)"
+                        let msg = "已保存手势，但未能启用触控锁屏：\(Self.formatDaemonError(enResp))"
                         self.feedbackIsError = true
                         self.feedbackText = msg
                         completion(false, msg)
@@ -655,7 +666,9 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     completion(true, self.feedbackText)
                 } else {
                     let err = (resp?["error"] as? String) ?? "daemon_unreachable"
-                    let msg = (err == "invalid_macos_password") ? "系统登录密码错误" : "保存失败：\(err)"
+                    let msg = (err == "invalid_macos_password")
+                        ? "系统登录密码错误"
+                        : "保存失败：\(Self.formatDaemonError(resp))"
                     self.feedbackIsError = true
                     self.feedbackText = msg
                     completion(false, msg)
