@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import math
+import shlex
 import shutil
 import struct
 import subprocess
@@ -29,8 +30,8 @@ import tempfile
 from pathlib import Path
 from typing import Sequence
 
-# Standard CIE D50 PCS illuminant (ICC v2/v4 specification)
-D50_XYZ = (0.96422, 1.00000, 0.82521)
+# Standard CIE D50 PCS illuminant per ICC.1:2001-04 §6.1.11 (0x0000F6D6, 0x00010000, 0x0000D32D)
+D50_XYZ = (0.9642, 1.0000, 0.8249)
 D65_XY = (0.3127, 0.3290)
 
 # Display P3 (D65) linear RGB -> CIE XYZ 3x3 matrix (SMPTE EG 432-1 / Apple Display P3)
@@ -401,7 +402,7 @@ def extract_profiles_from_qdcm(qdcm_path: Path, out_dir: Path) -> dict:
             "OPD2515-BOE-XN254-Warm.icc",
             "OPPO Pad Mini - ColorOS Warm EyeCare (BOE XN254)",
             "OPPO Pad Mini · ColorOS 柔和暖白 (护眼)",
-            (0.3067, 0.3278),
+            D65_XY,
             warm_gains,
         ),
     ]
@@ -443,13 +444,13 @@ def _pull_qdcm_via_adb(dest_dir: Path) -> Path:
     if not adb:
         raise RuntimeError("Missing 'adb' in PATH (install Android platform-tools)")
 
-    devs = subprocess.check_output([adb, "devices"], text=True)
+    devs = subprocess.check_output([adb, "devices"], text=True, timeout=15)
     online = [ln.split()[0] for ln in devs.splitlines()[1:] if ln.strip().endswith("\tdevice")]
     if not online:
         raise RuntimeError("No Android ADB device connected (boot stock ColorOS with USB debugging)")
 
-    model = subprocess.check_output([adb, "shell", "getprop", "ro.product.model"], text=True).strip()
-    device = subprocess.check_output([adb, "shell", "getprop", "ro.product.device"], text=True).strip()
+    model = subprocess.check_output([adb, "shell", "getprop", "ro.product.model"], text=True, timeout=15).strip()
+    device = subprocess.check_output([adb, "shell", "getprop", "ro.product.device"], text=True, timeout=15).strip()
     if "OPD2515" not in model and "OP6548L1" not in device:
         raise RuntimeError(f"Expected OPPO Pad Mini (OPD2515/OP6548L1), got model={model!r} device={device!r}")
 
@@ -459,12 +460,12 @@ def _pull_qdcm_via_adb(dest_dir: Path) -> Path:
         "/odm/etc/display/qdcm_calib_data_*.json; do "
         "[ -f \"$f\" ] && echo \"$f\" && break; done"
     )
-    remote = subprocess.check_output([adb, "shell", "su", "-c", find_cmd], text=True).strip().splitlines()
+    remote = subprocess.check_output([adb, "shell", "su", "-c", find_cmd], text=True, timeout=15).strip().splitlines()
     if not remote or not remote[0]:
         raise RuntimeError("Could not locate qdcm_calib_data_*.json under /odm/etc/display/ on device")
 
     remote_path = remote[0].strip()
-    raw = subprocess.check_output([adb, "exec-out", f"su -c 'cat {remote_path}'"])
+    raw = subprocess.check_output([adb, "exec-out", f"su -c 'cat {shlex.quote(remote_path)}'"], timeout=15)
     if not raw:
         raise RuntimeError(f"Empty read from {remote_path}")
     local_path = dest_dir / Path(remote_path).name

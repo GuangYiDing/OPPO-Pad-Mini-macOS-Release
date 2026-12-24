@@ -112,11 +112,12 @@ class DisplayIccExtractorTests(unittest.TestCase):
             vcgt_gains=(1.0, 0.98, 0.95),
         )
 
-        # Header validation per ICC.1:2001-04 (v2.4.0)
+        # Header validation per ICC.1:2001-04 (v2.4.0) including exact PCS D50 illuminant §6.1.11
         declared_size = struct.unpack_from(">I", blob, 0)[0]
         self.assertEqual(declared_size, len(blob))
         self.assertEqual(blob[12:24], b"mntrRGB XYZ ")
         self.assertEqual(blob[36:40], b"acsp")
+        self.assertEqual(blob[68:80], struct.pack(">iii", 0x0000F6D6, 0x00010000, 0x0000D32D))
 
         tags = _parse_icc_tags(blob)
         for req in (b"desc", b"dscm", b"cprt", b"wtpt", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC", b"chad", b"vcgt"):
@@ -164,8 +165,17 @@ class DisplayIccExtractorTests(unittest.TestCase):
 
             rc = icc.main(["--qdcm", str(qdcm_path), "--out-dir", str(out_dir), "--json-summary"])
             self.assertEqual(rc, 0)
-            self.assertTrue((out_dir / "OPD2515-BOE-XN254-ColorOS.icc").is_file())
-            self.assertTrue((out_dir / "OPD2515-BOE-XN254-Warm.icc").is_file())
+            cal_icc = out_dir / "OPD2515-BOE-XN254-ColorOS.icc"
+            warm_icc = out_dir / "OPD2515-BOE-XN254-Warm.icc"
+            self.assertTrue(cal_icc.is_file())
+            self.assertTrue(warm_icc.is_file())
+
+            # Warm.icc wtpt must never be cooler (lower x / higher CCT) than D65
+            warm_tags = _parse_icc_tags(warm_icc.read_bytes())
+            wx, wy, wz = _read_xyz_tag(warm_tags[b"wtpt"])
+            w_sum = wx + wy + wz
+            warm_x = wx / w_sum
+            self.assertGreaterEqual(warm_x, icc.D65_XY[0] - 1e-4)
 
     def test_invalid_inputs_fail_closed(self):
         with self.assertRaises(ValueError):
