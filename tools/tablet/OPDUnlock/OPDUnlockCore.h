@@ -1148,9 +1148,13 @@ struct DisplayAlignState {
     bool     rotationLocked     = false;
     bool     dynamicVolumeKeys  = true;
     bool     tapToWakeEnable    = false;  // Opt-in 10 Hz low-power tap-to-wake (default OFF)
-    uint32_t lockIdleAutoOffSec = 0u;     // Lockscreen idle auto-off timeout in seconds (0 = OFF, clamped 0..300)
+    uint32_t lockIdleAutoOffSec = 0u;     // Lockscreen idle auto-screen-off seconds (0=off, 1..300)
     bool     hasSaved           = false;  // True once desktop has persisted at least one snapshot
 };
+
+inline uint32_t clampLockIdleAutoOffSec(uint32_t sec) {
+    return (sec > 300u) ? 300u : sec;
+}
 
 inline uint32_t normalizeDisplayRotationDeg(int deg) {
     int m = deg % 360;
@@ -1164,10 +1168,6 @@ inline uint32_t clampDisplayScaleMilli(uint32_t scaleMilli) {
     if (scaleMilli < 1000u) return 1000u;
     if (scaleMilli > 4000u) return 4000u;
     return scaleMilli;
-}
-
-inline uint32_t clampLockIdleAutoOffSec(uint32_t sec) {
-    return (sec > 300u) ? 300u : sec;
 }
 
 inline uint32_t computeLockscreenTargetRotation(const DisplayAlignState &saved, int liveDisplayDeg) {
