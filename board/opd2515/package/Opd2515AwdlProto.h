@@ -1319,20 +1319,21 @@ inline constexpr bool awdlHasOverlapping80MhzBlock(uint32_t awdlFreqMhz,
     return awdlCf80 != 0u && awdlCf80 == awdlVht80CenterMhz(staFreqMhz);
 }
 
-// Single-MAC WCN7750 (macPhy=1) MCC bandwidth guard for AWDL vdev 1:
-// Allow VHT80 when STA is disconnected or on the exact same primary channel (SCC).
-// Cap vdev 1 to HT20 during cross-channel MCC to prevent conflicting PHY0 subband
-// transitions (PCSS watchdog timeout PHY0 IU).
+// Single-MAC WCN7750 (macPhy=1) overlapping-80MHz MCC bandwidth guard for AWDL vdev 1:
+// Allow VHT80 when STA is disconnected, on the exact same primary channel (SCC), or on a
+// non-overlapping band/80 MHz block (e.g. 2.4 GHz or UNII-1 while AWDL is on ch 149) so
+// AirDrop keeps full VHT80 throughput. Cap vdev 1 to HT20 only when STA and AWDL share the
+// same 5 GHz 80 MHz block on different primary channels (e.g. en0@5785 vs awdl0@5745),
+// which empirically triggers WCN7750 `PCSS watchdog timeout PHY0 IU`.
 inline constexpr bool awdlShouldUseVht80(uint32_t awdlFreqMhz,
                                          bool staActive,
                                          uint32_t staFreqMhz) {
     if (awdlVht80CenterMhz(awdlFreqMhz) == 0u) return false;
-    if (!staActive || staFreqMhz == 0u) return true;
-    return staFreqMhz == awdlFreqMhz;
+    return !awdlHasOverlapping80MhzBlock(awdlFreqMhz, staActive, staFreqMhz);
 }
 
 // True when an active VHT80 AWDL vdev 1 must be reconciled down to HT20 after STA joins
-// a different channel (MCC).
+// a different primary channel inside the same 80 MHz block.
 inline constexpr bool awdlNeedsBwReconcile(bool awdlEnabled,
                                            bool awdlVdevUp,
                                            bool currentVht80,

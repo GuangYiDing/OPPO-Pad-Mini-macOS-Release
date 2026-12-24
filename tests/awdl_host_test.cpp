@@ -656,8 +656,12 @@ void test_single_mac_mcc_vht80_guard() {
     assert(awdlVht80CenterMhz(2437u) == 0u);    // 2.4 GHz ch 6
 
     // 2. Exact OPD2515 crash reproduction: en0 on ch 157 (5785 MHz) vs awdl0 on ch 149 (5745 MHz)
+    //    and other different primary channels inside the same 80 MHz block (ch 153/161; US ch 36 vs 44)
     assert(awdlHasOverlapping80MhzBlock(5745u, true, 5785u));
     assert(!awdlShouldUseVht80(5745u, true, 5785u));
+    assert(!awdlShouldUseVht80(5745u, true, 5765u));
+    assert(!awdlShouldUseVht80(5745u, true, 5805u));
+    assert(!awdlShouldUseVht80(5220u, true, 5180u));
     assert(awdlNeedsBwReconcile(true, true, true, 5745u, true, 5785u));
     assert(!awdlNeedsBwReconcile(true, true, false, 5745u, true, 5785u));
 
@@ -671,11 +675,12 @@ void test_single_mac_mcc_vht80_guard() {
     assert(awdlShouldUseVht80(5745u, false, 0u));
     assert(!awdlNeedsBwReconcile(true, true, true, 5745u, false, 0u));
 
-    // 5. Cross-band / non-overlapping 5 GHz MCC: still caps vdev 1 to HT20 on single-MAC WCN7750
+    // 5. Cross-band / non-overlapping 5 GHz block: preserve VHT80 AirDrop throughput (only cap overlapping 80 MHz blocks)
     assert(!awdlHasOverlapping80MhzBlock(5745u, true, 5220u));
-    assert(!awdlShouldUseVht80(5745u, true, 5220u));
-    assert(!awdlShouldUseVht80(5745u, true, 2437u));
-    assert(awdlNeedsBwReconcile(true, true, true, 5745u, true, 2437u));
+    assert(awdlShouldUseVht80(5745u, true, 5220u));
+    assert(awdlShouldUseVht80(5745u, true, 2437u));
+    assert(!awdlNeedsBwReconcile(true, true, true, 5745u, true, 5220u));
+    assert(!awdlNeedsBwReconcile(true, true, true, 5745u, true, 2437u));
 
     // 6. Disabled/down AWDL vdev never asks for reconcile
     assert(!awdlNeedsBwReconcile(false, true, true, 5745u, true, 5785u));

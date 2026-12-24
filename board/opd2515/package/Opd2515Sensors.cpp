@@ -234,8 +234,8 @@ struct SensorState {
     OrientFilterState orientFilter;
     uint32_t orientSource;   // 0=auto (prefer device_orient if valid else accel), 1=device_orient, 2=accel
     bool     devOrientHasValid;
-    int32_t  lastDevOrient;
     uint64_t devOrientLastValidMs;
+    uint64_t accelOrientCommitMs;
     volatile int32_t  pubOrient;     // -1 unknown, or 0..3
     volatile uint32_t pubOrientSeq;
     volatile int32_t  fakeOrient;    // -1 off, or 0..3
@@ -532,7 +532,6 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
             sm8845_usbcon_printf("[sns] device_orient event raw=%d -> q=%d\r\n", sl.lastVals[0], q);
             if (q >= 0) {
                 gSns->devOrientHasValid = true;
-                gSns->lastDevOrient = q;
                 gSns->devOrientLastValidMs = tMs;
                 if (gSns->orientSource != 2u) {
                     publishOrient(q, "device_orient");
@@ -541,13 +540,18 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
         } else if (match == kKindAccel && sl.lastValCount >= 3u) {
             bool chg = orientFilterUpdateAccel(gSns->orientFilter,
                                                sl.lastVals[0], sl.lastVals[1], sl.lastVals[2], tMs);
-            if (chg && shouldPublishAccelOrient(gSns->orientSource,
-                                                gSns->slots[kKindDevOrient].active,
-                                                gSns->devOrientHasValid,
-                                                gSns->lastDevOrient,
-                                                gSns->devOrientLastValidMs,
-                                                gSns->orientFilter.currentOrient,
-                                                tMs)) {
+            if (chg) {
+                gSns->accelOrientCommitMs = tMs;
+            }
+            const int32_t pub = __atomic_load_n(&gSns->pubOrient, __ATOMIC_ACQUIRE);
+            if (shouldPublishAccelOrient(gSns->orientSource,
+                                         gSns->slots[kKindDevOrient].active,
+                                         gSns->devOrientHasValid,
+                                         pub,
+                                         gSns->devOrientLastValidMs,
+                                         gSns->orientFilter.currentOrient,
+                                         gSns->accelOrientCommitMs,
+                                         tMs)) {
                 publishOrient(gSns->orientFilter.currentOrient, "accel");
             }
         }
@@ -1490,7 +1494,7 @@ extern "C" void opd2515_sensors_init(void) {
     (void)PE_parse_boot_argn("opd-als", &bootAls, sizeof(bootAls));
     if (bootAls != 0u) gSns->alsState.enabled = true;
     gSns->pubOrient  = -1;
-    gSns->lastDevOrient = -1;
+    gSns->accelOrientCommitMs = 0ULL;
     gSns->fakeOrient = -1;
     gSns->snsAccelHz = 10u;
 

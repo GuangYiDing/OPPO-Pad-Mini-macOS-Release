@@ -4313,8 +4313,8 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
         sm8845_usbcon_printf("[awdl] WMI VDEV 1 BSS peer created (status=0)\r\n");
     }
 
-    // 2. Start or Restart vdev 1 on target social channel (prefer 5 GHz VHT80 when SCC/disconnected;
-    //    cap to HT20 during single-MAC cross-channel MCC to prevent WCN7750 PHY0 IU watchdog hangs)
+    // 2. Start or Restart vdev 1 on target social channel (prefer 5 GHz VHT80 when SCC/disconnected/non-overlapping;
+    //    cap to HT20 when en0 & awdl0 share the same 80 MHz block on different primary channels)
     const bool staActive = (gWifi.staState >= OPD_STA_AUTH && gWifi.connFreqMhz != 0u);
     const bool allowVht80 = opd2515_awdl::awdlShouldUseVht80(freqMhz, staActive, gWifi.connFreqMhz);
     uint32_t cfreq1 = allowVht80 ? vht80CenterFreqMhz(freqMhz) : 0u;
@@ -4651,9 +4651,9 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
     // Pause AWDL TX while vdev 0 is running an off-channel background scan or actively joining (AUTH/ASSOC/KEYS)!
     if (gWifi.scanActive || (gWifi.staState >= OPD_STA_AUTH && gWifi.staState < OPD_STA_UP)) return;
 
-    // Single-MAC WCN7750 MCC guard: if AWDL started in VHT80 before en0 joined a cross-channel AP
-    // (especially same 80 MHz block with a different primary, e.g. en0@5785 vs awdl0@5745), downgrade
-    // vdev 1 in-place to HT20 so PHY0 never oscillates between conflicting overlapping subbands.
+    // Single-MAC WCN7750 MCC guard: if AWDL started in VHT80 before en0 joined a different primary
+    // channel inside the same 80 MHz block (e.g. en0@5785 vs awdl0@5745), downgrade vdev 1 in-place
+    // to HT20 so PHY0 never oscillates between conflicting overlapping subbands.
     const bool staUpForAwdl = (gWifi.staState >= OPD_STA_UP && gWifi.connFreqMhz != 0u);
     if (opd2515_awdl::awdlNeedsBwReconcile(gWifi.awdlEnabled, gWifi.awdlVdevUp, gWifi.awdlVht80,
                                            gWifi.awdlFreqMhz, staUpForAwdl, gWifi.connFreqMhz)) {
