@@ -20,7 +20,6 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
-#include <atomic>
 #include <cstring>
 #include <ctime>
 #include <mutex>
@@ -45,13 +44,16 @@ void onSignal(int) {
     gRunning = 0;
 }
 
-std::atomic<int32_t> gLastKernelLockState{-1};
+std::mutex gKernelLockStateMutex;
+int32_t gLastKernelLockState = -1;
 
 void notifyKernelLockState(int32_t locked, bool force = false) {
+    std::lock_guard<std::mutex> lk(gKernelLockStateMutex);
     int32_t val = locked ? 1 : 0;
-    const int32_t prev = gLastKernelLockState.exchange(val, std::memory_order_acq_rel);
-    if (!force && prev == val) return;
-    (void)sysctlbyname("kern.opd2515_lock_state", nullptr, nullptr, &val, sizeof(val));
+    if (!force && gLastKernelLockState == val) return;
+    if (sysctlbyname("kern.opd2515_lock_state", nullptr, nullptr, &val, sizeof(val)) == 0) {
+        gLastKernelLockState = val;
+    }
 }
 
 // Root-safe IORegistry lock detection: catches in-place macOS Lock Screen and
@@ -142,10 +144,6 @@ public:
 
         dispatch_sync(queue_, ^{
             started_ = true;
-            bool tapWakeLive = false;
-            uint32_t lockIdleLive = 0u;
-            readWakePrefsFromKernel(tapWakeLive, lockIdleLive);
-            lockIdleWatch_ = (lockIdleLive > 0u);
             consoleIsUid0_ = queryConsoleIsUid0Locked(/*fallbackValue=*/false);
             notifyKernelLockState((consoleIsUid0_ || isIORegistryScreenLocked()) ? 1 : 0, /*force=*/true);
             AudioMxdProbe p = probeAudioMxdLocked(/*needCpuTime=*/false);
@@ -155,16 +153,12 @@ public:
         });
     }
 
-    void setLockIdleWatch(bool active) {
+    void syncLockStateNow() {
         if (!queue_) return;
         dispatch_async(queue_, ^{
             if (!started_) return;
-            lockIdleWatch_ = active;
-            if (active) {
-                const bool ioLocked = isIORegistryScreenLocked();
-                notifyKernelLockState((consoleIsUid0_ || touchAcquired_ || ioLocked) ? 1 : 0);
-            }
-            reconcileTimerLocked();
+            consoleIsUid0_ = queryConsoleIsUid0Locked(consoleIsUid0_);
+            notifyKernelLockState((consoleIsUid0_ || touchAcquired_ || isIORegistryScreenLocked()) ? 1 : 0);
         });
     }
 
@@ -174,6 +168,7 @@ public:
             if (!started_) return;
             touchAcquired_ = true;
             consoleIsUid0_ = queryConsoleIsUid0Locked(consoleIsUid0_);
+            notifyKernelLockState(1);
             reconcileTimerLocked();
         });
     }
@@ -187,6 +182,7 @@ public:
             AudioSpinDecision d = guard_.onTouchRelease(p.pid, p.isStopped);
             applyDecisionLocked(d, "touch_release");
             consoleIsUid0_ = queryConsoleIsUid0Locked(/*fallbackValue=*/false);
+            notifyKernelLockState(0);
             reconcileTimerLocked();
         });
     }
@@ -365,7 +361,7 @@ private:
 
     void reconcileTimerLocked() {
         if (!timer_) return;
-        const bool wantPoll = guard_.shouldPoll(consoleIsUid0_, touchAcquired_) || lockIdleWatch_;
+        const bool wantPoll = guard_.shouldPoll(consoleIsUid0_, touchAcquired_);
         if (wantPoll && !timerArmed_) {
             dispatch_source_set_timer(timer_,
                                       dispatch_time(DISPATCH_TIME_NOW, 100LL * NSEC_PER_MSEC),
@@ -385,7 +381,6 @@ private:
     AudioSpinGuard            guard_;
     bool                      touchAcquired_ = false;
     bool                      consoleIsUid0_ = false;
-    bool                      lockIdleWatch_ = false;
     bool                      timerArmed_    = false;
     bool                      started_       = false;
     int32_t                   cachedPid_     = -1;
@@ -637,7 +632,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return errJson("unauthorized");
         }
         uint32_t prev = gHidGuard.acquireDirectTouch();
-        notifyKernelLockState(1);
         gAudioSpinGuard.notifyTouchAcquire();
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] touch_acquire prevMode=%u (pid=%d)", prev, peer.pid);
         return "{\"ok\":true,\"prevMode\":" + std::to_string(prev) + "}";
@@ -648,7 +642,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return errJson("unauthorized");
         }
         gAudioSpinGuard.notifyTouchRelease();
-        notifyKernelLockState(0);
         uint32_t restored = gHidGuard.releaseDirectTouch();
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] touch_release restoredMode=%u (pid=%d)", restored, peer.pid);
         return "{\"ok\":true,\"restoredMode\":" + std::to_string(restored) + "}";
@@ -887,7 +880,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             }
         }
         applyWakePrefsToKernel(next.tapToWakeEnable, next.lockIdleAutoOffSec);
-        gAudioSpinGuard.setLockIdleWatch(next.lockIdleAutoOffSec > 0u);
+        gAudioSpinGuard.syncLockStateNow();
         os_log(OS_LOG_DEFAULT,
                "[opd-unlockd] set_wake_prefs tapWake=%d lockIdleSec=%u (pid=%d)",
                (int)next.tapToWakeEnable, next.lockIdleAutoOffSec, peer.pid);
