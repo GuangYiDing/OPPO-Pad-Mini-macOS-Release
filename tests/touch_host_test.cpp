@@ -1169,14 +1169,30 @@ static void testLowPowerTapWakeAndLockIdleAutoOff() {
     assert(!tw.swallowUntilLift);
     assert(!tapWakeFilterAwakeFrame(tw, 1u)); // next touch passes through normally
 
-    // 19b. Lockscreen idle auto-screen-off: refreshes on every touch while locked, disabled on unlock
+    // 19b. Lockscreen idle auto-screen-off: strictly honors idleTimeoutSec == 0 (OFF),
+    // refreshes on every touch while locked when enabled, and clears permanently on unlock
     LockIdleState li = {};
     lockIdleInit(li);
     assert(li.idleTimeoutSec == 0u); // default OFF
     assert(clampLockIdleSec(-5) == 0u && clampLockIdleSec(5) == 5u && clampLockIdleSec(999) == kLockIdleMaxSec);
 
+    // Explicitly OFF (idleTimeoutSec == 0) MUST NOT arm or force-sleep even on tap-to-wake!
+    lockIdleSetLockState(li, true, 5000000000ULL);
+    lockIdleOnScreenOff(li);
+    lockIdleOnScreenOn(li, /*fromTouchWake=*/true, 6000000000ULL);
+    assert(li.idleSinceNs == 0ULL);
+    assert(!lockIdleCheckTimeout(li, 12000000000ULL));
+    assert(!lockIdleCheckTimeout(li, 60000000000ULL));
+
+    // Default helper only fills 0 -> default and never clobbers an explicit non-zero value
+    lockIdleSetDefaultTimeoutSec(li, kLockIdleDefaultSec);
+    assert(li.idleTimeoutSec == kLockIdleDefaultSec);
+    lockIdleSetTimeoutSec(li, 15u, 7000000000ULL);
+    lockIdleSetDefaultTimeoutSec(li, kLockIdleDefaultSec);
+    assert(li.idleTimeoutSec == 15u);
+
     // Enable 5 s lockscreen auto-off
-    li.idleTimeoutSec = clampLockIdleSec(5);
+    lockIdleSetTimeoutSec(li, 5u, 9000000000ULL);
     lockIdleSetLockState(li, true, 10000000000ULL);
     lockIdleOnScreenOff(li);
     lockIdleOnScreenOn(li, /*fromTouchWake=*/true, 11000000000ULL);
@@ -1189,7 +1205,16 @@ static void testLowPowerTapWakeAndLockIdleAutoOff() {
     // Reaching 5.0 s after last touch on lockscreen triggers auto-off
     assert(lockIdleCheckTimeout(li, 20900000000ULL));
 
+    // Setting timeout back to 0 immediately cancels an active countdown
+    lockIdleOnScreenOff(li);
+    lockIdleOnScreenOn(li, /*fromTouchWake=*/true, 22000000000ULL);
+    assert(li.idleSinceNs != 0ULL);
+    lockIdleSetTimeoutSec(li, 0u, 23000000000ULL);
+    assert(li.idleSinceNs == 0ULL);
+    assert(!lockIdleCheckTimeout(li, 35000000000ULL));
+
     // Unlock to desktop clears countdown permanently (never auto-offs desktop)
+    lockIdleSetTimeoutSec(li, 5u, 29000000000ULL);
     lockIdleOnScreenOff(li);
     lockIdleOnScreenOn(li, /*fromTouchWake=*/true, 30000000000ULL);
     lockIdleSetLockState(li, false, 32000000000ULL);
