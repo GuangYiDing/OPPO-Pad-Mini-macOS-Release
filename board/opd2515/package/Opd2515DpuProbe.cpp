@@ -37,6 +37,7 @@ extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
 
 extern "C" {
+boolean_t ml_set_interrupts_enabled(boolean_t enable);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *out_rb, uint64_t *out_router);
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
@@ -54,6 +55,7 @@ bool     opd2515_dpu_set_fps(uint32_t hz);
 uint32_t opd2515_dpu_get_fps(void);
 int      opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx);
 void     opd2515_dpu_vblank_arm(bool enable);
+bool     opd2515_dpu_vblank_teardown(void);
 uint64_t opd2515_dpu_vblank_last_abs(void);
 void     opd2515_dpu_probe_init(void);
 void     dpoPrintStatus(void);
@@ -271,6 +273,7 @@ static volatile uint32_t gSavedAutoref = 0x80000001u;
 static volatile uint32_t gSavedPhyClkLn = 0u;
 static IOLock *gDsiLock = nullptr;
 static IOLock *gCb3Lock = nullptr;
+static IOSimpleLock *gVblankSpinLock = nullptr;
 static bool gPanelAsleep = false; // guarded by gDsiLock
 static opd2515_disp::DsiCmdBatch gFpsBatch;
 static opd2515_disp::DpuVblankState gVblank;
@@ -291,6 +294,26 @@ uint64_t vblankNowAbs(void *) {
 void vblankBarrier(void *) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
+// L-09: thread context uses ml_set_interrupts_enabled(FALSE) + IOSimpleLockLock (lck_spin_lock,
+// never _nopreempt); hard-IRQ context uses IOSimpleLockLock directly on the same spinlock.
+uintptr_t vblankLockIrqSave(void *) {
+    const boolean_t prev = ml_set_interrupts_enabled(FALSE);
+    if (gVblankSpinLock) IOSimpleLockLock(gVblankSpinLock);
+    return static_cast<uintptr_t>(prev);
+}
+void vblankUnlockIrqRestore(void *, uintptr_t flags) {
+    if (gVblankSpinLock) IOSimpleLockUnlock(gVblankSpinLock);
+    (void)ml_set_interrupts_enabled(static_cast<boolean_t>(flags));
+}
+void vblankLockIsr(void *) {
+    if (gVblankSpinLock) IOSimpleLockLock(gVblankSpinLock);
+}
+void vblankUnlockIsr(void *) {
+    if (gVblankSpinLock) IOSimpleLockUnlock(gVblankSpinLock);
+}
+void vblankPause(void *) {
+    IODelay(1);
+}
 void dpuVblankIsr(void *) {
     opd2515_disp::vblankHandleIrq(&gVblank);
 }
@@ -303,8 +326,16 @@ void initDpuHwVblankLocked() {
     __atomic_store_n(&gVblankOptIn, optIn ? 1u : 0u, __ATOMIC_RELEASE);
     if (optIn == 0u) return;
 
+    if (!gVblankSpinLock) gVblankSpinLock = IOSimpleLockAlloc();
+    if (!gVblankSpinLock) {
+        sm8845_usbcon_printf("[dpu] vblank: spinlock alloc failed, staying on software PLL\r\n");
+        return;
+    }
+
     const opd2515_disp::DpuVblankIo io = {
-        nullptr, vblankRdMdss, vblankWrMdss, vblankMaskGic, vblankNowAbs, vblankBarrier
+        nullptr,
+        vblankRdMdss, vblankWrMdss, vblankMaskGic, vblankNowAbs, vblankBarrier,
+        vblankLockIrqSave, vblankUnlockIrqRestore, vblankLockIsr, vblankUnlockIsr, vblankPause
     };
     opd2515_disp::vblankInit(&gVblank, io);
     opd2515_disp::vblankWriteRdPtrMask(&gVblank, false, true);
@@ -336,21 +367,25 @@ void printVblankStatus() {
     if (tmpMdss) tmpMdss->release();
 
     sm8845_usbcon_printf(
-        "\r\n[dpu] vblank: optin=%u attached=%u armed=%u soft_off=%u susp=%u fault=%u "
-        "irqs=%llu spur=%u(streak=%u) non_mdp=%u disarmed=%u last=%llu "
-        "| HW_INTR=0x%08x TEAR_EN=0x%08x TEAR_STAT=0x%08x\r\n",
+        "\r\n[dpu] vblank: optin=%u attached=%u armed=%u soft_off=%u susp=%u fault=%u storm=%u irqs=%llu last=%llu\r\n",
         __atomic_load_n(&gVblankOptIn, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gVblank.attached, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gVblank.armed, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gVblank.softDisabled, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gVblank.suspended, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gVblank.faulted, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gVblank.nonMdpStorm, __ATOMIC_ACQUIRE),
         static_cast<unsigned long long>(__atomic_load_n(&gVblank.irqCount, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(opd2515_disp::vblankLastAbs(&gVblank)));
+    sm8845_usbcon_printf(
+        "[dpu]   empty=%u spur=%u(s=%u) non_mdp=%u(mask=0x%x) disarmed=%u drain=%u | HW=0x%08x EN=0x%08x ST=0x%08x\r\n",
+        __atomic_load_n(&gVblank.emptyIrqs, __ATOMIC_RELAXED),
         __atomic_load_n(&gVblank.spuriousTotal, __ATOMIC_RELAXED),
         __atomic_load_n(&gVblank.spuriousStreak, __ATOMIC_RELAXED),
         __atomic_load_n(&gVblank.nonMdpIrqs, __ATOMIC_RELAXED),
+        __atomic_load_n(&gVblank.nonMdpSeenMask, __ATOMIC_RELAXED),
         __atomic_load_n(&gVblank.disarmedIrqs, __ATOMIC_RELAXED),
-        static_cast<unsigned long long>(opd2515_disp::vblankLastAbs(&gVblank)),
+        __atomic_load_n(&gVblank.drainLoops, __ATOMIC_RELAXED),
         hwIntr, tearEn, tearSt);
 }
 
@@ -597,7 +632,7 @@ bool dsi0EnterUlpsLocked(volatile uint8_t *dsi, uint32_t lanes) {
     volatile uint8_t *mdss = gDir.mdss;
     IOMemoryMap *tmpMdss = nullptr;
     if (!mdss) tmpMdss = mapMmio(kMdssPhys, kMdssSize, &mdss);
-    opd2515_disp::vblankSuspend(&gVblank);
+    (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
     if (mdss) {
         uint32_t aref = mmioRd32(mdss, opd2515_disp::kIntf1TearAutoref);
         if (aref) __atomic_store_n(&gSavedAutoref, aref, __ATOMIC_RELEASE);
@@ -841,7 +876,7 @@ void runDsiPanelSleep(bool sleepIn) {
     }
     if (sleepIn) {
         gPanelAsleep = true;
-        opd2515_disp::vblankSuspend(&gVblank);
+        (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
         uint32_t bl0[2]  = { 0xc0390003u, 0x00000051u };
         uint32_t dOff[1] = { 0x80050028u }; // DCS Display Off (0x28)
         uint32_t sIn[1]  = { 0x80050010u }; // DCS Sleep In (0x10)
@@ -987,14 +1022,17 @@ int opd2515DpuUsbconCmd(const char *line) {
     while (*arg == ' ') ++arg;
 
     if (*arg == '\0' || strcmp(arg, "help") == 0) {
+        // Split across <=310 B calls to stay below sm8845_usbcon_printf's 384 B stack buffer.
         sm8845_usbcon_printf(
             "\r\n[dpu] commands:\r\n"
             "  dpu probe         - read-only dump (MDSS/CTL/VIG + INTF/TEAR + DSI0 + Display SMMU)\r\n"
             "  dpu pipes|intf|dsi|smmu - individual read-only dumps\r\n"
-            "  dpu direct        - show DPU 13.0 direct-scanout status\r\n"
+            "  dpu direct        - show DPU 13.0 direct-scanout status\r\n");
+        sm8845_usbcon_printf(
             "  dpu direct off    - safely roll back DPU direct scanout to GOP 0xfc800000 + CB3 bypass\r\n"
             "  dpu dcs_read      - read BOE XN254 panel power mode (DCS 0x0a, expect 0x9c)\r\n"
-            "  dpu bl <1..3515|N%%> - set BOE XN254 OLED brightness via DSI0 DCS 0x51\r\n"
+            "  dpu bl <1..3515|N%%> - set BOE XN254 OLED brightness via DSI0 DCS 0x51\r\n");
+        sm8845_usbcon_printf(
             "  dpu hbm <3516..4094> - set BOE XN254 HBM brightness (0xdbe..0xffe)\r\n"
             "  dpu fps [60|90|120|144] - query or switch BOE XN254 hardware refresh rate\r\n"
             "  dpu ulps [on|off|test|status] - DSI0 sleep ULPS hot-switch & self-test\r\n"
@@ -1355,7 +1393,7 @@ bool opd2515_dpu_flushed(void) {
 void dpoEmergencyKill(bool quiet);
 
 void opd2515_dpu_direct_undo(void) {
-    opd2515_disp::vblankSuspend(&gVblank);
+    (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
     dpoEmergencyKill(true);
     if (!gDir.live) return;
     gDir.live = false;
@@ -1370,6 +1408,10 @@ int opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx) {
 
 void opd2515_dpu_vblank_arm(bool enable) {
     opd2515_disp::vblankArm(&gVblank, enable);
+}
+
+bool opd2515_dpu_vblank_teardown(void) {
+    return opd2515_disp::vblankUnregisterAndDrain(&gVblank);
 }
 
 uint64_t opd2515_dpu_vblank_last_abs(void) {
@@ -1435,6 +1477,7 @@ uint32_t opd2515_dpu_get_fps(void) {
 void opd2515_dpu_probe_init(void) {
     if (!gDsiLock) gDsiLock = IOLockAlloc();
     if (!gCb3Lock) gCb3Lock = IOLockAlloc();
+    if (!gVblankSpinLock) gVblankSpinLock = IOSimpleLockAlloc();
     unsigned bootHz = 120u;
     if (PE_parse_boot_argn("vsync", &bootHz, sizeof(bootHz)) && opd2515_disp::findModeByHz(bootHz)) {
         __atomic_store_n(&gFpsCur, bootHz, __ATOMIC_RELEASE);

@@ -153,6 +153,19 @@ static void test_dpu_vblank_irq_state_machine() {
         uint32_t barriers = 0u;
         uint64_t clock = 1000000ULL;
         uint32_t cbCount = 0u;
+        // L-09 lock discipline instrumentation
+        bool irqsDisabled = false;
+        uint32_t threadLockDepth = 0u;
+        uint32_t isrLockDepth = 0u;
+        uint32_t threadLockCalls = 0u;
+        uint32_t isrLockCalls = 0u;
+        uint32_t cbSawLockDepth = 99u;
+        uint32_t cbSawInFlight = 0u;
+        // L-20 teardown drain instrumentation
+        DpuVblankState *drainState = nullptr;
+        uint32_t drainClearAtPause = 0u;
+        uint32_t pauseCalls = 0u;
+        bool pauseVerifiedPhase1 = false;
     } hw;
 
     DpuVblankIo io = {
@@ -167,8 +180,11 @@ static void test_dpu_vblank_irq_state_machine() {
         [](void *c, uint32_t off, uint32_t val) {
             auto *m = static_cast<MockHw *>(c);
             if (off == kIntf1TearIntrEnOff) {
+                // L-09: every RMW write to TEAR_INTR_EN must hold either thread IRQ-disabled lock or ISR lock.
+                assert((m->threadLockDepth == 1u && m->irqsDisabled) || m->isrLockDepth == 1u);
                 m->tearEn = val;
             } else if (off == kIntf1TearIntrClrOff) {
+                assert((m->threadLockDepth == 1u && m->irqsDisabled) || m->isrLockDepth == 1u);
                 m->tearClrWrites++;
                 m->lastTearClr = val;
                 m->tearStat &= ~val;
@@ -176,6 +192,7 @@ static void test_dpu_vblank_irq_state_machine() {
         },
         [](void *c, bool masked) {
             auto *m = static_cast<MockHw *>(c);
+            assert((m->threadLockDepth == 1u && m->irqsDisabled) || m->isrLockDepth == 1u);
             m->gicMasked = masked;
             m->maskCalls++;
         },
@@ -185,90 +202,196 @@ static void test_dpu_vblank_irq_state_machine() {
         [](void *c) {
             static_cast<MockHw *>(c)->barriers++;
         },
-    };
-
-    auto onVblank = [](void *ctx) {
-        static_cast<MockHw *>(ctx)->cbCount++;
+        [](void *c) -> uintptr_t {
+            auto *m = static_cast<MockHw *>(c);
+            assert(m->threadLockDepth == 0u && m->isrLockDepth == 0u);
+            const uintptr_t prev = m->irqsDisabled ? 0u : 1u;
+            m->irqsDisabled = true;
+            m->threadLockDepth++;
+            m->threadLockCalls++;
+            return prev;
+        },
+        [](void *c, uintptr_t flags) {
+            auto *m = static_cast<MockHw *>(c);
+            assert(m->threadLockDepth == 1u && m->irqsDisabled);
+            m->threadLockDepth--;
+            m->irqsDisabled = (flags == 0u);
+        },
+        [](void *c) {
+            auto *m = static_cast<MockHw *>(c);
+            assert(m->isrLockDepth == 0u && m->threadLockDepth == 0u);
+            m->isrLockDepth++;
+            m->isrLockCalls++;
+        },
+        [](void *c) {
+            auto *m = static_cast<MockHw *>(c);
+            assert(m->isrLockDepth == 1u);
+            m->isrLockDepth--;
+        },
+        [](void *c) {
+            auto *m = static_cast<MockHw *>(c);
+            m->pauseCalls++;
+            // Phase 2 drain must run outside the spinlock with IRQs enabled and HW already masked.
+            assert(m->threadLockDepth == 0u && m->isrLockDepth == 0u && !m->irqsDisabled);
+            assert(m->tearEn == 0x09u && m->gicMasked);
+            if (m->drainState) {
+                assert(m->drainState->cb == nullptr || m->drainState->suspended == 1u);
+                m->pauseVerifiedPhase1 = true;
+                if (m->drainClearAtPause > 0u && m->pauseCalls >= m->drainClearAtPause) {
+                    __atomic_store_n(&m->drainState->inFlightIsr, 0u, __ATOMIC_RELEASE);
+                }
+            }
+        },
     };
 
     DpuVblankState st = {};
+    struct CbCtx { MockHw *hw; DpuVblankState *st; } cbCtx = { &hw, &st };
+    auto onVblank = [](void *ctx) {
+        auto *c = static_cast<CbCtx *>(ctx);
+        c->hw->cbCount++;
+        // Callback must run outside the spinlock while still tracked by inFlightIsr (L-20).
+        c->hw->cbSawLockDepth = c->hw->threadLockDepth + c->hw->isrLockDepth;
+        c->hw->cbSawInFlight = __atomic_load_n(&c->st->inFlightIsr, __ATOMIC_ACQUIRE);
+    };
+
     vblankInit(&st, io);
 
     // 1. Before attach: register must fail, arm must not touch hardware registers.
-    assert(vblankRegister(&st, onVblank, &hw) == -1);
+    assert(vblankRegister(&st, onVblank, &cbCtx) == -1);
     vblankArm(&st, true);
     assert(hw.tearEn == 0x09u && hw.gicMasked && hw.maskCalls == 0u);
 
-    // 2. Attach & register: arm(true) sets only BIT(2) via RMW and unmasks GIC.
+    // 2. Attach & register: arm(true) sets only BIT(2) via locked RMW and unmasks GIC.
     st.attached = 1u;
-    assert(vblankRegister(&st, onVblank, &hw) == 0);
+    assert(vblankRegister(&st, onVblank, &cbCtx) == 0);
     vblankArm(&st, true);
     assert(hw.tearEn == (0x09u | kIntf1TearIrqRdPtr));
     assert(!hw.gicMasked && hw.lastTearClr == kIntf1TearIrqRdPtr && hw.barriers >= 2u);
+    assert(hw.threadLockCalls >= 2u && hw.threadLockDepth == 0u && !hw.irqsDisabled);
 
-    // 3. Valid INTF_1 TEAR RD_PTR interrupt: clears only BIT(2), timestamps, invokes callback.
+    // 3. Valid INTF_1 TEAR RD_PTR interrupt: clears only BIT(2), timestamps, invokes callback outside lock.
     hw.hwIntrStatus = kMdssIntrMdpBit | (1u << 4);
     hw.tearStat = kIntf1TearIrqRdPtr | kIntf1TearIrqWrPtr;
     hw.clock = 2500000ULL;
     vblankHandleIrq(&st);
-    assert(hw.cbCount == 1u);
+    assert(hw.cbCount == 1u && hw.cbSawLockDepth == 0u && hw.cbSawInFlight == 1u);
+    assert(st.inFlightIsr == 0u && hw.isrLockCalls == 1u && hw.isrLockDepth == 0u);
     assert(st.irqCount == 1ULL && vblankLastAbs(&st) == 2500000ULL);
     assert(hw.lastTearClr == kIntf1TearIrqRdPtr);
     assert(hw.tearStat == kIntf1TearIrqWrPtr); // unrelated WR_PTR bit untouched
-    assert(st.spuriousStreak == 0u);
+    assert(st.spuriousStreak == 0u && st.nonMdpStreak == 0u && st.emptyIrqs == 0u);
 
-    // 4. Non-MDP shared MDSS IRQ (e.g. DP hwirq 12 / DSI0 hwirq 4): must not clear TEAR or invoke callback.
-    const uint32_t clrBefore = hw.tearClrWrites;
+    // 4. Benign empty IRQ (hwIntrStatus == 0 after race with disarm/CLR): counted in emptyIrqs only.
+    const uint32_t clrBeforeEmpty = hw.tearClrWrites;
+    hw.hwIntrStatus = 0u;
+    hw.tearStat = 0u;
+    for (uint32_t i = 0; i < 10u; ++i) vblankHandleIrq(&st);
+    assert(hw.cbCount == 1u && hw.tearClrWrites == clrBeforeEmpty);
+    assert(st.emptyIrqs == 10u && st.nonMdpIrqs == 0u && st.spuriousTotal == 0u && st.faulted == 0u);
+    assert(!hw.gicMasked);
+
+    // 5. Non-MDP shared MDSS IRQ (e.g. DP hwirq 12 / DSI0 hwirq 4): decoupled from MDP spurious counter.
+    // Firing more than kVblankMaxSpurious (4096) must NOT pollute spuriousTotal or trip faulted=1.
+    const uint32_t clrBeforeNonMdp = hw.tearClrWrites;
     hw.hwIntrStatus = (1u << 12) | (1u << 4);
     hw.tearStat = kIntf1TearIrqRdPtr;
-    vblankHandleIrq(&st);
-    assert(hw.cbCount == 1u && hw.tearClrWrites == clrBefore);
-    assert(st.nonMdpIrqs == 1u && st.spuriousTotal == 1u && st.spuriousStreak == 1u);
+    for (uint32_t i = 0; i < kVblankMaxSpurious + 50u; ++i) vblankHandleIrq(&st);
+    assert(hw.cbCount == 1u && hw.tearClrWrites == clrBeforeNonMdp);
+    assert(st.nonMdpIrqs == kVblankMaxSpurious + 50u);
+    assert(st.nonMdpSeenMask == ((1u << 12) | (1u << 4)) && st.nonMdpLastMask == ((1u << 12) | (1u << 4)));
+    assert(st.spuriousTotal == 0u && st.spuriousStreak == 0u && st.faulted == 0u && !hw.gicMasked);
 
-    // 5. Next valid RD_PTR resets spuriousStreak while preserving spuriousTotal.
+    // 6. Next valid RD_PTR resets both spuriousStreak and nonMdpStreak.
     hw.hwIntrStatus = kMdssIntrMdpBit;
     hw.tearStat = kIntf1TearIrqRdPtr;
     hw.clock = 3333333ULL;
     vblankHandleIrq(&st);
-    assert(hw.cbCount == 2u && st.spuriousStreak == 0u && st.spuriousTotal == 1u);
+    assert(hw.cbCount == 2u && st.spuriousStreak == 0u && st.nonMdpStreak == 0u && st.spuriousTotal == 0u);
     assert(vblankLastAbs(&st) == 3333333ULL);
 
-    // 6. Suspend / Resume (DSI ULPS / panel sleep): suspends HW cleanly, defers arm(true), restores on resume.
-    vblankSuspend(&st);
-    assert(hw.tearEn == 0x09u && hw.gicMasked);
+    // 7. Suspend / Resume (DSI ULPS / panel sleep): two-phase drain + deferred arm + clean restore.
+    hw.drainState = &st;
+    hw.pauseCalls = 0u;
+    hw.pauseVerifiedPhase1 = false;
+    hw.drainClearAtPause = 2u;
+    st.inFlightIsr = 1u;
+    assert(vblankSuspendAndDrain(&st));
+    assert(hw.pauseVerifiedPhase1 && hw.pauseCalls == 2u && st.inFlightIsr == 0u);
+    assert(hw.tearEn == 0x09u && hw.gicMasked && st.suspended == 1u);
     vblankArm(&st, true); // armed intent recorded, HW stays masked while suspended
     assert(hw.tearEn == 0x09u && hw.gicMasked);
     vblankResume(&st);
     assert(hw.tearEn == (0x09u | kIntf1TearIrqRdPtr) && !hw.gicMasked);
 
-    // 7. Soft hot-toggle off/on (dpu vblank off / on) for A/B testing without reboot.
+    // 8. Soft hot-toggle off/on (dpu vblank off / on) for A/B testing without reboot.
     vblankSetSoftEnable(&st, false);
     assert(hw.tearEn == 0x09u && hw.gicMasked);
     vblankSetSoftEnable(&st, true);
     assert(hw.tearEn == (0x09u | kIntf1TearIrqRdPtr) && !hw.gicMasked);
 
-    // 8. Late RD_PTR received while disarmed: clears pending, re-disables RD_PTR, no callback.
+    // 9. L-20 two-phase teardown barrier: masks HW + clears callback before draining inFlightIsr == 0.
+    hw.pauseCalls = 0u;
+    hw.pauseVerifiedPhase1 = false;
+    hw.drainClearAtPause = 3u;
+    st.inFlightIsr = 1u;
+    assert(vblankUnregisterAndDrain(&st));
+    assert(hw.pauseVerifiedPhase1 && hw.pauseCalls == 3u && st.inFlightIsr == 0u);
+    assert(st.cb == nullptr && st.cbCtx == nullptr && st.armed == 0u);
+    assert(hw.tearEn == 0x09u && hw.gicMasked && st.drainLoops == 5u);
+
+    // Bounded timeout check if inFlightIsr never clears within maxSpins.
+    hw.pauseCalls = 0u;
+    hw.drainClearAtPause = 0u;
+    st.inFlightIsr = 1u;
+    assert(!vblankUnregisterAndDrain(&st, 4u));
+    assert(hw.pauseCalls == 4u);
+    st.inFlightIsr = 0u;
+    hw.drainState = nullptr;
+
+    // 10. Late RD_PTR and empty IRQ received while disarmed: clears pending, stays masked, no callback.
+    assert(vblankRegister(&st, onVblank, &cbCtx) == 0);
     vblankArm(&st, false);
     assert(hw.tearEn == 0x09u && hw.gicMasked);
     hw.hwIntrStatus = kMdssIntrMdpBit;
     hw.tearStat = kIntf1TearIrqRdPtr;
     vblankHandleIrq(&st);
-    assert(hw.cbCount == 2u && st.disarmedIrqs == 1u && hw.tearEn == 0x09u);
+    assert(hw.cbCount == 2u && st.disarmedIrqs == 1u && hw.tearEn == 0x09u && hw.gicMasked);
+    hw.hwIntrStatus = 0u;
+    vblankHandleIrq(&st);
+    assert(st.emptyIrqs == 11u && hw.tearEn == 0x09u && hw.gicMasked);
 
-    // 9. Spurious storm guard trips at > kVblankMaxSpurious and latches faulted=1 permanently.
+    // 11. Independent non-MDP level-high storm guard trips at > kVblankMaxNonMdpStorm.
     vblankArm(&st, true);
+    assert(!hw.gicMasked);
+    hw.hwIntrStatus = 1u << 4;
+    for (uint32_t i = 0; i <= kVblankMaxNonMdpStorm; ++i) {
+        vblankHandleIrq(&st);
+    }
+    assert(st.nonMdpStorm == 1u && st.faulted == 1u && st.spuriousTotal == 0u);
+    assert(hw.tearEn == 0x09u && hw.gicMasked);
+    vblankArm(&st, true);
+    vblankResume(&st);
+    assert(hw.tearEn == 0x09u && hw.gicMasked); // latched fault stays off
+
+    // 12. Genuine MDP spurious storm guard trips at > kVblankMaxSpurious on fresh state.
+    DpuVblankState st2 = {};
+    vblankInit(&st2, io);
+    st2.attached = 1u;
+    vblankArm(&st2, true);
     assert(!hw.gicMasked);
     hw.hwIntrStatus = kMdssIntrMdpBit;
     hw.tearStat = kIntf1TearIrqWrPtr; // MDP set, but no RD_PTR
     for (uint32_t i = 0; i <= kVblankMaxSpurious; ++i) {
-        vblankHandleIrq(&st);
+        vblankHandleIrq(&st2);
     }
-    assert(st.faulted == 1u && hw.tearEn == 0x09u && hw.gicMasked);
-    vblankArm(&st, true);
-    vblankResume(&st);
-    assert(hw.tearEn == 0x09u && hw.gicMasked); // faulted guard stays latched
+    assert(st2.faulted == 1u && st2.nonMdpStorm == 0u && st2.spuriousTotal == kVblankMaxSpurious + 1u);
+    assert(hw.tearEn == 0x09u && hw.gicMasked);
+    vblankArm(&st2, true);
+    vblankResume(&st2);
+    assert(hw.tearEn == 0x09u && hw.gicMasked);
+    assert(hw.threadLockDepth == 0u && hw.isrLockDepth == 0u && !hw.irqsDisabled);
 
-    // 10. Wedge recovery predicate (retireSwap failure must clear transferred iff retirement is enabled).
+    // 13. Wedge recovery predicate (retireSwap failure must clear transferred iff retirement is enabled).
     assert(!shouldReleaseWedgedSwap(false, false));
     assert(!shouldReleaseWedgedSwap(true, true));
     assert(shouldReleaseWedgedSwap(true, false));

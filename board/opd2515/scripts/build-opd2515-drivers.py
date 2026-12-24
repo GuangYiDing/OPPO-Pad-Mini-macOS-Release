@@ -406,6 +406,7 @@ nld_patches = [
         'extern uint32_t opd2515_dpu_get_fps(void);\n'
         'extern int opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx);\n'
         'extern void opd2515_dpu_vblank_arm(bool enable);\n'
+        'extern bool opd2515_dpu_vblank_teardown(void);\n'
         'extern uint64_t opd2515_dpu_vblank_last_abs(void);\n'
         'extern uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs);\n'
         'extern volatile uint32_t opd2515_ui_vrr_en;\n'
@@ -1243,14 +1244,14 @@ nld_patches = [
                 return kIOReturnSuccess;
             },this);
         } else {
+            vblankWakeSource->disable();
             loop->removeEventSource(vblankWakeSource);
             OSSafeReleaseNULL(vblankWakeSource);
         }
     }
     void teardownHwVblank() {
         if(!dpout && gopHwVblank) {
-            opd2515_dpu_vblank_arm(false);
-            (void)opd2515_dpu_vblank_register(nullptr,nullptr);
+            (void)opd2515_dpu_vblank_teardown();
             gopHwVblank=false;
         }
         if(vblankWakeSource) {
