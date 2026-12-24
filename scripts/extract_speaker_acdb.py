@@ -21,6 +21,7 @@ import cmath
 import hashlib
 import json
 import math
+import shlex
 import shutil
 import struct
 import subprocess
@@ -241,13 +242,13 @@ def _pull_acdb_via_adb(dest_dir: Path) -> Path:
     if not adb:
         raise RuntimeError("Missing 'adb' in PATH (install Android platform-tools)")
 
-    devs = subprocess.check_output([adb, "devices"], text=True)
+    devs = subprocess.check_output([adb, "devices"], text=True, timeout=15)
     online = [ln.split()[0] for ln in devs.splitlines()[1:] if ln.strip().endswith("\tdevice")]
     if not online:
         raise RuntimeError("No Android ADB device connected (boot stock ColorOS with USB debugging)")
 
-    model = subprocess.check_output([adb, "shell", "getprop", "ro.product.model"], text=True).strip()
-    device = subprocess.check_output([adb, "shell", "getprop", "ro.product.device"], text=True).strip()
+    model = subprocess.check_output([adb, "shell", "getprop", "ro.product.model"], text=True, timeout=15).strip()
+    device = subprocess.check_output([adb, "shell", "getprop", "ro.product.device"], text=True, timeout=15).strip()
     if "OPD2515" not in model and "OP6548L1" not in device:
         raise RuntimeError(f"Expected OPPO Pad Mini (OPD2515/OP6548L1), got model={model!r} device={device!r}")
 
@@ -257,12 +258,12 @@ def _pull_acdb_via_adb(dest_dir: Path) -> Path:
         "/odm/etc/acdbdata/*.acdb; do "
         "[ -f \"$f\" ] && echo \"$f\" && break; done"
     )
-    remote = subprocess.check_output([adb, "shell", "su", "-c", find_cmd], text=True).strip().splitlines()
+    remote = subprocess.check_output([adb, "shell", "su", "-c", find_cmd], text=True, timeout=15).strip().splitlines()
     if not remote or not remote[0]:
         raise RuntimeError("Could not locate acdb_cal.acdb under /odm/etc/acdbdata/ on device")
 
     remote_path = remote[0].strip()
-    raw = subprocess.check_output([adb, "exec-out", f"su -c 'cat {remote_path}'"])
+    raw = subprocess.check_output([adb, "exec-out", f"su -c 'cat {shlex.quote(remote_path)}'"], timeout=15)
     if not raw:
         raise RuntimeError(f"Empty read from {remote_path}")
     local_path = dest_dir / Path(remote_path).name

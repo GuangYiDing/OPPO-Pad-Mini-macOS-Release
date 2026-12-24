@@ -708,7 +708,7 @@ def gate_c_host_unit_test(
                 return label, "PASS", cached, True
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / label
-            cmd = [cc, *flags, "-I", str(opdtune_dir), *(str(s) for s in srcs), "-lm", "-o", str(exe)]
+            cmd = [cc, *flags, "-pthread", "-I", str(opdtune_dir), *(str(s) for s in srcs), "-lm", "-o", str(exe)]
             c = subprocess.run(cmd, capture_output=True, text=True)
             if c.returncode != 0:
                 return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False

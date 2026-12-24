@@ -9,6 +9,8 @@
 
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -317,16 +319,26 @@ static void test_spsc_ring_buffer_wrap_overrun_and_underrun(void) {
     assert(st.underruns == 0);
     assert(st.overruns == 0);
 
-    // 3. Planar push & planar pop across > 1024 frames (chunked path)
-    float pl_l[1200], pl_r[1200], out_l[1200], out_r[1200];
-    for (uint32_t i = 0; i < 1200; i++) {
+    // 3. Planar push & planar pop across > 1024 frames (chunked path must check priming ONCE,
+    //    never re-triggering priming silence mid-buffer and incrementing out_callbacks exactly once).
+    opd_ring_reset();
+    float pl_l[1800], pl_r[1800], out_l[1800], out_r[1800];
+    for (uint32_t i = 0; i < 1800; i++) {
         pl_l[i] = 0.3f;
         pl_r[i] = -0.3f;
     }
-    opd_ring_push_planar_f32(pl_l, pl_r, 1200);
-    opd_ring_pop_and_process_planar_f32(out_l, out_r, 1200);
-    for (uint32_t i = 0; i < 1200; i++) {
+    // Push 1800 frames, pop 1500 frames: 1800 >= 1500+256 -> primed ONCE for the whole 1500-frame pop!
+    // Under the old bug, chunk 2 (476 frames) saw 776 frames left and incremented out_callbacks twice.
+    opd_ring_push_planar_f32(pl_l, pl_r, 1800);
+    opd_ring_pop_and_process_planar_f32(out_l, out_r, 1500);
+    opd_ring_get_stats(&st);
+    assert(st.out_callbacks == 1);
+    assert(st.underruns == 0);
+    assert(st.fill_frames == 300);
+    for (uint32_t i = 1024; i < 1500; i++) {
         assert(isfinite(out_l[i]) && isfinite(out_r[i]));
+        assert(fabsf(out_l[i] - 0.3f) < 1e-4f);
+        assert(fabsf(out_r[i] + 0.3f) < 1e-4f);
     }
 
     // 4. Underrun fades smoothly to 0 and increments underruns counter
@@ -350,6 +362,69 @@ static void test_spsc_ring_buffer_wrap_overrun_and_underrun(void) {
     assert(st.fill_frames <= 512);
 }
 
+typedef struct {
+    _Atomic int done;
+} ReloadStressCtx;
+
+static void *reload_writer_thread(void *arg) {
+    ReloadStressCtx *ctx = (ReloadStressCtx *)arg;
+    const double fs = 48000.0;
+    OpdBiquadCoeffs bank_a[2] = {
+        make_rbj_peaking(fs, 5000.0, 2.0, -10.0),
+        make_rbj_peaking(fs, 1200.0, 1.0, +2.0),
+    };
+    OpdBiquadCoeffs bank_b[2] = {
+        make_rbj_peaking(fs, 4500.0, 1.8, -8.0),
+        make_rbj_peaking(fs, 2000.0, 1.2, +3.0),
+    };
+    for (int iter = 0; iter < 1500; iter++) {
+        if (iter % 3 == 0) {
+            assert(opd_dsp_set_filter_bank(OPD_BANK_MEDIA, bank_a, 2, bank_a, 2));
+            assert(opd_dsp_get_bank_stage_count(OPD_BANK_MEDIA, 0) == 2);
+        } else if (iter % 3 == 1) {
+            assert(opd_dsp_set_filter_bank(OPD_BANK_MEDIA, bank_b, 2, bank_b, 2));
+            assert(opd_dsp_get_bank_stage_count(OPD_BANK_MEDIA, 1) == 2);
+        } else {
+            opd_dsp_clear_filter_banks();
+            assert(opd_dsp_get_bank_stage_count(OPD_BANK_MEDIA, 0) == 0);
+        }
+    }
+    atomic_store_explicit(&ctx->done, 1, memory_order_release);
+    return NULL;
+}
+
+static void test_concurrent_triple_buffer_bank_reload(void) {
+    const double fs = 48000.0;
+    opd_dsp_init(fs);
+    OpdDspParams p = {OPD_PRESET_NATURAL_MUSIC, OPD_COMP_OFF, OPD_BASS_OFF, 0, OPD_PROTECT_STANDARD};
+    opd_dsp_set_params(p);
+    opd_dsp_set_hw_volume_db(-12.0f);
+
+    ReloadStressCtx ctx;
+    atomic_init(&ctx.done, 0);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, reload_writer_thread, &ctx) == 0);
+
+    float in_blk[256 * 2];
+    float out_blk[256 * 2];
+    for (uint32_t i = 0; i < 256; i++) {
+        float s = 0.25f * sinf((float)(2.0 * M_PI * 1000.0 * i / fs));
+        in_blk[2u * i] = s;
+        in_blk[2u * i + 1u] = s;
+    }
+
+    int blocks = 0;
+    while (atomic_load_explicit(&ctx.done, memory_order_acquire) == 0 || blocks < 64) {
+        opd_dsp_process_interleaved_f32(in_blk, out_blk, 256);
+        for (uint32_t i = 0; i < 256 * 2u; i++) {
+            assert(isfinite(out_blk[i]));
+            assert(fabsf(out_blk[i]) <= 1.0f);
+        }
+        blocks++;
+    }
+    assert(pthread_join(th, NULL) == 0);
+}
+
 int main(void) {
     test_stability_validator();
     test_uncalibrated_passthrough_and_bypass();
@@ -357,6 +432,7 @@ int main(void) {
     test_powerbass_dynamics_and_safety_limiter();
     test_volume_linked_speaker_protection();
     test_spsc_ring_buffer_wrap_overrun_and_underrun();
-    printf("PASS: opdtune_host_test (6/6 suites: stability, passthrough/bypass, dynamic banks, powerbass/limiter, vol-protect, spsc ring)\n");
+    test_concurrent_triple_buffer_bank_reload();
+    printf("PASS: opdtune_host_test (7/7 suites: stability, passthrough/bypass, dynamic banks, powerbass/limiter, vol-protect, spsc ring, concurrent reload)\n");
     return 0;
 }

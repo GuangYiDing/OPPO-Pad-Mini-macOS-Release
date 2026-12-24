@@ -10,10 +10,11 @@
 - **架构选择（零内核改动 · OTA 免疫 · 一键开关）**：
   1. **提取器（`scripts/extract_speaker_acdb.py`）**：只读扫描本机 `acdb_cal.acdb` 中的 NXP CoolFlux `BQFB.SetCoeffs`（`size=552`，头 `00 82 00`）块，解码 24-bit Q23+指数格式的双二阶系数，执行严格 Jury/Schur 极点稳定性校验，按声学特性区分 `media` 与 `vocal` 两组滤波器，输出到 `vendor-fw-out/opdtune/speaker_calib.json`。
   2. **用户态菜单栏宿主（`tools/tablet/OPDTune/`）**：
-     - 启动时动态读取 `~/Library/Application Support/OPDTune/speaker_calib.json`（若未放置则安全退化为直通 EQ，不崩溃）；
+     - 启动时动态读取 `~/Library/Application Support/OPDTune/speaker_calib.json`（缺失或无效时不启动 `Speaker` IOProc，绝不白占音频通道；内部采用 C11 Wait-Free 三缓冲无锁热切换滤波器系数，消除 ARM64 乱序与数据竞争）；
+     - **空闲自动待机（严格遵守 `L-19` 与低待机功耗）**：无音频播放持续 10 秒后自动停止 `Tap` 与 `Speaker` 两条 IOProc 并释放 `coreaudiod` 电源锁（待机期间 `pmset -g assertions` 零活跃 `Speaker` 客户端），当任意 App 播放音频时通过 `kAudioDevicePropertyDeviceIsRunningSomewhere` 自动秒级唤醒；
      - 采用 **分离双 IOProc 架构**（独立 Tap-Only Private AggregateDevice 锁定 `ClockDevice = "Speaker"` + 直接 `Speaker` 硬件 IOProc，由无锁 C11 SPSC 环形缓冲桥接），规避单 AggregateDevice 在 `Speaker` 16-bit PCM 流上无 Float32 转换器导致静音的问题；
      - 串联 **左右严格同相对称的纯线性声学校准链**（`125 Hz` 冲程保护高通 + 动态加载 `BQFB` 逆滤波并自动对齐左右声道为同一最小相位参考组，确保 20 Hz–20 kHz 全频段 `0.0°` 左右相位差与 `0.0 dB` 左右电平差，锁死正中人声结像 + `230 Hz / 2 kHz / 4.6 kHz` 三段轻柔线性平衡）、**针对 `45–130 Hz` 低频触发的纯净二次倍频虚拟低音**（输出严格带通在 `120–250 Hz`）、可选宽带轻柔响度增强，以及 **纯线性硬件音量联动防破音保护**（满格时纯线性降增益至 `-12 dB` 安全区，0% 削波与互调失真，支持可选锁定系统音量 ≤ 13/16 格）；
-     - 检测到耳机 / AirPods / USB-C DAC / DisplayPort 音频时自动旁路，零内核改动，随系统 OTA 保留。
+     - 检测到耳机 / AirPods / USB-C DAC / DisplayPort 音频时自动旁路，热部署脚本遵循 `L-21` 原子替换 + `lsof` inode 校验，零内核改动、随系统 OTA 保留。
 
 ---
 

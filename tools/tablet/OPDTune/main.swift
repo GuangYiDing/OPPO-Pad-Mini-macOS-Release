@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 //
-// OPDTune — Toggleable Menu-Bar Speaker Calibration & Optional Display Profile Switcher.
-// Zero kernel changes, zero system partition edits, 100% OTA-proof, instant ON/OFF &
-// automatic headphone/DAC bypass. Loads user-extracted `speaker_calib.json` at runtime.
+// OPDTune — Toggleable Menu-Bar Speaker Calibration Host (Audio-Only Single Responsibility).
+// Zero kernel changes, zero system partition edits, 100% OTA-proof, instant ON/OFF,
+// automatic headphone/DAC bypass, and L-19-compliant idle auto-standby (zero active
+// Speaker IOProc or CoreAudio power assertions when idle or uncalibrated).
 
 import AppKit
 import AudioToolbox
@@ -123,65 +124,13 @@ enum OPDCalibrationLoader {
     }
 }
 
-// MARK: - Optional Display ColorSync Switcher
-
-enum OPDColorProfileChoice: String, CaseIterable {
-    case colorOSCalibrated = "coloros_xn254"
-    case colorOSWarm       = "coloros_warm"
-    case displayP3         = "display_p3"
-    case systemDefault     = "system_default"
-
-    var title: String {
-        switch self {
-        case .colorOSCalibrated: return "ColorOS 原厂校色 (BOE XN254 · D65)"
-        case .colorOSWarm:       return "ColorOS 柔和暖白 (护眼)"
-        case .displayP3:         return "Display P3 (macOS 标准 · 性能优先)"
-        case .systemDefault:     return "系统默认 (未校准)"
-        }
-    }
-
-    var iccPath: String? {
-        switch self {
-        case .colorOSCalibrated: return "/Library/ColorSync/Profiles/OPD2515-BOE-XN254-ColorOS.icc"
-        case .colorOSWarm:       return "/Library/ColorSync/Profiles/OPD2515-BOE-XN254-Warm.icc"
-        case .displayP3:         return "/System/Library/ColorSync/Profiles/Display P3.icc"
-        case .systemDefault:     return nil
-        }
-    }
-
-    var isAvailable: Bool {
-        guard let path = iccPath else { return true }
-        return FileManager.default.fileExists(atPath: path)
-    }
-}
-
-final class OPDDisplayColorManager {
-    static func apply(_ choice: OPDColorProfileChoice) -> Bool {
-        let did = CGMainDisplayID()
-        guard let uuidRef = CGDisplayCreateUUIDFromDisplayID(did)?.takeRetainedValue() else {
-            return false
-        }
-        let dict = NSMutableDictionary()
-        if let path = choice.iccPath {
-            guard FileManager.default.fileExists(atPath: path) else { return false }
-            let url = URL(fileURLWithPath: path) as CFURL
-            dict[kColorSyncDeviceDefaultProfileID.takeUnretainedValue()] = url
-        } else {
-            dict[kColorSyncDeviceDefaultProfileID.takeUnretainedValue()] = kCFNull
-        }
-        return ColorSyncDeviceSetCustomProfiles(
-            kColorSyncDisplayDeviceClass.takeUnretainedValue(),
-            uuidRef,
-            dict as CFDictionary
-        )
-    }
-}
-
-// MARK: - Real-Time CoreAudio ProcessTap DSP Host (Split Tap-In + Direct Speaker Out)
+// MARK: - Real-Time CoreAudio ProcessTap DSP Host (L-19 Idle-Standby + Split Two-IOProc)
 
 final class OPDAudioTapHost {
     enum State: Equatable {
         case disabled
+        case missingCalibration
+        case standby // Armed & listening passively on Speaker; 0 active IOProcs / 0 power assertions (L-19)
         case active
         case bypassedExternal(deviceName: String)
         case awaitingPermission
@@ -211,8 +160,15 @@ final class OPDAudioTapHost {
     private var wantEnabled = false
     private var hardVolumeCapEnabled = false
     private let hardVolumeCapScalar: Float32 = 0.8125 // 13/16 (-12.0 dB clean threshold)
-    private var watchdogTimer: DispatchSourceTimer?
+
+    private var monitorTimer: DispatchSourceTimer?
+    private var silentSeconds = 0
+    private let idleStandbyThresholdSeconds = 10
+    private var standbyCooldownUntil: Date = .distantPast
+
     private var defaultListenerInstalled = false
+    private var watchedSpkDevID: AudioDeviceID = kAudioObjectUnknown
+    private var runningListenerBlock: AudioObjectPropertyListenerBlock?
     private var volumeListenerDevID: AudioDeviceID = kAudioObjectUnknown
     private var volumeListenerBlock: AudioObjectPropertyListenerBlock?
 
@@ -223,32 +179,88 @@ final class OPDAudioTapHost {
     }
 
     deinit {
-        stopTap(setState: false)
+        stopTap(keepStandbyWatcher: false)
     }
 
     func setEnabled(_ enabled: Bool) {
         wantEnabled = enabled
         if !enabled {
-            stopTap(setState: true)
+            stopTap(keepStandbyWatcher: false)
+            state = .disabled
         } else {
             evaluateAndStartIfNeeded()
         }
     }
 
-    func retryIfWaiting() {
-        guard wantEnabled else { return }
-        stopTap(setState: false)
-        evaluateAndStartIfNeeded()
-    }
-
     func setHardVolumeCap(_ enabled: Bool) {
         hardVolumeCapEnabled = enabled
-        if spkDevID != kAudioObjectUnknown {
-            syncSpeakerHardwareVolume(devID: spkDevID)
+        if watchedSpkDevID != kAudioObjectUnknown {
+            syncSpeakerHardwareVolume(devID: watchedSpkDevID)
         }
     }
 
+    func retryIfWaiting() {
+        guard wantEnabled else { return }
+        stopTap(keepStandbyWatcher: false)
+        evaluateAndStartIfNeeded()
+    }
+
+    private func installSpeakerActivityWatcher(devID: AudioDeviceID) {
+        if watchedSpkDevID == devID && runningListenerBlock != nil {
+            return
+        }
+        removeSpeakerActivityWatcher()
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, self.wantEnabled, opd_dsp_has_calibration() else { return }
+            if !self.isRunning && Date() >= self.standbyCooldownUntil && self.isDeviceRunningSomewhere(devID) {
+                self.startTap(speakerDeviceID: devID)
+            }
+        }
+        if AudioObjectAddPropertyListenerBlock(devID, &addr, DispatchQueue.main, block) == noErr {
+            watchedSpkDevID = devID
+            runningListenerBlock = block
+        }
+        installSpeakerVolumeListener(devID: devID)
+    }
+
+    private func removeSpeakerActivityWatcher() {
+        if watchedSpkDevID != kAudioObjectUnknown, let block = runningListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(watchedSpkDevID, &addr, DispatchQueue.main, block)
+        }
+        watchedSpkDevID = kAudioObjectUnknown
+        runningListenerBlock = nil
+        removeSpeakerVolumeListener()
+    }
+
+    private func isDeviceRunningSomewhere(_ devID: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var running: UInt32 = 0
+        var sz = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(devID, &addr, 0, nil, &sz, &running) == noErr else {
+            return false
+        }
+        return running != 0
+    }
+
     private func installSpeakerVolumeListener(devID: AudioDeviceID) {
+        if volumeListenerDevID == devID && volumeListenerBlock != nil {
+            syncSpeakerHardwareVolume(devID: devID)
+            return
+        }
         removeSpeakerVolumeListener()
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyVolumeScalar,
@@ -377,29 +389,48 @@ final class OPDAudioTapHost {
 
     func evaluateAndStartIfNeeded() {
         guard wantEnabled else {
-            stopTap(setState: true)
+            stopTap(keepStandbyWatcher: false)
+            state = .disabled
+            return
+        }
+        // L-19 & standby power guard: never hold an active Speaker IOProc without valid calibration JSON!
+        guard opd_dsp_has_calibration() else {
+            stopTap(keepStandbyWatcher: false)
+            state = .missingCalibration
             return
         }
         guard let info = defaultOutputDeviceInfo() else {
-            stopTap(setState: false)
+            stopTap(keepStandbyWatcher: false)
             state = .error("未检测到默认音频输出设备")
             return
         }
         // Auto-bypass whenever headphones / AirPods / USB-C DAC / DisplayPort audio is active.
         if info.uid != speakerUID {
-            stopTap(setState: false)
+            stopTap(keepStandbyWatcher: false)
             state = .bypassedExternal(deviceName: info.name)
             return
         }
+        installSpeakerActivityWatcher(devID: info.id)
         if isRunning {
             return
         }
-        startTap(speakerDeviceID: info.id)
+        // Only start Speaker IOProc when another process is actually playing audio on Speaker;
+        // otherwise remain in passive zero-power standby (0 active IOProcs, 0 power assertions).
+        if isDeviceRunningSomewhere(info.id) {
+            startTap(speakerDeviceID: info.id)
+        } else {
+            state = .standby
+        }
     }
 
     private func startTap(speakerDeviceID: AudioDeviceID) {
         guard #available(macOS 14.2, *) else {
             state = .error("需要 macOS 14.2+")
+            return
+        }
+        guard opd_dsp_has_calibration() else {
+            stopTap(keepStandbyWatcher: false)
+            state = .missingCalibration
             return
         }
 
@@ -417,11 +448,9 @@ final class OPDAudioTapHost {
         opd_dsp_init(sr)
         opd_dsp_set_params(curParams)
         opd_ring_reset()
+        syncSpeakerHardwareVolume(devID: speakerDeviceID)
 
         // 1. Start direct Speaker hardware output IOProc first.
-        //    Unlike a single combined AggregateDevice (which can fail Float32->Int16 conversion
-        //    on Speaker's native 16-bit PCM stream), a direct Speaker IOProc always receives
-        //    CoreAudio's built-in Float32 HAL converter cleanly.
         var newSpkProc: AudioDeviceIOProcID?
         let stOutProc = AudioDeviceCreateIOProcID(speakerDeviceID, opdSpeakerOutIOProc, nil, &newSpkProc)
         guard stOutProc == noErr, let outProc = newSpkProc else {
@@ -460,7 +489,7 @@ final class OPDAudioTapHost {
 
         let tapUID = getStringProperty(newTapID, selector: kAudioTapPropertyUID) ?? desc.uuid.uuidString
 
-        // 3. Create tap-only private AggregateDevice locked to Speaker hardware clock (zero drift)
+        // 3. Create tap-only private AggregateDevice locked to Speaker hardware clock
         let aggUID = "org.unixnu.opdtune.agg.\(UUID().uuidString)"
         let aggDict: [String: Any] = [
             kAudioAggregateDeviceNameKey: "OPDTune Tap Bridge",
@@ -516,47 +545,63 @@ final class OPDAudioTapHost {
         aggID = newAggID
         tapIOProcID = tapProc
         isRunning = true
+        silentSeconds = 0
         state = .active
 
-        installSpeakerVolumeListener(devID: speakerDeviceID)
-        startWatchdog()
+        startActivityAndPermissionMonitor()
     }
 
-    private func startWatchdog() {
-        watchdogTimer?.cancel()
+    private func startActivityAndPermissionMonitor() {
+        monitorTimer?.cancel()
         var rs0 = OpdRingStats()
         opd_ring_get_stats(&rs0)
         let startTapCB = rs0.tap_callbacks
-        var checks = 0
+        var ticks = 0
 
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
         timer.setEventHandler { [weak self] in
             guard let self, self.isRunning else { return }
             var rs = OpdRingStats()
             opd_ring_get_stats(&rs)
-            checks += 1
+            ticks += 1
 
-            if rs.tap_callbacks > startTapCB {
-                self.state = .active
-                self.watchdogTimer?.cancel()
-                self.watchdogTimer = nil
-            } else {
+            if rs.tap_callbacks == startTapCB {
                 self.state = .awaitingPermission
-                if checks >= 30 {
-                    self.watchdogTimer?.cancel()
-                    self.watchdogTimer = nil
+                if ticks >= 15 {
+                    // Release Speaker IOProc if TCC permission wasn't granted (L-19);
+                    // user can re-arm via menu "重新连接" after granting TCC.
+                    self.stopTap(keepStandbyWatcher: false)
+                    self.state = .awaitingPermission
                 }
+                return
+            }
+
+            self.state = .active
+            // Idle auto-standby: if tapped system audio stays silent (<= -80 dBFS) continuously,
+            // stop both IOProcs to release Speaker's CoreAudio power assertion cleanly (L-19).
+            if rs.tap_rms_db <= -80.0 {
+                self.silentSeconds += 2
+                if self.silentSeconds >= self.idleStandbyThresholdSeconds {
+                    self.standbyCooldownUntil = Date().addingTimeInterval(1.5)
+                    self.stopTap(keepStandbyWatcher: true)
+                    self.state = .standby
+                }
+            } else {
+                self.silentSeconds = 0
             }
         }
-        watchdogTimer = timer
+        monitorTimer = timer
         timer.resume()
     }
 
-    private func stopTap(setState: Bool) {
-        watchdogTimer?.cancel()
-        watchdogTimer = nil
-        removeSpeakerVolumeListener()
+    private func stopTap(keepStandbyWatcher: Bool) {
+        monitorTimer?.cancel()
+        monitorTimer = nil
+        silentSeconds = 0
+        if !keepStandbyWatcher {
+            removeSpeakerActivityWatcher()
+        }
         if let tapProc = tapIOProcID, aggID != kAudioObjectUnknown {
             AudioDeviceStop(aggID, tapProc)
             AudioDeviceDestroyIOProcID(aggID, tapProc)
@@ -578,9 +623,6 @@ final class OPDAudioTapHost {
         spkDevID = kAudioObjectUnknown
         opd_ring_reset()
         isRunning = false
-        if setState {
-            state = .disabled
-        }
     }
 }
 
@@ -675,7 +717,7 @@ enum OPDLaunchAgentHelper {
     }
 }
 
-// MARK: - Menu-Bar App Controller (Minimal Flat Touch-Friendly UI)
+// MARK: - Menu-Bar App Controller (Minimal Flat Audio-Only UI)
 
 final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
@@ -687,7 +729,6 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let kLoudnessKey     = "OPDTuneGentleLoudness"
     private let kAntiDistortKey  = "OPDTuneAntiDistort"
     private let kHardCapKey      = "OPDTuneHardVolCap"
-    private let kColorKey        = "OPDTuneColorProfile"
 
     private var calibStatus: OPDCalibrationStatus = .missing(path: OPDCalibrationLoader.calibFileURL.path)
     private var audioEnabled: Bool = true
@@ -695,12 +736,11 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var gentleLoudness: Bool = false
     private var antiDistortEnabled: Bool = true
     private var hardVolCap: Bool = false
-    private var colorChoice: OPDColorProfileChoice = .displayP3
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
-        // Load user-extracted speaker_calib.json at runtime (safe flat fallback if absent)
+        // Load user-extracted speaker_calib.json at runtime (does not start Speaker IOProc if absent!)
         calibStatus = OPDCalibrationLoader.loadIntoDsp()
 
         if ud.object(forKey: kAudioEnabledKey) != nil {
@@ -717,9 +757,6 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         if ud.object(forKey: kHardCapKey) != nil {
             hardVolCap = ud.bool(forKey: kHardCapKey)
-        }
-        if let rawC = ud.string(forKey: kColorKey), let c = OPDColorProfileChoice(rawValue: rawC) {
-            colorChoice = c
         }
         audioHost.setHardVolumeCap(hardVolCap)
 
@@ -741,9 +778,6 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             guard let self else { return }
             if self.audioEnabled {
                 self.audioHost.setEnabled(true)
-            }
-            if self.ud.object(forKey: self.kColorKey) != nil, self.colorChoice.isAvailable {
-                _ = OPDDisplayColorManager.apply(self.colorChoice)
             }
             self.updateStatusIcon()
         }
@@ -769,7 +803,6 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         ud.set(gentleLoudness, forKey: kLoudnessKey)
         ud.set(antiDistortEnabled, forKey: kAntiDistortKey)
         ud.set(hardVolCap, forKey: kHardCapKey)
-        ud.set(colorChoice.rawValue, forKey: kColorKey)
     }
 
     private func updateStatusIcon() {
@@ -777,10 +810,12 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let symName: String
         switch audioHost.state {
         case .active:
-            symName = opd_dsp_has_calibration() ? "hifispeaker.2.fill" : "hifispeaker.2"
+            symName = "hifispeaker.2.fill"
+        case .standby:
+            symName = "hifispeaker.2"
         case .bypassedExternal:
             symName = "headphones"
-        case .awaitingPermission, .error:
+        case .missingCalibration, .awaitingPermission, .error:
             symName = "speaker.badge.exclamationmark"
         case .disabled:
             symName = "speaker.slash"
@@ -804,11 +839,11 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             var m = OpdDspMeters()
             opd_dsp_get_meters(&m)
             let protTag = m.active_ceiling_db < -1.0 ? " · 防破音生效中" : ""
-            if case .loaded = calibStatus {
-                statusLine = "● 外放校准运行中\(protTag)"
-            } else {
-                statusLine = "● 外放引擎运行中（未加载校准 JSON）"
-            }
+            statusLine = "● 外放校准运行中\(protTag)"
+        case .standby:
+            statusLine = "◐ 已就绪待机（播放时自动唤醒 · 零空载功耗）"
+        case .missingCalibration:
+            statusLine = "⚠️ 未启动：缺少 speaker_calib.json"
         case .disabled:
             statusLine = "○ 外放校准已关闭（裸放直通）"
         case .bypassedExternal(let dev):
@@ -822,15 +857,15 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         header.isEnabled = false
         menu.addItem(header)
 
-        // Only surface calibration file actions when missing/invalid (zero clutter in normal use)
+        // Surface calibration reload actions when missing/invalid
         switch calibStatus {
         case .loaded:
             break
         case .missing:
-            let warn = NSMenuItem(title: "⚠️ 未找到 speaker_calib.json（请运行 extract_speaker_acdb.py）", action: nil, keyEquivalent: "")
-            warn.isEnabled = false
-            menu.addItem(warn)
-            let reload = NSMenuItem(title: "重新加载校准文件", action: #selector(onReloadCalibration), keyEquivalent: "")
+            let hint = NSMenuItem(title: "请先运行 scripts/extract_speaker_acdb.py 提取本机配置", action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            menu.addItem(hint)
+            let reload = NSMenuItem(title: "重新加载校准文件 (speaker_calib.json)", action: #selector(onReloadCalibration), keyEquivalent: "")
             reload.target = self
             menu.addItem(reload)
             let openDir = NSMenuItem(title: "打开校准文件目录", action: #selector(onOpenCalibDir), keyEquivalent: "")
@@ -856,7 +891,7 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         menu.addItem(.separator())
 
-        // 2. Flat One-Tap Audio Controls (no preset bloat, no nested submenus)
+        // 2. Flat One-Tap Audio Controls
         let toggleItem = NSMenuItem(
             title: audioEnabled ? "关闭外放校准（切回裸放）" : "开启外放校准",
             action: #selector(onToggleAudio),
@@ -885,26 +920,9 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         hardCapItem.state = hardVolCap ? .on : .off
         menu.addItem(hardCapItem)
 
-        // 3. Optional Display Color Profile Switcher (only show profiles installed on this machine)
-        let installedColors = OPDColorProfileChoice.allCases.filter { $0.isAvailable && $0 != .systemDefault }
-        if installedColors.count > 1 {
-            menu.addItem(.separator())
-            let colorTitle = NSMenuItem(title: "屏幕色彩", action: nil, keyEquivalent: "")
-            colorTitle.isEnabled = false
-            menu.addItem(colorTitle)
-
-            for choice in installedColors {
-                let item = NSMenuItem(title: choice.title, action: #selector(onSelectColor(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = choice.rawValue
-                item.state = (colorChoice == choice) ? .on : .off
-                menu.addItem(item)
-            }
-        }
-
         menu.addItem(.separator())
 
-        // 4. Autostart & Quit
+        // 3. Autostart & Quit
         let autoItem = NSMenuItem(title: "开机自动启动", action: #selector(onToggleAutostart), keyEquivalent: "")
         autoItem.target = self
         autoItem.state = OPDLaunchAgentHelper.isEnabled ? .on : .off
@@ -955,6 +973,7 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func onReloadCalibration() {
         calibStatus = OPDCalibrationLoader.loadIntoDsp()
+        audioHost.evaluateAndStartIfNeeded()
         updateStatusIcon()
     }
 
@@ -962,15 +981,6 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let dir = OPDCalibrationLoader.supportDirURL
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
-    }
-
-    @objc private func onSelectColor(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let choice = OPDColorProfileChoice(rawValue: raw),
-              choice.isAvailable else { return }
-        colorChoice = choice
-        _ = OPDDisplayColorManager.apply(choice)
-        pushDspParams()
     }
 
     @objc private func onToggleAutostart() {
