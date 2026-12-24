@@ -177,6 +177,29 @@ bash scripts/boot_macos.sh
 # 存量升级用户请按 docs/UPGRADE_GUIDE.md 完成双槽无损升级（严禁 --init-data）！
 ```
 
+### 在已安装的平板上试用 NativeMetal（可选，仅 RAM boot）
+
+先按上面的步骤准备普通镜像，确认它能正常启动。默认后端仍是 metal2vulkan + Turnip。试用时保留这套运行时输入，在 Mac 上另打一个镜像：
+
+```bash
+# 额外依赖：Xcode + macOS 27 SDK、Python 3.11+（mako、pyyaml、packaging）、
+# meson、ninja、flex、bison 3、llvm-objcopy 和 mtools
+rustup toolchain install 1.98.0 -c rust-src
+bash scripts/build_and_audit.sh --pack-and-audit-only --gpu-backend nativemetal
+```
+
+打包时从 [NativeMetal-A829 的固定提交](https://github.com/Weverses/NativeMetal-A829/tree/9f2197324cabb64b8ae1f18028b92e6d210c0b8f) 拉取源码，在临时目录运行 `tools/build-bundle-a829`。每次都会重新编译，需要联网。脚本校验签名，在 payload 副本中加入 `GPUBundles/NMAdrenoMetal.bundle`、对应的 CDHash 和全进程路由 `agx-nmone=0 agx-nmv2=/`，再回读核对。也可去掉 `--pack-and-audit-only`，同时重编内核。
+
+普通 checkout 默认输出 `out/opd2515-stage6b-nativemetal.img`；独立 worktree 的文件名同样追加 `-nativemetal`。确认审计通过、进入 **GBL Fastboot** 且 `fastboot getvar product` 为 `canoe` 后，按实际输出路径启动：
+
+```bash
+bash scripts/boot_macos.sh --image out/opd2515-stage6b-nativemetal.img
+```
+
+在平板终端运行 `ioreg -rc IOAccelerator -l | grep MetalPluginName`，应看到 `NMAdrenoMetal`。试用后重启并选择原有启动项，确认恢复为 `NativeAdrenoMetal`。插件可能留在平板的 `/Library/GPUBundles`，普通镜像不选择它。请勿用试验镜像做首次初始化、导入常规运行时或升级 ESP。
+
+**已知限制**：默认 2x/4x MSAA 按单采样处理，GPU 卡死可能需要手动重启。此选项不改变调频策略；睡眠唤醒、外接屏和长期运行仍待验证。
+
 ---
 
 ## 四、编译开源随行应用与工具（`tools/tablet/`）
