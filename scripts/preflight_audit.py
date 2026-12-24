@@ -1329,6 +1329,11 @@ def gate_c_host_unit_test(
     all_probe_suites = sorted((ROOT / "scripts/probes/suites").glob("*.suite"))
 
     for py_label, test_rel, watched_rels in (
+        ("test_nativemetal", "tests/test_nativemetal.py", [
+            "scripts/nativemetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
+            "scripts/prepare_runtime_inputs.py", "scripts/build_and_audit.sh",
+            "board/opd2515/board.toml", "board/opd2515/configs/unixnu.toml.template",
+        ]),
         ("test_companion_freshness", "tests/test_companion_freshness.py", [
             "scripts/companion_freshness.py",
             "scripts/package_companions.sh",
