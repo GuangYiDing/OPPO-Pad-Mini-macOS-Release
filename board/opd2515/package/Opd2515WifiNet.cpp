@@ -261,6 +261,14 @@ void cachedScanDoneCb(thread_call_param_t, thread_call_param_t arg) {
 void onConnectDone(int result) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
+    // #55 recovery guard first: while WPSS SSR recovery is transient/offline,
+    // drop ALL callbacks including the enterprise intermediate
+    // OPD_WIFI_RES_ASSOC_ACCEPTED so a late association reply cannot pollute
+    // recovery state.
+    if (gNet.recovery.transient() || gNet.recovery.offline()) {
+        IOLockUnlock(gNet.ioctlLock);
+        return;
+    }
     if (result == OPD_WIFI_RES_ASSOC_ACCEPTED) {
         // Enterprise L2 association is complete. airportd/eapolclient must run
         // EAP before the driver can post final link-up after the RSN 4-way.
@@ -285,10 +293,6 @@ void onConnectDone(int result) {
     }
     if (!manual && result == OPD_WIFI_RES_OK &&
         (!__atomic_load_n(&gNet.joinPending, __ATOMIC_ACQUIRE) || !doneGen || doneGen != gNet.expectedJoinGen)) {
-        IOLockUnlock(gNet.ioctlLock);
-        return;
-    }
-    if (gNet.recovery.transient() || gNet.recovery.offline()) {
         IOLockUnlock(gNet.ioctlLock);
         return;
     }
@@ -1255,6 +1259,10 @@ extern "C" uint32_t opd2515_wifi_net_begin_recovery(void) {
     __atomic_store_n(&gNet.announceDriver, false, __ATOMIC_RELEASE);
     gNet.linkSuppressed = true;
     __atomic_store_n(&gNet.manualJoinActive, false, __ATOMIC_RELEASE);
+    // A WPSS SSR invalidates any in-flight enterprise two-phase join; clear
+    // the intermediate ACCEPTED latch so a late assoc reply cannot reach the
+    // terminal path after recovery starts.
+    __atomic_store_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
     gNet.scanStartMs = 0;
     IOLockUnlock(gNet.ioctlLock);

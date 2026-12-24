@@ -2953,12 +2953,18 @@ int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t
             const bool allowed = opd2515_wpa2::enterpriseUserspaceEapolTxAllowed(
                 gWifi.connEnterprise, gWifi.staState == OPD_STA_KEYS, supplicantEap);
             if (!allowed) {
-                gWifi.enterpriseEapolTxReject++;
-                sm8845_usbcon_printf("[wifi] reject userspace EAPOL TX type=%u ent=%u state=%u (reject=%u)\r\n",
-                                     opd2515_wpa2::eapolType(frame, len),
-                                     gWifi.connEnterprise ? 1u : 0u,
-                                     static_cast<uint32_t>(gWifi.staState),
-                                     gWifi.enterpriseEapolTxReject);
+                const uint32_t rejectCount = ++gWifi.enterpriseEapolTxReject;
+                // Rate-limit the serial line: first 16 rejections, then one
+                // every 64, so a misbehaving process cannot flood the console.
+                // The exact counter above is still incremented for every drop.
+                const bool logThis = rejectCount <= 16u || (rejectCount % 64u) == 0u;
+                if (logThis) {
+                    sm8845_usbcon_printf("[wifi] reject userspace EAPOL TX type=%u ent=%u state=%u (reject=%u)\r\n",
+                                         opd2515_wpa2::eapolType(frame, len),
+                                         gWifi.connEnterprise ? 1u : 0u,
+                                         static_cast<uint32_t>(gWifi.staState),
+                                         rejectCount);
+                }
                 return EACCES;
             }
         } else if (gWifi.staState != OPD_STA_UP) {
