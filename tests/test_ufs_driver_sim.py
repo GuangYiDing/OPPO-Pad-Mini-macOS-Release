@@ -158,6 +158,17 @@ class UfsDriverSimTests(unittest.TestCase):
     def test_a_call_waits_for_all_its_commands(self) -> None:
         self.run_sim("waits_for_all")
 
+    def test_memory_of_a_request_is_let_go(self) -> None:
+        # Without an answer the controller has to forget the request before its memory is given back, or there is a panic instead.
+        self.run_sim("old_ways", "opd_ufs_recover=1", "opd_ufs_direct=1")
+        for first in ("opd-ufs-coh=0", "opd-ufs-coh=1"):
+            self.run_sim("silent_many", "opd_ufs_recover=0", first)
+            self.run_sim("no_stop_many", first)
+        self.run_sim("no_stop")
+        self.run_sim("no_clear", "opd_ufs_recover=0")
+        for scenario in ("plain", "errors", "resets"):
+            self.run_sim(scenario, "opd_ufs_direct=0")
+
 
 if __name__ == "__main__":
     unittest.main()
