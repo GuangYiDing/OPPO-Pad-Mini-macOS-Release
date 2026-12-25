@@ -1320,15 +1320,30 @@ inline WmiOffchanDataTxComp parseWmiOffchanDataTxComp(const uint8_t *tlvs, uint3
 }
 
 // AWDL data TX path selector:
-//   txMode == 0 (auto): use WMI_OFFCHAN_DATA_TX (0x7009) on cross-channel MCC or AWDL multicast/broadcast
-//                       (WCN7750 vdev 1 TCL Bank 1 RAW drops same-channel multicast without an AST peer),
-//                       keeping same-channel unicast on TCL Bank 1 RAW.
+//   txMode == 0 (auto): route unicast frames with an active HW AST peer onto TCL Bank 1 RAW
+//                       (on both same-channel and cross-channel MCC, paired with AW-slot defer),
+//                       while routing multicast/broadcast (no AST peer on vdev 1 TCL Bank 1 RAW)
+//                       and unicast before HW peer creation onto WMI_OFFCHAN_DATA_TX (0x7009).
 //   txMode == 1: force WMI_OFFCHAN_DATA_TX (0x7009).
 //   txMode == 2: force TCL Bank 1 RAW.
-inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan, bool isMulticast = false) {
+inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan, bool isMulticast = false, bool hasHwPeer = true) {
+    (void)crossChan;
     if (txMode == 1u) return true;
     if (txMode == 2u) return false;
-    return crossChan || isMulticast;
+    return isMulticast || !hasHwPeer;
+}
+
+// AWDL vdev 1 auto-recover policy:
+//   - Enforces a 5000 ms cooldown (and suppresses boot-up noise when lastRecoverMs == 0 && nowMs < 5000).
+//   - Keeps the original .310 threshold of 6 consecutive mgmt TX errors when idle OR when TCL data plane
+//     is also consecutively failing (tclConsecErr >= 8).
+//   - Raises the threshold to 24 during active healthy AirDrop data transfer (dataActive && tclConsecErr < 8)
+//     so transient broadcast MIF contention does not delete active HW peers & bounce vdev 1 mid-stream.
+inline bool awdlShouldAutoRecover(uint32_t mgmtConsecErr, uint64_t nowMs, uint64_t lastRecoverMs,
+                                  bool dataActive, uint32_t tclConsecErr) {
+    if (nowMs < lastRecoverMs || (nowMs - lastRecoverMs) < 5000u) return false;
+    const uint32_t thresh = (dataActive && tclConsecErr < 8u) ? 24u : 6u;
+    return mgmtConsecErr >= thresh;
 }
 
 } // namespace opd2515_wmi

@@ -641,7 +641,7 @@ inline uint32_t buildAwdlActionFrame80211(uint8_t *out, uint32_t cap, const Awdl
             uint32_t rl = 3u + static_cast<uint32_t>(tl);
             if (epos + rl > p.extraTlvsLen) break;
             if (tt != kTlvServiceParams) {
-                if (pos + rl > cap) return 0u;
+                if (pos + rl > cap) break;
                 memcpy(out + pos, p.extraTlvs + epos, rl);
                 pos += rl;
             }
@@ -955,6 +955,11 @@ struct AwdlPeerEntry {
     uint8_t  peerVer = 0u;
     uint8_t  devClass = 0u;
     bool     hwPeerCreated = false;
+    bool     hasSyncPhase = false;
+    uint8_t  presenceMode = 4u;
+    uint16_t awAnchorSeq = 0u;
+    uint16_t awPeriodTu = 16u;
+    uint64_t awAnchorLocalUs = 0u;
 };
 
 struct AwdlEngineState {
@@ -1059,6 +1064,56 @@ struct AwdlEngineState {
         if (outPhyTxUs)  *outPhyTxUs  = static_cast<uint32_t>(nowLocalTsfUs);
     }
 
+    // Normalize an incoming AWDL SyncParams observation to an EAW boundary anchor without unsigned underflow.
+    static void computeAwAnchor(uint64_t rxTsfUs, uint16_t nextAwSeqIn, uint16_t txDownCounter,
+                                uint16_t awPeriodIn, uint8_t presenceModeIn,
+                                uint64_t *outAnchorUs, uint16_t *outAnchorSeq,
+                                uint16_t *outAwPeriodTu, uint8_t *outPresenceMode) {
+        const uint32_t awP = awPeriodIn ? awPeriodIn : kAwdlAwPeriodTu;
+        const uint32_t pm  = presenceModeIn ? presenceModeIn : 4u;
+        const uint32_t eawTu = awP * pm;
+        const uint32_t intoCycleTu = (txDownCounter <= eawTu) ? (eawTu - txDownCounter) : 0u;
+        const uint32_t intoCycleAws = awP ? (intoCycleTu / awP) : 0u;
+        const uint64_t offsetUs = static_cast<uint64_t>(intoCycleTu) * kAwdlTuUs;
+        const uint64_t eawUs = static_cast<uint64_t>(eawTu) * kAwdlTuUs;
+        uint64_t anchorUs = 0u;
+        uint16_t anchorSeq = 0u;
+        if (rxTsfUs >= offsetUs) {
+            anchorUs = rxTsfUs - offsetUs;
+            anchorSeq = static_cast<uint16_t>(nextAwSeqIn - static_cast<uint16_t>(intoCycleAws + 1u));
+        } else {
+            // Advance anchor by one EAW (+eawUs, +pm AWs) so anchorUs never underflows while keeping exact phase.
+            anchorUs = rxTsfUs + (eawUs - offsetUs);
+            anchorSeq = static_cast<uint16_t>(nextAwSeqIn + static_cast<uint16_t>(pm) - static_cast<uint16_t>(intoCycleAws + 1u));
+        }
+        if (outAnchorUs)     *outAnchorUs     = anchorUs;
+        if (outAnchorSeq)    *outAnchorSeq    = anchorSeq;
+        if (outAwPeriodTu)   *outAwPeriodTu   = static_cast<uint16_t>(awP);
+        if (outPresenceMode) *outPresenceMode = static_cast<uint8_t>(pm);
+    }
+
+    static uint8_t computeChanSeqSlotFromAnchor(uint64_t nowLocalTsfUs,
+                                                uint64_t anchorLocalUs, uint16_t anchorSeq,
+                                                uint16_t awPeriodIn, uint8_t presenceModeIn,
+                                                uint16_t *outTxDownTu = nullptr) {
+        const uint32_t awPeriodTu = awPeriodIn ? awPeriodIn : kAwdlAwPeriodTu;
+        const uint32_t presMode   = presenceModeIn ? presenceModeIn : 4u;
+        const uint32_t eawTu      = awPeriodTu * presMode;
+        const uint64_t awUs       = static_cast<uint64_t>(awPeriodTu) * kAwdlTuUs;
+        const uint64_t eawUs      = static_cast<uint64_t>(eawTu) * kAwdlTuUs;
+        int64_t elapsedUs  = static_cast<int64_t>(nowLocalTsfUs - anchorLocalUs);
+        int64_t awSteps    = elapsedUs / static_cast<int64_t>(awUs);
+        int64_t remAwUs    = elapsedUs % static_cast<int64_t>(awUs);
+        if (remAwUs < 0) { awSteps -= 1; }
+        int64_t remEawUs   = elapsedUs % static_cast<int64_t>(eawUs);
+        if (remEawUs < 0) { remEawUs += static_cast<int64_t>(eawUs); }
+        uint32_t elapsedTu = static_cast<uint32_t>(remEawUs / kAwdlTuUs);
+        uint16_t txDown    = (elapsedTu < eawTu) ? static_cast<uint16_t>(eawTu - elapsedTu) : 0u;
+        uint16_t awSeq     = static_cast<uint16_t>(anchorSeq + static_cast<int32_t>(awSteps) + 1);
+        if (outTxDownTu) *outTxDownTu = txDown;
+        return static_cast<uint8_t>((awSeq >> 2) & 0x0fu);
+    }
+
     // Current 16-slot ChanSeq index (0..15) aligned with Master's AW sequence:
     // Verified against 4 live macOS 27 Boot #135/#136 MIF/PSF captures:
     //   slot = (nextAwSeq >> 2) & 0x0f (step_count=3 -> 4 AWs per slot).
@@ -1070,10 +1125,10 @@ struct AwdlEngineState {
     }
 
     // Returns true if peerMac is expected to be tuned to `curChan` right now (or unknown/multicast).
-    // When false (peer is away on infra Ch 56 / Ch 6), caller defers unicast TX until peer enters `curChan`!
+    // Prefers the target peer's own AW sync anchor (handles cross-cluster peers where Pad's elected
+    // topMaster belongs to a different AWDL cluster than peerMac), falling back to global master sync phase.
     bool isPeerOnChanNow(const uint8_t peerMac[6], uint64_t nowLocalTsfUs, uint8_t curChan) const {
         if (!peerMac || (peerMac[0] & 1u) != 0u || curChan == 0u) return true;
-        if (!hasMasterSyncPhase) return true;
         const AwdlPeerEntry *peer = nullptr;
         for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
             if (peers[i].inUse && memcmp(peers[i].mac, peerMac, 6u) == 0) {
@@ -1088,7 +1143,15 @@ struct AwdlEngineState {
         }
         if (!hasCurChanAnywhere) return true; // never stall forever if peer doesn't advertise curChan
         uint16_t txDownTu = 0u;
-        uint8_t slot = currentChanSeqSlot(nowLocalTsfUs, &txDownTu);
+        uint8_t slot = 0u;
+        if (peer->hasSyncPhase) {
+            slot = computeChanSeqSlotFromAnchor(nowLocalTsfUs, peer->awAnchorLocalUs, peer->awAnchorSeq,
+                                                peer->awPeriodTu, peer->presenceMode, &txDownTu);
+        } else if (hasMasterSyncPhase) {
+            slot = currentChanSeqSlot(nowLocalTsfUs, &txDownTu);
+        } else {
+            return true;
+        }
         if (peer->chanSeq[slot] != curChan) return false;
         // Avoid transmitting in the final 3 TU of a single-slot curChan window if the next slot hops away
         uint8_t nextSlot = static_cast<uint8_t>((slot + 1u) & 0x0fu);
@@ -1230,6 +1293,13 @@ struct AwdlEngineState {
         else if (pa.subtype == kAwdlSubtypeMif) slot->rxMifCount++;
         if (pa.hasSyncParams) {
             slot->masterChan = pa.masterChan;
+            if (rxTsfUs != 0u) {
+                computeAwAnchor(rxTsfUs, pa.nextAwSeq, pa.txDownCounter,
+                                pa.awPeriod, pa.presenceMode,
+                                &slot->awAnchorLocalUs, &slot->awAnchorSeq,
+                                &slot->awPeriodTu, &slot->presenceMode);
+                slot->hasSyncPhase = true;
+            }
         }
         if (pa.hasChanSeq) {
             slot->hasChanSeq = true;
@@ -1257,19 +1327,11 @@ struct AwdlEngineState {
                 int32_t d = static_cast<int32_t>(pa.phyTxTime - static_cast<uint32_t>(rxTsfUs));
                 masterTsfOffsetUs = static_cast<int64_t>(d);
                 if (pa.hasSyncParams) {
-                    const uint32_t awP = pa.awPeriod ? pa.awPeriod : kAwdlAwPeriodTu;
-                    const uint32_t pm  = pa.presenceMode ? pa.presenceMode : 4u;
-                    const uint32_t eawTu = awP * pm;
-                    masterAwPeriodTu   = static_cast<uint16_t>(awP);
-                    masterPresenceMode = static_cast<uint8_t>(pm);
-                    // Anchor = local TSF when the current EAW cycle started (rxTsf - (eawTu - txDownCounter) * 1024)
-                    uint32_t intoCycleTu = (pa.txDownCounter <= eawTu) ? (eawTu - pa.txDownCounter) : 0u;
-                    uint32_t intoCycleAws = awP ? (intoCycleTu / awP) : 0u;
-                    masterAwAnchorLocalUs = rxTsfUs - static_cast<uint64_t>(intoCycleTu) * kAwdlTuUs;
-                    // pa.nextAwSeq is the sequence of the NEXT AW (intoCycleAws + 1 after EAW start),
-                    // so normalize anchorSeq back to the EAW start boundary.
-                    masterAwAnchorSeq     = static_cast<uint16_t>(pa.nextAwSeq - static_cast<uint16_t>(intoCycleAws + 1u));
-                    hasMasterSyncPhase    = true;
+                    computeAwAnchor(rxTsfUs, pa.nextAwSeq, pa.txDownCounter,
+                                    pa.awPeriod, pa.presenceMode,
+                                    &masterAwAnchorLocalUs, &masterAwAnchorSeq,
+                                    &masterAwPeriodTu, &masterPresenceMode);
+                    hasMasterSyncPhase = true;
                 }
             }
             if (pa.hasElection && pa.masterCounter != 0u) {

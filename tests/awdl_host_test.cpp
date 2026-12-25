@@ -564,8 +564,9 @@ void test_continuity_service_allowlist_and_priority() {
     auto allowed = [](const char *s) -> int {
         return sheng_awdl_svc_allowed(reinterpret_cast<const uint8_t *>(s), std::strlen(s) + 1u);
     };
-    // Tier 1 core AirDrop / AirPlay / Rapport pairing services
+    // Tier 1 core AirDrop (incl. AirDropNW _asquic._udp) / AirPlay / Rapport pairing services
     assert(prio("_airdrop._tcp.local") == 1 && allowed("_airdrop._tcp.local") == 1);
+    assert(prio("_asquic._udp.local") == 1 && allowed("_asquic._udp.local") == 1);
     assert(prio("_airplay._tcp.local") == 1 && allowed("_airplay._tcp.local") == 1);
     assert(prio("_raop._tcp.local") == 1 && allowed("_raop._tcp.local") == 1);
     assert(prio("_appsvcprepair._tcp.local") == 1);
@@ -576,17 +577,19 @@ void test_continuity_service_allowlist_and_priority() {
     assert(prio("_remotepairing._tcp.local") == 2 && allowed("_remotepairing._tcp.local") == 1);
     assert(prio("_sidecar._tcp.local") == 2 && allowed("_sidecar._tcp.local") == 1);
     assert(prio("_continuity._tcp.local") == 2 && allowed("_continuity._tcp.local") == 1);
-    // Non-Continuity LAN noise stays blocked on AWDL MIF frames
+    // Non-Continuity LAN noise (and generic _quic) stays blocked on AWDL MIF frames
+    assert(prio("_quic._udp.local") == 0 && allowed("_quic._udp.local") == 0);
     assert(prio("_http._tcp.local") == 0 && allowed("_http._tcp.local") == 0);
     assert(prio("_smb._tcp.local") == 0 && allowed("_smb._tcp.local") == 0);
     assert(prio("_printer._tcp.local") == 0 && allowed("_printer._tcp.local") == 0);
 
-    // Verify Tier 1 (_airdrop) is emitted ahead of Tier 2 (_companion-link) even when Tier 2 is queued first
+    // Verify Tier 1 (_airdrop & D2D-coded _asquic._udp PTR/SRV/TXT) is emitted ahead of Tier 2
+    // (_companion-link) even when Tier 2 is queued first, with valid AWDL air compression & <= 1536B budget.
     struct sheng_awdl_ioctl_state st = {};
-    auto push_raw_ptr = [&](const char *name_wire, size_t nlen, const char *val_wire, size_t vlen) {
+    auto push_raw_rr = [&](uint8_t rr, const char *name_wire, size_t nlen, const uint8_t *val_wire, size_t vlen) {
         // Exact IOCTL 120 0x02 TLV wire format parsed by sheng_awdl_svc_parse:
-        // [type=0x02][tlv_len u16le][kl=nlen+2 u16le][name[nlen]][rr=PTR][0x01][vl u16le][frag=0 u16le][val[vl]]
-        uint8_t rec[160] = {};
+        // [type=0x02][tlv_len u16le][kl=nlen+2 u16le][name[nlen]][rr][0x01][vl u16le][frag=0 u16le][val[vl]]
+        uint8_t rec[192] = {};
         const size_t kl = nlen + 2u;
         const size_t body = 2u + kl + 4u + vlen;
         assert(3u + body <= sizeof(rec));
@@ -596,7 +599,7 @@ void test_continuity_service_allowlist_and_priority() {
         rec[3] = static_cast<uint8_t>(kl & 0xffu);
         rec[4] = static_cast<uint8_t>(kl >> 8);
         std::memcpy(rec + 5u, name_wire, nlen);
-        rec[5u + nlen] = SHENG_AWDL_RR_PTR;
+        rec[5u + nlen] = rr;
         rec[6u + nlen] = 0x01u;
         rec[7u + nlen] = static_cast<uint8_t>(vlen & 0xffu);
         rec[8u + nlen] = static_cast<uint8_t>(vlen >> 8);
@@ -605,15 +608,28 @@ void test_continuity_service_allowlist_and_priority() {
         std::memcpy(rec + 11u + nlen, val_wire, vlen);
         sheng_awdl_service_tlvs_apply(&st, rec, 3u + body, 0);
     };
+    auto push_raw_ptr = [&](const char *name_wire, size_t nlen, const char *val_wire, size_t vlen) {
+        push_raw_rr(SHENG_AWDL_RR_PTR, name_wire, nlen, reinterpret_cast<const uint8_t *>(val_wire), vlen);
+    };
     const char kCompName[] = "\x0f_companion-link\x04_tcp\x05local\x00";
     const char kCompVal[]  = "\x03opd\x0f_companion-link\x04_tcp\x05local\x00";
     const char kDropName[] = "\x08_airdrop\x04_tcp\x05local\x00";
     const char kDropVal[]  = "\x03opd\x08_airdrop\x04_tcp\x05local\x00";
     const char kHttpName[] = "\x05_http\x04_tcp\x05local\x00";
     const char kHttpVal[]  = "\x03opd\x05_http\x04_tcp\x05local\x00";
+    // Real D2D-compressed _asquic._udp.local (0xc0 0x1c = _udp.local, 0xc0 0x11 = local)
+    const char kAsquicPtrName[] = "\x07_asquic\xc0\x1c\x00";
+    const char kAsquicPtrVal[]  = "\x04" "100d\x07_asquic\xc0\x1c\x00";
+    const char kAsquicInstName[] = "\x04" "100d\x07_asquic\xc0\x1c\x00";
+    // SRV rdata: priority=0, weight=0, port=59767 (0xe977 BE), target=\x03opd\xc0\x11\x00
+    const uint8_t kAsquicSrvVal[] = { 0x00u, 0x00u, 0x00u, 0x00u, 0xe9u, 0x77u, 0x03u, 'o', 'p', 'd', 0xc0u, 0x11u, 0x00u };
+    const uint8_t kAsquicTxtVal[] = { 0x00u };
     push_raw_ptr(kCompName, sizeof(kCompName) - 1u, kCompVal, sizeof(kCompVal) - 1u);
     push_raw_ptr(kHttpName, sizeof(kHttpName) - 1u, kHttpVal, sizeof(kHttpVal) - 1u);
     push_raw_ptr(kDropName, sizeof(kDropName) - 1u, kDropVal, sizeof(kDropVal) - 1u);
+    push_raw_ptr(kAsquicPtrName, sizeof(kAsquicPtrName) - 1u, kAsquicPtrVal, sizeof(kAsquicPtrVal) - 1u);
+    push_raw_rr(SHENG_AWDL_RR_SRV, kAsquicInstName, sizeof(kAsquicInstName) - 1u, kAsquicSrvVal, sizeof(kAsquicSrvVal));
+    push_raw_rr(SHENG_AWDL_RR_TXT, kAsquicInstName, sizeof(kAsquicInstName) - 1u, kAsquicTxtVal, sizeof(kAsquicTxtVal));
 
     struct Capture {
         uint8_t buf[sizeof(st.service_tlvs_scratch)];
@@ -630,22 +646,37 @@ void test_continuity_service_allowlist_and_priority() {
         return 0;
     };
     sheng_awdl_push_service_tlvs(&st, &ops);
-    assert(cap.len > 0u);
+    assert(cap.len > 0u && cap.len <= 1536u);
+    // Verify emitted buffer ends on an exact whole-TLV boundary
+    size_t walk = 0u;
+    while (walk + 3u <= cap.len) {
+        uint16_t tl = static_cast<uint16_t>(cap.buf[walk + 1u] | (static_cast<uint16_t>(cap.buf[walk + 2u]) << 8));
+        assert(walk + 3u + tl <= cap.len);
+        walk += 3u + tl;
+    }
+    assert(walk == cap.len);
     auto find_bytes = [&](const uint8_t *needle, size_t nlen) -> size_t {
         for (size_t i = 0u; i + nlen <= cap.len; ++i) {
             if (std::memcmp(cap.buf + i, needle, nlen) == 0) return i;
         }
         return static_cast<size_t>(-1);
     };
-    // _airdrop._tcp.local compresses via kShengAwdlAirLabels to 0xc0 0x07
+    // _airdrop._tcp.local -> 0xc0 0x07; _asquic._udp.local -> \x07_asquic\xc0\x0b; SRV target -> \x03opd\xc0\x0c
     const uint8_t kAirdropCompressed[2] = { 0xc0u, 0x07u };
-    const size_t pos_drop = find_bytes(kAirdropCompressed, 2u);
-    const size_t pos_comp = find_bytes(reinterpret_cast<const uint8_t *>("companion-link"), 14u);
-    const size_t pos_http = find_bytes(reinterpret_cast<const uint8_t *>("_http"), 5u);
+    const uint8_t kAsquicCompressed[]   = { 0x07u, '_', 'a', 's', 'q', 'u', 'i', 'c', 0xc0u, 0x0bu };
+    const uint8_t kAsquicSrvTarget[]    = { 0xe9u, 0x77u, 0x03u, 'o', 'p', 'd', 0xc0u, 0x0cu };
+    const size_t pos_drop   = find_bytes(kAirdropCompressed, 2u);
+    const size_t pos_asquic = find_bytes(kAsquicCompressed, sizeof(kAsquicCompressed));
+    const size_t pos_srv    = find_bytes(kAsquicSrvTarget, sizeof(kAsquicSrvTarget));
+    const size_t pos_comp   = find_bytes(reinterpret_cast<const uint8_t *>("companion-link"), 14u);
+    const size_t pos_http   = find_bytes(reinterpret_cast<const uint8_t *>("_http"), 5u);
     assert(pos_drop != static_cast<size_t>(-1));
+    assert(pos_asquic != static_cast<size_t>(-1));
+    assert(pos_srv != static_cast<size_t>(-1));
     assert(pos_comp != static_cast<size_t>(-1));
     assert(pos_http == static_cast<size_t>(-1));
-    assert(pos_drop < pos_comp); // Tier 1 AirDrop strictly precedes Tier 2 companion-link
+    assert(pos_drop < pos_comp);   // Tier 1 AirDrop strictly precedes Tier 2 companion-link
+    assert(pos_asquic < pos_comp); // Tier 1 AirDropNW _asquic strictly precedes Tier 2 companion-link
 }
 
 void test_single_mac_mcc_vht80_guard() {
@@ -687,6 +718,100 @@ void test_single_mac_mcc_vht80_guard() {
     assert(!awdlNeedsBwReconcile(true, false, true, 5745u, true, 5785u));
 }
 
+void test_per_peer_cross_cluster_sync_phase() {
+    const uint8_t selfMac[6]  = { 0xc2, 0xef, 0x10, 0xba, 0xd4, 0x80 };
+    const uint8_t peerAMac[6] = { 0x7a, 0x28, 0x4c, 0x25, 0x89, 0xc8 }; // topMaster (cluster A, m=539)
+    const uint8_t peerBMac[6] = { 0x86, 0xc6, 0x30, 0xbc, 0x97, 0x1f }; // target Mac mini (cluster B, topM=511)
+
+    uint8_t seqA[16] = { 60, 60, 149, 60, 60, 60, 60, 60, 60, 60, 149, 60, 60, 60, 60, 60 };
+    uint8_t seqB[16] = { 60, 60, 149, 60, 60, 60, 60, 60, 60, 60, 149, 60, 60, 60, 60, 60 };
+
+    auto makeMif = [](const uint8_t src[6], const uint8_t top[6], uint32_t topMetric,
+                      uint16_t nextAwSeq, uint16_t txDownTu, const uint8_t seq[16],
+                      uint32_t phyTxUs, uint8_t *out, uint32_t cap) -> uint32_t {
+        AwdlBuildActionParams p = {};
+        p.subtype = kAwdlSubtypeMif;
+        p.srcMac = src;
+        p.masterChan = 149u;
+        p.nextAwChan = 149u;
+        p.phyTxTimeUs = phyTxUs;
+        p.targetTxTimeUs = phyTxUs;
+        p.nextAwSeq = nextAwSeq;
+        p.txDownCounter = txDownTu;
+        p.remainingAwLen = 16u;
+        memcpy(p.chanSeq, seq, 16u);
+        memcpy(p.topMaster, top, 6u);
+        memcpy(p.syncAddr, top, 6u);
+        p.topMasterMetric = topMetric;
+        p.selfMetric = topMetric;
+        p.distToMaster = 0u;
+        return buildAwdlActionFrame80211(out, cap, p);
+    };
+
+    // 1. Divergent AWDL clusters: peerA is elected topMaster (slot 0 at t0), while peerB is in a
+    //    separate cluster shifted by +2 slots (slot 2 = ch149 at t0, slot 4 = ch60 at t0 + 2 EAW).
+    AwdlEngineState st;
+    st.init(selfMac, "CN", 60u);
+    uint8_t frmA[1024] = {}, frmB[1024] = {};
+    const uint64_t t0 = 1000000ULL;
+    const uint64_t kEawUs = 64ULL * 1024ULL; // 65536 us
+    uint32_t lenA = makeMif(peerAMac, peerAMac, 539u, 1u, 64u, seqA, 0x10000000u, frmA, sizeof(frmA));
+    uint32_t lenB = makeMif(peerBMac, peerBMac, 511u, 9u, 64u, seqB, 0x20000000u, frmB, sizeof(frmB));
+    assert(lenA > kAwdl80211MgmtHdr && lenB > kAwdl80211MgmtHdr);
+
+    assert(st.onRxActionBody(frmA + kAwdl80211MgmtHdr, lenA - kAwdl80211MgmtHdr,
+                             peerAMac, kAwdlBssid, -55, 5745u, t0, 1000u) != nullptr);
+    assert(st.onRxActionBody(frmB + kAwdl80211MgmtHdr, lenB - kAwdl80211MgmtHdr,
+                             peerBMac, kAwdlBssid, -37, 5745u, t0, 1001u) != nullptr);
+    assert(!st.isMaster && memcmp(st.topMaster, peerAMac, 6u) == 0 && st.hasMasterSyncPhase);
+
+    // At t0 + 10000us: global topMaster (peerA) is in slot 0 (ch60), while peerB is in slot 2 (ch149)!
+    // Must use peerB's OWN AW phase -> ON ch149!
+    assert(st.isPeerOnChanNow(peerBMac, t0 + 10000ULL, 149u));
+    // Guard band: txDownTu = 2 (<= 3) at end of peerB's single-slot ch149 window (next slot 3 is ch60) -> defer!
+    assert(!st.isPeerOnChanNow(peerBMac, t0 + 62ULL * 1024ULL, 149u));
+    // At t0 + 2*EAW + 10000us: global topMaster (peerA) is in slot 2 (ch149), while peerB is in slot 4 (ch60)!
+    // Must use peerB's OWN AW phase -> OFF ch149 (defer, preventing r2 off-channel blast)!
+    assert(!st.isPeerOnChanNow(peerBMac, t0 + 2ULL * kEawUs + 10000ULL, 149u));
+    // Same-cluster peerA still tracks its own slot 0 (ch60) -> false, slot 2 (ch149) -> true.
+    assert(!st.isPeerOnChanNow(peerAMac, t0 + 10000ULL, 149u));
+    assert(st.isPeerOnChanNow(peerAMac, t0 + 2ULL * kEawUs + 10000ULL, 149u));
+
+    // 2. Even when hasMasterSyncPhase == false (e.g., Pad is master with metric 600), per-peer sync
+    //    still accurately gates peerB on its own AW schedule!
+    AwdlEngineState stMaster;
+    stMaster.init(selfMac, "CN", 600u);
+    assert(stMaster.onRxActionBody(frmB + kAwdl80211MgmtHdr, lenB - kAwdl80211MgmtHdr,
+                                   peerBMac, kAwdlBssid, -37, 5745u, t0, 1000u) != nullptr);
+    assert(stMaster.isMaster && !stMaster.hasMasterSyncPhase);
+    assert(stMaster.isPeerOnChanNow(peerBMac, t0 + 10000ULL, 149u));
+    assert(!stMaster.isPeerOnChanNow(peerBMac, t0 + kEawUs + 10000ULL, 149u));
+
+    // 3. Fallback: if a peer was ingested with rxTsfUs == 0 (hasChanSeq && !hasSyncPhase),
+    //    fall back to global hasMasterSyncPhase.
+    const uint8_t peerCMac[6] = { 0x62, 0xaa, 0x7d, 0xee, 0x47, 0xa9 };
+    uint8_t frmC[1024] = {};
+    uint32_t lenC = makeMif(peerCMac, peerAMac, 539u, 9u, 64u, seqB, 0x30000000u, frmC, sizeof(frmC));
+    assert(st.onRxActionBody(frmC + kAwdl80211MgmtHdr, lenC - kAwdl80211MgmtHdr,
+                             peerCMac, kAwdlBssid, -40, 5745u, 0ULL, 1002u) != nullptr);
+    assert(!st.isPeerOnChanNow(peerCMac, t0 + 10000ULL, 149u));                  // master slot 0 = ch60
+    assert(st.isPeerOnChanNow(peerCMac, t0 + 2ULL * kEawUs + 10000ULL, 149u));   // master slot 2 = ch149
+
+    // 4. Underflow-safe anchor: rxTsfUs (10000us) < intoCycleTu * 1024 (44 * 1024 = 45056us).
+    AwdlEngineState stSmallTsf;
+    stSmallTsf.init(selfMac, "CN", 600u);
+    uint8_t frmSmall[1024] = {};
+    uint32_t lenSmall = makeMif(peerBMac, peerBMac, 511u, 11u, 20u, seqB, 0x1000u, frmSmall, sizeof(frmSmall));
+    assert(stSmallTsf.onRxActionBody(frmSmall + kAwdl80211MgmtHdr, lenSmall - kAwdl80211MgmtHdr,
+                                     peerBMac, kAwdlBssid, -37, 5745u, 10000ULL, 1000u) != nullptr);
+    // At t=10000us: txDown=20 > 3, slot = (11 >> 2) & 0xf = 2 (ch149) -> ON ch149
+    assert(stSmallTsf.isPeerOnChanNow(peerBMac, 10000ULL, 149u));
+    // At t=10000 + 18*1024: txDown=2 <= 3, next slot 3 is ch60 -> guard band defer!
+    assert(!stSmallTsf.isPeerOnChanNow(peerBMac, 10000ULL + 18ULL * 1024ULL, 149u));
+    // At t=10000 + 25*1024: slot 3 (ch60) -> OFF ch149!
+    assert(!stSmallTsf.isPeerOnChanNow(peerBMac, 10000ULL + 25ULL * 1024ULL, 149u));
+}
+
 } // namespace
 
 int main() {
@@ -699,6 +824,7 @@ int main() {
     test_sui_preservation_and_sync_phase_and_rssi_guard();
     test_continuity_service_allowlist_and_priority();
     test_single_mac_mcc_vht80_guard();
-    std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority + MCC VHT80 guard ASan+UBSan) 100%% OK!\n");
+    test_per_peer_cross_cluster_sync_phase();
+    std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + per-peer cross-cluster phase + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority + MCC VHT80 guard ASan+UBSan) 100%% OK!\n");
     return 0;
 }

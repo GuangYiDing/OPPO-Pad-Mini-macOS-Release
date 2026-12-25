@@ -1684,14 +1684,45 @@ static void testWifiDiagAndVrmAgg() {
         assert(oc.status == 0u && oc.pdevId == 1u);
         assert(!parseWmiOffchanDataTxComp(ev, 8u).valid);
 
-        assert(awdlSelectDataTxOffchan(0u, true));         // auto + MCC -> OFFCHAN 0x7009
-        assert(!awdlSelectDataTxOffchan(0u, false));       // auto + same-ch unicast -> TCL RAW
-        assert(!awdlSelectDataTxOffchan(0u, false, false)); // explicit unicast same-ch -> TCL RAW
-        assert(awdlSelectDataTxOffchan(0u, false, true));  // auto + same-ch multicast -> OFFCHAN 0x7009
-        assert(awdlSelectDataTxOffchan(0u, true, true));   // auto + MCC multicast -> OFFCHAN 0x7009
-        assert(awdlSelectDataTxOffchan(1u, false));        // force OFFCHAN
-        assert(!awdlSelectDataTxOffchan(2u, true));        // force TCL
-        assert(!awdlSelectDataTxOffchan(2u, false, true)); // force TCL even for multicast
+        // Full (txMode, crossChan, isMulticast, hasHwPeer) matrix:
+        // auto (0): unicast with HW peer -> TCL RAW on both same-channel (.310 baseline) & cross-channel MCC;
+        //           unicast without HW peer yet -> OFFCHAN 0x7009 fallback while peer is created;
+        //           multicast/broadcast -> OFFCHAN 0x7009 on both same-channel (#136) & cross-channel MCC.
+        assert(!awdlSelectDataTxOffchan(0u, true));                // auto + MCC unicast (default hasHwPeer=true) -> TCL RAW
+        assert(!awdlSelectDataTxOffchan(0u, true, false, true));   // explicit MCC unicast + HW peer -> TCL RAW
+        assert(awdlSelectDataTxOffchan(0u, true, false, false));   // MCC unicast without HW peer -> OFFCHAN 0x7009
+        assert(!awdlSelectDataTxOffchan(0u, false));               // auto + same-ch unicast -> TCL RAW
+        assert(!awdlSelectDataTxOffchan(0u, false, false, true));  // explicit same-ch unicast + HW peer -> TCL RAW
+        assert(awdlSelectDataTxOffchan(0u, false, false, false));  // same-ch unicast without HW peer -> OFFCHAN 0x7009
+        assert(awdlSelectDataTxOffchan(0u, false, true, false));   // auto + same-ch multicast -> OFFCHAN 0x7009
+        assert(awdlSelectDataTxOffchan(0u, false, true, true));    // same-ch multicast ignores hasHwPeer -> OFFCHAN 0x7009
+        assert(awdlSelectDataTxOffchan(0u, true, true, false));    // auto + MCC multicast -> OFFCHAN 0x7009
+        assert(awdlSelectDataTxOffchan(0u, true, true, true));     // MCC multicast ignores hasHwPeer -> OFFCHAN 0x7009
+        assert(awdlSelectDataTxOffchan(1u, false, false, true));   // force OFFCHAN
+        assert(awdlSelectDataTxOffchan(1u, true, false, true));    // force OFFCHAN on MCC
+        assert(!awdlSelectDataTxOffchan(2u, true, false, false));  // force TCL even without HW peer
+        assert(!awdlSelectDataTxOffchan(2u, false, true, false));  // force TCL even for multicast
+
+        // AWDL auto-recover vdev1 guard matrix (preserves .310 idle/wedged self-healing at 6 errs,
+        // suppresses spurious mid-transfer broadcast-MIF bounces during active healthy AirDrop bursts):
+        // 1. Cooldown & explicit lastRecoverMs==0u boot-up contract (<5000ms suppressed, >=5000ms allowed)
+        assert(!awdlShouldAutoRecover(30u, 4999u, 0u, false, 0u));
+        assert(awdlShouldAutoRecover(6u, 5000u, 0u, false, 0u));
+        assert(!awdlShouldAutoRecover(30u, 1000u, 5000u, false, 0u)); // nowMs < lastRecoverMs guard
+        assert(!awdlShouldAutoRecover(30u, 9999u, 5000u, false, 0u)); // cooldown < 5000ms
+        assert(awdlShouldAutoRecover(6u, 10000u, 5000u, false, 0u));  // cooldown >= 5000ms
+        // 2. Idle (.310 baseline): threshold = 6
+        assert(!awdlShouldAutoRecover(5u, 20000u, 10000u, false, 0u));
+        assert(awdlShouldAutoRecover(6u, 20000u, 10000u, false, 0u));
+        // 3. Active healthy data (dataActive=true, tclConsecErr < 8): threshold = 24
+        assert(!awdlShouldAutoRecover(6u, 20000u, 10000u, true, 0u));
+        assert(!awdlShouldAutoRecover(16u, 20000u, 10000u, true, 0u)); // live Stall #2 rec #3
+        assert(!awdlShouldAutoRecover(18u, 20000u, 10000u, true, 7u)); // live Stall #2 rec #4
+        assert(!awdlShouldAutoRecover(23u, 20000u, 10000u, true, 0u));
+        assert(awdlShouldAutoRecover(24u, 20000u, 10000u, true, 0u));
+        // 4. Active wedged TCL data (dataActive=true, tclConsecErr >= 8): fast recovery at threshold = 6
+        assert(!awdlShouldAutoRecover(5u, 20000u, 10000u, true, 8u));
+        assert(awdlShouldAutoRecover(6u, 20000u, 10000u, true, 8u));
     }
 }
 
