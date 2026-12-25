@@ -47,10 +47,12 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSString.h>
 #include <kern/thread.h>
+#include <mach/vm_region.h>
 #include <stdarg.h>
 #include "VtWire.h"
 #include "VtRoom.h"
 #include "IrisMedia.h"
+#include "VtKeep.h"
 #include "QcomIrisColor.h"
 #include <pexpert/pexpert.h>
 
@@ -60,10 +62,16 @@ extern "C" {
 
 int proc_selfpid(void);
 ipc_space_t get_task_ipcspace(task_t task);
+vm_map_t get_task_map(task_t task);
+// osfmk/vm/vm_map_internal.h, where the addresses are vm_map_offset_ut and vm_map_size_ut: a struct of the one value.
+kern_return_t vm_map_region_recurse_64(vm_map_t map, uint64_t *address, uint64_t *size, natural_t *depth,
+                                       vm_region_submap_info_64_t info, mach_msg_type_number_t *count);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 
 // For the boot log: sessions made, frames given, frames emitted, errors; the last error's stage and value.
 volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
+volatile uint32_t vt_host_keep = 1;   // video keep: the pool's surfaces stay ready for the device (VtKeep.h); 0: made ready for each picture
+KeepCounts *vt_host_kept;             // allocated with the first program that decodes
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
 volatile uint32_t vt_host_error_stage;
@@ -352,8 +360,60 @@ struct Mapped {
     // A CAPTURE buffer that is one of the guest's pool surfaces (Session::direct): its pages in the guest process, wired; the
     // pixel buffer's UUID, which the frame decoded into it is handed over (Demt) with.
     IOMemoryDescriptor *memory = nullptr;
+    int keep = -1;   // its place in Session::kept, which then has the memory and the device's mapping of it
     uint32_t surfaceId = 0;
     uint8_t uuid[16] = {};
+};
+
+// The entry of the task's map at `at`, or the next one; false: none, or a submap. With the short information nothing of the entry's
+// pages is looked at.
+__attribute__((noinline)) bool mapRegion(task_t task, uint64_t at, MapRegion &region) {
+    vm_region_submap_short_info_data_64_t info = {};
+    uint64_t start = at, size = 0;
+    natural_t depth = 0;
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+    if (vm_map_region_recurse_64(get_task_map(task), &start, &size, &depth, reinterpret_cast<vm_region_submap_info_64_t>(&info),
+                                 &count) != KERN_SUCCESS || info.is_submap) return false;
+    region = {start, start + size, info.offset, info.object_id};
+    return true;
+}
+
+uint64_t physicalAt(IOMemoryDescriptor *memory, uint64_t offset) {
+    IOByteCount length = 0;
+    return memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+}
+
+// The physical address the task's `at` leads to, the page wired for writing meanwhile; 0: none.
+__attribute__((noinline)) uint64_t pageAt(task_t task, uint64_t at) {
+    IOMemoryDescriptor *page = IOMemoryDescriptor::withAddressRange(at, 4096, kIODirectionInOut, task);
+    uint64_t physical = 0;
+    if (page && page->prepare() == kIOReturnSuccess) {
+        physical = physicalAt(page, 0);
+        page->complete();
+    }
+    OSSafeReleaseNULL(page);
+    return physical;
+}
+
+// A pool surface ready for the device (Session::kept): its pages in the guest process, wired, and the device's mapping of them. The
+// descriptor is a kIOMemoryPersistent one: it holds a reference to the pages' VM object, which so outlives the guest's own mapping.
+struct ReadySurface {
+    IOMemoryDescriptor *memory = nullptr;
+    QcomIrisBuffer *map = nullptr;
+    task_t task = nullptr;
+    uint64_t address = 0;
+    MapRegion region = {};   // the guest's at `address` when it was wired
+    KeepDiffers differs() const {
+        return compareMemory(address, memory->getLength(), region,
+                             [this](uint64_t at, MapRegion &r) { return mapRegion(task, at, r); },
+                             [this](uint64_t at) { return pageAt(task, at); },
+                             [this](uint64_t offset) { return physicalAt(memory, offset); });
+    }
+    void release() {
+        iris_media_unmap(map);
+        if (memory) { memory->complete(); memory->release(); }
+        *this = ReadySurface();
+    }
 };
 
 struct Event {
@@ -398,6 +458,11 @@ struct Session {
     // surface's planes lie as the device's single-plane layout has them (the luma rows the device pads to, the chroma right
     // after): Dpba asks for ExtendedPixelsBottom up to the padded height.
     bool direct = false;
+    // The surfaces kept ready between pictures (VtKeep.h), if `keep` (vt_host_keep when the slots were set up). The pool cannot free
+    // one under the device: `surfaces` holds a reference to every surface it looked up, till the session's end. They need no lock:
+    // the worker's alone, or the thread's that closes the device session after it.
+    bool keep = false;
+    SurfaceKeeper<ReadySurface> kept;
     uint32_t extendBottom = 0;   // the ExtendedPixelsBottom the last Dpba asked for
     uint32_t colorSpace = 0;     // V4L2 colorspace (colr/nclx or Iris HFI_PROP_SIGNAL_COLOR_INFO)
     uint8_t  colorYcbcr = 0, colorXfer = 0, colorQuant = 0;
@@ -635,7 +700,8 @@ void giveSgList(IOBufferMemoryDescriptor *list) {
 
 void unmapBuffer(Session *s, Mapped &m) {
     if (m.buffer) { m.buffer->complete(); m.buffer->release(); }
-    if (m.memory) { m.memory->complete(); m.memory->release(); }
+    if (m.keep >= 0) s->kept.park(*vt_host_kept, m.keep);   // let go by the caller, once the device's queue is gone
+    else if (m.memory) { m.memory->complete(); m.memory->release(); }
     if (m.sharedSg && m.sg) { giveSgList(m.sg); m.sg = nullptr; }
     OSSafeReleaseNULL(m.sg);
     m = Mapped();
@@ -673,7 +739,8 @@ int queueBuffer(Session *s, V4l2Buffer &b, const Mapped &m) {
     b.length = 1;
     b.plane.m = uint64_t(uintptr_t(m.bytes));
     b.plane.length = uint32_t(m.length);
-    return iris_media_qbuf(s->device, s->v4l2, &b, m.buffer ? static_cast<IOMemoryDescriptor *>(m.buffer) : m.memory);
+    return iris_media_qbuf(s->device, s->v4l2, &b, m.buffer ? static_cast<IOMemoryDescriptor *>(m.buffer) : m.memory,
+                           m.keep >= 0 ? s->kept.at(m.keep).map : nullptr);
 }
 
 // The parameter sets of an avcC or hvcC, as Annex B, and the NAL length size.
@@ -869,6 +936,50 @@ void forgetSurfaces(Session *s, const uint8_t (*uuids)[16], unsigned count) {
     IOFreeData(message, kMsgSz);
 }
 
+// A surface made ready to be kept, in the table from the start; its place, or -1.
+__attribute__((noinline)) int keepSurface(Session *s, uint32_t id, uint64_t address, uint64_t length) {
+    KeepCounts &counts = *vt_host_kept;
+    ReadySurface ready;
+    ready.task = s->client->task;
+    ready.address = address;
+    ready.memory = IOMemoryDescriptor::withAddressRange(address, length, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPersistent),
+                                                        s->client->task);
+    if (ready.memory && ready.memory->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(ready.memory);
+    int place = -1;
+    if (ready.memory) {
+        int r = iris_media_map(s->device, ready.memory, length, &ready.map);
+        if (r) {   // out of the device's addresses, or of memory for its tables
+            s->kept.releaseIdle(counts);
+            r = iris_media_map(s->device, ready.memory, length, &ready.map);
+        }
+        if (!r && mapRegion(ready.task, address, ready.region) && ready.region.holds(address, length)) {
+            counts.objectOffset = ready.region.offsetAt(address);
+            place = s->kept.put(counts, id, address, length, ready);
+        } else if (!r) {
+            __atomic_fetch_add(&counts.scattered, 1u, __ATOMIC_RELAXED);   // compareMemory could not tell it from another
+        }
+        if (place < 0) ready.release();
+    }
+    if (place < 0) __atomic_fetch_add(&counts.refused, 1u, __ATOMIC_RELAXED);
+    return place;
+}
+
+// The memory of the surface `view` for a slot, wired: one kept ready, or made ready now, to keep or for this picture alone (then the
+// device maps it when it is queued, and takes the mapping away at the slot's next surface).
+__attribute__((noinline)) IOMemoryDescriptor *surfaceMemory(Session *s, Mapped &m, const SurfaceView &view) {
+    const uint64_t address = view.base + view.plane[0].offset;
+    m.keep = -1;
+    if (s->keep) {
+        m.keep = s->kept.take(*vt_host_kept, view.id, address, m.length);
+        if (m.keep == SurfaceKeeper<ReadySurface>::Absent) m.keep = keepSurface(s, view.id, address, m.length);
+        if (m.keep >= 0) return s->kept.at(m.keep).memory;
+        m.keep = -1;
+    }
+    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(address, m.length, kIODirectionInOut, s->client->task);
+    if (memory && memory->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(memory);
+    return memory;
+}
+
 // A pool surface for CAPTURE slot `index` (its length already the device's): Dbuf, the layout checked, its pages wired and
 // listed. False, the surface given back, when it does not fit or anything fails.
 __attribute__((noinline)) bool takeSurface(Session *s, unsigned index) {
@@ -892,24 +1003,18 @@ __attribute__((noinline)) bool takeSurface(Session *s, unsigned index) {
         forgetSurfaces(s, &uuid, 1);
         return false;
     }
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base + view.plane[0].offset, m.length,
-                                                                       kIODirectionInOut, s->client->task);
-    if (!memory || memory->prepare() != kIOReturnSuccess) {
-        OSSafeReleaseNULL(memory);
+    IOMemoryDescriptor *memory = surfaceMemory(s, m, view);
+    if (!memory) {
         failed(81, 0);
         forgetSurfaces(s, &uuid, 1);
         return false;
     }
     m.memory = memory;
-    if (!scatter(m, memory)) {
-        m.memory = nullptr;
-        memory->complete();
-        memory->release();
-        forgetSurfaces(s, &uuid, 1);
-        return false;
-    }
     // The device writes the pages by DMA, past the guest's caches: whatever lines of them the guest holds dirty (the pool's own
-    // clearing, an earlier frame's reader) go to memory now, before the device's frame would be overwritten by their eviction.
+    // clearing, an earlier frame's reader) go to memory now, before the device's frame would be overwritten by their eviction. Also
+    // of a surface kept ready, which the player had meanwhile. Queued with its own mapping it gets no second pass from the device
+    // (iris_media_qbuf does one with every mapping it makes): the slot is queued right after this, and until its frame is handed over
+    // the pixel buffer is the guest's decoder's, which gives it to no one.
     memory->performOperation(kIOMemoryIncoherentIOFlush, 0, m.length);
     m.bytes = reinterpret_cast<uint8_t *>(uintptr_t(view.base + view.plane[0].offset));   // echoed by the device, never read here
     m.surfaceId = view.id;
@@ -919,8 +1024,11 @@ __attribute__((noinline)) bool takeSurface(Session *s, unsigned index) {
 
 // Slot `index` without its surface (handed over, or going back): unwired; its list's memory and the device's length kept, a
 // physically contiguous allocation per frame being what a fragmented guest fails first.
-void dropSurface(Mapped &m) {
-    if (m.memory) { m.memory->complete(); m.memory->release(); m.memory = nullptr; }
+void dropSurface(Session *s, Mapped &m) {
+    if (m.keep >= 0) s->kept.idle(*vt_host_kept, m.keep);
+    else if (m.memory) { m.memory->complete(); m.memory->release(); }
+    m.memory = nullptr;
+    m.keep = -1;
     m.bytes = nullptr;
     m.surfaceId = 0;
 }
@@ -976,6 +1084,7 @@ bool setUpDirect(Session *s) {
         s->colorChanged = false;
         pixelBufferAttributes(s);
     }
+    s->keep = vt_host_keep && vt_host_kept;
     for (unsigned i = 0; i < s->captureCount; ++i) {
         V4l2Buffer b = {};
         b.index = i; b.type = TypeCaptureMplane; b.memory = MemoryUserPtr; b.length = 1;
@@ -993,7 +1102,8 @@ bool setUpDirect(Session *s) {
         if (!takeSurface(s, i)) {
             if (i == 0) return false;
             giveSurfacesBack(s);
-            for (unsigned j = 0; j < i; ++j) dropSurface(s->capture[j]);
+            for (unsigned j = 0; j < i; ++j) dropSurface(s, s->capture[j]);
+            if (s->keep) s->kept.releaseAll(*vt_host_kept);   // none was queued yet, and a copying session takes none again
             return false;
         }
     }
@@ -1574,6 +1684,12 @@ bool evictNow(Session *s) {
     return mach_absolute_time() >= s->evictDrainUntil;
 }
 
+bool idleSince(uint64_t at, uint32_t ms) {
+    uint64_t wait;
+    nanoseconds_to_absolutetime(uint64_t(ms) * 1000000, &wait);
+    return mach_absolute_time() - at >= wait;
+}
+
 void workerMain(void *argument, wait_result_t) {
     Session *s = static_cast<Session *>(argument);
     bool idle = false;
@@ -1584,6 +1700,12 @@ void workerMain(void *argument, wait_result_t) {
             if (feedInput(s)) continue;
             answerFinish(s);
             if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
+            if (s->kept.idleBytes() && idleSince(s->lastInputAt, IdleCloseMs)) {   // paused: only what the slots hold stays wired
+                IOLockUnlock(s->lock);
+                s->kept.releaseIdle(*vt_host_kept);
+                IOLockLock(s->lock);
+                continue;
+            }
             // The lock screen's player reads each clip to its end with a new session and lets the old one go only much later
             // (its -dec): each held its device session, some 300 MB of the host's memory and one of the reference decoder's eight, until
             // the host ran out (and the reference decoder refused the ninth). A session with every frame handed over after a dfin, or given
@@ -1596,6 +1718,11 @@ void workerMain(void *argument, wait_result_t) {
             }
             AbsoluteTime deadline;
             clock_interval_to_deadline(IdleCloseMs, kMillisecondScale, &deadline);
+            if (s->kept.idleBytes()) {   // up in time to release them, before the VPU's autosuspend (1.5 s after its last command)
+                uint64_t idleFor;
+                nanoseconds_to_absolutetime(uint64_t(IdleCloseMs) * 1000000, &idleFor);
+                if (s->lastInputAt + idleFor < deadline) deadline = s->lastInputAt + idleFor;
+            }
             if (!s->decodeOrder && sessionQuiet(s) && s->pendingFrames && s->captureStreaming && !s->idleDrained) {
                 uint64_t idleFor;
                 nanoseconds_to_absolutetime(uint64_t(IdleDrainMs) * 1000000, &idleFor);
@@ -1671,7 +1798,7 @@ void workerMain(void *argument, wait_result_t) {
                 IOLockUnlock(s->lock);
             }
             if (e.flags & BufFlagLast) endDrain(s);
-            if (handedOver) dropSurface(s->capture[e.index]);
+            if (handedOver) dropSurface(s, s->capture[e.index]);
             if (!s->direct) {
                 requeueCapture(s, e.index);
             } else {
@@ -2498,6 +2625,7 @@ void closeDevice(Session *s) {
         for (Mapped &m : s->capture) unmapBuffer(s, m);
         unregisterSession(s);
         iris_media_close(s->device, s->v4l2);
+        if (vt_host_kept) s->kept.releaseAll(*vt_host_kept);   // after it: till then the device may write to one
     }
     s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = false;
     s->captureCount = 0;
@@ -3290,6 +3418,10 @@ extern "C" {
 bool vt_host_available(void) { return decoderDevice() != ~0u || encoderDevice() != ~0u; }
 
 void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid) {
+    if (!vt_host_kept) {
+        auto *counts = static_cast<KeepCounts *>(IOMallocZeroData(sizeof(KeepCounts)));
+        if (counts && !OSCompareAndSwapPtr(nullptr, counts, &vt_host_kept)) IOFreeData(counts, sizeof(KeepCounts));
+    }
     if (!gTableLock) {
         IOLock *lock = IOLockAlloc();
         if (!OSCompareAndSwapPtr(nullptr, lock, &gTableLock)) IOLockFree(lock);
