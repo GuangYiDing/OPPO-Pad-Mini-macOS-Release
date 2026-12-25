@@ -121,6 +121,25 @@ class SourceArchiveTests(unittest.TestCase):
         self.assertEqual(source["source_tarball_sha256"], bom.sha256_file(archive))
         self.assertEqual(sign.call_args.args[0], manifest_path.read_bytes())
 
+    def test_touch_only_bridge_accepts_the_v052_updater(self) -> None:
+        key = self.root / "test.key"
+        key.write_bytes(b"t" * 32)
+        kit = self.repo / "releases/companion/OPDTouchControl.app.tar.zst"
+        with patch.object(bom, "ed25519_sign_and_pubkey", return_value=(b"s" * 64, b"p" * 32)):
+            path, _, _ = bom.build_compliant_ota_release(
+                mode="oss-only", repo_root=self.repo, out_dir=self.root / "bootstrap",
+                release="v1.0.0", channel="stable", git_sha=self.revision[:8], abi_epoch=1,
+                breaking_level="none", min_updater_version="2.0.1", min_efi_version="",
+                required_vroot_sha256="", required_firmware=[], changelog_md="",
+                unixnu_efi=None, darwinboot_efi=None,
+                companions=[bom.parse_companion_spec(str(kit))], signing_key_path=key,
+            )
+        manifest = json.loads(path.read_text())
+        self.assertEqual(manifest["min_updater_version"], "2.0.1")
+        self.assertEqual([item["id"] for item in manifest["companions"]], ["OPDTouchControl"])
+        self.assertFalse(manifest["components"])
+        self.assertNotIn("source_build", manifest)
+
     def test_relative_output_uses_caller_directory(self) -> None:
         caller = self.root / "caller"
         (caller / "out").mkdir(parents=True)

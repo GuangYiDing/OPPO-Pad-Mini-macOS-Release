@@ -94,6 +94,11 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.mod.validate_gpu_addon(bad)
 
+    def test_cold_gpu_build_reports_missing_daemon_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shutil, "which", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "rustup.*rust-src"):
+                self.mod.gpu_build_environment({"PATH": tmp, "HOME": tmp})
+
     def test_ota_gpu_refresh_preserves_non_graphics_records(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

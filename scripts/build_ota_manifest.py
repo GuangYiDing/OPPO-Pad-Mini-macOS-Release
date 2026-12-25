@@ -287,6 +287,7 @@ def build_compliant_ota_release(
     signing_key_path: Path,
     kernel_args: str = "",
     team_id: str = "NCZGHKR266",
+    use_repacked_kits: bool = False,
 ) -> tuple[Path, Path, str]:
     assert mode in ("oss-only", "source-build")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -334,7 +335,7 @@ def build_compliant_ota_release(
                 tf.add(src_arc, arcname=src_arc.name)
         elif is_kit:
             # The stock macOS tar may depend on an external zstd outside launchd's PATH.
-            if source_commit:
+            if source_commit and not use_repacked_kits:
                 packed = _read_commit_file(repo_root, source_commit, f"releases/companion/{src_arc.name}")
                 if not packed:
                     raise ValueError(f"Missing committed companion: {src_arc.name}")
@@ -625,6 +626,9 @@ def main() -> int:
             ap.error(f"--boot-img is forbidden in compliant public mode --mode {mode} (never distribute prebuilt kernel/boot images)")
         if args.pack_opdpkg:
             ap.error(f"--pack-opdpkg is not used in --mode {mode}")
+        if mode == "source-build":
+            # The implicit kits must pass the same freshness gate as explicit ones.
+            comp_specs = release_companions(repo_root, comp_specs)
         releases_comp_dir = (repo_root / "releases" / "companion").resolve()
         referenced_kits: set[str] = set()
         archive_to_kit = {
@@ -679,6 +683,7 @@ def main() -> int:
             unixnu_efi=args.unixnu_efi,
             darwinboot_efi=args.darwinboot_efi,
             companions=comp_specs,
+            use_repacked_kits=args.auto_repack_companions,
             signing_key_path=key_path,
             kernel_args=args.kernel_args,
         )

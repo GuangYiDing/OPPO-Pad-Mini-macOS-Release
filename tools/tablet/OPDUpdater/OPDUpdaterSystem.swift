@@ -1553,6 +1553,34 @@ public final class OPDUpdaterEngine {
         return URL(fileURLWithPath: expanded)
     }
 
+    // Apply ownership in private staging before the swap. Never follow a kit symlink.
+    private static func inheritKitOwner(_ source: URL, from parent: URL) throws {
+        let fm = FileManager.default
+        let owner = try fm.attributesOfItem(atPath: parent.path)
+        guard let uid = owner[.ownerAccountID] as? NSNumber,
+              let gid = owner[.groupOwnerAccountID] as? NSNumber else {
+            throw OPDUpdaterSysError.invalidPackage("Missing owner for \(parent.lastPathComponent)")
+        }
+        func assign(_ file: URL) throws {
+            guard lchown(file.path, uid.uint32Value, gid.uint32Value) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        try assign(source)
+        guard try source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { return }
+        var traversalError: Error?
+        guard let entries = fm.enumerator(at: source, includingPropertiesForKeys: nil, errorHandler: { _, error in
+            traversalError = error
+            return false
+        }) else {
+            throw OPDUpdaterSysError.invalidPackage("Cannot enumerate \(source.lastPathComponent)")
+        }
+        for case let file as URL in entries {
+            try assign(file)
+        }
+        if let traversalError { throw traversalError }
+    }
+
     public static func installCompanions(from dir: URL, companions: [OPDOtaCompanion], reloadProcesses: Bool = false) throws -> [String: String] {
         let fm = FileManager.default
         let isolated = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] != nil
@@ -1595,9 +1623,7 @@ public final class OPDUpdaterEngine {
                     try fm.setAttributes([.posixPermissions: NSNumber(value: mode)], ofItemAtPath: source.path)
                 }
                 if member.target.hasPrefix("~/") && geteuid() == 0 {
-                    let owner = try fm.attributesOfItem(atPath: target.deletingLastPathComponent().path)
-                    try fm.setAttributes(owner.filter { $0.key == .ownerAccountID || $0.key == .groupOwnerAccountID },
-                                         ofItemAtPath: source.path)
+                    try inheritKitOwner(source, from: target.deletingLastPathComponent())
                 }
                 files.append((source, target))
             }
@@ -1665,8 +1691,7 @@ public final class OPDUpdaterEngine {
             throw error
         }
         // L-21: Swap disk bundles FIRST, then trigger clean post-swap respawn so LaunchAgent/launchd loads the new inode.
-        if !isolated && ProcessInfo.processInfo.environment["OPD_OTA_ALLOW_ADHOC_TEST"] != "1" &&
-            (reloadProcesses || !installedHashes.isEmpty) {
+        if reloadProcesses && !isolated && ProcessInfo.processInfo.environment["OPD_OTA_ALLOW_ADHOC_TEST"] != "1" {
             for procName in toReload {
                 let delay: TimeInterval = (procName == "OPDTouchControl") ? 1.0 : 0.2
                 DispatchQueue.global().asyncAfter(deadline: .now() + delay) {

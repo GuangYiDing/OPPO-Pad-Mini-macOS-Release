@@ -574,6 +574,8 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
                 sys.executable,
                 str(BUILD_MANIFEST_PY),
                 "--mode", "source-build",
+                # Exercise the committed signed fixtures without a publisher identity.
+                "--allow-stale-companions",
                 "--release", "v0.4.2",
                 "--git-sha", "d00d0402",
                 "--required-vroot-sha256", official_vroot_sha,
