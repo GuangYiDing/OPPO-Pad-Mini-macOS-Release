@@ -52,6 +52,7 @@ processor_t thread_bind(processor_t processor);
 
 void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 void opd2515_battery_refresh_now(void);
+void opd2515_dpu_idle_tick(uint32_t nowMs, uint32_t inputAgoMs, int off);
 void opd2515_battery_dump(void);
 void opd2515_battery_probe_susp_ro(void);
 void opd2515_battery_probe_out_susp_ro(void);
@@ -1078,6 +1079,12 @@ static void govTickOnce() {
     const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
     const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
     const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
+    {
+        const uint64_t lastInputAbs = touchAbs > hidAbs ? touchAbs : hidAbs;
+        const uint64_t agoMs = lastInputAbs != 0ULL ? absDeltaMs(nowAbs, lastInputAbs) : ~0ULL;
+        opd2515_dpu_idle_tick(static_cast<uint32_t>(absDeltaMs(nowAbs, 0ULL)),
+                              agoMs > 0xffffffffULL ? 0xffffffffu : static_cast<uint32_t>(agoMs), off ? 1 : 0);
+    }
 
     if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u) {
         const bool swapMaskOn      = (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u);
