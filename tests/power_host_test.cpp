@@ -200,6 +200,36 @@ static void testThermalProtectionAndShellGears() {
     assert(sdBat.stepBattery(7050, true) == 0u);
     assert(sdBat.stepBattery(7050, true) == 2u);                // 2nd consecutive -> latched bat shutdown!
 
+    // Charging: slower from 41 and 45 C at the case or 88, 96 and 106 C in the chip, and at once when the chip's temperature is unknown. No profile
+    // begins later; "legacy" keeps its own earlier steps, 75, 88 and 98 C.
+    const auto charging = [](int32_t caseDeciC, int32_t dieDeciC, uint8_t profile, bool unseen = false) {
+        ChargeHeat h = {};
+        h.init();
+        h.stepCase(caseDeciC);
+        h.stepDie(dieDeciC, unseen, profile);
+        return h.pressure();
+    };
+    for (const uint8_t p : { kThermalProfileBalanced, kThermalProfilePerf, kThermalProfileLegacy }) {
+        assert(charging(400, 700, p) == 0u && charging(410, 700, p) == 1u && charging(450, 700, p) == 2u);
+        assert(charging(450, 890, p) == 2u && charging(300, kTsensInvalidDeciC, p, true) == 3u);
+        if (p == kThermalProfileLegacy) continue;
+        assert(charging(300, 879, p) == 0u && charging(300, 880, p) == 1u && charging(300, 959, p) == 1u && charging(300, 960, p) == 2u);
+        assert(charging(300, 1059, p) == 2u && charging(300, 1060, p) == 3u);
+    }
+    assert(charging(300, 749, kThermalProfileLegacy) == 0u && charging(300, 750, kThermalProfileLegacy) == 1u && charging(300, 879, kThermalProfileLegacy) == 1u);
+    assert(charging(300, 880, kThermalProfileLegacy) == 2u && charging(300, 980, kThermalProfileLegacy) == 3u);
+    // Back 5 C below, each by its own limits, also when the profile changes in between.
+    ChargeHeat back = {};
+    back.init();
+    back.stepDie(890, false, kThermalProfilePerf); back.stepDie(840, false, kThermalProfilePerf);
+    assert(back.pressure() == 1u);
+    back.stepDie(820, false, kThermalProfilePerf);
+    assert(back.pressure() == 0u);
+    back.stepDie(760, false, kThermalProfileLegacy); back.stepDie(710, false, kThermalProfileLegacy);
+    assert(back.pressure() == 1u);
+    back.stepDie(710, false, kThermalProfileBalanced);
+    assert(back.pressure() == 0u);
+
     // 5. No sensor answers: lowest clocks after a second, off after a minute, and one good reading ends it. Sensors without power or clock do
     // answer, with all zeros or all ones in every register.
     int32_t grid[kTsensCtrlCount][kTsensMaxSensors];

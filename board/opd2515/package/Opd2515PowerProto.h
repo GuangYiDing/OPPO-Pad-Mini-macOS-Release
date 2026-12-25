@@ -535,6 +535,24 @@ inline uint32_t scmiLevelAtMostKhz(const ScmiPerfLevel *levels, uint32_t count, 
     return best;
 }
 
+// How warm the tablet is for charging, 0..3. A profile for the processor can make charging more careful, never less: the die counts by the balanced
+// limits or by the profile's own, whichever is stricter, and the case as it is. (With the legacy profile the governor does not read the sensors at
+// the case; it takes the battery's temperature plus 2 C, here too.)
+struct ChargeHeat {
+    int32_t gear;            // of the case, -1 = none
+    uint8_t die, dieOwn;     // by the balanced limits, by those of the profile in force
+    void init() { gear = -1; die = dieOwn = 0u; }
+    void stepDie(int32_t hottestDeciC, bool unseen, uint8_t profile) {
+        die    = unseen ? 3u : diePressureStepProfile(hottestDeciC, die, thermalPolicyParams(kThermalProfileBalanced));
+        dieOwn = unseen ? 3u : diePressureStepProfile(hottestDeciC, dieOwn, thermalPolicyParams(profile));
+    }
+    void stepCase(int32_t caseDeciC) { gear = shellGearStep(gear, caseDeciC); }
+    uint8_t pressure() const {
+        const uint8_t c = shellGearPressure(gear), d = die > dieOwn ? die : dieOwn;
+        return d > c ? d : c;
+    }
+};
+
 struct ThermalShutdownTracker {
     uint8_t  dieHotTicks;
     uint8_t  batHotReads;

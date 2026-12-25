@@ -519,6 +519,8 @@ struct Stage7GovState {
     volatile uint8_t  diePressure;
     volatile uint8_t  shellPressure;
     volatile uint8_t  blind;         // no die temperature for a second or more: lowest clocks, also for the GPU
+    volatile uint8_t  chargePressure;   // 0..3 for charging, never less careful than in the balanced profile
+    ChargeHeat        charge;
     volatile int8_t   shellGear;
     volatile int32_t  peakDieDeciC;
     volatile int32_t  lastShellDeciC;
@@ -957,6 +959,8 @@ static void govInitDomains() {
     gGov.shutdown.init();
     gGov.appliedProfileGen = __atomic_load_n(&gGov.profileGen, __ATOMIC_ACQUIRE);
     gGov.shellGear      = -1;
+    gGov.charge.init();
+    gGov.chargePressure = 0u;
     gGov.diePressure    = 0u;
     gGov.shellPressure  = 0u;
     gGov.pressure       = 0u;
@@ -1102,6 +1106,7 @@ static void govTickOnce() {
                     const int8_t sg = static_cast<int8_t>(shellGearStep(gGov.shellGear, effShellDeci));
                     gGov.shellGear = sg;
                     __atomic_store_n(&gGov.shellPressure, shellGearPressure(sg), __ATOMIC_RELEASE);
+                    gGov.charge.stepCase(shellDeci);
                 }
                 if (batOk) {
                     const uint8_t batSd = gGov.shutdown.stepBattery(bt.batCentiC, true);
@@ -1114,6 +1119,8 @@ static void govTickOnce() {
             const uint8_t sp = __atomic_load_n(&gGov.shellPressure, __ATOMIC_ACQUIRE);
             const uint8_t p = (dp > sp) ? dp : sp;
             __atomic_store_n(&gGov.pressure, p, __ATOMIC_RELEASE);
+            gGov.charge.stepDie(ts.overallMaxDeciC, blindNow != ThermalBlind::kSees, curProfile);
+            __atomic_store_n(&gGov.chargePressure, gGov.charge.pressure(), __ATOMIC_RELEASE);
             notifyIopmThermal(p);
         }
 
@@ -2288,6 +2295,10 @@ extern "C" uint8_t opd2515_thermal_get_pressure(void) {
     return __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
 }
 
+extern "C" uint8_t opd2515_thermal_get_charge_pressure(void) {
+    return __atomic_load_n(&gGov.chargePressure, __ATOMIC_ACQUIRE);
+}
+
 extern "C" void opd2515_thermal_get_gpu_policy(uint8_t *outPressure,
                                                int32_t *outPassiveDeciC,
                                                int32_t *outCoolDeciC,
@@ -2460,6 +2471,7 @@ extern "C" void opd2515_thermal_power_init(void) {
     gGov.bgCapIncludeUt = 0u;
     gGov.bgCapSt.init();
     gGov.shellGear = -1;
+    gGov.charge.init();
     gGov.peakDieDeciC = kTsensInvalidDeciC;
     gGov.lastShellDeciC = kTsensInvalidDeciC;
     gGov.lastIopmWarn = -1;
