@@ -41,7 +41,9 @@ void opd2515_battery_get_raw_status(int32_t *outBatStatus, int32_t *outRawUsbTyp
                                     uint32_t *outValidMask);
 int  opd2515_battery_get_pdo_cache(uint32_t outPdos[7], uint32_t *outCount,
                                    uint32_t *outVmax, uint32_t *outImax);
-void opd2515_fastchg_note_vbus(int online);   // every VBUS reading of the battery driver
+// The battery driver tells every VBUS reading, with the plug's contact (1 = plugged in, 0 = not, -1 = not known). Not 0: the adapter restarts
+// between two sessions, macOS should be shown that it is still plugged in and charging.
+uint32_t opd2515_fastchg_note_vbus(int online, int contact);
 void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t ibusMa);
 enum { kOpdChargingAtLimit = 1u, kOpdChargingSuspended = 2u, kOpdChargingNoTemp = 4u,
        kOpdChargingGiveBack = 8u };   // the charger is being brought back to 5 V, nothing may be agreed with it

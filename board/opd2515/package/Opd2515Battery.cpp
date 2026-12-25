@@ -63,7 +63,7 @@ constexpr uint32_t kReqTimeoutMs    = 1500u;
 constexpr uint32_t kMaxSendRetries  = 8u;
 constexpr uint32_t kRefreshMs       = 5000u;
 constexpr uint32_t kFastRefreshMs   = 500u;     // while fast charging: the adapter is told the voltage, the stock driver reads it as often
-constexpr uint32_t kKeptRefreshMs   = 200u;     // the charger was told to go back to 5 V, see guardSend
+constexpr uint32_t kKeptRefreshMs   = 200u;     // VBUS is away, the plug still in: back within 3 s or unplugged
 constexpr uint32_t kFastFullEvery   = 10u;
 constexpr uint32_t kSocKeepsMs      = 60000u;   // so long the charge limit goes by the last charge level that was read
 #ifndef OPD2515_BATTERY_POLL_HOST_TEST
@@ -143,6 +143,7 @@ enum UsbProp : uint32_t {
     kUsbType         = 6,
 };
 
+constexpr uint32_t kPropPlugContact = 16u;   // SOCCP: 1 = the connector's own contact feels a plug
 constexpr uint32_t kPropUsbIn       = 45u;   // SOCCP: 1 = there is VBUS (OPLUS_USB_IN_STATUS)
 constexpr uint32_t kPropOemTemp     = 67u;   // SOCCP: the battery's temperature as the stock driver reads it (oplus_sm8350_get_batt_temp), 0.01 C
 
@@ -166,11 +167,13 @@ constexpr QuerySpec kPollList[] = {
     { kOpUsbGet,  kUsbVoltNow },     // [11]
     { kOpUsbGet,  kUsbCurrNow },     // [12]
     { kOpUsbGet,  kUsbType },        // [13]
-    { kOpSoccpGet, kPropUsbIn },       // [14]
-    { kOpSoccpGet, kPropOemTemp },     // [15]
+    { kOpSoccpGet, kPropPlugContact }, // [14]
+    { kOpSoccpGet, kPropUsbIn },       // [15]
+    { kOpSoccpGet, kPropOemTemp },     // [16]
 };
 constexpr unsigned kPollCount = sizeof(kPollList) / sizeof(kPollList[0]);
-constexpr unsigned kIdxSoc = 2u, kIdxVolt = 3u, kIdxCurr = 4u, kIdxTemp = 5u, kIdxOnline = 10u, kIdxUsbIn = 14u, kIdxOemTemp = 15u;
+constexpr unsigned kIdxSoc = 2u, kIdxVolt = 3u, kIdxCurr = 4u, kIdxTemp = 5u, kIdxOnline = 10u, kIdxContact = 14u, kIdxUsbIn = 15u,
+                   kIdxOemTemp = 16u;
 constexpr uint32_t kPollAll = (1u << kPollCount) - 1u;
 // What fast charging decides by (Opd2515BatteryWatch.h) and VBUS.
 constexpr uint32_t kPollFast = (1u << kIdxSoc) | (1u << kIdxVolt) | (1u << kIdxCurr) | (1u << kIdxTemp) | (1u << kIdxOemTemp) | (1u << kIdxOnline);
@@ -267,7 +270,7 @@ struct Opd2515Battery : BatteryPollFixture {
     uint32_t cycleMask = 0u;          // which of kPollList this cycle reads
     uint32_t fastCycles = 0u;
     bool cycleAgain = false;          // something happened during a cycle
-    bool wasOnline = false;
+    bool wasOnline = false, kept = false;
     int32_t vals[kPollCount];
     uint32_t validMask = 0;           // answered when last asked
     uint64_t goodAt[kPollCount] = {}; // when the value in vals came, 0 = none since the channel came up
@@ -396,7 +399,7 @@ struct Opd2515Battery : BatteryPollFixture {
         getTelemetry(&t);
         Look l = {};
         l.now = nowMs();
-        l.plug = wasOnline && opd2515_usb_is_own_bus() == 0;
+        l.plug = (wasOnline || kept) && opd2515_usb_is_own_bus() == 0;
         if (l.plug && !guard.plug) lookAtPlug();   // the socket before the charger gets its input
         const uint32_t watch = __atomic_load_n(&fcWatch, __ATOMIC_ACQUIRE);
         l.wall = watch != 0u;
@@ -556,13 +559,14 @@ struct Opd2515Battery : BatteryPollFixture {
 
     // What a refresh reads: everything, or only what fast charging needs.
     uint32_t refreshMask() {
-        const bool fast = !waitVbus && fastPace();
+        const bool all = kept || waitVbus;
+        const bool fast = !all && fastPace();
         fastCycles = fast ? fastCycles + 1u : 0u;
         return fast && fastCycles % kFastFullEvery != 0u ? kPollFast : kPollAll;
     }
 
     uint32_t refreshPeriod() const {
-        if (waitVbus) return kKeptRefreshMs;
+        if (kept || waitVbus) return kKeptRefreshMs;
         if (fastPace()) return kFastRefreshMs;
         if (__atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE)) return 2000u;
         return kRefreshMs;
@@ -628,7 +632,7 @@ public:
         l.now = plugMs();
         if (l.now - plugReadAt < (plugFails >= 10u ? 10000u : 400u)) return;   // waiting for a converter that does not answer costs time
         plugReadAt = l.now;
-        l.there = wasOnline && opd2515_usb_is_own_bus() == 0;
+        l.there = (wasOnline || kept) && opd2515_usb_is_own_bus() == 0;
         l.battKnown = watchTempOk && sampleAge(kIdxTemp) <= opd2515_guard::kTempAgeMs;
         l.battDeciC = watchCentiC / 10;
         l.ibatMa = sampleAge(kIdxCurr) <= opd2515_guard::kTempAgeMs ? -vals[kIdxCurr] / 1000 : 0;
@@ -778,6 +782,10 @@ public:
             return;
         }
         cycleMask = mask;
+        if (mask != kPollFast && !wasOnline && !kept) {   // nobody asks for the contact while nothing is plugged in
+            cycleMask &= ~(1u << kIdxContact);
+            validMask &= ~(1u << kIdxContact);
+        }
         cursor = 0;
         pumpNext();
     }
@@ -1032,7 +1040,7 @@ public:
                 __atomic_add_fetch(&oemGetSeq, 1u, __ATOMIC_ACQ_REL);
             }
             // The charging thread asks every few hundred milliseconds: only what is new is worth a line.
-            const bool routine = res == 0 && (prop == 7u || prop == 8u || prop == kPropUsbIn || prop == 67u);
+            const bool routine = res == 0 && (prop == 7u || prop == 8u || prop == 16u || prop == kPropUsbIn || prop == 67u);
             const int32_t said = (res != 0) ? (0x40000000 ^ res) : val;
             if (!routine && (prop >= kSaidProps || !soccpSaidOnce[prop] || soccpSaid[prop] != said)) {
                 if (prop < kSaidProps) {
@@ -1189,14 +1197,18 @@ public:
         const bool present  = !has(1) || vals[1] != 0;
         const bool ownBus   = opd2515_usb_is_own_bus() != 0;
         wasOnline = vbusThere();
-        opd2515_fastchg_note_vbus(wasOnline);
-        const bool ext      = !ownBus && wasOnline;
+        const bool keptNow  = opd2515_fastchg_note_vbus(wasOnline, has(kIdxContact) ? (vals[kIdxContact] != 0 ? 1 : 0) : -1) != 0u;
+        if (keptNow != kept) {
+            kept = keptNow;
+            refreshTimer->setTimeoutMS(refreshPeriod());
+        }
+        const bool ext      = !ownBus && (wasOnline || keptNow);
         const bool full     = has(0) && vals[0] == 4;
         const int mv        = has(3) ? (vals[3] / 1000) : 0;
         const int ma        = has(4) ? (-vals[4] / 1000) : 0; // macOS: positive = charging
         const int temp      = has(5) ? vals[5] : 0;           // 0.01 C (e.g. 3300 = 33.00 C)
         const bool fc       = (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u);
-        const bool charging = ext && ((has(0) && vals[0] == 1) || (!full && !chgLimit.paused && fc && ma > 50));
+        const bool charging = ext && ((has(0) && vals[0] == 1) || (!full && !chgLimit.paused && (keptNow || (fc && ma > 50))));
 
         setBatteryInstalled(present);
         setExternalConnected(ext);

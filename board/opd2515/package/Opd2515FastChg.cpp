@@ -297,9 +297,13 @@ struct FastChgState {
     uint8_t noHsStreak = 0u;
     uint8_t ppsFailStreak = 0u;
     // Since the plug was put in. Written by the worker, taken back when the plug is pulled (opd2515_fastchg_note_vbus).
-    bool vbusWas = false;                  // battery driver's work loop only
+    SvoocKeep keep = {};                   // battery driver's work loop only
+    volatile uint32_t returns = 0u;        // keep.returns for the worker
+    volatile uint32_t dealtWith = 0u;      // a session was begun or a voltage may have been agreed: VBUS going away can be our own doing
+    volatile uint32_t usbBad = 0u;         // it says the cable is bad: ordinary charging until VBUS goes away
     volatile uint32_t full = 0u;           // charged as far as fast charging goes
     volatile uint32_t txFails = 0u, garbled = 0u, maxGapMs = 0u;
+    volatile int32_t contact = -1;
     uint8_t capHold = 61u;                 // svoocHoldThermalCap
     uint32_t ppsReqMv = 0u;
     uint32_t ppsReqMa = 0u;
@@ -949,15 +953,17 @@ void runSvoocSession(uint8_t initLevel) {
     const uint8_t initCgcl = evalSvoocCgcl(gFc.cgcl, estimateShellDeciC(initTemp));
     gFc.capHold = 61u;
     uint8_t thermalCap = svoocHoldThermalCap(gFc.capHold, caseCap(initCgcl, opd2515_thermal_get_charge_pressure()), t0.socPct);
+    const uint32_t returns = __atomic_load_n(&gFc.returns, __ATOMIC_ACQUIRE);
     uint8_t effInit = (initLevel < sessionCap) ? initLevel : sessionCap;
     if (thermalCap < effInit) effInit = thermalCap;
+    effInit = svoocKeepLimit(returns, effInit);
     uint8_t lastEffTarget = effInit;
     svoocFsmInit(gFc.fsm, effInit);
     gFc.dualCp = {};
     gFc.masterAdc = {};
     gFc.slaveAdc = {};
-    traceAppendLine("session start: arm=%u00mA curve=%u00mA cgcl=%u00mA eff=%u00mA soc=%u%% %umV t=%d",
-                    initLevel, sessionCap, initCgcl, effInit, t0.socPct, initVbat, initTemp);
+    traceAppendLine("session start: arm=%u00mA curve=%u00mA cgcl=%u00mA returns=%u eff=%u00mA soc=%u%% %umV t=%d",
+                    initLevel, sessionCap, initCgcl, returns, effInit, t0.socPct, initVbat, initTemp);
 
     if (!was4783SetFastChg(true)) {
         safeTeardownSession("was4783-switch-fail");
@@ -983,6 +989,7 @@ void runSvoocSession(uint8_t initLevel) {
     uint64_t lastSlowMs = lastRxMs;
     uint32_t txFailCnt = 0u, garbledCnt = 0u;
     uint32_t gapStartMs = 0u, gapRunMs = 0u;   // longest silence before and after the pumps started
+    uint8_t oddCurrCnt = 0u;
     PumpLook look = {};
     bool vbusOk = false;                       // the adapter was told so, the pumps may start
     uint8_t pumpOver = 0u, pumpCap = 61u;
@@ -1000,6 +1007,7 @@ void runSvoocSession(uint8_t initLevel) {
         if (thermalCap < effTarget) effTarget = thermalCap;
         if (gFc.plugCapWas < effTarget) effTarget = gFc.plugCapWas;
         if (pumpCap < effTarget) effTarget = pumpCap;
+        effTarget = svoocKeepLimit(returns, effTarget);
         if (effTarget != lastEffTarget) {
             traceAppendLine("TARGET %u->%u (arm=%u curve=%u therm=%u)",
                             lastEffTarget, effTarget, arm, sessionCap, thermalCap);
@@ -1087,6 +1095,7 @@ void runSvoocSession(uint8_t initLevel) {
                         traceAppendLine("FSM abort rx=%02x c=%02x loc=%04x far=%04x",
                                         rx, step.cmdHandled, gFc.fsm.codeIdLocal, gFc.fsm.codeIdFar);
                         exitReason = (step.cmdHandled == 0x09u) ? "usb-bad" : step.garbled ? "garbled" : "fsm-abort";
+                        if (step.cmdHandled == 0x09u) __atomic_store_n(&gFc.usbBad, 1u, __ATOMIC_RELEASE);
                         break;
                     }
                     const bool shiftedRx = ((rx >> 5) != 4u && (rx >> 5) != 5u && (rx >> 5) != 3u);
@@ -1170,6 +1179,16 @@ void runSvoocSession(uint8_t initLevel) {
                                 effTemp, tOk ? 1u : 0u, t.vbatMv, gFc.masterAdc.vbatMv, t.socPct, limPaused ? 1u : 0u);
                 exitReason = limPaused ? "paused" : "safety-trip";
                 break;
+            }
+            if (gFc.masterCpOn && (t.ibatMa > kSvoocMaxIbatMa || t.ibatMa < kSvoocMinIbatMa)) {
+                if (++oddCurrCnt > kSvoocOddCurrTicks) {   // the stock driver calls this a bad connection
+                    traceAppendLine("BATTERY CURRENT %dmA", t.ibatMa);
+                    __atomic_store_n(&gFc.usbBad, 1u, __ATOMIC_RELEASE);
+                    exitReason = "battery-current";
+                    break;
+                }
+            } else {
+                oddCurrCnt = 0u;
             }
             // 1. Charging curve
             const uint8_t curve = gFc.masterCpOn ? curveNow(t.socPct, effTemp, refVbat, ibNow, dtMs) : sessionCap;
@@ -1774,6 +1793,7 @@ void startSession(uint32_t mode, uint32_t arm) {
         busGive(gFc.busUser);
         return;
     }
+    __atomic_store_n(&gFc.dealtWith, 1u, __ATOMIC_RELEASE);
     if (mode == kFcModeSvooc) runSvoocSession(static_cast<uint8_t>(arm));
     else runPpsSession(static_cast<uint8_t>(arm), gFc.pdSel);
     busGive(gFc.busUser);
@@ -1820,7 +1840,8 @@ void svoocWorker() {
             const auto directOk = [&](CurveKind kind) {
                 return fit && gateOk && directMayStart(t.socPct) && svoocCurveSelect(curveTry, t.socPct, effTemp, vbat, kind) > 0u;
             };
-            const bool svoocOk = __atomic_load_n(&gFc.full, __ATOMIC_ACQUIRE) == 0u;
+            const bool svoocOk = __atomic_load_n(&gFc.usbBad, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gFc.full, __ATOMIC_ACQUIRE) == 0u &&
+                                 __atomic_load_n(&gFc.returns, __ATOMIC_ACQUIRE) < kSvoocKeepOff;
 
             int32_t p7 = 0, p8 = 0, p121 = 0;
             const bool ok7 = fetchSoccpPropRo(kPropChgType, &p7);
@@ -1851,6 +1872,7 @@ void svoocWorker() {
                 }
 
                 if (plugChanged()) continue;          // all this has been read from the last one
+                if (gFc.pdProbedThisPlug) __atomic_store_n(&gFc.dealtWith, 1u, __ATOMIC_RELEASE);
                 // 1) OPPO PD+SuperVOOC combo charger: try SuperVOOC first
                 if (ok121 && p121 != 0 && gateOk && curveOk && !limPaused && svoocOk &&
                     gFc.noHsStreak < kMaxNoHandshakeRetries) {
@@ -2070,8 +2092,8 @@ void buildDiagBuf() {
                gFc.slaveCpOn ? 1u : 0u, gFc.slaveAdc.ibusMa,
                gFc.noHsStreak, gFc.ppsFailStreak);
     diagAppend(&pos, "thread: runs=%u revoked=%u silent<=%ums byHand=%u\n", __atomic_load_n(&gFc.workerRunning, __ATOMIC_ACQUIRE), revoked() ? 1u : 0u, gFc.quiet.most, gFc.byHand);
-    diagAppend(&pos, "plug: full=%u | lost=%u garbled=%u silence=%ums | curve: band=%u row=%u | level: want=%u told=%u adj=%u fail=%u\n",
-               gFc.full, gFc.txFails, gFc.garbled, gFc.maxGapMs,
+    diagAppend(&pos, "plug: contact=%d returns=%u usbBad=%u full=%u | lost=%u garbled=%u silence=%ums | curve: band=%u row=%u | level: want=%u told=%u adj=%u fail=%u\n",
+               __atomic_load_n(&gFc.contact, __ATOMIC_ACQUIRE), gFc.returns, gFc.usbBad, gFc.full, gFc.txFails, gFc.garbled, gFc.maxGapMs,
                gFc.curve.band, gFc.curve.row,
                gFc.fsm.targetCurrLevel, gFc.fsm.sentCurrLevel, gFc.fsm.adjustState, gFc.fsm.adjustFailCnt);
     if (workerHangs()) return;   // the firmware and the pumps cannot be asked: the thread may hold both
@@ -2381,16 +2403,28 @@ extern "C" void opd2515_fastchg_get_hwmon(uint32_t *outArmed, uint8_t *outActive
     }
 }
 
-extern "C" void opd2515_fastchg_note_vbus(int online) {
-    const bool was = gFc.vbusWas;
-    gFc.vbusWas = online != 0;
-    if (online != 0 || !was) return;
-    traceAppendLine("VBUS gone: unplugged");
-    (void)__atomic_add_fetch(&gFc.unplugs, 1u, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&gFc.full, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gFc.txFails, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gFc.garbled, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gFc.maxGapMs, 0u, __ATOMIC_RELEASE);
+extern "C" uint32_t opd2515_fastchg_note_vbus(int online, int contact) {
+    const uint64_t now = nowMs();
+    const uint64_t lostMs = gFc.keep.lostMs;
+    const SvoocKeepEvent ev = svoocKeepStep(gFc.keep, online != 0, contact, __atomic_load_n(&gFc.dealtWith, __ATOMIC_ACQUIRE) != 0u, now);
+    __atomic_store_n(&gFc.contact, contact, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFc.returns, gFc.keep.returns, __ATOMIC_RELEASE);
+    if (ev == kKeepLost || ev == kKeepUnplugged) __atomic_store_n(&gFc.usbBad, 0u, __ATOMIC_RELEASE);
+    if (ev == kKeepLost) {
+        traceAppendLine("VBUS away, plug contact %d", contact);
+    } else if (ev == kKeepBack) {
+        traceAppendLine("VBUS back after %u ms, #%u: up to %u00mA%s", static_cast<uint32_t>(now - lostMs), gFc.keep.returns,
+                        svoocKeepLimit(gFc.keep.returns, 61u), gFc.keep.returns < kSvoocKeepOff ? "" : ", fast charging off");
+    } else if (ev == kKeepUnplugged) {
+        traceAppendLine("VBUS gone: unplugged (contact %d)", contact);
+        (void)__atomic_add_fetch(&gFc.unplugs, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&gFc.dealtWith, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gFc.full, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gFc.txFails, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gFc.garbled, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gFc.maxGapMs, 0u, __ATOMIC_RELEASE);
+    }
+    return gFc.keep.kept ? 1u : 0u;
 }
 
 // Longest honest silence with the input off: about 5 s, when this thread waits for its turn to ask the firmware while somebody reads

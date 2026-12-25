@@ -1288,8 +1288,9 @@ struct BatteryPollFixture {
 #undef OPD2515_BATTERY_POLL_HOST_TEST
 
 static void testPoll() {
-    constexpr unsigned kRead = kPollCount;
-    constexpr uint32_t kSample = kPollAll;
+    // Without a charger a cycle leaves out the plug's contact.
+    constexpr unsigned kRead = kPollCount - 1u;
+    constexpr uint32_t kSample = kPollAll & ~(1u << kIdxContact);
     Opd2515Battery b{};
     b.validMask = kSample;
     b.vals[2] = 8100;
@@ -1383,7 +1384,7 @@ static void testRounds() {
         }
         return n;
     };
-    assert(run() == kPollCount && b.finished == 1u);
+    assert(run() == kPollCount - 1u && b.finished == 1u && !(b.validMask & (1u << kIdxContact)));
     assert(b.refreshPeriod() == kRefreshMs && b.refreshMask() == kPollAll && !b.vbusThere());
     b.waitVbus = true;                   // the charger was told to go back to 5 V: VBUS is only in the whole round
     b.fcWatch = 1u;

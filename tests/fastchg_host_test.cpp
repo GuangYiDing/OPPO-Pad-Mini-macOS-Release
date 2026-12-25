@@ -626,6 +626,43 @@ static void testBusUser(void) {
     assert(busTake(who, kBusSession));
 }
 
+static void testSvoocKeep(void) {
+    // Unplugged by hand: the contact says so at once.
+    SvoocKeep k = {};
+    assert(svoocKeepStep(k, true, 1, true, 1000u) == kKeepNone);
+    assert(svoocKeepStep(k, false, 0, true, 2000u) == kKeepUnplugged && !k.kept);
+    assert(svoocKeepStep(k, false, 0, false, 2200u) == kKeepNone);
+    assert(svoocKeepStep(k, true, 1, false, 9000u) == kKeepPlugged && k.returns == 0u);
+    // Without a fast session it is told at once too, whatever the contact says.
+    assert(svoocKeepStep(k, false, 1, false, 10000u) == kKeepUnplugged);
+    assert(svoocKeepStep(k, true, 1, false, 11000u) == kKeepPlugged);
+    assert(svoocKeepStep(k, true, 1, false, 11200u) == kKeepNone);   // told once
+    // The adapter begins anew: kept, counted; the table goes down two returns at a time.
+    uint64_t t = 20000u;
+    const uint8_t want[14] = { 61u, 61u, 61u, 60u, 60u, 50u, 50u, 40u, 40u, 30u, 30u, 20u, 20u, 20u };
+    assert(svoocKeepLimit(0u, 61u) == 61u);
+    for (uint32_t i = 0u; i < 14u; ++i, t += 10000u) {
+        assert(svoocKeepStep(k, false, 1, true, t) == kKeepLost && k.kept);
+        assert(svoocKeepStep(k, false, (i & 1u) ? -1 : 1, true, t + 200u) == kKeepNone && k.kept);
+        assert(svoocKeepStep(k, true, 1, true, t + 1800u) == kKeepBack && !k.kept && k.returns == i + 1u);
+        assert(svoocKeepLimit(k.returns, 61u) == want[i]);
+        assert(svoocKeepLimit(k.returns, 15u) == 15u);
+    }
+    assert(k.returns >= kSvoocKeepOff);
+    // Pulled while kept, or away for more than 3 s: everything begins again.
+    assert(svoocKeepStep(k, false, 1, true, t) == kKeepLost);
+    assert(svoocKeepStep(k, false, 0, true, t + 300u) == kKeepUnplugged && !k.kept && k.returns == 0u);
+    assert(svoocKeepStep(k, true, 1, true, t + 5000u) == kKeepPlugged);
+    assert(svoocKeepStep(k, false, 1, true, t + 6000u) == kKeepLost);
+    assert(svoocKeepStep(k, true, 1, true, t + 9500u) == kKeepUnplugged && k.lostMs == 0u);
+    assert(svoocKeepStep(k, true, 1, true, t + 9700u) == kKeepNone);
+    // Six quiet minutes: counted from the beginning.
+    k.returns = 5u;
+    k.backMs = t + 10000u;
+    assert(svoocKeepStep(k, false, 1, true, t + 380000u) == kKeepLost);
+    assert(svoocKeepStep(k, true, 1, true, t + 381000u) == kKeepBack && k.returns == 1u);
+}
+
 static void testSvoocDamagedFrames(void) {
     const auto running = [](SvoocFsm &f) {
         svoocFsmInit(f, 61u);
@@ -793,6 +830,7 @@ int main(void) {
     testDirectOver();
     testBusUser();
     testSoccpFramingAndPdo();
+    testSvoocKeep();
     testSvoocDamagedFrames();
     testWas4783AndSc8547();
     testSuperVoocCodecAndIdent();

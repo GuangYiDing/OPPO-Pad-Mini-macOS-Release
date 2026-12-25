@@ -951,11 +951,64 @@ constexpr int32_t  kSafeReenterMaxTempCentiC = 4000;  // 40.00 C (5.0 C hysteres
 constexpr uint32_t kSafeMinVbatMv            = 3200u;
 constexpr uint32_t kSafeMaxVbatMv            = 4560u;
 constexpr uint32_t kSafeMaxPumpVbatMv        = 4650u; // the pump's own reading, only a second opinion
-constexpr int32_t  kSvoocMinIbatMa           = -3000; // empties while it should charge
+constexpr int32_t  kSvoocMaxIbatMa           = 13600; // the stock driver's limits for the battery current, for 7 s:
+constexpr int32_t  kSvoocMinIbatMa           = -3000; // too much, or empties while it should charge
+constexpr uint8_t  kSvoocOddCurrTicks        = 14u;   // of 500 ms
 constexpr uint32_t kSafeMaxSocPct            = 90u;
 constexpr uint32_t kDirectMaxMs              = 20108000u;   // so long at most, then not before the plug is pulled: "oplus_spec,fastchg_timeout_time_init",
                                                             // "oplus,ufcs_timeout_third", "oplus,pps_timeout_third" (live.dts:24417, 38460, 38696)
 constexpr uint8_t  kMaxNoHandshakeRetries    = 3u;
+
+// When a fast session ends badly the adapter takes VBUS away for a moment and begins anew. The stock driver (state_keep.c and
+// vooc_disconnect_detection.c in OPPO's published source, both switched on in this tablet's device tree) looks at the plug's own contact then:
+// as long as it says "plugged in" and VBUS is back within 3 s the tablet stays "charging" for the user, and every such return counts. The more
+// of them, the less current is asked for, two tries each; at last fast charging is left alone until the plug is pulled. Six minutes without
+// one and the count begins at zero.
+constexpr uint32_t kSvoocKeepMaxMs    = 3000u;
+constexpr uint32_t kSvoocKeepForgetMs = 360000u;
+constexpr uint8_t  kSvoocKeepOff      = 14u;
+static constexpr uint8_t kSvoocKeepLevel[kSvoocKeepOff] = { 0u, 0u, 70u, 70u, 60u, 60u, 50u, 50u, 40u, 40u, 30u, 30u, 20u, 20u };   // 100 mA, 0 = no limit
+
+struct SvoocKeep {
+    uint8_t  returns;    // times VBUS came back with the plug still in
+    bool     kept;       // VBUS is away, the plug still in
+    uint64_t lostMs;     // since when VBUS is away, 0 = it is there
+    uint64_t backMs;     // the last such return
+};
+
+enum SvoocKeepEvent : uint8_t { kKeepNone = 0, kKeepLost, kKeepBack, kKeepUnplugged, kKeepPlugged };
+
+// contact: 1 = plugged in, 0 = not, -1 = not known. fast: the charger has been dealt with since the plug was put in, a session or a voltage above 5 V.
+static inline SvoocKeepEvent svoocKeepStep(SvoocKeep &k, bool online, int contact, bool fast, uint64_t now) {
+    if (online && k.lostMs == 0ULL) return kKeepNone;
+    if (!online && k.lostMs == 0ULL) {
+        k.lostMs = (now != 0ULL) ? now : 1ULL;
+        k.kept = fast && contact != 0;
+        if (k.kept) return kKeepLost;
+    } else if (!k.kept) {            // the unplugging has been told already
+        if (!online) return kKeepNone;
+        k.lostMs = 0ULL;
+        return kKeepPlugged;
+    } else if ((now - k.lostMs) <= kSvoocKeepMaxMs && (online || contact != 0)) {
+        if (!online) return kKeepNone;
+        k.lostMs = 0ULL;
+        k.kept = false;
+        if (k.backMs != 0ULL && (now - k.backMs) > kSvoocKeepForgetMs) k.returns = 0u;
+        k.backMs = now;
+        if (k.returns < 255u) k.returns++;
+        return kKeepBack;
+    }
+    k.kept = false;
+    k.returns = 0u;
+    k.backMs = 0ULL;
+    if (online) k.lostMs = 0ULL;
+    return kKeepUnplugged;
+}
+
+static inline uint8_t svoocKeepLimit(uint32_t returns, uint8_t level) {
+    const uint8_t cap = (returns < kSvoocKeepOff) ? kSvoocKeepLevel[returns] : kSvoocKeepLevel[kSvoocKeepOff - 1u];
+    return (cap != 0u && cap < level) ? cap : level;
+}
 
 enum SafetyReject : uint8_t {
     kSafeOk = 0,
