@@ -1630,6 +1630,42 @@ static void bt_worker_sleep_ms(uint32_t ms, bool hostTxPaused) {
     lck_mtx_unlock(gBtLock);
 }
 
+/* ---- Platform sleep ----
+ * The serial engine loses its power in a deep sleep and the lines to the controller float: the controller takes that for bytes and answers
+ * nothing afterwards. So it is switched off in order before the sleep and gets its firmware again after it, a second or two. bluetoothd hears
+ * of it as after any restart of the controller and connects its devices again. */
+static volatile uint32_t gRestAsk, gRested, gStartsAgain;
+static uint32_t gRestCount = 0u;
+
+/* Worker thread only. Returns after the wake. */
+static void bt_rest_worker(void) {
+    const bool up = gCtrlUp && gHwReady;
+    if (up) {
+        lck_mtx_lock(gBtLock);
+        gCtrlUp = false;
+        lck_mtx_unlock(gBtLock);
+        bt_hw_shutdown();
+        gRestCount++;
+    }
+    __atomic_store_n(&gRested, 1u, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&gRestAsk, __ATOMIC_ACQUIRE) != 0u) IOSleep(10);
+    if (up) __atomic_store_n(&gStartsAgain, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gRested, 0u, __ATOMIC_RELEASE);
+    if (up) bt_hw_recover("started again after a sleep", true);
+    __atomic_store_n(&gStartsAgain, 0u, __ATOMIC_RELEASE);
+}
+
+/* From the sleep code: 1 before the processors stop (0 = the controller is off), 0 after the wake. */
+int opd2515_bt_sleep(int sleeping) {
+    __atomic_store_n(&gRestAsk, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!sleeping) return 0;
+    if (!gBtLock) return -1;
+    wakeup(&gWorkerWake);
+    const unsigned tries = __atomic_load_n(&gStartsAgain, __ATOMIC_ACQUIRE) != 0u ? 2000u : 150u;   /* its clock may not go in the middle of a start */
+    for (unsigned k = 0; k < tries && __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) == 0u; ++k) IOSleep(2);
+    return __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) != 0u ? 0 : -110;
+}
+
 static void bt_worker_thread(void *arg, wait_result_t wr) {
 #pragma unused(arg, wr)
     thread_set_thread_name(current_thread(), "opd2515-bt");
@@ -1668,6 +1704,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
 
     uint8_t tmp[256];
     for (;;) {
+        if (__atomic_load_n(&gRestAsk, __ATOMIC_ACQUIRE) != 0u) bt_rest_worker();
         if (gNvmDumpReq) {
             gNvmDumpReq = false;
             bt_dump_orne_nvm();
@@ -1913,9 +1950,9 @@ static int cmd_bt(const char *line) {
             gEngine.sco_conn_hdl, gEngine.sco_conn_status, gEngine.sco_air_mode,
             gEngine.sco_tx_pkt_len, gEngine.sco_rx_pkt_len, gEngine.sco_nocp);
         sm8845_usbcon_printf(
-            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x\r\n",
+            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x sleeps=%u\r\n",
             gTxGuard.consec_fail, gTxGuard.trips, gTxGuard.recoveries,
-            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u);
+            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u, gRestCount);
         sm8845_usbcon_printf(
             "[bt] assist: lerdy(on=%u injLen=%u injPhy=%u realLen=%u realPhy=%u host=%u) lesec(ms=%u inj=%u lateDrop=%u) lefix=0x%x lefeat=%u madvDis=%u ibsEn=%u mbn=%u h4rx=(%u,%u,%u,%u,%u,%u)\r\n",
             gEngine.lerdy_enabled ? 1u : 0u, gEngine.lerdy_inj_len, gEngine.lerdy_inj_phy,
