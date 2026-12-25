@@ -210,6 +210,11 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "gSleepDisabledFlag && arm64_platform_sleep_hook != NULL",
                 'PE_parse_boot_argn("platform-sleep"',
             ],
+            "0051-opd2515-usbcon-frames-stopped.patch": [
+                "now - still_since >= 2000000ULL",
+                "now - last_reconn_us >= 10000000ULL",
+                'usbcon_soft_reconnect("frames stopped");',
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")
