@@ -48,6 +48,7 @@ extern "C" void opd2515_crash_dump_init(void);
 extern "C" void opd2515_hw_survey_init(void);
 extern "C" void opd2515_buttons_init(void);
 extern "C" void opd2515_rproc_init(void);
+extern "C" void opd2515_dog_init(void);
 extern "C" void opd2515_audio_init(void);
 extern "C" void opd2515_kbd_send_wake(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
@@ -1141,6 +1142,7 @@ void logEfiMemoryMap(void) {
 }
 
 void native_legacy_display_late_probe(void) {
+    opd2515_dog_init();   // first: the watchdog may be running since the kernel's first instructions
     sm8845_usbcon_register_fb_status(opd2515_fb_usbcon_report);
     sm8845_usbcon_register_cmd(opd2515FbUsbconCmd);
     opd2515_dpu_probe_init();

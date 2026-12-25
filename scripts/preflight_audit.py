@@ -69,6 +69,7 @@ COLOUR_HOST_TEST_CPP = ROOT / "tests/colour_host_test.cpp"
 USB_HOST_TEST_CPP = ROOT / "tests/usb_host_test.cpp"
 DP_HOST_TEST_CPP = ROOT / "tests/dp_host_test.cpp"
 LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
+DOG_HOST_TEST_CPP = ROOT / "tests/dog_host_test.cpp"
 BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
 ROOT_POLICIES_HOST_TEST_CPP = ROOT / "tests/root_policies_host_test.cpp"
 FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
@@ -723,6 +724,7 @@ def gate_c_host_unit_test(
         ("usb_host_test", USB_HOST_TEST_CPP),
         ("dp_host_test", DP_HOST_TEST_CPP),
         ("lpm_host_test", LPM_HOST_TEST_CPP),
+        ("dog_host_test", DOG_HOST_TEST_CPP),
         ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),
         ("root_policies_host_test", ROOT_POLICIES_HOST_TEST_CPP),
         ("flash_host_test", FLASH_HOST_TEST_CPP),
@@ -1181,6 +1183,21 @@ def gate_c_host_unit_test(
                     ROOT / "board/opd2515/patches/xnu/0023-opd2515-upl-abort-needed-and-decmpfs-4k-verify.patch",
                     ROOT / "board/opd2515/patches/xnu/0044-opd2515-cs-bitmap-skip-text-fixup-pages.patch",
                     ROOT / "board/opd2515/patches/xnu/series",
+                ],
+            )
+        )
+
+    dog_patch_test = ROOT / "tests/test_early_watchdog_patch.py"
+    if run_portable and dog_patch_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_early_watchdog_patch",
+                dog_patch_test,
+                [
+                    ROOT / "board/opd2515/patches/xnu/0048-opd2515-early-watchdog.patch",
+                    ROOT / "board/opd2515/package/Opd2515DogProto.h",
+                    ROOT / "board/opd2515/package/Opd2515Dog.cpp",
+                    ROOT / "board/opd2515/package/LegacyDisplayProbe.cpp",
                 ],
             )
         )
