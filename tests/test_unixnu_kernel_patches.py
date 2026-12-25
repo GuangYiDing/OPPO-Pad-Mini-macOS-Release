@@ -203,6 +203,13 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "thread->th_sched_bucket != TH_BUCKET_SHARE_DF || opd2515_amp_busy == 0",
                 "get_threadtask(thread) == kernel_task",
             ],
+            "0050-opd2515-platform-sleep.patch": [
+                "arm64_platform_sleep_hook(TRUE);",
+                "arm_init_cpu(cpu_data_ptr, 0);",
+                "arm64_platform_sleep_hook(FALSE);",
+                "gSleepDisabledFlag && arm64_platform_sleep_hook != NULL",
+                'PE_parse_boot_argn("platform-sleep"',
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")
