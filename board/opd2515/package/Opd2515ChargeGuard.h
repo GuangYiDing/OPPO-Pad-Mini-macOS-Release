@@ -275,6 +275,19 @@ static inline int32_t blindIcl(GiveBack &b, bool plug, bool read, int32_t icl, u
     return icl < 0 || icl > kBlindIclUa ? kBlindIclUa : icl;
 }
 
+// By hand (below) without a look at VBUS: both.
+template <class Send> static inline void sayPumpsOver(Send send) {
+    send(opd2515_fastchg::kPropCpWorkStart, 0);
+    send(opd2515_fastchg::kPropFixedPdMv, 5000);
+}
+// The input by hand of the charging thread, when this driver's own loop hangs. From here on nobody reads the battery or the USB socket: the
+// tablet may run from the charger with little current, the battery gets nothing. leaveOff: the socket was hot, or somebody wants it off.
+template <class Send> static inline void inputByHand(bool leaveOff, Send send) {
+    send(settingProp(kOutput), 0);
+    send(settingProp(kCurr), 0);
+    if (!leaveOff) send(settingProp(kInput), kBlindIclUa);
+}
+
 // After guardStep. send(property, value) puts a message on its way to the firmware; nobody waits for the answers.
 template <class Send> static inline GiveStep giveBack(Guard &g, const Look &l, Send send) {
     GiveBack &b = g.back;
@@ -323,6 +336,35 @@ static inline uint32_t guardRound(Guard &g, Look &l, const opd2515_plug::Plug &p
         said(i);
     }
     return ev;
+}
+
+// ---- Does the other one still live? ----
+// The charging thread takes the charger's input away, this driver's loop gives it back: when one of them hangs meanwhile, the other has to
+// notice. Ten seconds without a sign of life. They are counted in the looks of whoever watches, a look counts two seconds at most: a clock
+// that has jumped over a sleep is no silence.
+constexpr uint32_t kQuietMs = 10000u, kQuietLookMs = 2000u;
+struct Quiet {
+    uint64_t lookAt;
+    uint32_t beat, ms;
+    uint32_t most;         // the longest silence so far
+    bool     on;
+};
+// watch: only now it matters. True after ten seconds, and again after every further ten.
+static inline bool quietTooLong(Quiet &q, bool watch, uint32_t beat, uint64_t now) {
+    const uint64_t gap = now - q.lookAt;
+    const bool begins = watch && !q.on;
+    q.lookAt = now;
+    q.on = watch;
+    if (!watch || begins || beat != q.beat) {
+        q.beat = beat;
+        q.ms = 0u;
+        return false;
+    }
+    q.ms += gap < kQuietLookMs ? static_cast<uint32_t>(gap) : kQuietLookMs;
+    if (q.ms > q.most) q.most = q.ms;
+    if (q.ms < kQuietMs) return false;
+    q.ms = 0u;
+    return true;
 }
 
 } // namespace opd2515_guard

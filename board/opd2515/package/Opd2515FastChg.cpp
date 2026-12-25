@@ -314,6 +314,13 @@ struct FastChgState {
     SvoocCurveState curve = {};
     SvoocThermalGate gate = {};
     Opd2515BatteryTelemetry tel = {};      // a session's newest look at the battery, worker only
+    // Supervision by the battery driver: opd2515_fastchg_hung.
+    thread_t worker = THREAD_NULL;
+    volatile uint32_t beat = 0u;           // the worker's sign of life
+    volatile uint32_t revoked = 0u;        // the charger was taken away from it: nothing begins any more until a restart
+    opd2515_guard::Quiet quiet = {};       // battery driver's work loop only
+    opd2515_guard::Quiet asked = {};       // the other way round, worker only
+    uint32_t byHand = 0u;                  // so often has the worker given the input back itself
     opd2515_watch::SampleRest sampleRest = {};   // after a fault of the battery's readings, worker only
     Sc8547Adc masterAdc = {};
     Sc8547Adc slaveAdc  = {};
@@ -400,10 +407,26 @@ uint32_t parseU32(const char *&p) {
     return v;
 }
 
+// A sign of life, once in every round of whatever may take longer. Only from the worker: the console asks the firmware through the same
+// functions, and that says nothing about the worker.
+void alive() {
+    if (current_thread() == gFc.worker) (void)__atomic_add_fetch(&gFc.beat, 1u, __ATOMIC_RELEASE);
+}
+bool revoked() { return __atomic_load_n(&gFc.revoked, __ATOMIC_SEQ_CST) != 0u; }
+bool workerHangs() { return revoked() && __atomic_load_n(&gFc.workerRunning, __ATOMIC_ACQUIRE) != 0u; }
+
+// One question to the firmware at a time. A worker that hangs may never give this back: then the console gets no answer instead of hanging too.
+bool soccpTake() {
+    if (workerHangs() && current_thread() != gFc.worker) return false;
+    if (gFc.soccpLock) IOLockLock(gFc.soccpLock);
+    alive();
+    return true;
+}
+
 __attribute__((noinline))
 bool fetchSoccpPropRoEx(uint32_t prop, int32_t *outVal, int32_t *outRes) {
     if (outRes) *outRes = -16;
-    if (gFc.soccpLock) IOLockLock(gFc.soccpLock);
+    if (!soccpTake()) return false;
     uint32_t seq0 = 0u;
     opd2515_battery_get_soccp_seqs(&seq0, nullptr, nullptr, nullptr, nullptr);
     if (opd2515_battery_soccp_get_ro(prop) != 0) {
@@ -415,6 +438,7 @@ bool fetchSoccpPropRoEx(uint32_t prop, int32_t *outVal, int32_t *outRes) {
     int32_t val = 0, res = -110;
     for (int i = 0; i < 25; ++i) {
         IOSleep(10);
+        alive();
         uint32_t seq1 = 0u;
         opd2515_battery_get_soccp_seqs(&seq1, nullptr, nullptr, nullptr, nullptr);
         if (seq1 == seq0) continue;
@@ -437,7 +461,7 @@ bool fetchSoccpPropRo(uint32_t prop, int32_t *outVal) {
     return fetchSoccpPropRoEx(prop, outVal, nullptr);
 }
 
-uint32_t armedNow() { return __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE); }
+uint32_t armedNow() { return revoked() ? 0u : __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE); }
 
 // How long the firmware may take for an answer. The stock driver gives it 2.5 s (BC_WAIT_TIME_MS, oplus_hal_adsp.h:128). Not here:
 //   - Under running pumps nobody may be away for long: after a second without a look at their registers their own watchdog stops them, and a new
@@ -450,7 +474,7 @@ constexpr int kSetNoAnswer = -110;   // sent, and nobody has answered yet
 
 __attribute__((noinline))
 int sendSoccpSetSync(uint32_t prop, int32_t val, int32_t *outRes, uint32_t *outLen) {
-    if (gFc.soccpLock) IOLockLock(gFc.soccpLock);
+    if (!soccpTake()) return -16;
     const uint32_t seq0 = opd2515_battery_expect_set(prop);
     const int rc = opd2515_battery_soccp_set(prop, val);
     if (rc != 0) {
@@ -465,6 +489,7 @@ int sendSoccpSetSync(uint32_t prop, int32_t val, int32_t *outRes, uint32_t *outL
     uint32_t slen = 0u;
     for (uint32_t ms = 0u; ms < setWaitMs(); ms += 10u) {
         IOSleep(10);
+        alive();
         uint32_t seq1 = 0u;
         opd2515_battery_get_soccp_seqs(nullptr, &seq1, &res, &slen, nullptr);
         if (seq1 != seq0) {
@@ -485,7 +510,7 @@ int sendSoccpSetSync(uint32_t prop, int32_t val, int32_t *outRes, uint32_t *outL
 __attribute__((noinline))
 bool fetchPdosFresh(uint32_t outPdos[kPpsMaxPdos], uint32_t *outCnt,
                     uint32_t *outVmax, uint32_t *outImax) {
-    if (gFc.soccpLock) IOLockLock(gFc.soccpLock);
+    if (!soccpTake()) return false;
     uint32_t seq0 = 0u;
     opd2515_battery_get_soccp_seqs(nullptr, nullptr, nullptr, nullptr, &seq0);
     if (opd2515_battery_req_pdo_ro() != 0) {
@@ -495,6 +520,7 @@ bool fetchPdosFresh(uint32_t outPdos[kPpsMaxPdos], uint32_t *outCnt,
     bool ok = false;
     for (int i = 0; i < 30; ++i) {
         IOSleep(10);
+        alive();
         uint32_t seq1 = 0u;
         opd2515_battery_get_soccp_seqs(nullptr, nullptr, nullptr, nullptr, &seq1);
         if (seq1 != seq0) {
@@ -623,7 +649,7 @@ void sc8547SvoocHwSetting(BbI2cBus &bus, bool isSlave) {
 }
 
 void pumpWatchdogWait() {
-    for (int i = 0; i < 6; ++i) IOSleep(200);
+    for (int i = 0; i < 6; ++i) { alive(); IOSleep(200); }
 }
 
 // A pump stops. A write can get lost: read back, three times at most. False: it may still run, and then only its watchdog, one second, stops it,
@@ -720,6 +746,7 @@ bool batTemp(const Opd2515BatteryTelemetry &t, int32_t *outTemp) {
 
 // Both ways into the battery at once is what nobody has planned for: the charger's input goes off, and a session ends if that is not confirmed.
 void holdBuck() {
+    if (revoked()) return;   // the session ends in its next round
     gFc.buckSuspended = true;
     gFc.buckHeldMs = nowMs();
     opd2515_battery_hold_input(1u);
@@ -767,6 +794,7 @@ void safeTeardownSession(const char *reason) {
     traceAppendLine("teardown: %s (mOn=%u sOn=%u sw=%u buck=%u)",
                     reason, gFc.masterCpOn ? 1u : 0u, gFc.slaveCpOn ? 1u : 0u,
                     gFc.wasSwitched ? 1u : 0u, gFc.buckSuspended ? 1u : 0u);
+    alive();
     const bool ran = gFc.masterCpOn || gFc.slaveCpOn || gFc.cpWorkNotified;   // the last: a pump may have started although its answer got lost
     bool stopped = false;
     {
@@ -812,8 +840,15 @@ void safeTeardownSession(const char *reason) {
     __atomic_store_n(&gFc.hwTouched, 0u, __ATOMIC_RELEASE);
 }
 
+// A pump begins to charge. Not any more once the charger was taken away from this thread, also when that happens at this very moment.
+__attribute__((noinline))
 bool pumpStart(BbI2cBus &bus, uint8_t devId, bool isSlave) {
-    return bus.writeReg8(kI2cAddrSc8547, kScRegChgCtrl, sc8547ChgCtrlVal(devId, isSlave, true)) == 0;
+    if (revoked()) return false;
+    const bool ok = bus.writeReg8(kI2cAddrSc8547, kScRegChgCtrl, sc8547ChgCtrlVal(devId, isSlave, true)) == 0;
+    if (!revoked()) return ok;
+    (void)pumpStop(bus, devId, isSlave);
+    traceAppendLine("%s pump: off again, the charger was taken back", isSlave ? "slave" : "master");
+    return false;
 }
 
 __attribute__((noinline))
@@ -936,6 +971,7 @@ void runSvoocSession(uint8_t initLevel) {
     const char *exitReason = "stopped";
 
     while (true) {
+        alive();
         const uint32_t arm = armedNow();
         if (arm == 0u) { exitReason = "user-off"; break; }
         uint8_t effTarget = (arm < sessionCap) ? static_cast<uint8_t>(arm) : sessionCap;
@@ -1262,6 +1298,7 @@ void ppsUpdateSlaveCp(uint32_t masterIbusMa) {
 
 __attribute__((noinline))
 bool directAsk(uint32_t mv, uint32_t ma) {
+    if (revoked()) return false;   // the charger's input may be on again
     return sendPpsReqSync(mv, ma);
 }
 
@@ -1351,6 +1388,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
     bool preReady = false, volts = false;
     for (int step = 0; step < 12 || volts; ++step) {
         IOSleep(150);
+        alive();
         if (armedNow() == 0u) break;
         const uint32_t mf = readCpStatusAndAdc(mb, gFc.masterAdc, true);
         if (mf != 0u) {
@@ -1404,6 +1442,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
 
     while (true) {
         IOSleep(200);
+        alive();
         const uint64_t tNow = nowMs();
         const uint32_t dtMs = (tNow > lastTickMs) ? static_cast<uint32_t>(tNow - lastTickMs) : 200u;
         lastTickMs = tNow;
@@ -1592,12 +1631,28 @@ void followPlug() {
     }
 }
 
+// The battery driver gives the charger its input back. When its loop hangs that is why the session has ended, its values got too old; and
+// nobody gives anything back. After ten seconds this thread does it, past that loop, and again every ten seconds, for nobody hears the answers.
+// Nobody reads VBUS either: two seconds in any case.
+__attribute__((noinline))
+void helpWithInput() {
+    if (!opd2515_guard::quietTooLong(gFc.asked, opd2515_battery_waits() != 0, 0u, nowMs())) return;
+    if (gFc.byHand++ == 0u) {
+        sm8845_usbcon_printf("[chg] THE BATTERY DRIVER HANGS: the charger's input comes back without it, nothing for the battery\r\n");
+        traceAppendLine("THE BATTERY DRIVER HANGS: input by hand");
+    }
+    opd2515_battery_by_hand(0);
+    IOSleep(2000);
+    if (opd2515_battery_waits() != 0) opd2515_battery_by_hand(1);
+}
+
 // After a session. Not longer than the plug stays in: what comes next is somebody else.
 __attribute__((noinline))
 void pauseAfterSession() {
     const int steps = (gFc.gate.overTempLocked || gFc.gate.underTempLocked) ? 150 : 30;
     for (int i = 0; i < steps && armedNow() != 0u && !plugChanged(); ++i) {
         IOSleep(100);
+        helpWithInput();
     }
 }
 
@@ -1688,7 +1743,9 @@ void routeAtStart() {
 void svoocWorker() {
     traceAppendLine("worker started");
     routeAtStart();
-    while (__atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE) != 0u) {
+    while (__atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE) != 0u && !revoked()) {
+        alive();
+        helpWithInput();
         const uint32_t arm = armedNow();
         if (arm == 0u) continue;              // switched off meanwhile: the loop ends
         followPlug();
@@ -1783,12 +1840,17 @@ void svoocWorker() {
     __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
     opd2515_battery_set_fastchg_info(0u, 0u, 0u);
     opd2515_battery_watch(0u, 0u);
+    for (int i = 0; i < 130 && opd2515_battery_waits() != 0; ++i) {
+        IOSleep(100);
+        helpWithInput();
+    }
     traceAppendLine("worker exited");
 }
 
-bool armedAgain() { return __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE) != 0u; }
+bool armedAgain() { return __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE) != 0u && !revoked(); }
 
 void svoocWorkerEntry(void *, wait_result_t) {
+    gFc.worker = current_thread();
     do {
         svoocWorker();
         __atomic_store_n(&gFc.workerRunning, 0u, __ATOMIC_RELEASE);
@@ -1809,8 +1871,8 @@ void setArmedLevel(uint32_t level) {
     gFc.sampleRest = {};
     gFc.pdProbedThisPlug = false;
     gFc.ppsHandoff = {};
-    traceAppendLine("armedLevel=%u", level);
-    if (level > 0u && __atomic_exchange_n(&gFc.workerRunning, 1u, __ATOMIC_ACQ_REL) == 0u) {
+    traceAppendLine("armedLevel=%u%s", level, revoked() ? ", nothing until a restart: the thread was found hanging" : "");
+    if (level > 0u && !revoked() && __atomic_exchange_n(&gFc.workerRunning, 1u, __ATOMIC_ACQ_REL) == 0u) {
         thread_t th = THREAD_NULL;
         if (kernel_thread_start(svoocWorkerEntry, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL) {
             thread_deallocate(th);
@@ -1947,9 +2009,11 @@ void buildDiagBuf() {
                gFc.masterCpOn ? 1u : 0u, gFc.masterAdc.vbusMv, gFc.masterAdc.ibusMa,
                gFc.slaveCpOn ? 1u : 0u, gFc.slaveAdc.ibusMa,
                gFc.noHsStreak, gFc.ppsFailStreak);
+    diagAppend(&pos, "thread: runs=%u revoked=%u silent<=%ums byHand=%u\n", __atomic_load_n(&gFc.workerRunning, __ATOMIC_ACQUIRE), revoked() ? 1u : 0u, gFc.quiet.most, gFc.byHand);
     diagAppend(&pos, "curve: row=%u | level: want=%u told=%u adj=%u fail=%u\n",
                gFc.curve.idx,
                gFc.fsm.targetCurrLevel, gFc.fsm.sentCurrLevel, gFc.fsm.adjustState, gFc.fsm.adjustFailCnt);
+    if (workerHangs()) return;   // the firmware and the pumps cannot be asked: the thread may hold both
 
     struct PropSpec { uint32_t id; const char *name; };
     static constexpr PropSpec kProps[] = {
@@ -2262,6 +2326,16 @@ extern "C" void opd2515_fastchg_note_vbus(int online) {
     if (online != 0 || !was) return;
     traceAppendLine("VBUS gone: unplugged");
     (void)__atomic_add_fetch(&gFc.unplugs, 1u, __ATOMIC_ACQ_REL);
+}
+
+// Longest honest silence with the input off: about 5 s, when this thread waits for its turn to ask the firmware while somebody reads
+// kern.opd2515_fastchg_diag (19 questions, 0.25 s each when the firmware does not answer, and the profiles, 0.3 s). Otherwise well below one.
+extern "C" int opd2515_fastchg_hung(int held) {
+    if (!opd2515_guard::quietTooLong(gFc.quiet, held != 0, __atomic_load_n(&gFc.beat, __ATOMIC_ACQUIRE), nowMs())) return 0;
+    __atomic_store_n(&gFc.revoked, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
+    traceAppendLine("THE CHARGING THREAD HANGS: the charger is taken back, nothing begins any more until a restart");
+    return 1;
 }
 
 extern "C" void opd2515_fastchg_init(void) {

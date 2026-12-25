@@ -241,7 +241,7 @@ class Opd2515Battery : public IOPMPowerSource {
     volatile uint32_t fcVbusMv = 0, fcIbusMa = 0;
     opd2515_aux::ChargeLimitState chgLimit = {};
     opd2515_guard::Guard guard = {};               // work loop only
-    volatile uint32_t inputHeld = 0, guardReq = 0;
+    volatile uint32_t inputHeld = 0, guardReq = 0, byHand = 0;
     uint64_t guardSaw[2] = {};                     // the newest temperature and current it has seen
     uint32_t oddSets = 0;
 #else
@@ -251,7 +251,7 @@ struct Opd2515Battery : BatteryPollFixture {
     volatile uint32_t scanReq = 0;
     volatile uint32_t chgSuspActive = 0, fcActive = 0;   // both change how often the battery is read
     volatile uint32_t fcWatch = 0;    // the charging thread wants fresh values: a wall charger is there
-    volatile uint32_t hotWatch = 0;   // the battery is near the temperature at which the tablet goes off, or the socket is hot
+    volatile uint32_t hotWatch = 0;   // the battery is near the temperature at which the tablet goes off, the socket is hot, or a session runs
     bool waitVbus = false;            // the charger was told to go back to 5 V (guardSend)
     volatile uint32_t pumpsOn = 0;    // the charge pumps run, the thermistor reads less
     opd2515_guard::Supply supply = { 0u, -1 };
@@ -388,6 +388,10 @@ struct Opd2515Battery : BatteryPollFixture {
     __attribute__((noinline))
     void guardCharger() {
         using namespace opd2515_guard;
+        if (__atomic_exchange_n(&byHand, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            guardAnew(guard);
+            sm8845_usbcon_printf("\r\n[bat] this loop is back: everything is set anew\r\n");
+        }
         Opd2515BatteryTelemetry t = {};
         getTelemetry(&t);
         Look l = {};
@@ -399,6 +403,10 @@ struct Opd2515Battery : BatteryPollFixture {
         l.pd = watch == kOpdWatchPd;
         l.screenOn = opd2515_buttons_is_screen_off() == 0;
         l.session = __atomic_load_n(&inputHeld, __ATOMIC_ACQUIRE) != 0u;
+        if (opd2515_fastchg_hung(l.session ? 1 : 0) != 0) {
+            takeBack();
+            l.session = false;
+        }
         l.userOff = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u;
         l.atLimit = chgLimit.paused;
         if (!l.plug && guard.plug) __atomic_store_n(&fcWatch, 0u, __ATOMIC_RELEASE);   // the next plug need not be a wall charger
@@ -412,7 +420,7 @@ struct Opd2515Battery : BatteryPollFixture {
         l.s = t.watch;
         const uint32_t ev = guardSend(l);
         int32_t hotC = 0;
-        const uint32_t near = (hotKnown(l.s, &hotC) && hotC >= kHotNearCentiC) || opd2515_plug::nearHot(plug) ? 1u : 0u;
+        const uint32_t near = (hotKnown(l.s, &hotC) && hotC >= kHotNearCentiC) || opd2515_plug::nearHot(plug) || l.session ? 1u : 0u;   // in a session the thread is watched
         if (near > hotWatch && refreshTimer) refreshTimer->setTimeoutMS(kFastRefreshMs);
         hotWatch = near;
         if (ev & kEvPowerOff) opd2515_thermal_battery_off(hotC);
@@ -428,8 +436,22 @@ struct Opd2515Battery : BatteryPollFixture {
         }
     }
 
+    // The charging thread hangs with the charger's input off. Its pumps have stopped by themselves, a second after nobody looked at them any
+    // more (their own watchdog). What it has left behind is put in order as after a kernel that died: guardSend.
+    __attribute__((noinline))
+    void takeBack() {
+        __atomic_store_n(&inputHeld, 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&pumpsOn, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&fcActive, 0u, __ATOMIC_RELEASE);
+        opd2515_guard::supplyGone(supply);
+        guard.back = {};
+        guard.back.due = true;
+        sm8845_usbcon_printf("\r\n[bat] THE CHARGING THREAD HANGS: the charger's input is taken back, no fast charging until a restart\r\n");
+        IOLog("opd2515 battery: the charging thread hangs, no fast charging until a restart\n");
+    }
+
     // The decisions of one round and what the firmware is told of them: guardRound. The input comes back at the first plug since the channel has
-    // come up.
+    // come up, or after takeBack.
     __attribute__((noinline))
     uint32_t guardSend(opd2515_guard::Look &l) {
         using namespace opd2515_guard;
@@ -1410,6 +1432,23 @@ public:
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
     }
 
+    bool waits() const { return __atomic_load_n(&guardReq, __ATOMIC_ACQUIRE) != 0u; }
+
+    // From the charging thread. The channel takes messages from anybody; whether they arrive nobody sees, the answers come to this loop.
+    void doByHand(int step) {
+        if (!chan || !isChannelUp()) return;
+        const auto send = [this](uint32_t prop, int32_t val) { sendSetting(prop, val); };
+        __atomic_store_n(&byHand, 1u, __ATOMIC_RELEASE);
+        if (step == 0) {
+            opd2515_guard::sayPumpsOver(send);
+        } else {
+            const uint64_t w = __atomic_load_n(&plugWord, __ATOMIC_ACQUIRE);
+            opd2515_guard::inputByHand(((w >> 40) & 1u) != 0u || __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u, send);
+        }
+        __atomic_store_n(&byHand, 1u, __ATOMIC_RELEASE);   // the loop may have come back in between: once more after these
+        requestGuard();
+    }
+
     void holdInput(uint32_t on) {
         if (__atomic_exchange_n(&inputHeld, on, __ATOMIC_ACQ_REL) != on) requestGuard();
     }
@@ -1745,6 +1784,10 @@ extern "C" void opd2515_battery_set_pumps(uint32_t on) {
 
 extern "C" void opd2515_battery_hold_input(uint32_t on) {
     if (gBattery) gBattery->holdInput(on != 0u ? 1u : 0u);
+}
+extern "C" int opd2515_battery_waits(void) { return gBattery && gBattery->waits() ? 1 : 0; }
+extern "C" void opd2515_battery_by_hand(int step) {
+    if (gBattery) gBattery->doByHand(step);
 }
 extern "C" int opd2515_battery_input_is_off(void) { return gBattery && gBattery->inputIsOff() ? 1 : 0; }
 extern "C" void opd2515_battery_set_icl(int32_t ua, uint32_t when) {
