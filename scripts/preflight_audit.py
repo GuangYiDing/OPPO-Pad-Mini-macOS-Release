@@ -87,6 +87,7 @@ IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 IRIS_MEDIA_HOST_TEST_CPP = ROOT / "tests/iris_media_host_test.cpp"
 BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
 BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
+SLEEP_VOTES_HOST_TEST_CPP = ROOT / "tests/sleep_votes_host_test.cpp"
 PMIC_IRQ_HOST_TEST_CPP = ROOT / "tests/pmic_irq_host_test.cpp"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
@@ -714,6 +715,7 @@ def gate_c_host_unit_test(
         ("unlock_host_test", UNLOCK_HOST_TEST_CPP),
         ("buttons_host_test", BUTTONS_HOST_TEST_CPP),
         ("battery_host_test", BATTERY_HOST_TEST_CPP),
+        ("sleep_votes_host_test", SLEEP_VOTES_HOST_TEST_CPP),
         ("pmic_irq_host_test", PMIC_IRQ_HOST_TEST_CPP),
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
         ("awdl_host_test", AWDL_HOST_TEST_CPP),

@@ -67,6 +67,7 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 }
 
 #include "Opd2515RprocProto.h"
+#include "Opd2515SleepVotes.h"
 
 static int rpmhDirectTcs1(const uint32_t *addrs, const uint32_t *vals, unsigned count, const char *tag);
 
@@ -430,6 +431,22 @@ void rscIrqHandler(void *) {
     wakeWorker(kEvRsc);
 }
 
+// ---- What this processor asked the power controller for last (Opd2515SleepVotes.h) ----
+// A finished request leaves its address and value in the command registers, so the votes of the boot firmware that are still in force can be
+// read once, before the first request of ours. The wake set of a sleep puts back exactly these values (idea:
+// yzddmr6/onepluspad-2pro-macos, "withdraw boot-chain and unused HLOS BCMs in the sleep set"). Written under gRpmhLock.
+opd2515_votes::Memory gVotes;
+void noteBootVotes() {
+    const QcomRscLayout &l = gRscLayout;
+    for (uint32_t t = 0u; t < opd2515_votes::kActiveSets; ++t) {
+        for (uint32_t c = 0u; c < opd2515_votes::kPerSet; ++c) {
+            const uint32_t at = kRscTcsOff + l.tcs_stride * t + l.cmd_stride * c;
+            gVotes.note(mmioRd32(gRscW.va, at + l.cmd_addr), mmioRd32(gRscW.va, at + l.cmd_data));
+        }
+    }
+    gVotes.boot = gVotes.count;
+}
+
 bool ensureMapped() {
     if (gMapped) return true;
     if (!gSmemW.open(kSmemPhys, kSmemSize) ||
@@ -442,6 +459,7 @@ bool ensureMapped() {
     }
     gSmem = { gSmemW.va, static_cast<uint32_t>(kSmemSize) };
     gRscLayout = qcom_rsc_layout(mmioRd32(gRscW.va, 0));
+    noteBootVotes();
     gMapped = true;
     return true;
 }
@@ -3930,6 +3948,7 @@ static int rpmhDirectTcs1Locked(const uint32_t *addrs, const uint32_t *vals, uns
     QcomRpmhWrite writes[24];
     const unsigned n = qcom_rpmh_active_request(&gRscLayout, kTcs, addrs, vals, count, writes, 24);
     if (!n) return -22;
+    for (unsigned i = 0; i < count; ++i) gVotes.note(addrs[i], vals[i]);
     for (unsigned i = 0; i < n; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
     bool done = false;
     for (unsigned i = 0; i < 100u; ++i) {
@@ -4129,6 +4148,7 @@ extern "C" int opd2515_rpmh_bcm_vote(const char *name, uint32_t cmd, int quiet) 
     QcomRpmhWrite writes[24];
     const unsigned n = qcom_rpmh_active_request(&gRscLayout, kTcs, &addr, &cmd, 1u, writes, 24);
     if (!n) { IOLockUnlock(gRpmhLock); return -22; }
+    gVotes.note(addr, cmd);
     for (unsigned i = 0; i < n; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
     bool done = false;
     for (unsigned i = 0; i < 100u; ++i) {
@@ -4177,6 +4197,7 @@ extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uin
     QcomRpmhWrite writes[24];
     const unsigned n = qcom_rpmh_active_request(&gRscLayout, kTcs, &addr, &idx, 1u, writes, 24);
     if (!n) { IOLockUnlock(gRpmhLock); return -22; }
+    gVotes.note(addr, idx);
     for (unsigned i = 0; i < n; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
     bool done = false;
     for (unsigned i = 0; i < 100u; ++i) {
@@ -4192,6 +4213,99 @@ extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uin
     __atomic_fetch_and(&gRscDone, ~bit, __ATOMIC_ACQ_REL);
     IOLockUnlock(gRpmhLock);
     return done ? 0 : -60;
+}
+
+// ---- Sleep and wake votes (Opd2515Sleep.cpp; tables and register order in Opd2515SleepVotes.h) ----
+// The sets are written with every other core off and interrupts masked, and taken out again right after the wake.
+struct RscIo {
+    uint32_t rd(uint32_t at) { return mmioRd32(gRscW.va, kRscTcsOff + at); }
+    void wr(uint32_t at, uint32_t v) { mmioWr32(gRscW.va, kRscTcsOff + at, v); }
+};
+static opd2515_votes::Table gSleepVotes;
+static uint8_t gSleepVoteSeen[opd2515_votes::Table::kCap];   // after the last sleep: command status of the sleep set (low half) and the wake set
+
+extern "C" int opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint32_t sleep, uint32_t wake) {
+    uint32_t base = 0u;
+    if (!name || !gRpmhLock) return -22;
+    if (opd2515_cmddb_lookup(name, &base) != 0 || !base) return -2;
+    IOLockLock(gRpmhLock);
+    const int rc = gSleepVotes.add(base + off, sleep, wake);
+    IOLockUnlock(gRpmhLock);
+    return rc;
+}
+
+// The i-th remembered vote; returns how many there are, *boot = how many the boot firmware left.
+extern "C" uint32_t opd2515_rpmh_last_vote(uint32_t i, uint32_t *addr, uint32_t *val, uint32_t *boot) {
+    if (i < gVotes.count) { *addr = gVotes.v[i].addr; *val = gVotes.v[i].val; }
+    if (boot) *boot = gVotes.boot;
+    return gVotes.count;
+}
+
+extern "C" uint32_t opd2515_rpmh_sleep_votes_wake_as_before(void) {
+    if (!gRpmhLock) return 0u;
+    IOLockLock(gRpmhLock);
+    const uint32_t known = gSleepVotes.wakeAsBefore(gVotes);
+    IOLockUnlock(gRpmhLock);
+    return known;
+}
+
+extern "C" void opd2515_rpmh_sleep_votes_clear(void) {
+    if (!gRpmhLock) return;
+    IOLockLock(gRpmhLock);
+    gSleepVotes.count = 0u;
+    IOLockUnlock(gRpmhLock);
+}
+
+extern "C" uint32_t opd2515_rpmh_sleep_vote_seen(uint32_t i) { return i < opd2515_votes::Table::kCap ? gSleepVoteSeen[i] : 0u; }
+
+extern "C" uint32_t opd2515_rpmh_sleep_vote_get(uint32_t i, uint32_t *addr, uint32_t *sleep, uint32_t *wake) {
+    if (i < gSleepVotes.count) { *addr = gSleepVotes.v[i].addr; *sleep = gSleepVotes.v[i].sleep; *wake = gSleepVotes.v[i].wake; }
+    return gSleepVotes.count;
+}
+
+// Boot core, interrupts masked, other cores off: no locks, no prints. Returns the number of votes written, negative when refused.
+extern "C" int opd2515_rpmh_sleep_votes_write(void) {
+    RscIo io;
+    return gRscW.va ? opd2515_votes::setsWrite(io, gRscLayout, gSleepVotes) : 0;
+}
+
+extern "C" void opd2515_rpmh_sleep_votes_drop(void) {
+    using namespace opd2515_votes;
+    if (!gRscW.va) return;
+    RscIo io;
+    const QcomRscLayout &l = gRscLayout;
+    for (uint32_t i = 0u; i < gSleepVotes.count && l.cmd_data == 0x3cu; ++i) {   // RSC_DRV_CMD_STATUS, 0x40 in layout 3
+        const uint32_t at = l.cmd_stride * (i % kPerSet) + 0x40u;
+        const uint32_t s = io.rd(at + l.tcs_stride * (kSleepSet + i / kPerSet)), w = io.rd(at + l.tcs_stride * (kWakeSet + i / kPerSet));
+        const auto squeeze = [](uint32_t v) { return (v & 1u) | ((v >> 7) & 2u) | ((v >> 14) & 4u); };   // issued (0), sent (8), completed (16)
+        gSleepVoteSeen[i] = static_cast<uint8_t>(squeeze(s) | (squeeze(w) << 4));
+    }
+    setsOff(io, l);
+}
+
+// Tells the power controller when this processor wakes next (counter ticks, ~0 = not planned), as rpmh_rsc_write_next_wakeup() does:
+// it goes to its deepest states only when it knows that there is time. The boot core calls this right before the last WFI/PSCI call.
+extern "C" void opd2515_rpmh_next_wake(uint64_t ticks) {
+    if (!gRscW.va) return;
+    mmioWr32(gRscW.va, 0x40u, static_cast<uint32_t>(ticks));                                         // RSC_DRV_CTL_TCS_DATA_LO
+    mmioWr32(gRscW.va, 0x38u, (static_cast<uint32_t>(ticks >> 32) & 0xffffffu) | 0x80000000u);       // _HI, bit 31 = valid
+}
+extern "C" uint64_t opd2515_rpmh_next_wake_get(void) {
+    return gRscW.va ? (static_cast<uint64_t>(mmioRd32(gRscW.va, 0x38u)) << 32) | mmioRd32(gRscW.va, 0x40u) : 0u;
+}
+
+// The first words of a shared memory item kept by a remote processor (its own sleep counters).
+extern "C" int opd2515_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t count) {
+    QcomSmemPartition part = {};
+    uint32_t off = 0u, size = 0u;
+    if (!words || !ensureMapped()) return -22;
+    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, remote, &part) != QcomSmemOk ||
+        qcom_smem_find(&gSmem, &part, item, &off, &size) != QcomSmemOk) {
+        if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part) != QcomSmemOk) return -2;
+        if (qcom_smem_find(&gSmem, &part, item, &off, &size) != QcomSmemOk) return -3;
+    }
+    for (uint32_t i = 0u; i < count; ++i) words[i] = i * 4u + 4u <= size ? qcom_smem_read32(&gSmem, off + i * 4u) : 0u;
+    return static_cast<int>(size);
 }
 
 extern "C" uint32_t opd2515_wpss_generation(void) {
