@@ -213,6 +213,11 @@ template <class Again> static inline uint32_t lookHard(Plug &p, Look &l, Again a
     return ev;
 }
 
+// The adapter's own plug, as it tells it over UFCS (-50 = it does not know). Three answers in a row.
+static inline bool adapterHot(uint8_t &n, int32_t plugC, int32_t ibatMa) {
+    return count(n, plugC > -50 && plugC >= (ibatMa > kHighMa ? kHigh.hotC : kLow.hotC));
+}
+
 } // namespace opd2515_plug
 }
 

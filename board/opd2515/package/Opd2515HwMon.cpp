@@ -519,6 +519,7 @@ static void sampleFastChg(void *, Opd2515SubsysEntryV1 *e) {
     const char *label = (active == 1u) ? "SuperVOOC 活跃"
                       : (active == 2u) ? "PD 快充 活跃"
                       : (active == 3u) ? "PD-PPS 活跃"
+                      : (active == 4u) ? "UFCS 活跃"
                       : (armed ? "待命" : "OFF");
     snprintf(e->summary, sizeof(e->summary), "%s · armed=%u.%uA · %d.%dW",
              label, armed / 10u, armed % 10u, mw / 1000, (mw % 1000) / 100);

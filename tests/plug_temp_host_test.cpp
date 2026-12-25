@@ -427,7 +427,11 @@ void testOneContactForGood() {
     }
 }
 
-void testInput() {
+void testAdapterAndInput() {
+    uint8_t n = 0u;
+    assert(!adapterHot(n, 57, 3000) && !adapterHot(n, 57, 3000) && adapterHot(n, 57, 3000));
+    n = 0u;
+    for (int i = 0; i < 9; ++i) assert(!adapterHot(n, -50, 3000) && !adapterHot(n, 68, 8000) && !adapterHot(n, 56, 3000));
     // The input current: a hot socket leaves 1 A of whatever was agreed, also where nothing was; less stays less.
     Plug h = {};
     assert(hotIcl(h, -1) == -1 && hotIcl(h, 3000000) == 3000000 && hotIcl(h, 0) == 0);
@@ -463,7 +467,7 @@ int main() {
     testUnread();
     testRunaway();
     testOneContactForGood();
-    testInput();
+    testAdapterAndInput();
     printf("plug_temp_host_test: ALL PASSED\n");
     return 0;
 }

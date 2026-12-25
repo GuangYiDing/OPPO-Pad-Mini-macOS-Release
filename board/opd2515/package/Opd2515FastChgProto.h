@@ -120,6 +120,7 @@ enum FastChgMode : uint8_t {
     kFcModeSvooc   = 1,
     kFcModeFixedPd = 2,
     kFcModePps     = 3,
+    kFcModeUfcs    = 4,
 };
 
 static inline void putLe32(uint8_t *p, uint32_t v) {
@@ -965,6 +966,10 @@ constexpr uint32_t kFastMaxSocPct            = 97u;
 constexpr int32_t  kFastCaseFromCentiC       = 4300;
 static inline uint32_t chargeMaxSoc(bool fast) { return fast ? kFastMaxSocPct : kSafeMaxSocPct; }
 constexpr uint8_t  kMaxNoHandshakeRetries    = 3u;
+// UFCS once SuperVOOC has shown that it does not work with this adapter and cable: the adapter has called the cable bad so often, or
+// has not answered. (The stock system asks for UFCS first; an OPPO adapter then only gives 3 A to a stranger, SuperVOOC gives 6 A.)
+constexpr uint32_t kUfcsAfterBadCable        = 1u;   // like the stock system, which then drops SuperVOOC until the plug is pulled
+constexpr uint32_t kUfcsMaxFails             = 2u;
 
 // When a fast session ends badly the adapter takes VBUS away for a moment and begins anew. The stock driver (state_keep.c and
 // vooc_disconnect_detection.c in OPPO's published source, both switched on in this tablet's device tree) looks at the plug's own contact then:
@@ -1158,9 +1163,11 @@ static constexpr SvoocCurveBand kSvoocCurves[kSvoocBands] = {
     { 4400, 43u, 45u, { 0u, 0u, 0u, 2u,  2u,  2u }, 4140u, 4130u },
 };
 
-// ---- Adapters of other makers over PPS ----
-// The same rules with "pps_charge_third_strategy" (live.dts:38750-38815): the voltages end 60 mV lower. When the last row's voltage is passed,
-// too, the curve is over (oplus_strategy_pps_ufcs_curve_v2.c:781-812).
+// ---- Adapters of other makers over UFCS and PPS ----
+// The same rules with "ufcs_charge_third_strategy" (live.dts:38515-38580) and "pps_charge_third_strategy" (38750-38815): never more than 4 A
+// over UFCS, and the voltages end 60 mV lower. When the last row's voltage is passed, too, the curve is over
+// (oplus_strategy_pps_ufcs_curve_v2.c:781-812). Below 12 C UFCS ends at 4080 mV ("oplus,ufcs_full_cool_sw_vbat_third"), otherwise at 4500
+// ("..._normal_hw_vbat_third"). An OPPO adapter would have to prove itself for more; this driver does not ask it to.
 static constexpr SvoocCurveRow kThirdRows[] = {
     { 4150u, 29u, 0u }, { 4150u, 25u, 0u }, { 4150u, 20u, 0u }, { 4480u, 17u, 0u }, { 4480u, 15u, 0u }, { 4490u, 10u, 0u },   // cool
     { 4150u, 37u, 0u }, { 4150u, 35u, 0u }, { 4150u, 30u, 0u }, { 4230u, 29u, 0u }, { 4230u, 25u, 0u }, { 4230u, 20u, 0u },   // little cool
@@ -1171,6 +1178,14 @@ static constexpr SvoocCurveRow kThirdRows[] = {
     { 4460u, 25u, 0u }, { 4460u, 20u, 0u }, { 4460u, 15u, 0u }, { 4470u, 10u, 0u },
     { 4120u, 20u, 0u }, { 4120u, 15u, 0u }, { 4130u, 10u, 0u },                                                                 // warm
 };
+static constexpr SvoocCurveBand kUfcsCurves[kSvoocBands] = {
+    {  500,  0u,  5u, { 0u, 0u, 1u, 4u, 4u, 5u }, 4150u, 4080u },
+    { 1200,  6u, 14u, { 0u, 0u, 0u, 4u, 5u, 7u }, 4520u, 4500u },
+    { 1600, 15u, 24u, { 2u, 2u, 2u, 4u, 6u, 7u }, 4520u, 4500u },
+    { 2100, 15u, 24u, { 2u, 2u, 2u, 4u, 4u, 7u }, 4520u, 4500u },
+    { 3500, 25u, 34u, { 2u, 2u, 2u, 3u, 4u, 6u }, 4520u, 4500u },
+    { 4400, 35u, 37u, { 0u, 0u, 0u, 2u, 2u, 2u }, 4140u, 4130u },
+};
 static constexpr SvoocCurveBand kPpsCurves[kSvoocBands] = {
     {  500,  0u,  5u, { 0u, 0u, 1u, 4u, 4u, 5u }, 4520u, 4500u },
     { 1200,  6u, 14u, { 0u, 0u, 0u, 4u, 5u, 7u }, 4520u, 4500u },
@@ -1179,8 +1194,8 @@ static constexpr SvoocCurveBand kPpsCurves[kSvoocBands] = {
     { 3500, 25u, 34u, { 0u, 0u, 0u, 3u, 4u, 6u }, 4520u, 4500u },
     { 4400, 35u, 37u, { 0u, 0u, 0u, 2u, 2u, 2u }, 4140u, 4130u },
 };
-enum CurveKind : uint8_t { kCurveOwn = 0, kCurvePps };
-// Last step of "oplus,pps_charge_strategy_soc": above it no session begins.
+enum CurveKind : uint8_t { kCurveOwn = 0, kCurveUfcs, kCurvePps };
+// "oplus_spec,ufcs_high_soc_third", last step of "oplus,pps_charge_strategy_soc": above it no session begins.
 constexpr uint32_t kDirectMaxStartSoc = 85u;
 static inline bool directMayStart(uint32_t socPct, bool fast) { return socPct <= (fast ? kFastMaxSocPct : kDirectMaxStartSoc); }
 
@@ -1201,7 +1216,7 @@ struct SvoocCurveState {
 
 static inline bool curveOwnRows(const SvoocCurveState &st) { return st.kind == kCurveOwn; }
 static inline const SvoocCurveBand &curveEnd(const SvoocCurveState &st) {
-    return (st.kind == kCurvePps ? kPpsCurves : kSvoocCurves)[st.band];
+    return (st.kind == kCurveUfcs ? kUfcsCurves : st.kind == kCurvePps ? kPpsCurves : kSvoocCurves)[st.band];
 }
 static inline const SvoocCurveBand &curveBand(const SvoocCurveState &st) { return curveOwnRows(st) ? kSvoocCurves[st.band] : curveEnd(st); }
 static inline const SvoocCurveRow &curveRow(const SvoocCurveState &st) { return (curveOwnRows(st) ? kSvoocRows : kThirdRows)[st.row]; }
@@ -1215,7 +1230,7 @@ static inline uint8_t svoocTempBand(int32_t batCentiC) {
 static inline uint8_t svoocCurveLevel(const SvoocCurveState &st) { return curveRow(st).ibusLevel; }
 
 // Above 44 C the stock system begins, and goes on into that band, only with an empty battery: "oplus_spec,vooc_warm_vol_thr" and "..._soc_thr"
-// (live.dts:24414-24415), the same for PPS (38692-38693).
+// (live.dts:24414-24415), "oplus,ufcs_warm_allow_vol/_soc" (38456-38457), the same for PPS (38692-38693).
 constexpr uint32_t kWarmStartMv = 4000u, kWarmStartSoc = 55u;
 
 // Highest level (100 mA) that a session may begin with, 0 = no fast charging now.
@@ -1290,7 +1305,7 @@ static inline uint8_t svoocCurveFollow(SvoocCurveState &st, uint32_t socPct, int
 }
 
 // ---- Little current at a high voltage: full ----
-// "strategy_temp_range_t1..t5" of this tablet's device tree (live.dts:24431-24443, the same for PPS at 38488-38513): so little into the
+// "strategy_temp_range_t1..t5" of this tablet's device tree (live.dts:24431-24443, the same for UFCS and PPS at 38488-38513): so little into the
 // battery at so much voltage, seven looks in a row, one a second (oplus_strategy_low_curr_full.c:584-600). Without it the pumps go on pressing
 // at 4.5 V until the voltage alone says stop.
 struct LowCurrFull { int16_t fromCentiC; uint16_t maMv[5][2]; };
@@ -1585,16 +1600,20 @@ static inline void ppsRegStep(uint32_t curReqMv, uint32_t totalIbusMa, uint32_t 
     if (outNewReqMa) *outNewReqMa = nextMa;
 }
 
-// ---- Too much current with an adapter that is told voltage and current (PPS) ----
+// ---- Too much current with an adapter that is told voltage and current (PPS, UFCS) ----
 // The regulator above takes an answer for granted. An adapter that does not follow keeps its current, and the battery may take more than the
-// stock driver allows: "oplus,pps_ibat_over_third" 11400 mA of this tablet's device tree, looked at once a second, eight times in a
-// row (oplus_chg_ufcs.c:4521, 4547-4560). A battery that is emptied by 3 A while it should charge: the same (4565).
+// stock driver allows: "oplus,ufcs_ibat_over_third" 9400 mA and "oplus,pps_ibat_over_third" 11400 mA of this tablet's device tree, looked at
+// once a second, eight times in a row (oplus_chg_ufcs.c:4521, 4547-4560). A battery that is emptied by 3 A while it should charge: the same
+// (4565).
+constexpr int32_t  kUfcsMaxIbatMa      = 9400;
 constexpr int32_t  kPpsMaxIbatMa       = 11400;
 constexpr uint32_t kDirectOverMs       = 8000u;
 constexpr uint32_t kDirectOverMarginMa = 500u;
 
 struct DirectOver { uint32_t busMs, battMs; };
 enum DirectOverWhat : uint8_t { kOverNone = 0, kOverBus, kOverBattery };
+
+static inline int32_t directMaxIbatMa(bool ufcs) { return ufcs ? kUfcsMaxIbatMa : kPpsMaxIbatMa; }
 
 static inline DirectOverWhat directOverStep(DirectOver &o, uint32_t ibusMa, uint32_t targetMa, int32_t ibatMa, int32_t maxIbatMa, uint32_t dtMs) {
     if (dtMs > 1000u) dtMs = 1000u;       // one look counts for a second at most

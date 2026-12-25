@@ -26,6 +26,7 @@
 
 #include "Opd2515PowerProto.h"
 #include "Opd2515FastChgProto.h"
+#include "Opd2515UfcsProto.h"
 #include "Opd2515DpProto.h"
 #include "Opd2515ChargeGuard.h"
 
@@ -397,6 +398,7 @@ struct FastChgState {
     volatile uint32_t busUser = kBusFree;
     DirectOver over = {};
     uint8_t plugCapWas = opd2515_plug::kCapFull;
+    uint8_t adapterHot = 0u;
     uint32_t lowFullMs = 0u;
     bool ucpOn = false;
     uint8_t masterId = kScId8547D;
@@ -410,6 +412,9 @@ struct FastChgState {
     bool pdProbedThisPlug = false;
     uint8_t noHsStreak = 0u;
     uint8_t ppsFailStreak = 0u;
+    uint32_t ufcsFails = 0u;               // since the plug was put in, worker only
+    uint64_t ufcsNotBeforeMs = 0ULL;
+    volatile uint32_t badCable = 0u;       // how often the adapter has called the cable bad since then
     // Since the plug was put in. Written by the worker, taken back when the plug is pulled (opd2515_fastchg_note_vbus).
     SvoocKeep keep = {};                   // battery driver's work loop only
     volatile uint32_t returns = 0u;        // keep.returns for the worker
@@ -418,6 +423,7 @@ struct FastChgState {
     volatile uint32_t full = 0u;           // charged as far as fast charging goes
     volatile uint32_t txFails = 0u, garbled = 0u, maxGapMs = 0u, maxAnswerUs = 0u;
     volatile int32_t contact = -1;
+    volatile uint32_t ufcsAsk = 0u;        // "s6 chg ufcs": the worker asks the adapter once
     volatile uint64_t settleUntilMs = 0ULL;
     uint8_t capHold = 61u;                 // svoocHoldThermalCap
     uint32_t ppsReqMv = 0u;
@@ -453,6 +459,7 @@ struct FastChgState {
     uint8_t statBuf[10];
     bool statRead;                               // the last look at a pump has filled it
     uint32_t pdoBuf[kPpsMaxPdos];
+    uint8_t ufcsBuf[opd2515_ufcs::kMaxMsg];
     char traceBuf[kTraceCap];
     uint32_t traceLen = 0u;
     char traceOut[kTraceCap];
@@ -1011,7 +1018,7 @@ uint8_t caseCap(uint8_t cgcl, uint8_t press, int32_t batCentiC) {
     return (cgcl < p) ? cgcl : p;
 }
 
-CurveKind curveKind(uint32_t mode) { return mode == kFcModePps ? kCurvePps : kCurveOwn; }
+CurveKind curveKind(uint32_t mode) { return mode == kFcModeUfcs ? kCurveUfcs : mode == kFcModePps ? kCurvePps : kCurveOwn; }
 
 // The charging curve's level for now (100 mA), 0 = full.
 __attribute__((noinline))
@@ -1035,9 +1042,10 @@ bool lowCurrentNow(const Opd2515BatteryTelemetry &t, int32_t batCentiC, uint32_t
 
 // The USB socket's temperature: the most current it allows (100 mA), 0 = not through the pumps and not above 5 V.
 __attribute__((noinline))
-uint8_t plugCap() {
+uint8_t plugCap(bool *fine = nullptr) {
     Opd2515PlugState p = {};
     opd2515_battery_get_plug(&p);
+    if (fine) *fine = p.fine != 0u;
     if (p.cap != gFc.plugCapWas) {
         traceAppendLine("USB PLUG %u->%u00mA (%d/%d C/10, read %u, inside %d)", gFc.plugCapWas, p.cap, p.deciC[0], p.deciC[1], p.ok, p.innerDeciC);
         gFc.plugCapWas = p.cap;
@@ -1221,7 +1229,10 @@ void runSvoocSession(uint8_t initLevel) {
                         traceAppendLine("FSM abort rx=%02x c=%02x loc=%04x far=%04x",
                                         rx, step.cmdHandled, gFc.fsm.codeIdLocal, gFc.fsm.codeIdFar);
                         exitReason = (step.cmdHandled == 0x09u) ? "usb-bad" : step.garbled ? "garbled" : "fsm-abort";
-                        if (step.cmdHandled == 0x09u) __atomic_store_n(&gFc.usbBad, 1u, __ATOMIC_RELEASE);
+                        if (step.cmdHandled == 0x09u) {
+                            __atomic_store_n(&gFc.usbBad, 1u, __ATOMIC_RELEASE);
+                            __atomic_add_fetch(&gFc.badCable, 1u, __ATOMIC_ACQ_REL);
+                        }
                         break;
                     }
                     const bool shiftedRx = ((rx >> 5) != 4u && (rx >> 5) != 5u && (rx >> 5) != 3u);
@@ -1437,14 +1448,205 @@ void runSvoocSession(uint8_t initLevel) {
     safeTeardownSession(exitReason);
 }
 
+// ---- UFCS ----
+// Like the stock driver (oplus_hal_sc8547d.c, ufcs_policy_engine.c): the pump's line driver sends, checks and acknowledges.
+struct UfcsLink {
+    BbI2cBus &bus;
+    uint8_t number = 0u;
+    uint32_t flags = 0u;       // seen and not used yet; reading the registers clears them
+    uint32_t errors = 0u;      // every flag of the session, for the log
+    bool quiet = false;        // a charging session: only what is unusual goes into the log
+    opd2515_ufcs::Mode mode = {};
+    opd2515_ufcs::SourceInfo src = {};
+    opd2515_ufcs::Impedance way = {};
+};
+
+__attribute__((noinline))
+bool ufcsWaitFlags(UfcsLink &l, uint32_t want, uint32_t ms) {
+    alive();
+    const uint64_t end = nowMs() + ms;
+    for (uint32_t round = 1u;; ++round) {
+        uint8_t f[3] = {}, kick = 0u;
+        if ((round & 63u) == 0u) (void)l.bus.readReg8(kI2cAddrSc8547, kScRegChgCtrl, &kick);   // the pump's 1 s watchdog
+        if (l.bus.readBlock(kI2cAddrSc8547, opd2515_ufcs::kRegFlag1, f, 3u) != 0) return false;
+        const uint32_t now = opd2515_ufcs::flagWord(f[0], f[1], f[2]);
+        l.flags |= now;
+        l.errors |= now;
+        if ((l.flags & want) != 0u) return true;
+        if (nowMs() >= end) return false;
+        IOSleep(1);
+    }
+}
+
+__attribute__((noinline))
+bool ufcsCtrl1(UfcsLink &l, uint8_t mask, uint8_t value) {
+    uint8_t v = 0u;
+    if (l.bus.readReg8(kI2cAddrSc8547, opd2515_ufcs::kRegCtrl1, &v) != 0) return false;
+    return l.bus.writeReg8(kI2cAddrSc8547, opd2515_ufcs::kRegCtrl1, static_cast<uint8_t>((v & ~mask) | value)) == 0;
+}
+
+// True when the adapter has acknowledged it.
+__attribute__((noinline))
+bool ufcsSend(UfcsLink &l, uint32_t len) {
+    using namespace opd2515_ufcs;
+    IOSleep(kBetweenMs);
+    (void)ufcsWaitFlags(l, 0u, 0u);                       // old flags away
+    l.flags &= kFlagDataReady;
+    if (l.bus.writeReg8(kI2cAddrSc8547, kRegTxLen, static_cast<uint8_t>(len)) != 0) return false;
+    for (uint32_t i = 0u; i < len; ++i) {
+        if (l.bus.writeReg8(kI2cAddrSc8547, static_cast<uint8_t>(kRegTxBuf + i), gFc.ufcsBuf[i]) != 0) return false;
+    }
+    if (!ufcsCtrl1(l, kCtrl1Send, kCtrl1Send)) return false;
+    l.number = static_cast<uint8_t>((l.number + 1u) & 15u);
+    const bool heard = ufcsWaitFlags(l, kFlagSent | kFlagAckTimeout | kFlagSendFail | kFlagHardReset | kFlagConflict, kAnswerMs);
+    const bool ok = heard && (l.flags & kFlagSent) != 0u && (l.flags & (kFlagAckTimeout | kFlagSendFail | kFlagHardReset | kFlagConflict)) == 0u;
+    if (!ok) traceAppendLine("UFCS send %02x failed: flags=0x%x", gFc.ufcsBuf[2], l.flags);
+    return ok;
+}
+
+// The next message into ufcsBuf.
+__attribute__((noinline))
+bool ufcsReceive(UfcsLink &l, opd2515_ufcs::Msg &m, uint32_t ms) {
+    using namespace opd2515_ufcs;
+    if (!ufcsWaitFlags(l, kFlagDataReady | kFlagHardReset, ms) || (l.flags & kFlagHardReset) != 0u) return false;
+    l.flags &= ~kFlagDataReady;
+    uint8_t len = 0u;
+    if (l.bus.readReg8(kI2cAddrSc8547, kRegRxLen, &len) != 0) return false;
+    if (len > kMaxMsg) len = static_cast<uint8_t>(kMaxMsg);
+    if (len == 0u || l.bus.readBlock(kI2cAddrSc8547, kRegRxBuf, gFc.ufcsBuf, len) != 0) return false;
+    const bool ok = parse(gFc.ufcsBuf, len, m);
+    const uint8_t *b = gFc.ufcsBuf;
+    if (!l.quiet || !ok) traceAppendLine("UFCS got %u: %02x%02x %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%s", len, b[0], b[1], b[2], b[3], b[4], b[5],
+                    b[6], b[7], b[8], b[9], b[10], b[11], ok ? "" : " (not understood)");
+    return ok;
+}
+
+__attribute__((noinline))
+bool ufcsAsk(UfcsLink &l, uint8_t command, uint8_t answer, opd2515_ufcs::Msg &m) {
+    if (!ufcsSend(l, opd2515_ufcs::buildCtrl(gFc.ufcsBuf, l.number, command))) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (!ufcsReceive(l, m, opd2515_ufcs::kAnswerMs)) break;
+        if (m.type == opd2515_ufcs::kTypeData && m.command == answer) return true;
+    }
+    traceAppendLine("UFCS question %02x without an answer: flags=0x%x", command, l.errors);
+    return false;
+}
+
+// D+/D- to the pump, handshake, and the fastest speed at which a ping is acknowledged.
+__attribute__((noinline))
+bool ufcsConnect(UfcsLink &l) {
+    using namespace opd2515_ufcs;
+    uint8_t r07 = 0u;
+    if (l.bus.readReg8(kI2cAddrSc8547, kScRegChgCtrl, &r07) != 0) return false;
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kScRegChgCtrl, static_cast<uint8_t>(r07 | 0x40u));
+    IOSleep(10);
+    sc8547InitDevice(l.bus, false);
+    // Both lines down for a moment: the adapter forgets what it was doing.
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegDpdm, 0x31u);
+    IOSleep(30);
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegDpdm, 0x01u);
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegCtrl1, kCtrl1On);
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegCtrl2, kCtrl2Clear);
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegMask1, 0x01u);
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegMask2, 0x40u);
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegTiming, 0x80u);
+    (void)ufcsWaitFlags(l, 0u, 0u);
+    for (int tries = 0; tries < 2; ++tries) {
+        l.flags = 0u;
+        if (!ufcsCtrl1(l, kCtrl1Handshake, kCtrl1Handshake)) return false;
+        (void)ufcsWaitFlags(l, kFlagHandshakeOk | kFlagHandshakeFail, kHandshakeMs);
+        if ((l.flags & (kFlagHandshakeOk | kFlagHandshakeFail)) == kFlagHandshakeOk) break;
+        traceAppendLine("UFCS no handshake: flags=0x%x", l.flags);
+        if (tries == 1) return false;
+    }
+    for (uint32_t baud = 0u; baud < kBauds; ++baud) {
+        l.flags = 0u;
+        if (!ufcsCtrl1(l, kCtrl1BaudMask, static_cast<uint8_t>(baud << kBaudShift))) return false;
+        if (ufcsSend(l, buildCtrl(gFc.ufcsBuf, l.number, kPing))) {
+            traceAppendLine("UFCS handshake ok, speed %u", baud == 0u ? 115200u : 115200u / (baud == 3u ? 6u : baud + 1u));
+            l.errors = 0u;
+            return true;
+        }
+    }
+    return false;
+}
+
+// A ready adapter answers a request with ACCEPT and, once the voltage is there, POWER_READY.
+__attribute__((noinline))
+bool ufcsRequest(UfcsLink &l, uint32_t mv, uint32_t ma) {
+    using namespace opd2515_ufcs;
+    mv -= mv % l.mode.stepMv;
+    ma -= ma % l.mode.stepMa;
+    if (!ufcsSend(l, buildRequest(gFc.ufcsBuf, l.number, l.mode.index, mv, ma))) return false;
+    bool accepted = false;
+    for (int i = 0; i < 4; ++i) {
+        Msg m;
+        if (!ufcsReceive(l, m, accepted ? kPowerReadyMs : kAnswerMs)) break;
+        if (m.type == kTypeCtrl && m.command == kAccept) accepted = true;
+        if (m.type == kTypeCtrl && m.command == kPowerReady) return true;
+        Refusal r;
+        if (parseRefusal(m, r)) {
+            traceAppendLine("UFCS refused %u mV %u mA: reason %u", mv, ma, r.reason);
+            return false;
+        }
+    }
+    traceAppendLine("UFCS request %u mV %u mA: no %s", mv, ma, accepted ? "power" : "answer");
+    return false;
+}
+
+// What the adapter measures at its end; also keeps its watchdog content.
+__attribute__((noinline))
+bool ufcsSource(UfcsLink &l) {
+    using namespace opd2515_ufcs;
+    Msg m;
+    return ufcsAsk(l, kGetSourceInfo, kSourceInfo, m) && parseSourceInfo(m, l.src);
+}
+
+// Pumps off, 5 V, good bye; an adapter that does not listen any more gets a hard reset.
+__attribute__((noinline))
+void ufcsLeave(UfcsLink &l) {
+    using namespace opd2515_ufcs;
+    if (gFc.slaveCpOn) {
+        BbI2cBus sb;
+        if (sb.begin(kGpioSlaveSda, kGpioSlaveScl, 2500u)) gFc.slaveCpOn = !pumpStop(sb, gFc.slaveId, true);
+        sb.end();
+    }
+    const bool ran = gFc.masterCpOn || gFc.cpWorkNotified;
+    if (!pumpStop(l.bus, gFc.masterId, false) && ran) pumpWatchdogWait();   // everything below goes through this chip
+    gFc.masterCpOn = false;
+    const bool volts = l.mode.stepMv == 0u || l.mode.minMv > 5000u || ufcsRequest(l, 5000u, 1000u);
+    if (!ufcsSend(l, buildCtrl(gFc.ufcsBuf, l.number, kExit)) || !volts) {
+        (void)ufcsCtrl1(l, kCtrl1HardReset, kCtrl1HardReset);
+        IOSleep(100);
+    }
+    const uint64_t since = nowMs();
+    bool again = false;
+    Back back = kBackThere;
+    while (gFc.buckSuspended) {
+        alive();
+        gFc.masterAdc.vbusMv = kBackUnread;  // only what is measured now
+        (void)readCpStatusAndAdc(l.bus, gFc.masterAdc, true);
+        back = backStep(gFc.masterAdc.vbusMv, static_cast<uint32_t>(nowMs() - since), again);
+        if (back == kBackThere || back == kBackGiveUp) break;
+        if (back == kBackReset) {
+            (void)ufcsCtrl1(l, kCtrl1HardReset, kCtrl1HardReset);
+            again = true;
+        }
+        IOSleep(50);
+    }
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegCtrl1, 0x00u);
+    traceAppendLine("UFCS end: vbus=%dmV after %u ms%s%s, flags of all=0x%x", static_cast<int>(gFc.masterAdc.vbusMv), static_cast<uint32_t>(nowMs() - since),
+                    again ? ", reset" : "", back == kBackGiveUp ? ", NOT 5 V" : "", l.errors);
+}
+
 // ---- USB-PD PPS Direct Charge (Dual SC8547D 2:1 CP) & Fixed PD Buck Control ----
 
 __attribute__((noinline))
-bool ppsInitMasterAndSlave(BbI2cBus &mb) {
+bool ppsInitMasterAndSlave(BbI2cBus &mb, bool reset) {
     uint8_t id = 0u, r07 = 0u;
     if (mb.readReg8(kI2cAddrSc8547, kScRegDeviceId, &id) != 0) return false;
     if (id == kScId8547D || id == kScId8547G) gFc.masterId = id;
-    if (mb.readReg8(kI2cAddrSc8547, kScRegChgCtrl, &r07) == 0) {
+    if (reset && mb.readReg8(kI2cAddrSc8547, kScRegChgCtrl, &r07) == 0) {
         (void)mb.writeReg8(kI2cAddrSc8547, kScRegChgCtrl, static_cast<uint8_t>(r07 | 0x40u));
         IOSleep(10);
     }
@@ -1491,21 +1693,24 @@ void ppsUpdateSlaveCp(uint32_t masterIbusMa) {
 }
 
 __attribute__((noinline))
-bool directAsk(uint32_t mv, uint32_t ma) {
+bool directAsk(UfcsLink *ufcs, uint32_t mv, uint32_t ma) {
     if (revoked()) return false;   // the charger's input may be on again
-    return sendPpsReqSync(mv, ma);
+    return ufcs != nullptr ? ufcsRequest(*ufcs, mv, ma) : sendPpsReqSync(mv, ma);
 }
 
 __attribute__((noinline))
-void directEnd(BbI2cBus &mb, const char *reason) {
+void directEnd(BbI2cBus &mb, UfcsLink *ufcs, const char *reason) {
+    if (ufcs != nullptr) ufcsLeave(*ufcs);
     mb.end();
     safeTeardownSession(reason);
 }
 
+// Direct charging through the pumps with an adapter that sets its voltage as told: over USB-PD (PPS, the SOCCP asks) or, with a link,
+// over UFCS. The link's bus is mb and already open.
 __attribute__((noinline))
-void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
+void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, UfcsLink *ufcs) {
     if (!sel.hasPps || isFastChgBlockedByUsbOrDp()) return;
-    __atomic_store_n(&gFc.activeMode, kFcModePps, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFc.activeMode, ufcs != nullptr ? kFcModeUfcs : kFcModePps, __ATOMIC_RELEASE);
     __atomic_store_n(&gFc.sessionActive, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gFc.hwTouched, 1u, __ATOMIC_RELEASE);
 
@@ -1516,7 +1721,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
     const uint32_t initVbat = opd2515_watch::cellMv(t0.watch, 0u);
     const bool startFast = gChargeFast != 0u;
     uint8_t sessionCap = fit && directMayStart(t0.socPct, startFast) ?
-        svoocCurveSelect(gFc.curve, t0.socPct, initTemp, initVbat, startFast, kCurvePps) : 0u;
+        svoocCurveSelect(gFc.curve, t0.socPct, initTemp, initVbat, startFast, ufcs != nullptr ? kCurveUfcs : kCurvePps) : 0u;
     if (sessionCap == 0u || initVbat >= kPpsExitVbatMv) {
         __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.sessionActive, 0u, __ATOMIC_RELEASE);
@@ -1549,10 +1754,9 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
                     sel.ppsIdx, sel.ppsMinMv, sel.ppsMaxMv, sel.ppsMaxMa,
                     initLevel, sessionCap, initCgcl, targetMa, t0.socPct, initTemp);
 
-    BbI2cBus mb;
-    if (!mb.begin(kGpioMasterSda, kGpioMasterScl, 2500u) || !ppsInitMasterAndSlave(mb)) {
+    if ((ufcs == nullptr && !mb.begin(kGpioMasterSda, kGpioMasterScl, 2500u)) || !ppsInitMasterAndSlave(mb, ufcs == nullptr)) {
         gFc.ppsFailStreak++;
-        directEnd(mb, "pps-cp-init-fail");
+        directEnd(mb, ufcs, "pps-cp-init-fail");
         return;
     }
 
@@ -1561,7 +1765,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
     if (f0 != 0u || refVbat < kSafeMinVbatMv || refVbat >= kPpsExitVbatMv) {
         gFc.ppsFailStreak++;
         traceAppendLine("PPS pre-check fail f=0x%x vbat=%u", f0, refVbat);
-        directEnd(mb, "pps-precheck-fail");
+        directEnd(mb, ufcs, "pps-precheck-fail");
         return;
     }
 
@@ -1569,14 +1773,14 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
     holdBuck();
     (void)opd2515_battery_soccp_set(kPropCpWorkStart, 1);
     gFc.cpWorkNotified = true;
-    __atomic_store_n(&gFc.ppsOverrideActive, 1u, __ATOMIC_RELEASE);
+    if (ufcs == nullptr) __atomic_store_n(&gFc.ppsOverrideActive, 1u, __ATOMIC_RELEASE);
 
     uint32_t reqMv = ppsComputePrePosMv(refVbat, sel.ppsMinMv, sel.ppsMaxMv);
     uint32_t reqMa = ppsAlignMa((targetMa + 300u > pdoMaxMa) ? pdoMaxMa : (targetMa + 300u));
     if (reqMa < 1500u) reqMa = 1500u;
-    if (!directAsk(reqMv, reqMa)) {
+    if (!directAsk(ufcs, reqMv, reqMa)) {
         gFc.ppsFailStreak++;
-        directEnd(mb, "pps-req-fail");
+        directEnd(mb, ufcs, "pps-req-fail");
         return;
     }
 
@@ -1597,12 +1801,13 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
         volts = ppsIsPrePosReady(gFc.masterAdc.vbusMv, refVbat);
         preReady = volts && opd2515_battery_input_is_off() != 0;
         if (preReady || buckStaysOn()) break;
+        if (volts && ufcs != nullptr) (void)ufcsSource(*ufcs);   // or its watchdog takes the voltage away
         if (step == 2 || step == 5 || step == 8) {
             const uint32_t adjMv = ppsAdjustPrePosMv(reqMv, gFc.masterAdc.vbusMv, refVbat,
                                                      sel.ppsMinMv, sel.ppsMaxMv);
             if (adjMv != reqMv) {
                 reqMv = adjMv;
-                (void)directAsk(reqMv, reqMa);
+                (void)directAsk(ufcs, reqMv, reqMa);
             }
         }
     }
@@ -1610,7 +1815,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
         traceAppendLine("PPS pre-pos timeout: req=%umV vbus=%umV vbat=%umV",
                         reqMv, gFc.masterAdc.vbusMv, refVbat);
         gFc.ppsFailStreak++;
-        directEnd(mb, "pps-prepos-timeout");
+        directEnd(mb, ufcs, "pps-prepos-timeout");
         return;
     }
 
@@ -1620,7 +1825,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
     opd2515_battery_set_pumps(1u);
     if (!pumpStart(mb, gFc.masterId, false)) {
         gFc.ppsFailStreak++;
-        directEnd(mb, "pps-master-en-fail");
+        directEnd(mb, ufcs, "pps-master-en-fail");
         return;
     }
     gFc.masterCpOn = true;
@@ -1634,7 +1839,10 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
     PumpLook look = {};
     uint8_t lowIbusStreak = 0u;
     bool everCharged = false;
+    uint32_t wayMa = kPpsHardMaxMa;          // what cable and plugs allow, UFCS only
+    uint8_t deaf = 0u;
     gFc.over = {};
+    gFc.adapterHot = 0u;
 
     while (true) {
         IOSleep(200);
@@ -1681,7 +1889,8 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
             exitReason = "too-long";
             break;
         }
-        const uint32_t plugMa = plugCap() * 100u;
+        bool plugFine = false;
+        const uint32_t plugMa = plugCap(&plugFine) * 100u;
         if (plugMa == 0u) { exitReason = "usb-plug-hot"; break; }
         int32_t effTemp = 0;
         const bool tOk = batTemp(t, &effTemp);
@@ -1697,6 +1906,29 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
                             effTemp, tOk ? 1u : 0u, refVbat, t.socPct, limPaused ? 1u : 0u);
             exitReason = limPaused ? "paused" : (refVbat >= kPpsExitVbatMv ? "cv-handoff" : "safety-trip");
             break;
+        }
+
+        if (ufcs != nullptr) {
+            // Every round, as the stock driver: is the adapter still there, and how much is lost on the way?
+            if (ufcsSource(*ufcs)) {
+                deaf = 0u;
+                (void)ufcs->way.add(ufcs->src.mv, opd2515_ufcs::wayEndMv(gFc.masterAdc.vacMv, gFc.masterAdc.vbusMv), totIb);
+                const uint32_t lim = ufcs->way.limitMa(plugFine && gChargeFast != 0u);
+                if (lim != wayMa && (lim < kPpsHardMaxMa || wayMa < kPpsHardMaxMa)) {
+                    traceAppendLine("UFCS way %u mOhm (first %u; now %u -> VAC %u, VBUS %u mV, %u mA), plug %s: %u mA", ufcs->way.mohm, ufcs->way.first, ufcs->src.mv,
+                                    gFc.masterAdc.vacMv, gFc.masterAdc.vbusMv, totIb, plugFine ? "fine" : "unknown or warm", lim);
+                }
+                wayMa = lim;
+                if (wayMa == 0u) { exitReason = "ufcs-way"; break; }
+                if (opd2515_plug::adapterHot(gFc.adapterHot, ufcs->src.plugC, t.ibatMa)) {
+                    traceAppendLine("UFCS adapter's plug %dC", ufcs->src.plugC);
+                    exitReason = "adapter-plug-hot";
+                    break;
+                }
+            } else if ((ufcs->errors & opd2515_ufcs::kFlagHardReset) != 0u || ++deaf >= 3u) {
+                exitReason = "ufcs-lost";
+                break;
+            }
         }
 
         // Low-current stall detection (after 3s startup grace)
@@ -1739,6 +1971,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
         if (static_cast<uint32_t>(sessionCap) * 100u < curTgt) curTgt = static_cast<uint32_t>(sessionCap) * 100u;
         if (static_cast<uint32_t>(thermalCap) * 100u < curTgt) curTgt = static_cast<uint32_t>(thermalCap) * 100u;
         if (pdoMaxMa < curTgt) curTgt = pdoMaxMa;
+        if (wayMa < curTgt) curTgt = wayMa;
         if (plugMa < curTgt) curTgt = plugMa;
         if (curTgt < kPpsMinTargetMa) { exitReason = "target-handoff"; break; }
         if (curTgt != lastLoggedTgt) {
@@ -1748,7 +1981,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
         }
         // Without a fresh reading the battery gets at most what comes out of the pumps.
         const int32_t ibat = t.watch.ageMs[opd2515_watch::kCurr] <= 3000u ? t.ibatMa : static_cast<int32_t>(2u * totIb);
-        const DirectOverWhat over = directOverStep(gFc.over, totIb, curTgt, ibat, kPpsMaxIbatMa, dtMs);
+        const DirectOverWhat over = directOverStep(gFc.over, totIb, curTgt, ibat, directMaxIbatMa(ufcs != nullptr), dtMs);
         if (over != kOverNone) {
             traceAppendLine("PPS over: ib=%umA told %umA, battery %dmA", totIb, curTgt, ibat);
             __atomic_store_n(&gFc.full, 1u, __ATOMIC_RELEASE);   // not again before the plug is pulled (oplus_chg_ufcs.c:4554, 4568, 4907)
@@ -1759,8 +1992,8 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
         uint32_t newMv = reqMv, newMa = reqMa;
         ppsRegStep(reqMv, totIb, curTgt, refVbat, kPpsExitVbatMv,
                    sel.ppsMinMv, sel.ppsMaxMv, sel.ppsMaxMa, &newMv, &newMa);
-        if (newMv != reqMv || newMa != reqMa || (tNow - lastPpsTxMs) >= 4000ULL) {
-            if (directAsk(newMv, newMa)) {
+        if (newMv != reqMv || newMa != reqMa || (ufcs == nullptr && (tNow - lastPpsTxMs) >= 4000ULL)) {
+            if (directAsk(ufcs, newMv, newMa)) {
                 reqMv = newMv;
                 reqMa = newMa;
                 lastPpsTxMs = tNow;
@@ -1772,6 +2005,10 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
                             reqMv, reqMa, gFc.masterAdc.vbusMv, refVbat,
                             gFc.masterAdc.ibusMa, gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u,
                             curTgt, t.socPct, effTemp);
+            if (ufcs != nullptr) {
+                traceAppendLine("UFCS run: adapter %umV %umA %dC plug %dC, way %u mOhm", ufcs->src.mv, ufcs->src.ma, ufcs->src.devC,
+                                ufcs->src.plugC, ufcs->way.mohm);
+            }
         }
     }
 
@@ -1786,7 +2023,97 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
                strcmp(exitReason, "paused") != 0 && strcmp(exitReason, "battery-unknown") != 0 && gFc.ppsFailStreak < 255u) {
         gFc.ppsFailStreak++;
     }
-    directEnd(mb, exitReason);
+    directEnd(mb, ufcs, exitReason);
+}
+
+// UFCS from the handshake to the end. False when it never came to charging.
+__attribute__((noinline))
+bool runUfcsSession(uint8_t initLevel) {
+    using namespace opd2515_ufcs;
+    __atomic_store_n(&gFc.sessionActive, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFc.hwTouched, 1u, __ATOMIC_RELEASE);
+    gFc.adapterHot = 0u;
+    BbI2cBus mb;
+    PdSelection sel = {};
+    UfcsLink l{mb};
+    if (mb.begin(kGpioMasterSda, kGpioMasterScl, 2500u) && was4783SetFastChg(true) && ufcsConnect(l)) {
+        Msg m;
+        Mode modes[kMaxModes];
+        const uint32_t n = ufcsAsk(l, kGetOutputCaps, kOutputCaps, m) ? parseCaps(m, modes, kMaxModes) : 0u;
+        const Mode *best = pickMode(modes, n, 6600u, 9400u);
+        int guarded = 0;
+        if (best != nullptr && ufcsSend(l, buildWatchdog(gFc.ufcsBuf, l.number, 3000u))) {
+            for (int i = 0; i < 3 && guarded == 0 && ufcsReceive(l, m, kAnswerMs); ++i) guarded = watchdogAnswer(m);
+        }
+        if (best != nullptr && guarded <= 0) traceAppendLine("UFCS: %s to the watchdog, not used", guarded < 0 ? "no" : "no answer");
+        if (guarded > 0) {
+            l.mode = *best;
+            sel.hasPps = true;
+            sel.ppsIdx = best->index;
+            sel.ppsMinMv = best->minMv;
+            sel.ppsMaxMv = best->maxMv;
+            sel.ppsMaxMa = best->maxMa;
+        }
+    }
+    if (!sel.hasPps) {
+        directEnd(mb, mb.active ? &l : nullptr, "ufcs-none");
+        return false;
+    }
+    l.quiet = true;
+    gFc.ppsFailStreak = 0u;
+    runPpsSession(initLevel, sel, mb, &l);
+    bool plugFine = false;
+    (void)plugCap(&plugFine);
+    const bool bad = (l.way.mohm != 0u && l.way.limitMa(plugFine && gChargeFast != 0u) == 0u) || gFc.adapterHot >= opd2515_plug::kLooks;
+    const bool ok = gFc.ppsFailStreak == 0u && !bad;
+    gFc.ppsFailStreak = 0u;
+    if (bad) __atomic_store_n(&gFc.usbBad, 1u, __ATOMIC_RELEASE);          // no SuperVOOC through this cable either
+    // Both until the plug is pulled (4849), unless a cooler socket would change it.
+    if (gFc.adapterHot >= opd2515_plug::kLooks || (l.way.mohm != 0u && l.way.limitMa(gChargeFast != 0u) == 0u)) gFc.ufcsFails = kUfcsMaxFails;
+    if (mb.active) {                                                       // too warm or nearly full at this moment
+        directEnd(mb, &l, "ufcs-not-started");
+        gFc.ufcsNotBeforeMs = nowMs() + 30000ULL;
+    }
+    return ok;
+}
+
+// "s6 chg ufcs": what does the adapter offer? The pumps stay off, the voltage stays at 5 V.
+__attribute__((noinline))
+void runUfcsProbe() {
+    using namespace opd2515_ufcs;
+    __atomic_store_n(&gFc.hwTouched, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFc.sessionActive, 1u, __ATOMIC_RELEASE);
+    BbI2cBus mb;
+    const bool bus = mb.begin(kGpioMasterSda, kGpioMasterScl, 2500u);
+    if (bus && was4783SetFastChg(true)) {
+        UfcsLink l{mb};
+        if (ufcsConnect(l)) {
+            Msg m;
+            if (ufcsAsk(l, kGetOutputCaps, kOutputCaps, m)) {
+                Mode modes[kMaxModes];
+                const uint32_t n = parseCaps(m, modes, kMaxModes);
+                for (uint32_t i = 0u; i < n; ++i) {
+                    traceAppendLine("UFCS mode %u: %u..%u mV step %u, %u..%u mA step %u", modes[i].index, modes[i].minMv, modes[i].maxMv,
+                                    modes[i].stepMv, modes[i].minMa, modes[i].maxMa, modes[i].stepMa);
+                }
+            }
+            if (ufcsAsk(l, kGetDeviceInfo, kDeviceInfo, m) && m.len == 8u) {
+                traceAppendLine("UFCS adapter: maker %04x chip %04x hw %04x sw %04x", get16(m.data), get16(m.data + 2), get16(m.data + 4), get16(m.data + 6));
+            }
+            SourceInfo s;
+            if (ufcsAsk(l, kGetSourceInfo, kSourceInfo, m) && parseSourceInfo(m, s)) {
+                traceAppendLine("UFCS adapter: %u mV %u mA, %d C, plug %d C", s.mv, s.ma, s.devC, s.plugC);
+            }
+            (void)ufcsAsk(l, kGetCableInfo, kCableInfo, m);
+            (void)ufcsSend(l, buildCtrl(gFc.ufcsBuf, l.number, kExit));
+        }
+        (void)mb.writeReg8(kI2cAddrSc8547, kRegCtrl1, 0x00u);
+        traceAppendLine("UFCS end, flags of all=0x%x", l.errors);
+    } else {
+        traceAppendLine("UFCS: no way to the pump (bus %u)", bus ? 1u : 0u);
+    }
+    mb.end();
+    safeTeardownSession("ufcs-probe");
 }
 
 // What was agreed with a charger.
@@ -1811,6 +2138,8 @@ void resetPerPlugState() {
     forgetSupply();
     gFc.noHsStreak = 0u;
     gFc.ppsFailStreak = 0u;
+    gFc.ufcsFails = 0u;
+    gFc.ufcsNotBeforeMs = 0ULL;
     gFc.ppsHandoff = {};
     gFc.sampleRest = {};
     gFc.pdLow = {};
@@ -1914,20 +2243,30 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool limPaused, uint32_t
     }
 }
 
-// Every use of the pumps by the worker.
+// Every use of the pumps by the worker. False: UFCS did not come to charging.
 __attribute__((noinline))
-void startSession(uint32_t mode, uint32_t arm) {
+bool startSession(uint32_t mode, uint32_t arm) {
     bool have = false;
     for (int i = 0; i < 100 && !(have = busTake(gFc.busUser, kBusSession)); ++i) IOSleep(20);   // a console command is reading
-    if (!have) return;
+    if (!have) return true;
     if (armedNow() == 0u) {   // switched off since the loop has looked
         busGive(gFc.busUser);
-        return;
+        return true;
     }
     __atomic_store_n(&gFc.dealtWith, 1u, __ATOMIC_RELEASE);
-    if (mode == kFcModeSvooc) runSvoocSession(static_cast<uint8_t>(arm));
-    else runPpsSession(static_cast<uint8_t>(arm), gFc.pdSel);
+    bool ok = true;
+    if (mode == kFcModeSvooc) {
+        runSvoocSession(static_cast<uint8_t>(arm));
+    } else if (mode == kFcModePps) {
+        BbI2cBus pumpBus;
+        runPpsSession(static_cast<uint8_t>(arm), gFc.pdSel, pumpBus, nullptr);
+    } else if (mode == kFcModeUfcs) {
+        ok = runUfcsSession(static_cast<uint8_t>(arm));
+    } else {
+        runUfcsProbe();
+    }
     busGive(gFc.busUser);
+    return ok;
 }
 
 // A kernel that died in a session over D+/D- has left them at the pump, and the chip that switches them keeps that through a restart: no data
@@ -1959,6 +2298,11 @@ void svoocWorker() {
         Opd2515BatteryTelemetry t = {};
         opd2515_battery_get_telemetry(&t);
         if (t.up && t.usbOnline && !isFastChgBlockedByUsbOrDp()) {
+            if (__atomic_exchange_n(&gFc.ufcsAsk, 0u, __ATOMIC_ACQ_REL) != 0u) {
+                (void)startSession(kFcModeIdle, arm);
+                IOSleep(1000);
+                continue;
+            }
             int32_t effTemp = 0;
             const bool tOk = batTemp(t, &effTemp);
             const uint32_t vbat = opd2515_watch::cellMv(t.watch, 0u);
@@ -2008,7 +2352,7 @@ void svoocWorker() {
                 // 1) OPPO PD+SuperVOOC combo charger: try SuperVOOC first
                 if (ok121 && p121 != 0 && gateOk && curveOk && !limPaused && svoocOk &&
                     gFc.noHsStreak < kMaxNoHandshakeRetries) {
-                    startSession(kFcModeSvooc, arm);
+                    (void)startSession(kFcModeSvooc, arm);
                     pauseAfterSession();
                     continue;
                 }
@@ -2017,7 +2361,7 @@ void svoocWorker() {
                 if (gFc.pdSel.hasPps && gFc.ppsFailStreak < 2u && __atomic_load_n(&gFc.full, __ATOMIC_ACQUIRE) == 0u && directOk(kCurvePps) &&
                     !limPaused && vbat >= kSafeMinVbatMv && vbat < kPpsExitVbatMv &&
                     ppsHandoffAllows(gFc.ppsHandoff, vbat, t.socPct)) {
-                    startSession(kFcModePps, arm);
+                    (void)startSession(kFcModePps, arm);
                     // After PPS exits (handoff/temp/limit/fault), immediately apply Fixed PD buck
                     opd2515_battery_get_telemetry(&t);
                     if (t.up && t.usbOnline && !isFastChgBlockedByUsbOrDp() && !plugChanged()) {
@@ -2032,10 +2376,21 @@ void svoocWorker() {
             } else {
                 if (plugChanged()) continue;
                 // Non-PD path: SuperVOOC on DCP/wall chargers
-                if (wallOk && gateOk && curveOk && svoocOk && gFc.noHsStreak < kMaxNoHandshakeRetries) {
+                const bool ufcsDue = gFc.ufcsFails < kUfcsMaxFails && __atomic_load_n(&gFc.full, __ATOMIC_ACQUIRE) == 0u &&
+                                     (__atomic_load_n(&gFc.badCable, __ATOMIC_ACQUIRE) >= kUfcsAfterBadCable || gFc.noHsStreak > 0u);
+                if (wallOk && ufcsDue && directOk(kCurveUfcs) && !limPaused && vbat >= kSafeMinVbatMv && vbat < kPpsExitVbatMv &&
+                    nowMs() >= gFc.ufcsNotBeforeMs) {
+                    if (ppsHandoffAllows(gFc.ppsHandoff, vbat, t.socPct)) {
+                        if (!startSession(kFcModeUfcs, arm) && ++gFc.ufcsFails >= kUfcsMaxFails) traceAppendLine("UFCS: given up until unplugged");
+                        pauseAfterSession();
+                        continue;
+                    }
+                } else if (ufcsDue) {
+                    // hot, full enough or paused: wait for UFCS, SuperVOOC does not work here
+                } else if (wallOk && gateOk && curveOk && svoocOk && gFc.noHsStreak < kMaxNoHandshakeRetries) {
                     const SafetyReject rej = checkFastChgSafety(true, ctype, effTemp, vbat, t.socPct, 0u, limPaused, true, gChargeFast != 0u);
                     if (rej == kSafeOk) {
-                        startSession(kFcModeSvooc, arm);
+                        (void)startSession(kFcModeSvooc, arm);
                         pauseAfterSession();
                         continue;
                     }
@@ -2082,6 +2437,8 @@ void setArmedLevel(uint32_t level) {
     __atomic_store_n(&gFc.armedLevel, level, __ATOMIC_RELEASE);
     gFc.noHsStreak = 0u;
     gFc.ppsFailStreak = 0u;
+    gFc.ufcsFails = 0u;
+    gFc.ufcsNotBeforeMs = 0ULL;
     gFc.sampleRest = {};
     gFc.pdProbedThisPlug = false;
     gFc.ppsHandoff = {};
@@ -2224,8 +2581,8 @@ void buildDiagBuf() {
                gFc.slaveCpOn ? 1u : 0u, gFc.slaveAdc.ibusMa,
                gFc.noHsStreak, gFc.ppsFailStreak);
     diagAppend(&pos, "thread: runs=%u revoked=%u silent<=%ums byHand=%u\n", __atomic_load_n(&gFc.workerRunning, __ATOMIC_ACQUIRE), revoked() ? 1u : 0u, gFc.quiet.most, gFc.byHand);
-    diagAppend(&pos, "plug: contact=%d returns=%u usbBad=%u full=%u | lost=%u garbled=%u silence=%ums irq=%u/%d answer<=%uus | curve: band=%u row=%u | level: want=%u told=%u adj=%u fail=%u\n",
-               __atomic_load_n(&gFc.contact, __ATOMIC_ACQUIRE), gFc.returns, gFc.usbBad, gFc.full, gFc.txFails, gFc.garbled, gFc.maxGapMs,
+    diagAppend(&pos, "plug: contact=%d returns=%u usbBad=%u badCable=%u ufcsFails=%u full=%u | lost=%u garbled=%u silence=%ums irq=%u/%d answer<=%uus | curve: band=%u row=%u | level: want=%u told=%u adj=%u fail=%u\n",
+               __atomic_load_n(&gFc.contact, __ATOMIC_ACQUIRE), gFc.returns, gFc.usbBad, gFc.badCable, gFc.ufcsFails, gFc.full, gFc.txFails, gFc.garbled, gFc.maxGapMs,
                gPumpIrq.listening, gPumpIrq.rc, gFc.maxAnswerUs,
                gFc.curve.band, gFc.curve.row,
                gFc.fsm.targetCurrLevel, gFc.fsm.sentCurrLevel, gFc.fsm.adjustState, gFc.fsm.adjustFailCnt);
@@ -2527,7 +2884,7 @@ extern "C" void opd2515_fastchg_get_hwmon(uint32_t *outArmed, uint8_t *outActive
     if (outActive) *outActive = static_cast<uint8_t>(mode);
     if (outMasterOn) *outMasterOn = gFc.masterCpOn ? 1u : 0u;
     if (outSlaveOn) *outSlaveOn = gFc.slaveCpOn ? 1u : 0u;
-    if (mode == kFcModeSvooc || mode == kFcModePps) {
+    if (mode == kFcModeSvooc || mode == kFcModePps || mode == kFcModeUfcs) {
         if (outVbusMv) *outVbusMv = static_cast<int32_t>(gFc.masterAdc.vbusMv);
         if (outIbusMa) *outIbusMa = static_cast<int32_t>(gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u));
     } else {
@@ -2562,6 +2919,7 @@ extern "C" uint32_t opd2515_fastchg_note_vbus(int online, int contact) {
         (void)__atomic_add_fetch(&gFc.unplugs, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&gFc.settleUntilMs, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.dealtWith, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gFc.badCable, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.full, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.txFails, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.garbled, 0u, __ATOMIC_RELEASE);
@@ -2692,7 +3050,7 @@ extern "C" void opd2515_fastchg_emergency_restore(void) {
     // Panic/reset-safe (lockless): stop worker, disable both CPs FIRST, then drop PD->5V,
     // restore WAS4783 to USB, clear cpWorkStart, and resume main buck.
     __atomic_store_n(&gFc.armedLevel, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
+    const uint32_t hadMode = __atomic_exchange_n(&gFc.activeMode, static_cast<uint32_t>(kFcModeIdle), __ATOMIC_ACQ_REL);
     const uint32_t hadHw  = __atomic_exchange_n(&gFc.hwTouched, 0u, __ATOMIC_ACQ_REL);
     const uint32_t hadPd  = __atomic_exchange_n(&gFc.pdOverrideMv, 0u, __ATOMIC_ACQ_REL);
     const uint32_t hadPps = __atomic_exchange_n(&gFc.ppsOverrideActive, 0u, __ATOMIC_ACQ_REL);
@@ -2705,6 +3063,11 @@ extern "C" void opd2515_fastchg_emergency_restore(void) {
         if (bus.begin(kGpioMasterSda, kGpioMasterScl, 2500u)) {
             (void)bus.writeReg8(kI2cAddrSc8547, kScRegChgCtrl, 0x00u);
             (void)bus.writeReg8(kI2cAddrSc8547, kScRegVoocCtrl, 0x00u);
+            if (hadMode == kFcModeUfcs) {        // back to 5 V at once; otherwise the adapter's watchdog does it in 3 s
+                (void)bus.writeReg8(kI2cAddrSc8547, opd2515_ufcs::kRegCtrl1, opd2515_ufcs::kCtrl1On | opd2515_ufcs::kCtrl1HardReset);
+                IODelay(3000);
+                (void)bus.writeReg8(kI2cAddrSc8547, opd2515_ufcs::kRegCtrl1, 0x00u);
+            }
         }
         bus.end();
         if (bus.begin(kGpioSwSda, kGpioSwScl, 2500u)) {
@@ -2824,6 +3187,10 @@ extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {
         queryPdoRo();
     } else if (strcmp(sub, "log") == 0) {
         dumpTraceLog();
+    } else if (strcmp(sub, "ufcs") == 0) {
+        const bool runs = __atomic_load_n(&gFc.workerRunning, __ATOMIC_ACQUIRE) != 0u;
+        if (runs) __atomic_store_n(&gFc.ufcsAsk, 1u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[chg] ufcs: %s\r\n", runs ? "asked, see kern.opd2515_fastchg_log" : "fast charging is off (kern.opd2515_fastchg)");
     } else if (strcmp(sub, "svooc off") == 0) {
         setArmedLevel(0u);
         sm8845_usbcon_printf("\r\n[chg] svooc: OFF (disarmed)\r\n");
@@ -2848,7 +3215,7 @@ extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {
         setFixedPdSafe(parseU32(p));
     } else {
         sm8845_usbcon_printf(
-            "\r\n[chg] usage: s6 chg <probe|adc|dump|pdo|log|svooc on [10..61]|svooc off|soccp <prop>|pd <5000|9000|12000>>\r\n");
+            "\r\n[chg] usage: s6 chg <probe|adc|dump|pdo|log|ufcs|svooc on [10..61]|svooc off|soccp <prop>|pd <5000|9000|12000>>\r\n");
     }
 
     if (mine) busGive(gFc.busUser);
