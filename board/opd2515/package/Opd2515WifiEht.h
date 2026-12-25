@@ -44,6 +44,7 @@ constexpr uint8_t kHeWidths5g      = 0x1cu; // B2 40/80, B3 160, B4 80+80 MHz
 constexpr uint32_t kPhy0Mhz320       = 1u << 1;
 constexpr uint32_t kPhy0SuBeamformer = 1u << 5;
 constexpr uint32_t kPhy0SuBeamformee = 1u << 6;
+constexpr uint32_t kPhy0BfeeSs160    = 7u << 10;
 constexpr uint32_t kPhy0BfeeSs320    = 7u << 13;
 constexpr uint32_t kPhy0SoundingDims = 0x1ffu << 16; // <=80, 160, 320 MHz: beamformer only
 constexpr uint32_t kPhy1PpePresent   = 1u << 11;     // B43
@@ -389,5 +390,202 @@ inline void parseServiceReadyExt2(const uint8_t *tlvs, uint32_t len, EhtChip *ou
         o += step;
     }
 }
+
+// ---- May this join use 802.11be? ----
+enum EhtWhy : uint8_t {
+    kEhtUse = 0,
+    kEhtOff,         // the switch
+    kEhtNoChip,      // the firmware reported nothing for this band
+    kEhtNoHe,        // the join does not even use 802.11ax
+    kEhtNotOffered,
+    kEhtBadElement,  // offered, but the elements are damaged or one is missing
+    kEhtRefused,     // it failed with this access point before
+    kEhtWidth,       // narrower than the 802.11ax join would be
+    kEhtPunctured,   // parts of the channel are left out: not supported here
+    kEhtBasicRates,  // the network demands streams or rates we lack
+    kEhtCipher,      // needs a cipher the software supplicant has not got, or still uses TKIP
+    kEhtOverride,    // the network keeps its real security in RSN override elements, which we do not read
+    kEhtNoPmf,       // WPA3 or enterprise without protected management frames
+    kEhtWhyCount,
+};
+
+inline const char *ehtWhyText(uint8_t why) {
+    static const char *const kText[kEhtWhyCount] = {
+        "use", "switched off", "chip has none", "join without 11ax", "not offered", "damaged element", "refused before",
+        "narrower than 11ax", "punctured channel", "basic rates", "cipher", "RSN override", "no PMF",
+    };
+    return why < kEhtWhyCount ? kText[why] : "?";
+}
+
+struct EhtJoin {
+    bool     enabled;
+    bool     refused;
+    bool     is5g;
+    bool     he;
+    uint16_t widthMhz;   // what the 802.11ax join would use: 20, 80 or 160
+    bool     encrypted;
+    bool     needsPmf;   // SAE or enterprise
+    bool     pmf;
+};
+
+inline uint8_t low4(uint8_t v) { return static_cast<uint8_t>(v & 0x0fu); }
+inline uint8_t high4(uint8_t v) { return static_cast<uint8_t>(v >> 4); }
+inline uint8_t least(uint8_t a, uint8_t b) { return a < b ? a : b; }
+constexpr uint8_t kMaxStreams = 2u;
+
+// Security follows the stock driver's rule with this tablet's settings (wlan_cm_is_eht_allowed_for_current_security,
+// oem_eht_mlo_crypto_bitmap=0x0003800F): open and WPA2 are allowed, WPA3 and enterprise with PMF only.
+inline EhtWhy decideEht(const EhtJoin &j, const EhtApInfo &ap, const EhtChip &chip) {
+    if (!j.enabled) return kEhtOff;
+    const EhtCaps &own = j.is5g ? chip.band5g : chip.band2g;
+    if (!own.valid) return kEhtNoChip;
+    if (!j.he || !ap.hasHe) return kEhtNoHe;
+    if (ap.badElements != 0u) return kEhtBadElement;
+    if (!ap.caps.valid) return ap.hasOp ? kEhtBadElement : kEhtNotOffered;
+    if (!ap.hasOp) return kEhtBadElement;
+    if (j.refused) return kEhtRefused;
+    if (ap.opWidthMhz != 0u && ap.opWidthMhz < j.widthMhz) return kEhtWidth;
+    if (j.widthMhz == 160u && (!own.has160 || !ap.caps.has160)) return kEhtWidth;
+    if (ap.disabledSubch != 0u) return kEhtPunctured;
+    const uint8_t have[4] = { own.mcs80[0], own.mcs80[0], own.mcs80[1], own.mcs80[2] };
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (low4(ap.basicMcs[i]) > least(low4(have[i]), kMaxStreams) ||
+            high4(ap.basicMcs[i]) > least(high4(have[i]), kMaxStreams)) return kEhtBasicRates;
+    }
+    if (ap.rsnOverride != 0u) return kEhtOverride;
+    if (j.encrypted && ((ap.pairwise & suiteBit(kCipherCcmp)) == 0u || ap.groupCipher != kCipherCcmp)) return kEhtCipher;
+    if (j.needsPmf && !j.pmf) return kEhtNoPmf;
+    return kEhtUse;
+}
+
+inline uint8_t clampStreams(uint8_t both) {
+    return static_cast<uint8_t>(least(low4(both), kMaxStreams) | (least(high4(both), kMaxStreams) << 4));
+}
+
+// Our own EHT Capabilities element, header included. The stream maps fit the HE element of the same request
+// (B2 on 5 GHz, plus B3 for 160 MHz; B1 on 2.4 GHz). Returns the length, 0 when it does not fit or there is nothing to say.
+// Left out on purpose: every MAC feature (rTWT, SCS, TXOP sharing, EHT OM control need host support), 320 MHz,
+// beamforming towards the access point, and our PPE thresholds; instead the longest padding (20 us) is asked for.
+inline uint32_t buildEhtCapElement(uint8_t *out, uint32_t cap, const EhtCaps &own, bool width160) {
+    const uint32_t body = 1u + 2u + 9u + 3u + (width160 ? 3u : 0u);
+    if (!own.valid || cap < 2u + body || (width160 && !own.has160)) return 0u;
+    uint32_t phy0 = own.phy[0] & ~(kPhy0Mhz320 | kPhy0SuBeamformer | kPhy0BfeeSs320 | kPhy0SoundingDims);
+    uint32_t phy1 = own.phy[1] & ~(kPhy1PpePresent | kPhy1Dup6g | kPhy1UlMuNonOfdma | kPhy1MuBeamformer | (1u << 22));
+    if (!width160) {
+        phy0 &= ~kPhy0BfeeSs160;
+        phy1 &= ~(1u << 21); // MCS 15 in 160 MHz
+    }
+    phy1 |= 3u << kPhy1PaddingShift;
+    out[0] = kIeExtension;
+    out[1] = static_cast<uint8_t>(body);
+    out[2] = kExtEhtCap;
+    out[3] = 0u;
+    out[4] = 0u;
+    wrLe32(out + 5u, phy0);
+    wrLe32(out + 9u, phy1);
+    out[13] = static_cast<uint8_t>(own.phy[2] & 0x03u);
+    uint32_t p = 14u;
+    for (uint32_t i = 0u; i < 3u; ++i) out[p++] = clampStreams(own.mcs80[i]);
+    if (width160) for (uint32_t i = 0u; i < 3u; ++i) out[p++] = clampStreams(own.mcs160[i]);
+    return p;
+}
+
+inline uint32_t rateSet(const uint8_t map[3], const uint8_t own[3], bool peerReceives) {
+    uint32_t v = 0u;
+    static const uint8_t kFrom[4] = { 0u, 0u, 1u, 2u };
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint8_t a = map[kFrom[i]], b = own[kFrom[i]];
+        const uint8_t n = peerReceives ? least(low4(a), high4(b)) : least(high4(a), low4(b));
+        v |= static_cast<uint32_t>(least(n, kMaxStreams)) << (i * 4u);
+    }
+    return v;
+}
+
+// What the firmware is told about the access point in WMI_PEER_ASSOC
+inline void fillPeerEht(const EhtApInfo &ap, const EhtCaps &own, opd2515_wmi::PeerEhtCap *out) {
+    memset(out, 0, sizeof(*out));
+    const bool bfee = (own.phy[0] & kPhy0SuBeamformee) != 0u;
+    out->macCap = ap.caps.mac;
+    // We never beamform, so its beamformee bit goes; it may beamform towards us only if we can answer its sounding
+    out->phyCap[0] = ap.caps.phy[0] & ~(kPhy0Mhz320 | kPhy0SuBeamformee | (bfee ? 0u : kPhy0SuBeamformer));
+    out->phyCap[1] = (ap.caps.phy[1] & ~(kPhy1Mcs15 | (bfee ? 0u : kPhy1MuBeamformer))) | (ap.caps.phy[1] & own.phy[1] & kPhy1Mcs15);
+    out->phyCap[2] = ap.caps.phy[2];
+    out->ops = ap.opParams;
+    if (ap.caps.ppet.present) {
+        out->ppetNssM1 = ap.caps.ppet.nssM1;
+        out->ppetRuMask = ap.caps.ppet.ruMask;
+        memcpy(out->ppet, ap.caps.ppet.ppet, sizeof(out->ppet));
+    }
+    out->rxMcs[0] = rateSet(ap.caps.mcs80, own.mcs80, true);
+    out->txMcs[0] = rateSet(ap.caps.mcs80, own.mcs80, false);
+    if (ap.caps.has160 && own.has160) {
+        out->rxMcs[1] = rateSet(ap.caps.mcs160, own.mcs160, true);
+        out->txMcs[1] = rateSet(ap.caps.mcs160, own.mcs160, false);
+    }
+}
+
+// WMI_VDEV_PARAM_SET_EHT_MU_MODE as the stock driver sets it for a station
+inline uint32_t ehtMuMode(const EhtCaps &own) {
+    return 0x30u | ((own.phy[0] & kPhy0SuBeamformee) ? 0x05u : 0u);
+}
+
+// Highest transmit rate in 100 kbit/s: data tones * bits * streams / (12.8 us + 0.8 us)
+inline uint32_t ehtMaxRate100k(uint32_t widthMhz, uint32_t mcsSet) {
+    const uint32_t tones = widthMhz >= 160u ? 1960u : (widthMhz >= 80u ? 980u : (widthMhz >= 40u ? 468u : 234u));
+    static const uint8_t kSixBits[4] = { 30u, 40u, 50u, 60u }; // 6 * coded bits per tone at MCS 7, 9, 11, 13
+    uint32_t best = 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t v = ((mcsSet >> (i * 4u)) & 0xfu) * kSixBits[i];
+        if (v > best) best = v;
+    }
+    return tones * best * 100u / (6u * 136u);
+}
+
+// ---- Access points where 802.11be went wrong: the next join there is an ordinary 802.11ax one ----
+enum EhtFail : uint8_t {
+    kFailStart = 1,   // the firmware did not start the interface
+    kFailAssoc,       // refused or unanswered authentication or association
+    kFailPeer,        // the firmware did not take the peer
+    kFailKeys,        // no keys: also what a wrong password looks like
+    kFailLost,        // the link broke within kEhtTrialMs
+    kFailCrash,       // the Wi-Fi processor crashed
+};
+constexpr uint64_t kEhtTrialMs = 60000u;
+
+struct EhtRefusals {
+    struct Entry {
+        bool     used;
+        uint8_t  bssid[6];
+        uint8_t  why;
+        uint16_t status;
+    };
+    static constexpr uint32_t kMax = 8u;
+    Entry    entry[kMax];
+    uint32_t next;
+    uint32_t count[kFailCrash + 1u];
+
+    Entry *find(const uint8_t bssid[6]) {
+        for (Entry &e : entry) if (e.used && memcmp(e.bssid, bssid, 6u) == 0) return &e;
+        return nullptr;
+    }
+    void add(const uint8_t bssid[6], EhtFail why, uint16_t status) {
+        ++count[why];
+        Entry *e = find(bssid);
+        if (!e) {
+            e = &entry[next % kMax];
+            next = (next + 1u) % kMax;
+        }
+        e->used = true;
+        memcpy(e->bssid, bssid, 6u);
+        e->why = why;
+        e->status = status;
+    }
+    // Without 802.11be the keys failed as well: it was the password, so 802.11be gets another chance
+    void keysFailedWithout(const uint8_t bssid[6]) {
+        Entry *e = find(bssid);
+        if (e && e->why == kFailKeys) e->used = false;
+    }
+    void clear() { memset(this, 0, sizeof(*this)); }
+};
 
 } // namespace opd2515_eht

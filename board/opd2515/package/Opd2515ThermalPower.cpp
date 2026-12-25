@@ -2686,6 +2686,7 @@ extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
 extern "C" void opd2515_camera_set_af(uint32_t on);   // Opd2515Camera.cpp
 extern "C" void opd2515_video_tune_clock(uint32_t mhz);   // Opd2515VideoProbe.cpp
 extern "C" void opd2515_wifi_tune_follow(uint32_t on);   // Opd2515Wifi.cpp
+extern "C" void opd2515_wifi_tune_eht(uint32_t on);
 extern "C" void opd2515_camera_set_irq(uint32_t on);
 extern "C" void opd2515_camera_set_auto(uint32_t on);
 extern "C" void opd2515_camera_set_hz(uint32_t hz);
@@ -2759,6 +2760,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "screen.aodto", 1u,  1439u,  nullptr,       opd2515_aod_to },    // to this one, both the same = all day
     { "screen.aodsleep", 1u, 1u,   nullptr,       opd2515_aod_in_sleep },   // and it goes on while the tablet sleeps
     { "wifi.follow", 1u,   1u,     nullptr,       opd2515_wifi_tune_follow },   // 1 = along with the access point to another channel, 0 (default) = off
+    { "wifi.eht",   1u,    1u,     nullptr,       opd2515_wifi_tune_eht },     // Wi-Fi 7 (802.11be) on one link, from the next connection on
     { "sound.rest", 1u,    1u,     nullptr,       opd2515_audio_tune_rest },   // 1 = the sound chain is off while nobody plays or records, 0 (default) = always on
     { "power.macos", 1u,   1u,     nullptr,       opd2515_power_report_set },   // 1 (default) = powermetrics can read the clocks, 0 = not (Opd2515PowerReport.cpp)
     { "thermal.macos", 1u, 1u,     nullptr,       opd2515_thermal_mac_set },   // 1 = macOS and its programs learn how hot the tablet is, 0 (default) = off

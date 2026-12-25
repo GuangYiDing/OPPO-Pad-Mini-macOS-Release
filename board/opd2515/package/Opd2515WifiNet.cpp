@@ -1004,7 +1004,11 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             w[1] = 0x1u | 0x2u | 0x4u | 0x8u | 0x10u | 0x80u | 0x100u; // 11a/b/g/n/ac/ax
             uint32_t actPhy = 0u;
             if (st.state == OPD_STA_UP) {
-                if (st.phyMode == 3u)      actPhy = 0x100u; // 802.11ax HE
+                if (st.phyMode == 4u) {
+                    actPhy = 0x200u;                        // 802.11be EHT
+                    w[1] |= actPhy;
+                }
+                else if (st.phyMode == 3u) actPhy = 0x100u; // 802.11ax HE
                 else if (st.phyMode == 2u) actPhy = 0x80u;  // 802.11ac VHT
                 else if (st.phyMode == 1u) actPhy = 0x10u;  // 802.11n HT
                 else                       actPhy = 0x4u;   // 11a/g

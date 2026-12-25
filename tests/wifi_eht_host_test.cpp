@@ -7,6 +7,7 @@
 // so that AddressSanitizer sees each read past the end.
 
 #include "Opd2515WifiEht.h"
+#include "Opd2515Wpa2.h"
 
 #include <cassert>
 #include <cmath>
@@ -176,6 +177,7 @@ static void testCapabilityLengths() {
     assert(!fits(2, 0x00, true) && fits(3, 0x00, true) && c.has80 && !c.has160);
     assert(!fits(3, 0x00, false) && fits(4, 0x00, false) && c.nMcs20 == 4 && !c.has80);
     assert(!fits(2, 0x02, true) && fits(3, 0x02, true));
+    assert(fits(3, 0x02, true, true) && c.has80 && !c.has320); // the 320 MHz bit is reserved on 2.4 GHz
     assert(!fits(2, 0x04, true) && fits(3, 0x04, true));
     assert(!fits(5, 0x0c, true) && fits(6, 0x0c, true) && c.has160);
     assert(!fits(8, 0x0c, true, true) && fits(9, 0x0c, true, true) && c.has320);
@@ -378,6 +380,266 @@ static void testChipCaps() {
     }
 }
 
+// ---- The decision ----
+static EhtJoin join160() {
+    EhtJoin j = {};
+    j.enabled = j.is5g = j.he = j.encrypted = true;
+    j.widthMhz = 160;
+    return j;
+}
+
+static void testDecision() {
+    const EhtChip c = chip(ext2Event({ macPhyExt(true, false), macPhyExt(false, true) }));
+    const EhtApInfo good = parse(router160());
+    const EhtJoin j = join160();
+    assert(decideEht(j, good, c) == kEhtUse);
+    // Everything that keeps the join at 802.11ax
+    { EhtJoin x = j; x.enabled = false; assert(decideEht(x, good, c) == kEhtOff); }
+    { EhtJoin x = j; x.refused = true; assert(decideEht(x, good, c) == kEhtRefused); }
+    { EhtJoin x = j; x.he = false; assert(decideEht(x, good, c) == kEhtNoHe); }
+    assert(decideEht(j, good, EhtChip{}) == kEhtNoChip);
+    { EhtChip x = c; x.band5g.valid = false; assert(decideEht(j, good, x) == kEhtNoChip); }
+    { EhtChip x = c; x.band5g.has160 = false; assert(decideEht(j, good, x) == kEhtWidth); }
+    Bytes ax = element(48, rsnBody(4, { 4 }, { 2 }, 0));
+    put(ax, heCap(0x0c));
+    assert(decideEht(j, parse(ax), c) == kEhtNotOffered);
+    { Bytes b = ax; put(b, extElement(108, ehtCapBody({}))); assert(decideEht(j, parse(b), c) == kEhtBadElement); }   // no operation
+    { Bytes b = ax; put(b, extElement(106, ehtOpBody(3, 42, 50))); assert(decideEht(j, parse(b), c) == kEhtBadElement); } // no capabilities
+    { Bytes b = router160(); put(b, extElement(107, { 0, 0, 1 })); EhtApInfo a = parse(b); assert(a.badElements == 0); }  // a second one is not read
+    auto with = [&](uint8_t width, bool punct, uint16_t map, const Bytes &rsn, const Bytes &extra = {}) {
+        Bytes b = element(48, rsn);
+        put(b, heCap(0x0c));
+        put(b, extElement(108, ehtCapBody({})));
+        put(b, extElement(106, ehtOpBody(width, 42, 50, punct, map)));
+        put(b, extra);
+        return parse(b);
+    };
+    const Bytes psk = rsnBody(4, { 4 }, { 2 }, 0);
+    assert(decideEht(j, with(2, false, 0, psk), c) == kEhtWidth);
+    { EhtJoin x = j; x.widthMhz = 80; assert(decideEht(x, with(2, false, 0, psk), c) == kEhtUse); }
+    { EhtJoin x = j; x.widthMhz = 80; assert(decideEht(x, with(4, false, 0, psk), c) == kEhtUse); }
+    assert(decideEht(j, with(3, true, 0x0004, psk), c) == kEhtPunctured);
+    assert(decideEht(j, with(3, true, 0, psk), c) == kEhtUse);
+    assert(decideEht(j, with(3, false, 0, rsnBody(2, { 4 }, { 2 }, 0)), c) == kEhtCipher);          // TKIP group
+    assert(decideEht(j, with(3, false, 0, rsnBody(9, { 9 }, { 24 }, 0x00c0)), c) == kEhtCipher);    // GCMP-256 only
+    assert(decideEht(j, with(3, false, 0, rsnBody(4, { 9, 4 }, { 8, 24 }, 0x00c0)), c) == kEhtUse); // CCMP is still allowed
+    assert(decideEht(j, with(3, false, 0, psk, element(221, { 0x50, 0x6f, 0x9a, 0x2a, 1, 0 })), c) == kEhtOverride);
+    { EhtJoin x = j; x.needsPmf = true; assert(decideEht(x, good, c) == kEhtNoPmf); x.pmf = true; assert(decideEht(x, good, c) == kEhtUse); }
+    { EhtJoin x = j; x.encrypted = false; Bytes b = heCap(0x0c); put(b, extElement(108, ehtCapBody({}))); put(b, extElement(106, ehtOpBody(3, 42, 50)));
+      assert(decideEht(x, parse(b), c) == kEhtUse); }
+    // Basic rates: three streams, or MCS 12-13 that the chip lacks
+    { EhtApInfo a = good; a.basicMcs[0] = 0x13; assert(decideEht(j, a, c) == kEhtBasicRates); a.basicMcs[0] = 0x31; assert(decideEht(j, a, c) == kEhtBasicRates);
+      a.basicMcs[0] = 0x22; a.basicMcs[3] = 0x22; assert(decideEht(j, a, c) == kEhtUse);
+      EhtChip x = c; x.band5g.mcs80[2] = 0x11; assert(decideEht(j, a, x) == kEhtBasicRates); }
+    for (uint8_t i = 0; i < kEhtWhyCount; ++i) assert(ehtWhyText(i) && ehtWhyText(i)[0] != '?');
+    assert(ehtWhyText(kEhtWhyCount)[0] == '?');
+}
+
+// ---- What we send ----
+static EhtCaps chipEverything() {
+    EhtCaps c = {};
+    c.valid = c.has80 = c.has160 = c.has320 = true;
+    c.mac = 0xffff;
+    c.phy[0] = c.phy[1] = 0xffffffff;
+    c.phy[2] = 0xff;
+    std::memset(c.mcs80, 0x44, 3);
+    std::memset(c.mcs160, 0x22, 2);
+    c.mcs160[2] = 0x12;
+    std::memset(c.mcs320, 0x44, 3);
+    return c;
+}
+
+static bool bitOf(const uint8_t *field, unsigned bit) { return ((field[bit / 8] >> (bit % 8)) & 1) != 0; }
+
+static void testCapabilityElement() {
+    const EhtCaps own = chipEverything();
+    for (bool wide : { false, true }) {
+        const uint32_t want = wide ? 20u : 17u;
+        for (uint32_t cap = 0; cap < want; ++cap) {
+            std::unique_ptr<uint8_t[]> small(new uint8_t[cap]);
+            assert(buildEhtCapElement(small.get(), cap, own, wide) == 0);
+        }
+        std::unique_ptr<uint8_t[]> out(new uint8_t[want]);
+        assert(buildEhtCapElement(out.get(), want, own, wide) == want);
+        assert(out[0] == 255 && out[1] == want - 2 && out[2] == 108);
+        assert(out[3] == 0 && out[4] == 0);
+        const uint8_t *phy = &out[5];
+        // Never claimed: reserved B0, 320 MHz and its fields, anything a beamformer does, 6 GHz duplicates
+        for (unsigned b : { 1u, 5u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 43u, 54u, 55u, 57u, 58u, 59u, 60u, 61u, 62u }) assert(!bitOf(phy, b));
+        for (unsigned b : { 6u, 7u, 8u, 9u, 25u, 44u, 45u, 51u, 52u, 64u, 65u }) assert(bitOf(phy, b));
+        for (unsigned b : { 10u, 11u, 12u, 53u }) assert(bitOf(phy, b) == wide);
+        assert(out[14] == 0x22 && out[15] == 0x22 && out[16] == 0x22); // two antennas, whatever the chip says
+        if (wide) assert(out[17] == 0x22 && out[18] == 0x22 && out[19] == 0x12);
+        // Our own request read as an access point reads it
+        EhtCaps back;
+        assert(parseEhtCaps(&out[3], want - 3, wide ? 0x0c : 0x04, false, &back) && back.has160 == wide && !back.ppet.present);
+        assert(!parseEhtCaps(&out[3], want - 4, wide ? 0x0c : 0x04, false, &back));
+    }
+    EhtCaps none = own;
+    none.valid = false;
+    uint8_t buf[32];
+    EhtCaps bare = own;
+    bare.phy[0] = bare.phy[1] = bare.phy[2] = 0;
+    assert(buildEhtCapElement(buf, sizeof(buf), bare, false) == 17 && buf[5] == 0 && buf[10] == 0x30); // B44, B45: 20 us padding
+    assert(buildEhtCapElement(buf, sizeof(buf), none, false) == 0);
+    none = own;
+    none.has160 = false;
+    assert(buildEhtCapElement(buf, sizeof(buf), none, true) == 0 && buildEhtCapElement(buf, sizeof(buf), none, false) == 17);
+}
+
+static void testPeer() {
+    CapSpec s;
+    s.ppe = true;
+    const EhtApInfo ap = parse(router160(s));
+    EhtCaps own = chip(ext2Event({ macPhyExt(false, true) })).band5g;
+    opd2515_wmi::PeerEhtCap p;
+    fillPeerEht(ap, own, &p);
+    assert(p.macCap == 0x0182 && p.ops == 0x01);
+    assert(p.phyCap[0] == ((1u << 5) | (3u << 7) | (1u << 16)));     // its beamformer stays: we answer sounding
+    assert(p.phyCap[1] == ((1u << 11) | (2u << 12) | (7u << 19) | (3u << 28)));
+    assert(p.phyCap[2] == 0x02);
+    assert(p.ppetNssM1 == 1 && p.ppetRuMask == 7 && p.ppet[0] == ap.caps.ppet.ppet[0] && p.ppet[1] == ap.caps.ppet.ppet[1] && p.ppet[2] == 0);
+    assert(p.rxMcs[0] == 0x2222 && p.txMcs[0] == 0x2222);
+    // 160 MHz, MCS 12-13: map byte 0x12 = it receives 2 and sends 1; the chip's map is the same, so 1 both ways
+    assert(p.rxMcs[1] == 0x1222 && p.txMcs[1] == 0x1222);
+    own.phy[0] &= ~(1u << 6);                                        // we cannot answer sounding
+    own.phy[1] &= ~(1u << 20);                                       // no MCS 15 in 80 MHz
+    std::memset(own.mcs160, 0x42, 3);
+    own.mcs160[2] = 0x40;
+    fillPeerEht(ap, own, &p);
+    assert(!(p.phyCap[0] & (1u << 5)) && !(p.phyCap[1] & (3u << 28)) && (p.phyCap[1] & (0xfu << 19)) == (5u << 19));
+    assert(p.rxMcs[1] == 0x2222 && p.txMcs[1] == 0x0222);
+    EhtApInfo wideAp = ap;
+    wideAp.caps.phy[0] |= 0x42;                                      // 320 MHz and beamformee
+    fillPeerEht(wideAp, own, &p);
+    assert(!(p.phyCap[0] & 0x42));
+    assert(ehtMuMode(own) == 0x30);
+    own.phy[0] |= 1u << 6;
+    assert(ehtMuMode(own) == 0x35); // the stock driver's sum for a station that only answers beamforming
+}
+
+static void testRates() {
+    const struct { uint32_t mhz; double tones; } widths[] = { { 20, 234 }, { 40, 468 }, { 80, 980 }, { 160, 1960 } };
+    const struct { uint32_t set; double bits; int nss; } mcs[] = {
+        { 0x0002, 6 * 5 / 6.0, 2 }, { 0x0022, 8 * 5 / 6.0, 2 }, { 0x0222, 10 * 5 / 6.0, 2 }, { 0x2222, 12 * 5 / 6.0, 2 }, { 0x1111, 10, 1 } };
+    for (const auto &w : widths) for (const auto &m : mcs) {
+        const double mbps = w.tones * m.bits * m.nss / 13.6;
+        assert(std::fabs(ehtMaxRate100k(w.mhz, m.set) / 10.0 - mbps) < 0.11);
+    }
+    assert(ehtMaxRate100k(160, 0x2222) == 28823);  // the 2882 Mbit/s of the stock system
+    assert(ehtMaxRate100k(160, 0x1222) == 24019);  // one stream of MCS 13 is less than two of MCS 11
+    assert(ehtMaxRate100k(80, 0) == 0);
+}
+
+static void testRefusals() {
+    EhtRefusals r = {};
+    uint8_t mac[6] = { 2, 0, 0, 0, 0, 0 };
+    assert(!r.find(mac));
+    r.add(mac, kFailAssoc, 17);
+    assert(r.find(mac) && r.find(mac)->status == 17 && r.count[kFailAssoc] == 1);
+    r.keysFailedWithout(mac);
+    assert(r.find(mac));                // only a key failure can have been the password
+    r.add(mac, kFailKeys, 15);          // same network again: no second entry
+    assert(r.next == 1 && r.find(mac)->why == kFailKeys);
+    r.keysFailedWithout(mac);
+    assert(!r.find(mac));
+    for (uint8_t i = 1; i <= 9; ++i) { mac[5] = i; r.add(mac, kFailLost, i); }
+    mac[5] = 1; assert(!r.find(mac));   // the oldest gives way
+    mac[5] = 2; assert(r.find(mac));
+    mac[5] = 9; assert(r.find(mac));
+    r.clear();
+    assert(!r.find(mac) && r.count[kFailLost] == 0);
+}
+
+// ---- The firmware commands and the association request ----
+static uint32_t rd(const uint8_t *b, size_t at) { return opd2515_wmi::rdLe32(b + at); }
+
+static void testCommands() {
+    using namespace opd2515_wmi;
+    static const uint8_t mac[6] = { 2, 0, 0, 0, 0, 1 }, bssid[6] = { 2, 0, 0, 0, 0, 2 };
+    const EhtApInfo ap = parse(router160());
+    const EhtCaps own = chip(ext2Event({ macPhyExt(false, true) })).band5g;
+    PeerEhtCap eht;
+    fillPeerEht(ap, own, &eht);
+    eht.ppetNssM1 = 1; eht.ppetRuMask = 7; eht.ppet[0] = 0xa0a0a0a0; eht.ppet[7] = 0xb0b0b0b0;
+    eht.txMcs[0] = 0x0122; eht.txMcs[1] = 0x0012;
+    const PeerHeCap he = { 0x1a080001, 0x1044, { 0x9202200c, 0x102f126e, 0xc00 } };
+    uint8_t plain[1024], with[1024];
+    const struct { bool is5, vht, h160; uint32_t mode, rates; } cases[] = {
+        { true, true, true, 28, 2 }, { true, true, false, 26, 1 }, { true, false, false, 24, 1 }, { false, false, false, 31, 1 } };
+    for (const auto &k : cases) {
+        const uint32_t n0 = buildWmiPeerAssocCmd(plain, sizeof(plain), 0, bssid, 5, 0x431, k.is5, true, true, k.vht, false, true, k.h160, 0x3ff4, &he);
+        const uint32_t n1 = buildWmiPeerAssocCmd(with, sizeof(with), 0, bssid, 5, 0x431, k.is5, true, true, k.vht, false, true, k.h160, 0x3ff4, &he,
+                                                 kWmiAuthWpa2Psk, &eht);
+        assert(n1 == n0 + 12 * k.rates);
+        assert(rd(with, 0x3c) == k.mode && rd(plain, 0x3c) == (k.is5 ? (k.h160 ? 20u : k.vht ? 18u : 16u) : 21u));
+        assert(rd(with, 0xb0) == 1 && rd(plain, 0xb0) == 0 && rd(with, 0xb4) == 0xffffffff);
+        assert(rd(with, 0xb8) == eht.macCap && rd(with, 0xbc) == 0 && rd(with, 0xc0) == eht.phyCap[0] && rd(with, 0xc4) == eht.phyCap[1] &&
+               rd(with, 0xc8) == eht.phyCap[2] && rd(with, 0xcc) == eht.ops);
+        assert(rd(with, 0xd0) == 1 && rd(with, 0xd4) == 7 && rd(with, 0xd8) == 0xa0a0a0a0 && rd(with, 0xf4) == 0xb0b0b0b0);
+        // Outside the mode, the 802.11be words and the rate array nothing may differ
+        for (uint32_t i = 0; i < 0x118; i += 4) if (i != 0x3c && (i < 0xb0 || i > 0xf4 || i == 0xb4)) assert(rd(with, i) == rd(plain, i));
+        const uint32_t arr = n0 - 12; // EHT rates, partner links, link mapping: three empty arrays without it
+        assert(std::memcmp(with + 0x118, plain + 0x118, arr - 0x118) == 0);
+        assert(rd(plain, arr) == 0x00120000 && rd(with, arr) == (0x00120000u | (12 * k.rates)));
+        for (uint32_t i = 0; i < k.rates; ++i) {
+            const uint32_t at = arr + 4 + 12 * i;
+            assert(rd(with, at) == 0x03c40008 && rd(with, at + 4) == eht.rxMcs[i] && rd(with, at + 8) == eht.txMcs[i]);
+        }
+        assert(rd(with, n1 - 8) == 0x00120000 && rd(with, n1 - 4) == 0x00120000);
+        assert(buildWmiPeerAssocCmd(with, n1 - 1, 0, bssid, 5, 0x431, k.is5, true, true, k.vht, false, true, k.h160, 0x3ff4, &he, kWmiAuthWpa2Psk, &eht) == 0);
+        // Without 802.11ax there is no 802.11be
+        const uint32_t v = buildWmiPeerAssocCmd(with, sizeof(with), 0, bssid, 5, 0x431, k.is5, true, true, k.vht, false, false, false, 0, nullptr,
+                                                kWmiAuthWpa2Psk, &eht);
+        assert(v && rd(with, 0xb0) == 0 && rd(with, 0x3c) < 16);
+    }
+    uint8_t start[0xc0];
+    static const uint8_t ssid[4] = { 't', 'e', 's', 't' };
+    buildWmiVdevStartCmd(start, 0, 5220, kWmiPhyMode11beEht160, ssid, 4, 100, 0, 5210, 5250, 0x3ff4);
+    assert(rd(start, 0x54) == 0x3ff4 && rd(start, 0x6c) == 0 && rd(start, 0x70) == 0xffffffff);
+    assert(rd(start, 0x90) == 5220 && rd(start, 0x94) == 5210 && rd(start, 0x98) == 5250);
+    assert((rd(start, 0x9c) & 0x3f) == 28 && (rd(start, 0x9c) & ~0x3fu) == ((1u << 11) | (1u << 12) | (1u << 17)));
+    buildWmiVdevStartCmd(start, 0, 2437, kWmiPhyMode11beEht20, ssid, 4);
+    assert((rd(start, 0x9c) & 0x3f) == 31); // the firmware stops with an assertion on a 5 GHz mode here
+    const uint32_t freqs[3] = { 2412, 5180, 5260 };
+    uint8_t l0[256], l1[256];
+    const uint32_t len = buildWmiScanChanListCmd(l0, sizeof(l0), freqs, 3);
+    assert(len == buildWmiScanChanListCmd(l1, sizeof(l1), freqs, 3, 0, false, true));
+    for (uint32_t i = 0; i < len; i += 4) {
+        const bool flags = i >= 0x14 && (i - 0x14) % 28 == 0x10;
+        assert(rd(l1, i) == (rd(l0, i) | (flags ? 1u << 21 : 0u)));
+    }
+
+    // Association request: the element stands before the vendor elements, everything else stays
+    uint8_t element160[24];
+    const uint32_t en = buildEhtCapElement(element160, sizeof(element160), own, true);
+    uint8_t a0[384], a1[384];
+    auto request = [&](uint8_t *out, uint32_t cap, bool he11ax, const uint8_t *e, uint32_t n) {
+        return opd2515_wpa2::buildAssocReqFrame(out, cap, mac, bssid, ssid, 4, true, true, 7, 4, true, 2, false, false, he11ax, he11ax,
+                                                false, 2, 0xffff, e, n);
+    };
+    const uint32_t n0 = request(a0, sizeof(a0), true, nullptr, 0), n1 = request(a1, sizeof(a1), true, element160, en);
+    assert(n1 == n0 + en);
+    const uint32_t at = n0 - 9; // the WMM element is last
+    assert(a0[at] == 0xdd && std::memcmp(a0, a1, at) == 0 && std::memcmp(a1 + at, element160, en) == 0 && std::memcmp(a1 + at + en, a0 + at, 9) == 0);
+    assert(request(a1, sizeof(a1), false, element160, en) == request(a0, sizeof(a0), false, nullptr, 0));
+    assert(request(a1, 224 + en - 1, true, element160, en) == 0 && request(a1, 224 + en, true, element160, en) == n1);
+    EhtApInfo self = parse(Bytes(a1 + 28, a1 + n1));
+    assert(self.caps.valid && self.caps.has160 && !self.truncated && self.badElements == 0);
+}
+
+// Digests of all builder outputs over a grid of arguments, taken from the revision before 802.11be was added:
+// with the switch off each byte that goes to the firmware or on the air is the same as before.
+#include "wifi_eht_golden.h"
+static void testUnchangedWhenOff() {
+    const GoldenDigests d = goldenDigests();
+    if (d.start != kGoldenStart || d.assoc != kGoldenAssoc || d.request != kGoldenRequest || d.channels != kGoldenChannels) {
+        std::fprintf(stderr, "digests %016llx %016llx %016llx %016llx\n", (unsigned long long)d.start, (unsigned long long)d.assoc,
+                     (unsigned long long)d.request, (unsigned long long)d.channels);
+        assert(false);
+    }
+}
+
 int main() {
     testRouterOffer();
     testCapabilityLengths();
@@ -388,6 +650,13 @@ int main() {
     testVhtWidth();
     testHostileFrames();
     testChipCaps();
+    testDecision();
+    testCapabilityElement();
+    testPeer();
+    testRates();
+    testRefusals();
+    testCommands();
+    testUnchangedWhenOff();
     std::printf("PASS: Wi-Fi 7 station codecs\n");
     return 0;
 }

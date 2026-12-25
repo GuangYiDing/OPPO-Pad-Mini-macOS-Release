@@ -61,6 +61,7 @@ static const OpdKnob knobs[] = {
     { "screen.aodsleep", 0, 1, 0,    "s6 tune screen.aodsleep %ld" },// and it goes on while the tablet sleeps
     { "screen.aod",      0, 3, 0,    "s6 tune screen.aod %ld" },     // a clock on the dark screen: 1 dim, 2 bright, 3 by the light
     { "wifi.follow",     0, 1, 0,    "s6 tune wifi.follow %ld" },    // 1 = the connection goes along when the router moves to another channel
+    { "wifi.eht",        0, 1, 0,    "s6 tune wifi.eht %ld" },       // 1 = Wi-Fi 7 where the router offers it, from the next connection on
     { "thermal.macos",   0, 1, 0,    "s6 tune thermal.macos %ld" },  // macOS and its programs learn how hot the tablet is (default OFF per Hot-Toggle First)
     { "torch.dark",      0, 1, 0,    "s6 tune torch.dark %ld" },     // 1 = the torch stays on when the screen goes dark (default OFF per Hot-Toggle First)
 };

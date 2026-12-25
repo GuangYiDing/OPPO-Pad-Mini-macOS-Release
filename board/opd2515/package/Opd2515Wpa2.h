@@ -713,8 +713,10 @@ inline uint32_t buildAssocReqFrame(uint8_t *out, uint32_t cap,
                                    bool he = false, bool he160 = false,
                                    bool appleHsIe = false,
                                    uint8_t appleHsFlags = 0x02u,
-                                   uint16_t rsnCapOverride = 0xffffu) {
+                                   uint16_t rsnCapOverride = 0xffffu,
+                                   const uint8_t *ehtCap = nullptr, uint32_t ehtCapLen = 0u) {
     if (cap < 224u || ssidLen > 32u) return 0u;
+    if (ehtCapLen > cap - 224u) return 0u;
     const bool useVht80 = vht80 && is5Ghz;
     const bool useHe160 = he && he160 && is5Ghz;
     uint32_t p = 0u;
@@ -811,6 +813,12 @@ inline uint32_t buildAssocReqFrame(uint8_t *out, uint32_t cap,
             out[p++] = 0xfau; out[p++] = 0xffu;
             out[p++] = 0xfau; out[p++] = 0xffu;
         }
+    }
+
+    // IE 255 ext 108: EHT Capabilities, a finished element from opd2515_eht::buildEhtCapElement
+    if (he && ehtCap && ehtCapLen > 0u) {
+        memcpy(out + p, ehtCap, ehtCapLen);
+        p += ehtCapLen;
     }
 
     // IE 221: WMM Info Element (9B, required for QoS/HT peers matching kPeerFlagQos)
