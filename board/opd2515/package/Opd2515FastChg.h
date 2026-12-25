@@ -45,6 +45,9 @@ int  opd2515_battery_get_soccp_temp(int32_t *outCentiC);
 // Around a sleep of the whole tablet, in which nobody watches a session. 1 = off, the way the switch does it, and wait for its end
 // (0 = ended, -1 = not within 5 s); 0 = armed again as before.
 int  opd2515_fastchg_sleep(int on);
+// For a sleep on battery: the master pump tells of a charger being plugged in by pulling its interrupt line low (GPIO 61). 1 = it watches (on),
+// it has seen one (off).
+int  opd2515_fastchg_plug_watch(int on);
 
 #ifdef __cplusplus
 }

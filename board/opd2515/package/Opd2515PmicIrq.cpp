@@ -18,6 +18,7 @@ void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
 int armcpu_spi_mask(uint32_t intid, bool masked);
+int opd2515_fastchg_plug_watch(int on);
 }
 
 using namespace opd2515_pmic_irq;
@@ -186,6 +187,59 @@ void attachThread(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 
+// ---- Pins that end a sleep ----
+// Linux pinctrl-alor.c maps some pins of the main chip to inputs of the wake controller. A pin's registers: +0 config, +4 level (bit 0),
+// +8 interrupt (bit 6 wake line present, bit 7 on).
+struct WakePin {
+    uint32_t gpio, pdcPin;
+    PdcTrigger edge;
+    volatile uint8_t *va;
+    volatile uint32_t on, hits;
+    volatile int32_t rc;
+    uint32_t pdcWas, intrWas;
+};
+// The Hall sensor of the cover (BU52053NVX, output low near the magnet): the tablet's own sensor registry has "dri_irq_num 88,
+// irq_is_chip_pin 1". The audio processor reads it while awake. Both edges arrive, only an open cover wakes.
+static_assert(pdcIntid(136u) == OPD_COVER_INTID && pdcIntid(139u) == OPD_PLUG_INTID, "the pins and their interrupts");
+WakePin gCover = {88u, 136u, kPdcBothEdges, nullptr, 0u, 0u, 1, 0u, 0u};
+// The charge pump, which pulls the line low for a moment when a charger is plugged in (Opd2515FastChg.cpp). In use only for a sleep.
+WakePin gPlug = {61u, 139u, kPdcFalling, nullptr, 0u, 0u, 1, 0u, 0u};
+void onWakePin(void *pin) { WakePin *w = static_cast<WakePin *>(pin); w->hits = w->hits + 1u; }
+
+int wakePinSet(WakePin &w, bool on) {
+    const uint32_t cfg = pdcConfigReg(w.pdcPin);
+    if (!gPdcVa || gPdcVer < kPdcEnableInConfig) return -1;
+    if (!w.va) w.va = map(0x0f000000ULL + 0x100000ULL + w.gpio * 0x1000ULL, 0x10u, true);
+    if (!w.va) return -2;
+    if (!on) {
+        if (w.on) wr(gPdcVa, cfg, w.pdcWas);
+        w.on = 0u;
+        return 0;
+    }
+    if (w.on) return 0;
+    w.intrWas = rd(w.va, 8u);
+    if ((w.intrWas & (1u << 6)) != 0u && (w.intrWas & (1u << 7)) == 0u) wr(w.va, 8u, w.intrWas | (1u << 7));
+    w.pdcWas = rd(gPdcVa, cfg);
+    wr(gPdcVa, cfg, pdcConfig(w.pdcWas, w.edge));
+    if (w.rc != 0) w.rc = armcpu_spi_attach(pdcIntid(w.pdcPin), true, onWakePin, &w, nullptr, nullptr);
+    if (w.rc == 0) w.on = 1u;
+    return w.rc;
+}
+void wakePinShow(const char *name, const WakePin &w) {
+    sm8845_usbcon_printf("\r\n[pirq] %s on=%u rc=%d edges=%u level=%u pin=0x%x intr=0x%x was 0x%x pdc=0x%x was 0x%x\r\n", name, w.on, w.rc, w.hits, w.va ? rd(w.va, 4u) & 1u : 9u,
+                         w.va ? rd(w.va, 0u) : 0u, w.va ? rd(w.va, 8u) : 0u, w.intrWas, gPdcVa ? rd(gPdcVa, pdcConfigReg(w.pdcPin)) : 0u, w.pdcWas);
+}
+int plugSet(bool on) {
+    if (!on) {
+        (void)wakePinSet(gPlug, false);
+        return opd2515_fastchg_plug_watch(0);
+    }
+    if (opd2515_fastchg_plug_watch(1) == 0) return 0;
+    if (wakePinSet(gPlug, true) == 0) return 1;
+    (void)opd2515_fastchg_plug_watch(0);
+    return 0;
+}
+
 int clockNow(uint32_t *seconds) {
     uint32_t v = 0;
     for (uint32_t i = 0; i < 4u; ++i) {
@@ -198,10 +252,15 @@ int clockNow(uint32_t *seconds) {
     return 0;
 }
 
-int cmdPirq(const char *line) {   // pirq | pirq batt | pirq alarm <seconds>
+int cmdPirq(const char *line) {   // pirq | pirq batt | pirq pins | pirq alarm <seconds>
     if (!line || strncmp(line, "pirq", 4) != 0 || (line[4] != '\0' && line[4] != ' ')) return 0;
     if (strncmp(line, "pirq alarm ", 11) == 0)
         sm8845_usbcon_printf("\r\n[pirq] alarm rc=%d\r\n", opd2515_pmic_alarm(static_cast<uint32_t>(strtoul(line + 11, nullptr, 0))));
+    if (strcmp(line, "pirq pins") == 0) {   // the cover and the charger, awake: the last sleep's setting, edges seen, level now
+        wakePinShow("cover", gCover);
+        wakePinShow("plug", gPlug);
+        return 1;
+    }
     if (strcmp(line, "pirq batt") == 0) {
         int32_t i[3] = {};
         uint32_t uv = 0;
@@ -255,6 +314,14 @@ extern "C" void opd2515_pmic_irq_init(uint32_t volDownPpid, void (*keyDown)(void
     thread_t th = nullptr;
     if (kernel_thread_start(attachThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
 }
+
+extern "C" int opd2515_cover_set(int on) { return wakePinSet(gCover, on != 0) == 0 && on ? 1 : 0; }
+
+extern "C" int opd2515_cover_should_wake(void) { return gCover.on && gCover.va && (rd(gCover.va, 4u) & 1u) != 0u ? OpdPmicCover : OpdPmicNone; }
+
+extern "C" int opd2515_plug_wake_set(int on) { return plugSet(on != 0); }
+
+extern "C" int opd2515_plug_should_wake(void) { return gPlug.on ? OpdPmicPlug : OpdPmicNone; }
 
 extern "C" int opd2515_pmic_irq_armed(void) { return gArmed ? 1 : 0; }
 

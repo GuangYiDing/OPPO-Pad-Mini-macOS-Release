@@ -273,6 +273,7 @@ constexpr uint8_t kScRegPmid2Out1     = 0x0du; // bit3=UVP, bit2=OVP
 constexpr uint8_t kScRegIntStat       = 0x0eu;
 constexpr uint8_t kScRegIntFlag       = 0x0fu; // bit7=VOUT_OVP,6=VBAT_OVP,5=IBAT_OCP,4=VBUS_OVP,3=IBUS_OCP
 constexpr uint8_t kScRegIntMask       = 0x10u;
+constexpr uint8_t kScIntAdapter       = 0x02u; // "adapter inserted", the same bit in 0x0f and 0x10
 constexpr uint8_t kScRegAdcCtrl       = 0x11u; // bit7=ADC_EN, bit5=ADC_FREEZE
 constexpr uint8_t kScRegAdcIbusHi     = 0x13u; // 0x13..0x1c: 10 bytes (5 × 12-bit BE)
 constexpr uint8_t kScRegDpdmCtrl      = 0x21u;

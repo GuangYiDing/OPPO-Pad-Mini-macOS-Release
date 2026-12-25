@@ -2142,6 +2142,38 @@ extern "C" int opd2515_fastchg_sleep(int on) {
     return 0;
 }
 
+extern "C" int opd2515_fastchg_plug_watch(int on) {
+    static bool watching = false;   // the thread that puts the tablet to sleep is the only caller
+    if (on == 0 && !watching) return 0;
+    if (on != 0) {
+        if (watching) return 1;
+        Opd2515BatteryTelemetry t = {};
+        opd2515_battery_get_telemetry(&t);
+        if (!t.up || t.usbOnline != 0u || __atomic_load_n(&gFc.workerRunning, __ATOMIC_ACQUIRE) != 0u) return 0;   // a charger is there already
+    }
+    BbI2cBus bus;
+    uint8_t flags = 0u, mask = 0u;
+    int rc = -1;
+    if (bus.begin(kGpioMasterSda, kGpioMasterScl)) {   // awake it stays masked as in the stock driver, the firmware tells of the plug then
+        rc = bus.writeReg8(kI2cAddrSc8547, kScRegIntMask, on != 0 ? 0x00u : kScIntAdapter);
+        if (rc == 0) rc = bus.readReg8(kI2cAddrSc8547, kScRegIntMask, &mask);
+        if (rc == 0) rc = bus.readReg8(kI2cAddrSc8547, kScRegIntFlag, &flags);   // reading clears them
+    }
+    bus.end();
+    if (on == 0) {
+        watching = false;
+        return rc == 0 && (flags & kScIntAdapter) != 0u ? 1 : 0;
+    }
+    if (rc != 0 || (mask & kScIntAdapter) != 0u) return 0;
+    Window line;
+    if (!line.open(kTlmmPhys + static_cast<uint64_t>(kGpioMasterIrq) * kTlmmStride, 0x1000ULL)) return 0;
+    mmioWr32(line.va, 0x00u, (mmioRd32(line.va, 0x00u) & ~0x3ffu) | 3u);   // plain input with the pull-up: the pump only pulls low
+    IODelay(20);
+    watching = (mmioRd32(line.va, 0x04u) & 1u) != 0u;
+    line.close();
+    return watching ? 1 : 0;
+}
+
 extern "C" void opd2515_fastchg_emergency_restore(void) {
     // Panic/reset-safe (lockless): stop worker, disable both CPs FIRST, then drop PD->5V,
     // restore WAS4783 to USB, clear cpWorkStart, and resume main buck.
