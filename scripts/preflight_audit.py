@@ -76,6 +76,7 @@ CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
+TFA9866_CNT_HOST_TEST_CPP = ROOT / "tests/tfa9866_cnt_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
@@ -831,6 +832,42 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_tfa_cnt():
+        label = "tfa9866_cnt_host_test"
+        c_srcs = [PKG_DIR / "qcom/ShengGpr.c", PKG_DIR / "qcom/ShengAudioReach.c"]
+        srcs = [TFA9866_CNT_HOST_TEST_CPP, *c_srcs]
+        cc = _host_cc(cxx=False)
+        cxx = _host_cc(cxx=True)
+        cflags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
+        cxxflags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
+        deps = _collect_local_includes(srcs, [PKG_DIR, PKG_DIR / "qcom"])
+        key = _compute_cache_key(label, deps, [cc, *cflags, cxx, *cxxflags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            objs = []
+            for s in c_srcs:
+                obj = Path(td) / (s.stem + ".o")
+                c = subprocess.run([cc, *cflags, "-I", str(PKG_DIR / "qcom"), "-c", str(s), "-o", str(obj)],
+                                   capture_output=True, text=True)
+                if c.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): C compile failed:\n{c.stderr}", False
+                objs.append(str(obj))
+            exe = Path(td) / label
+            c = subprocess.run([cxx, *cxxflags, "-I", str(PKG_DIR), str(TFA9866_CNT_HOST_TEST_CPP), *objs, "-o", str(exe)],
+                               capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): C++ compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_swift(label: str, srcs: list[Path], frameworks: list[str] | None = None, pass_tmpdir: bool = False):
         key = _compute_cache_key(label, srcs, ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
         if use_cache:
@@ -959,6 +996,8 @@ def gate_c_host_unit_test(
             jobs.append(_run_iris)
         if FW_LOADER_REPLAY_HOST_TEST_C.is_file():
             jobs.append(_run_fw_replay)
+        if TFA9866_CNT_HOST_TEST_CPP.is_file():
+            jobs.append(_run_tfa_cnt)
 
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
     swift_engine = kbd_dir / "OPDKeyboardEngine.swift"
