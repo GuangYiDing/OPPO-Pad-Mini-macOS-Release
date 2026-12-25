@@ -17,7 +17,7 @@
 //          software decoder instead: refused later, frame by frame, it would not.
 //   dfrm   a frame (,frm its ID, ,sbf the sample buffer): its NAL units, from length-prefixed to Annex B (the parameter sets
 //          before the first), kept for the worker, which puts it in a free OUTPUT buffer with the frame ID as its timestamp;
-//          answered at once, asynchronous (,inf 1).
+//          answered at once, asynchronous (,inf 1). One larger than 2 MiB comes in pieces, put together first (VtPieces.h).
 //   dfin   answered by the worker once the frames given so far are handed over (at most two seconds later): a codec keeps
 //          frames back (the codec holds even a lone IDR), so the decoder is drained (V4L2_DEC_CMD_STOP, until a LAST buffer
 //          or EOS) and started again (V4L2_DEC_CMD_START); dinv tears the V4L2 session down; -dec forgets the instance.
@@ -52,6 +52,7 @@
 #include <stdarg.h>
 #include "VtWire.h"
 #include "VtRoom.h"
+#include "VtPieces.h"
 #include "IrisMedia.h"
 #include "VtKeep.h"
 #include "QcomIrisColor.h"
@@ -76,6 +77,7 @@ KeepCounts *vt_host_kept;             // allocated with the first program that d
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
 volatile uint32_t vt_host_ten_bit_frames, vt_host_widened_frames;   // given to a Main 10 encoder: with ten bits, with eight (widened)
+volatile uint32_t vt_host_frames_too_large;   // refused: more than the decoder's input buffer holds
 volatile uint32_t vt_host_error_stage;
 volatile int32_t vt_host_error_value;
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
@@ -424,6 +426,12 @@ struct Event {
     int64_t sec;
 };
 
+// The memory of a frame put together from its pieces.
+struct PieceMemory {
+    static uint8_t *get(uint32_t size) { return static_cast<uint8_t *>(IOMallocData(size)); }
+    static void put(uint8_t *bytes, uint32_t size) { IOFreeData(bytes, size); }
+};
+
 struct Session {
     Session *next = nullptr;
     Client *client = nullptr;
@@ -451,6 +459,7 @@ struct Session {
     bool open = false, outputStreaming = false, captureStreaming = false, fast = false;
     bool streamChange = false;   // a SOURCE_CHANGE while CAPTURE streams: the pictures up to the LAST buffer are still the old ones
     Mapped output[OutputBuffers];
+    uint32_t inputBytes = 0;   // a decoder's: the size of one of them, kept while the device session is let go
     Mapped capture[MaxCaptureBuffers];
     unsigned captureCount = 0;
     uint32_t captureWidth = 0, captureHeight = 0, captureStride = 0;
@@ -512,6 +521,8 @@ struct Session {
     struct SentDemt { uint64_t request, at; } sentDemts[32];
     unsigned sentDemtCount = 0;
     bool dflLogged = false;
+    // A dfrm that comes in pieces (vt_host_message, under the client's lock; not teardown's: a start again reads the frame in it).
+    Pieces<PieceMemory> pieces;
     // For the life log at its end (logEnd): frames given to the device, handed over with pixels, handed over dropped; when the
     // last went out with pixels.
     uint32_t statIn = 0, statOut = 0, statDropped = 0;
@@ -1266,7 +1277,7 @@ void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     memory->release();
 }
 
-void handOverDropped(Session *s, int64_t frame, bool wait = true);
+void handOverDropped(Session *s, int64_t frame, bool wait = true, int32_t error = 0);
 bool syncFrame(Session *s, int64_t frame);
 bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, int64_t frame, bool sync, bool wait = true);
 
@@ -1491,8 +1502,8 @@ bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, i
 }
 
 // A frame handed over as dropped, no pixels (a frame the session skipped: a temporal layer above the kept ones, a frame of a
-// stretch the session fell behind on).
-__attribute__((noinline)) void handOverDropped(Session *s, int64_t frame, bool wait) {
+// stretch the session fell behind on), or with `error` as failed.
+__attribute__((noinline)) void handOverDropped(Session *s, int64_t frame, bool wait, int32_t error) {
     ++s->statDropped;
     const bool sync = syncFrame(s, frame);
     uint8_t message[160];
@@ -1500,8 +1511,8 @@ __attribute__((noinline)) void handOverDropped(Session *s, int64_t frame, bool w
     Writer e(message, sizeof message);
     e.header(cc("Demt"), FlagHostRequest, s->uuid, request);
     e.s64(cc(",frm"), frame);
-    e.s32(cc(",err"), 0);
-    e.u32(cc(",inf"), (sync ? 0 : 1) | 2);   // kVTDecodeInfo_Asynchronous (an asynchronous frame's) | kVTDecodeInfo_FrameDropped
+    e.s32(cc(",err"), error);
+    e.u32(cc(",inf"), (sync ? 0 : 1) | (error ? 0 : 2));   // kVTDecodeInfo_Asynchronous (an asynchronous frame's) | kVTDecodeInfo_FrameDropped
     if (sendDemt(s, e, message, request, frame, sync, wait)) vt_host_frames_dropped = vt_host_frames_dropped + 1;
 }
 
@@ -1609,14 +1620,14 @@ __attribute__((noinline)) bool feedInput(Session *s) {
     s->output[index].queued = true;
     IOLockUnlock(s->lock);
     Mapped &out = s->output[index];
-    const uint32_t size = input.size < out.length ? input.size : uint32_t(out.length);
-    memcpy(out.bytes, input.bytes, size);
+    const bool fits = input.size <= out.length;   // always: queueFrame refuses more. Never cut.
+    if (fits) memcpy(out.bytes, input.bytes, input.size);
     IOFree(input.bytes, input.capacity);
     V4l2Buffer b = {};
     b.index = index; b.type = TypeOutputMplane;
     b.sec = input.frame;
-    b.plane.bytesused = size;
-    const int r = queueBuffer(s, b, out);
+    b.plane.bytesused = input.size;
+    const int r = fits ? queueBuffer(s, b, out) : 22;
     IOLockLock(s->lock);
     if (r) {
         failed(8, r);
@@ -2118,7 +2129,7 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
         const uint32_t room = first ? MaxGuestMessage - 48 - 24 - 20 - 20 - 32 - 16 : MaxGuestMessage - 48 - 16;
         const uint32_t chunk = sbufSize - sent < room ? sbufSize - sent : room;
         const bool last = sent + chunk == sbufSize;
-        w.header(cc("Eemt"), last ? FlagHostRequest : 0x10, s->uuid, last ? request : 0);
+        w.header(cc("Eemt"), last ? FlagHostRequest : FlagMore, s->uuid, last ? request : 0);
         if (first) {
             w.s64(cc(",frm"), f.frame);
             w.s32(cc(",err"), error);
@@ -3343,6 +3354,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     if (r || request[0] < OutputBuffers) { failed(4, r ? r : int32_t(request[0])); return refuse(-12904); }
     for (unsigned i = 0; i < OutputBuffers; ++i)
         if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return refuse(-12904);
+    s->inputBytes = uint32_t(s->output[0].length);
     uint32_t type = TypeOutputMplane;
     r = ioctl(s, IocStreamon, &type, 4, 0);
     if (r) {
@@ -3437,6 +3449,19 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
     return Deferred;
 }
 
+// A frame that is not queued, handed over as failed. The error in the dfrm's reply is not enough: the guest's DecodeFrame hands a
+// frame over itself only when the message did not get across, and takes it that the host did when the host answers with an
+// error -- VideoToolbox waited for that frame for ever. The pictures after it may refer to it, and VP9 and AV1 cannot tell that one is
+// missing: none is decoded till a sync sample, nor any kept one for a start again.
+int refuseFrame(Session *s, int64_t frame, int32_t error) {
+    IOLockLock(s->lock);
+    clearReplay(s);
+    if (s->outputStreaming) s->resync = true;
+    IOLockUnlock(s->lock);
+    handOverDropped(s, frame, false, error);
+    return error;
+}
+
 int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     IOLockLock(s->lock);   // the worker's idle close reads them
     s->lastInputAt = mach_absolute_time();
@@ -3444,11 +3469,14 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     s->idleDrained = false;
     IOLockUnlock(s->lock);
     int64_t frame = 0;
-    paramS64(m, n, cc(",frm"), frame);
+    const bool named = paramS64(m, n, cc(",frm"), frame);
     Param sbf;
     Atom sbuf, sdat;
-    if (!param(m, n, cc(",sbf"), sbf) || !find(sbf.value, sbf.size, cc("sbuf"), sbuf) || !find(sbuf.body, sbuf.size, cc("sdat"), sdat))
-        return -12902;
+    if (!param(m, n, cc(",sbf"), sbf) || !find(sbf.value, sbf.size, cc("sbuf"), sbuf) || !find(sbuf.body, sbuf.size, cc("sdat"), sdat)) {
+        // No sample to read (a piece of it lost, VtPieces.h).
+        failed(106, int32_t(n));
+        return named ? refuseFrame(s, frame, -12902) : -12902;
+    }
     const bool sync = syncSample(s, sdat.body, sdat.body + sdat.size);
     // Its device session let go, or behind: nothing till a sync sample, which (re)starts the device session as the dsta did.
     // A session let go with every frame since its last sync sample kept starts again at any frame, from those.
@@ -3481,11 +3509,12 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         }
         s->resync = false;
     }
-    if (!s->outputStreaming) return -12902;
+    if (!s->outputStreaming) return refuseFrame(s, frame, -12902);
     const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
-    if (!bytes) return -12904;
+    if (!bytes) return refuseFrame(s, frame, -12904);
     const uint8_t start[4] = {0, 0, 0, 1};
+    const bool parametersSent = s->parametersSent;
     const uint32_t prefix = configurationBefore(s->parametersSent, s->codec, sdat.body, sdat.size, s->parameterSetsSize);
     if (prefix) memcpy(bytes, s->parameterSets, prefix);
     uint32_t at = prefix;
@@ -3514,6 +3543,14 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             at += 4 + length;
             p += length;
         }
+    }
+    if (!pictureFits(at - prefix, s->parameterSetsSize, s->inputBytes)) {
+        // Cut, it would come out damaged with nobody told. The parameter sets go with the next frame then.
+        vt_host_frames_too_large = vt_host_frames_too_large + 1;
+        failed(107, int32_t(at));
+        s->parametersSent = parametersSent;
+        IOFree(bytes, capacity);
+        return refuseFrame(s, frame, -12911);
     }
     IOLockLock(s->lock);
     const int64_t ptsUs = presentationUs(sbuf);
@@ -3549,7 +3586,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         IOLockUnlock(s->lock);
         IOFree(bytes, capacity);
         failed(6, 0);
-        return -12911;
+        return refuseFrame(s, frame, -12911);
     }
     // Kept for a start again: from a sync sample on, while all fit.
     if (sync) { clearReplay(s); s->replayable = true; }
@@ -3815,6 +3852,13 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     }
     case cc("dfrm"): {
+        // A piece with more to come is kept, and never answered; from here on m and n are the whole message.
+        if (!s && h.flags & FlagMore) break;
+        if (s) {
+            const auto piece = s->pieces.take(h, m, n, joinedLimit(s->inputBytes));
+            if (piece == Pieces<PieceMemory>::Result::Held) break;
+            if (piece == Pieces<PieceMemory>::Result::Damaged && s->pieces.tooLarge()) vt_host_frames_too_large = vt_host_frames_too_large + 1;
+        }
         // ,dfl: kVTDecodeFrame_EnableAsynchronousDecompression the low bit; absent, 0 (synchronous).
         int32_t flags = 0;
         paramS32(m, n, cc(",dfl"), flags);
@@ -3825,6 +3869,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
                   s->decodeOrder ? "decode" : "display");
         }
         const int error = s ? queueFrameAnswered(s, m, n, h.request, sync) : -12903;
+        if (s) s->pieces.drop();
         if (error == Deferred) break;
         uint8_t buffer[128];
         Writer w(buffer, sizeof buffer);
@@ -3851,6 +3896,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         if (s) logEnd(s, "dinv");
         if (s) teardown(s);
         if (s) answerAllFrames(s, -12903);   // kVTInvalidSessionErr: never coming (not at startSession's teardown: a resume's)
+        if (s) s->pieces.drop();
         replyStatus(c, h, 0);
         break;
     case cc("-dec"):

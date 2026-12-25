@@ -5,10 +5,10 @@
 // and reads them (VTParavirtualizationCreateMessageAndByteStream, VTParavirtualizationMessageAppend*/Get*), recorded both ways
 // by a loopback of its own guest and host halves. Big endian throughout.
 //   A message: top-level FigAtoms (32-bit size, FourCC type, body). The first is 'vtpv', 48 bytes: the message type, flags
-//   (1 a guest's request, 4 the host's reply, 2 the host's request, 8 the guest's reply, 0 one way), the guest UUID (16 bytes,
-//   the session), the request ID (8 bytes) and 8 reserved. Each parameter is a 'para' atom: a key FourCC (",cod", ",err"...),
-//   a type FourCC and the value: "=s32" "=u32" "=s64" "=uui" (16 bytes) "=dat" (bytes) "=pls" (a binary property list)
-//   "=fds" (a video format description as a big-endian QuickTime ImageDescription) "=sbf" (a sample buffer, atoms).
+//   (1 a guest's request, 4 the host's reply, 2 the host's request, 8 the guest's reply, 0 one way, 0x10 a piece with more to
+//   come: VtPieces.h), the guest UUID (16 bytes, the session), the request ID (8 bytes) and 8 reserved. Each parameter is a
+//   'para' atom: a key FourCC (",cod", ",err"...), a type FourCC and the value: "=s32" "=u32" "=s64" "=uui" (16 bytes) "=dat"
+//   (bytes) "=pls" (a binary property list) "=fds" (a video format description as a big-endian QuickTime ImageDescription) "=sbf" (a sample buffer, atoms).
 //   A property list is bplist00 (CFPropertyListCreateData, kCFPropertyListBinaryFormat_v1_0).
 #pragma once
 #include <stdint.h>
@@ -25,7 +25,7 @@ inline uint64_t be64(const uint8_t *p) { return uint64_t(be32(p)) << 32 | be32(p
 inline void put32(uint8_t *p, uint32_t v) { p[0] = uint8_t(v >> 24); p[1] = uint8_t(v >> 16); p[2] = uint8_t(v >> 8); p[3] = uint8_t(v); }
 inline void put64(uint8_t *p, uint64_t v) { put32(p, uint32_t(v >> 32)); put32(p + 4, uint32_t(v)); }
 
-enum : uint32_t { FlagRequest = 1, FlagHostRequest = 2, FlagReply = 4, FlagGuestReply = 8 };
+enum : uint32_t { FlagRequest = 1, FlagHostRequest = 2, FlagReply = 4, FlagGuestReply = 8, FlagMore = 0x10 };
 constexpr uint32_t HeaderBytes = 48;
 
 struct Atom {
