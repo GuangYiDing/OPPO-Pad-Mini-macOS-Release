@@ -41,6 +41,8 @@ int  opd2515_battery_get_pdo_cache(uint32_t outPdos[7], uint32_t *outCount,
 void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t ibusMa);
 uint32_t opd2515_battery_get_chg_limit_paused(void);
 int  opd2515_battery_get_soccp_temp(int32_t *outCentiC);
+void opd2515_battery_watch(uint32_t on);       // 1: every 500 ms what charging decides by, because a session may begin
+void opd2515_battery_set_pumps(uint32_t on);   // told before the pumps start and after they have stopped
 
 // Around a sleep of the whole tablet, in which nobody watches a session. 1 = off, the way the switch does it, and wait for its end
 // (0 = ended, -1 = not within 5 s); 0 = armed again as before.
