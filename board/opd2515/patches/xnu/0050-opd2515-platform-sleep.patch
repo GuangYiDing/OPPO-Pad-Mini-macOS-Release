@@ -1,39 +1,31 @@
 Platform sleep, the kernel's side: ml_arm_sleep() goes through the hook that the CPU driver (ArmCpu, boot-arg platform-sleep=1) installs.
 Without that argument the hook stays empty and nothing changes. The boot core returns from the hook and resumes through arm_init_cpu();
-the other cores leave through PSCI CPU_OFF. The root domain lifts its sleep-disabled flag only with platform-sleep=1.
+the other cores leave through PSCI CPU_OFF. The root domain goes on refusing to sleep until the board's own part has said that it is ready
+(opd2515_sleep_ready, Opd2515Sleep.cpp): the hook alone would let the system go down with nothing that wakes it.
 Derived from UniXNU-sheng's sheng-platform-sleep.patch (BSD-2-Clause-Patent).
 
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 index 4b42199..aa3309f 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -565,6 +565,9 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+@@ -565,6 +565,8 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
  
  static uint32_t         gNoIdleFlag = 0;
  static uint32_t         gSleepDisabledFlag = 0;
-+#if defined(__arm64__)
-+extern "C" void (*arm64_platform_sleep_hook)(boolean_t boot_cpu); // osfmk/arm64/cpu.c (OPD2515 platform sleep)
-+#endif
++/* OPD2515: 1 as soon as the board can sleep and wake (Opd2515Sleep.cpp, boot-arg platform-sleep=1). Sleep is refused until then. */
++extern "C" { unsigned int opd2515_sleep_ready = 0; }
  static uint32_t         gSwdPanic = 1;
  static uint32_t         gSwdSleepTimeout = 0;
  static uint32_t         gSwdWakeTimeout = 0;
-@@ -8507,6 +8510,16 @@ IOPMrootDomain::dispatchPowerEvent(
- 				}
- 			}
+@@ -7809,7 +7811,7 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+ 	// Conditions that prevent idle and demand system sleep.
  
-+#if defined(__arm64__)
-+			/* OPD2515: platform-sleep=1 with the CPU driver's sleep hook installed lifts sleep-disabled. */
-+			if (gSleepDisabledFlag && arm64_platform_sleep_hook != NULL) {
-+				uint32_t platformSleep = 0;
-+				if (PE_parse_boot_argn("platform-sleep", &platformSleep, sizeof(platformSleep)) && platformSleep == 1) {
-+					gSleepDisabledFlag = 0;
-+					IOLog("PMRD: sleep enabled by platform-sleep\n");
-+				}
-+			}
-+#endif
- 			if (lowBatteryCondition || thermalEmergencyState) {
- 				if (lowBatteryCondition) {
- 					privateSleepSystem(kIOPMSleepReasonLowPower);
+ 	do {
+-		if (gSleepDisabledFlag) {
++		if (gSleepDisabledFlag && opd2515_sleep_ready == 0) {
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+ 		}
 diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
 index eadffaf..487fe85 100644
 --- a/osfmk/arm/cpu_common.c

@@ -207,8 +207,7 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "arm64_platform_sleep_hook(TRUE);",
                 "arm_init_cpu(cpu_data_ptr, 0);",
                 "arm64_platform_sleep_hook(FALSE);",
-                "gSleepDisabledFlag && arm64_platform_sleep_hook != NULL",
-                'PE_parse_boot_argn("platform-sleep"',
+                "gSleepDisabledFlag && opd2515_sleep_ready == 0",
             ],
             "0051-opd2515-usbcon-frames-stopped.patch": [
                 "now - still_since >= 2000000ULL",

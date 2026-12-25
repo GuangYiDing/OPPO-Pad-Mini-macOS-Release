@@ -100,6 +100,7 @@ int opd2515_buttons_sleep_pending(void);
 void opd2515_buttons_wake_by_power(void);
 int opd2515_sleep_screen_later(void);
 void sm8845_ufs_coherent_check(void);              // kernel patch 0081
+extern unsigned int opd2515_sleep_ready;           // kernel patch 0050: macOS is refused every sleep until this is 1
 }
 
 #ifdef OPD_ARMCPU_SLEEP_POLL
@@ -684,6 +685,7 @@ void sleepThread(void *, wait_result_t) {
     }
     if (notifier && !registerSleepWakeInterest(announced, nullptr, nullptr)) IOLog("opd2515 sleep: no early notice, a sleep with the screen on may be undone\n");
     gStage = notifier ? 2 : -3;
+    if (notifier) opd2515_sleep_ready = 1u;
     IOLog("opd2515 sleep: %s\n", notifier ? "ready (power key, charger, timer)" : "no sleep/wake interest");
     thread_terminate(current_thread());
 }
