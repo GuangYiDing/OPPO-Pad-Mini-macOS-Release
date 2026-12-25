@@ -846,6 +846,17 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!peer.may.root && !peer.may.controlCentre) {
             return errJson("unauthorized");
         }
+        bool passwordOk = false;
+        if (!peer.may.root) {
+            std::string user, pass;
+            passwordOk = json_detail::findJsonString(req, "username", user) &&
+                         json_detail::findJsonString(req, "password", pass) &&
+                         verifyMacOSPassword(user, pass);
+            secureZeroString(pass);
+        }
+        if (!mayDisableAuthDb(peer.may, passwordOk)) {
+            return errJson("invalid_macos_password");
+        }
         std::string err;
         if (!disableAuthDb(reAuto, err)) return errJson("disable_authdb_failed", err);
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] disable_authdb OK (autoLogin=%d)", (int)reAuto);

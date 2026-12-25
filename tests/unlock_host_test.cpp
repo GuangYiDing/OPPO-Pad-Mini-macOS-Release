@@ -10,7 +10,7 @@
 //      rejection, JSON round-trip & malformed/truncated JSON resilience
 //   6) Anti-bruteforce lockout state machine: 5 (30s) / 8 (300s) / 10 (forceNative),
 //      clock-rollback guard, success reset, JSON round-trip
-//   7) Who may ask opd-unlockd for what: look-alike paths, users
+//   7) Who may ask opd-unlockd for what: look-alike paths, users, the password for switching off
 
 #include <cstdio>
 #include <cstdlib>
@@ -1037,7 +1037,7 @@ static void testPeerRights() {
 
     PeerRights r = peerRights(92u, helper);
     CHECK(r.lockScreen && r.screenControls && !r.root && !r.controlCentre, "the lock screen's helper");
-    CHECK(mayTrySecret(r), "the helper tries PINs");
+    CHECK(mayTrySecret(r) && !mayDisableAuthDb(r, true), "the helper tries PINs and does not switch the PIN screen off");
     CHECK(peerRights(0u, helper).lockScreen, "the helper of a privileged mechanism runs as root");
 
     // A folder of the same name anywhere else, and the real helper started by a person.
@@ -1055,9 +1055,12 @@ static void testPeerRights() {
 
     r = peerRights(501u, app);
     CHECK(r.controlCentre && !r.root, "the control centre at its place");
+    CHECK(!mayDisableAuthDb(r, false), "switching the PIN screen off needs the password");
+    CHECK(mayDisableAuthDb(r, true), "with the password it is done");
     CHECK(!peerRights(501u, "/tmp/OPDTouchControl.app/x").controlCentre, "look-alike of the control centre");
     CHECK(!peerRights(501u, app + "2").controlCentre, "the whole path counts");
-    CHECK(!peerRights(501u, "/tmp/opd-unlock-ctl").controlCentre, "the command line tool works as root and does not ask here");
+    CHECK(!mayDisableAuthDb(peerRights(501u, "/tmp/opd-unlock-ctl"), true), "not for other programs, password or not");
+    CHECK(mayDisableAuthDb(peerRights(0u, "/bin/sh"), false), "root needs no password");
     CHECK(!peerRights(65534u, "").screenControls, "user unknown: nothing");
 
     ++gPassed;

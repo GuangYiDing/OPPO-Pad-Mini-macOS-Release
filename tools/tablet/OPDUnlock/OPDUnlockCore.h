@@ -1145,7 +1145,7 @@ inline bool shouldAllowColdBootAutoLogin(bool bootArgEnabled,
 //
 // Control centre: exactly its place in /Applications. This keeps out other programs, no more. Administrators may write to /Applications, the app is
 // signed ad hoc, which anybody can do, and it runs without the hardened runtime, so a program of an administrator can replace it or load a library into it.
-// Whatever must not be done by such a program needs the macOS password in addition (enable_authdb, setup_pin, setup_pattern).
+// Whatever must not be done by such a program needs the macOS password in addition (enable_authdb, disable_authdb, setup_pin, setup_pattern).
 constexpr char kControlCentreProgram[] = "/Applications/OPDTouchControl.app/Contents/MacOS/OPDTouchControl";
 constexpr uint32_t kFirstPersonUid = 500u;   // below: root and the system's own accounts
 
@@ -1173,6 +1173,11 @@ inline PeerRights peerRights(uint32_t uid, const std::string &program) {
 
 // PIN and pattern attempts count towards the lockout, so only the lock screen may make them.
 inline bool mayTrySecret(const PeerRights &r) { return r.root || r.lockScreen; }
+
+// Taking the PIN screen away: root, or the control centre together with the password of the user.
+inline bool mayDisableAuthDb(const PeerRights &r, bool passwordOk) {
+    return r.root || (r.controlCentre && passwordOk);
+}
 
 // -----------------------------------------------------------------------------
 // Cross-Session / Cross-Reboot Display Orientation Alignment State
