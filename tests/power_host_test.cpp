@@ -1151,6 +1151,45 @@ static void testConsoleWords() {
         assert(consoleWordAllowed(no) == nullptr);
 }
 
+static void testHeatLimits() {
+    const ThermalPolicyParams &b = thermalPolicyParams(kThermalProfileBalanced), &f = thermalPolicyParams(kThermalProfileFree);
+    ThermalPolicyParams p = thermalPolicyTuned(b, 0u, 0u);
+    assert(p.dieHotDeciC == b.dieHotDeciC && p.gpuPassiveDeciC == b.gpuPassiveDeciC && p.boostMaxTempDeciC == b.boostMaxTempDeciC);
+    p = thermalPolicyTuned(b, 70u, 75u);
+    assert(p.dieSoftDeciC == 660 && p.dieCoolDeciC == 700 && p.dieHotDeciC == 730 && p.gpuPassiveDeciC == 750 && p.gpuCoolDeciC == 700);
+    assert(p.dieTripDeciC[2] == b.dieTripDeciC[2] && p.shellOffsetDeciC == b.shellOffsetDeciC);   // the protections stay
+    p = thermalPolicyTuned(b, 99u, 120u);   // out of range: the profile's
+    assert(p.dieHotDeciC == b.dieHotDeciC && p.gpuPassiveDeciC == b.gpuPassiveDeciC);
+    p = thermalPolicyTuned(b, 93u, 98u);
+    assert(p.dieHotDeciC <= f.dieHotDeciC && p.gpuPassiveDeciC <= f.gpuPassiveDeciC);
+    // A higher limit for the die only together with a higher limiter in hardware, and always below it.
+    assert(thermalPolicyTuned(b, 96u, 0u).dieHotDeciC == b.dieHotDeciC);
+    p = thermalPolicyTuned(b, 96u, 0u, 100u);
+    assert(p.dieCoolDeciC == 960 && p.dieHotDeciC == 990);
+    assert(thermalPolicyTuned(b, 97u, 0u, 100u).dieHotDeciC == b.dieHotDeciC && thermalPolicyTuned(b, 96u, 0u, 106u).dieHotDeciC == b.dieHotDeciC);
+    for (uint32_t w = 97u; w <= kWallMaxC; ++w) assert(thermalPolicyTuned(b, dieLimitMaxC(w), 0u, w).dieHotDeciC < static_cast<int32_t>(w) * 10);
+    p = thermalPolicyTuned(b, 101u, 0u, 105u);
+    assert(p.dieHotDeciC == 1040 && p.dieTripDeciC[0] > p.dieHotDeciC && p.dieTripDeciC[0] < p.dieTripDeciC[1] && p.dieTripDeciC[1] < p.dieTripDeciC[2]);
+    assert(p.dieTripDeciC[2] < dieOffDeciC(kDieOffMinC));   // braking always comes before the shutdown, however it is set
+    // The case: at most 5 C later, for the processor only. Charging still takes its first step down at 41 C.
+    assert(caseOffsetDeciC(b, 0u) == b.shellOffsetDeciC && caseOffsetDeciC(b, 5u) == b.shellOffsetDeciC - 50 && caseOffsetDeciC(b, 6u) == b.shellOffsetDeciC);
+    ChargeHeat charge = {};
+    charge.init();
+    charge.stepCase(450);
+    assert(shellGearPressure(shellGearStep(-1, 450 + caseOffsetDeciC(b, 5u))) == 0u && charge.pressure() == 2u);
+    // Shutdown: 110..125 C, everything else is the stock 120 C, and never as high as the sensors' own power-off at 130 C.
+    assert(dieOffDeciC(0u) == 1200 && dieOffDeciC(109u) == 1200 && dieOffDeciC(110u) == 1100 && dieOffDeciC(125u) == 1250);
+    assert(dieOffDeciC(126u) == 1200 && dieOffDeciC(150u) == 1200);
+    ThermalShutdownTracker sd = {};
+    sd.init();
+    assert(sd.dieThresholdDeciC == kThermalShutdownDie && sd.batThresholdCentiC == kThermalShutdownBatC);
+    sd.dieThresholdDeciC = dieOffDeciC(125u);
+    sd.init();   // the governor starts again: the choice stays, the battery's 70 C too
+    for (int k = 0; k < 100; ++k) assert(sd.stepDie(1240) == 0u);
+    for (int k = 0; k < 7; ++k) assert(sd.stepDie(1250) == 0u);
+    assert(sd.stepDie(1250) == 1u && sd.batThresholdCentiC == kThermalShutdownBatC);
+}
+
 static void testTunes() {
     // The number of a setting: digits only, 0 for "as the mode says", nothing outside the range. A refused one leaves the value alone.
     uint32_t v = 7u;
@@ -1332,6 +1371,7 @@ int main() {
     testConsoleWords();
     testTunes();
     testGpuLeastClock();
+    testHeatLimits();
     testBatteryAndFbPerf();
     testThermalProtectionAndShellGears();
     testCpuGovernorAndBoost();

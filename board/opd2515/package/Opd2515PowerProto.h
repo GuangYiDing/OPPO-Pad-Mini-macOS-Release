@@ -388,6 +388,10 @@ constexpr int32_t  kThermalShutdownDie    = 1200;  // 120.0 C die hard shutdown 
 constexpr int32_t  kThermalShutdownBatC   = 7000;  // 70.00 C battery hard shutdown (2 consecutive readings, OPPO 25928.xml)
 constexpr int32_t  kThermalRiseGuardDeciC = 800;   // 80.0 C slew-rate cap (+2 levels / 12 ms tick)
 constexpr uint32_t kThermalRiseMaxStep    = 2u;
+// The user may move the die's shutdown. Below it the limiter in hardware (105 C at most) must have room to work, above it the sensors cut the power
+// at 130 C without a word; 125 leaves time to go down in order. The battery's shutdown is not for moving.
+constexpr uint32_t kDieOffMinC = 110u, kDieOffMaxC = 125u;
+inline int32_t dieOffDeciC(uint32_t c) { return c >= kDieOffMinC && c <= kDieOffMaxC ? static_cast<int32_t>(c) * 10 : kThermalShutdownDie; }
 constexpr uint32_t kThermalShutdownTicks  = 8u;
 constexpr uint32_t kThermalShutdownBatN   = 2u;
 constexpr uint32_t kThermalCeilFloorKhz   = 1996800u;
@@ -573,12 +577,13 @@ struct ThermalShutdownTracker {
     int32_t  dieThresholdDeciC;
     int32_t  batThresholdCentiC;
 
-    void init(int32_t dieThr = kThermalShutdownDie, int32_t batThr = kThermalShutdownBatC) {
+    // At every start of the governor. The die's threshold is the user's choice and stays.
+    void init() {
         dieHotTicks = 0u;
         batHotReads = 0u;
         latchedReason = 0u;
-        dieThresholdDeciC = dieThr;
-        batThresholdCentiC = batThr;
+        if (dieThresholdDeciC < static_cast<int32_t>(kDieOffMinC) * 10) dieThresholdDeciC = kThermalShutdownDie;
+        batThresholdCentiC = kThermalShutdownBatC;
     }
 
     uint8_t stepDie(int32_t hottestDieDeciC) {
@@ -820,6 +825,32 @@ inline bool tuneNumber(const char *text, uint32_t lo, uint32_t hi, uint32_t &out
     if (v != 0u && (v < lo || v > hi)) return false;
     out = v;
     return true;
+}
+
+// The user's own limits on top of a profile (0 = the profile's). dieC: where the processor steps down; gpuC: where the GPU does. The case
+// limits and the emergency shutdown stay as they are, and no limit is higher than that of the freest profile, unless the user
+// has moved the processor's own limiter up as well (wallC, stock 95): then the last step down still comes 1 C before it. A limiter set to 90 C
+// or less may act before the governor takes its first step (80 C in the balanced profile, up to 90 C elsewhere).
+// The case: how many degrees later its steps begin than the profile says, at most 5. The freest profile then begins at about 50 C, 11 C later than
+// the balanced one, too hot to hold.
+constexpr uint32_t kCaseMoreMaxC = 5u;
+inline int32_t caseOffsetDeciC(const ThermalPolicyParams &p, uint32_t moreC) {
+    return p.shellOffsetDeciC - static_cast<int32_t>(moreC <= kCaseMoreMaxC ? moreC : 0u) * 10;
+}
+inline uint32_t dieLimitMaxC(uint32_t wallC) { return wallC >= 97u && wallC <= kWallMaxC ? wallC - 4u : 93u; }
+inline ThermalPolicyParams thermalPolicyTuned(const ThermalPolicyParams &base, uint32_t dieC, uint32_t gpuC, uint32_t wallC = 0u) {
+    ThermalPolicyParams p = base;
+    if (dieC >= 60u && dieC <= dieLimitMaxC(wallC)) {
+        const int32_t t = static_cast<int32_t>(dieC) * 10;
+        p.dieSoftDeciC = t - 40; p.dieCoolDeciC = t; p.dieHotDeciC = t + 30;
+        p.boostMaxTempDeciC = t + 10;
+        // The pressure levels brake much harder: they must not begin before the last step down.
+        for (int32_t k = 0; k < 3; ++k) {
+            if (p.dieTripDeciC[k] < p.dieHotDeciC + 15 + 20 * k) p.dieTripDeciC[k] = p.dieHotDeciC + 15 + 20 * k;
+        }
+    }
+    if (gpuC >= 60u && gpuC <= 98u) { p.gpuPassiveDeciC = static_cast<int32_t>(gpuC) * 10; p.gpuCoolDeciC = p.gpuPassiveDeciC - 50; }
+    return p;
 }
 
 struct CpuGovDomainState {

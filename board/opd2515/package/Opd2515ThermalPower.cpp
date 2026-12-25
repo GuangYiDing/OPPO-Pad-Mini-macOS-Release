@@ -356,12 +356,13 @@ static void wallExchange(bool set, uint32_t wallC) {
     IOLockUnlock(gScmi.lock);
     sm8845_usbcon_printf("\r\n[wall] %s: middle cores %u mC (rc %d), big cores %u mC (rc %d)\r\n", set ? "set" : "asked", gWallMilliC[0], gWallRc[0], gWallMilliC[1], gWallRc[1]);
 }
-// The firmware forgets a value with a restart and starts with 105 C; Android runs with 95 C, so that is what is set. Again until the firmware
-// says the same value.
+// The firmware forgets a value with a restart and starts with 105 C; Android runs with 95 C, so that is what is set unless the user has chosen
+// another one. Again until the firmware says the same value.
+static volatile uint32_t gTuneWallC;   // s6 tune cpu.wall, 0 = Android's
 static thread_call_t gWallCall;
 static volatile uint32_t gWallTries;
 static void wallApply(thread_call_param_t, thread_call_param_t) {
-    const uint32_t want = kWallStockC;
+    const uint32_t want = gTuneWallC != 0u ? gTuneWallC : kWallStockC;
     wallExchange(true, want);
     const uint32_t said[2] = { gWallMilliC[0], gWallMilliC[1] };
     const uint32_t tries = __atomic_add_fetch(&gWallTries, 1u, __ATOMIC_ACQ_REL);
@@ -585,8 +586,13 @@ static volatile uint32_t gPowerMode = kPowerAtStart;   // kern.opd2515.power_mod
 static volatile uint8_t gOwnProfile = kThermalProfileBalanced;   // the profile chosen by hand; "no mode" gives it back
 static CpuBounce gBounce[kScmiMaxDomains];
 // The owner's own values, `s6 tune <name> <value>`; 0 = what the mode says. The largest clocks are gUserCpuCapKhz.
-static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneDark;
+static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneDark, gTuneCaseC;
 static uint32_t gHoldLoadMs[kScmiMaxDomains];
+static ThermalPolicyParams gPolicyTuned;
+static volatile uint32_t gPolicyUse;
+static const ThermalPolicyParams &policyNow(uint8_t profile) {
+    return __atomic_load_n(&gPolicyUse, __ATOMIC_ACQUIRE) != 0u ? gPolicyTuned : thermalPolicyParams(profile);
+}
 extern "C" unsigned int opd2515_amp_busy;   // XNU patch 0060
 
 __attribute__((noinline))
@@ -742,7 +748,9 @@ __attribute__((noinline))
 static void applyThermalProfile(uint8_t p, bool byHand = true) {
     if (byHand) gOwnProfile = p;
     if (p > kThermalProfileFree) p = kThermalProfileBalanced;
-    const ThermalPolicyParams &pol = thermalPolicyParams(p);
+    gPolicyTuned = thermalPolicyTuned(thermalPolicyParams(p), gTuneDieC, gTuneGpuC, gTuneWallC);
+    __atomic_store_n(&gPolicyUse, (gTuneDieC | gTuneGpuC) != 0u ? 1u : 0u, __ATOMIC_RELEASE);
+    const ThermalPolicyParams &pol = policyNow(p);
     if (__atomic_load_n(&gMcHotCapUserOverride, __ATOMIC_ACQUIRE) == 0u) {
         __atomic_store_n(&gMcHotCapKhz[0], pol.mcHotCapKhz[0], __ATOMIC_RELEASE);
         __atomic_store_n(&gMcHotCapKhz[1], pol.mcHotCapKhz[1], __ATOMIC_RELEASE);
@@ -947,7 +955,7 @@ static void notifyIopmThermal(uint8_t pressure) {
 __attribute__((noinline))
 static void govInitDomains() {
     const uint8_t curProfile = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
-    const ThermalPolicyParams &pol = thermalPolicyParams(curProfile);
+    const ThermalPolicyParams &pol = policyNow(curProfile);
     for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
         const ScmiDomainState &ds = gScmi.dom[d];
         uint32_t topS = ds.topSustainedIdx;
@@ -1047,7 +1055,7 @@ static void govTickOnce() {
 
     const uint32_t pgen = __atomic_load_n(&gGov.profileGen, __ATOMIC_ACQUIRE);
     const uint8_t curProfile = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
-    const ThermalPolicyParams &pol = thermalPolicyParams(curProfile);
+    const ThermalPolicyParams &pol = policyNow(curProfile);
     bool profileSwitched = false;
     if (pgen != gGov.appliedProfileGen) {
         gGov.appliedProfileGen = pgen;
@@ -1120,7 +1128,7 @@ static void govTickOnce() {
                 if (shellDeci > kTsensInvalidDeciC) {
                     gGov.lastShellDeciC = shellDeci;
                     __atomic_store_n(&gGov.lastShellUsedNtc, usedNtc ? 1u : 0u, __ATOMIC_RELEASE);
-                    const int32_t effShellDeci = shellDeci + pol.shellOffsetDeciC;
+                    const int32_t effShellDeci = shellDeci + caseOffsetDeciC(pol, gTuneCaseC);
                     const int8_t sg = static_cast<int8_t>(shellGearStep(gGov.shellGear, effShellDeci));
                     gGov.shellGear = sg;
                     __atomic_store_n(&gGov.shellPressure, shellGearPressure(sg), __ATOMIC_RELEASE);
@@ -2010,7 +2018,7 @@ static int parseStage7Cmd(const char *line) {
             applyThermalProfile(kThermalProfileLegacy);
         }
         const uint8_t cur = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
-        const ThermalPolicyParams &pol = thermalPolicyParams(cur);
+        const ThermalPolicyParams &pol = policyNow(cur);
         sm8845_usbcon_printf(
             "\r\n[thermal] profile=%u(%s) die_soft=%d.%dC die_hot=%d.%dC gpu_decouple=%u gpu_passive=%d.%dC mcap=%u/%uMHz\r\n",
             cur, thermalProfileName(cur),
@@ -2337,7 +2345,7 @@ extern "C" void opd2515_thermal_get_gpu_policy(uint8_t *outPressure,
                                                int32_t *outCoolDeciC,
                                                const uint32_t **outCapTable) {
     const uint8_t prof = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
-    const ThermalPolicyParams &pol = thermalPolicyParams(prof);
+    const ThermalPolicyParams &pol = policyNow(prof);
     const uint8_t press = pol.gpuDecoupleDie
         ? __atomic_load_n(&gGov.shellPressure, __ATOMIC_ACQUIRE)
         : __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
@@ -2387,6 +2395,13 @@ extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
 extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
 static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
 static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
+static void tunePolicy(uint32_t) { applyThermalProfile(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE), false); }
+static void tuneWall(uint32_t v) {
+    __atomic_store_n(&gTuneWallC, v, __ATOMIC_RELEASE);
+    opd2515_wall_apply();
+    tunePolicy(0u);
+}
+static void tuneOff(uint32_t v) { __atomic_store_n(&gGov.shutdown.dieThresholdDeciC, dieOffDeciC(v), __ATOMIC_RELEASE); }
 static void tuneMode(uint32_t) { powerModeApply(); }
 static void tuneRamp(uint32_t v) {
     for (uint32_t d = 0; d < kScmiMaxDomains; ++d) __atomic_store_n(&gGov.cfg[d].headroomPct, v != 0u ? v : 145u, __ATOMIC_RELEASE);
@@ -2401,12 +2416,17 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.min",    600u,  2400u,  &gTuneCpuMin,  nullptr },       // MHz while the screen is on
     { "cpu.hold",   1500u, 3300u,  &gTuneHoldMhz, nullptr },       // MHz a lasting load keeps in the stock mode
     { "cpu.holdms", 100u,  600000u, &gTuneHoldMs, nullptr },       // ms at full speed before that
+    { "cpu.temp",   60u,   kWallMaxC - 4u, &gTuneDieC, tunePolicy }, // C; above 93 only with a higher cpu.wall
+    { "cpu.wall",   kWallMinC, kWallMaxC, nullptr, tuneWall },     // C, the limiter in hardware (stock 95)
+    { "cpu.off",    kDieOffMinC, kDieOffMaxC, nullptr, tuneOff },  // C, where the tablet switches itself off (120)
+    { "case.more",  1u,    kCaseMoreMaxC, &gTuneCaseC, nullptr },  // C, how much hotter the case may get before it slows the tablet down
     { "cpu.ramp",   105u,  160u,   &gTuneRamp,    tuneRamp },      // percent of the measured need
     { "cpu.bg",     1u,    3322u,  &gTuneBgMhz,   tuneBg },        // MHz for pure background work, 1 = no limit
     { "cpu.busymid", 1u,   1u,     &gTuneBusyMid, tuneMode },      // busy ordinary threads stay on the middle cores
     { "cpu.dark",   1u,    1u,     &gTuneDark,    nullptr },       // 1 = Android's screen-off clocks for work that goes on in the dark
     { "gpu.max",    160u,  1225u,  nullptr,       opd2515_gpu_tune_max },   // MHz
     { "gpu.min",    160u,  1225u,  nullptr,       opd2515_gpu_tune_min },   // MHz while the GPU works
+    { "gpu.temp",   60u,   98u,    &gTuneGpuC,    tunePolicy },    // C
     { "gpu.mem",    1u,    2u,     nullptr,       opd2515_gpu_tune_mem },   // memory clock with the GPU: 1 less, 2 stock also in the saver mode
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
 };
