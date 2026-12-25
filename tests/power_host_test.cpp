@@ -1271,6 +1271,11 @@ int main() {
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
     assert(screenOffCeiling(opp,4,3,true)==2 && screenOffCeiling(opp,4,1,true)==1);
     assert(screenOffCeiling(opp,4,3,false)==3 && screenOffCeiling(opp,4,0,true)==0);
+    ScmiPerfLevel dk[7] = {};   // cpu.dark 1: 1.2 GHz at first, Android's screen-off clocks for work that goes on, never above the thermal ceiling
+    const uint32_t kDark[7] = { 384000, 1152000, 2016000, 2035200, 2476800, 2496000, 3800000 };   // and a level right above each limit
+    for (uint32_t i = 0; i < 7u; ++i) dk[i].khz = kDark[i];
+    assert(screenOffCeiling(dk,7,6,true,0u,299u)==1 && screenOffCeiling(dk,7,6,true,0u,300u)==2 && screenOffCeiling(dk,7,6,true,1u,300u)==4);
+    assert(screenOffCeiling(dk,7,1,true,1u,9000u)==1 && screenOffCeiling(dk,7,6,false,1u,0u)==6);
     testTsensV2();
     testScmiPerf();
     testPowerModes();

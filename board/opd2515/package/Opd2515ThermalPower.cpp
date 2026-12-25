@@ -585,7 +585,7 @@ static volatile uint32_t gPowerMode = kPowerAtStart;   // kern.opd2515.power_mod
 static volatile uint8_t gOwnProfile = kThermalProfileBalanced;   // the profile chosen by hand; "no mode" gives it back
 static CpuBounce gBounce[kScmiMaxDomains];
 // The owner's own values, `s6 tune <name> <value>`; 0 = what the mode says. The largest clocks are gUserCpuCapKhz.
-static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid;
+static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneDark;
 static uint32_t gHoldLoadMs[kScmiMaxDomains];
 extern "C" unsigned int opd2515_amp_busy;   // XNU patch 0060
 
@@ -829,6 +829,15 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
             (void)ddrVoteAcv(wantAcv, true);
         }
     }
+}
+
+// How long a core of this cluster has been fully busy with the screen dark. A load that fills 1.15 GHz still shows 57 % at 2.0: keep it above half.
+static uint32_t darkBusyMs(uint32_t d, uint32_t busyPm, bool dark, uint64_t nowAbs) {
+    static uint64_t since[kScmiMaxDomains] = {};
+    if (!dark || busyPm < (since[d] != 0ULL ? 500u : 900u)) { since[d] = 0ULL; return 0u; }
+    if (since[d] == 0ULL) since[d] = nowAbs;
+    const uint64_t ms = absDeltaMs(nowAbs, since[d]);
+    return ms < 60000ULL ? static_cast<uint32_t>(ms) : 60000u;
 }
 
 __attribute__((noinline))
@@ -1218,8 +1227,9 @@ static void govTickOnce() {
             }
             gGov.cfg[d].allowBoost = !pacedOff && (d == 1u) && turbo &&
                                      !(allCoreHot && __atomic_load_n(&gMcHotCapKhz[1], __ATOMIC_ACQUIRE) > 0u);
+            const uint32_t darkMs = darkBusyMs(d, busiest[d], pacedOff && gTuneDark != 0u, nowAbs);   // 0 = 1.2 GHz in the dark for all work
             const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
-                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff);
+                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff, d, darkMs);
             const uint32_t prev  = gGov.dom[d].curIdx;
             uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                         gGov.cfg[d], gGov.dom[d],
@@ -2390,6 +2400,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.ramp",   105u,  160u,   &gTuneRamp,    tuneRamp },      // percent of the measured need
     { "cpu.bg",     1u,    3322u,  &gTuneBgMhz,   tuneBg },        // MHz for pure background work, 1 = no limit
     { "cpu.busymid", 1u,   1u,     &gTuneBusyMid, tuneMode },      // busy ordinary threads stay on the middle cores
+    { "cpu.dark",   1u,    1u,     &gTuneDark,    nullptr },       // 1 = Android's screen-off clocks for work that goes on in the dark
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
 };
 static bool tuneCmd(const char *p) {
