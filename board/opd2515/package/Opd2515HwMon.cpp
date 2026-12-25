@@ -77,6 +77,10 @@ extern volatile uint32_t opd2515_touch_rotation;
 void     opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 void     opd2515_battery_get_charge_limit(uint8_t *outOn, uint8_t *outPct, uint8_t *outPaused);
 void     opd2515_battery_set_charge_limit(int enable, uint32_t limitPct);
+uint32_t opd2515_battery_get_charge_gap(void);
+void     opd2515_battery_set_charge_gap(uint32_t percent);
+uint32_t opd2515_battery_get_bypass(void);
+void     opd2515_battery_set_bypass(uint32_t on);
 uint32_t opd2515_fastchg_get_mode(void);
 int      opd2515_fastchg_set_mode(uint32_t mode);
 
@@ -152,6 +156,8 @@ static struct sysctl_oid       gOidTelemetry = {};
 static struct sysctl_oid       gOidSubsystems = {};
 static struct sysctl_oid       gOidAlsEnable = {};
 static struct sysctl_oid       gOidChargeLimit = {};
+static struct sysctl_oid       gOidChargeGap = {};
+static struct sysctl_oid       gOidChargeBypass = {};
 static struct sysctl_oid       gOidChargeMode = {};
 static struct sysctl_oid       gOidHallEnable = {};
 static struct sysctl_oid       gOidFbPerf = {};
@@ -766,6 +772,26 @@ static int sysctlChargeLimit(struct sysctl_oid *, void *, int, struct sysctl_req
     return err;
 }
 
+static int sysctlChargeGap(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_battery_get_charge_gap());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 2 || val > 30) return EINVAL;
+        opd2515_battery_set_charge_gap(static_cast<uint32_t>(val));
+    }
+    return err;
+}
+
+static int sysctlChargeBypass(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_battery_get_bypass());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 0 && val != 1) return EINVAL;
+        opd2515_battery_set_bypass(static_cast<uint32_t>(val));
+    }
+    return err;
+}
+
 static int sysctlChargeMode(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_fastchg_get_mode());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1163,6 +1189,8 @@ static void registerSysctls() {
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
     regChild(&gOidAlsEnable,   "als_enable",   kRwInt,    sysctlAlsEnable,   "I", "tcs3720 auto-brightness enable (0/1)");
     regChild(&gOidChargeLimit, "charge_limit", kRwInt,    sysctlChargeLimit, "I", "Battery charge limit (0=off, 60..95)");
+    regChild(&gOidChargeGap,   "charge_limit_gap", kRwInt, sysctlChargeGap,  "I", "A limited charge starts again so many percent below the limit (2..30)");
+    regChild(&gOidChargeBypass, "charge_bypass", kRwIntRoot, sysctlChargeBypass, "I", "1 = the charger feeds the tablet, the battery rests above 20 percent");
     regChild(&gOidChargeMode,  "charge_mode",  kRwIntRoot, sysctlChargeMode,  "I", "Charging: 0 = as the stock system, 1 = fast (by cell voltage alone)");
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");

@@ -1449,6 +1449,15 @@ public:
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
     }
 
+    void requestBypass(bool on) {
+        chgLimit.bypass = on;   // read with the next values, on the driver's own work loop
+        if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
+    }
+
+    void requestGap(uint32_t percent) { chgLimit.gapPct = static_cast<uint8_t>(percent); }
+    uint32_t bypassed() const { return chgLimit.bypass ? 1u : 0u; }
+    uint32_t chargeGap() const { return chgLimit.gapPct != 0u ? chgLimit.gapPct : opd2515_aux::kChgLimitHystPct; }
+
     void requestChargeLimit(bool enable, uint32_t limitPct) {
         __atomic_store_n(&chgLimitReqEn, enable ? 1u : 0u, __ATOMIC_RELEASE);
         if (limitPct > 0u) __atomic_store_n(&chgLimitReqPct, limitPct, __ATOMIC_RELEASE);
@@ -1473,8 +1482,8 @@ public:
         Opd2515BatteryTelemetry t = {};
         getTelemetry(&t);
         sm8845_usbcon_printf(
-            "\r\n[bat] limit: en=%u cap=%u%% hyst=%u%% paused=%u pauses=%u resumes=%u | soc=%u%% usb=%u bat_ma=%d\r\n",
-            chgLimit.enabled ? 1u : 0u, chgLimit.limitPct, opd2515_aux::kChgLimitHystPct,
+            "\r\n[bat] limit: en=%u bypass=%u cap=%u%% hyst=%u%% paused=%u pauses=%u resumes=%u | soc=%u%% usb=%u bat_ma=%d\r\n",
+            chgLimit.enabled ? 1u : 0u, chgLimit.bypass ? 1u : 0u, chgLimit.limitPct, chargeGap(),
             __atomic_load_n(&chgLimitPaused, __ATOMIC_ACQUIRE),
             chgLimit.pauseCount, chgLimit.resumeCount,
             t.socPct, t.usbOnline, t.ibatMa);
@@ -1779,6 +1788,16 @@ extern "C" void opd2515_battery_set_charge_limit(int enable, uint32_t limitPct) 
     }
     gBattery->requestChargeLimit(enable != 0, limitPct);
 }
+
+extern "C" void opd2515_battery_set_bypass(uint32_t on) {
+    if (gBattery) gBattery->requestBypass(on != 0u);
+}
+extern "C" uint32_t opd2515_battery_get_bypass(void) { return gBattery ? gBattery->bypassed() : 0u; }
+
+extern "C" void opd2515_battery_set_charge_gap(uint32_t percent) {
+    if (gBattery) gBattery->requestGap(percent);
+}
+extern "C" uint32_t opd2515_battery_get_charge_gap(void) { return gBattery ? gBattery->chargeGap() : opd2515_aux::kChgLimitHystPct; }
 
 extern "C" void opd2515_battery_dump_charge_limit(void) {
     if (!gBattery) {
