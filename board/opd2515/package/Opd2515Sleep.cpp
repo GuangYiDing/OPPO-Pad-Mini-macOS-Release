@@ -91,7 +91,8 @@ uint32_t opd2515_rpmh_sleep_votes_wake_as_before(void);
 int opd2515_rpmh_sleep_votes_write(void);
 void opd2515_rpmh_sleep_votes_drop(void);
 void opd2515_rpmh_next_wake(uint64_t ticks);
-void opd2515_buttons_set_screen_off(int off, const char *reason);
+void opd2515_buttons_screen_off_for_sleep(void);
+void opd2515_fb_notify_blank_suppressed(void);
 int opd2515_buttons_is_screen_off(void);
 void opd2515_buttons_sleep_begin(void);
 int opd2515_buttons_sleep_poll(void);
@@ -157,6 +158,8 @@ uint32_t gCoverWake = 0u;              // slp cover, boot-arg opd-sleep-cover=1:
 constexpr uint32_t kStates[4] = {0u, 0x00000004u, 0x01000054u, 0x0200b354u};   // idle-states of the live device tree
 constexpr uint32_t kDepthMax = 3u;
 volatile uint32_t gDepth = kDepthMax;
+volatile uint64_t gAnnouncedAbs;       // macOS has told its programs that it is going to sleep, 0 = no
+volatile uint32_t gBlankHeld;          // meanwhile the screen was blanked, and nobody has woken it
 volatile uint32_t gCharging;           // a fast charging session did not end before this sleep
 volatile uint32_t gDepthNow;           // what goDown() took of it: the plan of a sleep is made and carried out for the same depth
 volatile uint32_t gDeepWaits, gDeepRefused;
@@ -552,6 +555,7 @@ void displayLost(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 void comeUp(const char *how) {
+    __atomic_store_n(&gAnnouncedAbs, 0ULL, __ATOMIC_RELEASE);
     if (!wakingTake(20000u)) return;
     if (gDepthNow == 3u) opd2515_wall_apply();   // the deepest sleep clears the limiter
     IOPMrootDomain *root = IOService::getPMRootDomain();
@@ -606,6 +610,21 @@ void comeUp(const char *how) {
     wakingGive();
 }
 
+void calledOff(void) {
+    __atomic_store_n(&gAnnouncedAbs, 0ULL, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&gBlankHeld, 0u, __ATOMIC_ACQ_REL) != 0u) opd2515_fb_notify_blank_suppressed();   // now it is due
+}
+// With the programs, long before sleepWake() hears of it: WindowServer blanks the screen some 80 ms after this.
+IOReturn announced(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
+    if (message == kIOMessageSystemWillSleep) {
+        __atomic_store_n(&gBlankHeld, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gAnnouncedAbs, mach_absolute_time() | 1u, __ATOMIC_RELEASE);
+    } else if (message == kIOMessageSystemWillNotSleep) {
+        calledOff();
+    }
+    return kIOReturnSuccess;
+}
+
 // The sleep did not happen, or its end was not announced. Should the system still be on its way down, prepare() sees that the parts are awake.
 void lateCheck(thread_call_param_t, thread_call_param_t) { comeUp("late"); }
 
@@ -619,7 +638,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *arg, vm
         const bool lit = (p->fromCapabilities & kIOPMSystemCapabilityGraphics) != 0u, stays = (p->toCapabilities & kIOPMSystemCapabilityGraphics) != 0u;
         gCaps = (p->fromCapabilities << 16) | (p->toCapabilities << 8) | p->changeFlags;
         if (p->changeFlags & kIOPMSystemCapabilityWillChange) {
-            if (lit && !stays && !opd2515_buttons_is_screen_off()) opd2515_buttons_set_screen_off(1, "sleep");
+            if (lit && !stays && !opd2515_buttons_is_screen_off()) opd2515_buttons_screen_off_for_sleep();
             if (had && !has) goDown();
             if (!had && has && root && armcpu_sleep_stats.entries != gEntriesBefore && wokeByPerson())
                 root->claimSystemWakeEvent(root, kWakeEventSource, personName());
@@ -630,6 +649,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *arg, vm
     }
     case kIOMessageSystemWillNotSleep:
         comeUp("sleep cancelled");
+        calledOff();
         break;
     case kIOMessageSystemHasPoweredOn:
         comeUp("powered on");
@@ -662,6 +682,7 @@ void sleepThread(void *, wait_result_t) {
         if (IOService::getPMRootDomain()) notifier = registerPrioritySleepWakeInterest(sleepWake, nullptr, nullptr);
         if (!notifier) IOSleep(250);
     }
+    if (notifier && !registerSleepWakeInterest(announced, nullptr, nullptr)) IOLog("opd2515 sleep: no early notice, a sleep with the screen on may be undone\n");
     gStage = notifier ? 2 : -3;
     IOLog("opd2515 sleep: %s\n", notifier ? "ready (power key, charger, timer)" : "no sleep/wake interest");
     thread_terminate(current_thread());
@@ -863,6 +884,24 @@ extern "C" void opd2515_sleep_init(void) {
     thread_t th = nullptr;
     if (kernel_thread_start(sleepThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
     else gStage = -1;
+}
+
+static uint64_t sinceAnnouncedMs(void) {
+    const uint64_t at = __atomic_load_n(&gAnnouncedAbs, __ATOMIC_ACQUIRE), now = mach_absolute_time();
+    uint64_t ns = 0;
+    if (at != 0u && now > at) absolutetime_to_nanoseconds(now - at, &ns);
+    return at == 0u ? ~0ULL : ns / 1000000ULL;
+}
+
+// macOS is going to sleep: nothing but a person may tell it now that somebody is there.
+extern "C" int opd2515_sleep_on_its_way(void) { return opd2515_sleep::onItsWay(sinceAnnouncedMs()) ? 1 : 0; }
+
+// The display's driver keeps the picture against a blanking: may it wake the screen for that?
+extern "C" int opd2515_sleep_wakes_blank_screen(int wanted) {
+    const uint64_t ms = sinceAnnouncedMs();
+    const bool wakes = opd2515_sleep::wakesBlankScreen(wanted != 0, opd2515_buttons_is_screen_off() != 0, ms);
+    if (!wakes && opd2515_sleep::onItsWay(ms)) __atomic_store_n(&gBlankHeld, 1u, __ATOMIC_RELEASE);
+    return wakes ? 1 : 0;
 }
 
 extern "C" int opd2515_sleep_wake_after(int set, uint32_t seconds) {

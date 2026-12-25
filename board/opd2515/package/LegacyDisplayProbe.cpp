@@ -51,6 +51,7 @@ extern "C" void opd2515_rproc_init(void);
 extern "C" void opd2515_dog_init(void);
 extern "C" void opd2515_audio_init(void);
 extern "C" void opd2515_kbd_send_wake(void);
+extern "C" int opd2515_sleep_wakes_blank_screen(int wanted);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_dump_ws_crash(int force);
 extern "C" volatile int opd2515_ethernet_state;
@@ -196,7 +197,7 @@ volatile uint32_t opd2515_fb_blank_suppressed = 0;
 static uint64_t opd2515_last_wake_abs = 0;
 
 void opd2515_fb_notify_blank_suppressed(void) {
-    if (!opd2515_fb_auto_wake || opd2515_buttons_is_screen_off()) return;
+    if (!opd2515_sleep_wakes_blank_screen(opd2515_fb_auto_wake != 0u)) return;   // off already, or macOS is going to sleep
     uint64_t now = mach_absolute_time();
     uint64_t dt_ns = 0;
     if (opd2515_last_wake_abs && now > opd2515_last_wake_abs) {

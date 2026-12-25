@@ -41,6 +41,14 @@ constexpr uint32_t secondsOf(uint32_t planned, uint32_t longest, bool charger) {
     return charger && (s == 0u || s > kChargerS) ? kChargerS : s;
 }
 
+// macOS blanks a lit screen for two reasons. After its display timeout the driver keeps the picture and wakes the display again (`fb autowake`), and
+// every 45 s it tells macOS that somebody is there (`kbd keepalive`), so that the timeout never comes. On the way to a sleep either of them would
+// end the sleep, so both are held back from the announcement on. sinceMs: how long ago that was, ~0 = there was none. An announced sleep that has
+// neither come nor been called off after a minute does not count any more.
+constexpr uint32_t kOnItsWayMs = 60000u;
+constexpr bool onItsWay(uint64_t sinceMs) { return sinceMs < kOnItsWayMs; }
+constexpr bool wakesBlankScreen(bool wanted, bool screenOff, uint64_t sinceMs) { return wanted && !screenOff && !onItsWay(sinceMs); }
+
 enum class Reason : uint32_t { kNone, kKey, kTimerTest, kTimerLongest, kAgain, kAlarm };
 struct Wake {
     bool active;   // ask macOS for a full wake; otherwise the screen stays dark and the system goes back to sleep by itself

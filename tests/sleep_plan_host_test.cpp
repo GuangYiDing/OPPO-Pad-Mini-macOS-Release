@@ -68,6 +68,20 @@ static void testChargingDoesNotEnd() {
     EXPECT_EQ(again(kPartRefused, 0, limitMs(0)), true);
 }
 
+// Sleep chosen from the menu with the screen on: WindowServer blanks it 74 to 83 ms after the announcement (log of the tablet), and the display
+// driver's answer to a blanking, a key and a nudge of the pointer, used to end the sleep there. The touch driver's 45 s "somebody is there" did it
+// 1376 ms after the announcement; macOS waits up to 30 s for its programs.
+static void testBlankingOnTheWay() {
+    for (uint64_t ms : {0ull, 46ull, 83ull, 30000ull}) EXPECT_EQ(wakesBlankScreen(true, false, ms), false);
+    EXPECT_EQ(onItsWay(1376u), true);
+    EXPECT_EQ(onItsWay(30000u), true);
+    EXPECT_EQ(onItsWay(~0ull), false);
+    EXPECT_EQ(wakesBlankScreen(true, false, ~0ull), true);      // the display timeout: as before
+    EXPECT_EQ(wakesBlankScreen(true, false, 60000u), true);     // an announcement nothing came of
+    EXPECT_EQ(wakesBlankScreen(true, true, ~0ull), false);      // off by the key
+    EXPECT_EQ(wakesBlankScreen(false, false, ~0ull), false);    // `fb autowake 0`
+}
+
 static void testSomebodyWaits() {
     EXPECT_EQ(cutOf(true, true, kPanelRests | kDisplayOff, 0, false), kSomebodyWaits);
     EXPECT_EQ(cutOf(false, true, 0u, 0, false), kSomebodyWaits);
@@ -124,6 +138,7 @@ int main() {
     testHowLong();
     testPlanIsLookedAtAgain();
     testChargingDoesNotEnd();
+    testBlankingOnTheWay();
     testSomebodyWaits();
     testShallowSleepsGetRarer();
     testWhoWakesIt();

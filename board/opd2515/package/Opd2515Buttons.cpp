@@ -330,8 +330,8 @@ extern "C" int opd2515_sleep_screen_later(void);   // Opd2515Sleep.cpp
 extern "C" int  opd2515_buttons_is_screen_off(void);
 extern "C" int  opd2515_buttons_is_sleep_paced(void);
 
-// Caller owns gScreenLock for the entire transition. Only the idle worker
-// has already confirmed a locked session in the daemon.
+// Caller owns gScreenLock for the entire transition. skipLock: the idle worker, for which the daemon
+// has already confirmed a locked session, and a system sleep.
 bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLock) {
     const bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
     if (wantOff == wasOff) return false;
@@ -363,7 +363,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         screenChanged();
         if (gBtn.logEdges) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN OFF (%s + panel sleep requested + touch/IMU paused)\r\n",
-                                 src, skipLock ? "lock confirmed" : usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
+                                 src, skipLock ? "lock left to macOS" : usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
         }
     } else {
         if (opd2515_sleep_screen_later() != 0) return true;   // its parts are being switched off right now
@@ -386,12 +386,12 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
     return panelOk;
 }
 
-void applyScreenOffState(bool wantOff, const char *reason) {
+void applyScreenOffState(bool wantOff, const char *reason, bool skipLock = false) {
     if (!gScreenLock) return;
     __atomic_fetch_add(&gManualTransitions, 1u, __ATOMIC_ACQ_REL);
     recordInput(); // invalidate any stale request, including a redundant Hall wake
     IOLockLock(gScreenLock);
-    applyScreenOffHardwareLocked(wantOff, reason, false);
+    applyScreenOffHardwareLocked(wantOff, reason, skipLock);
     IOLockUnlock(gScreenLock);
     __atomic_fetch_sub(&gManualTransitions, 1u, __ATOMIC_RELEASE);
 }
@@ -894,6 +894,12 @@ void btnAutoInitThread(void *, wait_result_t) {
 
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
     applyScreenOffState(off != 0, reason);
+}
+
+// macOS has switched the display off for a sleep and locked the session as its settings say. Our own lock is a key or a switch to the login window:
+// both count as somebody's activity and would end the sleep.
+extern "C" void opd2515_buttons_screen_off_for_sleep(void) {
+    applyScreenOffState(true, "sleep", true);
 }
 
 extern "C" void opd2515_buttons_sleep_begin(void) {
