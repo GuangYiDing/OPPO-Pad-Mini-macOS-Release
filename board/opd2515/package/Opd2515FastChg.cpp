@@ -50,6 +50,8 @@ namespace {
 
 using namespace opd2515_fastchg;
 
+volatile uint32_t gChargeFast = 0u;   // kern.opd2515.charge_mode
+
 // ---- Gunyah EL2 ISV=1 Safe MMIO ----
 __attribute__((noinline))
 uint32_t mmioRd32(volatile uint8_t *base, uint64_t off) {
@@ -1003,7 +1005,8 @@ bool masterFault(uint32_t mf) {
 }
 
 // Limit for a warm case (100 mA): the stock table for its temperature, and this driver's own pressure levels.
-uint8_t caseCap(uint8_t cgcl, uint8_t press) {
+uint8_t caseCap(uint8_t cgcl, uint8_t press, int32_t batCentiC) {
+    if (gChargeFast != 0u && batCentiC < kFastCaseFromCentiC) return 61u;
     const uint8_t p = thermalPressureMaxLevel(press);
     return (cgcl < p) ? cgcl : p;
 }
@@ -1016,8 +1019,8 @@ uint8_t curveNow(uint32_t socPct, int32_t batCentiC, uint32_t vbatMv, uint32_t i
     const uint8_t was = gFc.curve.band;
     const uint32_t mode = __atomic_load_n(&gFc.activeMode, __ATOMIC_ACQUIRE);
     bool again = false;
-    const uint8_t level = svoocCurveFollow(gFc.curve, socPct, batCentiC, vbatMv, ibusMa, dtMs, curveKind(mode), &again);
-    if (again) traceAppendLine("BAND %u->%u at t=%d: %u00mA (soc=%u%% vb=%u)", was, gFc.curve.band, batCentiC, level, socPct, vbatMv);
+    const uint8_t level = svoocCurveFollow(gFc.curve, socPct, batCentiC, vbatMv, ibusMa, dtMs, gChargeFast != 0u, curveKind(mode), &again);
+    if (again) traceAppendLine("BAND %u->%u at t=%d: %u00mA (soc=%u%% vb=%u fast=%u)", was, gFc.curve.band, batCentiC, level, socPct, vbatMv, gFc.curve.fast ? 1u : 0u);
     return level;
 }
 
@@ -1052,7 +1055,7 @@ void runSvoocSession(uint8_t initLevel) {
     int32_t initTemp = 0;
     const bool fit = batteryFit(t0, "at the start") && batTemp(t0, &initTemp);
     const uint32_t initVbat = opd2515_watch::cellMv(t0.watch, 0u);
-    uint8_t sessionCap = fit ? svoocCurveSelect(gFc.curve, t0.socPct, initTemp, initVbat) : 0u;
+    uint8_t sessionCap = fit ? svoocCurveSelect(gFc.curve, t0.socPct, initTemp, initVbat, gChargeFast != 0u) : 0u;
     if (sessionCap == 0u) {
         __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.sessionActive, 0u, __ATOMIC_RELEASE);
@@ -1065,7 +1068,7 @@ void runSvoocSession(uint8_t initLevel) {
     gFc.lastLoggedP67 = -9999;
     const uint8_t initCgcl = evalSvoocCgcl(gFc.cgcl, estimateShellDeciC(initTemp));
     gFc.capHold = 61u;
-    uint8_t thermalCap = svoocHoldThermalCap(gFc.capHold, caseCap(initCgcl, opd2515_thermal_get_charge_pressure()), t0.socPct);
+    uint8_t thermalCap = svoocHoldThermalCap(gFc.capHold, caseCap(initCgcl, opd2515_thermal_get_charge_pressure(), initTemp), t0.socPct);
     const uint32_t returns = __atomic_load_n(&gFc.returns, __ATOMIC_ACQUIRE);
     uint8_t effInit = (initLevel < sessionCap) ? initLevel : sessionCap;
     if (thermalCap < effInit) effInit = thermalCap;
@@ -1160,7 +1163,7 @@ void runSvoocSession(uint8_t initLevel) {
                     const bool limPaused = (opd2515_battery_charging_paused() != 0u);
                     const bool safeOk = opd2515_watch::judge(t.watch) == opd2515_watch::kFine &&
                                         (checkFastChgSafety(true, 2u, t.watch.centiC, opd2515_watch::cellMv(t.watch, gFc.masterAdc.vbatMv),
-                                                            t.socPct, 0u, limPaused, true) == kSafeOk);
+                                                            t.socPct, 0u, limPaused, true, gChargeFast != 0u) == kSafeOk);
                     gFc.fsm.pumpsOn = gFc.masterCpOn;
                     const uint16_t rng = static_cast<uint16_t>(mach_absolute_time() ^ 0x5a3cu);
                     const SvoocStepOut step = svoocFsmOnRx(
@@ -1334,7 +1337,7 @@ void runSvoocSession(uint8_t initLevel) {
                 const int32_t shellDeci = estimateShellDeciC(effTemp);
                 const uint8_t newCgcl = evalSvoocCgcl(gFc.cgcl, shellDeci);
                 const uint8_t press = opd2515_thermal_get_charge_pressure();
-                const uint8_t newTherm = svoocHoldThermalCap(gFc.capHold, caseCap(newCgcl, press), t.socPct);
+                const uint8_t newTherm = svoocHoldThermalCap(gFc.capHold, caseCap(newCgcl, press, effTemp), t.socPct);
                 if (newTherm != thermalCap) {
                     traceAppendLine("THERM cap %u->%u (cgcl[%u]=%u p=%u shell=%d.%dC)",
                                     thermalCap, newTherm, gFc.cgcl.idx, newCgcl, press,
@@ -1511,8 +1514,9 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
     int32_t initTemp = 0;
     const bool fit = batteryFit(t0, "at the start") && batTemp(t0, &initTemp);
     const uint32_t initVbat = opd2515_watch::cellMv(t0.watch, 0u);
-    uint8_t sessionCap = fit && directMayStart(t0.socPct) ?
-        svoocCurveSelect(gFc.curve, t0.socPct, initTemp, initVbat, kCurvePps) : 0u;
+    const bool startFast = gChargeFast != 0u;
+    uint8_t sessionCap = fit && directMayStart(t0.socPct, startFast) ?
+        svoocCurveSelect(gFc.curve, t0.socPct, initTemp, initVbat, startFast, kCurvePps) : 0u;
     if (sessionCap == 0u || initVbat >= kPpsExitVbatMv) {
         __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.sessionActive, 0u, __ATOMIC_RELEASE);
@@ -1525,7 +1529,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
     gFc.lastLoggedP12 = -9999;
     gFc.lastLoggedP67 = -9999;
     const uint8_t initCgcl = evalSvoocCgcl(gFc.cgcl, estimateShellDeciC(initTemp));
-    uint8_t thermalCap = caseCap(initCgcl, opd2515_thermal_get_charge_pressure());
+    uint8_t thermalCap = caseCap(initCgcl, opd2515_thermal_get_charge_pressure(), initTemp);
     const uint32_t pdoMaxMa = (sel.ppsMaxMa < kPpsHardMaxMa) ? sel.ppsMaxMa : kPpsHardMaxMa;
     uint32_t targetMa = static_cast<uint32_t>(initLevel) * 100u;
     if (static_cast<uint32_t>(sessionCap) * 100u < targetMa) targetMa = static_cast<uint32_t>(sessionCap) * 100u;
@@ -1687,7 +1691,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
 
         if (limPaused || !tOk || effTemp > kSafeMaxTempCentiC ||
             effTemp < kSafeMinTempCentiC || refVbat >= kPpsExitVbatMv ||
-            t.socPct >= kSafeMaxSocPct) {
+            t.socPct >= chargeMaxSoc(gChargeFast != 0u)) {
             if (tOk) thermalGateOnTrip(gFc.gate, effTemp);
             traceAppendLine("PPS EXIT safety/handoff temp=%d(v=%u) vbat=%u soc=%u lim=%u",
                             effTemp, tOk ? 1u : 0u, refVbat, t.socPct, limPaused ? 1u : 0u);
@@ -1723,7 +1727,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
         const int32_t shellDeci = estimateShellDeciC(effTemp);
         const uint8_t newCgcl = evalSvoocCgcl(gFc.cgcl, shellDeci);
         const uint8_t press = opd2515_thermal_get_charge_pressure();
-        const uint8_t newTherm = caseCap(newCgcl, press);
+        const uint8_t newTherm = caseCap(newCgcl, press, effTemp);
         if (newTherm != thermalCap) {
             traceAppendLine("PPS THERM cap %u->%u (cgcl[%u]=%u p=%u shell=%d.%dC)",
                             thermalCap, newTherm, gFc.cgcl.idx, newCgcl, press,
@@ -1873,7 +1877,8 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool limPaused, uint32_t
         forgetSupply();
         return;                                     // its profiles are read again first
     }
-    const PdBuckPlan plan = computePdBuckPlan(gFc.pdSel, tempUse, opd2515_watch::cellMv(t.watch, 0u), gFc.pdNearFull, plugCap() != 0u ? armedLevel : 0u, limPaused);
+    const PdBuckPlan plan = computePdBuckPlan(gFc.pdSel, tempUse, opd2515_watch::cellMv(t.watch, 0u), gFc.pdNearFull, plugCap() != 0u ? armedLevel : 0u, limPaused,
+                                              gChargeFast != 0u);
     if (!plan.enableCharging) {
         if (__atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u && !dropPdVoltage(limPaused ? "charging is paused" : "too cold or too hot")) return;
         __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
@@ -1962,9 +1967,10 @@ void svoocWorker() {
             const bool limPaused = (opd2515_battery_charging_paused() != 0u);
             const bool gateOk = thermalGateAllows(gFc.gate, tOk, effTemp) && plugCap() != 0u;
             SvoocCurveState curveTry;
-            const bool curveOk = fit && gateOk && svoocCurveSelect(curveTry, t.socPct, effTemp, vbat) > 0u;
+            const bool fast = gChargeFast != 0u;
+            const bool curveOk = fit && gateOk && svoocCurveSelect(curveTry, t.socPct, effTemp, vbat, fast) > 0u;
             const auto directOk = [&](CurveKind kind) {
-                return fit && gateOk && directMayStart(t.socPct) && svoocCurveSelect(curveTry, t.socPct, effTemp, vbat, kind) > 0u;
+                return fit && gateOk && directMayStart(t.socPct, fast) && svoocCurveSelect(curveTry, t.socPct, effTemp, vbat, fast, kind) > 0u;
             };
             const bool svoocOk = __atomic_load_n(&gFc.usbBad, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gFc.full, __ATOMIC_ACQUIRE) == 0u &&
                                  __atomic_load_n(&gFc.returns, __ATOMIC_ACQUIRE) < kSvoocKeepOff;
@@ -2027,7 +2033,7 @@ void svoocWorker() {
                 if (plugChanged()) continue;
                 // Non-PD path: SuperVOOC on DCP/wall chargers
                 if (wallOk && gateOk && curveOk && svoocOk && gFc.noHsStreak < kMaxNoHandshakeRetries) {
-                    const SafetyReject rej = checkFastChgSafety(true, ctype, effTemp, vbat, t.socPct, 0u, limPaused, true);
+                    const SafetyReject rej = checkFastChgSafety(true, ctype, effTemp, vbat, t.socPct, 0u, limPaused, true, gChargeFast != 0u);
                     if (rej == kSafeOk) {
                         startSession(kFcModeSvooc, arm);
                         pauseAfterSession();
@@ -2528,6 +2534,14 @@ extern "C" void opd2515_fastchg_get_hwmon(uint32_t *outArmed, uint8_t *outActive
         if (outVbusMv) *outVbusMv = 0;
         if (outIbusMa) *outIbusMa = 0;
     }
+}
+
+extern "C" uint32_t opd2515_fastchg_get_mode(void) { return gChargeFast; }
+
+extern "C" int opd2515_fastchg_set_mode(uint32_t mode) {
+    if (mode > 1u) return -1;
+    if (gChargeFast != mode) { gChargeFast = mode; traceAppendLine("charging: %s", mode != 0u ? "fast" : "as the stock system does"); }
+    return 0;
 }
 
 extern "C" uint32_t opd2515_fastchg_note_vbus(int online, int contact) {

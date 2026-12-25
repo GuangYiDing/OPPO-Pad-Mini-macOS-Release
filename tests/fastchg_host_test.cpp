@@ -410,6 +410,25 @@ static void testThermalCgclTimeCurveAndBuck(void) {
     assert(svoocCurveSelect(cs, 40u, 1800, 4000u) == 40u);
     assert(svoocCurveBandLeft(cs, 2100) && !svoocCurveBandLeft(cs, 1550) && svoocCurveBandLeft(cs, 1499));
 
+    // "Fast": by the cell voltage alone, no time limits, on up to 97 %; never more at a voltage than the stock curve of that temperature allows
+    {
+        SvoocCurveState stock = {}, fast = {};
+        assert(svoocCurveSelect(stock, 60u, 2500, 4100u) == 30u && svoocCurveSelect(fast, 60u, 2500, 4100u, true) == 61u);
+        assert(svoocCurveSelect(fast, 60u, 2500, 4200u, true) == 56u && svoocCurveSelect(fast, 60u, 2500, 4300u, true) == 45u);
+        assert(svoocCurveSelect(stock, 94u, 2500, 4400u) == 0u && svoocCurveSelect(fast, 94u, 2500, 4520u, true) == 29u);
+        assert(svoocCurveSelect(fast, 98u, 2500, 4400u, true) == 0u && svoocCurveSelect(fast, 50u, 4501, 4000u, true) == 0u);
+        assert(svoocCurveSelect(fast, 50u, 499, 4000u, true) == 0u && svoocCurveSelect(fast, 50u, 2500, 4551u, true) == 0u);
+        for (int32_t t = 500; t <= 4500; t += 100)
+            for (uint32_t mv = 3300u; mv <= 4560u; mv += 5u) {
+                const uint8_t f = svoocCurveSelect(fast, 50u, t, mv, true), s0 = svoocCurveSelect(stock, 10u, t, mv);
+                assert(f == s0);   // what the stock driver gives an empty battery at this voltage
+            }
+        assert(svoocCurveSelect(fast, 40u, 2500, 4000u, true) == 61u);
+        for (uint32_t i = 0; i < 1000u; ++i) assert(svoocCurveStep(fast, 4100u, 6000u, 500u, true) == 61u);
+        assert(checkFastChgSafety(true, 2u, 3000, 4400u, 94u, 0u, false, true, true) == kSafeOk);
+        assert(checkFastChgSafety(true, 2u, 4501, 4400u, 94u, 0u, false, true, true) == kSafeRejectTemp);
+        assert(checkFastChgSafety(true, 2u, 3000, 4561u, 94u, 0u, false, true, true) == kSafeRejectVbat);
+    }
     // Above 75 / 85 % the heat limit rises again only up to 3.0 / 2.0 A
     uint8_t hold = 61u;
     assert(svoocHoldThermalCap(hold, 35u, 60u) == 35u && svoocHoldThermalCap(hold, 61u, 60u) == 61u);
@@ -514,6 +533,12 @@ static void testUsbPdAndPpsPolicy(void) {
     assert(computePdBuckPlan(s1, 2300, 4500u, full, 61u, false).fixedPdMv == 5000u && full);
     assert(computePdBuckPlan(s1, 2300, 4300u, full, 61u, false).fixedPdMv == 5000u && full);
     assert(computePdBuckPlan(s1, 2300, 4299u, full, 61u, false).fixedPdMv == 9000u && !full);
+    // Charging "fast": what the charger can give, up to 3 A, and to the end. Not when it is warm.
+    const PdBuckPlan pFast = computePdBuckPlan(s1, 2300, 4520u, full, 61u, false, true);
+    assert(pFast.enableCharging && pFast.fixedPdMv == 9000u && pFast.iclUa == 3000000 && !full);
+    const PdBuckPlan pFastHot = computePdBuckPlan(s1, 4600, 4000u, full, 61u, false, true);
+    assert(pFastHot.fixedPdMv == 5000u && pFastHot.iclUa == 2000000);
+    assert(!computePdBuckPlan(s1, 5300, 4000u, full, 61u, false, true).enableCharging);
 
     // Which answer is the thread's. It waits for "5 V" while the battery driver's own settings are answered, in every order. The one that
     // counts is refused, the others are fine: refused is what the thread must hear.
@@ -719,7 +744,7 @@ static void testThirdPartyCurves(void) {
         { 20u, 4450, 4000u, 20u }, { 55u, 4450, 4000u, 20u }, { 56u, 4450, 4000u, 0u }, { 20u, 4450, 4001u, 0u },
         { 20u, 3000, 4501u, 0u },
     };
-    for (const auto &k : kStart) assert(svoocCurveSelect(c, k.soc, k.t, k.mv, kCurvePps) == k.pps);
+    for (const auto &k : kStart) assert(svoocCurveSelect(c, k.soc, k.t, k.mv, false, kCurvePps) == k.pps);
     for (uint8_t b = 0u; b < kSvoocBands; ++b) {
         const SvoocCurveBand *t = &kPpsCurves[b];
         {
@@ -731,41 +756,80 @@ static void testThirdPartyCurves(void) {
     }
     // A session that gets into the warm band goes on only with an empty battery
     bool again = false;
-    assert(svoocCurveSelect(c, 50u, 4300, 3950u, kCurvePps) == 50u);
-    assert(svoocCurveFollow(c, 50u, 4410, 3950u, 3000u, 500u, kCurvePps, &again) == 20u && again);
-    assert(svoocCurveSelect(c, 50u, 4300, 4050u, kCurvePps) == 50u);
-    assert(svoocCurveFollow(c, 50u, 4410, 4050u, 3000u, 500u, kCurvePps, &again) == 0u && again);
+    assert(svoocCurveSelect(c, 50u, 4300, 3950u, false, kCurvePps) == 50u);
+    assert(svoocCurveFollow(c, 50u, 4410, 3950u, 3000u, 500u, false, kCurvePps, &again) == 20u && again);
+    assert(svoocCurveSelect(c, 50u, 4300, 4050u, false, kCurvePps) == 50u);
+    assert(svoocCurveFollow(c, 50u, 4410, 4050u, 3000u, 500u, false, kCurvePps, &again) == 0u && again);
     // The last row's voltage passed for more than 2.5 s ends it; six above 4500 mV and one above 4520 mV do so in any row
-    assert(svoocCurveSelect(c, 80u, 4000, 4465u, kCurvePps) == 10u);
+    assert(svoocCurveSelect(c, 80u, 4000, 4465u, false, kCurvePps) == 10u);
     for (int i = 0; i < 50; ++i) assert(svoocCurveStep(c, 4470u, 1000u, 500u) == 10u);
     int n = 0;
     while (svoocCurveStep(c, 4471u, 1000u, 500u) != 0u) n++;
     assert(n == 3);
-    assert(svoocCurveSelect(c, 30u, 3000, 4000u, kCurvePps) == 50u);
+    assert(svoocCurveSelect(c, 30u, 3000, 4000u, false, kCurvePps) == 50u);
     n = 0;
     while (svoocCurveStep(c, 4501u, 5500u, 500u) != 0u) n++;
     assert(n == 5);
-    assert(svoocCurveSelect(c, 30u, 3000, 4000u, kCurvePps) == 50u && svoocCurveStep(c, 4521u, 5500u, 500u) == 0u);
+    assert(svoocCurveSelect(c, 30u, 3000, 4000u, false, kCurvePps) == 50u && svoocCurveStep(c, 4521u, 5500u, 500u) == 0u);
+    // "Fast" begins with the row of an empty battery, of the same table
+    assert(svoocCurveSelect(c, 60u, 2500, 4000u, false, kCurvePps) == 30u && svoocCurveSelect(c, 60u, 2500, 4000u, true, kCurvePps) == 50u);
+    n = 0;
+    while (svoocCurveStep(c, 4501u, 5500u, 500u, true) != 0u) n++;
+    assert(n == 5);
     // The start: last step of "oplus,pps_charge_strategy_soc" = 85
-    assert(directMayStart(85u) && !directMayStart(86u));
+    assert(directMayStart(85u, false) && !directMayStart(86u, false) && directMayStart(97u, true) && !directMayStart(98u, true));
 }
 
-// A battery that has left its band counts above 90 %, too.
+// "Fast" asks nowhere for more than the stock rules give at most at that temperature and voltage, whatever the state of charge; for every kind
+// of adapter, at the start and after a change of temperature in the session.
+static void testFastWithinStock(void) {
+    for (const CurveKind kind : { kCurveOwn, kCurvePps }) {
+        unsigned points = 0u, currents = 0u;
+        for (int32_t t = 480; t <= 4520; t += 10) {
+            for (uint32_t mv = 3400u; mv <= 4560u; mv += 5u) {
+                uint8_t most = 0u;
+                SvoocCurveState s = {};
+                for (uint32_t soc = 0u; soc <= 90u; soc += 5u) {
+                    const uint8_t v = svoocCurveSelect(s, soc, t, mv, false, kind);
+                    if (v > most) most = v;
+                }
+                SvoocCurveState f = {};
+                for (uint32_t soc = 0u; soc <= 100u; soc += 10u) assert(svoocCurveSelect(f, soc, t, mv, true, kind) <= most);
+                SvoocCurveState w = {};
+                if (svoocCurveSelect(w, 50u, 2500, 3900u, true, kind) != 0u) {
+                    bool again = false;
+                    const uint8_t v = svoocCurveFollow(w, 50u, t, mv, 3000u, 500u, true, kind, &again);
+                    assert(!again || v <= most);
+                }
+                points++;
+                if (most != 0u) currents++;
+            }
+        }
+        assert(points == 405u * 233u && currents > points / 2u);
+    }
+}
+
+// A battery that has left its band or a user who has changed the mode counts above 90 %, too.
 static void testCurveFollows(void) {
     SvoocCurveState c;
     bool again = false;
     // 60 % when it began, 92 % now, and it gets warm: 4130 mV is the end above 44 C ("oplus_spec,vooc_warm_full_vol", live.dts)
     assert(svoocCurveSelect(c, 60u, 4000, 4300u) == 35u);
-    assert(svoocCurveFollow(c, 92u, 4300, 4400u, 3000u, 500u, kCurveOwn, &again) == 35u && !again);
-    assert(svoocCurveFollow(c, 92u, 4410, 4400u, 3000u, 500u, kCurveOwn, &again) == 0u && again);
+    assert(svoocCurveFollow(c, 92u, 4300, 4400u, 3000u, 500u, false, kCurveOwn, &again) == 35u && !again);
+    assert(svoocCurveFollow(c, 92u, 4410, 4400u, 3000u, 500u, false, kCurveOwn, &again) == 0u && again);
+    // From "fast" to stock at 95 %: the rows of a nearly full battery at once
+    assert(svoocCurveSelect(c, 95u, 3000, 4400u, true) == 45u);
+    assert(svoocCurveFollow(c, 95u, 3000, 4400u, 4000u, 500u, true, kCurveOwn, &again) == 45u && !again);
+    assert(svoocCurveFollow(c, 95u, 3000, 4400u, 4000u, 500u, false, kCurveOwn, &again) == 20u && again);
+    assert(svoocCurveFollow(c, 95u, 3000, 4400u, 2000u, 500u, false, kCurveOwn, &again) == 20u && !again);
     // Out of the cool band above 90 %: chosen again, but not more than now
     assert(svoocCurveSelect(c, 88u, 800, 4300u) == 10u);
-    assert(svoocCurveFollow(c, 92u, 1250, 4300u, 1000u, 500u, kCurveOwn, &again) == 10u && again && c.band == kBandLittleCool);
+    assert(svoocCurveFollow(c, 92u, 1250, 4300u, 1000u, 500u, false, kCurveOwn, &again) == 10u && again && c.band == kBandLittleCool);
     assert(svoocCurveSelect(c, 80u, 800, 4300u) == 15u);
-    assert(svoocCurveFollow(c, 85u, 1250, 4300u, 1000u, 500u, kCurveOwn, &again) == 17u && again);
+    assert(svoocCurveFollow(c, 85u, 1250, 4300u, 1000u, 500u, false, kCurveOwn, &again) == 17u && again);
     // Every other adapter keeps its own table
-    assert(svoocCurveSelect(c, 50u, 1800, 4000u, kCurvePps) == 40u);
-    assert(svoocCurveFollow(c, 50u, 1400, 4100u, 3000u, 500u, kCurvePps, &again) == 37u && again && c.kind == kCurvePps);
+    assert(svoocCurveSelect(c, 50u, 1800, 4000u, false, kCurvePps) == 40u);
+    assert(svoocCurveFollow(c, 50u, 1400, 4100u, 3000u, 500u, false, kCurvePps, &again) == 37u && again && c.kind == kCurvePps);
 }
 
 // "strategy_temp_range_t1..t5" (live.dts:24431-24443), more than six looks of one second (oplus_strategy_low_curr_full.c:584-600).
@@ -825,6 +889,7 @@ int main(void) {
     testUnderCurrent();
     testPumpStopped();
     testThirdPartyCurves();
+    testFastWithinStock();
     testCurveFollows();
     testLowCurrentFull();
     testDirectOver();
