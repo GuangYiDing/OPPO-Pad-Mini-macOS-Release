@@ -119,6 +119,7 @@ static void testNeverLeftAlone() {
         { false, true,  false, false, 0u },   // opd-dog=0
         { false, false, true,  false, 0u },   // built into the kernel, not in the boot arguments
     };
+    CHECK(stays(true, false) && !stays(true, true) && !stays(false, false) && !stays(false, true));   // one timer: with platform-sleep=1 it is the sleep's
     for (const Case &c : cases) {
         Hypervisor h;
         if (c.early) { h.biteMs = 30000u; h.on = true; h.stays = c.stays; h.pass(5000u); }

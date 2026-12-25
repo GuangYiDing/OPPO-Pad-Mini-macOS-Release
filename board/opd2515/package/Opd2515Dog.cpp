@@ -3,6 +3,7 @@
 //
 // XNU patch 0048 arms the hypervisor's watchdog with the kernel's first instructions, the thread in here feeds it from then on.
 // Without the argument no call is made here, but for the state that `dog` asks for.
+// A sleep (platform-sleep=1) needs the same timer for itself: with both arguments this one watches over the start only.
 // It only notices a kernel that runs no threads any more: a hung user space, storage, GPU or display does not stop the feeding.
 //   - `dog`:       state and time since the last ping, nothing is changed.
 //   - `dog 0|1`:   off | on again.
@@ -65,7 +66,7 @@ int cmdDog(const char *line) {
     const Dog dog = gDog;
     const Answer now = smc(kStatus, 0u, 0u);
     IOLockUnlock(gLock);
-    if (!done) sm8845_usbcon_printf("\r\n[dog] needs the boot argument opd-dog=1, written exactly so\r\n");
+    if (!done) sm8845_usbcon_printf("\r\n[dog] needs the boot argument opd-dog=1, written exactly so, and no platform-sleep=1\r\n");
     sm8845_usbcon_printf("\r\n[dog] mode=%u rc=%d; hypervisor rc=%d ctl=0x%llx, last ping %llu ms ago, bites after %u ms; taken over at %llu ms\r\n",
                          dog.mode, dog.rc, now.rc, now.r1, now.r2, kBiteMs, dog.foundMs);
     return 1;
@@ -77,7 +78,9 @@ extern "C" void opd2515_dog_init(void) {
     if (gLock) return;
     gLock = IOLockAlloc();
     uint32_t want = 0u;
-    const bool wanted = PE_parse_boot_argn("opd-dog", &want, sizeof(want)) && want == 1u;
+    uint32_t sleeps = 0u;
+    if (!PE_parse_boot_argn("platform-sleep", &sleeps, sizeof(sleeps)) || sleeps != 1u) sleeps = 0u;
+    const bool asked = PE_parse_boot_argn("opd-dog", &want, sizeof(want)) && want == 1u, wanted = opd2515_dog::stays(asked, sleeps != 0u);
     if (gLock) IOLockLock(gLock);
     gDog.start(smc, startFeeder, mentioned(PE_boot_args(), BOOT_LINE_LENGTH), wanted);
     const Dog dog = gDog;
@@ -87,7 +90,8 @@ extern "C" void opd2515_dog_init(void) {
     }
     if (dog.allowed) {
         IOLog("opd2515 watchdog: on, rc=%d, %u ms, taken over %llu ms after the kernel's first instructions\n", dog.rc, kBiteMs, dog.foundMs);
-    } else if (wanted || dog.mode != 0u) {
-        IOLog("opd2515 watchdog: %s\n", dog.mode == 0u ? "OFF, not armed at the start or no thread" : "cannot be switched off");
+    } else if (asked || dog.mode != 0u) {
+        IOLog("opd2515 watchdog: %s\n", dog.mode != 0u ? "cannot be switched off" : sleeps != 0u ? "off from here on, platform-sleep=1 needs its timer" :
+              "OFF, not armed at the start or no thread");
     }
 }

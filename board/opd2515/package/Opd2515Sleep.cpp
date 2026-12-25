@@ -72,6 +72,7 @@ void opd2515_bt_get_hwmon(uint8_t *up, uint8_t *open, uint8_t *failed, uint8_t *
                           uint32_t *scoTx, uint32_t *scoRx);
 int opd2515_usb_console_sleep(int rest);
 void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
+void opd2515_battery_refresh_now(void);
 int opd2515_fastchg_sleep(int on);
 void opd2515_dpu_set_panel_sleep(int sleep);
 int opd2515_dpu_power_save(void);
@@ -156,6 +157,7 @@ uint32_t gCoverWake = 0u;              // slp cover, boot-arg opd-sleep-cover=1:
 constexpr uint32_t kStates[4] = {0u, 0x00000004u, 0x01000054u, 0x0200b354u};   // idle-states of the live device tree
 constexpr uint32_t kDepthMax = 3u;
 volatile uint32_t gDepth = kDepthMax;
+volatile uint32_t gCharging;           // a fast charging session did not end before this sleep
 volatile uint32_t gDepthNow;           // what goDown() took of it: the plan of a sleep is made and carried out for the same depth
 volatile uint32_t gDeepWaits, gDeepRefused;
 volatile int32_t  gDeepLastErr, gOsiRc = 1, gVotesRc;
@@ -343,7 +345,7 @@ void prepare(void) {
     opd2515_buttons_sleep_begin();
     if (opd2515_buttons_sleep_pending() != 0) gScreenWanted = 1u;
     readModes(gModeBefore);
-    gCut = opd2515_sleep::cutOf(gDown != 0u && gWaking == 0u, gScreenWanted != 0u, opd2515_dpu_rest_state(), gDispRc[0]);
+    gCut = opd2515_sleep::cutOf(gDown != 0u && gWaking == 0u, gScreenWanted != 0u, opd2515_dpu_rest_state(), gDispRc[0], gCharging != 0u);
     if (gCut == opd2515_sleep::kSomebodyWaits) {   // ArmCpu reads the interval after this
         gPollMs = kPollMs;
         (void)armcpu_sleep_register_poll(poll, kPollMs);
@@ -500,13 +502,13 @@ void goDown(void) {
     if (opd2515_buttons_is_screen_off() == 0) __atomic_store_n(&gScreenWanted, 1u, __ATOMIC_SEQ_CST);   // a key press lit it just before this
     // Charging while everything still works: nobody follows a fast charging session in the sleep. With a charger the sleep is short, so that
     // somebody looks at the battery.
-    const int ended = opd2515_fastchg_sleep(1);
+    gCharging = opd2515_fastchg_sleep(1) != 0 ? 1u : 0u;
     Opd2515BatteryTelemetry battery = {};
     opd2515_battery_get_telemetry(&battery);
     const bool charger = battery.up && battery.usbOnline != 0u;
     const uint32_t was = armcpu_sleep_wake_after(0, 0u), after = opd2515_sleep::secondsOf(was, gLongestS, charger);
     if (after != was) { gLongestWas = was; gLongestOurs = 1u; (void)armcpu_sleep_wake_after(1, after); }
-    if (ended != 0) IOLog("opd2515 sleep: a charging session did not end\n");
+    if (gCharging != 0u) IOLog("opd2515 sleep: a charging session did not end, a shallow sleep only\n");
     fillVotes();
     gPollMs = gPollFixed ? gPollFixed : (opd2515_pmic_irq_armed() ? kPollLazyMs : kPollMs);
     if (gScreenWanted != 0u) gPollMs = kPollMs;
@@ -571,6 +573,7 @@ void comeUp(const char *how) {
     (void)opd2515_cover_set(0);
     const bool ours = gLongestOurs != 0u;
     if (ours) { gLongestOurs = 0u; (void)armcpu_sleep_wake_after(1, gLongestWas); }
+    opd2515_battery_refresh_now();   // no charging by what was read before the sleep
     (void)opd2515_fastchg_sleep(0);
     gDispRc[1] = gDispRc[0] == 0 || gDispRc[0] == -4 ? opd2515_dpu_power_back() : 1;
     gUsbRc[1] = opd2515_usb_console_sleep(0);

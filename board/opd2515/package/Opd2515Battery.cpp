@@ -287,6 +287,7 @@ struct Opd2515Battery : BatteryPollFixture {
     int32_t vals[kPollCount];
     uint32_t validMask = 0;           // answered when last asked
     uint64_t goodAt[kPollCount] = {}; // when the value in vals came, 0 = none since the channel came up
+    uint64_t readAt[kPollCount] = {}; // the same by the clock that runs on in sleep: its age
     opd2515_watch::TempWatch tempWatch = {};
     int32_t watchCentiC = 0;
     bool watchTempOk = false;
@@ -603,6 +604,7 @@ struct Opd2515Battery : BatteryPollFixture {
         if ((idx == kIdxOnline || idx == kIdxUsbIn) && val == 0 && vals[idx] != 0 && goodAt[idx] != 0u) opd2515_guard::supplyGone(supply);
         vals[idx] = val;
         validMask |= 1u << idx;
+        readAt[idx] = plugMs();
         goodAt[idx] = nowMs() | 1u;
         if (idx != kIdxTemp && idx != kIdxOemTemp) return;
         int32_t raw = 0;
@@ -612,13 +614,13 @@ struct Opd2515Battery : BatteryPollFixture {
     }
 
     uint32_t sampleAge(unsigned idx) const {
-        const uint64_t at = goodAt[idx], now = nowMs() | 1u;
-        if (at == 0u) return opd2515_watch::kNever;
-        return now > at ? static_cast<uint32_t>(now - at) : 0u;
+        if (goodAt[idx] == 0u) return opd2515_watch::kNever;
+        const uint64_t at = readAt[idx], now = plugMs(), age = now > at ? now - at : 0u;
+        return age < opd2515_watch::kNever ? static_cast<uint32_t>(age) : opd2515_watch::kNever - 1u;
     }
 
 public:
-    // The socket's clock runs on in sleep, where nobody looks at it: a reading from before is then an old one, and the hours of rest go by.
+    // This clock runs on in sleep, where nobody looks at battery and socket: a reading from before is then an old one, and the hours of rest go by.
     static uint64_t plugMs() {
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(mach_continuous_time(), &ns);

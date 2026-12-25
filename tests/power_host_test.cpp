@@ -1543,6 +1543,7 @@ static void testFreshness() {
     Opd2515Battery b{};
     b.rc = 0;
     b.clockMs = 1000;
+    const auto pass = [&](uint64_t ms) { b.clockMs += ms; b.awakeMs += ms; };
     b.setChannelUp(true);
     b.pumpsOn = 0u;
     int32_t temp = 3800, oem = 3800;
@@ -1553,15 +1554,15 @@ static void testFreshness() {
             const unsigned i = b.cursor;
             asked[i]++;
             b.req.cancelTimeout();
-            if (static_cast<int>(i) == lose) { b.clockMs += kReqTimeoutMs; b.handleTimeout(); continue; }
-            b.clockMs += 3;
+            if (static_cast<int>(i) == lose) { pass(kReqTimeoutMs); b.handleTimeout(); continue; }
+            pass(3);
             b.inFlight = false;
             b.storeSample(i, i == kIdxSoc ? 5000 : i == kIdxVolt ? 4000000 : i == kIdxCurr ? -9000000 : i == kIdxTemp ? temp : i == kIdxOemTemp ? oem : 1);
             b.cursor++;
             b.pumpNext();
         }
     };
-    auto tick = [&] { b.clockMs += b.refreshPeriod(); b.beginCycle(b.refreshMask()); run(); };
+    auto tick = [&] { pass(b.refreshPeriod()); b.beginCycle(b.refreshMask()); run(); };
     auto fault = [&] { Opd2515BatteryTelemetry t = {}; b.getTelemetry(&t); return judge(t.watch); };
     run();
     assert(fault() == kFine);
@@ -1569,7 +1570,7 @@ static void testFreshness() {
     b.fcWatch = 1u;                      // a wall charger is there
     // Every value within a second and a half, in every round for ten minutes: a poll gap never ends a session.
     for (int i = 0; i < 1200; ++i) {
-        b.clockMs += b.refreshPeriod();
+        pass(b.refreshPeriod());
         Opd2515BatteryTelemetry t = {};
         b.getTelemetry(&t);
         for (uint32_t a : t.watch.ageMs) assert(a <= 600u);
@@ -1608,6 +1609,13 @@ static void testFreshness() {
     assert(judge(t.watch) == kOddTemp && t.watch.hotOk && t.watch.hotCentiC == 8500);
     temp = oem = 3800;
     tick();
+    // Ten minutes asleep are ten minutes, though the other clock stood still: nobody charges by what was read before.
+    assert(fault() == kFine);
+    b.sleptMs += 600000u;
+    b.getTelemetry(&t);
+    assert(judge(t.watch) == kOldSoc && t.watch.ageMs[kTemp] >= 600000u && !opd2515_guard::tempKnown(t.watch));
+    tick();
+    assert(fault() == kFine);
     // The charger's processor restarts: the values from before are nobody's battery.
     b.setChannelUp(false);
     b.getTelemetry(&t);

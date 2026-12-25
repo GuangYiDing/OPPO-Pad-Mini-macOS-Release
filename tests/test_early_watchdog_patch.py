@@ -153,7 +153,11 @@ inline int (*console)(const char *);
 extern "C" { inline void sm8845_usbcon_register_cmd(int (*fn)(const char *)) { console = fn; } }
 inline char line[BOOT_LINE_LENGTH]; inline uint32_t parsed; inline bool found;
 inline char *PE_boot_args() { return line; }
-inline bool PE_parse_boot_argn(const char *, uint32_t *v, int) { if (found) *v = parsed; return found; }
+inline bool PE_parse_boot_argn(const char *name, uint32_t *v, int) {
+    if (strcmp(name, "opd-dog") != 0) { const bool there = strstr(line, "platform-sleep=1") != nullptr; if (there) *v = 1u; return there; }
+    if (found) *v = parsed;
+    return found;
+}
 // The hypervisor: calls and answers as in dog_host_test.cpp.
 inline bool on, bitten, noPing; inline uint64_t biteMs, sinceMs, nowMs, endMs; inline unsigned smcs; inline jmp_buf over;
 inline void model_smc(uint64_t *x0, uint64_t *x1, uint64_t *x2, uint64_t *) {
@@ -202,6 +206,7 @@ int main() {
     CHECK(console("dog 2") == 1 && on && !alive());
     begin("opd-dog=1 opd-dog=0", true, true, 0u); CHECK(!on && alive());        // the two readings disagree
     begin("opd-dog=0x1", false, true, 1u);      CHECK(!on && console("dog 1") == 1 && !on && alive());
+    begin("opd-dog=1 platform-sleep=1", true, true, 1u); CHECK(!on && console("dog 1") == 1 && !on && alive());   // the timer is the sleep's
     // The same thread goes on for ever, also after the watchdog was off: by the console, or because it could not be fed.
     begin("opd-dog=1", true, true, 1u);         sleeps = 0u; asleep = offAndOn; CHECK(alive() && on && sleeps > 300u);
     begin("opd-dog=1", true, true, 1u);         sleeps = 0u; asleep = oneBadMeal; CHECK(alive() && on && sleeps > 300u);

@@ -327,9 +327,10 @@ constexpr uint32_t kDsppFlushPcc     = 1u << 4;
 constexpr uint32_t kFlushDspp        = 1u << 29;
 static volatile uint32_t gColourKelvin = 0u;       // 0 = off, the blocks stay bypassed
 
-// The new values are taken over with the next frame.
+// The new values are taken over with the next frame. After a deep sleep powerBackLocked() writes them again.
 static bool colourWrite(uint32_t kelvin) {
-    if (!gDir.live || !gDir.mdss) return false;
+    const MdssUse use;
+    if (!gDir.live || !gDir.mdss || !use.ok) return false;
     const opd2515_colour::Gains g = opd2515_colour::fromKelvin(kelvin);
     const uint32_t on = opd2515_colour::neutral(g) ? 0u : 1u;
     for (uint32_t d = 0u; d < 2u; ++d) {
@@ -1272,11 +1273,12 @@ int opd2515DpuUsbconCmd(const char *line) {
                 return 1;
             }
             if (!colourWrite(k)) {
-                sm8845_usbcon_printf("\r\n[dpu] colour: direct scanout is not running\r\n");
+                sm8845_usbcon_printf("\r\n[dpu] colour: direct scanout is not running, or the display is off\r\n");
                 return 1;
             }
         }
-        const bool up = gDir.live && gDir.mdss;
+        const MdssUse use;
+        const bool up = gDir.live && gDir.mdss && use.ok;
         for (uint32_t d = 0u; d < 2u && up; ++d) {
             const uint32_t pcc = kPcc0Off + d * kPccStep;
             sm8845_usbcon_printf("\r\n[dpu] colour: %u K, block %u: on=%u r=0x%04x g=0x%04x b=0x%04x\r\n", gColourKelvin, d, mmioRd32(gDir.mdss, pcc),
@@ -1786,6 +1788,7 @@ static int powerBackLocked(uint32_t *bankWords) {
     if (rc >= 0) opd2515_dispgate::open(gMdss);
     if (rc >= 0) {
         __atomic_store_n(&gFlipHold, 0u, __ATOMIC_RELEASE);
+        if (gColourKelvin != 0u) (void)colourWrite(gColourKelvin);   // the blocks came back bypassed
         if (gDir.live && gDir.lastIova) (void)opd2515_dpu_flip(gDir.lastIova, gDir.lastStride);   // the newest picture, not the stored one
     }
     return rc;

@@ -262,7 +262,7 @@ kernel_args = [
   "bt=1",
   "opd-stage7=2",
   # Hang watchdog, off by default: with "opd-dog=1" a kernel that stands still restarts at most 30 s after its last sign of
-  # life instead of waiting for the power key. A crash then leaves no memory dump (05c6:900e) behind. See Opd2515Dog.cpp and XNU patch 0048.
+  # life instead of waiting for the power key. A crash then leaves no memory dump (05c6:900e) behind. With platform-sleep=1 it only covers the start: both need the same timer. See Opd2515Dog.cpp and XNU patch 0048.
   # SuperVOOC v5 67W fast charging (dual SC8547D 2:1 CP + WAS4783, fail-closed on USB data hosts,
   # capped by stock live.dts svooc_charge_strategy SOC/temp/VBAT curve, 1s HW WDT, A3.3 80% gate).
   # Set opd-fastchg=0 (or `sudo sysctl -w kern.opd2515_fastchg=0`) to disable.

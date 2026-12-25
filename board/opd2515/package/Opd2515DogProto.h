@@ -60,6 +60,9 @@ inline bool mentioned(const char *line, uint32_t size) {
     return false;
 }
 
+// There is one timer. A sleep arms it for the way down and up and switches it off afterwards, whoever else relies on it.
+constexpr bool stays(bool asked, bool sleeps) { return asked && !sleeps; }
+
 // Whether the watchdog runs is decided once, by the kernel's first instructions (patch 0048): only they switch the memory dump off, without
 // which a bite ends in a dark tablet. The driver takes over what it finds. Whatever runs is fed or switched off.
 struct Dog {

@@ -20,12 +20,13 @@ enum Cut : uint32_t {
 constexpr uint32_t kPanelRests = 1u, kDisplayOff = 2u;   // opd2515_dpu_rest_state()
 constexpr int kDisplayStored = 0;                        // opd2515_dpu_power_save(): the plan has a vote for the display's rail
 
-// down: goDown() has run and comeUp() has not. wanted: the screen was asked for since.
-constexpr Cut cutOf(bool down, bool wanted, uint32_t display, int stored) {
+// down: goDown() has run and comeUp() has not. wanted: the screen was asked for since. charging: a fast charging session did not end, so its
+// thread has to run again soon.
+constexpr Cut cutOf(bool down, bool wanted, uint32_t display, int stored, bool charging) {
     if (wanted) return kSomebodyWaits;
     if (!down || (display & kPanelRests) == 0u) return kDisplayRestless;
     if (stored == kDisplayStored && (display & kDisplayOff) == 0u) return kDisplayRestless;
-    return kAsPlanned;
+    return charging ? kPartRefused : kAsPlanned;
 }
 
 // A sleep that saves little ends by itself and is tried again; one that is refused every time soon costs no more than the wakes: 1, 2, 4 .. 64 min.

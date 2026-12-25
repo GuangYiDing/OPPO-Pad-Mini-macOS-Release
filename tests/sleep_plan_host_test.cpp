@@ -32,7 +32,7 @@ struct Tablet {
     void late() { down = false; displayBack(); }   // comeUp() by the late check
     uint32_t state() const { return (panelRests ? kPanelRests : 0u) | (displayOff ? kDisplayOff : 0u); }
     void coresOff(bool looksAgain) {
-        const Cut cut = looksAgain ? cutOf(down, wanted, state(), stored) : kAsPlanned;
+        const Cut cut = looksAgain ? cutOf(down, wanted, state(), stored, false) : kAsPlanned;
         const bool votes = cut == kAsPlanned, rail = votes && stored == 0;
         if (votes && !panelRests) restarted = true;      // no bandwidth for a picture that is shown
         if (rail && !displayOff) restarted = true;       // the rail under a running display
@@ -52,7 +52,7 @@ static void testPlanIsLookedAtAgain() {
     for (uint32_t bits = 0; bits < 16u; ++bits) {
         for (int stored : {0, 1, -3, -4, -5, -6}) {
             const uint32_t display = bits & 3u;
-            if (cutOf((bits & 4u) != 0u, (bits & 8u) != 0u, display, stored) != kAsPlanned) continue;
+            if (cutOf((bits & 4u) != 0u, (bits & 8u) != 0u, display, stored, false) != kAsPlanned) continue;
             EXPECT_EQ(display & kPanelRests, kPanelRests);
             if (stored == 0) EXPECT_EQ(display & kDisplayOff, kDisplayOff);
             EXPECT_EQ(bits & 12u, 4u);
@@ -60,9 +60,17 @@ static void testPlanIsLookedAtAgain() {
     }
 }
 
+// A session that does not end keeps the charger's input: its thread must not wait for hours, whatever else is ready.
+static void testChargingDoesNotEnd() {
+    EXPECT_EQ(cutOf(true, false, kPanelRests | kDisplayOff, 0, true), kPartRefused);
+    EXPECT_EQ(cutOf(true, true, kPanelRests | kDisplayOff, 0, true), kSomebodyWaits);
+    EXPECT_EQ(cutOf(true, false, 0u, 0, true), kDisplayRestless);
+    EXPECT_EQ(again(kPartRefused, 0, limitMs(0)), true);
+}
+
 static void testSomebodyWaits() {
-    EXPECT_EQ(cutOf(true, true, kPanelRests | kDisplayOff, 0), kSomebodyWaits);
-    EXPECT_EQ(cutOf(false, true, 0u, 0), kSomebodyWaits);
+    EXPECT_EQ(cutOf(true, true, kPanelRests | kDisplayOff, 0, false), kSomebodyWaits);
+    EXPECT_EQ(cutOf(false, true, 0u, 0, false), kSomebodyWaits);
     const Wake w = wakeOf(true, true, Reason::kAgain);   // the request came while it went down, whatever ended the sleep
     EXPECT_EQ(w.active, true);
     EXPECT_EQ(w.screen, true);
@@ -115,6 +123,7 @@ static void testHowLong() {
 int main() {
     testHowLong();
     testPlanIsLookedAtAgain();
+    testChargingDoesNotEnd();
     testSomebodyWaits();
     testShallowSleepsGetRarer();
     testWhoWakesIt();
