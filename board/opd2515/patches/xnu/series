@@ -41,4 +41,5 @@
 0044-opd2515-cs-bitmap-skip-text-fixup-pages.patch
 0045-opd2515-tell-boot-guard-before-restart.patch
 0046-opd2515-usbcon-reconnect-backoff.patch
+0047-opd2515-options-is-nvram.patch
 0049-opd2515-gear-picture-in-data.patch
