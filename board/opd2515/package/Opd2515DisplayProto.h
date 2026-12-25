@@ -620,4 +620,60 @@ inline bool shouldReleaseWedgedSwap(bool retirementEnabled, bool retired) {
     return retirementEnabled && !retired;
 }
 
+// ============================================================================
+// MDSS Sleep Clock Gate State Machine (Hot-Toggle First: default OFF, L-20)
+// ============================================================================
+struct MdssClkGateState {
+    uint32_t enable;
+    uint32_t gated;
+    uint32_t activeUsers;
+    uint32_t pendingFlipIova;
+    uint32_t pendingFlipStride;
+    uint32_t savedMdpCbcr;
+    uint32_t savedHfAxiCbcr;
+    uint32_t enters;
+    uint32_t exits;
+    uint32_t dpVetos;
+    uint32_t drainTimeouts;
+    uint32_t mapFails;
+};
+
+// External DP shares MDSS (INTF_0 / DMA_0 / CTL_1) with DSI0. Never gate MDP/HF_AXI clocks
+// while external DP is active, hardware-on, enabled, or requested.
+inline bool mdssClkGateAllowed(bool enable, bool ulpsActive,
+                               bool dpoutHwOn, bool dpActive, bool dpHasDisplay,
+                               int dpEnableMode, uint32_t dpWantMode) {
+    return enable && ulpsActive &&
+           !dpoutHwOn && !dpActive && !dpHasDisplay &&
+           dpEnableMode == 0 && dpWantMode == 0u;
+}
+
+// L-20 two-phase Dekker entry for lock-free MDSS MMIO readers:
+// announce activeUsers BEFORE checking gated (paired with gated=1 before draining activeUsers==0).
+inline bool mdssClkGateTryEnter(MdssClkGateState *st) {
+    if (!st) return false;
+    __atomic_fetch_add(&st->activeUsers, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&st->gated, __ATOMIC_SEQ_CST) != 0u) {
+        __atomic_fetch_sub(&st->activeUsers, 1u, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    return true;
+}
+
+inline void mdssClkGateLeave(MdssClkGateState *st) {
+    if (st) __atomic_fetch_sub(&st->activeUsers, 1u, __ATOMIC_SEQ_CST);
+}
+
+inline bool mdssClkGateDrainUsers(MdssClkGateState *st, uint32_t maxSpins,
+                                  void (*pauseFn)(void *), void *ctx) {
+    if (!st) return true;
+    for (uint32_t i = 0u; i < maxSpins; ++i) {
+        if (__atomic_load_n(&st->activeUsers, __ATOMIC_SEQ_CST) == 0u) return true;
+        if (pauseFn) pauseFn(ctx);
+    }
+    if (__atomic_load_n(&st->activeUsers, __ATOMIC_SEQ_CST) == 0u) return true;
+    __atomic_fetch_add(&st->drainTimeouts, 1u, __ATOMIC_RELAXED);
+    return false;
+}
+
 } // namespace opd2515_disp

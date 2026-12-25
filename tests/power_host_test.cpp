@@ -1094,6 +1094,76 @@ int main() {
     testWave3BAlorLlccEncoding();
     testWave3BGen8BwDcvs();
     testWave4BBgCapPolicy();
-    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
+    // Standby1W AH8 + DarkCL5 (Hot-Toggle OFF default + restore-failure retry)
+    {
+        // 1. JEDEC JESD223E (UFSHCI 4.0 Section 5.2.6) REG_AHIT encoding & fault guards
+        uint32_t reg = 0xdeadbeefu;
+        assert(ufsAh8ValidateAndEncode(0xd5c7031fu, 0x1800u, 10u, &reg) && reg == 0x0c0au);
+        assert(ufsAh8ValidateAndEncode(0xd5c7031fu, 0x1800u, 1u, &reg) && reg == 0x0c01u);
+        assert(ufsAh8ValidateAndEncode(0xd5c7031fu, 0x1800u, 1023u, &reg) && reg == 0x0fffu);
+        assert(ufsAh8ValidateAndEncode(0xd5c7031fu, 0x1800u, 0u, &reg) && reg == 0x0000u);
+        assert(ufsAh8ValidateAndEncode(0xd5c7031fu, 0u, 0u, &reg) && reg == 0x0000u);
+        assert(!ufsAh8ValidateAndEncode(0xd5c7031fu, 0u, 10u, &reg));
+        assert(!ufsAh8ValidateAndEncode(0xd5c7031fu, 0x1800u, 1024u, &reg));
+        assert(!ufsAh8ValidateAndEncode(0xd547031fu, 0x1800u, 10u, &reg));
+        assert(!ufsAh8ValidateAndEncode(0xffffffffu, 0x1800u, 10u, &reg));
+        assert(!ufsAh8ValidateAndEncode(0xd5c7031fu, 0xffffffffu, 10u, &reg));
+        assert(!ufsAh8ValidateAndEncode(0xd5c7031fu, 0x1800u, 10u, nullptr));
+
+        // 2. Settled screen-off (pacedOff) 557 MHz CPU ceiling (Hot-Toggle First: default OFF preserves 1200 MHz)
+        const ScmiPerfLevel lvls[5] = {
+            { 0u,  384000u },
+            { 1u,  556800u },
+            { 2u,  960000u },
+            { 3u, 1190400u },
+            { 4u, 2400000u },
+        };
+        assert(screenOffCeiling(lvls, 5u, 4u, true) == 3u);
+        assert(darkStandbyCpuCeiling(lvls, 5u, 4u, true, false) == 3u);
+        assert(darkStandbyCpuCeiling(lvls, 5u, 4u, true, true) == 1u);
+        assert(darkStandbyCpuCeiling(lvls, 5u, 0u, true, true) == 0u);
+        assert(darkStandbyCpuCeiling(lvls, 5u, 4u, false, true) == 4u);
+        assert(darkStandbyCpuCeiling(lvls, 5u, 4u, false, false) == 4u);
+
+        // 3. Dark DDR 2-tick cooldown + Wave 4B P0 UFS boost preservation
+        constexpr DdrCpuAutoConfig kStock = {};
+        assert(kStock.downStreakTicks == 40u);
+        const DdrCpuAutoConfig darkCfg = darkStandbyDdrConfig(kStock);
+        assert(darkCfg.downStreakTicks == 2u && darkCfg.lowKbps == kStock.lowKbps && darkCfg.highKbps == kStock.highKbps);
+        DdrAutoState st = { 0, 0u, 0u };
+        for (int i = 0; i < 10; ++i) {
+            assert(ddrAutoStepCpuOnly(darkCfg, st, 0u, 0u, 0u, 0u, false, false, false) == 0u);
+        }
+        assert(ddrAutoStepCpuOnly(darkCfg, st, 0u, 0u, 0u, 0u, false, true, false) == kStock.highKbps);
+        st.state = 1;
+        assert(ddrAutoStepCpuOnly(darkCfg, st, 0u, 0u, 0u, 0u, false, true, false) == 0u && st.downStreak == 0u);
+        assert(ddrAutoStepCpuOnly(darkCfg, st, 0u, 0u, 0u, 0u, false, false, false) == 0u && st.downStreak == 1u);
+        assert(ddrAutoStepCpuOnly(darkCfg, st, 0u, 0u, 0u, 0u, false, false, false) == kStock.lowKbps);
+
+        // 4. Auto C4 <-> CL5 state machine: default OFF, restore-failure retry, hot-toggle off restore
+        bool applied = false;
+        uint32_t outMode = 0u;
+        assert(!darkCl5ModeTransition(false, false, true, 1u, applied, outMode));
+        assert(!darkCl5ModeTransition(true, true, true, 1u, applied, outMode));
+        assert(darkCl5ModeTransition(true, false, true, 1u, applied, outMode) && outMode == 2u);
+        applied = true;
+        assert(!darkCl5ModeTransition(true, false, true, 2u, applied, outMode));
+        // Wake: requests outMode=1u WITHOUT clearing applied until set_mode(1u) succeeds!
+        assert(darkCl5ModeTransition(true, false, false, 2u, applied, outMode) && outMode == 1u && applied);
+        // Simulate failed set_mode(1u): next tick retries restoring C4 instead of leaving CL5 stuck
+        assert(darkCl5ModeTransition(true, false, false, 2u, applied, outMode) && outMode == 1u && applied);
+        applied = false; // caller clears after set_mode(1u) == 0
+        // Hot-toggle `pm darkcl5 off` while dark & applied restores C4
+        assert(darkCl5ModeTransition(true, false, true, 1u, applied, outMode) && outMode == 2u);
+        applied = true;
+        assert(darkCl5ModeTransition(false, false, true, 2u, applied, outMode) && outMode == 1u && applied);
+        applied = false;
+        // Manual modes (0=WFI, 3=SS3) are never clobbered
+        assert(!darkCl5ModeTransition(true, false, true, 0u, applied, outMode) && !applied);
+        assert(!darkCl5ModeTransition(true, false, true, 3u, applied, outMode) && !applied);
+        applied = true;
+        assert(!darkCl5ModeTransition(true, false, false, 0u, applied, outMode) && !applied);
+    }
+    std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + Standby1W AH8/DarkCL5 + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }

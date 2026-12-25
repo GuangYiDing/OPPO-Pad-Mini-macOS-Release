@@ -60,6 +60,7 @@ bool     opd2515_dpu_vblank_teardown(void);
 uint64_t opd2515_dpu_vblank_last_abs(void);
 void     opd2515_dpu_probe_init(void);
 void     dpoPrintStatus(void);
+uint32_t dpoGetWantMode(void);
 }
 
 namespace {
@@ -149,8 +150,10 @@ constexpr uint32_t kMaskAll     = kMaskPipes | kMaskIntf | kMaskDsi | kMaskSmmu;
 constexpr uint32_t kMaskDcsRead = 1u << 4;
 constexpr uint32_t kMaskBlSet   = 1u << 5;
 constexpr uint32_t kMaskFpsSet  = 1u << 6;
-constexpr uint32_t kMaskUlpsTest = 1u << 7;
-constexpr uint32_t kMaskHbmSet  = 1u << 8;
+constexpr uint32_t kMaskUlpsTest  = 1u << 7;
+constexpr uint32_t kMaskHbmSet    = 1u << 8;
+constexpr uint32_t kMaskClkScan   = 1u << 9;
+constexpr uint32_t kMaskClkUngate = 1u << 10;
 
 static inline uint64_t pteLeafRo(uint64_t pa) {
     // 4 KiB page leaf: valid|page, AF=1, OSH=2, AP=RO(3), AttrIndx=0(NC), nG=1, UXN|PXN
@@ -274,20 +277,28 @@ static volatile uint32_t gSavedAutoref = 0x80000001u;
 static volatile uint32_t gSavedPhyClkLn = 0u;
 static IOLock *gDsiLock = nullptr;
 static IOLock *gCb3Lock = nullptr;
+static IOLock *gMdssClkLock = nullptr;   // lock order: gDsiLock/gDpo.lock -> gMdssClkLock -> gMdssFlipLock
+static IOLock *gMdssFlipLock = nullptr;
 static IOSimpleLock *gVblankSpinLock = nullptr;
 // Under gDsiLock. DMA completion is controller feedback, not a panel ACK.
 // Preserve the attempted entry mask even if recovery immediately exits ULPS.
 static OpdPanelResult gPanelResult = {0, 0, 0, 0, 0, false, false, "none", 0};
 static bool gPanelAsleep = false; // guarded by gDsiLock
+static opd2515_disp::MdssClkGateState gClkGate = {}; // Hot-Toggle First: enable=0u default OFF
 static opd2515_disp::DsiCmdBatch gFpsBatch;
 static opd2515_disp::DpuVblankState gVblank;
 static volatile uint32_t gVblankOptIn = 0u; // Hot-Toggle First: default OFF unless dpu-hw-vblank=1
 
 uint32_t vblankRdMdss(void *, uint32_t off) {
-    return gDir.mdss ? mmioRd32(gDir.mdss, off) : 0u;
+    if (!gDir.mdss || !opd2515_disp::mdssClkGateTryEnter(&gClkGate)) return 0u;
+    const uint32_t v = mmioRd32(gDir.mdss, off);
+    opd2515_disp::mdssClkGateLeave(&gClkGate);
+    return v;
 }
 void vblankWrMdss(void *, uint32_t off, uint32_t val) {
-    if (gDir.mdss) mmioWr32(gDir.mdss, off, val);
+    if (!gDir.mdss || !opd2515_disp::mdssClkGateTryEnter(&gClkGate)) return;
+    mmioWr32(gDir.mdss, off, val);
+    opd2515_disp::mdssClkGateLeave(&gClkGate);
 }
 void vblankMaskGic(void *, bool masked) {
     (void)armcpu_spi_mask(opd2515_disp::kMdssGicIntId, masked);
@@ -362,13 +373,19 @@ void initDpuHwVblankLocked() {
 
 __attribute__((noinline))
 void printVblankStatus() {
-    volatile uint8_t *mdss = gDir.mdss;
-    IOMemoryMap *tmpMdss = nullptr;
-    if (!mdss) tmpMdss = mapMmio(kMdssPhys, kMdssSize, &mdss);
-    const uint32_t hwIntr = mdss ? mmioRd32(mdss, opd2515_disp::kMdssHwIntrStatusOff) : 0u;
-    const uint32_t tearEn = mdss ? mmioRd32(mdss, opd2515_disp::kIntf1TearIntrEnOff) : 0u;
-    const uint32_t tearSt = mdss ? mmioRd32(mdss, opd2515_disp::kIntf1TearIntrStatOff) : 0u;
-    if (tmpMdss) tmpMdss->release();
+    uint32_t hwIntr = 0u, tearEn = 0u, tearSt = 0u;
+    if (opd2515_disp::mdssClkGateTryEnter(&gClkGate)) {
+        volatile uint8_t *mdss = gDir.mdss;
+        IOMemoryMap *tmpMdss = nullptr;
+        if (!mdss) tmpMdss = mapMmio(kMdssPhys, kMdssSize, &mdss);
+        if (mdss) {
+            hwIntr = mmioRd32(mdss, opd2515_disp::kMdssHwIntrStatusOff);
+            tearEn = mmioRd32(mdss, opd2515_disp::kIntf1TearIntrEnOff);
+            tearSt = mmioRd32(mdss, opd2515_disp::kIntf1TearIntrStatOff);
+        }
+        if (tmpMdss) tmpMdss->release();
+        opd2515_disp::mdssClkGateLeave(&gClkGate);
+    }
 
     sm8845_usbcon_printf(
         "\r\n[dpu] vblank: optin=%u attached=%u armed=%u soft_off=%u susp=%u fault=%u storm=%u irqs=%llu last=%llu\r\n",
@@ -785,6 +802,11 @@ bool runDsiFpsSwitch(uint32_t hz, bool measureIntf) {
 
 void runDsiUlpsTest() {
     if (gDsiLock) IOLockLock(gDsiLock);
+    if (gPanelAsleep || __atomic_load_n(&gClkGate.gated, __ATOMIC_ACQUIRE) != 0u) {
+        sm8845_usbcon_printf("[dpu] ulps test skipped: panel asleep or MDSS clocks gated\r\n");
+        if (gDsiLock) IOLockUnlock(gDsiLock);
+        return;
+    }
     volatile uint8_t *dsi = nullptr;
     IOMemoryMap *dsiMap = mapMmio(kDsi0Phys, kDsi0Size, &dsi);
     if (dsiMap) {
@@ -874,6 +896,205 @@ void recordDcs(bool sent, uint32_t bit, const char *stage) {
     else gPanelResult.lastFailure = stage;
 }
 
+// Verified DISPCC (0x09ba2000) & GCC DISP (0x00127000) read-only scan + ULPS MDP/HF_AXI clock gate.
+// Keeps mdss_gdsc (0x9000) and disp_cc_mdss_ahb_cbcr (0x80c4) ON so all UEFI/DPU/DSI registers stay intact.
+// Hot-Toggle First: gClkGate.enable defaults to 0u (`dpu clkgate on|off|status|scan`).
+constexpr uint64_t kDispccBasePhys    = 0x09ba2000ULL;
+constexpr uint32_t kDispccBaseSize    = 0x00010000u;
+constexpr uint32_t kDispccMdpCbcrOff  = 0x8010u;
+constexpr uint32_t kDispccAhbCbcrOff  = 0x80c4u;
+constexpr uint32_t kDispccGdscOff     = 0x9000u;
+constexpr uint64_t kGccDispPagePhys   = 0x00127000ULL;
+constexpr uint32_t kGccDispAhbOff     = 0x0004u;
+constexpr uint32_t kGccDispHfAxiOff   = 0x001cu;
+
+static void mdssDrainPause(void *) {
+    IODelay(10);
+}
+
+static bool dpuClkGateAllowedNow() {
+    return opd2515_disp::mdssClkGateAllowed(
+        __atomic_load_n(&gClkGate.enable, __ATOMIC_ACQUIRE) != 0u,
+        __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) != 0u,
+        opd2515_dpout_is_hw_on() != 0,
+        opd2515_dp_is_active() != 0,
+        opd2515_dp_has_active_display() != 0,
+        opd2515_dp_get_enable_mode(),
+        dpoGetWantMode());
+}
+
+// Replay any flip deferred while clocks were gated, then clear gClkGate.gated = 0u.
+// Caller MUST hold gMdssFlipLock and clocks MUST already be ON.
+static void dpuReplayPendingAndOpenLocked() {
+    const uint32_t pendIova = gClkGate.pendingFlipIova;
+    const uint32_t pStr = gClkGate.pendingFlipStride;
+    gClkGate.pendingFlipIova = 0u;
+    gClkGate.pendingFlipStride = 0u;
+    if (pendIova != 0u && gDir.live && gDir.mdss) {
+        const uint32_t useStr = (pStr >= kPanelStride && pStr <= 16384u) ? (pStr & 0xffffu) : kPanelStride;
+        for (uint32_t p = 0; p < 2u; ++p) {
+            mmioWr32(gDir.mdss, kVigRec0[p] + kRecAddr, pendIova);
+            mmioWr32(gDir.mdss, kVigRec0[p] + kRecStride, useStr);
+        }
+        mmioWr32(gDir.mdss, kCtl0FlushOff, kFlushMask);
+        gDir.lastIova = pendIova;
+        gDir.lastStride = useStr;
+    }
+    __atomic_store_n(&gClkGate.gated, 0u, __ATOMIC_SEQ_CST);
+}
+
+__attribute__((noinline))
+void runDispccScanRo() {
+    volatile uint8_t *cc = nullptr, *gcc = nullptr;
+    IOMemoryMap *ccMap  = mapMmio(kDispccBasePhys, kDispccBaseSize, &cc);
+    IOMemoryMap *gccMap = mapMmio(kGccDispPagePhys, 0x1000u, &gcc);
+    if (!ccMap || !gccMap) {
+        if (ccMap) ccMap->release();
+        if (gccMap) gccMap->release();
+        sm8845_usbcon_printf("\r\n[dpu] clkgate scan: map failed\r\n");
+        return;
+    }
+    const uint32_t gAhb  = mmioRd32(gcc, kGccDispAhbOff);
+    const uint32_t gHf   = mmioRd32(gcc, kGccDispHfAxiOff);
+    const uint32_t gdsc  = mmioRd32(cc,  kDispccGdscOff);
+    const uint32_t mdp   = mmioRd32(cc,  kDispccMdpCbcrOff);
+    const uint32_t ahb   = mmioRd32(cc,  kDispccAhbCbcrOff);
+    sm8845_usbcon_printf("\r\n[dpu] dispcc_scan: gcc(ahb=0x%08x hf_axi=0x%08x) mdss_gdsc=0x%08x mdp=0x%08x ahb=0x%08x\r\n",
+                         gAhb, gHf, gdsc, mdp, ahb);
+    uint32_t activeCnt = 0u;
+    for (uint32_t off = 0x8000u; off <= 0x8120u; off += 4u) {
+        const uint32_t v = mmioRd32(cc, off);
+        if ((v & 1u) != 0u && (v & (1u << 31)) == 0u) {
+            sm8845_usbcon_printf("[dpu]   dispcc+0x%04x = 0x%08x (ON)\r\n", off, v);
+            activeCnt++;
+        }
+    }
+    sm8845_usbcon_printf("[dpu] dispcc_scan DONE: active_cbcr=%u\r\n", activeCnt);
+    gccMap->release();
+    ccMap->release();
+}
+
+__attribute__((noinline))
+bool dpuGateMdpClks() {
+    if (gMdssClkLock) IOLockLock(gMdssClkLock);
+    if (__atomic_load_n(&gClkGate.gated, __ATOMIC_ACQUIRE) != 0u) {
+        if (gMdssClkLock) IOLockUnlock(gMdssClkLock);
+        return true;
+    }
+    if (!dpuClkGateAllowedNow()) {
+        if (__atomic_load_n(&gClkGate.enable, __ATOMIC_ACQUIRE) != 0u &&
+            __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) != 0u) {
+            __atomic_fetch_add(&gClkGate.dpVetos, 1u, __ATOMIC_RELAXED);
+        }
+        if (gMdssClkLock) IOLockUnlock(gMdssClkLock);
+        return false;
+    }
+    volatile uint8_t *cc = nullptr, *gcc = nullptr;
+    IOMemoryMap *ccMap  = mapMmio(kDispccBasePhys, kDispccBaseSize, &cc);
+    IOMemoryMap *gccMap = mapMmio(kGccDispPagePhys, 0x1000u, &gcc);
+    if (!ccMap || !gccMap) {
+        __atomic_fetch_add(&gClkGate.mapFails, 1u, __ATOMIC_RELAXED);
+        if (ccMap) ccMap->release();
+        if (gccMap) gccMap->release();
+        if (gMdssClkLock) IOLockUnlock(gMdssClkLock);
+        return false;
+    }
+
+    // L-20 Phase 1: publish gated=1 under gMdssFlipLock so no flip can start or stay in-flight.
+    if (gMdssFlipLock) IOLockLock(gMdssFlipLock);
+    __atomic_store_n(&gClkGate.gated, 1u, __ATOMIC_SEQ_CST);
+    if (gMdssFlipLock) IOLockUnlock(gMdssFlipLock);
+
+    // L-20 Phase 2: drain all in-flight lock-free MDSS MMIO readers, then re-verify DP veto.
+    const bool drained = opd2515_disp::mdssClkGateDrainUsers(&gClkGate, 5000u, mdssDrainPause, nullptr);
+    if (!drained || !dpuClkGateAllowedNow()) {
+        if (drained) __atomic_fetch_add(&gClkGate.dpVetos, 1u, __ATOMIC_RELAXED);
+        if (gMdssFlipLock) IOLockLock(gMdssFlipLock);
+        dpuReplayPendingAndOpenLocked();
+        if (gMdssFlipLock) IOLockUnlock(gMdssFlipLock);
+        gccMap->release();
+        ccMap->release();
+        if (gMdssClkLock) IOLockUnlock(gMdssClkLock);
+        return false;
+    }
+
+    // No concurrent flip or MMIO reader can enter now; wait for any in-flight CTL_FLUSH to retire.
+    if (gDir.mdss) {
+        for (uint32_t i = 0u; i < 20u; ++i) {
+            if ((mmioRd32(gDir.mdss, kCtl0FlushOff) & kFlushMask) == 0u) break;
+            IOSleep(1);
+        }
+    }
+    const uint32_t mdp0 = mmioRd32(cc,  kDispccMdpCbcrOff);
+    const uint32_t hf0  = mmioRd32(gcc, kGccDispHfAxiOff);
+    __atomic_store_n(&gClkGate.savedMdpCbcr,   mdp0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gClkGate.savedHfAxiCbcr, hf0,  __ATOMIC_RELEASE);
+    if (mdp0 & 1u) {
+        mmioWr32(cc, kDispccMdpCbcrOff, mdp0 & ~1u);
+        for (uint32_t i = 0u; i < 500u && (mmioRd32(cc, kDispccMdpCbcrOff) & (1u << 31)) == 0u; ++i) IODelay(10);
+    }
+    if (hf0 & 1u) {
+        mmioWr32(gcc, kGccDispHfAxiOff, hf0 & ~1u);
+        for (uint32_t i = 0u; i < 500u && (mmioRd32(gcc, kGccDispHfAxiOff) & (1u << 31)) == 0u; ++i) IODelay(10);
+    }
+    const uint32_t mdp1 = mmioRd32(cc,  kDispccMdpCbcrOff);
+    const uint32_t hf1  = mmioRd32(gcc, kGccDispHfAxiOff);
+    __atomic_fetch_add(&gClkGate.enters, 1u, __ATOMIC_RELAXED);
+    sm8845_usbcon_printf("[dpu] clkgate ENTER mdp=0x%08x->0x%08x hf_axi=0x%08x->0x%08x\r\n",
+                         mdp0, mdp1, hf0, hf1);
+    gccMap->release();
+    ccMap->release();
+    if (gMdssClkLock) IOLockUnlock(gMdssClkLock);
+    return true;
+}
+
+__attribute__((noinline))
+bool dpuUngateMdpClks(void) {
+    if (__atomic_load_n(&gClkGate.gated, __ATOMIC_ACQUIRE) == 0u) return true;
+    if (gMdssClkLock) IOLockLock(gMdssClkLock);
+    if (__atomic_load_n(&gClkGate.gated, __ATOMIC_ACQUIRE) == 0u) {
+        if (gMdssClkLock) IOLockUnlock(gMdssClkLock);
+        return true;
+    }
+    volatile uint8_t *cc = nullptr, *gcc = nullptr;
+    IOMemoryMap *ccMap  = mapMmio(kDispccBasePhys, kDispccBaseSize, &cc);
+    IOMemoryMap *gccMap = mapMmio(kGccDispPagePhys, 0x1000u, &gcc);
+    if (!ccMap || !gccMap) {
+        // Keep gClkGate.gated == 1u so no caller touches unclocked MDSS MMIO.
+        __atomic_fetch_add(&gClkGate.mapFails, 1u, __ATOMIC_RELAXED);
+        if (gccMap) gccMap->release();
+        if (ccMap)  ccMap->release();
+        sm8845_usbcon_printf("[dpu] clkgate EXIT FAILED: MMIO map failed (staying gated)\r\n");
+        if (gMdssClkLock) IOLockUnlock(gMdssClkLock);
+        return false;
+    }
+    const uint32_t hf0  = __atomic_load_n(&gClkGate.savedHfAxiCbcr, __ATOMIC_ACQUIRE);
+    const uint32_t mdp0 = __atomic_load_n(&gClkGate.savedMdpCbcr,   __ATOMIC_ACQUIRE);
+    if (hf0 & 1u) {
+        mmioWr32(gcc, kGccDispHfAxiOff, mmioRd32(gcc, kGccDispHfAxiOff) | 1u);
+        for (uint32_t i = 0u; i < 500u && (mmioRd32(gcc, kGccDispHfAxiOff) & (1u << 31)) != 0u; ++i) IODelay(10);
+    }
+    if (mdp0 & 1u) {
+        mmioWr32(cc, kDispccMdpCbcrOff, mmioRd32(cc, kDispccMdpCbcrOff) | 1u);
+        for (uint32_t i = 0u; i < 500u && (mmioRd32(cc, kDispccMdpCbcrOff) & (1u << 31)) != 0u; ++i) IODelay(10);
+    }
+    const uint32_t mdp1 = mmioRd32(cc,  kDispccMdpCbcrOff);
+    const uint32_t hf1  = mmioRd32(gcc, kGccDispHfAxiOff);
+    gccMap->release();
+    ccMap->release();
+
+    // Replay deferred flip atomically BEFORE clearing gClkGate.gated so post-wake live flips
+    // cannot be overwritten by a stale pre-wake pendingFlipIova.
+    if (gMdssFlipLock) IOLockLock(gMdssFlipLock);
+    dpuReplayPendingAndOpenLocked();
+    if (gMdssFlipLock) IOLockUnlock(gMdssFlipLock);
+
+    __atomic_fetch_add(&gClkGate.exits, 1u, __ATOMIC_RELAXED);
+    sm8845_usbcon_printf("[dpu] clkgate EXIT  mdp=0x%08x hf_axi=0x%08x\r\n", mdp1, hf1);
+    if (gMdssClkLock) IOLockUnlock(gMdssClkLock);
+    return true;
+}
+
 bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
     if (gDsiLock) IOLockLock(gDsiLock);
     // Preserve a failed entry across its recovery wake. Retire old diagnostics
@@ -913,9 +1134,18 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
             gPanelResult.lastFailure = "ulpsDisabled";
         else if (!dsi0EnterUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5))
             gPanelResult.lastFailure = "ulpsEnter";
-        sm8845_usbcon_printf("\r\n[dpu] panel SLEEP IN dma=0x%x (bl=0, 0x28, 0x10, ulps=%u)\r\n",
-                             gPanelResult.dcsMask, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
+        (void)dpuGateMdpClks();
+        sm8845_usbcon_printf("\r\n[dpu] panel SLEEP IN dma=0x%x (bl=0, 0x28, 0x10, ulps=%u, clk=%u)\r\n",
+                             gPanelResult.dcsMask, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&gClkGate.gated, __ATOMIC_ACQUIRE));
     } else {
+        if (!dpuUngateMdpClks()) {
+            gPanelResult.lastFailure = "clkUngate";
+            pktMap->release();
+            dsiMap->release();
+            if (gDsiLock) IOLockUnlock(gDsiLock);
+            return false;
+        }
         if (__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE)) {
             if (!dsi0ExitUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5)) {
                 cleanCycle = false;
@@ -965,19 +1195,24 @@ void runProbeMask(uint32_t mask) {
     if (mask & kMaskAll) {
         sm8845_usbcon_printf("\r\n[dpu] === Read-Only DPU/DSI/SMMU Survey (mask=0x%x, ZERO writes) ===\r\n", mask);
         if (mask & (kMaskPipes | kMaskIntf)) {
-            volatile uint8_t *mdss = nullptr;
-            IOMemoryMap *map = mapMmio(kMdssPhys, kMdssSize, &mdss);
-            if (!map) {
-                sm8845_usbcon_printf("[dpu] MDSS map failed\r\n");
+            if (!opd2515_disp::mdssClkGateTryEnter(&gClkGate)) {
+                sm8845_usbcon_printf("[dpu] MDSS clocks gated (clkgate active); skipping MDSS read\r\n");
             } else {
-                uint32_t hwVer = mmioRd32(mdss, 0x00000u);
-                if (hwVer == 0 || hwVer == 0xffffffffu) {
-                    sm8845_usbcon_printf("[dpu] MDSS HW_REV=0x%08x (unclocked? aborting read)\r\n", hwVer);
+                volatile uint8_t *mdss = nullptr;
+                IOMemoryMap *map = mapMmio(kMdssPhys, kMdssSize, &mdss);
+                if (!map) {
+                    sm8845_usbcon_printf("[dpu] MDSS map failed\r\n");
                 } else {
-                    if (mask & kMaskPipes) dumpMdssAndPipes(mdss);
-                    if (mask & kMaskIntf)  dumpIntf(mdss);
+                    uint32_t hwVer = mmioRd32(mdss, 0x00000u);
+                    if (hwVer == 0 || hwVer == 0xffffffffu) {
+                        sm8845_usbcon_printf("[dpu] MDSS HW_REV=0x%08x (unclocked? aborting read)\r\n", hwVer);
+                    } else {
+                        if (mask & kMaskPipes) dumpMdssAndPipes(mdss);
+                        if (mask & kMaskIntf)  dumpIntf(mdss);
+                    }
+                    map->release();
                 }
-                map->release();
+                opd2515_disp::mdssClkGateLeave(&gClkGate);
             }
         }
         if (mask & kMaskDsi)  dumpDsi0();
@@ -1000,6 +1235,12 @@ void runProbeMask(uint32_t mask) {
     }
     if (mask & kMaskUlpsTest) {
         runDsiUlpsTest();
+    }
+    if (mask & kMaskClkScan) {
+        runDispccScanRo();
+    }
+    if (mask & kMaskClkUngate) {
+        (void)dpuUngateMdpClks();
     }
 }
 
@@ -1072,7 +1313,8 @@ int opd2515DpuUsbconCmd(const char *line) {
             "  dpu hbm <3516..4094> - set BOE XN254 HBM brightness (0xdbe..0xffe)\r\n"
             "  dpu fps [60|90|120|144] - query or switch BOE XN254 hardware refresh rate\r\n"
             "  dpu ulps [on|off|test|status] - DSI0 sleep ULPS hot-switch & self-test\r\n"
-            "  dpu vblank [on|off|status] - DPU 13.0 INTF_1 hardware VBlank IRQ status & hot-toggle\r\n");
+            "  dpu vblank [on|off|status] - DPU 13.0 INTF_1 hardware VBlank IRQ status & hot-toggle\r\n"
+            "  dpu clkgate [on|off|status|scan] - sleep MDP/HF_AXI clock gate (default OFF)\r\n");
         return 1;
     }
     if (strcmp(arg, "probe") == 0)    { launchWorker(kMaskAll);     return 1; }
@@ -1083,11 +1325,18 @@ int opd2515DpuUsbconCmd(const char *line) {
     if (strcmp(arg, "dcs_read") == 0) { launchWorker(kMaskDcsRead); return 1; }
     if (strcmp(arg, "direct") == 0) {
         uint32_t fsr = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
-        uint32_t fl  = gDir.mdss ? mmioRd32(gDir.mdss, kCtl0FlushOff) : 0u;
+        uint32_t fl  = 0u;
+        bool gated   = true;
+        if (opd2515_disp::mdssClkGateTryEnter(&gClkGate)) {
+            gated = false;
+            fl = gDir.mdss ? mmioRd32(gDir.mdss, kCtl0FlushOff) : 0u;
+            opd2515_disp::mdssClkGateLeave(&gClkGate);
+        }
         sm8845_usbcon_printf(
-            "\r\n[dpu] direct: live=%u state=0x%08x bank=CB%u flips=%u faults=%u lastIova=0x%08x stride=%u CTL_FLUSH=0x%08x CB_FSR=0x%08x\r\n",
+            "\r\n[dpu] direct: live=%u state=0x%08x bank=CB%u flips=%u faults=%u lastIova=0x%08x stride=%u CTL_FLUSH=0x%08x%s CB_FSR=0x%08x\r\n",
             gDir.live ? 1u : 0u, native_ufs_dpu_state, gDir.bank,
-            gDir.flipCount, gDir.faultCount, gDir.lastIova, gDir.lastStride, fl, fsr);
+            gDir.flipCount, gDir.faultCount, gDir.lastIova, gDir.lastStride, fl,
+            gated ? "(GATED)" : "", fsr);
         return 1;
     }
     if (strcmp(arg, "direct off") == 0) {
@@ -1153,6 +1402,37 @@ int opd2515DpuUsbconCmd(const char *line) {
     }
     if (strcmp(arg, "ulps test") == 0) {
         launchWorker(kMaskUlpsTest);
+        return 1;
+    }
+    if (strcmp(arg, "clkgate") == 0 || strcmp(arg, "clkgate status") == 0) {
+        sm8845_usbcon_printf(
+            "\r\n[dpu] clkgate: enable=%u gated=%u enters=%u exits=%u dp_veto=%u drain_to=%u map_fail=%u\r\n",
+            __atomic_load_n(&gClkGate.enable, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gClkGate.gated, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gClkGate.enters, __ATOMIC_RELAXED),
+            __atomic_load_n(&gClkGate.exits, __ATOMIC_RELAXED),
+            __atomic_load_n(&gClkGate.dpVetos, __ATOMIC_RELAXED),
+            __atomic_load_n(&gClkGate.drainTimeouts, __ATOMIC_RELAXED),
+            __atomic_load_n(&gClkGate.mapFails, __ATOMIC_RELAXED));
+        return 1;
+    }
+    if (strcmp(arg, "clkgate on") == 0) {
+        __atomic_store_n(&gClkGate.enable, 1u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[dpu] clkgate: sleep MDP/HF_AXI clock gate ENABLED\r\n");
+        return 1;
+    }
+    if (strcmp(arg, "clkgate off") == 0) {
+        __atomic_store_n(&gClkGate.enable, 0u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&gClkGate.gated, __ATOMIC_ACQUIRE) != 0u) {
+            launchWorker(kMaskClkUngate);
+            sm8845_usbcon_printf("\r\n[dpu] clkgate: DISABLED (ungating active clocks)\r\n");
+        } else {
+            sm8845_usbcon_printf("\r\n[dpu] clkgate: sleep MDP/HF_AXI clock gate DISABLED\r\n");
+        }
+        return 1;
+    }
+    if (strcmp(arg, "clkgate scan") == 0) {
+        launchWorker(kMaskClkScan);
         return 1;
     }
     if (strcmp(arg, "vblank") == 0 || strcmp(arg, "vblank status") == 0) {
@@ -1393,13 +1673,23 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
 
 bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
     if (!gDir.live) return false;
+    if (gMdssFlipLock) IOLockLock(gMdssFlipLock);
+    if (__atomic_load_n(&gClkGate.gated, __ATOMIC_ACQUIRE) != 0u) {
+        gClkGate.pendingFlipStride = stride;
+        gClkGate.pendingFlipIova = iova;
+        gDir.flipCount++;
+        if (gMdssFlipLock) IOLockUnlock(gMdssFlipLock);
+        return true;
+    }
     uint32_t fsr = mmioRd32(gDir.smmu, gDir.cbOff + 0x58u);
     if (fsr & kFsrFault) {
         gDir.faultCount++;
+        const uint32_t farHi = mmioRd32(gDir.smmu, gDir.cbOff + 0x64u);
+        const uint32_t farLo = mmioRd32(gDir.smmu, gDir.cbOff + 0x60u);
+        if (gMdssFlipLock) IOLockUnlock(gMdssFlipLock);
         sm8845_usbcon_printf(
             "\r\n[dpu] DIRECT FAULT on flip #%u: CB%u FSR=0x%08x FAR=0x%08x%08x -> rolling back to CPU copy\r\n",
-            gDir.flipCount, gDir.bank, fsr,
-            mmioRd32(gDir.smmu, gDir.cbOff + 0x64u), mmioRd32(gDir.smmu, gDir.cbOff + 0x60u));
+            gDir.flipCount, gDir.bank, fsr, farHi, farLo);
         opd2515_dpu_direct_undo();
         return false;
     }
@@ -1412,6 +1702,7 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
     gDir.flipCount++;
     gDir.lastIova = iova;
     gDir.lastStride = useStride;
+    if (gMdssFlipLock) IOLockUnlock(gMdssFlipLock);
     return true;
 }
 
@@ -1423,18 +1714,24 @@ bool opd2515_dpu_flushed(void) {
     if (__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) != 0u && !opd2515_buttons_is_sleep_paced()) {
         return true;
     }
-    return (mmioRd32(gDir.mdss, kCtl0FlushOff) & kFlushMask) == 0u;
+    if (!opd2515_disp::mdssClkGateTryEnter(&gClkGate)) return true;
+    const bool done = (mmioRd32(gDir.mdss, kCtl0FlushOff) & kFlushMask) == 0u;
+    opd2515_disp::mdssClkGateLeave(&gClkGate);
+    return done;
 }
 
 void dpoEmergencyKill(bool quiet);
 
 void opd2515_dpu_direct_undo(void) {
-    (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
-    dpoEmergencyKill(true);
+    const bool clkOk = dpuUngateMdpClks();
+    if (clkOk) {
+        (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
+        dpoEmergencyKill(true);
+    }
     if (!gDir.live) return;
     gDir.live = false;
     __atomic_store_n(&native_ufs_dpu_state, 0u, __ATOMIC_RELEASE);
-    if (gDir.mdss) pipesToPanel(true);
+    if (clkOk && gDir.mdss) pipesToPanel(true);
     if (gDir.smmu && gDir.cbOff) restoreBank();
 }
 
@@ -1463,7 +1760,12 @@ void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out) {
     if (pct > 100) pct = 100;
     out->blPct     = static_cast<uint8_t>(pct);
     out->blLevel   = static_cast<uint16_t>(__atomic_load_n(&gBlTarget, __ATOMIC_RELAXED));
-    out->intfFrame = gDir.mdss ? mmioRd32(gDir.mdss, kIntf1Frame) : 0u;
+    if (gDir.mdss && opd2515_disp::mdssClkGateTryEnter(&gClkGate)) {
+        out->intfFrame = mmioRd32(gDir.mdss, kIntf1Frame);
+        opd2515_disp::mdssClkGateLeave(&gClkGate);
+    } else {
+        out->intfFrame = 0u;
+    }
     out->cb3Fsr    = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
     out->flips     = gDir.flipCount;
     out->faults    = gDir.faultCount;
@@ -1528,6 +1830,8 @@ uint32_t opd2515_dpu_get_fps(void) {
 void opd2515_dpu_probe_init(void) {
     if (!gDsiLock) gDsiLock = IOLockAlloc();
     if (!gCb3Lock) gCb3Lock = IOLockAlloc();
+    if (!gMdssClkLock) gMdssClkLock = IOLockAlloc();
+    if (!gMdssFlipLock) gMdssFlipLock = IOLockAlloc();
     if (!gVblankSpinLock) gVblankSpinLock = IOSimpleLockAlloc();
     unsigned bootHz = 120u;
     if (PE_parse_boot_argn("vsync", &bootHz, sizeof(bootHz)) && opd2515_disp::findModeByHz(bootHz)) {
@@ -1900,7 +2204,7 @@ void dpoWatchThread(void *, wait_result_t) {
         if (__atomic_load_n(&gDpo.killed, __ATOMIC_ACQUIRE) != 0u) {
             const bool wasPlugged = gDpo.plugged;
             if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, 0); gDpo.plugged = false; }
-            dpoOffLocked(false);
+            if (dpuUngateMdpClks()) dpoOffLocked(false);
             if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, -1); }
             dpoFreeTestBuf();
             IOLockUnlock(gDpo.lock);
@@ -1909,6 +2213,11 @@ void dpoWatchThread(void *, wait_result_t) {
         }
 
         const bool hw = (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) != 0u);
+        const bool needMdssForDp = hw || (want != 0u && linkValid && gDir.live);
+        if (needMdssForDp && !dpuUngateMdpClks()) {
+            IOLockUnlock(gDpo.lock);
+            continue;
+        }
         if (hw && (want == 0u || !linkValid || gDpo.newLink.seq != gDpo.seq || !gDir.live)) {
             const bool wasPlugged = gDpo.plugged;
             if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, 0); gDpo.plugged = false; }
@@ -1977,7 +2286,7 @@ void dpoEmergencyKill(bool quiet) {
     if (!gDpo.inited) return;
     __atomic_store_n(&gDpo.killed, 1u, __ATOMIC_RELEASE);
     if (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) != 0u && gDir.mdss) {
-        dpoOffLocked(quiet);
+        if (dpuUngateMdpClks()) dpoOffLocked(quiet);
     }
 }
 
@@ -1987,9 +2296,13 @@ void dpoPrintStatus(void) {
         return;
     }
     const uint32_t hw = __atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE);
-    const uint32_t fr = (hw && gDir.mdss) ? mmioRd32(gDir.mdss, kDpoIntf0Off + 0xacu) : 0u;
-    const uint32_t ln = (hw && gDir.mdss) ? mmioRd32(gDir.mdss, kDpoIntf0Off + 0xb0u) : 0u;
-    const uint32_t fl = (hw && gDir.mdss) ? mmioRd32(gDir.mdss, kDpoCtl1Off + 0x018u) : 0u;
+    uint32_t fr = 0u, ln = 0u, fl = 0u;
+    if (hw && gDir.mdss && opd2515_disp::mdssClkGateTryEnter(&gClkGate)) {
+        fr = mmioRd32(gDir.mdss, kDpoIntf0Off + 0xacu);
+        ln = mmioRd32(gDir.mdss, kDpoIntf0Off + 0xb0u);
+        fl = mmioRd32(gDir.mdss, kDpoCtl1Off + 0x018u);
+        opd2515_disp::mdssClkGateLeave(&gClkGate);
+    }
     const uint32_t fsr = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
     sm8845_usbcon_printf(
         "\r\n[dpout] want=%u hw=%u plugged=%u half=%u seq=%u fr=%u ln=%u ctl1_fl=0x%08x under=%u cb3_fsr=0x%08x reg=%u\r\n"
@@ -2038,7 +2351,8 @@ bool opd2515_dpout_flip(uint32_t iova, uint32_t stride,
     if (!gDpo.inited || !gDir.live || !gDir.mdss) return false;
     if (stride == 0u || stride > 0xffffu || srcW == 0u || srcH == 0u || dstW == 0u || dstH == 0u) return false;
     if (gDpo.flipLock) IOLockLock(gDpo.flipLock);
-    if (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) == 0u) {
+    if (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) == 0u ||
+        !opd2515_disp::mdssClkGateTryEnter(&gClkGate)) {
         if (gDpo.flipLock) IOLockUnlock(gDpo.flipLock);
         return false;
     }
@@ -2047,6 +2361,7 @@ bool opd2515_dpout_flip(uint32_t iova, uint32_t stride,
         gDpo.directFaults++;
         const uint32_t farHi = mmioRd32(gDir.smmu, gDir.cbOff + 0x64u);
         const uint32_t farLo = mmioRd32(gDir.smmu, gDir.cbOff + 0x60u);
+        opd2515_disp::mdssClkGateLeave(&gClkGate);
         if (gDpo.flipLock) IOLockUnlock(gDpo.flipLock);
         sm8845_usbcon_printf("[dpout] DIRECT FAULT on flip #%u: CB%u FSR=0x%08x FAR=0x%08x%08x\r\n",
                              gDpo.directFlips, gDir.bank, fsr, farHi, farLo);
@@ -2060,6 +2375,7 @@ bool opd2515_dpout_flip(uint32_t iova, uint32_t stride,
     mmioWr32(gDir.mdss, r0 + 0x4cu, iova);
     mmioWr32(gDir.mdss, r0 + 0x5cu, stride & 0xffffu);
     mmioWr32(gDir.mdss, kDpoCtl1Off + 0x018u, 1u << 11); // DMA_0 flush
+    opd2515_disp::mdssClkGateLeave(&gClkGate);
     gDpo.directFlips++;
     gDpo.lastIova   = iova;
     gDpo.lastStride = stride;
@@ -2076,7 +2392,10 @@ bool opd2515_dpout_flushed(void) {
         __atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) == 0u) {
         return true;
     }
-    return (mmioRd32(gDir.mdss, kDpoCtl1Off + 0x018u) & (1u << 11)) == 0u;
+    if (!opd2515_disp::mdssClkGateTryEnter(&gClkGate)) return true;
+    const bool done = (mmioRd32(gDir.mdss, kDpoCtl1Off + 0x018u) & (1u << 11)) == 0u;
+    opd2515_disp::mdssClkGateLeave(&gClkGate);
+    return done;
 }
 
 uint32_t opd2515_dpout_boot_iova(void) {
@@ -2106,6 +2425,10 @@ void opd2515_dpout_set_want(uint32_t wantMode) {
 
 int opd2515_dpout_is_hw_on(void) {
     return (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
+
+uint32_t dpoGetWantMode(void) {
+    return gDpo.inited ? __atomic_load_n(&gDpo.wantMode, __ATOMIC_ACQUIRE) : 0u;
 }
 
 } // extern "C"
