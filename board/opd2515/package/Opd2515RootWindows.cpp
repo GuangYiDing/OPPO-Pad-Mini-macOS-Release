@@ -34,6 +34,12 @@
 
 extern "C" {
 int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
+struct sm8845_ufs_run {   // the same in bsd/dev/sm8845_ufs.c
+    uint64_t lba;
+    uint32_t blocks;
+    void *dst;
+};
+int sm8845_ufs_read_runs(const struct sm8845_ufs_run *runs, uint32_t count);
 void sm8845_usbcon_printf(const char *fmt, ...);
 int sm8845_ufs_gpt_verify(void);
 int sm8845_ufs_set_data_window(uint64_t first_lba, uint64_t blocks, int rw);
@@ -128,11 +134,20 @@ struct NativeUfsStoreRun {
 };
 
 __attribute__((visibility("hidden"))) int native_ufs_store_readv(const NativeUfsStoreRun *runs, uint32_t count) {
-    if (!runs && count) return 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!native_ufs_store_read(runs[i].rel, runs[i].blocks, runs[i].dst)) {
-            return 0;
+    if (!count) return 1;
+    if (!runs || !__atomic_load_n(&gDataStore.openMode, __ATOMIC_ACQUIRE)) return 0;
+    constexpr uint32_t kMost = 8;   // RamBlock asks for at most 1 + kDirectMaxExtra runs
+    sm8845_ufs_run out[kMost];
+    while (count) {
+        const uint32_t n = count < kMost ? count : kMost;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!runs[i].dst || !runs[i].blocks || runs[i].rel >= gDataStore.openBlocks ||
+                runs[i].blocks > gDataStore.openBlocks - runs[i].rel) return 0;
+            out[i] = {gDataStore.openFirst + runs[i].rel, runs[i].blocks, runs[i].dst};
         }
+        if (sm8845_ufs_read_runs(out, n) != 0) return 0;   // the commands of one call are in flight together
+        runs += n;
+        count -= n;
     }
     return 1;
 }

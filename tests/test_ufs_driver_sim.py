@@ -142,6 +142,14 @@ class UfsDriverSimTests(unittest.TestCase):
             self.run_sim("errors", f"opd_ufs_read_pipe={depth}")
         self.run_sim("resets", "ufs-qd=4")
 
+    def test_kernel_and_package_agree_on_a_run(self) -> None:
+        def members(text: str) -> list[str]:
+            body = re.search(r"struct sm8845_ufs_run \{[^\n]*\n(.*?)\n\};", text, re.S)
+            self.assertIsNotNone(body)
+            return [line.split(";")[0].strip() for line in body[1].splitlines()]
+        kernel = members((self.dir / "sm8845_ufs.host.c").read_text(encoding="utf-8"))
+        self.assertEqual(kernel, members((PKG / "Opd2515RootWindows.cpp").read_text(encoding="utf-8")))
+
 
 if __name__ == "__main__":
     unittest.main()
