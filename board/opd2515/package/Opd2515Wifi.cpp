@@ -3824,6 +3824,7 @@ void wifiHandleEapolRx(const uint8_t *eth, uint32_t ethLen) {
         return;
     }
     if (!keysOk && gWifi.staState == OPD_STA_KEYS) {
+        wifiEhtKeysFailed(keyFailSt);
         opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_KEY_INSTALL, keyFailSt,
                            gWifi.connFreqMhz, gWifi.connAkm,
                            static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
