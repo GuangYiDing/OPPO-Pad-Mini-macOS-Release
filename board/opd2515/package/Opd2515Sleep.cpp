@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// OPPO Pad Mini (OPD2515): macOS platform sleep. Off unless the boot argument platform-sleep=1 is there.
+// OPPO Pad Mini (OPD2515): macOS platform sleep. Only with the boot argument platform-sleep=1, as board.toml has it.
 //
 // XNU's own sleep path ends in ArmCpu's platform sleep (patches/xnu/0050): the secondary cores go off through PSCI, the boot core waits with
 // interrupts masked. This file gives it the board's side:
@@ -231,6 +231,7 @@ bool guardStop(void) {   // the state is read back: false = it runs on
     return true;
 }
 void guardArm(void) {
+    if (gGuard != 1u || !gDumpOff) (void)guard::stop(smc);   // the one of Opd2515Dog.cpp: nobody would feed it now
     gGuardRc = gGuard == 0u ? 0 : guard::kNotAllowed;
     if (gGuard == 0u || !gDumpOff) return;
     if (gGuard == 1u) {
@@ -894,6 +895,9 @@ static uint64_t sinceAnnouncedMs(void) {
     if (at != 0u && now > at) absolutetime_to_nanoseconds(now - at, &ns);
     return at == 0u ? ~0ULL : ns / 1000000ULL;
 }
+
+// From the way down until the parts are back the hypervisor's watchdog belongs to the sleep's guard (Opd2515Dog.cpp asks).
+extern "C" int opd2515_sleep_has_watchdog(void) { return gGuardArmed != 0u ? 1 : 0; }
 
 // macOS is going to sleep: nothing but a person may tell it now that somebody is there.
 extern "C" int opd2515_sleep_on_its_way(void) { return opd2515_sleep::onItsWay(sinceAnnouncedMs()) ? 1 : 0; }

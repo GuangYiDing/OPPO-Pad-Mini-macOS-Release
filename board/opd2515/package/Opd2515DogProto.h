@@ -60,9 +60,6 @@ inline bool mentioned(const char *line, uint32_t size) {
     return false;
 }
 
-// There is one timer. A sleep arms it for the way down and up and switches it off afterwards, whoever else relies on it.
-constexpr bool stays(bool asked, bool sleeps) { return asked && !sleeps; }
-
 // Whether the watchdog runs is decided once, by the kernel's first instructions (patch 0048): only they switch the memory dump off, without
 // which a bite ends in a dark tablet. The driver takes over what it finds. Whatever runs is fed or switched off.
 struct Dog {
@@ -70,6 +67,7 @@ struct Dog {
     uint32_t mode;      // 0 off, 1 on, 2 on and not fed
     int32_t rc;
     uint64_t foundMs;   // time since the kernel's first instructions when the driver took over
+    uint32_t refused;   // so often in a row it could not be started again
 
     template <typename Smc>
     void set(Smc &&smc, uint32_t want) {
@@ -90,10 +88,19 @@ struct Dog {
         allowed = startFeeder() && wanted && now.rc == 0 && (now.r1 & 1u) != 0u;
         set(smc, allowed ? 1u : 0u);
     }
+    // There is one timer. A sleep takes it for the way down and up (`taken`) and switches it off afterwards. No meal meanwhile: a hang on the way
+    // up has to end in a restart. The first round after that starts it again.
     // false = it could not be fed and is off now, or `mode` says that not even that worked.
     template <typename Smc>
-    bool round(Smc &&smc) {
-        if (mode != 1u || feed(smc) || feed(smc)) return true;   // twice: the thread may have been held up between ping and answer
+    bool round(Smc &&smc, bool taken = false) {
+        if (mode != 1u || taken) return true;
+        const Answer now = smc(kStatus, 0u, 0u);
+        if (now.rc == 0 && (now.r1 & 1u) == 0u) {
+            rc = arm(smc);
+            if (rc != 0) (void)stop(smc);
+            refused = rc == 0 ? 0u : refused + 1u;   // a sleep may have come in between its three calls: that is no reason to give up
+            if (refused < 3u) return true;
+        } else if (feed(smc) || feed(smc)) return true;   // twice: the thread may have been held up between ping and answer
         set(smc, 0u);
         return false;
     }

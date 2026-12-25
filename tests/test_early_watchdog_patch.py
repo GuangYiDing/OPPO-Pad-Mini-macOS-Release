@@ -149,6 +149,8 @@ inline kern_return_t kernel_thread_start(void (*fn)(void *, wait_result_t), void
 inline void thread_deallocate(thread_t) {}
 inline void IOLog(const char *, ...) {}
 extern "C" { inline void sm8845_usbcon_printf(const char *, ...) {} }
+inline int taken;                               // a sleep has the timer (Opd2515Sleep.cpp)
+extern "C" { inline int opd2515_sleep_has_watchdog() { return taken; } }
 inline int (*console)(const char *);
 extern "C" { inline void sm8845_usbcon_register_cmd(int (*fn)(const char *)) { console = fn; } }
 inline char line[BOOT_LINE_LENGTH]; inline uint32_t parsed; inline bool found;
@@ -196,6 +198,14 @@ static bool alive() {
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL driver line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 static unsigned sleeps;
 static void offAndOn() { if (++sleeps == 3u) console("dog 0"); if (sleeps == 6u) console("dog 1"); }
+// A sleep: it starts the timer for itself and switches it off when the system is up again. Every fifth one hangs in between if told to.
+static bool hangs;
+static void fallAsleep() {
+    ++sleeps;
+    if (sleeps % 10u == 3u) { taken = 1; on = true; sinceMs = 0; }
+    if (sleeps % 10u == 4u && !(hangs && sleeps > 50u)) { taken = 0; on = false; }
+    if (sleeps % 10u == 6u && taken == 0 && !on) { fprintf(stderr, "FAIL not on again after a sleep\n"); exit(1); }
+}
 static void oneBadMeal() { ++sleeps; noPing = sleeps == 3u; if (sleeps == 6u) console("dog 1"); }
 int main() {
     begin("cpus=8", false, false, 0u);          CHECK(smcs == 0u && !on && alive() && smcs == 0u);
@@ -206,7 +216,9 @@ int main() {
     CHECK(console("dog 2") == 1 && on && !alive());
     begin("opd-dog=1 opd-dog=0", true, true, 0u); CHECK(!on && alive());        // the two readings disagree
     begin("opd-dog=0x1", false, true, 1u);      CHECK(!on && console("dog 1") == 1 && !on && alive());
-    begin("opd-dog=1 platform-sleep=1", true, true, 1u); CHECK(!on && console("dog 1") == 1 && !on && alive());   // the timer is the sleep's
+    begin("opd-dog=1 platform-sleep=1", true, true, 1u); sleeps = 0u; asleep = fallAsleep; CHECK(on && alive() && sleeps > 300u);   // they take turns
+    begin("opd-dog=1 platform-sleep=1", true, true, 1u); sleeps = 0u; hangs = true; CHECK(on && !alive() && taken == 1);   // a hang on the way up
+    asleep = nullptr; taken = 0; hangs = false;
     // The same thread goes on for ever, also after the watchdog was off: by the console, or because it could not be fed.
     begin("opd-dog=1", true, true, 1u);         sleeps = 0u; asleep = offAndOn; CHECK(alive() && on && sleeps > 300u);
     begin("opd-dog=1", true, true, 1u);         sleeps = 0u; asleep = oneBadMeal; CHECK(alive() && on && sleeps > 300u);

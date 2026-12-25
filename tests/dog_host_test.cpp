@@ -25,10 +25,12 @@ struct Hypervisor {
     int32_t muteRc = 0;             // not 0: answers this and does not tell its state
     bool ignores = false;           // "off" answers 0 and does nothing
     uint64_t lateOnce = 0;
+    bool refuses = false;           // cannot be switched on any more
     Answer operator()(uint32_t fn, uint64_t a1, uint64_t a2) {
         ++calls;
         if (!there) return { -1, 0, 0 };
         if (fn == hypCall(5) && a1 == 2u && ignores) return { 0, 0, 0 };
+        if (fn == hypCall(5) && a1 == 3u && refuses) return { 1, 0, 0 };
         if (fn == hypCall(5)) {
             if (a1 == 3u) { if (biteMs == 0) return { 1, 0, 0 }; on = true; return { 0, 0, 0 }; }   // Linux does not say that this restarts the time: the worse case
             if (a1 == 2u) { const bool was = on && !stays; on = on && stays; return { was ? 0 : 1, 0, 0 }; }
@@ -119,7 +121,6 @@ static void testNeverLeftAlone() {
         { false, true,  false, false, 0u },   // opd-dog=0
         { false, false, true,  false, 0u },   // built into the kernel, not in the boot arguments
     };
-    CHECK(stays(true, false) && !stays(true, true) && !stays(false, false) && !stays(false, true));   // one timer: with platform-sleep=1 it is the sleep's
     for (const Case &c : cases) {
         Hypervisor h;
         if (c.early) { h.biteMs = 30000u; h.on = true; h.stays = c.stays; h.pass(5000u); }
@@ -188,6 +189,36 @@ static void testNeverLeftAlone() {
     dumb.takesPings = false; dumb.muteRc = 1;
     for (unsigned i = 0; i < 360u; ++i) { (void)safe.round(dumb); dumb.pass(kFeedMs); CHECK(!dumb.bitten); }
     CHECK(safe.mode == 0u && !dumb.on);
+
+    Hypervisor shared;                        // sleeps take the timer and switch it off afterwards: started again each time
+    shared.biteMs = 30000u; shared.on = true;
+    Dog turns = {};
+    turns.start(shared, threadRuns, true, true);
+    for (unsigned night = 0; night < 50u; ++night) {
+        CHECK(turns.round(shared) && shared.on);
+        shared.pass(kFeedMs);
+        CHECK(arm(shared) == 0);              // the sleep's guard
+        const unsigned before = shared.calls;
+        CHECK(turns.round(shared, true) && turns.round(shared, true) && shared.calls == before);   // no meal: a hang now has to bite
+        shared.pass(20000u);
+        CHECK(!shared.bitten && stop(shared) && !shared.on);
+        shared.pass(60000u);
+        CHECK(turns.round(shared) && turns.mode == 1u && shared.on);
+        shared.pass(kFeedMs);
+    }
+    CHECK(arm(shared) == 0);
+    for (unsigned i = 0; i < 4u; ++i) { CHECK(turns.round(shared, true)); shared.pass(kFeedMs); }
+    CHECK(shared.bitten);                     // the sleep hangs on its way up
+
+    Hypervisor stiff;                         // it cannot be started again: three tries, then the driver gives up and says so
+    stiff.biteMs = 30000u; stiff.on = true;
+    Dog tries = {};
+    tries.start(stiff, threadRuns, true, true);
+    CHECK(stop(stiff));
+    stiff.refuses = true;
+    unsigned rounds = 0;
+    while (rounds < 10u && tries.round(stiff)) ++rounds;
+    CHECK(rounds == 2u && tries.mode == 0u && !stiff.on);
 
     CHECK(mentioned("cpus=8 opd-dog=0", 1024u) && mentioned("opd-dog", 1024u) && mentioned("a opd-dog=0x1 b", 1024u));
     CHECK(!mentioned("", 1024u) && !mentioned("cpus=8 opd-do", 1024u));
