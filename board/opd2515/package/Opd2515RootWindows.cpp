@@ -38,6 +38,7 @@ struct sm8845_ufs_run {   // the same in bsd/dev/sm8845_ufs.c
     uint64_t lba;
     uint32_t blocks;
     void *dst;
+    const uint64_t *pages;   // instead of dst: one physical address per 4 KB
 };
 int sm8845_ufs_read_runs(const struct sm8845_ufs_run *runs, uint32_t count);
 void sm8845_usbcon_printf(const char *fmt, ...);
@@ -143,7 +144,7 @@ __attribute__((visibility("hidden"))) int native_ufs_store_readv(const NativeUfs
         for (uint32_t i = 0; i < n; ++i) {
             if (!runs[i].dst || !runs[i].blocks || runs[i].rel >= gDataStore.openBlocks ||
                 runs[i].blocks > gDataStore.openBlocks - runs[i].rel) return 0;
-            out[i] = {gDataStore.openFirst + runs[i].rel, runs[i].blocks, runs[i].dst};
+            out[i] = {gDataStore.openFirst + runs[i].rel, runs[i].blocks, runs[i].dst, nullptr};
         }
         if (sm8845_ufs_read_runs(out, n) != 0) return 0;   // the commands of one call are in flight together
         runs += n;

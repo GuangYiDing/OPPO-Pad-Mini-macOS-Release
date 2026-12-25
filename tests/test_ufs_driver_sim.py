@@ -196,6 +196,12 @@ class UfsDriverSimTests(unittest.TestCase):
         self.run_sim("booster")
         self.run_sim("plain", "opd-ufs-wb=0")
 
+    def test_transfers_from_a_list_of_pages(self) -> None:
+        for controller in ((), ("plain-controller",)):
+            for scenario in ("pages", "errors_pages", "resets_pages"):
+                self.run_sim(scenario, *controller)
+        self.run_sim("silent_pages", "opd_ufs_recover=0")
+
 
 if __name__ == "__main__":
     unittest.main()
