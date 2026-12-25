@@ -299,6 +299,7 @@ struct FastChgState {
     // Since the plug was put in. Written by the worker, taken back when the plug is pulled (opd2515_fastchg_note_vbus).
     bool vbusWas = false;                  // battery driver's work loop only
     volatile uint32_t full = 0u;           // charged as far as fast charging goes
+    volatile uint32_t txFails = 0u, garbled = 0u, maxGapMs = 0u;
     uint8_t capHold = 61u;                 // svoocHoldThermalCap
     uint32_t ppsReqMv = 0u;
     uint32_t ppsReqMa = 0u;
@@ -980,7 +981,8 @@ void runSvoocSession(uint8_t initLevel) {
 
     uint64_t lastRxMs = nowMs();
     uint64_t lastSlowMs = lastRxMs;
-    uint32_t txFailCnt = 0u;
+    uint32_t txFailCnt = 0u, garbledCnt = 0u;
+    uint32_t gapStartMs = 0u, gapRunMs = 0u;   // longest silence before and after the pumps started
     PumpLook look = {};
     bool vbusOk = false;                       // the adapter was told so, the pumps may start
     uint8_t pumpOver = 0u, pumpCap = 61u;
@@ -1014,14 +1016,21 @@ void runSvoocSession(uint8_t initLevel) {
                 const uint8_t rx = pair[0];
                 const uint8_t flag = pair[1];
                 if (flag & kVoocFlagTxFail) {
-                    const bool rearmed = svoocFsmOnTxFail(gFc.fsm);
+                    const SvoocTxFail what = svoocFsmOnTxFail(gFc.fsm, flag);
                     txFailCnt++;
-                    traceAppendLine("TX_FAIL rx=%02x fl=%02x cnt=%u rearm=%u",
-                                    rx, flag, txFailCnt, rearmed ? 1u : 0u);
-                    if (flag == 0x0fu || txFailCnt >= 4u) { exitReason = "tx-fail"; break; }
+                    (void)__atomic_add_fetch(&gFc.txFails, 1u, __ATOMIC_ACQ_REL);
+                    traceAppendLine("TX_FAIL rx=%02x fl=%02x last=%02x cnt=%u act=%u", rx, flag, gFc.fsm.lastCmdHandled, txFailCnt, what);
+                    if (what == kTxFailRestart) { exitReason = "answer lost in the handshake"; break; }
                 }
                 if ((flag & kVoocFlagRxDone) && flag != 0x0fu) {
-                    lastRxMs = nowMs();
+                    const uint64_t rxMs = nowMs();
+                    if (gFc.fsm.firstFrameOk) {
+                        const uint32_t gap = static_cast<uint32_t>(rxMs - lastRxMs);
+                        uint32_t &most = gFc.masterCpOn ? gapRunMs : gapStartMs;
+                        if (gap > most) most = gap;
+                        if (gap > gFc.maxGapMs) gFc.maxGapMs = gap;
+                    }
+                    lastRxMs = rxMs;
                     Opd2515BatteryTelemetry &t = gFc.tel;
                     opd2515_battery_get_telemetry(&t);
                     const uint32_t totalIbus = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
@@ -1029,18 +1038,24 @@ void runSvoocSession(uint8_t initLevel) {
                     const bool safeOk = opd2515_watch::judge(t.watch) == opd2515_watch::kFine &&
                                         (checkFastChgSafety(true, 2u, t.watch.centiC, opd2515_watch::cellMv(t.watch, gFc.masterAdc.vbatMv),
                                                             t.socPct, 0u, limPaused, true) == kSafeOk);
+                    gFc.fsm.pumpsOn = gFc.masterCpOn;
                     const uint16_t rng = static_cast<uint16_t>(mach_absolute_time() ^ 0x5a3cu);
                     const SvoocStepOut step = svoocFsmOnRx(
                         gFc.fsm, rx, rng,
                         gFc.masterAdc.vbusMv, gFc.masterAdc.vsysMv,
-                        t.vbatMv, totalIbus, safeOk);
+                        t.vbatMv, totalIbus, safeOk || gFc.fsm.fastchgAllowedTx);
                     int txRc = 0;
                     if (step.sendTx) {
                         txRc = mb.writeReg16Pair(kI2cAddrSc8547, kScRegVoocTxHi, step.reg2c, step.reg2d);
                         if (step.writePredataSame) {
                             (void)mb.writeReg16Pair(kI2cAddrSc8547, kScRegVoocPreHi, step.reg2c, step.reg2d);
                         }
-                        justAnsweredRx = true;
+                    }
+                    justAnsweredRx = true;
+                    if (step.garbled) {
+                        garbledCnt++;
+                        (void)__atomic_add_fetch(&gFc.garbled, 1u, __ATOMIC_ACQ_REL);
+                        traceAppendLine("GARBLED rx=%02x fl=%02x cnt=%u%s", rx, flag, garbledCnt, step.abortSession ? " -> again" : "");
                     }
                     if (step.apAllowFastchg) {
                         traceAppendLine("ALLOW_FASTCHG! model=0x%02x suspBuck+cpStart+hwSet", gFc.fsm.adapterModel);
@@ -1071,7 +1086,7 @@ void runSvoocSession(uint8_t initLevel) {
                     if (step.abortSession) {
                         traceAppendLine("FSM abort rx=%02x c=%02x loc=%04x far=%04x",
                                         rx, step.cmdHandled, gFc.fsm.codeIdLocal, gFc.fsm.codeIdFar);
-                        exitReason = "fsm-abort";
+                        exitReason = (step.cmdHandled == 0x09u) ? "usb-bad" : step.garbled ? "garbled" : "fsm-abort";
                         break;
                     }
                     const bool shiftedRx = ((rx >> 5) != 4u && (rx >> 5) != 5u && (rx >> 5) != 3u);
@@ -1111,7 +1126,8 @@ void runSvoocSession(uint8_t initLevel) {
         const uint64_t tNow = nowMs();
         const uint64_t idleMs = tNow - lastRxMs;
         if (!gFc.fsm.firstFrameOk && idleMs > 2500ULL) { exitReason = "no-handshake"; break; }
-        if (gFc.fsm.firstFrameOk && idleMs > 3000ULL) { exitReason = "rx-timeout"; break; }
+        // Before the pumps run silence does no harm.
+        if (gFc.fsm.firstFrameOk && idleMs > (gFc.masterCpOn ? static_cast<uint64_t>(kSvoocSilenceMs) : 1000ULL)) { exitReason = "silence"; break; }
 
         // Phase-lock slow-path I2C (slave CP reads/toggles) right after answering an RX frame
         // so it lands in the ~40 ms quiet window between heartbeats instead of colliding with
@@ -1186,6 +1202,10 @@ void runSvoocSession(uint8_t initLevel) {
             if (gFc.masterCpOn) {
                 const uint32_t totIbPre = ibNow;
                 bool taperStuck = false;
+                if (svoocFsmLowCurrent(gFc.fsm, totIbPre)) {
+                    traceAppendLine("LOW CURRENT %umA for half a minute, wanted %u00mA, told %u00mA (fail=%u)",
+                                    totIbPre, gFc.fsm.targetCurrLevel, gFc.fsm.sentCurrLevel, gFc.fsm.adjustFailCnt);
+                }
                 if (svoocFsmPollCurrWatchdog(gFc.fsm, totIbPre, &taperStuck)) {
                     traceAppendLine("CURR WDOG rearm 0x7f (sent=%u tgt=%u ib=%umA fail=%u)",
                                     gFc.fsm.sentCurrLevel, gFc.fsm.targetCurrLevel, totIbPre, gFc.fsm.adjustFailCnt);
@@ -1263,9 +1283,9 @@ void runSvoocSession(uint8_t initLevel) {
     }
     wIrq.close();
     mb.end();
-    traceAppendLine("session end: %s after %u s of charging, frames=%u lost=%u",
+    traceAppendLine("session end: %s after %u s of charging, frames=%u lost=%u garbled=%u silence=%u/%u ms",
                     exitReason, chargingSinceMs ? static_cast<uint32_t>((nowMs() - chargingSinceMs) / 1000ULL) : 0u,
-                    gFc.fsm.rxFrames, txFailCnt);
+                    gFc.fsm.rxFrames, txFailCnt, garbledCnt, gapStartMs, gapRunMs);
     safeTeardownSession(exitReason);
 }
 
@@ -2050,8 +2070,8 @@ void buildDiagBuf() {
                gFc.slaveCpOn ? 1u : 0u, gFc.slaveAdc.ibusMa,
                gFc.noHsStreak, gFc.ppsFailStreak);
     diagAppend(&pos, "thread: runs=%u revoked=%u silent<=%ums byHand=%u\n", __atomic_load_n(&gFc.workerRunning, __ATOMIC_ACQUIRE), revoked() ? 1u : 0u, gFc.quiet.most, gFc.byHand);
-    diagAppend(&pos, "plug: full=%u | curve: band=%u row=%u | level: want=%u told=%u adj=%u fail=%u\n",
-               gFc.full,
+    diagAppend(&pos, "plug: full=%u | lost=%u garbled=%u silence=%ums | curve: band=%u row=%u | level: want=%u told=%u adj=%u fail=%u\n",
+               gFc.full, gFc.txFails, gFc.garbled, gFc.maxGapMs,
                gFc.curve.band, gFc.curve.row,
                gFc.fsm.targetCurrLevel, gFc.fsm.sentCurrLevel, gFc.fsm.adjustState, gFc.fsm.adjustFailCnt);
     if (workerHangs()) return;   // the firmware and the pumps cannot be asked: the thread may hold both
@@ -2368,6 +2388,9 @@ extern "C" void opd2515_fastchg_note_vbus(int online) {
     traceAppendLine("VBUS gone: unplugged");
     (void)__atomic_add_fetch(&gFc.unplugs, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&gFc.full, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFc.txFails, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFc.garbled, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFc.maxGapMs, 0u, __ATOMIC_RELEASE);
 }
 
 // Longest honest silence with the input off: about 5 s, when this thread waits for its turn to ask the firmware while somebody reads

@@ -584,8 +584,14 @@ struct SvoocFsm {
     uint8_t  adjustState;      // 0=idle, 1=0x7f_sent, 2=cmd03_replied (matches oplus_chg_v2 chip+0x161)
     uint8_t  adjustFailCnt;    // retries exhausted / TX_FAIL count (chip+0x162, max 3)
     uint8_t  overCurrStreak;   // consecutive slow ticks where actual/sent > target
+    uint8_t  lowTicks;         // slow ticks at clearly less than the level that is wanted, see kSvoocLowCurrTicks
     uint8_t  lastCmdHandled;   // previous adapter cmd (for TX_FAIL retry on cmd 0x03)
-    uint8_t  errCount;
+    bool     pumpsOn;          // told by the caller: the master pump runs
+    bool     modelDone;        // the battery curve has been told
+    bool     volAsked;         // the adapter has asked for the battery voltage at least once
+    bool     levelLost;        // the first answer about the current level was not heard
+    uint8_t  badData;          // frames in a row with a command that does not exist
+    uint8_t  badHead;          // frames in a row with a head that does not exist
     uint8_t  replyHead;        // [0x163]: starts 0x1 (SVOOC), falls back 0x6 (VOOC30) -> 0x5 (VOOC20)
     uint8_t  headRetry;        // [0xa1]: starts 3; keeps replyHead across 3 head=5 frames before fallback
     bool     triedVooc30;      // [0x208]: 0 -> try VOOC30 next, 1 -> fall back to VOOC20
@@ -601,6 +607,7 @@ struct SvoocStepOut {
     bool    apAllowFastchg;   // suspend buck, predata=0x2002, master/slave hw_setting(2)
     bool    enableMasterCp;   // cmd 0x02 OK: set master CHG_EN=1
     bool    abortSession;     // fatal error / usb bad / 7 non-0xa8 frames
+    bool    garbled;          // damaged on the wire: not answered
     uint8_t cmdHandled;
 };
 
@@ -621,6 +628,14 @@ static inline void svoocFsmInit(SvoocFsm &s, uint8_t targetLevel100mA) {
 constexpr uint8_t  kSvoocCurrChangeRetries = 5u;   // oplus_voocphy_set_fastchg_current @ 0x201e18
 constexpr uint8_t  kSvoocMaxAdjustFails    = 3u;   // oplus_voocphy_svooc_commu_with_voocphy chip+0x162
 constexpr uint32_t kSvoocOverCurrMarginMa  = 300u; // expect*100 + 300 mA watchdog @ 0x1ff7a8
+// Seen once, 2026-12-24: 1.5 A for the whole session although no limit was in force; a new session gave 3.6 A. The cause is not known. The
+// stock driver does nothing about that; here it is noted in the log, once.
+constexpr uint8_t  kSvoocLowCurrTicks      = 60u;  // of 500 ms
+// The stock driver lets one damaged frame pass, and only between two questions for the voltage while the pumps run (ADAPTER_CHECK_CMD_DATA_TIMES,
+// ADAPTER_CHECK_VOOC_HEAD_TIMES).
+constexpr uint8_t  kSvoocMaxGarbled        = 2u;
+// Frames come every 44..48 ms. After this long without one the stock driver stops the pumps (VOOC_COMMU_EVENT_TIME).
+constexpr uint32_t kSvoocSilenceMs         = 200u;
 
 static inline void svoocFsmSetTargetCurr(SvoocFsm &s, uint8_t targetLevel100mA) {
     const uint8_t c = (targetLevel100mA < 10u) ? 10u
@@ -636,23 +651,37 @@ static inline void svoocFsmSetTargetCurr(SvoocFsm &s, uint8_t targetLevel100mA) 
     }
 }
 
-// Called when SC8547D VOOC_FLAG reports TX_FAIL (0x08). Mirrors oplus_voocphy_interrupt_handler
-// (0x1fcae8..0x1fcb9c): re-arm 0x7f if the failed TX was our cmd 0x03 reply.
-static inline bool svoocFsmOnTxFail(SvoocFsm &s) {
+// Called when the VOOC flags report TX_FAIL (0x08): the answer came after the adapter's time for it was over. Then the chip has sent its
+// "predata", the battery voltage of the answer before, so nothing is lost. The stock driver (oplus_voocphy_interrupt_handler) only counts that,
+// with two exceptions: before the battery curve is told the handshake starts again, and a new current level that was not heard is told again.
+enum SvoocTxFail : uint8_t { kTxFailCounted = 0, kTxFailLevelAgain, kTxFailRestart };
+static inline SvoocTxFail svoocFsmOnTxFail(SvoocFsm &s, uint8_t flag) {
+    if (!s.modelDone && s.firstFrameOk && (flag == 0x0fu || ((flag == 0x08u || flag == 0x09u) && !s.volAsked))) return kTxFailRestart;
+    if (s.lastCmdHandled == 0x03u && s.adjustState == 0u && !s.volAsked) s.levelLost = true;   // starts again, see cmd 0x01
     if (s.lastCmdHandled == 0x03u && s.adjustState == 2u) {
         s.adjustState = 0u;
         if (s.adjustFailCnt <= kSvoocMaxAdjustFails) {
             s.adjustFailCnt++;
             if (s.adjustFailCnt <= kSvoocMaxAdjustFails) {
                 s.currChangeReq = kSvoocCurrChangeRetries;
-                return true;
+                return kTxFailLevelAgain;
             }
         }
     }
-    return false;
+    return kTxFailCounted;
 }
 
-// Closed-loop current-change watchdog (call on 400 ms slow tick while masterCpOn).
+// True once when far less current than wanted has been arriving for half a minute.
+static inline bool svoocFsmLowCurrent(SvoocFsm &s, uint32_t totalIbusMa) {
+    if (s.sentCurrLevel == 0u || s.targetCurrLevel < 15u || totalIbusMa >= static_cast<uint32_t>(s.targetCurrLevel) * 60u) {
+        s.lowTicks = 0u;
+        return false;
+    }
+    if (s.lowTicks > kSvoocLowCurrTicks) return false;
+    return ++s.lowTicks == kSvoocLowCurrTicks;
+}
+
+// Closed-loop current-change watchdog (call on the slow tick while masterCpOn).
 // Re-arms 0x7f if the adapter ignored previous retries or measured IBUS stays > target + 300 mA.
 // Returns true when 0x7f was re-armed; sets *outStuck=true if retries are exhausted while
 // trying to taper DOWN (caller should safely teardown to prevent overheating).
@@ -686,6 +715,14 @@ static inline bool svoocFsmPollCurrWatchdog(SvoocFsm &s, uint32_t totalIbusMa, b
         *outStuck = true;
     }
     return false;
+}
+
+// A damaged frame. It gets no answer: the chip then sends the voltage of the answer before by itself. An invented answer is worse than none,
+// 0x00 for one would say "the battery is at 3.4 V", and the adapter, which knows its own voltage, concludes that the cable is bad.
+static inline void svoocFsmGarbled(SvoocFsm &s, uint8_t &count, SvoocStepOut &out) {
+    out.garbled = true;
+    if (count < 255u) count++;
+    if (!s.pumpsOn || s.lastCmdHandled != 0x01u || count >= kSvoocMaxGarbled || s.adjustState == 1u) out.abortSession = true;
 }
 
 static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16,
@@ -732,8 +769,10 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
             s.replyHead = 0x5u;
         }
     } else {
+        svoocFsmGarbled(s, s.badHead, out);
         return out;
     }
+    s.badHead = 0u;
     const uint8_t mesg = static_cast<uint8_t>((rx >> (moveHead ? 0u : 1u)) & 0x0fu);
     s.rxFrames++;
     if (s.lastCmdHandled == 0x03u && s.adjustState == 2u) {
@@ -748,8 +787,13 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
     out.cmdHandled = s.askCmd;
 
     uint8_t payload7 = 0x00u;
-    bool doSend = true;
     const uint8_t cmd = s.askCmd;
+    if (cmd == 0x00u || cmd == 0x0eu || cmd == 0x0fu) {
+        svoocFsmGarbled(s, s.badData, out);
+        s.lastCmdHandled = cmd;
+        return out;
+    }
+    s.badData = 0u;
 
     if (cmd == 0x04u) { // ASK_FASTCHG_ORNOT (0x1ff0f4..0x200988, bidirect=0, parallel=0)
         s.cmd04Seen = true;
@@ -819,6 +863,7 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
             payload7 = kSvoocBattCurvePayload[s.curveStep - 1u];
             if (s.curveStep == 1u) {
                 s.fastchgAllow = (s.adapterModel != 0u && hostAllowFastchg);
+                s.modelDone = true;
                 s.needPredata = true;
                 s.askCmd = 0xffu;
             }
@@ -840,6 +885,8 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
         if (s.adjustState == 1u) s.adjustState = 2u;
         payload7 = svoocEncodeCurrPayload(s.targetCurrLevel);
     } else if (cmd == 0x01u) { // GET_BATT_VOL (heartbeat)
+        if (!s.volAsked && s.levelLost) out.abortSession = true;
+        s.volAsked = true;
         if (s.currChangeReq > 0u && s.adjustFailCnt <= kSvoocMaxAdjustFails) {
             s.currChangeReq--;
             s.adjustState = 1u;
@@ -853,15 +900,7 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
         out.writePredataSame = true;
     } else if (cmd == 0x09u) { // TELL_USB_BAD
         out.abortSession = true;
-        payload7 = 0x00u;
-    } else if (cmd == 0x0au) { // NOP
-        s.errCount = 0u;
-        payload7 = 0x00u;
-    } else if (cmd == 0x00u || cmd == 0x0eu || cmd == 0x0fu) {
-        s.errCount++;
-        if (s.errCount >= 3u) out.abortSession = true;
-        payload7 = 0x00u;
-    }
+    }                          // everything else, 0x0a "nothing" among them: an empty answer
 
     // Mutually exclusive step decrement before sending (oplus_voocphy_send_mesg_to_adapter @ 0x200b18)
     if (s.identStep > 0u) s.identStep--;
@@ -869,12 +908,10 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
     else if (s.curveStep > 0u) s.curveStep--;
 
     s.lastCmdHandled = cmd;
-    if (doSend) {
-        out.sendTx = true;
-        // SC8547D + OPPO 67W (model=0x24) wire-verified: even when SC8547D RX is shifted
-        // right by 1 bit (e.g. 0x4c/0x41), the adapter samples our TX unshifted (moveHead=false).
-        encodeVoocTx(s.replyHead, payload7, false, &out.reg2c, &out.reg2d);
-    }
+    out.sendTx = true;
+    // SC8547D + OPPO 67W (model=0x24) wire-verified: even when SC8547D RX is shifted
+    // right by 1 bit (e.g. 0x4c/0x41), the adapter samples our TX unshifted (moveHead=false).
+    encodeVoocTx(s.replyHead, payload7, false, &out.reg2c, &out.reg2d);
     return out;
 }
 

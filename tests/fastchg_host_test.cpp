@@ -263,7 +263,7 @@ static void testSuperVoocCodecAndIdent(void) {
     o = svoocFsmOnRx(fsm, mkSvooc(0x03u), 0, 8150, 4000, 4000, 0, true);
     assert(o.reg2c == 0x02u && o.reg2d == 35u && fsm.adjustState == 2u);
     // TX_FAIL on cmd 0x03 re-arms 0x7f with 5 retries and increments adjustFailCnt
-    assert(svoocFsmOnTxFail(fsm));
+    assert(svoocFsmOnTxFail(fsm, 0x0au) == kTxFailLevelAgain);
     assert(fsm.currChangeReq == 5u && fsm.adjustFailCnt == 1u && fsm.adjustState == 0u);
     o = svoocFsmOnRx(fsm, mkSvooc(0x01u), 0, 8150, 4000, 4000, 0, true);
     assert(o.reg2d == 0x7fu);
@@ -294,6 +294,17 @@ static void testSuperVoocCodecAndIdent(void) {
         for (int t = 0; t < 3; ++t) (void)svoocFsmPollCurrWatchdog(fsm, 3500u, &stuck);
     }
     assert(stuck);
+
+    // Far less than wanted for half a minute: noted once, the level is not told again.
+    svoocFsmInit(fsm, 61u);
+    fsm.sentCurrLevel = 61u;
+    uint32_t noted = 0u;
+    for (int t = 0; t < 400; ++t) {
+        if (svoocFsmLowCurrent(fsm, 1530u)) noted++;
+        assert(!svoocFsmPollCurrWatchdog(fsm, 1530u, &stuck) && !stuck);
+    }
+    assert(noted == 1u && fsm.currChangeReq == 0u);
+    assert(!svoocFsmLowCurrent(fsm, 5800u) && fsm.lowTicks == 0u);
 }
 
 static void testDualCpAndSafety(void) {
@@ -615,6 +626,50 @@ static void testBusUser(void) {
     assert(busTake(who, kBusSession));
 }
 
+static void testSvoocDamagedFrames(void) {
+    const auto running = [](SvoocFsm &f) {
+        svoocFsmInit(f, 61u);
+        f.firstFrameOk = f.idOk = f.fastchgAllow = f.fastchgAllowedTx = f.modelDone = f.volAsked = f.pumpsOn = true;
+        f.lastCmdHandled = 0x01u;
+    };
+    const auto rx = [](SvoocFsm &f, uint8_t b) { return svoocFsmOnRx(f, b, 0u, 8400u, 3970u, 3970, 4000u, true); };
+    // One damaged frame between good ones is not answered and does no harm, two in a row end the session.
+    for (const uint8_t bad : { 0x80u, 0x9cu, 0x9eu, 0xe2u, 0x02u }) {
+        SvoocFsm f;
+        running(f);
+        for (int i = 0; i < 20; ++i) {
+            const SvoocStepOut o = rx(f, bad);
+            assert(o.garbled && !o.sendTx && !o.writePredataSame && !o.abortSession);
+            assert(rx(f, 0x82u).sendTx);
+        }
+        assert(!rx(f, bad).abortSession);
+        assert(rx(f, bad).abortSession);
+    }
+    // Not between two questions for the voltage, or the pumps off, or a level change on its way: at once.
+    SvoocFsm f;
+    running(f);
+    f.lastCmdHandled = 0x03u;
+    assert(rx(f, 0x80u).abortSession);
+    running(f);
+    f.pumpsOn = false;
+    assert(rx(f, 0x80u).abortSession);
+    running(f);
+    f.adjustState = 1u;
+    assert(rx(f, 0x80u).abortSession);
+    // Lost answers: counted; before the curve is told the handshake starts again; a lost first level, too.
+    running(f);
+    for (int i = 0; i < 50; ++i) assert(svoocFsmOnTxFail(f, 0x0fu) == kTxFailCounted && svoocFsmOnTxFail(f, 0x08u) == kTxFailCounted);
+    f.modelDone = false;
+    assert(svoocFsmOnTxFail(f, 0x0fu) == kTxFailRestart && svoocFsmOnTxFail(f, 0x08u) == kTxFailCounted);
+    f.volAsked = false;
+    assert(svoocFsmOnTxFail(f, 0x08u) == kTxFailRestart && svoocFsmOnTxFail(f, 0x0au) == kTxFailCounted);
+    running(f);
+    f.volAsked = false;
+    assert(!rx(f, 0x86u).abortSession);                        // cmd 0x03
+    assert(svoocFsmOnTxFail(f, 0x0au) == kTxFailCounted && f.levelLost);
+    assert(rx(f, 0x82u).abortSession);
+}
+
 // Adapters of other makers: "pps_charge_third_strategy" (live.dts:38750-38815).
 static void testThirdPartyCurves(void) {
     SvoocCurveState c;
@@ -738,6 +793,7 @@ int main(void) {
     testDirectOver();
     testBusUser();
     testSoccpFramingAndPdo();
+    testSvoocDamagedFrames();
     testWas4783AndSc8547();
     testSuperVoocCodecAndIdent();
     testDualCpAndSafety();
