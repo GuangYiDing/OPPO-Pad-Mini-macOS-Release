@@ -648,6 +648,11 @@ constexpr GpuOpp kAlorGpuOpps[] = {
     {1225, 448, 18671875, 0x88295ffdu },
 };
 
+// The owner's limits (s6 tune gpu.max, gpu.min): no step above gCapMhz (0 = none), gMinMhz while there is work. There is no step above the stock
+// table's end: the rail has no more voltage (cmd-db: gfx.lvl ends at 448), and the chip divides a faster clock (measured: 1226 MHz gives half
+// the speed, 1240 MHz a 64th).
+volatile uint32_t gCapMhz = 0u, gMinMhz = 0u;
+
 struct GmuOpp { uint32_t mhz, level; };
 constexpr GmuOpp kAlorGmuOpps[] = {
     {475,  56},
@@ -1737,6 +1742,9 @@ static bool gpuIsUiActive(uint64_t nowAbs) {
     return false;
 }
 
+extern "C" int opd2515_power_saver_on(void);   // Opd2515ThermalPower.cpp
+static volatile uint32_t gGpuMemPref = 0u;   // s6 tune gpu.mem
+
 static uint32_t gpuDefaultBwIdxForOpp(uint32_t opp) {
     uint32_t bwIdx = 0u;
     if (opp < gNumGpu) {
@@ -1745,7 +1753,7 @@ static uint32_t gpuDefaultBwIdxForOpp(uint32_t opp) {
             if (gBwKbps[i] > gGpuKbps[opp]) { bwIdx = i; break; }
         }
     }
-    return bwIdx;
+    return opd2515_power::gpuBwPreferred(bwIdx, gGpuMemPref, opd2515_power_saver_on() != 0);
 }
 
 __attribute__((noinline))
@@ -1932,10 +1940,15 @@ void gpuDcvsTick() {
         preBusyPct, bwMbps, waitPct, curAb, uiActive, false, bwDcvsOn, bwFloor,
         bwGxCapOpp, bwIdx, bwAbMbps);
 
+    if (const uint32_t cap = gCapMhz; cap != 0u) {
+        const uint32_t o = opd2515_power::gpuOppAtMost(gGpuMhz, gNumGpu, cap);
+        if (bwGxCapOpp == 0u || o < bwGxCapOpp) bwGxCapOpp = o;
+    }
+
     const uint32_t utilPct = uiActive ? 50u : __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE);
     const uint32_t nextOpp = opd2515_power::gpuDcvsStep(
         gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press,
-        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, bwGxCapOpp);
+        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, bwGxCapOpp, gMinMhz);
     __atomic_store_n(&gGpuBusyPct, gDcvs.lastBusyPct, __ATOMIC_RELEASE);
 
     const bool wantMinBw = (nextOpp == prevOpp) &&
@@ -4713,6 +4726,10 @@ void opd2515_gpu_agx_stat(void *line) {
     __atomic_store_n(&gStatLine, p, __ATOMIC_RELEASE);
     statPublish();
 }
+
+void opd2515_gpu_tune_max(uint32_t mhz) { gCapMhz = mhz; }
+void opd2515_gpu_tune_min(uint32_t mhz) { gMinMhz = mhz; }
+void opd2515_gpu_tune_mem(uint32_t preference) { gGpuMemPref = preference; }
 
 void opd2515_gpu_set_dcvs(int on) {
     __atomic_store_n(&gGpuDcvsWant, on ? 1u : 0u, __ATOMIC_RELEASE);

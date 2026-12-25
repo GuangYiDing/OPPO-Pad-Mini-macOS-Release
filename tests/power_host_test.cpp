@@ -902,6 +902,18 @@ static void testWave3BGen8BwDcvs() {
     assert((voteW & 0x1ffu) == 0x10au); // bwIdx=10 + AB_VALID=1
     assert((voteW >> 16) == 0xda56u);   // (63700 * 65536000) / (4 * 18671875) = 55894 = 0xda56
 
+    // The owner's memory preference: no vote stays no vote, never more than stock, never none where there was one.
+    for (uint32_t i = 0u; i < 11u; ++i) {
+        const uint32_t less = gpuBwPreferred(i, kGpuMemLess, false);
+        assert(less <= i && (i == 0u) == (less == 0u) && i - less <= 2u);
+        assert(gpuBwPreferred(i, kGpuMemFollow, false) == i && gpuBwPreferred(i, kGpuMemFollow, true) == less);
+        assert(gpuBwPreferred(i, kGpuMemStock, true) == i && gpuBwPreferred(i, kGpuMemLess, true) == less);
+    }
+    assert(gpuBwPreferred(9u, kGpuMemLess, false) == 7u);
+    // The largest clock never rounds up and never means "off" (step 0).
+    static constexpr uint32_t kMhz[5] = { 0u, 160u, 403u, 826u, 1225u };
+    assert(gpuOppAtMost(kMhz, 5u, 1225u) == 4u && gpuOppAtMost(kMhz, 5u, 1224u) == 3u && gpuOppAtMost(kMhz, 5u, 160u) == 1u && gpuOppAtMost(kMhz, 5u, 1u) == 1u);
+
     // 2. Disabled mode is strict pass-through (zero behavioral change)
     GpuBwDcvsState st = {};
     st.init();
@@ -1155,6 +1167,44 @@ static void testTunes() {
     assert(load == 0u);
 }
 
+static void testGpuLeastClock() {
+    // gpu.min under every limit, called as gpuDcvsTick() does: the temperature is read in every sixth tick and is "invalid" in the five between.
+    static constexpr uint32_t kMhz[] = { 0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225 };
+    static constexpr uint32_t kTop = 17u;
+    const ThermalPolicyParams &pol = thermalPolicyParams(kThermalProfileBalanced);
+    struct Run { GpuDcvsState st; uint32_t highest; };
+    const auto run = [&pol](GpuDcvsState st, uint32_t least, int32_t deciC, uint8_t pressure, const uint32_t *caps, uint32_t capOpp, uint64_t busyNs, uint32_t ticks) {
+        Run r = { st, 0u };
+        for (uint32_t i = 0u; i < ticks; ++i) {
+            const bool read = i % 6u == 5u;
+            const uint32_t o = gpuDcvsStep(kMhz, r.st, busyNs, 16000000ULL, busyNs != 0ULL, false, read ? deciC : kTsensInvalidDeciC, read, pressure,
+                                           i * 16ULL, 80u, pol.gpuPassiveDeciC, pol.gpuCoolDeciC, caps, capOpp, least);
+            if (o > r.highest) r.highest = o;
+        }
+        return r;
+    };
+    GpuDcvsState cool = {};
+    cool.init(1u);
+    constexpr uint64_t kLittle = 1600000ULL, kFull = 16000000ULL;   // 10 % busy: without gpu.min the lowest step
+    assert(run(cool, 0u, 500, 0u, pol.gpuShellCapMhz, kTop, kLittle, 60u).st.curOpp == 1u);
+    assert(run(cool, 646u, 500, 0u, pol.gpuShellCapMhz, kTop, kLittle, 60u).st.curOpp == 6u);
+    assert(run(cool, 1225u, 500, 0u, pol.gpuShellCapMhz, kTop, kLittle, 60u).st.curOpp == kTop);
+    for (uint32_t cap = 1u; cap <= kTop; ++cap) {   // between "cool" and "too hot" the heat limit stays where it is
+        GpuDcvsState warm = cool;
+        warm.thermalCapOpp = cap;
+        for (const uint64_t busy : { kLittle, kFull }) assert(run(warm, 1225u, 830, 0u, pol.gpuShellCapMhz, kTop, busy, 600u).highest == cap);
+        assert(run(cool, 1225u, 500, 0u, pol.gpuShellCapMhz, cap, kFull, 600u).highest == cap);   // gpu.max or the memory rule
+    }
+    for (const int32_t hot : { 900, 1000, 1160 }) {   // too hot: down to the lowest step and there it stays
+        const GpuDcvsState down = run(cool, 1225u, hot, 0u, pol.gpuShellCapMhz, kTop, kFull, 600u).st;
+        assert(down.curOpp == 1u && run(down, 1225u, hot, 0u, pol.gpuShellCapMhz, kTop, kFull, 600u).highest == 1u);
+    }
+    assert(run(cool, 1225u, 500, 0u, kSaverGpuMhz, kTop, kFull, 600u).highest == 10u);                // the saver's 826 MHz
+    assert(run(cool, 1225u, 500, 3u, kBlindGpuMhz, kTop, kFull, 600u).highest == 1u);                 // no temperature at all
+    assert(run(cool, 1225u, 500, 2u, pol.gpuShellCapMhz, kTop, kLittle, 60u).st.curOpp == 1u);        // warm case: no smallest clock
+    assert(run(cool, 1225u, 500, 0u, pol.gpuShellCapMhz, kTop, 0ULL, 60u).st.curOpp == 1u);           // nothing to do
+}
+
 #include "../board/opd2515/package/Opd2515Rproc.h"
 
 // Exercise the driver's workloop methods with only transport, timer and
@@ -1281,6 +1331,7 @@ int main() {
     testPowerModes();
     testConsoleWords();
     testTunes();
+    testGpuLeastClock();
     testBatteryAndFbPerf();
     testThermalProtectionAndShellGears();
     testCpuGovernorAndBoost();

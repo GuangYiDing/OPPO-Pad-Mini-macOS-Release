@@ -978,7 +978,7 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint8_t pressure, uint64_t nowMs, uint32_t targetUtilPct = 50u,
                             int32_t gpuPassiveDeciC = 1050, int32_t gpuCoolDeciC = 1000,
                             const uint32_t *pressureCapMhz = nullptr,
-                            uint32_t externalCapOpp = 0u) {
+                            uint32_t externalCapOpp = 0u, uint32_t leastMhz = 0u) {
     if (spanNs == 0u || st.maxOpp < 1u) return st.curOpp;
     if (busyNs > spanNs) busyNs = spanNs;
     const uint64_t spanMs = (spanNs + 500000ULL) / 1000000ULL;
@@ -1025,6 +1025,11 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
     // UI Floor Boost during touch/fast-swap (yields at pressure >= 2)
     if (uiActive && pressure < 2u && want < st.uiFloorOpp) {
         want = st.uiFloorOpp;
+    }
+    // The owner's smallest clock (s6 tune gpu.min), while there is work and the case is cool. Every limit below still lowers it.
+    if (leastMhz != 0u && pressure == 0u && st.idleMs < 200ULL) {
+        const uint32_t least = gpuOppForMhz(oppMhz, st.maxOpp, leastMhz);
+        if (want < least) want = least;
     }
 
     // GPU thermal cap (every ~100 ms): smooth 1-OPP step-down at gpuPassiveDeciC, 115 C floor, <gpuCoolDeciC +1/s
@@ -1722,6 +1727,23 @@ inline uint32_t adrenoGbifCurAbMbps(uint64_t ramBeats, uint64_t spanNs) {
         ab -= (ab % 50ULL);
     }
     return (ab > 0xffffffffULL) ? 0xffffffffu : static_cast<uint32_t>(ab);
+}
+
+// Which memory step goes with a GPU step: what the device tree says, or up to two steps less. gpuBwDcvsStep still raises it when the measured
+// traffic asks for more. Measured 2026-12-24 at 1225 MHz, there and back: a load that only computes takes 0.5-0.9 W less of 9.7-10.2 and
+// loses 1 % speed; copying memory stays the same.
+enum : uint32_t { kGpuMemFollow = 0u, kGpuMemLess = 1u, kGpuMemStock = 2u };   // follow: less in the saver mode
+inline uint32_t gpuBwPreferred(uint32_t stockIdx, uint32_t preference, bool saverMode) {
+    const bool less = preference == kGpuMemLess || (preference == kGpuMemFollow && saverMode);
+    if (!less || stockIdx <= 1u) return stockIdx;   // no vote stays no vote
+    return stockIdx > 3u ? stockIdx - 2u : stockIdx - 1u;
+}
+
+// The owner's largest GPU clock as a step of the table (step 0 is off).
+inline uint32_t gpuOppAtMost(const uint32_t *mhz, uint32_t count, uint32_t cap) {
+    uint32_t o = count - 1u;
+    while (o > 1u && mhz[o] > cap) --o;
+    return o;
 }
 
 struct GpuBwDcvsState {

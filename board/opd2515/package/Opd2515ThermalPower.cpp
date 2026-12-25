@@ -2373,6 +2373,7 @@ static void powerModeApply(void) {
 }
 
 extern "C" uint32_t opd2515_power_mode_get(void) { return gPowerMode; }
+extern "C" int opd2515_power_saver_on(void) { return gPowerMode == kPowerSaver ? 1 : 0; }
 
 extern "C" int opd2515_power_mode_set(uint32_t mode) {
     if (mode > kPowerNone) return -1;
@@ -2381,6 +2382,9 @@ extern "C" int opd2515_power_mode_set(uint32_t mode) {
     return 0;
 }
 
+extern "C" void opd2515_gpu_tune_max(uint32_t mhz);   // Opd2515GpuProbe.cpp
+extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
+extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
 static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
 static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
 static void tuneMode(uint32_t) { powerModeApply(); }
@@ -2401,6 +2405,9 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.bg",     1u,    3322u,  &gTuneBgMhz,   tuneBg },        // MHz for pure background work, 1 = no limit
     { "cpu.busymid", 1u,   1u,     &gTuneBusyMid, tuneMode },      // busy ordinary threads stay on the middle cores
     { "cpu.dark",   1u,    1u,     &gTuneDark,    nullptr },       // 1 = Android's screen-off clocks for work that goes on in the dark
+    { "gpu.max",    160u,  1225u,  nullptr,       opd2515_gpu_tune_max },   // MHz
+    { "gpu.min",    160u,  1225u,  nullptr,       opd2515_gpu_tune_min },   // MHz while the GPU works
+    { "gpu.mem",    1u,    2u,     nullptr,       opd2515_gpu_tune_mem },   // memory clock with the GPU: 1 less, 2 stock also in the saver mode
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
 };
 static bool tuneCmd(const char *p) {
