@@ -30,6 +30,7 @@
 #include "Opd2515DisplayProto.h"
 #include "Opd2515DispIdle.h"
 #include "Opd2515IdleDisplay.h"
+#include "Opd2515DispGate.h"
 #include "Opd2515Backlight.h"
 #include "Opd2515Colour.h"
 #include "Opd2515Dp.h"
@@ -39,6 +40,8 @@ extern "C" void opd2515_backlight_publish(int pct);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
+extern "C" int opd2515_dispcold_save(void);      // Opd2515DispCold.cpp
+extern "C" int opd2515_dispcold_restore(void);
 
 extern "C" {
 boolean_t ml_set_interrupts_enabled(boolean_t enable);
@@ -64,7 +67,13 @@ bool     opd2515_dpu_vblank_teardown(void);
 uint64_t opd2515_dpu_vblank_last_abs(void);
 void     opd2515_dpu_probe_init(void);
 void     dpoPrintStatus(void);
+int      opd2515_dpu_power_save(void);
+int      opd2515_dpu_power_back(void);
+uint32_t opd2515_dpu_rest_state(void);
 }
+
+static int powerBackLocked(uint32_t *bankWords);   // both further down
+static bool externalIdle(void);
 
 namespace {
 
@@ -94,6 +103,7 @@ constexpr uint32_t kIntf1Frame   = 0x18f0acu;
 constexpr uint32_t kDisplaySid   = 0x800u;
 constexpr uint32_t kFsrFault     = 0x1feu | (1u << 30) | (1u << 31);
 constexpr uint32_t kSctlrOn      = (1u << 12) | (1u << 5) | (1u << 2) | (1u << 1) | (1u << 0); // ASIDPNE|CFRE|AFE|TRE|M
+constexpr uint32_t kSctlrCheck   = kSctlrOn & ~(1u << 12);   // read back after a sleep
 constexpr uint32_t kTcr32Bit     = (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8) | 32u;     // EPD1, IS WB, 4KB, T0SZ=32
 constexpr uint32_t kTcrLpae      = (1u << 31) | (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8);
 constexpr uint32_t kTcr2_40Bit   = 2u | (7u << 15);
@@ -221,6 +231,11 @@ struct DirectState {
     uint32_t lastStride = 0;
 };
 static DirectState gDir;
+static volatile uint32_t gFlipHold = 0u;   // pictures are only remembered
+static opd2515_dispgate::Gate gMdss = {};  // shut while the display's power domains are off
+struct MdssUse : opd2515_dispgate::Use {
+    MdssUse() : Use(gMdss) {}
+};
 
 static inline uint64_t *ptPage(uint32_t idx) {
     return reinterpret_cast<uint64_t *>(gDir.tablesVa + static_cast<size_t>(idx) * 4096u);
@@ -331,10 +346,12 @@ static bool colourWrite(uint32_t kelvin) {
 }
 
 uint32_t vblankRdMdss(void *, uint32_t off) {
-    return gDir.mdss ? mmioRd32(gDir.mdss, off) : 0u;
+    const MdssUse use;
+    return gDir.mdss && use.ok ? mmioRd32(gDir.mdss, off) : 0u;
 }
 void vblankWrMdss(void *, uint32_t off, uint32_t val) {
-    if (gDir.mdss) mmioWr32(gDir.mdss, off, val);
+    const MdssUse use;   // macOS arms and disarms when it likes; vblankResume sets the mask once the panel is awake
+    if (gDir.mdss && use.ok) mmioWr32(gDir.mdss, off, val);
 }
 void vblankMaskGic(void *, bool masked) {
     (void)armcpu_spi_mask(opd2515_disp::kMdssGicIntId, masked);
@@ -409,9 +426,10 @@ void initDpuHwVblankLocked() {
 
 __attribute__((noinline))
 void printVblankStatus() {
-    volatile uint8_t *mdss = gDir.mdss;
+    const MdssUse use;
+    volatile uint8_t *mdss = use.ok ? gDir.mdss : nullptr;
     IOMemoryMap *tmpMdss = nullptr;
-    if (!mdss) tmpMdss = mapMmio(kMdssPhys, kMdssSize, &mdss);
+    if (!mdss && use.ok) tmpMdss = mapMmio(kMdssPhys, kMdssSize, &mdss);
     const uint32_t hwIntr = mdss ? mmioRd32(mdss, opd2515_disp::kMdssHwIntrStatusOff) : 0u;
     const uint32_t tearEn = mdss ? mmioRd32(mdss, opd2515_disp::kIntf1TearIntrEnOff) : 0u;
     const uint32_t tearSt = mdss ? mmioRd32(mdss, opd2515_disp::kIntf1TearIntrStatOff) : 0u;
@@ -852,6 +870,8 @@ bool runDsiFpsSwitch(uint32_t hz, bool measureIntf, bool policy = false) {
     if (gDsiLock) IOLockUnlock(gDsiLock);
 
     if (ok && measureIntf) {
+        const MdssUse use;
+        if (!use.ok) return ok;
         volatile uint8_t *mdss = gDir.mdss;
         IOMemoryMap *tmpMdss = nullptr;
         if (!mdss) tmpMdss = mapMmio(kMdssPhys, kMdssSize, &mdss);
@@ -875,6 +895,10 @@ bool runDsiFpsSwitch(uint32_t hz, bool measureIntf, bool policy = false) {
 
 void runDsiUlpsTest() {
     if (gDsiLock) IOLockLock(gDsiLock);
+    if (opd2515_dispgate::isClosed(gMdss)) {
+        if (gDsiLock) IOLockUnlock(gDsiLock);
+        return;
+    }
     volatile uint8_t *dsi = nullptr;
     IOMemoryMap *dsiMap = mapMmio(kDsi0Phys, kDsi0Size, &dsi);
     if (dsiMap) {
@@ -966,6 +990,16 @@ void recordDcs(bool sent, uint32_t bit, const char *stage) {
 
 bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
     if (gDsiLock) IOLockLock(gDsiLock);
+    // The platform sleep may have taken the display's power between the caller's decision and this lock.
+    if (opd2515_dispgate::isClosed(gMdss)) {
+        uint32_t bank = 0u;
+        const bool back = !sleepIn && powerBackLocked(&bank) >= 0;
+        if (!back) {
+            if (!sleepIn) gPanelResult.lastFailure = "noPower";
+            if (gDsiLock) IOLockUnlock(gDsiLock);
+            return sleepIn;   // it rests already
+        }
+    }
     // Preserve a failed entry across its recovery wake. Retire old diagnostics
     // only after a full five-lane sleep and a clean wake without retries.
     bool cleanCycle = !sleepIn && gPanelResult.valid && gPanelResult.sleepIn &&
@@ -1053,6 +1087,11 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
 __attribute__((noinline))
 void runProbeMask(uint32_t mask) {
     if (mask & kMaskAll) {
+        const MdssUse use;
+        if (!use.ok) {
+            mask &= ~kMaskAll;
+            sm8845_usbcon_printf("\r\n[dpu] the display has no power\r\n");
+        }
         sm8845_usbcon_printf("\r\n[dpu] === Read-Only DPU/DSI/SMMU Survey (mask=0x%x, ZERO writes) ===\r\n", mask);
         if (mask & (kMaskPipes | kMaskIntf)) {
             volatile uint8_t *mdss = nullptr;
@@ -1182,7 +1221,8 @@ int opd2515DpuUsbconCmd(const char *line) {
     if (strcmp(arg, "dcs_read") == 0) { launchWorker(kMaskDcsRead); return 1; }
     if (strcmp(arg, "direct") == 0) {
         uint32_t fsr = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
-        uint32_t fl  = gDir.mdss ? mmioRd32(gDir.mdss, kCtl0FlushOff) : 0u;
+        const MdssUse use;
+        uint32_t fl  = gDir.mdss && use.ok ? mmioRd32(gDir.mdss, kCtl0FlushOff) : 0u;
         sm8845_usbcon_printf(
             "\r\n[dpu] direct: live=%u state=0x%08x bank=CB%u flips=%u faults=%u lastIova=0x%08x stride=%u CTL_FLUSH=0x%08x CB_FSR=0x%08x\r\n",
             gDir.live ? 1u : 0u, native_ufs_dpu_state, gDir.bank,
@@ -1541,7 +1581,14 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
 }
 
 bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
+    const MdssUse use;
     if (!gDir.live) return false;
+    if (!use.ok || __atomic_load_n(&gFlipHold, __ATOMIC_ACQUIRE)) {   // the display is off: the picture is remembered and shown when it is back
+        gDir.lastIova = iova;
+        gDir.lastStride = (stride >= kPanelStride && stride <= 16384u) ? (stride & 0xffffu) : kPanelStride;
+        gDir.flipCount++;
+        return true;
+    }
     uint32_t fsr = mmioRd32(gDir.smmu, gDir.cbOff + 0x58u);
     if (fsr & kFsrFault) {
         gDir.faultCount++;
@@ -1566,7 +1613,8 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
 }
 
 bool opd2515_dpu_flushed(void) {
-    if (!gDir.live || !gDir.mdss) return true;
+    const MdssUse use;
+    if (!gDir.live || !gDir.mdss || !use.ok) return true;
     // While panel is in DSI ULPS during the initial 3 s lock-transition grace window,
     // DPU scanout is halted (no TE to clear CTL_FLUSH), so retire immediately to let
     // SACSwitchToLoginWindow() + OPDUnlockPlugin render the lock UI before wake.
@@ -1584,9 +1632,11 @@ void opd2515_dpu_direct_undo(void) {
     if (!gDir.live) return;
     gDir.live = false;
     __atomic_store_n(&native_ufs_dpu_state, 0u, __ATOMIC_RELEASE);
-    arefEnd(); // first: the flush below is only taken over with the next transfer, and the wait for it ends after 30 ms
-    if (gDir.mdss) pipesToPanel(true);
-    if (gDir.smmu && gDir.cbOff) restoreBank();
+    // Also called just before every restart: a store to a display without power would keep it from happening.
+    const MdssUse use;
+    if (use.ok) arefEnd(); // first: the flush below is only taken over with the next transfer, and the wait for it ends after 30 ms
+    if (gDir.mdss && use.ok) pipesToPanel(true);
+    if (gDir.smmu && gDir.cbOff && use.ok) restoreBank();
 }
 
 int opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx) {
@@ -1614,7 +1664,8 @@ void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out) {
     if (pct > 100) pct = 100;
     out->blPct     = static_cast<uint8_t>(pct);
     out->blLevel   = static_cast<uint16_t>(__atomic_load_n(&gBlTarget, __ATOMIC_RELAXED));
-    out->intfFrame = gDir.mdss ? mmioRd32(gDir.mdss, kIntf1Frame) : 0u;
+    const MdssUse use;
+    out->intfFrame = gDir.mdss && use.ok ? mmioRd32(gDir.mdss, kIntf1Frame) : 0u;
     out->cb3Fsr    = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
     out->flips     = gDir.flipCount;
     out->faults    = gDir.faultCount;
@@ -1662,7 +1713,91 @@ bool opd2515_dpu_panel_transition(bool sleep, uint64_t epoch) {
 }
 
 void opd2515_dpu_set_panel_sleep(int sleep) {
+    if (!sleep && opd2515_dispgate::isClosed(gMdss)) (void)opd2515_dpu_power_back();   // the wake has not done it yet
     runDsiPanelSleep(sleep != 0, 0); // LPM stress test, outside the button state machine
+}
+
+// A sleep with the display's rail off: only while the panel sleeps and its lanes rest. 0 = the rail may go.
+int opd2515_dpu_power_save(void) {
+    // "Screen off" only asks the external screen's threads to stop, and a sleep from the menu follows at once.
+    for (uint32_t ms = 0u; !externalIdle(); ms += 10u) {
+        if (ms >= 2000u) return -5;
+        IOSleep(10);
+    }
+    if (gDsiLock) IOLockLock(gDsiLock);
+    int rc = opd2515_dispgate::isClosed(gMdss) ? -4 : -3;   // still off: the last rebuild failed
+    if (rc == -3 && gPanelAsleep && gUlpsActive && gDir.live) {
+        const uint32_t hold = __atomic_exchange_n(&gFlipHold, 1u, __ATOMIC_ACQ_REL);
+        opd2515_dispgate::close(gMdss);
+        for (uint32_t ms = 0u; ms < 100u && !opd2515_dispgate::isEmpty(gMdss); ++ms) IOSleep(1);   // a flip under way ends
+        IODelay(200);
+        rc = opd2515_dispgate::isEmpty(gMdss) ? opd2515_dispcold_save() : -6;
+        if (rc == -4) {   // half off and not to be brought back: nobody may touch it, the sleep keeps its rail, the wake tries again
+            if (gDsiLock) IOLockUnlock(gDsiLock);
+            return rc;
+        }
+        if (rc != 0) {
+            opd2515_dispgate::open(gMdss);
+            __atomic_store_n(&gFlipHold, hold, __ATOMIC_RELEASE);
+        }
+    }
+    if (gDsiLock) IOLockUnlock(gDsiLock);
+    return rc;
+}
+
+// The translation setup of the display's own bank. A sleep that switched it off would send the next picture's fetch to untranslated addresses,
+// which belong to the firmware: the tablet restarts at once. Returns the number of words that had to be written again.
+static uint32_t bankBack(void) {
+    if (!gDir.live || !gDir.smmu || !gDir.cbOff) return 0u;
+    const uint32_t want[6][2] = {{0x10u, kTcr2_40Bit}, {0x20u, static_cast<uint32_t>(gDir.tablesPa)},
+                                 {0x24u, static_cast<uint32_t>(gDir.tablesPa >> 32) | (kDispAsid << 16)},
+                                 {0x30u, gDir.va64 ? kTcr32Bit : kTcrLpae}, {0x38u, kMair0}, {0x3cu, 0u}};
+    uint32_t n = 0u;
+    for (uint32_t i = gDir.va64 ? 0u : 1u; i < 6u; ++i) {
+        const uint32_t known = i == 0u ? 0x38007u : ~0u;   // TCR2 reads back with bits of its own
+        if ((mmioRd32(gDir.smmu, gDir.cbOff + want[i][0]) & known) == (want[i][1] & known)) continue;
+        mmioWr32(gDir.smmu, gDir.cbOff + want[i][0], want[i][1]);
+        ++n;
+    }
+    cbTlbAll();
+    if ((mmioRd32(gDir.smmu, gDir.cbOff + 0x00u) & kSctlrCheck) != (kSctlrOn & kSctlrCheck)) {
+        mmioWr32(gDir.smmu, gDir.cbOff + 0x00u, kSctlrOn);
+        ++n;
+    }
+    return n;
+}
+
+// For the moment before the cores go off, one core and interrupts masked: bit 0 = the panel sleeps, its lanes rest and nothing is sent,
+// bit 1 = the display is stored and off.
+uint32_t opd2515_dpu_rest_state(void) {
+    const bool rests = gPanelAsleep && __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) != 0u && !opd2515_dpout_is_hw_on() && opd2515_dp_is_idle();
+    return (rests ? 1u : 0u) | (opd2515_dispgate::isClosed(gMdss) ? 2u : 0u);
+}
+
+// After it: everything back as before the sleep, with the lanes at rest; the panel's wake goes on from there as always. Under gDsiLock.
+static int powerBackLocked(uint32_t *bankWords) {
+    const uint32_t bank = bankBack();
+    *bankWords = bank;
+    int rc = opd2515_dispcold_restore();
+    for (uint32_t again = 0u; rc < 0 && again < 3u; ++again) {
+        IOSleep(20);
+        rc = opd2515_dispcold_restore();
+    }
+    if (rc >= 0) opd2515_dispgate::open(gMdss);
+    if (rc >= 0) {
+        __atomic_store_n(&gFlipHold, 0u, __ATOMIC_RELEASE);
+        if (gDir.live && gDir.lastIova) (void)opd2515_dpu_flip(gDir.lastIova, gDir.lastStride);   // the newest picture, not the stored one
+    }
+    return rc;
+}
+
+int opd2515_dpu_power_back(void) {
+    uint32_t bank = 0u;
+    if (gDsiLock) IOLockLock(gDsiLock);
+    const int rc = powerBackLocked(&bank);
+    if (gDsiLock) IOLockUnlock(gDsiLock);
+    if (rc != 0 || bank) sm8845_usbcon_printf("\r\n[dpu] display power back: rc=%d, translation words written again: %u\r\n", rc, bank);
+    return rc;
 }
 
 bool opd2515_dpu_set_fps(uint32_t hz) {
@@ -2312,6 +2447,16 @@ void opd2515_dpout_set_want(uint32_t wantMode) {
 
 int opd2515_dpout_is_hw_on(void) {
     return (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
+
+// Nothing uses the display hardware for an external screen: no stream, no link, nobody inside the code that ends one.
+static bool externalIdle(void) {
+    if (!opd2515_dp_rest() || opd2515_dpout_is_hw_on()) return false;
+    if (!gDpo.lock) return true;
+    IOLockLock(gDpo.lock);   // the end of a stream is announced before its last accesses
+    const bool idle = opd2515_dpout_is_hw_on() == 0;
+    IOLockUnlock(gDpo.lock);
+    return idle;
 }
 
 } // extern "C"
