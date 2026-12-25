@@ -194,6 +194,10 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "CS_BITMAP_CHECK",
                 "CS_BITMAP_SET",
             ],
+            "0049-opd2515-gear-picture-in-data.patch": [
+                "pexpert/pexpert/GearImage.h",
+                '__attribute__((section("__DATA,__data")))',
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")
