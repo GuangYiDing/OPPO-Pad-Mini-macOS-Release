@@ -5,7 +5,7 @@
 //   - `lpm stats`: strictly read-only ISV=1 dump of rpmh-stats-v4 (0x0c3f0000).
 //   - `lpm idle`:  prints PSCI OSI extended counters (cl5/ss3 denied, c4 fallback, cluster masks).
 //   - `lpm sleep`: shows current sleep-hint flag & DDR sleep floor status.
-//   - `lpm quiet [0|1]`: idle pollers on a shared 16 ms grid (default 0, boot argument opd-quiet=1).
+//   - `lpm quiet [0|1]`: idle pollers on a shared 16 ms grid (boot argument opd-quiet, 1 in KeyStoreProbe.cpp).
 #include "Opd2515Lpm.h"
 #include "Opd2515LpmProto.h"
 

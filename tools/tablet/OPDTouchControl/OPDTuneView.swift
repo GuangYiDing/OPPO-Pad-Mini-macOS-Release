@@ -41,7 +41,7 @@ final class OPDTuneStore: ObservableObject {
 
         var stock: Int {
             switch self {
-            case .memoryAuto: return 1
+            case .memoryAuto, .cpuAhead, .cpuDark: return 1
             default: return 0
             }
         }
@@ -221,8 +221,8 @@ struct OPDTuneSettingsView: View {
                 choice("升频积极度", .cpuRamp, zero: "默认", [110, 125, 160]) { $0 == 110 ? "省电" : $0 == 125 ? "平缓" : "激进" }
                 choice("后台任务最高频率", .cpuBackground, zero: "默认（1.8 GHz）", [1200, 2400, 1]) { $0 == 1 ? "不限制" : ghz($0) }
                 Toggle("重负载程序优先用大核", isOn: Binding(get: { tune[.cpuBusyMiddle] == 0 }, set: { tune.set(.cpuBusyMiddle, $0 ? 0 : 1) }))
-                Toggle("按平均温度控频（试验）", isOn: Binding(get: { tune[.cpuAhead] == 1 }, set: { tune.set(.cpuAhead, $0 ? 1 : 0) }))
-                Toggle("息屏后干活不降到最低（试验）", isOn: Binding(get: { tune[.cpuDark] == 1 }, set: { tune.set(.cpuDark, $0 ? 1 : 0) }))
+                Toggle("按平均温度控频", isOn: Binding(get: { tune[.cpuAhead] == 1 }, set: { tune.set(.cpuAhead, $0 ? 1 : 0) }))
+                Toggle("息屏后干活不降到最低", isOn: Binding(get: { tune[.cpuDark] == 1 }, set: { tune.set(.cpuDark, $0 ? 1 : 0) }))
                 note("关：息屏后最高 1.2 GHz。开：持续满载 0.3 秒后可到 2.0 / 2.5 GHz，和安卓息屏时一样；耗电还没有测过。")
                 note("在当前性能模式之上再加的限制，立即生效。")
             }

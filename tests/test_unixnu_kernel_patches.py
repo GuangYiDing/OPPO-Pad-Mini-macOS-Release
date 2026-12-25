@@ -199,7 +199,7 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 '__attribute__((section("__DATA,__data")))',
             ],
             "0060-opd2515-busy-threads-to-prime.patch": [
-                "unsigned int opd2515_amp_busy = 0;",
+                "unsigned int opd2515_amp_busy = 1;",
                 "thread->th_sched_bucket != TH_BUCKET_SHARE_DF || opd2515_amp_busy == 0",
                 "get_threadtask(thread) == kernel_task",
             ],
@@ -373,6 +373,10 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         cap_procs = set(osver_cap.split(","))
         for req in ("Skydive", "SkydiveHelper", "SkyComputerUseService", "CUALockScreenGuardian"):
             self.assertIn(req, cap_procs, f"osver-cap missing required process {req!r}")
+        words = builtin_val.split(" ")   # a missing blank between two of the strings would swallow a switch
+        for switch in ("platform-sleep=1", "opd-gpu-restart=1", "opd-dispidle=1", "opd-quiet=1"):
+            self.assertIn(switch, words, f"PE_builtin_boot_args missing {switch}")
+        self.assertNotIn("opd-dog", builtin_val, "patch 0048 reads opd-dog from the loader's line only: it belongs into board.toml")
         for forbidden in ("launchd", "WindowServer", "amfid", "watchdogd", "ChatGPT"):
             self.assertNotIn(forbidden, cap_procs, f"osver-cap must not cap {forbidden!r}")
         for tok in cap_procs:

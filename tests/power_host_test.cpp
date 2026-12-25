@@ -1063,7 +1063,7 @@ static void testGov12msTickTimingContracts() {
 
 static void testPowerModes() {
     // Until somebody chooses nothing is different: the default profile, and busy threads stay where patch 0033 puts them.
-    assert(kPowerAtStart == kPowerNone && !powerModeBusyToPrime(kPowerNone) && !powerModeBusyToPrime(kPowerSaver) && powerModeBusyToPrime(kPowerStock));
+    assert(kPowerAtStart == kPowerNone && powerModeBusyToPrime(kPowerNone) && !powerModeBusyToPrime(kPowerSaver) && powerModeBusyToPrime(kPowerStock));
     // A mode has its own profile; without one, also after one, the profile chosen by hand is in force.
     for (uint8_t own = kThermalProfileBalanced; own <= kThermalProfileLegacy; ++own) {
         assert(powerModeProfile(kPowerNone, own) == own && powerModeProfile(kPowerFree, own) == kThermalProfileFree);

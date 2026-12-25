@@ -3,7 +3,7 @@
 # Patch 0033 sends the default class to the middle cores (3.32 GHz): one busy script, compiler or gzip stays there although the prime cores
 # (3.80 GHz) are idle. Android's scheduler moves a task that has outgrown its core up; this does the same with the thread group's own preference.
 #
-# Off (0) by default: kern.opd2515_amp_busy=1, or a processor mode that wants it (Opd2515ThermalPower.cpp).
+# On (1) by default; the saver mode switches it off (Opd2515ThermalPower.cpp), and so does kern.opd2515_amp_busy=0.
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
@@ -30,7 +30,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 + * Threads of the default class run on the middle cores. A thread group that keeps a core busy there moves to the prime
 + * cores, as Android's scheduler does with a task that has outgrown its core, and moves back once it rests half the time.
 + */
-+unsigned int opd2515_amp_busy = 0;
++unsigned int opd2515_amp_busy = 1;
 +unsigned int opd2515_amp_busy_moves = 0;
 +#define OPD2515_AMP_BUSY_ENTER 2   /* interactivity score, 0..16: runs more than 2.7 times as long as it waits */
 +#define OPD2515_AMP_BUSY_LEAVE 8   /* waits as long as it runs */

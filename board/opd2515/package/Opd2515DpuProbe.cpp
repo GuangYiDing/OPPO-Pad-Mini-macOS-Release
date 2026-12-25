@@ -287,7 +287,7 @@ static volatile int32_t  gBlCurPct  = 55;
 static volatile uint32_t gFpsTarget = 120u;
 static volatile uint32_t gFpsCur    = 120u; // what the panel runs at
 static volatile uint32_t gFpsUser   = 120u; // what macOS or `dpu fps` selected
-// Still picture (Opd2515DispIdle.h), both default 0 = off.
+// Still picture (Opd2515DispIdle.h). Both 0 = off; opd-dispidle=1 sets them.
 static volatile uint32_t gIdleRateHz    = 0u; // panel rate without input or animation
 static volatile uint32_t gIdleRefreshHz = 0u; // transfers to the panel per second while nothing is flipped
 static volatile uint32_t gIdleLow       = 0u; // the policy wants the low rate
@@ -1870,7 +1870,7 @@ void opd2515_dpu_probe_init(void) {
         __atomic_store_n(&gFpsCur, bootHz, __ATOMIC_RELEASE);
         __atomic_store_n(&gFpsUser, bootHz, __ATOMIC_RELEASE);
     }
-    unsigned dispIdle = 0u;   // opd-dispidle=1: panel at 60 Hz and 10 transfers a second for a still picture
+    unsigned dispIdle = 0u;   // opd-dispidle=1, as in KeyStoreProbe.cpp: panel at 60 Hz and 10 transfers a second for a still picture
     if (PE_parse_boot_argn("opd-dispidle", &dispIdle, sizeof(dispIdle)) && dispIdle == 1u) {
         __atomic_store_n(&gIdleRateHz, 60u, __ATOMIC_RELEASE);
         __atomic_store_n(&gIdleRefreshHz, 10u, __ATOMIC_RELEASE);

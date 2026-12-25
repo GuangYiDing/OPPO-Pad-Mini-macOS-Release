@@ -817,7 +817,7 @@ constexpr uint32_t kSaverGpuMhz[4] = { 826u, 826u, 646u, 403u };              //
 inline uint8_t powerModeProfile(uint32_t mode, uint8_t own) {
     return mode == kPowerNone ? own : mode == kPowerFree ? kThermalProfileFree : kThermalProfileBalanced;
 }
-inline bool powerModeBusyToPrime(uint32_t mode) { return mode == kPowerStock || mode == kPowerFree; }   // XNU patch 0060
+inline bool powerModeBusyToPrime(uint32_t mode) { return mode != kPowerSaver; }   // XNU patch 0060
 
 // The stock kernel's cpufreq_bouncing with this tablet's parameters: a clock at or above the limit for 50 ms brings the ceiling down one step
 // every 50 ms, not below the limit; rest lets it rise again at the same pace. Time decides, not temperature. The stock scheduler lifts it while

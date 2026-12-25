@@ -586,7 +586,8 @@ static volatile uint32_t gPowerMode = kPowerAtStart;   // kern.opd2515.power_mod
 static volatile uint8_t gOwnProfile = kThermalProfileBalanced;   // the profile chosen by hand; "no mode" gives it back
 static CpuBounce gBounce[kScmiMaxDomains];
 // The owner's own values, `s6 tune <name> <value>`; 0 = what the mode says. The largest clocks are gUserCpuCapKhz.
-static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneDark, gTuneAhead, gTuneCaseC;
+static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneCaseC;
+static volatile uint32_t gTuneDark = 1u, gTuneAhead = 1u;   // these two are on by themselves, 0 = off
 static uint32_t gHoldLoadMs[kScmiMaxDomains];
 static ThermalPolicyParams gPolicyTuned;
 static volatile uint32_t gPolicyUse;
@@ -2423,11 +2424,11 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.wall",   kWallMinC, kWallMaxC, nullptr, tuneWall },     // C, the limiter in hardware (stock 95)
     { "cpu.off",    kDieOffMinC, kDieOffMaxC, nullptr, tuneOff },  // C, where the tablet switches itself off (120)
     { "case.more",  1u,    kCaseMoreMaxC, &gTuneCaseC, nullptr },  // C, how much hotter the case may get before it slows the tablet down
-    { "cpu.ahead",  1u,    1u,     &gTuneAhead,   nullptr },       // 1 = where the heat goes is judged from averages, not from two single readings
+    { "cpu.ahead",  1u,    1u,     &gTuneAhead,   nullptr },       // 1 (default) = where the heat goes is judged from averages, 0 = from two single readings
     { "cpu.ramp",   105u,  160u,   &gTuneRamp,    tuneRamp },      // percent of the measured need
     { "cpu.bg",     1u,    3322u,  &gTuneBgMhz,   tuneBg },        // MHz for pure background work, 1 = no limit
     { "cpu.busymid", 1u,   1u,     &gTuneBusyMid, tuneMode },      // busy ordinary threads stay on the middle cores
-    { "cpu.dark",   1u,    1u,     &gTuneDark,    nullptr },       // 1 = Android's screen-off clocks for work that goes on in the dark
+    { "cpu.dark",   1u,    1u,     &gTuneDark,    nullptr },       // 1 (default) = Android's screen-off clocks for work that goes on in the dark, 0 = 1.2 GHz for all
     { "gpu.max",    160u,  1225u,  nullptr,       opd2515_gpu_tune_max },   // MHz
     { "gpu.min",    160u,  1225u,  nullptr,       opd2515_gpu_tune_min },   // MHz while the GPU works
     { "gpu.temp",   60u,   98u,    &gTuneGpuC,    tunePolicy },    // C

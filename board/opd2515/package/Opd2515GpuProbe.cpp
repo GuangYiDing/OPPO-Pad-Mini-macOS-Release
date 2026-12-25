@@ -4082,7 +4082,7 @@ void gpuUnpark() {
 }
 
 // ---- A job that never ends ----
-// Only with the boot argument opd-gpu-restart=1, or after `gpu hang 1`. Without it the picture stands still until the next restart.
+// Only with the boot argument opd-gpu-restart=1, as KeyStoreProbe.cpp has it, or after `gpu hang 1`. Without it the picture stands still until the next restart.
 // The GPU is switched off and on as for a sleep, which also resets it. The job it stood in is given up, with the others of its program;
 // those of all other programs run again (Opd2515GpuJobs.h). Where that does not work, every job that was queued counts as done (a picture
 // or two may show garbage). The answer to GetStatus says "a restart came back".

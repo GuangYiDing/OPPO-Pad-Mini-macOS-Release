@@ -42,11 +42,11 @@ static const OpdKnob knobs[] = {
     { "cpu.temp",        0, 101, 0,  "s6 tune cpu.temp %ld" },
     { "cpu.off",         0, 125, 0,  "s6 tune cpu.off %ld" },        // where the tablet switches itself off, 0 = 120 C
     { "case.more",       0, 5, 0,    "s6 tune case.more %ld" },      // C the case may get hotter before it slows the tablet down
-    { "cpu.ahead",       0, 1, 0,    "s6 tune cpu.ahead %ld" },
+    { "cpu.ahead",       0, 1, 1,    "s6 tune cpu.ahead %ld" },
     { "cpu.ramp",        0, 160, 0,  "s6 tune cpu.ramp %ld" },
     { "cpu.bg",          0, 3322, 0, "s6 tune cpu.bg %ld" },
     { "cpu.busymid",     0, 1, 0,    "s6 tune cpu.busymid %ld" },
-    { "cpu.dark",        0, 1, 0,    "s6 tune cpu.dark %ld" },       // 1 = Android's screen-off clocks for work in the dark
+    { "cpu.dark",        0, 1, 1,    "s6 tune cpu.dark %ld" },       // 1 = Android's screen-off clocks for work in the dark
     { "memory.high",     0, 1, 0,    "s6 tune mem.high %ld" },
     { "memory.auto",     0, 1, 1,    "kern.opd2515.ddr_auto=%ld" },
 };

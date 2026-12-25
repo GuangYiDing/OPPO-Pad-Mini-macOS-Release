@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// OPPO Pad Mini (OPD2515): macOS platform sleep. Only with the boot argument platform-sleep=1, as board.toml has it.
+// OPPO Pad Mini (OPD2515): macOS platform sleep. Only with the boot argument platform-sleep=1, which is built in (KeyStoreProbe.cpp).
 //
 // XNU's own sleep path ends in ArmCpu's platform sleep (patches/xnu/0050): the secondary cores go off through PSCI, the boot core waits with
 // interrupts masked. This file gives it the board's side:
