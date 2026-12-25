@@ -21,7 +21,7 @@ The following upstream components and derived works are licensed under
   - Used in: `releases/efi/UniXNU.efi`, `board/opd2515/package/qcom/*`,
     `board/opd2515/package/qcom_iris/kernel/{VtHost.cpp,VtParavirt.cpp,VtWire.h}`,
     build/prelink pipeline, and board helpers.
-- **NativeMetal** ([UniXNU](https://github.com/UniXNU/NativeMetal), [A829 fork and per-file notices](https://github.com/Weverses/NativeMetal-A829/blob/9f2197324cabb64b8ae1f18028b92e6d210c0b8f/A829.md#source-and-licence))
+- **NativeMetal** ([UniXNU](https://github.com/UniXNU/NativeMetal), [A829 fork and per-file notices](https://github.com/Weverses/NativeMetal-A829/blob/ec0c8b730cad2b79f5f29fc88271d4528b8e250b/A829.md#source-and-licence))
   - `Copyright (c) 2026, UniXNU contributors. All rights reserved.`
   - Optional local build only. A829 additions carry MIT notices; see the source tree for individual licenses.
 - **DarwinBoot** (`https://github.com/UniXNU/DarwinBoot`)
