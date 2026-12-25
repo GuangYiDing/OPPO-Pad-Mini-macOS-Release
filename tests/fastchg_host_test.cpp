@@ -536,7 +536,81 @@ static void testUsbPdAndPpsPolicy(void) {
     assert(ppsHandoffAllows(hg, 4300u, 79u) && !hg.latched); // real discharge -> re-allows PPS
 }
 
+// oplus_chg_ufcs.c:4512-4570 with this tablet's device tree: over the limit eight times in a row, once a second, ends it.
+static void testDirectOver(void) {
+    assert(kPpsMaxIbatMa == 0x2c88);                   // live.dts "oplus,pps_ibat_over_third"
+
+    // An adapter that keeps 4 A although told 2.
+    DirectOver o = {};
+    unsigned n = 0u;
+    while (directOverStep(o, 4000u, 2000u, 7000, 9400, 250u) == kOverNone) assert(++n < 100u);
+    assert(n == 31u);                                  // the 32nd quarter of a second
+    // More than 5.3 A through one pump, three looks in a row: "oplus_spec,voocphy_cp_max_ibus" = 0x14b4.
+    uint8_t over = 0u;
+    for (int i = 0; i < 9; ++i) assert(!pumpOverloaded(over, i % 3 == 2 ? 5300u : 5301u, 3000u));
+    over = 0u;
+    assert(!pumpOverloaded(over, 2000u, 5301u) && !pumpOverloaded(over, 5301u, 2000u) && pumpOverloaded(over, 2000u, 5400u) && pumpOverloaded(over, 0u, 0u));
+    // The current comes down after a lower target: no reason to end.
+    o = {};
+    for (unsigned i = 0u; i < 400u; ++i) assert(directOverStep(o, i < 20u ? 4800u - i * 200u : 1100u, 1000u, 2000, 9400, 250u) == kOverNone);
+    // Battery current.
+    o = {};
+    for (n = 0u; n < 7u; ++n) assert(directOverStep(o, 4000u, 4000u, 9401, 9400, 1000u) == kOverNone);
+    assert(directOverStep(o, 4000u, 4000u, 9401, 9400, 1000u) == kOverBattery);
+    o = {};
+    for (n = 0u; n < 100u; ++n) assert(directOverStep(o, 4000u, 4000u, n % 8u == 7u ? 9400 : 9500, 9400, 1000u) == kOverNone);
+    // It empties while it should charge (UFCS_IBAT_LOW_MIN_SINGLE).
+    o = {};
+    for (n = 0u; n < 7u; ++n) assert(directOverStep(o, 1000u, 4000u, -3100, 9400, 5000u) == kOverNone);
+    assert(directOverStep(o, 1000u, 4000u, -3100, 9400, 5000u) == kOverBattery);
+}
+
+static void testBusUser(void) {
+    volatile uint32_t who = kBusFree;
+    assert(busTake(who, kBusSession) && !busTake(who, kBusConsole));
+    busGive(who);
+    assert(busTake(who, kBusConsole) && !busTake(who, kBusSession) && !busTake(who, kBusConsole));
+    busGive(who);
+    assert(busTake(who, kBusSession));
+}
+
+// The master pump's under-current protection: register bits of the stock driver's header (oplus_sc8547.h: 0x05 bit 7 = off, 0x08 bits 7..5 = start
+// time, 7 = 81.92 s), values of this device tree in the others.
+static void testUnderCurrent(void) {
+    assert(ucpReg05(kScDtIbusOcpMaster, false) == 0xafu && ucpReg05(0xafu, true) == kScDtIbusOcpMaster);
+    assert(ucpReg08(0xe5u, false) == 0x05u && ucpReg08(0x05u, true) == 0xe5u);
+    assert(!ucpDue(false, 600u) && ucpDue(false, 601u) && !ucpDue(true, 3000u));
+}
+
+// Register 0x06 bit 2 = the converter switches (oplus_sc8547.h:126, oplus_hal_sc8547d.c:3342). A read that fails leaves the buffer as it was.
+static void testPumpStopped(void) {
+    const uint8_t runs = 0x04u, stands = 0x00u;
+    PumpLook p = {};
+    assert(!pumpStopped(p, true, true, stands) && !pumpStopped(p, true, true, stands) && pumpStopped(p, true, true, stands));
+    // One look at a pump that has just paused, then the bus fails: the old answer must not count again.
+    p = {};
+    assert(!pumpStopped(p, true, true, stands));
+    for (int i = 0; i < 4; ++i) assert(!pumpStopped(p, true, false, stands));
+    assert(!pumpStopped(p, true, true, runs) && p.still == 0u && p.unread == 0u);
+    // Failed looks do not hide one that has stopped.
+    assert(!pumpStopped(p, true, true, stands) && !pumpStopped(p, true, false, stands) && !pumpStopped(p, true, true, stands) &&
+           !pumpStopped(p, true, false, stands) && pumpStopped(p, true, true, stands));
+    // It ran when it answered last and does not answer any more.
+    p = {};
+    assert(!pumpStopped(p, true, true, runs));
+    for (int i = 0; i < 4; ++i) assert(!pumpStopped(p, true, false, runs));
+    assert(pumpStopped(p, true, false, runs));
+    // Before it runs nothing is counted.
+    p = {};
+    for (int i = 0; i < 20; ++i) assert(!pumpStopped(p, false, (i & 1) != 0, stands));
+    assert(p.still == 0u && p.unread == 0u);
+}
+
 int main(void) {
+    testUnderCurrent();
+    testPumpStopped();
+    testDirectOver();
+    testBusUser();
     testSoccpFramingAndPdo();
     testWas4783AndSc8547();
     testSuperVoocCodecAndIdent();

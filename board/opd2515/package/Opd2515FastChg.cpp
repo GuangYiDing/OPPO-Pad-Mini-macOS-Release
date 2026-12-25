@@ -280,7 +280,10 @@ struct FastChgState {
     volatile uint32_t ppsOverrideActive = 0u;
     volatile uint32_t hwTouched = 0u;     // 1 if WAS4783 switched or CP armed/enabled
     volatile uint32_t sessionActive = 0u; // 1 while in SuperVOOC or PPS CP session
+    volatile uint32_t busUser = kBusFree;
+    DirectOver over = {};
     uint8_t plugCapWas = opd2515_plug::kCapFull;
+    bool ucpOn = false;
     uint8_t masterId = kScId8547D;
     uint8_t slaveId  = kScId8547D;
     bool masterCpOn = false;
@@ -317,6 +320,7 @@ struct FastChgState {
     uint8_t dumpBuf[64];
     uint8_t adcBuf[10];
     uint8_t statBuf[10];
+    bool statRead;                               // the last look at a pump has filled it
     uint32_t pdoBuf[kPpsMaxPdos];
     char traceBuf[kTraceCap];
     uint32_t traceLen = 0u;
@@ -586,6 +590,22 @@ void sc8547InitDevice(BbI2cBus &bus, bool isSlave) {
     }
 }
 
+// The master pump's under-current protection.
+__attribute__((noinline))
+void setUcp(BbI2cBus &bus, bool on) {
+    uint8_t r05 = 0u, r08 = 0u;
+    if (bus.readReg8(kI2cAddrSc8547, kScRegIbusOcp, &r05) == 0) {
+        (void)bus.writeReg8(kI2cAddrSc8547, kScRegIbusOcp, ucpReg05(r05, on));
+    }
+    if (bus.readReg8(kI2cAddrSc8547, kScRegSsTimeout, &r08) == 0) {
+        (void)bus.writeReg8(kI2cAddrSc8547, kScRegSsTimeout, ucpReg08(r08, on));
+    }
+    gFc.ucpOn = false;
+    if (!on || bus.readReg8(kI2cAddrSc8547, kScRegIbusOcp, &r05) != 0 || (r05 & 0x80u) != 0u) return;
+    gFc.ucpOn = true;
+    traceAppendLine("under-current protection on (05=%02x)", r05);
+}
+
 __attribute__((noinline))
 void sc8547SvoocHwSetting(BbI2cBus &bus, bool isSlave) {
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVacOvp, 0x01u);
@@ -599,16 +619,7 @@ void sc8547SvoocHwSetting(BbI2cBus &bus, bool isSlave) {
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegPmid2Out1, 0x70u);
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVoocCfg, 0xd1u);
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVoocMisc, 0x60u);
-    if (!isSlave) {
-        // sc8547d_cp_set_sstimeout_ucp_enable(0): disable UCP/SS_TIMEOUT during SVOOC ramp
-        uint8_t r05 = 0u, r08 = 0u;
-        if (bus.readReg8(kI2cAddrSc8547, kScRegIbusOcp, &r05) == 0) {
-            (void)bus.writeReg8(kI2cAddrSc8547, kScRegIbusOcp, static_cast<uint8_t>(r05 | 0x80u));
-        }
-        if (bus.readReg8(kI2cAddrSc8547, kScRegSsTimeout, &r08) == 0) {
-            (void)bus.writeReg8(kI2cAddrSc8547, kScRegSsTimeout, static_cast<uint8_t>(r08 & 0x1fu));
-        }
-    }
+    if (!isSlave) setUcp(bus, false);
 }
 
 __attribute__((noinline))
@@ -645,13 +656,7 @@ void sc8547PpsHwSetting(BbI2cBus &bus, bool isSlave) {
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegPmid2Out1, 0x70u);
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVoocCtrl, 0x00u); // VOOCPHY strictly OFF for PPS
     if (!isSlave) {
-        uint8_t r05 = 0u, r08 = 0u;
-        if (bus.readReg8(kI2cAddrSc8547, kScRegIbusOcp, &r05) == 0) {
-            (void)bus.writeReg8(kI2cAddrSc8547, kScRegIbusOcp, static_cast<uint8_t>(r05 | 0x80u));
-        }
-        if (bus.readReg8(kI2cAddrSc8547, kScRegSsTimeout, &r08) == 0) {
-            (void)bus.writeReg8(kI2cAddrSc8547, kScRegSsTimeout, static_cast<uint8_t>(r08 & 0x1fu));
-        }
+        setUcp(bus, false);
     }
 }
 
@@ -797,7 +802,8 @@ bool pumpStart(BbI2cBus &bus, uint8_t devId, bool isSlave) {
 __attribute__((noinline))
 uint32_t readCpStatusAndAdc(BbI2cBus &bus, Sc8547Adc &outAdc, bool readAdc) {
     uint32_t faults = 0u;
-    if (bus.readBlock(kI2cAddrSc8547, kScRegConvStat, gFc.statBuf, 10u) == 0) {
+    gFc.statRead = bus.readBlock(kI2cAddrSc8547, kScRegConvStat, gFc.statBuf, 10u) == 0;
+    if (gFc.statRead) {
         // Block read 0x06..0x0f also reads 0x07 (resets 1s WDT!)
         faults = decodeSc8547Faults(gFc.statBuf[0], gFc.statBuf[3], gFc.statBuf[7], gFc.statBuf[9]);
     }
@@ -812,6 +818,14 @@ uint32_t readCpStatusAndAdc(BbI2cBus &bus, Sc8547Adc &outAdc, bool readAdc) {
         }
     }
     return faults;
+}
+
+// Reading the pump's flags clears them: whoever has read one has to count it (the stock driver keeps them, too: cp_reg_track).
+__attribute__((noinline))
+bool masterFault(uint32_t mf) {
+    if (mf == 0u || !gFc.masterCpOn) return false;
+    traceAppendLine("MASTER FAULT=0x%x", mf);
+    return true;
 }
 
 // Limit for a warm case (100 mA): the stock table for its temperature, and this driver's own pressure levels.
@@ -895,6 +909,8 @@ void runSvoocSession(uint8_t initLevel) {
     uint64_t lastRxMs = nowMs();
     uint64_t lastSlowMs = lastRxMs;
     uint32_t txFailCnt = 0u;
+    PumpLook look = {};
+    uint8_t pumpOver = 0u, pumpCap = 61u;
     uint32_t shiftedLogCnt = 0u;
     uint32_t lastSig = 0xffffffffu;
     uint32_t repCnt = 0u;
@@ -907,6 +923,7 @@ void runSvoocSession(uint8_t initLevel) {
         uint8_t effTarget = (arm < sessionCap) ? static_cast<uint8_t>(arm) : sessionCap;
         if (thermalCap < effTarget) effTarget = thermalCap;
         if (gFc.plugCapWas < effTarget) effTarget = gFc.plugCapWas;
+        if (pumpCap < effTarget) effTarget = pumpCap;
         if (effTarget != lastEffTarget) {
             traceAppendLine("TARGET %u->%u (arm=%u curve=%u therm=%u)",
                             lastEffTarget, effTarget, arm, sessionCap, thermalCap);
@@ -975,12 +992,7 @@ void runSvoocSession(uint8_t initLevel) {
                         }
                     }
                     // Refresh status (resets 1s WDT) + ADC after TX window is satisfied
-                    const uint32_t mf = readCpStatusAndAdc(mb, gFc.masterAdc, gFc.fsm.fastchgAllowedTx);
-                    if (mf != 0u && gFc.masterCpOn) {
-                        traceAppendLine("MASTER FAULT=0x%x", mf);
-                        exitReason = "master-fault";
-                        break;
-                    }
+                    if (masterFault(readCpStatusAndAdc(mb, gFc.masterAdc, gFc.fsm.fastchgAllowedTx))) { exitReason = "master-fault"; break; }
                     if (step.abortSession) {
                         traceAppendLine("FSM abort rx=%02x c=%02x loc=%04x far=%04x",
                                         rx, step.cmdHandled, gFc.fsm.codeIdLocal, gFc.fsm.codeIdFar);
@@ -1014,8 +1026,9 @@ void runSvoocSession(uint8_t initLevel) {
                                             gFc.masterAdc.ibusMa, gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
                         }
                     }
-                } else {
-                    (void)readCpStatusAndAdc(mb, gFc.masterAdc, false);
+                } else if (masterFault(readCpStatusAndAdc(mb, gFc.masterAdc, false))) {   // the pump had something else to say
+                    exitReason = "master-fault";
+                    break;
                 }
             }
         }
@@ -1034,7 +1047,8 @@ void runSvoocSession(uint8_t initLevel) {
             const uint32_t dtMs = (tNow > lastSlowMs) ? static_cast<uint32_t>(tNow - lastSlowMs) : 400u;
             lastSlowMs = tNow;
             // Feed master WDT even between heartbeats
-            (void)readCpStatusAndAdc(mb, gFc.masterAdc, gFc.masterCpOn);
+            if (masterFault(readCpStatusAndAdc(mb, gFc.masterAdc, gFc.masterCpOn))) { exitReason = "master-fault"; break; }
+            if (pumpStopped(look, gFc.ucpOn && gFc.masterCpOn, gFc.statRead, gFc.statBuf[0])) { exitReason = "pump-stopped"; break; }
             Opd2515BatteryTelemetry &t = gFc.tel;
             opd2515_battery_get_telemetry(&t);
             // First of all: does anybody know how the battery is? The adapter goes on by itself, also when the gauge has fallen silent.
@@ -1046,6 +1060,12 @@ void runSvoocSession(uint8_t initLevel) {
             const bool tOk = batTemp(t, &effTemp);
             if (gFc.masterCpOn) traceBatTemp(t);
             const uint32_t refVbat = opd2515_watch::cellMv(t.watch, gFc.masterAdc.vbatMv);
+            const uint32_t ibNow = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
+            if (gFc.masterCpOn && ucpDue(gFc.ucpOn, ibNow)) setUcp(mb, true);
+            if (pumpCap > kPumpOverLevel && pumpOverloaded(pumpOver, gFc.masterAdc.ibusMa, gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u)) {
+                traceAppendLine("TOO MUCH THROUGH ONE PUMP: %u+%umA, 3 A from here on", gFc.masterAdc.ibusMa, gFc.slaveAdc.ibusMa);
+                pumpCap = kPumpOverLevel;
+            }
             const bool limPaused = (opd2515_battery_charging_paused() != 0u);
             if (gFc.masterCpOn && (limPaused || !tOk || effTemp > kSafeMaxTempCentiC ||
                                    effTemp < kSafeMinTempCentiC || refVbat > kSafeMaxVbatMv ||
@@ -1083,7 +1103,7 @@ void runSvoocSession(uint8_t initLevel) {
                 }
             }
             if (gFc.masterCpOn) {
-                const uint32_t totIbPre = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
+                const uint32_t totIbPre = ibNow;
                 bool taperStuck = false;
                 if (svoocFsmPollCurrWatchdog(gFc.fsm, totIbPre, &taperStuck)) {
                     traceAppendLine("CURR WDOG rearm 0x7f (sent=%u tgt=%u ib=%umA fail=%u)",
@@ -1366,9 +1386,10 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
     uint64_t lastLogMs = lastTickMs;
     const uint64_t cpStartMs = lastTickMs;
     uint32_t lastLoggedTgt = targetMa;
-    uint8_t notSwStreak = 0u;
+    PumpLook look = {};
     uint8_t lowIbusStreak = 0u;
     bool everCharged = false;
+    gFc.over = {};
 
     while (true) {
         IOSleep(200);
@@ -1386,16 +1407,11 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
             exitReason = "pps-master-fault";
             break;
         }
-        const bool mSw = ((gFc.statBuf[0] >> 2) & 1u) != 0u;
-        if (!mSw) {
-            if (++notSwStreak >= 3u) {
-                traceAppendLine("PPS master not switching (vbus=%u vbat=%u)",
-                                gFc.masterAdc.vbusMv, gFc.masterAdc.vbatMv);
-                exitReason = "pps-not-switching";
-                break;
-            }
-        } else {
-            notSwStreak = 0u;
+        if (pumpStopped(look, true, gFc.statRead, gFc.statBuf[0])) {
+            traceAppendLine("PPS master not switching (vbus=%u vbat=%u%s)",
+                            gFc.masterAdc.vbusMv, gFc.masterAdc.vbatMv, gFc.statRead ? "" : ", it does not answer");
+            exitReason = "pps-not-switching";
+            break;
         }
         if (gFc.masterAdc.vbusMv > 11200u) {
             traceAppendLine("PPS SW VBUS OVP (%umV)", gFc.masterAdc.vbusMv);
@@ -1406,6 +1422,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
         ppsUpdateSlaveCp(gFc.masterAdc.ibusMa);
         const uint32_t totIb = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
         if (totIb >= 800u) everCharged = true;
+        if (ucpDue(gFc.ucpOn, totIb)) setUcp(mb, true);
         opd2515_battery_set_fastchg_info(1u, gFc.masterAdc.vbusMv, totIb);
 
         Opd2515BatteryTelemetry &t = gFc.tel;
@@ -1477,6 +1494,15 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
                             lastLoggedTgt, curTgt, arm, sessionCap, thermalCap);
             lastLoggedTgt = curTgt;
         }
+        // Without a fresh reading the battery gets at most what comes out of the pumps.
+        const int32_t ibat = t.watch.ageMs[opd2515_watch::kCurr] <= 3000u ? t.ibatMa : static_cast<int32_t>(2u * totIb);
+        const DirectOverWhat over = directOverStep(gFc.over, totIb, curTgt, ibat, kPpsMaxIbatMa, dtMs);
+        if (over != kOverNone) {
+            traceAppendLine("PPS over: ib=%umA told %umA, battery %dmA", totIb, curTgt, ibat);
+            exitReason = over == kOverBus ? "adapter-does-not-follow" : "battery-current";
+            break;
+        }
+
         uint32_t newMv = reqMv, newMa = reqMa;
         ppsRegStep(reqMv, totIb, curTgt, refVbat, kPpsExitVbatMv,
                    sel.ppsMinMv, sel.ppsMaxMv, sel.ppsMaxMa, &newMv, &newMa);
@@ -1620,9 +1646,16 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool limPaused, uint32_t
 // Every use of the pumps by the worker.
 __attribute__((noinline))
 void startSession(uint32_t mode, uint32_t arm) {
-    if (armedNow() == 0u) return;   // switched off since the loop has looked
+    bool have = false;
+    for (int i = 0; i < 100 && !(have = busTake(gFc.busUser, kBusSession)); ++i) IOSleep(20);   // a console command is reading
+    if (!have) return;
+    if (armedNow() == 0u) {   // switched off since the loop has looked
+        busGive(gFc.busUser);
+        return;
+    }
     if (mode == kFcModeSvooc) runSvoocSession(static_cast<uint8_t>(arm));
     else runPpsSession(static_cast<uint8_t>(arm), gFc.pdSel);
+    busGive(gFc.busUser);
 }
 
 // A kernel that died in a session over D+/D- has left them at the pump, and the chip that switches them keeps that through a restart: no data
@@ -1960,7 +1993,10 @@ void buildDiagBuf() {
     } else {
         diagAppend(&pos, "pdo: TIMEOUT_OR_ERR\n");
     }
-    diagAppendWasAndCp(&pos);
+    if (busTake(gFc.busUser, kBusConsole)) {
+        diagAppendWasAndCp(&pos);
+        busGive(gFc.busUser);
+    }
 }
 
 int sysctlFastChgDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -2428,8 +2464,14 @@ extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {
 
     const char *sub = (arg[3] == ' ') ? (arg + 4) : "status";
     while (*sub == ' ') sub++;
+    const bool probe = *sub == '\0' || strcmp(sub, "status") == 0 || strcmp(sub, "probe") == 0;
+    const bool onBus = probe || strcmp(sub, "adc") == 0 || strcmp(sub, "dump") == 0;
+    const bool volts = strncmp(sub, "pd ", 3) == 0;      // the voltage under the pumps
+    const bool mine = (onBus || volts) && busTake(gFc.busUser, kBusConsole);
 
-    if (*sub == '\0' || strcmp(sub, "status") == 0 || strcmp(sub, "probe") == 0) {
+    if ((onBus || volts) && !mine) {
+        sm8845_usbcon_printf("\r\n[chg] %s: REFUSED while charging through the pumps, see kern.opd2515_fastchg_diag and _log\r\n", *sub != '\0' ? sub : "status");
+    } else if (probe) {
         sm8845_usbcon_printf("\r\n[chg] === OPD2515 FastChg Hardware Probe ===\r\n");
         probeWas4783Ro();
         probeSc8547Ro("master_cp", kGpioMasterSda, kGpioMasterScl, kGpioMasterIrq, &gFc.masterId);
@@ -2475,6 +2517,7 @@ extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {
             "\r\n[chg] usage: s6 chg <probe|adc|dump|pdo|log|svooc on [10..61]|svooc off|soccp <prop>|pd <5000|9000|12000>>\r\n");
     }
 
+    if (mine) busGive(gFc.busUser);
     if (gFc.lock) IOLockUnlock(gFc.lock);
     return 1;
 }

@@ -310,6 +310,36 @@ constexpr uint8_t kScDtVbusOvp        = 0x5au;
 constexpr uint8_t kScDtIbusOcpMaster  = 0x2fu; // 0x20 | 0x0f
 constexpr uint8_t kScDtIbusOcpSlave   = 0x2eu; // 0x20 | 0x0e
 
+// Under-current protection of the master pump: it stops by itself when the current ends, so that the battery does not push it back into the
+// cable. Off only while a session starts, on again above 600 mA with the longest start time, 81.92 s (oplus_ap_voocphy.c:1809-1811,
+// oplus_chg_ufcs.c:4511 and 4528-4531; bits: oplus_hal_sc8547d.c:3287-3322).
+constexpr uint32_t kUcpFromMa = 600u;
+static inline bool ucpDue(bool on, uint32_t ibusMa) { return !on && ibusMa > kUcpFromMa; }
+static inline uint8_t ucpReg05(uint8_t r05, bool on) { return static_cast<uint8_t>(on ? r05 & 0x7fu : r05 | 0x80u); }
+static inline uint8_t ucpReg08(uint8_t r08, bool on) { return static_cast<uint8_t>((r08 & 0x1fu) | (on ? 0xe0u : 0u)); }
+
+// Has the pump stopped by itself? Bit 2 of register 0x06: it switches. Three looks that say no; a look that failed says neither yes nor no. After
+// five of those in a row, a second and more, it has stopped as well: its watchdog is fed by the same reads.
+struct PumpLook { uint8_t still, unread; };
+constexpr uint8_t kPumpStillLooks = 3u, kPumpUnreadLooks = 5u;
+static inline bool pumpStopped(PumpLook &p, bool running, bool read, uint8_t r06) {
+    if (!running) { p = {}; return false; }
+    if (!read) return ++p.unread >= kPumpUnreadLooks;
+    p.unread = 0u;
+    p.still = ((r06 >> 2) & 1u) != 0u ? static_cast<uint8_t>(0u) : static_cast<uint8_t>(p.still + 1u);
+    return p.still >= kPumpStillLooks;
+}
+
+// More than this through one of them, three looks in a row: 3 A for the rest of the session ("oplus_spec,voocphy_cp_max_ibus", live.dts:24419;
+// oplus_ap_voocphy.c:6412-6437).
+constexpr uint32_t kPumpMaxMa = 5300u;
+constexpr uint8_t  kPumpOverLooks = 3u, kPumpOverLevel = 30u;
+static inline bool pumpOverloaded(uint8_t &looks, uint32_t masterMa, uint32_t slaveMa) {
+    if (looks >= kPumpOverLooks) return true;
+    looks = (masterMa > kPumpMaxMa || slaveMa > kPumpMaxMa) ? static_cast<uint8_t>(looks + 1u) : static_cast<uint8_t>(0u);
+    return looks >= kPumpOverLooks;
+}
+
 // Fault bitmask synthesized from 4 bytes: reg 0x06, 0x09, 0x0d, 0x0f
 enum ScFaultBit : uint32_t {
     kScFaultTsd          = 1u << 0,
@@ -884,6 +914,7 @@ constexpr int32_t  kSafeReenterMaxTempCentiC = 4000;  // 40.00 C (5.0 C hysteres
 constexpr uint32_t kSafeMinVbatMv            = 3200u;
 constexpr uint32_t kSafeMaxVbatMv            = 4560u;
 constexpr uint32_t kSafeMaxPumpVbatMv        = 4650u; // the pump's own reading, only a second opinion
+constexpr int32_t  kSvoocMinIbatMa           = -3000; // empties while it should charge
 constexpr uint32_t kSafeMaxSocPct            = 90u;
 constexpr uint8_t  kMaxNoHandshakeRetries    = 3u;
 
@@ -1354,6 +1385,33 @@ static inline void ppsRegStep(uint32_t curReqMv, uint32_t totalIbusMa, uint32_t 
     if (outNewReqMv) *outNewReqMv = nextMv;
     if (outNewReqMa) *outNewReqMa = nextMa;
 }
+
+// ---- Too much current with an adapter that is told voltage and current (PPS) ----
+// The regulator above takes an answer for granted. An adapter that does not follow keeps its current, and the battery may take more than the
+// stock driver allows: "oplus,pps_ibat_over_third" 11400 mA of this tablet's device tree, looked at once a second, eight times in a
+// row (oplus_chg_ufcs.c:4521, 4547-4560). A battery that is emptied by 3 A while it should charge: the same (4565).
+constexpr int32_t  kPpsMaxIbatMa       = 11400;
+constexpr uint32_t kDirectOverMs       = 8000u;
+constexpr uint32_t kDirectOverMarginMa = 500u;
+
+struct DirectOver { uint32_t busMs, battMs; };
+enum DirectOverWhat : uint8_t { kOverNone = 0, kOverBus, kOverBattery };
+
+static inline DirectOverWhat directOverStep(DirectOver &o, uint32_t ibusMa, uint32_t targetMa, int32_t ibatMa, int32_t maxIbatMa, uint32_t dtMs) {
+    if (dtMs > 1000u) dtMs = 1000u;       // one look counts for a second at most
+    o.busMs  = ibusMa > targetMa + kDirectOverMarginMa ? o.busMs + dtMs : 0u;
+    o.battMs = ibatMa > maxIbatMa || ibatMa < kSvoocMinIbatMa ? o.battMs + dtMs : 0u;
+    return o.battMs >= kDirectOverMs ? kOverBattery : o.busMs >= kDirectOverMs ? kOverBus : kOverNone;
+}
+
+// ---- Who uses the pumps' two wires ----
+// They are driven by hand. A console command in the middle of a session would garble a frame or read away the pump's fault flags.
+enum BusUser : uint32_t { kBusFree = 0u, kBusConsole, kBusSession };
+static inline bool busTake(volatile uint32_t &who, uint32_t user) {
+    uint32_t none = kBusFree;
+    return __atomic_compare_exchange_n(&who, &none, user, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static inline void busGive(volatile uint32_t &who) { __atomic_store_n(&who, static_cast<uint32_t>(kBusFree), __ATOMIC_RELEASE); }
 
 } // namespace opd2515_fastchg
 
