@@ -519,6 +519,18 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         # 3. Required rounded-corner, orientation-aware Menu Bar height, ATLM cursor & DP mirroring fixups (26C5035r)
         # QuartzCore IOMFBDisplay::clone_update: allow MetalContext::copy_surface GPU fallback for Display Mirroring
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x5DFDE50), parsed)
+        # QuartzCore IOMFBDisplay::use_assembly_surface: force GPU assembly when render rect != output rect
+        # (enables 2.5x 1344x2016 / 2.625x 1280x1920 HiDPI without patching detachable_layer_impl)
+        self.assertIn("dyld_shared_cache_arm64e.03,5de5d24,09030037,18000014", entries)
+        self.assertIn(("dyld_shared_cache_arm64e.03", 0x5DE5D24), parsed)
+        self.assertNotIn(("dyld_shared_cache_arm64e.03", 0x5AFAC80), parsed)
+        self.assertEqual(0x5DE5D24 % 4, 0)
+        use_asm_orig, use_asm_repl = parsed[("dyld_shared_cache_arm64e.03", 0x5DE5D24)]
+        self.assertEqual((len(use_asm_orig), len(use_asm_repl)), (4, 4))
+        self.assertEqual(
+            (use_asm_orig, use_asm_repl),
+            (bytes.fromhex("09030037"), bytes.fromhex("18000014")),
+        )
         # CoreUI part=9 (Dynamic Island) suppression
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD28C), parsed)
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD7B4), parsed)

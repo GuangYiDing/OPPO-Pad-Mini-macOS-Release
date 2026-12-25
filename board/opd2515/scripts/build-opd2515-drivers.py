@@ -934,9 +934,13 @@ nld_patches = [
         '        }\n'
         '        if(!dpout && us>native_legacy_direct[4])native_legacy_direct[4]=us;',
     ),
-    # Phase R0: Truthful IOMFB capability properties (no HW scaler, no HW rotation/flip, single full-frame layer)
-    # so macOS WindowServer/QuartzCore performs 100% GPU rotation (0/90/180/270) & HiDPI scaling (2.5x/2.625x)
-    # into a 1:1 1680x2520 scanout surface for DPU13 120Hz zero-copy direct flips, plus reason=3 diag capture.
+    # Phase R0: Truthful IOMFB capability properties (no HW scaler, no HW rotation/flip, single full-frame layer).
+    # Built-in RGBLayer_MaxScale=2 unlocks 2.5x/2.625x HiDPI modes in SkyLight and is paired with
+    # board/opd2515/board.toml text_fixups (dyld_shared_cache_arm64e.03 +0x5de5d24 in QuartzCore
+    # IOMFBDisplay::use_assembly_surface() const) so scaled backing modes force GPU assembly
+    # (MetalContext::copy_surface -> Context::copy_surface) into a 1:1 1680x2520 scanout surface for
+    # DPU13 direct scanout (when render rect == physical output rect, e.g. native 2.0x 1680x2520,
+    # tbz w9, #4 skips this patch without forcing extra GPU assembly), plus reason=3 diag capture.
     (
         'extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);',
         'extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);\n'

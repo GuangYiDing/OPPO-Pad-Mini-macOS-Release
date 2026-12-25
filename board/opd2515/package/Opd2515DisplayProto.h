@@ -627,9 +627,19 @@ inline bool shouldReleaseWedgedSwap(bool retirementEnabled, bool retired) {
 //   - Built-in panels use DisplayVendorID = 0x0610 (1552).
 //   - ProductAttributes.ProductID must be a 64-bit little-endian ASCII string "A<decimal>"
 //     (byte 0 = 'A', bytes 1..N = ASCII decimal digits); raw integers fall back to 'unkn'.
-//   - Built-in RGBLayer_MaxScale = 2 enables GPU post-pass 1.25x (2.5x HiDPI, 1344x2016)
-//     and 1.3125x (2.625x HiDPI, 1280x1920) while RGBLayer_MinScaleFraction = 1 blocks
-//     oversized backing surfaces (e.g. 3360x5040) and dpout remains {1, 1}.
+//   - Built-in RGBLayer_MaxScale = 2 unlocks SkyLight / Display::sanitize_dimension_scale
+//     0.5..1.0 backing scale factors (1.25x -> 2.5x HiDPI 1344x2016, 1.3125x -> 2.625x HiDPI
+//     1280x1920), while RGBLayer_MinScaleFraction = 1 blocks oversized backing surfaces
+//     (e.g. 3360x5040) and dpout remains {1, 1}.
+//   - Paired with board/opd2515/board.toml text_fixups (dyld_shared_cache_arm64e.03 +0x5de5d24
+//     in QuartzCore IOMFBDisplay::use_assembly_surface() const, VA 0x18e1e5d24): guarded by
+//     `this+0x428` bit 4 (render rect != physical output rect), forces `use_assembly_surface()`
+//     to return 1 (`tbnz w9, #0, 0x18e1e5d84` -> `b 0x18e1e5d84`) whenever scaling is active
+//     (since OPD2515-FB has no HW scaler and validateSwap enforces exact 1:1 1680x2520 rects),
+//     routing scaled HiDPI modes through QuartzCore GPU assembly (`MetalContext::copy_surface`
+//     -> `Context::copy_surface`) into a 1:1 1680x2520 surface for NativeLegacyDisplay direct
+//     scanout. When the render rect equals the physical output rect (e.g. native 2.0x
+//     1680x2520), `tbz w9, #4` skips this patch and does not force extra GPU assembly.
 constexpr uint32_t kPanelVendorIdApple       = 0x0610u; // 1552
 constexpr uint32_t kPanelProductIdOpd2515    = 0x2515u; // 9493
 constexpr uint32_t kPanelProductIdUnknown    = 0x756e6b6eu; // 'unkn'
