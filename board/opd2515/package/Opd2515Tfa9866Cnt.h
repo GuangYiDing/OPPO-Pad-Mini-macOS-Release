@@ -42,6 +42,54 @@ constexpr uint32_t kTfaParamCmd       = 0x1800b921u;
 constexpr uint32_t kTfaParamResp      = 0x1800b922u;
 constexpr uint32_t kTfaParamSetRe25c  = 0x1800b947u;
 
+// Stock SpeakerBoost 7.0 live L/R channel-swap command on paramId 0x1800B921:
+// Verified from stock odm/etc/resourcemanager.xml (<smartpa_rotation_cmd_mapping>)
+// and libtfadsp_sb7_0_rx.so (capi_tfadsp_rx_set_param @0x102e4..0x102f8, @0x1078c..0x107a0;
+// capi_tfadsp_rx_process @0xfde0..0x10018 smooth crossfade):
+//   6-byte command: { 0x00, 0x80, 0x3e, 0x00, hi, lo } -> memh(state + 0x142) = (hi << 8) | lo
+//     0x0100 (cmds="0x01,0x00"): L_src=ch0, R_src=ch1 (normal stereo; Android rot 0°/90°)
+//     0x1000 (cmds="0x10,0x00"): L_src=ch1, R_src=ch0 (swapped stereo; Android rot 180°/270°)
+constexpr uint8_t  kTfaCmdRotSwap     = 0x3eu;
+constexpr uint16_t kTfaRotMaskNormal  = 0x0100u;
+constexpr uint16_t kTfaRotMaskSwap    = 0x1000u;
+
+// Verified SpeakerBoost 7.0 read-only telemetry opcodes on paramId 0x1800B921 -> 0x1800B922:
+// Disassembly of libtfadsp_sb7_0_rx.so (TFADSP_FWK_PH_SBParameterHandler @0x13148,
+// TFADSP_SpeakerBoost_GetParams_ExternalIDs @0x13efc + 0x2bdec -> jump table @0x3fce8;
+// TFADSP_FWK_PH_FWKParameterHandler @0x24478):
+//   - {0x00, 0x80, 0xfe}: GetApiVersion -> 3B direct payload (08 26 08 = v8.38.8)
+//   - {0x00, 0x81, 0x85}: GetRe25C / GetRe0 (idx 0x05 -> @0x140a0 TFADSP_FeatureExtract_GetRe0) -> 6B stereo Q16
+//     (matches ACDB [24] 0x1800B947 = 00 81 05 SetRe25C; idx 0x06 / 0x86 -> @0x140e8 is GetLsModel 640B)
+//   - {0x00, 0x81, 0x83}: SB live state word 0 (idx 0x03 -> @0x14020, sbState+0x2a10) -> 6B stereo BE24
+//   - {0x00, 0x81, 0x84}: SB live state word 1 (idx 0x04 -> @0x14060, sbState+0x2a0c) -> 6B stereo BE24
+//   - {0x00, 0x80, 0x8d}: FWK cycle/diag pair (@0x24530, fwkState+0x250/+0x24c) -> 6B BE24
+constexpr uint8_t  kTfaCmdApiVersion  = 0xfeu;
+constexpr uint8_t  kTfaCmdSetMemTrack = 0x0bu;
+constexpr uint8_t  kTfaCmdGetMemTrack = 0x8bu;
+constexpr uint8_t  kTfaCmdGetRe25c    = 0x85u;
+constexpr uint8_t  kTfaCmdSbState0    = 0x83u;
+constexpr uint8_t  kTfaCmdSbState1    = 0x84u;
+constexpr uint8_t  kTfaCmdFwkDiag     = 0x8du;
+
+// Stock libopluspal.so (getAlgorithmVersion @0x11adf0, getSpkInfoAndCheckFeedback @0x1190c4)
+// always issues GET_CFG 0x1800B922 with a 52-byte (0x34, 4B-aligned) response buffer.
+constexpr uint32_t kTfaRespBufBytes   = 52u;
+
+// Stock SetMemTrack command for SpeakerBoost v > 8.38.0 (libopluspal.so @0x1700b1, 18B -> padded to 20B):
+// Requests 4 live items (2 speakers x {Re, F0}):
+//   00 80 0b | 00 00 04 | 22 00 00 (SPK1 Re) | 22 00 1d (SPK1 F0) | 22 00 01 (SPK2 Re) | 22 00 1e (SPK2 F0)
+constexpr uint8_t kTfaSetMemTrackSpkInfoCmd[18] = {
+    0x00u, 0x80u, 0x0bu,
+    0x00u, 0x00u, 0x04u,
+    0x22u, 0x00u, 0x00u,
+    0x22u, 0x00u, 0x1du,
+    0x22u, 0x00u, 0x01u,
+    0x22u, 0x00u, 0x1eu,
+};
+
+// Stock acdb_cal.acdb calibration key 0xEF000000 default group (default media/music playback).
+constexpr uint32_t kAcdbDefaultCalKey = 0u;
+
 // ---- Little-endian / big-endian helpers ----
 static inline uint16_t rdLe16(const uint8_t *p) {
     return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
@@ -515,6 +563,98 @@ static inline bool decodeTfaStateInfoResp(const uint8_t *buf, size_t len, TfaSta
     out->hasRe      = (len >= 27u);
     out->reMohm     = out->hasRe ? decodeBe24Signed(buf + 24u) : 0;
     return true;
+}
+
+struct TfaLiveSpkInfo {
+    uint32_t hdr;
+    uint32_t r0Mohm[2];
+    uint32_t f0Hz[2];
+};
+
+// Decodes stock GetMemTrack (00 80 8b 00 -> GET_CFG 0x1800B922 52B) live R0 + F0 response
+// for SpeakerBoost v > 8.38.0 (verified against libopluspal.so::chkSpkResultFeedback @0x11966c..0x119708
+// and live OPD2515 Android runtime capture):
+//   [0..2]  : non-zero header/count word
+//   [3..5]  : SPK1 live Re raw24 -> R0_mOhm = (raw24 * 0x03f03f04ULL) >> 32 (= raw24 / 65)
+//   [6..8]  : SPK1 live F0 raw24 -> F0_Hz   = raw24 >> 11 (Q11 Hz)
+//   [9..11] : SPK2 live Re raw24 -> R0_mOhm = (raw24 * 0x03f03f04ULL) >> 32
+//   [12..14]: SPK2 live F0 raw24 -> F0_Hz   = raw24 >> 11
+static inline bool decodeTfaMemTrackSpkInfo(const uint8_t *buf, size_t len, TfaLiveSpkInfo *out) {
+    if (!buf || !out || len < 15u) return false;
+    auto rdBe24u = [](const uint8_t *p) -> uint32_t {
+        return (static_cast<uint32_t>(p[0]) << 16) |
+               (static_cast<uint32_t>(p[1]) << 8)  |
+                static_cast<uint32_t>(p[2]);
+    };
+    const uint32_t hdr = rdBe24u(buf);
+    if (hdr == 0u) return false;
+    out->hdr = hdr;
+    for (unsigned i = 0u; i < 2u; ++i) {
+        const size_t off = 3u + static_cast<size_t>(i) * 6u;
+        const uint32_t rawRe = rdBe24u(buf + off);
+        const uint32_t rawF0 = rdBe24u(buf + off + 3u);
+        out->r0Mohm[i] = static_cast<uint32_t>((static_cast<uint64_t>(rawRe) * 0x03f03f04ULL) >> 32);
+        out->f0Hz[i]   = rawF0 >> 11;
+    }
+    return true;
+}
+
+// ---- 5. Stock Orientation -> TFA9866 Stereo Channel-Swap & ACDB CalKey Helpers ----
+// Bridges macOS CW CGDisplayRotation orient codes (Opd2515OrientProto.h, Boot #126 verified)
+// to stock Android CCW Surface.ROTATION_* degrees used in resourcemanager.xml:
+//   macOS orient=0 (0°   Portrait upright,  py=0 at top)        -> Android   0° -> normal (0x01,0x00)
+//   macOS orient=1 (90°  CW, menu bar px=0, py=2519 on LEFT)    -> Android 270° -> swap   (0x10,0x00)
+//   macOS orient=2 (180° Portrait inverted, py=2519 at top)     -> Android 180° -> swap   (0x10,0x00)
+//   macOS orient=3 (270° CW, menu bar px=1679, py=0 on LEFT)    -> Android  90° -> normal (0x01,0x00)
+static inline int32_t macOrientToAndroidRotDeg(int32_t macOrient) {
+    switch (macOrient) {
+    case 0: return 0;
+    case 1: return 270;
+    case 2: return 180;
+    case 3: return 90;
+    default: return -1;
+    }
+}
+
+static inline bool encodeTfaRotationCmdForAndroidDeg(int32_t androidDeg,
+                                                     uint8_t out6[6],
+                                                     bool *outSwapped = nullptr) {
+    if (!out6) return false;
+    bool swap = false;
+    if (androidDeg == 0 || androidDeg == 90) {
+        swap = false;
+    } else if (androidDeg == 180 || androidDeg == 270) {
+        swap = true;
+    } else {
+        return false;
+    }
+    const uint16_t mask = swap ? kTfaRotMaskSwap : kTfaRotMaskNormal;
+    out6[0] = 0x00u;
+    out6[1] = 0x80u;
+    out6[2] = kTfaCmdRotSwap;
+    out6[3] = 0x00u;
+    out6[4] = static_cast<uint8_t>((mask >> 8) & 0xffu);
+    out6[5] = static_cast<uint8_t>(mask & 0xffu);
+    if (outSwapped) *outSwapped = swap;
+    return true;
+}
+
+static inline bool shouldSwapSpeakerChannelsForMacOrient(int32_t macOrient) {
+    return (macOrient == 1 || macOrient == 2);
+}
+
+static inline bool encodeTfaRotationCmdForMacOrient(int32_t macOrient,
+                                                    uint8_t out6[6],
+                                                    bool *outSwapped = nullptr) {
+    const int32_t androidDeg = macOrientToAndroidRotDeg(macOrient);
+    if (androidDeg < 0) return false;
+    return encodeTfaRotationCmdForAndroidDeg(androidDeg, out6, outSwapped);
+}
+
+// Validates against the 6 calibration key groups present under 0xEF000000 in stock OPD2515 acdb_cal.acdb.
+static inline bool isValidAcdbTfaCalKey(uint32_t calKey) {
+    return calKey == 0u || calKey == 2u || calKey == 3u ||
+           calKey == 4u || calKey == 5u || calKey == 7u;
 }
 
 // Lock-free reply ring keyed by (dstPort, token) for synchronous AudioReach GPR waits.

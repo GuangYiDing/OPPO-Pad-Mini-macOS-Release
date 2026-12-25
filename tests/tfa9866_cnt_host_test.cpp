@@ -285,6 +285,15 @@ static void testAcdbExtractor() {
 }
 
 static void testTelemetryDecoders() {
+    // Regression lock: libtfadsp_sb7_0_rx.so jump table @0x3fce8 (0x13efc + 0x2bdec):
+    //   idx 0x03 (0x83) -> @0x14020, idx 0x04 (0x84) -> @0x14060,
+    //   idx 0x05 (0x85) -> @0x140a0 (TFADSP_FeatureExtract_GetRe0, matching 0x05 SetRe25C).
+    assert(kTfaCmdApiVersion == 0xfeu);
+    assert(kTfaCmdGetRe25c   == 0x85u);
+    assert(kTfaCmdSbState0   == 0x83u);
+    assert(kTfaCmdSbState1   == 0x84u);
+    assert(kTfaCmdFwkDiag    == 0x8du);
+
     // Negative 24-bit signed check: 0xFFFFFE == -2
     const uint8_t neg2[3] = { 0xff, 0xff, 0xfe };
     assert(decodeBe24Signed(neg2) == -2);
@@ -323,6 +332,29 @@ static void testTelemetryDecoders() {
     assert(info.status == 0 && info.tempC == 34 && info.hasRe && info.reMohm == 7120);
     assert(decodeTfaStateInfoResp(si, 24u, &info) && !info.hasRe);
     assert(!decodeTfaStateInfoResp(si, 23u, &info));
+
+    // Stock live MemTrack R0 + F0 decoder (libopluspal.so::chkSpkResultFeedback @0x11966c..0x119708):
+    // Independent golden vector verified against live OPD2515 Android runtime capture:
+    //   SPK1 R0=7625 mOhm (rawRe = 7625 * 65 = 495625 = 0x079009), F0=847 Hz (rawF0 = 847 << 11 = 0x1a7800)
+    //   SPK2 R0=7456 mOhm (rawRe = 7456 * 65 = 484640 = 0x076520), F0=827 Hz (rawF0 = 827 << 11 = 0x19d800)
+    {
+        const uint8_t mtResp[15] = {
+            0x00, 0x00, 0x04, // hdr = 4 items
+            0x07, 0x90, 0x09, // SPK1 Re
+            0x1a, 0x78, 0x00, // SPK1 F0
+            0x07, 0x65, 0x20, // SPK2 Re
+            0x19, 0xd8, 0x00, // SPK2 F0
+        };
+        TfaLiveSpkInfo spk{};
+        assert(decodeTfaMemTrackSpkInfo(mtResp, sizeof(mtResp), &spk));
+        assert(spk.hdr == 4u);
+        assert(spk.r0Mohm[0] == 7625u && spk.f0Hz[0] == 847u);
+        assert(spk.r0Mohm[1] == 7456u && spk.f0Hz[1] == 827u);
+        // Fail-closed: zero header or truncated response rejected
+        uint8_t badHdr[15]{};
+        assert(!decodeTfaMemTrackSpkInfo(badHdr, sizeof(badHdr), &spk));
+        assert(!decodeTfaMemTrackSpkInfo(mtResp, 14u, &spk));
+    }
 }
 
 static void testAudioReachS2Builders() {
@@ -344,15 +376,41 @@ static void testAudioReachS2Builders() {
     n = ar_config_tfa_vi_tx_device(pkt, sizeof(pkt), 0x2002u, 5u, 1u);
     assert(n > 0u && gpr_decode(pkt, n, &g) == GprOk && g.opcode == AR_OP_SET_CFG);
 
-    // OOB param pack preserves exact unpadded param_size (3B) with 8B total alignment (16 + 8 = 24B)
-    uint8_t oob[64]{};
+    // OOB param pack matches stock libopluspal.so::payloadDspCmd (@0x11ac04..0x11ac94):
+    // param_size is 4B-aligned (zero-padded), total OOB block is 8B-aligned:
+    //   3B cmd -> param_size=4, total=24
+    uint8_t oob[96]{};
     const uint8_t cmd3[3] = { 0x00, 0x80, 0xfe };
     uint32_t pn = ar_pack_param_oob(oob, sizeof(oob), AR_IID_SPEAKER_TFA_RX, kTfaParamCmd, cmd3, 3u);
     assert(pn == 24u);
     assert(rdLe32(oob + 0u) == AR_IID_SPEAKER_TFA_RX);
     assert(rdLe32(oob + 4u) == kTfaParamCmd);
-    assert(rdLe32(oob + 8u) == 3u);
+    assert(rdLe32(oob + 8u) == 4u);
     assert(oob[16] == 0x00u && oob[17] == 0x80u && oob[18] == 0xfeu && oob[19] == 0x00u);
+
+    // 6-byte rotation swap command (00 80 3e 00 10 00) packs with 4B-aligned param_size=8, total=24
+    uint8_t rotCmd[6]{};
+    bool swapped = false;
+    assert(encodeTfaRotationCmdForMacOrient(1, rotCmd, &swapped) && swapped);
+    uint32_t pnRot = ar_pack_param_oob(oob, sizeof(oob), AR_IID_SPEAKER_TFA_RX, kTfaParamCmd, rotCmd, 6u);
+    assert(pnRot == 24u);
+    assert(rdLe32(oob + 8u) == 8u);
+    assert(oob[16] == 0x00u && oob[17] == 0x80u && oob[18] == 0x3eu &&
+           oob[19] == 0x00u && oob[20] == 0x10u && oob[21] == 0x00u &&
+           oob[22] == 0x00u && oob[23] == 0x00u);
+
+    // 18-byte SetMemTrack command packs with 4B-aligned param_size=20, 8B-aligned total=40
+    uint32_t pnMt = ar_pack_param_oob(oob, sizeof(oob), AR_IID_SPEAKER_TFA_RX, kTfaParamCmd,
+                                      kTfaSetMemTrackSpkInfoCmd, sizeof(kTfaSetMemTrackSpkInfoCmd));
+    assert(pnMt == 40u);
+    assert(rdLe32(oob + 8u) == 20u);
+    assert(oob[16] == 0x00u && oob[17] == 0x80u && oob[18] == 0x0bu && oob[21] == 0x04u);
+
+    // 52-byte GET_CFG 0x1800B922 buffer packs with param_size=52, 8B-aligned total=72
+    uint32_t pnRsp = ar_pack_param_oob(oob, sizeof(oob), AR_IID_SPEAKER_TFA_RX, kTfaParamResp,
+                                       nullptr, kTfaRespBufBytes);
+    assert(pnRsp == 72u);
+    assert(rdLe32(oob + 8u) == 52u);
 
     n = ar_set_cfg_oob(pkt, sizeof(pkt), 0x2002u, AR_APM_IID, 6u, 0x120018000ULL, 0xdeadbeefu, pn);
     assert(n == GPR_HEADER_BYTES + 16u && gpr_decode(pkt, n, &g) == GprOk && g.opcode == AR_OP_SET_CFG);
@@ -432,6 +490,61 @@ static void testGprReplyMatching() {
     assert(!gprReplyRingFindSince(nullptr, 0u, 0x2002u, 1u, &out));
 }
 
+static void testRotationSwapAndCalKey() {
+    // Independent golden vectors from stock OPD2515 resourcemanager.xml (<smartpa_rotation_cmd_mapping>)
+    // + libtfadsp_sb7_0_rx.so (@0x102e4..0x102f8, @0x1078c..0x107a0, @0xfde0..0x10018)
+    // + Opd2515OrientProto.h (Boot #126 hardware-verified CW macOS <-> CCW Android rotation bridge):
+    //   macOS 0 (0° Portrait upright)   -> Android   0° -> cmds="0x01,0x00" (normal)
+    //   macOS 1 (90° CW, px=0 top)      -> Android 270° -> cmds="0x10,0x00" (swapped!)
+    //   macOS 2 (180° Portrait upside)  -> Android 180° -> cmds="0x10,0x00" (swapped!)
+    //   macOS 3 (270° CW, px=1679 top)  -> Android  90° -> cmds="0x01,0x00" (normal!)
+    assert(macOrientToAndroidRotDeg(0) == 0);
+    assert(macOrientToAndroidRotDeg(1) == 270);
+    assert(macOrientToAndroidRotDeg(2) == 180);
+    assert(macOrientToAndroidRotDeg(3) == 90);
+    assert(macOrientToAndroidRotDeg(-1) == -1);
+    assert(macOrientToAndroidRotDeg(4) == -1);
+
+    const uint8_t expectNormal[6] = { 0x00, 0x80, 0x3e, 0x00, 0x01, 0x00 };
+    const uint8_t expectSwap[6]   = { 0x00, 0x80, 0x3e, 0x00, 0x10, 0x00 };
+    uint8_t cmd[6]{};
+    bool swapped = false;
+
+    assert(encodeTfaRotationCmdForMacOrient(0, cmd, &swapped) && !swapped && memcmp(cmd, expectNormal, 6) == 0);
+    assert(encodeTfaRotationCmdForMacOrient(1, cmd, &swapped) &&  swapped && memcmp(cmd, expectSwap,   6) == 0);
+    assert(encodeTfaRotationCmdForMacOrient(2, cmd, &swapped) &&  swapped && memcmp(cmd, expectSwap,   6) == 0);
+    assert(encodeTfaRotationCmdForMacOrient(3, cmd, &swapped) && !swapped && memcmp(cmd, expectNormal, 6) == 0);
+    assert(!shouldSwapSpeakerChannelsForMacOrient(0));
+    assert( shouldSwapSpeakerChannelsForMacOrient(1));
+    assert( shouldSwapSpeakerChannelsForMacOrient(2));
+    assert(!shouldSwapSpeakerChannelsForMacOrient(3));
+
+    // Direct Android rotation degrees match resourcemanager.xml verbatim
+    assert(encodeTfaRotationCmdForAndroidDeg(0,   cmd, &swapped) && !swapped && memcmp(cmd, expectNormal, 6) == 0);
+    assert(encodeTfaRotationCmdForAndroidDeg(90,  cmd, &swapped) && !swapped && memcmp(cmd, expectNormal, 6) == 0);
+    assert(encodeTfaRotationCmdForAndroidDeg(180, cmd, &swapped) &&  swapped && memcmp(cmd, expectSwap,   6) == 0);
+    assert(encodeTfaRotationCmdForAndroidDeg(270, cmd, &swapped) &&  swapped && memcmp(cmd, expectSwap,   6) == 0);
+
+    // Fail-closed invalid inputs
+    assert(!encodeTfaRotationCmdForMacOrient(-1, cmd, &swapped));
+    assert(!encodeTfaRotationCmdForMacOrient(4,  cmd, &swapped));
+    assert(!encodeTfaRotationCmdForMacOrient(0,  nullptr, &swapped));
+    assert(!encodeTfaRotationCmdForAndroidDeg(45, cmd, &swapped));
+    assert(!encodeTfaRotationCmdForAndroidDeg(-90, cmd, &swapped));
+
+    // Stock acdb_cal.acdb 0xEF000000 calibration key whitelist: {0, 2, 3, 4, 5, 7}
+    assert( isValidAcdbTfaCalKey(0u));
+    assert(!isValidAcdbTfaCalKey(1u));
+    assert( isValidAcdbTfaCalKey(2u));
+    assert( isValidAcdbTfaCalKey(3u));
+    assert( isValidAcdbTfaCalKey(4u));
+    assert( isValidAcdbTfaCalKey(5u));
+    assert(!isValidAcdbTfaCalKey(6u));
+    assert( isValidAcdbTfaCalKey(7u));
+    assert(!isValidAcdbTfaCalKey(8u));
+    assert(!isValidAcdbTfaCalKey(99u));
+}
+
 int main() {
     testCrc32Golden();
     testCntParser();
@@ -440,6 +553,7 @@ int main() {
     testTelemetryDecoders();
     testAudioReachS2Builders();
     testGprReplyMatching();
-    printf("PASS: tfa9866_cnt_host_test (all 7 SmartPA S2 suites OK)\n");
+    testRotationSwapAndCalKey();
+    printf("PASS: tfa9866_cnt_host_test (all 8 SmartPA S2 suites OK)\n");
     return 0;
 }

@@ -61,6 +61,7 @@ static void put8(W *w, uint32_t v) {if (w->n + 1 > w->cap) {w->bad = 1; return;}
 static void put16(W *w, uint32_t v) {put8(w, v); put8(w, v >> 8);}
 static void put32(W *w, uint32_t v) {put16(w, v); put16(w, v >> 16);}
 static void pad_to(W *w, uint32_t end) {while (!w->bad && w->n < end) put8(w, 0);}
+static uint32_t align4(uint32_t v) {return (v + 3u) & ~3u;}
 static uint32_t align8(uint32_t v) {return (v + 7u) & ~7u;}
 static uint32_t le32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
 static void set32(W *w, uint32_t at, uint32_t v) {if (at + 4 <= w->n) {w->p[at] = (uint8_t)v; w->p[at + 1] = (uint8_t)(v >> 8); w->p[at + 2] = (uint8_t)(v >> 16); w->p[at + 3] = (uint8_t)(v >> 24);}}
@@ -677,12 +678,15 @@ uint32_t ar_config_tfa_vi_tx_device(uint8_t *out, uint32_t capacity, uint32_t po
 uint32_t ar_pack_param_oob(uint8_t *buf, uint32_t capacity, uint32_t iid, uint32_t param_id,
                            const uint8_t *data, uint32_t data_len)
 {
-    const uint32_t total = PARAM_HEADER + align8(data_len);
+    /* Match stock libopluspal.so::payloadDspCmd (@0x11ac04..0x11ac94):
+     * APM param_size is always 4-byte aligned (zero-padded), total OOB block is 8-byte aligned. */
+    const uint32_t padded_len = align4(data_len);
+    const uint32_t total = PARAM_HEADER + align8(padded_len);
     if (!buf || total > capacity) return 0u;
     W w = { buf, 0u, capacity, 0 };
     put32(&w, iid);
     put32(&w, param_id);
-    put32(&w, data_len); /* exact unpadded param_size (required by capi_tfadsp_rx_set_param) */
+    put32(&w, padded_len);
     put32(&w, 0u);
     if (data && data_len) put_bytes(&w, data, data_len);
     else pad_to(&w, PARAM_HEADER + data_len);

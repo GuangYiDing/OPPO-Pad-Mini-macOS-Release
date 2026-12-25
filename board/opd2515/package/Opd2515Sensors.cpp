@@ -372,6 +372,7 @@ static void publishOrient(int32_t orient, const char *srcTag) {
                          orient, (unsigned)(orient * 90), seq, srcTag);
     void (*cb)(int32_t, uint32_t) = __atomic_load_n(&gSns->orientCb, __ATOMIC_ACQUIRE);
     if (cb) cb(orient, seq);
+    opd2515_rproc_notify_orientation(orient);
 }
 
 static void flushAdspQrtrResumeQueue() {
