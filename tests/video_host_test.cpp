@@ -142,6 +142,28 @@ static void testParseSysResponse() {
     assert(strstr(sum.imgVersion, "vfw-4.0:rel0050-PROD_IRIS4_1P") != nullptr);
 }
 
+// The sequence headers are those of a clip made with ffmpeg and SVT-AV1 (854x480, 8 bits). By AV1 5.5.1 the av1C's has
+// enable_intra_edge_filter, enable_interintra_compound, enable_warped_motion, enable_cdef and enable_restoration off, the
+// sample's has them on; AV1-ISOBMFF 2.3.4 expects the two to be identical where both are given to a decoder.
+static void testConfigurationBefore() {
+    const std::vector<uint8_t> record = {0x0a, 0x0f, 0x02, 0x00, 0x00, 0x25, 0x26, 0x35, 0x5e, 0xf8, 0x05, 0xf0, 0x20, 0x20, 0x20, 0x20, 0x80};
+    const std::vector<uint8_t> own = {0x0a, 0x0f, 0x02, 0x00, 0x00, 0x25, 0x26, 0x35, 0x5e, 0xf8, 0xd5, 0xf3, 0x20, 0x20, 0x20, 0x20, 0x80,
+                                      0x32, 0x02, 0x00, 0x00};   // then a frame OBU
+    std::vector<uint8_t> delimited = {0x12, 0x00};
+    delimited.insert(delimited.end(), own.begin(), own.end());
+    const std::vector<uint8_t> bare = {0x32, 0x02, 0x0a, 0x0f};
+    const uint32_t size = uint32_t(record.size());
+    const uint32_t av1 = vtwire::cc("av01"), avc = vtwire::cc("avc1"), hevc = vtwire::cc("hvc1"), hevcInBand = vtwire::cc("hev1");
+    const auto before = [size](bool sent, uint32_t codec, const std::vector<uint8_t> &sample) {
+        return vtwire::configurationBefore(sent, codec, sample.data(), uint32_t(sample.size()), size);
+    };
+    assert(record != std::vector<uint8_t>(own.begin(), own.begin() + size));
+    assert(before(false, av1, own) == 0 && before(false, av1, delimited) == 0);
+    assert(before(false, av1, bare) == size && before(false, av1, {}) == size);
+    for (const uint32_t codec : {avc, hevc, hevcInBand}) assert(before(false, codec, own) == size);   // their samples carry none
+    for (const uint32_t codec : {av1, avc, hevc}) assert(before(true, codec, own) == 0 && before(true, codec, bare) == 0);
+}
+
 static void testVtWireBplistAndEncoderProps() {
     using namespace vtwire;
     // Independent authoritative Apple bplist00 vectors (NSPropertyListBinaryFormat_v1_0 / plistlib.FMT_BINARY).
@@ -443,6 +465,7 @@ int main() {
     testDeviceRoom();
     testUcRegionAndQueueWrap();
     testParseSysResponse();
+    testConfigurationBefore();
     testVtWireBplistAndEncoderProps();
     testAvcInterlaced();
     std::printf("PASS: video_host_test (Iris4 alor regs + HFI Gen2 queues/wrap + SysInit/ImgVer + VtWire bplist00 ASan+UBSan 100%% OK)\n");

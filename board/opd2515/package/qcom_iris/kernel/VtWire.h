@@ -476,6 +476,38 @@ inline bool imageDescription(const uint8_t *p, uint32_t n, ImageDescription &d) 
     return true;
 }
 
+// Whether an AV1 sample already contains an OBU_SEQUENCE_HEADER (type 1): per AV1-ISOBMFF, av1C configOBUs must only be
+// prepended when the first sample omits the sequence header (some muxers write a stale/mismatched seq header in av1C).
+inline bool av1HasSequenceHeader(const uint8_t *p, const uint8_t *end) {
+    while (p < end) {
+        const uint8_t hdr = *p++;
+        const uint8_t obuType = (hdr >> 3) & 0x0fu;
+        const bool hasExt = (hdr & 0x04u) != 0u;
+        const bool hasSize = (hdr & 0x02u) != 0u;
+        if (hasExt) { if (p >= end) break; ++p; }
+        if (obuType == 1u) return true;
+        if (!hasSize) break;
+        uint64_t sz = 0;
+        unsigned shift = 0;
+        while (p < end && shift < 56) {
+            const uint8_t byte = *p++;
+            sz |= uint64_t(byte & 0x7fu) << shift;
+            if (!(byte & 0x80u)) break;
+            shift += 7;
+        }
+        if (sz > uint64_t(end - p)) break;
+        p += sz;
+    }
+    return false;
+}
+
+// How much of the configuration (`size` bytes: the parameter sets of an avcC or hvcC, the OBUs of an av1C) goes before a sample
+// given to the decoder, one given again to a new device session too: all of it before the first, unless an AV1 sample brings its
+// own sequence header. The two may differ (ffmpeg with SVT-AV1 writes an av1C with fewer tools on), and the frame needs its own.
+inline uint32_t configurationBefore(bool sent, uint32_t codec, const uint8_t *sample, uint32_t bytes, uint32_t size) {
+    return sent || (codec == cc("av01") && av1HasSequenceHeader(sample, sample + bytes)) ? 0 : size;
+}
+
 // Apple kVTProfileLevel_* -> V4L2/HFI Gen2 profile & level enums (level == -1 means AutoLevel).
 struct ProfileLevelSpec {
     const char *canonical;

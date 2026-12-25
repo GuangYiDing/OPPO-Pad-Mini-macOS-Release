@@ -2885,10 +2885,10 @@ void clearReplay(Session *s) {
 void replayInputs(Session *s) {
     for (unsigned i = 0; i < s->replayCount; ++i) {
         const Session::Saved &saved = s->replay[i];
-        const uint32_t prefix = s->parametersSent ? 0 : s->parameterSetsSize;
+        const uint32_t prefix = configurationBefore(s->parametersSent, s->codec, saved.bytes, saved.size, s->parameterSetsSize);
         uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(prefix + saved.size));
         if (!bytes) return;
-        memcpy(bytes, s->parameterSets, prefix);
+        if (prefix) memcpy(bytes, s->parameterSets, prefix);
         memcpy(bytes + prefix, saved.bytes, saved.size);
         s->parametersSent = true;
         s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, prefix + saved.size, prefix + saved.size, saved.ptsUs, saved.tid};
@@ -3085,31 +3085,6 @@ int64_t presentationUs(const Atom &sbuf) {
     return value / timescale * 1000000 + value % timescale * 1000000 / timescale;
 }
 
-// Whether an AV1 sample already contains an OBU_SEQUENCE_HEADER (type 1): per AV1-ISOBMFF, av1C configOBUs must only be
-// prepended when the first sample omits the sequence header (some muxers write a stale/mismatched seq header in av1C).
-bool av1HasSequenceHeader(const uint8_t *p, const uint8_t *end) {
-    while (p < end) {
-        const uint8_t hdr = *p++;
-        const uint8_t obuType = (hdr >> 3) & 0x0fu;
-        const bool hasExt = (hdr & 0x04u) != 0u;
-        const bool hasSize = (hdr & 0x02u) != 0u;
-        if (hasExt) { if (p >= end) break; ++p; }
-        if (obuType == 1u) return true;
-        if (!hasSize) break;
-        uint64_t sz = 0;
-        unsigned shift = 0;
-        while (p < end && shift < 56) {
-            const uint8_t byte = *p++;
-            sz |= uint64_t(byte & 0x7fu) << shift;
-            if (!(byte & 0x80u)) break;
-            shift += 7;
-        }
-        if (sz > uint64_t(end - p)) break;
-        p += sz;
-    }
-    return false;
-}
-
 // Whether a sample is a sync sample: HEVC IRAP (16-23), H.264 IDR (5), VP9 KEY_FRAME, or AV1 OBU_SEQUENCE_HEADER.
 bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
     if (s->codec == cc("vp09")) {
@@ -3218,17 +3193,11 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
     if (!bytes) return -12904;
-    uint32_t at = 0;
     const uint8_t start[4] = {0, 0, 0, 1};
-    if (!s->parametersSent) {
-        const bool skipAv1Config = (s->codec == cc("av01")) && av1HasSequenceHeader(sdat.body, sdat.body + sdat.size);
-        if (!skipAv1Config && s->parameterSetsSize) {
-            memcpy(bytes, s->parameterSets, s->parameterSetsSize);
-            at = s->parameterSetsSize;
-        }
-        s->parametersSent = true;
-    }
-    const uint32_t prefix = at;
+    const uint32_t prefix = configurationBefore(s->parametersSent, s->codec, sdat.body, sdat.size, s->parameterSetsSize);
+    if (prefix) memcpy(bytes, s->parameterSets, prefix);
+    uint32_t at = prefix;
+    s->parametersSent = true;
     const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
     // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
     uint8_t tid = 0;
