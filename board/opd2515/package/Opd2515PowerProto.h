@@ -798,6 +798,26 @@ inline uint32_t powerModeTopIdx(uint32_t mode, const ScmiPerfLevel *levels, uint
     return count - 1u;
 }
 
+// "Stay at full speed for so long": true while the lasting load is younger than delayMs. Rest is forgotten at half the pace.
+inline bool cpuHoldLater(uint32_t &loadMs, uint32_t delayMs, bool loaded, uint32_t dtMs) {
+    if (loaded) loadMs = loadMs + dtMs < delayMs + 1000u ? loadMs + dtMs : delayMs + 1000u;
+    else loadMs = loadMs > dtMs / 2u ? loadMs - dtMs / 2u : 0u;
+    return loadMs < delayMs;
+}
+
+// The number of `s6 tune <name> <number>`: 0 = what the mode says, anything else must be in the range. Only digits.
+inline bool tuneNumber(const char *text, uint32_t lo, uint32_t hi, uint32_t &out) {
+    uint32_t v = 0u;
+    if (*text == '\0') return false;
+    for (; *text != '\0'; ++text) {
+        if (*text < '0' || *text > '9' || v > 9999999u) return false;
+        v = v * 10u + static_cast<uint32_t>(*text - '0');
+    }
+    if (v != 0u && (v < lo || v > hi)) return false;
+    out = v;
+    return true;
+}
+
 struct CpuGovDomainState {
     uint32_t curIdx;
     uint32_t lastLimIdx;
@@ -1955,7 +1975,7 @@ inline uint32_t bgCapStep(const BgCapConfig &cfg, BgCapState &st,
 // What kern.opd2515.cmd passes on to the s6 console: only these words. The console can also switch the heat protections off and write registers;
 // that stays with whoever sits at the USB cable. Returns what follows "s6 ", or nullptr.
 inline const char *consoleWordAllowed(const char *line) {
-    static constexpr const char *kWords[] = { "wall" };
+    static constexpr const char *kWords[] = { "wall", "tune" };
     if (line[0] != 's' || line[1] != '6' || line[2] != ' ') return nullptr;
     const char *arg = line + 3;
     for (const char *w : kWords) {

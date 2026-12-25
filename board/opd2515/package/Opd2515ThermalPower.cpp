@@ -584,6 +584,9 @@ static void ufsPreReadDdrBoost(void);
 static volatile uint32_t gPowerMode = kPowerAtStart;   // kern.opd2515.power_mode, PowerMode
 static volatile uint8_t gOwnProfile = kThermalProfileBalanced;   // the profile chosen by hand; "no mode" gives it back
 static CpuBounce gBounce[kScmiMaxDomains];
+// The owner's own values, `s6 tune <name> <value>`; 0 = what the mode says. The largest clocks are gUserCpuCapKhz.
+static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid;
+static uint32_t gHoldLoadMs[kScmiMaxDomains];
 extern "C" unsigned int opd2515_amp_busy;   // XNU patch 0060
 
 __attribute__((noinline))
@@ -788,7 +791,7 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
     opd2515_gpu_get_telemetry(&gt);
     const uint32_t targetKbps = ddrAutoStepCpuOnly(kDdrCpuCfg, gDdr.autoSt,
                                                    busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
-                                                   uiActive, ufsActive, inputActive);
+                                                   uiActive, ufsActive, inputActive || (gTuneMemHigh != 0u && opd2515_buttons_is_screen_off() == 0));
     if (targetKbps != 0u) {
         if (targetKbps >= kDdrCpuCfg.highKbps) {
             if (ddrVoteKbps(targetKbps, true, true) == 0) {
@@ -942,7 +945,7 @@ static void govInitDomains() {
         uint32_t ceilFloor = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, kThermalCeilFloorKhz);
         gGov.tcap[d].init(topS, ceilFloor);
 
-        gGov.cfg[d].headroomPct         = 145u;
+        gGov.cfg[d].headroomPct         = gTuneRamp != 0u ? gTuneRamp : 145u;
         gGov.cfg[d].uiFloorIdx          = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 1651200u);
         gGov.cfg[d].yieldFloorIdx       = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 1267200u);
         gGov.cfg[d].topSustainedIdx     = topS;
@@ -1191,6 +1194,7 @@ static void govTickOnce() {
         const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
         const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
         const bool lowest = gGov.shutdown.latchedReason != 0u || blindNow != ThermalBlind::kSees;
+        const bool ownHold = gPowerMode == kPowerStock && (gTuneHoldMhz | gTuneHoldMs) != 0u;   // whoever chose how long and how fast has chosen the all-core limit too
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = shellCapIdx[d];
             if (d == 0u && bgCapPerfKhz > 0u) {
@@ -1198,11 +1202,14 @@ static void govTickOnce() {
                 if (bidx < effShellCap) effShellCap = bidx;
             }
             const uint32_t topIdx = gScmi.dom[d].topSustainedIdx;
-            const uint32_t modeIdx = powerModeTopIdx(gPowerMode, gScmi.dom[d].levels, gScmi.dom[d].numLevels, d, kStockHoldKhz[d],
-                                                     gBounce[d], gGov.dom[d].curIdx, tickMs, !off && inputActive);
+            const uint32_t holdKhz = gTuneHoldMhz != 0u ? gTuneHoldMhz * 1000u : kStockHoldKhz[d];
+            const bool later = gPowerMode == kPowerStock && cpuHoldLater(gHoldLoadMs[d], gTuneHoldMs,
+                gGov.dom[d].curIdx >= scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, holdKhz), tickMs);
+            const uint32_t modeIdx = powerModeTopIdx(gPowerMode, gScmi.dom[d].levels, gScmi.dom[d].numLevels, d, holdKhz,
+                                                     gBounce[d], gGov.dom[d].curIdx, tickMs, later || (!off && inputActive));
             if (modeIdx < effShellCap) effShellCap = modeIdx;
             gGov.cfg[d].maxBoostIdx = modeIdx > topIdx ? modeIdx : topIdx;
-            if (allCoreHot) {
+            if (allCoreHot && !ownHold) {
                 const uint32_t mcap = __atomic_load_n(&gMcHotCapKhz[d], __ATOMIC_ACQUIRE);
                 if (mcap > 0u) {
                     const uint32_t midx = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, mcap);
@@ -1214,10 +1221,15 @@ static void govTickOnce() {
             const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                 thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff);
             const uint32_t prev  = gGov.dom[d].curIdx;
-            const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
-                                              gGov.cfg[d], gGov.dom[d],
-                                              busiest[d], domTemp[d], tceil, effShellCap,
-                                              p, uiActive, lowest);
+            uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
+                                        gGov.cfg[d], gGov.dom[d],
+                                        busiest[d], domTemp[d], tceil, effShellCap,
+                                        p, uiActive, lowest);
+            if (gTuneCpuMin != 0u && !off && p < 2u && !lowest) {
+                uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, gTuneCpuMin * 1000u);
+                if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
+                if (next < f) gGov.dom[d].curIdx = next = f;
+            }
             if (next != prev) {
                 if (scmiFastSet(d, next)) {
                     __atomic_store_n(&gGov.curMhz[d], (gScmi.dom[d].levels[next].khz + 500u) / 1000u, __ATOMIC_RELEASE);
@@ -2343,7 +2355,7 @@ extern "C" int opd2515_thermal_set_profile(uint32_t p) {
 
 static void powerModeApply(void) {
     const uint32_t mode = gPowerMode;
-    opd2515_amp_busy = powerModeBusyToPrime(mode) ? 1u : 0u;
+    opd2515_amp_busy = powerModeBusyToPrime(mode) && gTuneBusyMid == 0u ? 1u : 0u;
     const uint8_t want = powerModeProfile(mode, gOwnProfile);
     if (__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE) != want) applyThermalProfile(want, false);
     static const char *const kNames[4] = { "stock", "saver", "free", "none" };
@@ -2357,6 +2369,41 @@ extern "C" int opd2515_power_mode_set(uint32_t mode) {
     gPowerMode = mode;
     powerModeApply();
     return 0;
+}
+
+static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
+static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
+static void tuneMode(uint32_t) { powerModeApply(); }
+static void tuneRamp(uint32_t v) {
+    for (uint32_t d = 0; d < kScmiMaxDomains; ++d) __atomic_store_n(&gGov.cfg[d].headroomPct, v != 0u ? v : 145u, __ATOMIC_RELEASE);
+}
+static void tuneBg(uint32_t v) {   // 1 = no limit for background work
+    __atomic_store_n(&gGov.bgCapKhz, v > 1u ? v * 1000u : BgCapConfig{}.capKhz, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGov.bgCapOn, v == 1u ? 0u : 1u, __ATOMIC_RELEASE);
+}
+static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; void (*then)(uint32_t); } kTunes[] = {
+    { "cpu.max0",   600u,  3801u,  nullptr,       tuneCpuMax0 },   // MHz, the six middle cores
+    { "cpu.max1",   600u,  3801u,  nullptr,       tuneCpuMax1 },   // MHz, the two prime cores
+    { "cpu.min",    600u,  2400u,  &gTuneCpuMin,  nullptr },       // MHz while the screen is on
+    { "cpu.hold",   1500u, 3300u,  &gTuneHoldMhz, nullptr },       // MHz a lasting load keeps in the stock mode
+    { "cpu.holdms", 100u,  600000u, &gTuneHoldMs, nullptr },       // ms at full speed before that
+    { "cpu.ramp",   105u,  160u,   &gTuneRamp,    tuneRamp },      // percent of the measured need
+    { "cpu.bg",     1u,    3322u,  &gTuneBgMhz,   tuneBg },        // MHz for pure background work, 1 = no limit
+    { "cpu.busymid", 1u,   1u,     &gTuneBusyMid, tuneMode },      // busy ordinary threads stay on the middle cores
+    { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
+};
+static bool tuneCmd(const char *p) {
+    for (const auto &t : kTunes) {
+        const size_t n = strlen(t.name);
+        if (strncmp(p, t.name, n) != 0 || p[n] != ' ') continue;
+        uint32_t v = 0u;
+        if (!tuneNumber(p + n + 1, t.lo, t.hi, v)) return false;
+        if (t.to) *t.to = v;
+        if (t.then) t.then(v);
+        sm8845_usbcon_printf("\r\n[tune] %s = %u\r\n", t.name, v);
+        return true;
+    }
+    return false;
 }
 
 extern "C" uint32_t opd2515_ddr_get_auto(void) {
@@ -2456,6 +2503,11 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
         return 1;
     }
     if (strcmp(arg, "wall") == 0) { wallExchange(false, 0u); return (gWallRc[0] | gWallRc[1]) != 0 ? -1 : 1; }
+    if (strncmp(arg, "tune ", 5) == 0) {
+        if (tuneCmd(arg + 5)) return 1;
+        sm8845_usbcon_printf("\r\n[tune] refused: %s\r\n", arg + 5);
+        return -1;
+    }
     if (strcmp(arg, "pm chg_resume") == 0) {
         dispatchStage7(kCmdBattResume);
         return 1;

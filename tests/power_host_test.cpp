@@ -1132,9 +1132,27 @@ static void testConsoleWords() {
     // kern.opd2515.cmd: only the words on the list. The rest of the console, first of all what switches the protections off, is not reachable.
     const char *w = consoleWordAllowed("s6 wall");
     assert(w && std::strcmp(w, "wall") == 0);
+    w = consoleWordAllowed("s6 tune cpu.min 900");
+    assert(w && std::strcmp(w, "tune cpu.min 900") == 0);
     for (const char *no : { "", "s", "s6", "s6 ", "s6 wal", "s6 walls", "s6  wall", " s6 wall", "S6 wall", "wall", "thermal gov off", "s6 thermal gov off",
                             "s6 freq gov off", "s6 gpu dcvs off", "s6 pm chg_suspend", "s6 pm", "s6 all", "s6 wifi step power", "swr w 0 0 0", "s6 wall\nthermal gov off" })
         assert(consoleWordAllowed(no) == nullptr);
+}
+
+static void testTunes() {
+    // The number of a setting: digits only, 0 for "as the mode says", nothing outside the range. A refused one leaves the value alone.
+    uint32_t v = 7u;
+    assert(tuneNumber("600", 600u, 2400u, v) && v == 600u && tuneNumber("2400", 600u, 2400u, v) && v == 2400u && tuneNumber("0", 600u, 2400u, v) && v == 0u);
+    v = 7u;
+    static const char *const kRefused[] = { "", "599", "2401", "-1", "1e3", "900 ", " 900", "900MHz", "4294967896", "99999999999999999999" };   // the ninth is 600 after 32 bits
+    for (const char *text : kRefused) assert(!tuneNumber(text, 600u, 2400u, v) && v == 7u);
+    uint32_t load = 0u, ms = 0u;
+    assert(!cpuHoldLater(load, 0u, true, 12u));   // no delay: the stock rule at once
+    for (load = 0u; cpuHoldLater(load, 10000u, true, 12u); ms += 12u) {}
+    assert(ms >= 9900u && ms <= 10000u);
+    for (int k = 0; k < 100; ++k) assert(!cpuHoldLater(load, 10000u, true, 200u));   // stays down while the load goes on
+    for (ms = 0u; ms < 30000u; ms += 12u) (void)cpuHoldLater(load, 10000u, false, 12u);
+    assert(load == 0u);
 }
 
 #include "../board/opd2515/package/Opd2515Rproc.h"
@@ -1257,6 +1275,7 @@ int main() {
     testScmiPerf();
     testPowerModes();
     testConsoleWords();
+    testTunes();
     testBatteryAndFbPerf();
     testThermalProtectionAndShellGears();
     testCpuGovernorAndBoost();
