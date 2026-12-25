@@ -79,6 +79,7 @@ TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
+BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
 KERNEL_MACHO = BUILD_DIR.parents[1] / "kernel/kernel.macho"
@@ -703,6 +704,7 @@ def gate_c_host_unit_test(
         ("touch_eval_bench", TOUCH_EVAL_BENCH_CPP),
         ("kbd_host_test", KBD_HOST_TEST_CPP),
         ("unlock_host_test", UNLOCK_HOST_TEST_CPP),
+        ("buttons_host_test", BUTTONS_HOST_TEST_CPP),
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
         ("awdl_host_test", AWDL_HOST_TEST_CPP),
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),
@@ -974,6 +976,11 @@ def gate_c_host_unit_test(
     if run_macos and swift_onboard.is_file() and swift_onboard_test.is_file():
         jobs.append(lambda: _run_swift("onboarding_core_swift_test", [swift_onboard, swift_onboard_test]))
 
+    swift_lock_policy = ROOT / "tools/tablet/OPDTouchControl/OPDLockScreenPolicyCore.swift"
+    swift_lock_policy_test = ROOT / "tests/lock_screen_policy_swift_test.swift"
+    if run_macos and swift_lock_policy.is_file() and swift_lock_policy_test.is_file():
+        jobs.append(lambda: _run_swift("lock_screen_policy_swift_test", [swift_lock_policy, swift_lock_policy_test]))
+
     swift_sanitizer = ROOT / "tools/tablet/OPDTouchControl/OPDLogSanitizer.swift"
     swift_sanitizer_test = ROOT / "tests/log_sanitizer_swift_test.swift"
     if run_macos and swift_sanitizer.is_file() and swift_sanitizer_test.is_file():
@@ -1160,6 +1167,20 @@ def gate_c_host_unit_test(
             )
         )
 
+    cs_bitmap_test = ROOT / "tests/test_cs_bitmap_text_fixup.py"
+    if run_portable and cs_bitmap_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_cs_bitmap_text_fixup",
+                cs_bitmap_test,
+                [
+                    ROOT / "board/opd2515/patches/xnu/0023-opd2515-upl-abort-needed-and-decmpfs-4k-verify.patch",
+                    ROOT / "board/opd2515/patches/xnu/0044-opd2515-cs-bitmap-skip-text-fixup-pages.patch",
+                    ROOT / "board/opd2515/patches/xnu/series",
+                ],
+            )
+        )
+
     lic_test = ROOT / "tests/test_license_compliance.py"
     if run_portable and lic_test.is_file():
         lic_watched = [
@@ -1253,6 +1274,7 @@ def gate_c_host_unit_test(
                 "tests/power_thermal_sim_host_test.cpp",
             ],
         ),
+        ("test_display_icc_extractor", "tests/test_display_icc_extractor.py", ["scripts/extract_display_icc.py"]),
     ):
         tpath = ROOT / test_rel
         if run_portable and tpath.is_file():
