@@ -442,6 +442,8 @@ AudioxElfModule *audiox_elf_load(const char *path,
             }
         }
     }
+    // dyn_phdr points into file_buf: keep only its value before the buffer is released.
+    const uint64_t dyn_vaddr = dyn_phdr->p_vaddr;
     free(file_buf);
 
     AudioxElfModule *mod = (AudioxElfModule *)calloc(1, sizeof(AudioxElfModule));
@@ -453,7 +455,7 @@ AudioxElfModule *audiox_elf_load(const char *path,
     mod->map_size = map_size;
     mod->uses_jit = uses_jit;
 
-    const Elf64_Dyn *dyn = (const Elf64_Dyn *)(mod->base + dyn_phdr->p_vaddr);
+    const Elf64_Dyn *dyn = (const Elf64_Dyn *)(mod->base + dyn_vaddr);
     const Elf64_Rela *rela = NULL;
     size_t relasz = 0;
     const Elf64_Rela *jmprel = NULL;

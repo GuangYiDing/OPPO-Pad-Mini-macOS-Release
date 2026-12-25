@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors.
 //
-// Runtime OplusAudioX DSP engine wrapping user-supplied libMNN.so,
+// Runtime OplusAudioX DSP engine using native MNN and user-supplied
 // liboplus_audiox.so, SPK_*_lvl*.bin, and SPAT_AUDIOX_ROOMMODEL_*_SPK.bin.
 
 #ifndef OPD_AUDIOX_ENGINE_H
@@ -48,7 +48,7 @@ int audiox_parse_scene(const char *name);
 const char *audiox_scene_name(AudioxScene scene);
 
 // Create and initialize an OplusAudioX engine from `fw_dir`, which must contain
-// lib64/libMNN.so, lib64/liboplus_audiox.so, etc/audio/audiox_param/SPK_*_lvl*.bin,
+// lib64/liboplus_audiox.so, etc/audio/audiox_param/SPK_*_lvl*.bin,
 // and etc/spatializer/SPAT_AUDIOX_ROOMMODEL_{MUSIC,MOVIE}_SPK.bin.
 AudioxEngine *audiox_engine_create(const char *fw_dir, AudioxScene scene, int vol_idx, int verbose);
 
@@ -70,6 +70,12 @@ int audiox_engine_process_i16_480(AudioxEngine *eng, const int16_t *in_lr, int16
 
 // Process exactly AUDIOX_BLOCK_FRAMES (480) stereo interleaved float32 frames ([-1, 1]).
 int audiox_engine_process_f32_480(AudioxEngine *eng, const float *in_lr, float *out_lr);
+
+#ifdef OPD_AUDIOX_HOST_TEST
+// Test seam compiled only into the host test. When non-NULL, it replaces the
+// DSP reinit call and its return value becomes the configure() result.
+extern int (*audiox_engine_test_fail_reinit)(void *spat_obj);
+#endif
 
 #ifdef __cplusplus
 }

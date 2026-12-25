@@ -1,6 +1,8 @@
 # OPDAudioX — Native macOS ARM64 Userspace Port of Stock OplusAudioX
 
-> **100% open-source macOS userspace loader & CoreAudio HAL bridge** (`BSD-2-Clause-Patent`), zero proprietary binaries committed. Dynamically loads the user's own Android ARM64 `liboplus_audiox.so` + `libMNN.so` + `SPK_*_lvl*.bin` + `SPAT_AUDIOX_ROOMMODEL_*_SPK.bin` natively on macOS ARM64 (zero emulation, full NEON + `NEON_OPT_FFT_FLOAT`) and feeds directly into the closed-loop TFA9866 Smart PA (`OPPO Pad Mini Speakers`).
+OPDAudioX links [MNN 2.9.2](https://github.com/alibaba/MNN/tree/2.9.2) statically for macOS ARM64 and loads the speaker DSP and presets from your own tablet. MNN is an Apache-2.0 dependency. Keep the upstream license and applicable third-party notices with any redistributed binaries.
+
+The Android MNN build uses register `x18`, which [Apple reserves on ARM64](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms). The daemon and CLI ignore any extracted `libMNN.so`. The native bridge supports the MNN imports used by the tested OPD2515 AudioX version `0x25122401`.
 
 ## Architecture
 
@@ -13,7 +15,7 @@ OPDAudioX.driver  (/Library/Audio/Plug-Ins/HAL/OPDAudioX.driver)
   ▼
 opd-audioxd  (/usr/local/bin/opd-audioxd, LaunchDaemon org.unixnu.opd-audioxd)
   │  AArch64 ELF64 loader + Bionic→Darwin ABI shim + TPIDR_EL0→TPIDRRO_EL0 canary bridge
-  │  Runs user-supplied liboplus_audiox.so + libMNN.so (480-frame / 10 ms Q31 blocks)
+  │  Runs user-supplied liboplus_audiox.so + native MNN (480-frame / 10 ms Q31 blocks)
   │  Auto-selects SPK_<SCENE>_lvl<1..5>.bin + SPAT_AUDIOX_ROOMMODEL_{MUSIC,MOVIE}_SPK.bin
   │  Mirrors macOS Volume +/- & Mute to hardware Speaker; stops AudioUnit on idle (0% CPU)
   ▼
@@ -23,15 +25,27 @@ OPPO Pad Mini Speakers (Opd2515AudioDevice → ADSP SpeakerBoost 7.0 Closed-Loop
 ## Runtime Files (User-Supplied from Own OPD2515 Android)
 
 Place your own extracted files under `/Users/macos/Library/Firmware/audiox/`:
-- `lib64/libMNN.so`
 - `lib64/liboplus_audiox.so`
 - `etc/audio/audiox_param/SPK_{COMMON,MOVIE,MUSIC,GAME1,GAME2,VOICE}_lvl{1..5}.bin`
 - `etc/spatializer/SPAT_AUDIOX_ROOMMODEL_{MUSIC,MOVIE}_SPK.bin`
 
 ## Build & Install
 
+Use an Apple Silicon Mac with Xcode command line tools and CMake. The first build downloads the pinned MNN source archive and checks its SHA-256 before extraction. For offline builds, pass `MNN_ARCHIVE=/absolute/path/to/MNN-2.9.2.tar.gz` to make. The archive must match the GitHub tag tarball specified in the Makefile.
+
 ```bash
 make -C tools/tablet/OPDAudioX all
+```
+
+For an offline DSP smoke test, set `FW_DIR` to the directory containing `lib64/` and `etc/`. This processes synthetic input in memory without starting CoreAudio. It checks all six scenes, including the game2 volume 14 → 15 transition, 8,000 consecutive movie blocks, and recovery after a failed preset load. Switching presets rebuilds the DSP object because the previous preset can close the AIDE model. Within one preset, volume updates reuse the object.
+
+```bash
+make -C tools/tablet/OPDAudioX test-runtime FW_DIR=/absolute/path/to/audiox
+```
+
+Run installation only on the target tablet. It restarts CoreAudio. When building on a Mac, copy the installation script and its adjacent build products and launch plist to the tablet first.
+
+```bash
 bash tools/tablet/OPDAudioX/install.sh
 ```
 

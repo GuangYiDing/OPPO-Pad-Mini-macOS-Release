@@ -3,7 +3,7 @@
 //
 // opd-audioxd: isolated macOS ARM64 userspace audio daemon bridging
 // OPDAudioX.driver (CoreAudio HAL shared-memory ring) -> native AArch64
-// OplusAudioX DSP (liboplus_audiox.so + libMNN.so + SPK_*_lvl*.bin +
+// OplusAudioX DSP (liboplus_audiox.so + native MNN + SPK_*_lvl*.bin +
 // SPAT_AUDIOX_ROOMMODEL_*_SPK.bin) -> hardware "OPPO Pad Mini Speakers".
 //
 // Features:
@@ -517,6 +517,9 @@ int main(int argc, char **argv) {
             if (rc == 0) {
                 applied_scene = ctx.want_scene;
                 applied_vol_idx = vol_idx;
+            } else {
+                // Retry even if the user returns to the last successful preset.
+                applied_vol_idx = -1;
             }
         }
 

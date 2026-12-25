@@ -2,6 +2,7 @@
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors.
 
 #include "audiox_engine.h"
+#include "audiox_preset.h"
 #include "audiox_bionic_shim.h"
 #include "audiox_elf_loader.h"
 
@@ -39,12 +40,17 @@ typedef int (*fn_spat_roommodel_set)(void *spat_obj, const void *rm_buf, int rm_
 typedef int (*fn_spat_process_stereo)(void *spat_obj, const int32_t *in_q31, int32_t *out_q31,
                                       int frames, AudioxVolParam *vp);
 
+#ifdef OPD_AUDIOX_HOST_TEST
+// Host-test seam, absent from the daemon and CLI: makes the next reinit fail
+// without touching the vendor DSP.
+int (*audiox_engine_test_fail_reinit)(void *spat_obj);
+#endif
+
 struct AudioxEngine {
     char fw_dir[PATH_MAX];
     int verbose;
     int enabled;
 
-    AudioxElfModule *mnn_mod;
     AudioxElfModule *audiox_mod;
 
     fn_spat_get_version            p_get_version;
@@ -164,8 +170,14 @@ static int apply_room_model(AudioxEngine *eng, AudioxScene scene) {
     return rc;
 }
 
+static void close_model(AudioxEngine *eng) {
+    if (!eng->spat_obj || !eng->p_get_aide_hdl || !eng->p_ncnn_close) return;
+    void *aide = eng->p_get_aide_hdl(eng->spat_obj);
+    if (aide) eng->p_ncnn_close(aide);
+}
+
 int audiox_engine_configure(AudioxEngine *eng, AudioxScene scene, int vol_idx, float gain_db) {
-    if (!eng || !eng->spat_obj) return -1;
+    if (!eng) return -1;
     if ((int)scene < 0 || scene >= AUDIOX_SCENE_COUNT) scene = AUDIOX_SCENE_MUSIC;
     if (vol_idx < 0) vol_idx = 0;
     if (vol_idx > 16) vol_idx = 16;
@@ -173,10 +185,9 @@ int audiox_engine_configure(AudioxEngine *eng, AudioxScene scene, int vol_idx, f
     if (gain_db < -758.0f) gain_db = -758.0f;
 
     int lvl = audiox_vol_index_to_level(vol_idx);
-    eng->vol_idx = vol_idx;
-    eng->gain_db = gain_db;
-
-    if (eng->configured && eng->scene == scene && eng->vol_level == lvl) {
+    if (audiox_can_reuse_preset(eng->configured, eng->scene, eng->vol_level, scene, vol_idx)) {
+        eng->vol_idx = vol_idx;
+        eng->gain_db = gain_db;
         return 0;
     }
 
@@ -198,27 +209,26 @@ int audiox_engine_configure(AudioxEngine *eng, AudioxScene scene, int vol_idx, f
         return -3;
     }
 
-    // When switching scenes (e.g. music -> movie), re-create spat_obj cleanly
-    // because non-movie scenes close the internal MNN AIDE model during reinit.
-    if (eng->configured && eng->scene != scene) {
-        if (eng->p_get_aide_hdl && eng->p_ncnn_close && eng->spat_obj) {
-            void *aide = eng->p_get_aide_hdl(eng->spat_obj);
-            if (aide) eng->p_ncnn_close(aide);
-        }
-        memset(eng->obj_mem, 0, eng->obj_sz);
-        memset(eng->ws_mem, 0, eng->ws_sz);
-        eng->spat_obj = NULL;
-        int crc = eng->p_create_init(&eng->spat_obj, eng->obj_mem, eng->ws_mem, AUDIOX_DEV_SPEAKER);
-        if (crc != 0 || !eng->spat_obj) {
-            fprintf(stderr, "[audiox] re-create_init_obj_stereo failed rc=%d\n", crc);
-            free(fbuf);
-            return crc ? crc : -4;
-        }
-        eng->audiox_hdl = eng->p_get_audiox_hdl(eng->spat_obj);
-        if (!eng->audiox_hdl) {
-            free(fbuf);
-            return -5;
-        }
+    // Reinit alone cannot reopen a closed AIDE session (game2 lvl4 -> lvl5).
+    // Invalidate before mutating the object. A failed load must never reach DSP.
+    eng->configured = 0;
+    close_model(eng);
+    memset(eng->obj_mem, 0, eng->obj_sz);
+    memset(eng->ws_mem, 0, eng->ws_sz);
+    eng->spat_obj = NULL;
+    eng->audiox_hdl = NULL;
+    void *obj = NULL;
+    int crc = eng->p_create_init(&obj, eng->obj_mem, eng->ws_mem, AUDIOX_DEV_SPEAKER);
+    if (crc != 0 || !obj) {
+        fprintf(stderr, "[audiox] create_init_obj_stereo failed rc=%d\n", crc);
+        free(fbuf);
+        return crc ? crc : -4;
+    }
+    eng->spat_obj = obj;
+    eng->audiox_hdl = eng->p_get_audiox_hdl(obj);
+    if (!eng->audiox_hdl) {
+        free(fbuf);
+        return -5;
     }
 
     int rc = eng->p_update_obj(eng->spat_obj, AUDIOX_DEV_SPEAKER, (int)scene, lvl, 0, 0, 0);
@@ -245,6 +255,11 @@ int audiox_engine_configure(AudioxEngine *eng, AudioxScene scene, int vol_idx, f
         fprintf(stderr, "[audiox] set_paras(%zu B) failed rc=%d\n", para_bytes, rc);
         return rc;
     }
+#ifdef OPD_AUDIOX_HOST_TEST
+    if (audiox_engine_test_fail_reinit)
+        rc = audiox_engine_test_fail_reinit(eng->spat_obj);
+    else
+#endif
     rc = eng->p_reinit_obj(eng->spat_obj);
     if (rc != 0) {
         fprintf(stderr, "[audiox] reinit_obj failed rc=%d\n", rc);
@@ -256,6 +271,8 @@ int audiox_engine_configure(AudioxEngine *eng, AudioxScene scene, int vol_idx, f
         return rc;
     }
 
+    eng->vol_idx = vol_idx;
+    eng->gain_db = gain_db;
     eng->scene = scene;
     eng->vol_level = lvl;
     eng->configured = 1;
@@ -264,6 +281,15 @@ int audiox_engine_configure(AudioxEngine *eng, AudioxScene scene, int vol_idx, f
                 audiox_scene_name(scene), vol_idx, lvl, para_bytes);
     }
     return 0;
+}
+
+static void *resolve_audiox(const char *name, void *ctx) {
+#ifdef OPD_AUDIOX_NATIVE_MNN
+    extern void *audiox_mnn_resolve(const char *);
+    void *native = audiox_mnn_resolve(name);
+    if (native) return native;
+#endif
+    return audiox_bionic_resolve(name, ctx);
 }
 
 AudioxEngine *audiox_engine_create(const char *fw_dir, AudioxScene scene, int vol_idx, int verbose) {
@@ -276,18 +302,10 @@ AudioxEngine *audiox_engine_create(const char *fw_dir, AudioxScene scene, int vo
 
     if (verbose) audiox_bionic_set_log_level(4);
 
-    char mnn_path[PATH_MAX], ax_path[PATH_MAX];
-    snprintf(mnn_path, sizeof(mnn_path), "%s/lib64/libMNN.so", fw_dir);
+    char ax_path[PATH_MAX];
     snprintf(ax_path, sizeof(ax_path), "%s/lib64/liboplus_audiox.so", fw_dir);
-
-    eng->mnn_mod = audiox_elf_load(mnn_path, NULL, 0, audiox_bionic_resolve, NULL, verbose);
-    if (!eng->mnn_mod) {
-        fprintf(stderr, "[audiox] failed to load '%s'\n", mnn_path);
-        audiox_engine_destroy(eng);
-        return NULL;
-    }
-    AudioxElfModule *deps[1] = {eng->mnn_mod};
-    eng->audiox_mod = audiox_elf_load(ax_path, deps, 1, audiox_bionic_resolve, NULL, verbose);
+    // Android libMNN uses Darwin-reserved x18. Never map it, even as fallback.
+    eng->audiox_mod = audiox_elf_load(ax_path, NULL, 0, resolve_audiox, NULL, verbose);
     if (!eng->audiox_mod) {
         fprintf(stderr, "[audiox] failed to load '%s'\n", ax_path);
         audiox_engine_destroy(eng);
@@ -340,21 +358,6 @@ AudioxEngine *audiox_engine_create(const char *fw_dir, AudioxScene scene, int vo
         audiox_engine_destroy(eng);
         return NULL;
     }
-    memset(eng->obj_mem, 0, eng->obj_sz);
-    memset(eng->ws_mem,  0, eng->ws_sz);
-
-    int rc = eng->p_create_init(&eng->spat_obj, eng->obj_mem, eng->ws_mem, AUDIOX_DEV_SPEAKER);
-    if (rc != 0 || !eng->spat_obj) {
-        fprintf(stderr, "[audiox] create_init_obj_stereo failed rc=%d obj=%p\n", rc, eng->spat_obj);
-        audiox_engine_destroy(eng);
-        return NULL;
-    }
-    eng->audiox_hdl = eng->p_get_audiox_hdl(eng->spat_obj);
-    if (!eng->audiox_hdl) {
-        fprintf(stderr, "[audiox] get_audiox_handle returned NULL\n");
-        audiox_engine_destroy(eng);
-        return NULL;
-    }
 
     // Preload room models (kept resident while spat_obj references them)
     char rm_path[PATH_MAX];
@@ -372,16 +375,12 @@ AudioxEngine *audiox_engine_create(const char *fw_dir, AudioxScene scene, int vo
 
 void audiox_engine_destroy(AudioxEngine *eng) {
     if (!eng) return;
-    if (eng->p_get_aide_hdl && eng->p_ncnn_close && eng->spat_obj) {
-        void *aide = eng->p_get_aide_hdl(eng->spat_obj);
-        if (aide) eng->p_ncnn_close(aide);
-    }
+    close_model(eng);
     free(eng->rm_music);
     free(eng->rm_movie);
     free(eng->obj_mem);
     free(eng->ws_mem);
     audiox_elf_unload(eng->audiox_mod);
-    audiox_elf_unload(eng->mnn_mod);
     free(eng);
 }
 
@@ -399,6 +398,7 @@ int audiox_engine_is_enabled(const AudioxEngine *eng) {
 
 int audiox_engine_process_i16_480(AudioxEngine *eng, const int16_t *in_lr, int16_t *out_lr) {
     if (!eng || !in_lr || !out_lr) return -1;
+    if (!eng->configured) return -2;
     const size_t nf = AUDIOX_BLOCK_FRAMES;
     if (!eng->enabled) {
         if (out_lr != in_lr) memcpy(out_lr, in_lr, nf * AUDIOX_CHANNELS * sizeof(int16_t));
@@ -430,6 +430,7 @@ int audiox_engine_process_i16_480(AudioxEngine *eng, const int16_t *in_lr, int16
 
 int audiox_engine_process_f32_480(AudioxEngine *eng, const float *in_lr, float *out_lr) {
     if (!eng || !in_lr || !out_lr) return -1;
+    if (!eng->configured) return -2;
     const size_t nf = AUDIOX_BLOCK_FRAMES;
     if (!eng->enabled) {
         if (out_lr != in_lr) memcpy(out_lr, in_lr, nf * AUDIOX_CHANNELS * sizeof(float));

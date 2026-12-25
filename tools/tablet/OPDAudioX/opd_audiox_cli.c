@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors.
 //
-// S1 standalone CLI tool: loads user-supplied Android libMNN.so +
+// S1 standalone CLI tool: uses native MNN and loads the user-supplied
 // liboplus_audiox.so natively on macOS ARM64 and processes a 16-bit stereo WAV
 // (auto-resampling 44.1 kHz -> 48 kHz if needed), reporting DSP version,
 // throughput, RMS/peak, and channel delta.
