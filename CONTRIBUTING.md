@@ -18,6 +18,7 @@
 | **[.agents/skills/opd2515-rca/SKILL.md](.agents/skills/opd2515-rca/SKILL.md)** | 所有性能、发热、功耗、掉帧、掉线、稳定性类 PR 必须遵守的 **E0–E3 证据门禁 + Skeptic 审稿** |
 | **[.agents/skills/opd2515-pad-gui/SKILL.md](.agents/skills/opd2515-pad-gui/SKILL.md)** | 所有 macOS UI / 触控 / 虚拟键盘 / 锁屏类 PR 必须遵守的 **Act vs Assert 验收规范** |
 | **[.agents/skills/opd2515-fast-bringup/SKILL.md](.agents/skills/opd2515-fast-bringup/SKILL.md)** | 驱动 Bring-Up、0 按键探针闭环与本地 `capture/` 缓存逆向 Runbook |
+| **[.agents/skills/opd2515-pr-review/SKILL.md](.agents/skills/opd2515-pr-review/SKILL.md)** | 所有非纯文档 PR 提交前强制遵守的**零上下文冷视角软件 Diff Review 五门禁**（时间窗语义、队列保序、生命周期对称性、L-20 停机门控与可测边界） |
 
 ---
 

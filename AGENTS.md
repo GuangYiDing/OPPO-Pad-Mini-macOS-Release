@@ -10,7 +10,8 @@
 > - **[.agents/skills/opd2515-rca/SKILL.md](.agents/skills/opd2515-rca/SKILL.md)**：性能/发热/功耗/掉线/卡顿类 PR 强制遵守的 **E0–E3 证据门禁 + 独立 Skeptic 审稿** SOP。
 > - **[.agents/skills/opd2515-pad-gui/SKILL.md](.agents/skills/opd2515-pad-gui/SKILL.md)**：宿主机自动化操作平板 macOS GUI 与 E2E UI 验收 SOP（`scripts/pad_ui.py`）。
 > - **[.agents/skills/opd2515-fast-bringup/SKILL.md](.agents/skills/opd2515-fast-bringup/SKILL.md)**：硬件 Bring-Up、缓存逆向、0 按键迭代与防空转 Runbook。
-- **[.agents/skills/opd2515-report-issue/SKILL.md](.agents/skills/opd2515-report-issue/SKILL.md)**：AI Agent 一键采集现场、补齐触发步骤、查重脱敏并上报 GitHub Issue SOP（`scripts/report_issue.py`）。
+> - **[.agents/skills/opd2515-report-issue/SKILL.md](.agents/skills/opd2515-report-issue/SKILL.md)**：AI Agent 一键采集现场、补齐触发步骤、查重脱敏并上报 GitHub Issue SOP（`scripts/report_issue.py`）。
+> - **[.agents/skills/opd2515-pr-review/SKILL.md](.agents/skills/opd2515-pr-review/SKILL.md)**：所有非纯文档 PR 提交前强制遵守的**零上下文冷视角软件 Diff Review 五门禁** SOP（时间窗语义、队列保序、生命周期对称性、停机屏障与可测边界）。
 
 ---
 
@@ -38,7 +39,7 @@
 
 ## 第二部分：源码开发与 PR 贡献强制工作流（所有 PR 必须遵守）
 
-> 所有向本仓库提交的代码、补丁、脚本与配置 PR，无论人工编写还是 AI 辅助生成，**必须完整遵守以下 7 条工程铁律**；未遵守的 PR 将被 CI 拦截或要求修改。
+> 所有向本仓库提交的代码、补丁、脚本与配置 PR，无论人工编写还是 AI 辅助生成，**必须完整遵守以下工程铁律**；未遵守的 PR 将被 CI 拦截或要求修改。
 
 ### 1. 跨仓库 7 个独立 Fork 规范（严禁新建旧 `.patch` 目录）
 本仓库仅保留 `board/opd2515/patches/xnu/`。以下 7 个仓库均在 `GuangYiDing/*` 下通过 **`opd2515`** 分支维护：`UniXNU`、`DarwinBoot`、`RamBlock`、`ArmSmmu4K`、`XnuPrelink`、`AdrenoMetal`、`gbl_root_canoe`。
@@ -54,7 +55,7 @@
 - **Hot-Toggle First**：新增深度休眠（`C4/CL5/SS3`）、IFPC、真息屏或激进调频特性首轮验证必须默认 **OFF**，先经串口热开关实机验稳后再设为默认开启。
 
 ### 4. 真·同源主机单测与“测试非自证”原则
-- 协议编解码、硬件描述符、状态机与算法逻辑必须抽离为零内核依赖的共享头文件/模块，**内核驱动与 `tests/` 主机单测必须 `#include` 编译同一份生产源码**（严禁测抄写副本）。
+- 协议编解码、硬件描述符、状态机与算法逻辑必须抽离为零内核依赖的共享头文件/模块，**内核驱动与 `tests/` 主机单测必须 `#include` 编译同一份生产源码**（严禁测抄写副本）。新增队列、定时器与状态追踪器同样须抽离到零内核依赖头文件（严禁内联塞入数千行 `.cpp` 驱动导致不可测），时间窗/槽位池单测须覆盖脉冲后静默推进时间与槽位复用 FIFO 保序。
 - 所有逻辑/协议/Bug 修复 PR 必须附带 **Fail-before-Fix** 回归用例，且预期向量来自独立权威来源（RFC / IEEE / AOSP / 原厂真值），禁止用修改后代码自身输出充当断言预期。
 - 提交前必须全绿通过：
   ```bash
@@ -92,6 +93,11 @@
 ### 10. 发布新版本镜像强制全量重打随行套件
 - 每次准备发布新版本镜像或打新 Release Tag 前，**必须**执行 `bash scripts/package_companions.sh`，从最新 `tools/tablet/` 源码全量重新编译、签名并打包 `releases/companion/` 下全部 5 套随行套件（`OPDTouchControl.app.tar.zst`、`OPDCamera-kit.tar.zst`、`OPDUnlock-kit.tar.zst`、`opd-hw-check.tar.zst`、`OPDPenBridge-kit.tar.zst`），同时刷新并校验 `releases/SHA256SUMS.txt`，确保用户始终获取最新随行套件。
 - 必须先执行 `bash scripts/package_companions.sh`，再执行 `python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust` 与 `bash scripts/build_and_audit.sh` / `scripts/build_ota_manifest.py`，避免 `OPDCamera.systemextension` 的 TrustCache CDHash 或 OTA 清单资产与最新随行套件脱节。
+
+### 11. 提交 PR 前强制「零上下文冷视角软件 Diff Review」（`opd2515-pr-review`）
+凡非纯文档 PR，在实现完成且 Gate C 单测通过后、提交或更新 PR 前，**必须**按 [.agents/skills/opd2515-pr-review/SKILL.md](.agents/skills/opd2515-pr-review/SKILL.md) 完成一轮**零上下文冷视角审查**（由独立只读审稿人执行，优先跨模型/新会话，**严禁传入排查对话历史**，仅审 `git diff <base>..HEAD` 及触及的完整生命周期函数）：
+- **五门禁逐项过检**：① 时间窗与轮询语义（区分事件跨度与墙钟流逝、防无符号下溢与陈旧条目延迟触发、覆盖脉冲后静默推进三联测试）；② 容器保序与跨路径交接（槽位池复用 per-key FIFO 保序、切队列排空屏障、状态结构抽离至零内核依赖头文件）；③ 全生命周期路径对称性（冷启动 / 热重启 `created && !started` / 错误恢复 / 停止休眠四列核对）；④ 停机屏障与并发入口门控对齐（`L-20`，先清所有并发入口实际检查的门控标志再排空/删资源/等待 FW，清理异步队列并在锁内二次检查）；⑤ 验证盲区与生命周期复测（触及 `start/stop/sleep/recover` 的真机验证须覆盖 `stop → start` 热重启与停机并发流量，未覆盖项须在 PR `已知未覆盖场景 / 局限性` 如实披露）。
+- 审查结论为 `FIX_BEFORE_PR` 时，必须先修复缺陷并补齐 `Red → Green` Gate C 单测、复审通过后再推 PR。
 
 ---
 
