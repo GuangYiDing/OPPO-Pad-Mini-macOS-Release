@@ -960,6 +960,7 @@ struct AwdlPeerEntry {
     uint16_t awAnchorSeq = 0u;
     uint16_t awPeriodTu = 16u;
     uint64_t awAnchorLocalUs = 0u;
+    uint64_t lastUnicastRxMs = 0u;
 };
 
 struct AwdlEngineState {
@@ -1124,10 +1125,64 @@ struct AwdlEngineState {
         return static_cast<uint8_t>((awSeq >> 2) & 0x0fu);
     }
 
+    static constexpr uint32_t kAwdlSparseMaxSlots     = 3u;     // <= 3/16 slots on curChan (e.g. idle iPhone/Mac 2/16)
+    static constexpr uint64_t kAwdlRecentRxReplyMs    = 20u;    // immediate same-AW reply fast-path after unicast RX
+    static constexpr uint16_t kAwdlColdWakeAwWindowTu = 24u;    // opening 24 TU of 64 TU slot (covers 16 TU AW + margin)
+
+    uint32_t countPeerChanSlots(const uint8_t peerMac[6], uint8_t curChan) const {
+        if (!peerMac || (peerMac[0] & 1u) != 0u || curChan == 0u) return 0u;
+        for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
+            if (peers[i].inUse && memcmp(peers[i].mac, peerMac, 6u) == 0) {
+                if (!peers[i].hasChanSeq) return 0u;
+                uint32_t slots = 0u;
+                for (uint32_t s = 0u; s < 16u; ++s) {
+                    if (peers[i].chanSeq[s] == curChan) slots++;
+                }
+                return slots;
+            }
+        }
+        return 0u;
+    }
+
+    void notePeerUnicastRx(const uint8_t srcMac[6], uint64_t nowMs) {
+        if (!srcMac || (srcMac[0] & 1u) != 0u) return;
+        AwdlPeerEntry *peer = findPeer(srcMac);
+        if (!peer) return;
+        peer->lastUnicastRxMs = nowMs;
+    }
+
+    // Returns true iff peerMac sent us a unicast data frame within windowMs (default 20 ms),
+    // proving it is awake on curChan RIGHT NOW so a handshake reply (SYN-ACK / ACK / PIN / Echo)
+    // can transmit immediately in the same 16 TU AW instead of waiting 512 ms for the next AW.
+    bool isPeerRecentlyRx(const uint8_t peerMac[6], uint64_t nowMs,
+                          uint64_t windowMs = kAwdlRecentRxReplyMs) const {
+        if (!peerMac || (peerMac[0] & 1u) != 0u || windowMs == 0u) return false;
+        for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
+            if (peers[i].inUse && memcmp(peers[i].mac, peerMac, 6u) == 0) {
+                const uint64_t rxMs = peers[i].lastUnicastRxMs;
+                return (rxMs != 0u && nowMs >= rxMs && (nowMs - rxMs) < windowMs);
+            }
+        }
+        return false;
+    }
+
+    // Returns true iff peerMac advertises a sparse schedule on curChan (1..3 of 16 slots, e.g.
+    // idle iPhone/Mac seq=56,149,6,149). Under cross-channel MCC, sparse peers stay on the
+    // dedicated AW-aligned 0x7009 wake queue across multi-packet handshakes (TCP SYN/SYN-ACK/ACK,
+    // TLS, AirDrop PIN) until their MIF upgrades ChanSeq to dense (>= 4/16 slots, e.g. 149,149,6,149),
+    // at which point traffic automatically promotes to full-speed TCL Bank 1 RAW.
+    bool isPeerSparseOnChan(const uint8_t peerMac[6], uint8_t curChan) const {
+        const uint32_t slots = countPeerChanSlots(peerMac, curChan);
+        return (slots >= 1u && slots <= kAwdlSparseMaxSlots);
+    }
+
     // Returns true if peerMac is expected to be tuned to `curChan` right now (or unknown/multicast).
     // Prefers the target peer's own AW sync anchor (handles cross-cluster peers where Pad's elected
     // topMaster belongs to a different AWDL cluster than peerMac), falling back to global master sync phase.
-    bool isPeerOnChanNow(const uint8_t peerMac[6], uint64_t nowLocalTsfUs, uint8_t curChan) const {
+    // When coldAwOnly == true, narrows a multi-AW slot (eawTu >= 32 TU) to its opening 24 TU window
+    // (covering the 16 TU AW + margin) where idle sparse peers actually listen.
+    bool isPeerOnChanNow(const uint8_t peerMac[6], uint64_t nowLocalTsfUs, uint8_t curChan,
+                         bool coldAwOnly = false) const {
         if (!peerMac || (peerMac[0] & 1u) != 0u || curChan == 0u) return true;
         const AwdlPeerEntry *peer = nullptr;
         for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
@@ -1144,15 +1199,23 @@ struct AwdlEngineState {
         if (!hasCurChanAnywhere) return true; // never stall forever if peer doesn't advertise curChan
         uint16_t txDownTu = 0u;
         uint8_t slot = 0u;
+        uint32_t eawTu = kAwdlAwPeriodTu * 4u;
         if (peer->hasSyncPhase) {
+            const uint32_t awP = peer->awPeriodTu ? peer->awPeriodTu : kAwdlAwPeriodTu;
+            const uint32_t pm  = peer->presenceMode ? peer->presenceMode : 4u;
+            eawTu = awP * pm;
             slot = computeChanSeqSlotFromAnchor(nowLocalTsfUs, peer->awAnchorLocalUs, peer->awAnchorSeq,
                                                 peer->awPeriodTu, peer->presenceMode, &txDownTu);
         } else if (hasMasterSyncPhase) {
+            const uint32_t awP = masterAwPeriodTu ? masterAwPeriodTu : kAwdlAwPeriodTu;
+            const uint32_t pm  = masterPresenceMode ? masterPresenceMode : 4u;
+            eawTu = awP * pm;
             slot = currentChanSeqSlot(nowLocalTsfUs, &txDownTu);
         } else {
             return true;
         }
         if (peer->chanSeq[slot] != curChan) return false;
+        if (coldAwOnly && eawTu >= 32u && txDownTu < (eawTu - kAwdlColdWakeAwWindowTu)) return false;
         // Avoid transmitting in the final 3 TU of a single-slot curChan window if the next slot hops away
         uint8_t nextSlot = static_cast<uint8_t>((slot + 1u) & 0x0fu);
         if (txDownTu <= 3u && peer->chanSeq[nextSlot] != curChan) return false;

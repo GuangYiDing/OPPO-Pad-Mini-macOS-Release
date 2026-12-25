@@ -1723,6 +1723,74 @@ static void testWifiDiagAndVrmAgg() {
         // 4. Active wedged TCL data (dataActive=true, tclConsecErr >= 8): fast recovery at threshold = 6
         assert(!awdlShouldAutoRecover(5u, 20000u, 10000u, true, 8u));
         assert(awdlShouldAutoRecover(6u, 20000u, 10000u, true, 8u));
+        // 5. Finding 4A: single offline/sparse peer pushing tclConsecErr >= 8 must NOT nuke an active peer
+        //    when recent AWDL unicast RX proves vdev 1 data plane is still alive (threshold stays 24).
+        assert(!awdlShouldAutoRecover(6u, 20000u, 10000u, true, 12u, true));
+        assert(!awdlShouldAutoRecover(23u, 20000u, 10000u, true, 12u, true));
+        assert(awdlShouldAutoRecover(24u, 20000u, 10000u, true, 12u, true));
+        assert(awdlShouldAutoRecover(6u, 20000u, 10000u, true, 12u, false));
+
+        // 6. Finding 4A: beaconless vdev 1 (WMI_VDEV_TYPE_AP) mandatory init params (E3-verified on WCN7750 .310)
+        static_assert(kVdevParamDisableCabq == 0x86u, "QCA fw-api WMI_VDEV_PARAM_DISABLE_CABQ");
+        {
+            bool sawTxRaw = false, sawRxRaw = false, sawDropUnenc = false, sawDisableCabq = false;
+            for (const auto &vp : kAwdlVdevInitParams) {
+                if (vp.paramId == kVdevParamTxEncapType && vp.value == 0u) sawTxRaw = true;
+                if (vp.paramId == kVdevParamRxDecapType && vp.value == 0u) sawRxRaw = true;
+                if (vp.paramId == kVdevParamDropUnencry && vp.value == 0u) sawDropUnenc = true;
+                if (vp.paramId == kVdevParamDisableCabq && vp.value == 1u) sawDisableCabq = true;
+                // Strictly forbid unsupported .310 FW no-op 0x60 (STA_KICKOUT) and unverified 0x31
+                assert(vp.paramId != 0x60u && vp.paramId != 0x31u);
+            }
+            assert(sawTxRaw && sawRxRaw && sawDropUnenc && sawDisableCabq);
+            uint8_t cmd[16] = {};
+            uint32_t clen = buildWmiVdevSetParamCmd(cmd, 1u, kVdevParamDisableCabq, 1u);
+            assert(clen == 16u);
+            assert(rdLe32(cmd + 0x00u) == makeTlvHdr(kTlvVdevSetParamFixed, 0x0cu));
+            assert(rdLe32(cmd + 0x04u) == 1u);
+            assert(rdLe32(cmd + 0x08u) == 0x86u);
+            assert(rdLe32(cmd + 0x0cu) == 1u);
+        }
+
+        // 7. Finding 4B: sparse cold peer wake routing via 0x7009 on cross-channel MCC ONLY
+        //    (protects .310 SCC ch149/ch149, #136 multicast, and warm/non-sparse Mac mini <-> Pad TCL)
+        assert(awdlSelectDataTxOffchan(0u, true, false, true, true));   // MCC + HW peer + sparse cold -> 0x7009 wake
+        assert(!awdlSelectDataTxOffchan(0u, true, false, true, false)); // MCC + HW peer + warm/dense -> TCL VHT80
+        assert(!awdlSelectDataTxOffchan(0u, false, false, true, true)); // SCC (.310 baseline) -> TCL even if sparse cold
+        assert(awdlSelectDataTxOffchan(0u, false, true, true, false));  // SCC multicast (#136) -> 0x7009
+        assert(awdlSelectDataTxOffchan(0u, true, true, true, false));   // MCC multicast -> 0x7009
+        assert(!awdlSelectDataTxOffchan(2u, true, false, true, true));  // force TCL overrides sparse cold
+
+        // 8. Finding 4C: rate-limited immediate & AW-aligned MIF during idle cross-channel MCC
+        //    (unblocks iPhone -> Pad discovery while protecting en0 coexistence throughput)
+        // 8a. Idle cross-channel MCC, en0 idle: immMif >= 250ms, masterSlot >= 450ms, fallback >= 500ms
+        assert(!awdlShouldSendMif(true, false, false, false, true, 249u));
+        assert(awdlShouldSendMif(true, false, false, false, true, 250u));
+        assert(!awdlShouldSendMif(true, false, false, true, false, 449u));
+        assert(awdlShouldSendMif(true, false, false, true, false, 450u));
+        assert(!awdlShouldSendMif(true, false, false, false, false, 499u));
+        assert(awdlShouldSendMif(true, false, false, false, false, 500u));
+        // 8b. Idle cross-channel MCC, en0 active: throttled to protect en0 (imm >= 500ms, slot >= 750ms, fallback >= 1000ms)
+        assert(!awdlShouldSendMif(true, false, true, false, true, 499u));
+        assert(awdlShouldSendMif(true, false, true, false, true, 500u));
+        assert(!awdlShouldSendMif(true, false, true, true, false, 749u));
+        assert(awdlShouldSendMif(true, false, true, true, false, 750u));
+        assert(!awdlShouldSendMif(true, false, true, false, false, 999u));
+        assert(awdlShouldSendMif(true, false, true, false, false, 1000u));
+        // 8c. Active cross-channel MCC: imm/slot >= 250ms, fallback >= 300ms
+        assert(!awdlShouldSendMif(true, true, true, false, true, 249u));
+        assert(awdlShouldSendMif(true, true, true, false, true, 250u));
+        assert(!awdlShouldSendMif(true, true, true, true, false, 249u));
+        assert(awdlShouldSendMif(true, true, true, true, false, 250u));
+        assert(!awdlShouldSendMif(true, true, true, false, false, 299u));
+        assert(awdlShouldSendMif(true, true, true, false, false, 300u));
+        // 8d. Same-channel (.310 baseline): slot >= 80ms, imm >= 120ms, fallback >= 220ms
+        assert(!awdlShouldSendMif(false, false, false, true, false, 79u));
+        assert(awdlShouldSendMif(false, false, false, true, false, 80u));
+        assert(!awdlShouldSendMif(false, false, false, false, true, 119u));
+        assert(awdlShouldSendMif(false, false, false, false, true, 120u));
+        assert(!awdlShouldSendMif(false, false, false, false, false, 219u));
+        assert(awdlShouldSendMif(false, false, false, false, false, 220u));
     }
 }
 

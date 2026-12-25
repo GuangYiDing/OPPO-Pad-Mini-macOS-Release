@@ -812,6 +812,99 @@ void test_per_peer_cross_cluster_sync_phase() {
     assert(!stSmallTsf.isPeerOnChanNow(peerBMac, 10000ULL + 25ULL * 1024ULL, 149u));
 }
 
+void test_sparse_cold_peer_wake_and_non_sticky_recovery() {
+    const uint8_t selfMac[6]   = { 0xc2, 0xef, 0x10, 0xba, 0xd4, 0x80 };
+    const uint8_t iphoneMac[6] = { 0x62, 0xaa, 0x7d, 0xee, 0x47, 0xa9 }; // idle sparse iPhone (2/16 on ch149)
+    const uint8_t macMac[6]    = { 0xae, 0x5e, 0xe0, 0x3a, 0x4d, 0x25 }; // dense active Mac mini (11/16 on ch149)
+
+    uint8_t sparseSeq[16] = { 56, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0 };
+    uint8_t denseSeq[16]  = {};
+    fillCountryChanSeq("CN", denseSeq, nullptr, nullptr); // 11/16 on ch149
+
+    auto makeMif = [](const uint8_t src[6], uint16_t nextAwSeq, uint16_t txDownTu,
+                      const uint8_t seq[16], uint8_t *out, uint32_t cap) -> uint32_t {
+        AwdlBuildActionParams p = {};
+        p.subtype = kAwdlSubtypeMif;
+        p.srcMac = src;
+        p.masterChan = 149u;
+        p.nextAwChan = 149u;
+        p.phyTxTimeUs = 0x10000000u;
+        p.targetTxTimeUs = 0x10000000u;
+        p.nextAwSeq = nextAwSeq;
+        p.txDownCounter = txDownTu;
+        p.remainingAwLen = 16u;
+        memcpy(p.chanSeq, seq, 16u);
+        memcpy(p.topMaster, src, 6u);
+        memcpy(p.syncAddr, src, 6u);
+        p.topMasterMetric = 512u;
+        p.selfMetric = 512u;
+        p.distToMaster = 0u;
+        return buildAwdlActionFrame80211(out, cap, p);
+    };
+
+    AwdlEngineState st;
+    st.init(selfMac, "CN", 60u);
+    uint8_t frmIph[1024] = {}, frmMac[1024] = {};
+    const uint64_t t0 = 2000000ULL;
+    // Slot 2 = ch149 at t0 (nextAwSeq=9, txDownTu=64 => start of slot 2!)
+    uint32_t lenIph = makeMif(iphoneMac, 9u, 64u, sparseSeq, frmIph, sizeof(frmIph));
+    uint32_t lenMac = makeMif(macMac,    9u, 64u, denseSeq,  frmMac, sizeof(frmMac));
+    assert(lenIph > kAwdl80211MgmtHdr && lenMac > kAwdl80211MgmtHdr);
+    assert(st.onRxActionBody(frmIph + kAwdl80211MgmtHdr, lenIph - kAwdl80211MgmtHdr,
+                             iphoneMac, kAwdlBssid, -32, 5745u, t0, 10000u) != nullptr);
+    assert(st.onRxActionBody(frmMac + kAwdl80211MgmtHdr, lenMac - kAwdl80211MgmtHdr,
+                             macMac, kAwdlBssid, -30, 5745u, t0, 10000u) != nullptr);
+
+    // 1. Slot counting & schedule-density classification (Finding 4B v2):
+    //    Sparse peer (1..3/16 slots on ch149, e.g. idle iPhone or Mac mini seq=56,149,6,149) MUST
+    //    stay on 0x7009 wake path across multi-packet handshakes (TCP SYN -> SYN-ACK -> ACK, ping6,
+    //    AirDrop PIN) even after unicast RX — premature flip to TCL on 1 RX/ACK kills TCP handshakes
+    //    with 100% r2 under cross-channel MCC. Dense peer (>= 4/16 slots) ALWAYS uses TCL Bank 1 RAW.
+    assert(st.countPeerChanSlots(iphoneMac, 149u) == 2u);
+    assert(st.countPeerChanSlots(macMac, 149u) == 11u);
+    assert(st.isPeerSparseOnChan(iphoneMac, 149u));
+    assert(!st.isPeerSparseOnChan(macMac, 149u));
+    assert(!st.isPeerSparseOnChan(iphoneMac, 44u)); // 0 slots on ch44 -> false (not sparse on ch44)
+
+    // 2. Unicast RX does NOT prematurely kick a still-sparse peer onto TCL, while arming the
+    //    < 20ms same-AW immediate-reply fast-path (isPeerRecentlyRx).
+    assert(!st.isPeerRecentlyRx(iphoneMac, 10200u));
+    st.notePeerUnicastRx(iphoneMac, 10200u);
+    assert(st.isPeerSparseOnChan(iphoneMac, 149u));       // still 2/16 sparse -> stays on awdlWakeQ
+    assert(st.isPeerRecentlyRx(iphoneMac, 10200u));       // 0ms delta -> immediate same-AW reply
+    assert(st.isPeerRecentlyRx(iphoneMac, 10219u));       // 19ms < 20ms -> immediate same-AW reply
+    assert(!st.isPeerRecentlyRx(iphoneMac, 10220u));      // >= 20ms -> back to coldAwOnly alignment
+    assert(!st.isPeerRecentlyRx(iphoneMac, 10199u));      // underflow guard (nowMs < lastUnicastRxMs)
+
+    // 3. Automatic promotion to full-speed TCL the instant the peer upgrades ChanSeq to dense (>= 4/16)
+    //    and automatic fallback to awdlWakeQ when the peer returns to idle sparse (<= 3/16).
+    uint8_t frmIphDense[1024] = {};
+    uint32_t lenIphDense = makeMif(iphoneMac, 9u, 64u, denseSeq, frmIphDense, sizeof(frmIphDense));
+    assert(st.onRxActionBody(frmIphDense + kAwdl80211MgmtHdr, lenIphDense - kAwdl80211MgmtHdr,
+                             iphoneMac, kAwdlBssid, -30, 5745u, t0 + 100000ULL, 10500u) != nullptr);
+    assert(st.countPeerChanSlots(iphoneMac, 149u) == 11u);
+    assert(!st.isPeerSparseOnChan(iphoneMac, 149u));      // promoted to TCL VHT80 immediately!
+    // Return to idle sparse -> automatically back to awdlWakeQ
+    assert(st.onRxActionBody(frmIph + kAwdl80211MgmtHdr, lenIph - kAwdl80211MgmtHdr,
+                             iphoneMac, kAwdlBssid, -32, 5745u, t0 + 200000ULL, 20000u) != nullptr);
+    assert(st.countPeerChanSlots(iphoneMac, 149u) == 2u);
+    assert(st.isPeerSparseOnChan(iphoneMac, 149u));
+
+    // 4. coldAwOnly window narrowing in isPeerOnChanNow():
+    //    Slot 2 is ch149 (eawTu = 64 TU). Opening 24 TU = txDownTu in [40..64].
+    //    At t0 + 4 TU: txDownTu = 60 -> inside opening 24 TU AW -> both hot & coldAwOnly true
+    assert(st.isPeerOnChanNow(iphoneMac, t0 + 200000ULL + 4ULL * 1024ULL, 149u, false));
+    assert(st.isPeerOnChanNow(iphoneMac, t0 + 200000ULL + 4ULL * 1024ULL, 149u, true));
+    //    At t0 + 24 TU: txDownTu = 40 -> boundary -> still true
+    assert(st.isPeerOnChanNow(iphoneMac, t0 + 200000ULL + 24ULL * 1024ULL, 149u, true));
+    //    At t0 + 200000 + 25 TU: txDownTu = 39 -> past opening 24 TU AW -> hot TCL still true, coldAwOnly FALSE!
+    assert(st.isPeerOnChanNow(iphoneMac, t0 + 200000ULL + 25ULL * 1024ULL, 149u, false));
+    assert(!st.isPeerOnChanNow(iphoneMac, t0 + 200000ULL + 25ULL * 1024ULL, 149u, true));
+    //    Off-channel slot 3 (t0 + 200000 + 68 TU): both false
+    assert(!st.isPeerOnChanNow(iphoneMac, t0 + 200000ULL + 68ULL * 1024ULL, 149u, false));
+    assert(!st.isPeerOnChanNow(iphoneMac, t0 + 200000ULL + 68ULL * 1024ULL, 149u, true));
+}
+
 } // namespace
 
 int main() {
@@ -825,6 +918,7 @@ int main() {
     test_continuity_service_allowlist_and_priority();
     test_single_mac_mcc_vht80_guard();
     test_per_peer_cross_cluster_sync_phase();
+    test_sparse_cold_peer_wake_and_non_sticky_recovery();
     std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + per-peer cross-cluster phase + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority + MCC VHT80 guard ASan+UBSan) 100%% OK!\n");
     return 0;
 }
