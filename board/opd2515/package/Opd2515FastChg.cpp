@@ -310,6 +310,7 @@ struct FastChgState {
     uint32_t pdStuck = 0u;                 // times in a row 5 V were not confirmed
     PdLow pdLow = {};
     PdSelection pdSel = {};
+    bool pdNearFull = false;               // the battery had 4.5 V: computePdBuckPlan
     PpsHandoffGate ppsHandoff = {};
     DualCpState dualCp = {};
     SvoocFsm fsm = {};
@@ -1625,6 +1626,7 @@ void forgetSupply() {
     opd2515_battery_set_icl(-1, 0u);
     gFc.pdProbedThisPlug = false;
     gFc.pdSel = {};
+    gFc.pdNearFull = false;
     gFc.pdLow.looks = 0u;
     if (__atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u && gFc.pdLow.times < 255u) gFc.pdLow.times++;
     gFc.ppsReqMv = 0u;
@@ -1706,7 +1708,7 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool limPaused, uint32_t
         forgetSupply();
         return;                                     // its profiles are read again first
     }
-    const PdBuckPlan plan = computePdBuckPlan(gFc.pdSel, tempUse, plugCap() != 0u ? armedLevel : 0u, limPaused);
+    const PdBuckPlan plan = computePdBuckPlan(gFc.pdSel, tempUse, opd2515_watch::cellMv(t.watch, 0u), gFc.pdNearFull, plugCap() != 0u ? armedLevel : 0u, limPaused);
     if (!plan.enableCharging) {
         if (__atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u && !dropPdVoltage(limPaused ? "charging is paused" : "too cold or too hot")) return;
         __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);

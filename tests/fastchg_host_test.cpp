@@ -480,19 +480,29 @@ static void testUsbPdAndPpsPolicy(void) {
     assert(!s0.hasPps && !s0.hasFixedHv && s0.fixedMv == 5000u);
 
     // 5. Buck plan policy (cool / user-capped / warm / hot / 80% limit paused / disarmed)
-    const PdBuckPlan pCool = computePdBuckPlan(s1, 2300, 61u, false);
-    assert(pCool.enableCharging && pCool.fixedPdMv == 9000u &&
-           pCool.iclUa == 3000000);
-    const PdBuckPlan pArmCap = computePdBuckPlan(s1, 2300, 15u, false);
-    assert(pArmCap.enableCharging && pArmCap.fixedPdMv == 9000u && pArmCap.iclUa == 1500000);
-    const PdBuckPlan pWarm = computePdBuckPlan(s1, 4200, 61u, false);
+    // The input current: "oplus_spec,input-power-mw" 13500, "oplus_spec,pd-iclmax-ma" 2000 (oplus_chg_wired.c:655-664).
+    bool full = false;
+    const PdBuckPlan pCool = computePdBuckPlan(s1, 2300, 4000u, full, 61u, false);
+    assert(pCool.enableCharging && pCool.fixedPdMv == 9000u && pCool.iclUa == 1500000);
+    assert(computePdBuckPlan(s3, 2300, 4000u, full, 61u, false).iclUa == 1125000);
+    PdSelection small = s1;
+    small.fixedMaxMa = 1200u;
+    assert(computePdBuckPlan(small, 2300, 4000u, full, 61u, false).iclUa == 1200000);
+    const PdBuckPlan pArmCap = computePdBuckPlan(s1, 2300, 4000u, full, 12u, false);
+    assert(pArmCap.enableCharging && pArmCap.fixedPdMv == 9000u && pArmCap.iclUa == 1200000);
+    const PdBuckPlan pWarm = computePdBuckPlan(s1, 4200, 4000u, full, 61u, false);
     assert(pWarm.enableCharging && pWarm.fixedPdMv == 9000u);
-    const PdBuckPlan pHot = computePdBuckPlan(s1, 4600, 61u, false);
+    const PdBuckPlan pHot = computePdBuckPlan(s1, 4600, 4000u, full, 61u, false);
     assert(pHot.enableCharging && pHot.fixedPdMv == 5000u && pHot.iclUa == 2000000);
-    const PdBuckPlan pLim = computePdBuckPlan(s1, 2300, 61u, true);
+    const PdBuckPlan pLim = computePdBuckPlan(s1, 2300, 4000u, full, 61u, true);
     assert(!pLim.enableCharging && pLim.fixedPdMv == 5000u);
-    const PdBuckPlan pOff = computePdBuckPlan(s1, 2300, 0u, false);
-    assert(pOff.enableCharging && pOff.fixedPdMv == 5000u);
+    const PdBuckPlan pOff = computePdBuckPlan(s1, 2300, 4000u, full, 0u, false);
+    assert(pOff.enableCharging && pOff.fixedPdMv == 5000u && pOff.iclUa == 2000000);
+    // 5 V from 4.5 V on ("oplus_spec,vbatt_pdqc_to_5v_thr" = 0x1194), and not back and forth.
+    assert(computePdBuckPlan(s1, 2300, 4499u, full, 61u, false).fixedPdMv == 9000u && !full);
+    assert(computePdBuckPlan(s1, 2300, 4500u, full, 61u, false).fixedPdMv == 5000u && full);
+    assert(computePdBuckPlan(s1, 2300, 4300u, full, 61u, false).fixedPdMv == 5000u && full);
+    assert(computePdBuckPlan(s1, 2300, 4299u, full, 61u, false).fixedPdMv == 9000u && !full);
 
     // Which answer is the thread's. It waits for "5 V" while the battery driver's own settings are answered, in every order. The one that
     // counts is refused, the others are fine: refused is what the thread must hear.

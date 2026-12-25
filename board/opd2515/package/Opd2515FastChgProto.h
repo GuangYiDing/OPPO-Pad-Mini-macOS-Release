@@ -1360,8 +1360,14 @@ struct PdBuckPlan {
     int32_t  iclUa;          // 1000000..3000000
 };   // the battery's own limits (FCC, FV) are the battery driver's: computeBuckThermalLimit
 
-static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCentiC,
+// The stock driver's rules for a fixed voltage: 13.5 W and never more than 2 A from the charger ("oplus_spec,input-power-mw", "..,pd-iclmax-ma",
+// oplus_chg_wired.c:655-664), and 5 V as soon as the battery has 4.5 V ("..,vbatt_pdqc_to_5v_thr", 1488-1499). It raises the voltage again only
+// for another reason; here it waits for a battery that has really been emptied. nearFull: that has happened.
+constexpr uint32_t kPdInputMw = 13500u, kPdMaxMa = 2000u;
+constexpr uint32_t kPdFullMv = 4500u, kPdAgainMv = 4300u;
+static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCentiC, uint32_t vbatMv, bool &nearFull,
                                            uint32_t armedLevel, bool limitPaused) {
+    nearFull = vbatMv >= (nearFull ? kPdAgainMv : kPdFullMv);
     PdBuckPlan p = {};
     if (limitPaused || batCentiC < 0 || batCentiC >= 5300) {
         p.enableCharging = false;
@@ -1370,17 +1376,12 @@ static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCe
         return p;
     }
     p.enableCharging = true;
-    uint32_t iclMa = (sel.fixedMaxMa >= 1000u) ? sel.fixedMaxMa : 2000u;
-    if (iclMa > 3000u) iclMa = 3000u;
-    if (armedLevel > 0u && armedLevel * 100u < iclMa) {
-        iclMa = (armedLevel * 100u < 1000u) ? 1000u : (armedLevel * 100u);
-    }
-    if (batCentiC >= 4500) {
-        p.fixedPdMv = 5000u;
-        if (iclMa > 2000u) iclMa = 2000u;
-    } else {
-        p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
-    }
+    p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv && batCentiC < 4500 && !nearFull) ? sel.fixedMv : 5000u;
+    uint32_t iclMa = (sel.fixedMaxMa >= 1000u) ? sel.fixedMaxMa : kPdMaxMa;
+    const uint32_t byPower = kPdInputMw * 1000u / p.fixedPdMv;
+    const uint32_t most = byPower < kPdMaxMa ? byPower : kPdMaxMa;
+    if (iclMa > most) iclMa = most;
+    if (armedLevel > 0u && armedLevel * 100u < iclMa) iclMa = armedLevel > 10u ? armedLevel * 100u : 1000u;
     p.iclUa = static_cast<int32_t>(iclMa * 1000u);
     return p;
 }
