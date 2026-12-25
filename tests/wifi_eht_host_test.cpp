@@ -548,6 +548,9 @@ static void testRefusals() {
     mac[5] = 2; assert(r.find(mac));
     mac[5] = 9; assert(r.find(mac));
     r.clear();
+    // 0xfffe: nobody answered. A refusal carries the status of the other side and is final.
+    assert(ehtAfterFailure(true, 0xfffeu, 0u) == kEhtOnceMore && ehtAfterFailure(true, 0xfffeu, 1u) == kEhtWithout);
+    assert(ehtAfterFailure(true, 37u, 0u) == kEhtWithout && ehtAfterFailure(false, 0xfffeu, 0u) == kEhtWithout);
     assert(!r.find(mac) && r.count[kFailLost] == 0);
 }
 

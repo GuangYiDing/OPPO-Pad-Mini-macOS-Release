@@ -552,6 +552,13 @@ enum EhtFail : uint8_t {
 };
 constexpr uint64_t kEhtTrialMs = 60000u;
 
+// After a failed join. No answer at all is no verdict on 802.11be: once more the same way, and only then without it.
+enum EhtNext : uint8_t { kEhtStop = 0, kEhtOnceMore, kEhtWithout };
+constexpr uint16_t kNoAnswer = 0xfffeu;
+inline EhtNext ehtAfterFailure(bool authOrAssoc, uint16_t status, uint32_t silentTries) {
+    return authOrAssoc && status == kNoAnswer && silentTries == 0u ? kEhtOnceMore : kEhtWithout;
+}
+
 struct EhtRefusals {
     struct Entry {
         bool     used;

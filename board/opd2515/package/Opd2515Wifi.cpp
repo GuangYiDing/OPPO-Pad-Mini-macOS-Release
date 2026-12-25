@@ -480,6 +480,11 @@ struct WifiCtrlState {
     uint32_t ehtJoins = 0u;
     uint32_t ehtLinks = 0u;
     uint32_t ehtHeRetries = 0u;
+    uint32_t ehtRetries = 0u;            // joins repeated with 802.11be because nobody answered
+    uint32_t ehtSilentTries = 0u;        // of this join
+    uint64_t ehtChanListMs = 0u;         // when the channel list was sent again
+    uint32_t joinTxEnd[4] = {};          // how the frames of the last try ended: sent, thrown away, looked at, no acknowledgement
+    struct { uint8_t stage; uint16_t status; uint32_t listMs; uint32_t txEnd[4]; } ehtSilent = {};   // last join without an answer
     opd2515_eht::EhtApInfo ehtAp = {};   // worker only
     opd2515_eht::EhtRefusals ehtRefusals = {}; // survives a restart of the Wi-Fi processor
     uint32_t txRelHist[16] = {};
@@ -1931,6 +1936,10 @@ uint32_t wmiDrainEvents(uint32_t maxBurst, bool verbose);
 
 // ---- 802.11be (Wi-Fi 7) for the station: one link, off by default. Worker thread only, except for the switch itself. ----
 
+void noteJoinTx(uint32_t descId, uint32_t status) {
+    if ((descId & 0x8000u) == 0u && (gWifi.staState == OPD_STA_AUTH || gWifi.staState == OPD_STA_ASSOC)) gWifi.joinTxEnd[status & 3u]++;
+}
+
 // Under gWifi.lock, for the access point a join has picked. The 802.11ax decision is already made and stays valid.
 __attribute__((noinline))
 void wifiEhtDecide(const Opd2515WifiBss &ap) {
@@ -1976,17 +1985,21 @@ void wifiEhtPrepareVdev() {
 }
 
 // The firmware's channel list says where 802.11be is allowed. Sent again only when the switch has changed.
+// Returns true if it was sent: the firmware starts over with every channel, and may keep quiet on the DFS ones, which 160 MHz at
+// 5180-5320 MHz includes, until it has heard an access point there.
 __attribute__((noinline))
-void wifiEhtSyncChanList() {
+bool wifiEhtSyncChanList() {
     if (__atomic_exchange_n(&gWifi.ehtForget, false, __ATOMIC_ACQ_REL)) gWifi.ehtRefusals.clear();
     const bool want = gWifi.ehtEnabled;
-    if (!gWifi.chanListSent || want == gWifi.ehtChanListSent) return;
+    if (!gWifi.chanListSent || want == gWifi.ehtChanListSent) return false;
     const uint32_t len = buildWmiScanChanListCmd(gWifi.wmiTlvBuf, sizeof(gWifi.wmiTlvBuf), kDefaultScanFreqs,
                                                  kDefaultScanFreqCount, gWifi.vdevPdevId, false, want);
-    if (!len || !wmiSendCmd(kWmiCmdScanChanList, gWifi.wmiTlvBuf, len)) return;
+    if (!len || !wmiSendCmd(kWmiCmdScanChanList, gWifi.wmiTlvBuf, len)) return false;
     gWifi.ehtChanListSent = want;
+    gWifi.ehtChanListMs = wifiNowMs();
     IOSleep(30);
     wmiDrainEvents(16u, false);
+    return true;
 }
 
 __attribute__((noinline))
@@ -1996,9 +2009,9 @@ void wifiEhtRefuse(opd2515_eht::EhtFail why, uint32_t status) {
                          static_cast<uint32_t>(why), status);
 }
 
-// A join failed. True: try the same join again at once, this time without 802.11be.
+// A join failed. True: try the same join again at once; without 802.11be if it was refused.
 __attribute__((noinline))
-bool wifiEhtRetryWithout(uint8_t stage, uint16_t status) {
+bool wifiEhtRetry(uint8_t stage, uint16_t status) {
     if (!gWifi.connEht) {
         if (stage == OPD_JSTG_SAE) gWifi.ehtRefusals.keysFailedWithout(gWifi.connBssid);
         return false;
@@ -2008,12 +2021,26 @@ bool wifiEhtRetryWithout(uint8_t stage, uint16_t status) {
         wifiEhtRefuse(opd2515_eht::kFailKeys, status);
         return false;
     }
-    wifiEhtRefuse((stage == OPD_JSTG_PEER_ASSOC || stage == OPD_JSTG_VDEV_UP) ? opd2515_eht::kFailPeer : opd2515_eht::kFailAssoc, status);
+    const bool authOrAssoc = stage == OPD_JSTG_AUTH || stage == OPD_JSTG_ASSOC;
+    if (authOrAssoc && status == opd2515_eht::kNoAnswer) {
+        gWifi.ehtSilent.stage = stage;
+        gWifi.ehtSilent.status = status;
+        gWifi.ehtSilent.listMs = gWifi.ehtChanListMs ? static_cast<uint32_t>(wifiNowMs() - gWifi.ehtChanListMs) : 0u;
+        memcpy(gWifi.ehtSilent.txEnd, gWifi.joinTxEnd, sizeof(gWifi.joinTxEnd));
+    }
+    const bool onceMore = opd2515_eht::ehtAfterFailure(authOrAssoc, status, gWifi.ehtSilentTries) == opd2515_eht::kEhtOnceMore;
+    if (!onceMore) wifiEhtRefuse((stage == OPD_JSTG_PEER_ASSOC || stage == OPD_JSTG_VDEV_UP) ? opd2515_eht::kFailPeer : opd2515_eht::kFailAssoc, status);
     // Somebody wants something else meanwhile
     if (ringFaulted() || __atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&gSocWantAsleep, __ATOMIC_ACQUIRE) != 0u ||
         __atomic_load_n(&gWifi.queuedConnGen, __ATOMIC_ACQUIRE) != gWifi.activeConnGen) return false;
-    gWifi.ehtHeRetries++;
+    if (onceMore) {
+        gWifi.ehtSilentTries++;
+        gWifi.ehtRetries++;
+        sm8845_usbcon_printf("[wifi] JOIN: no answer, once more with 802.11be\r\n");
+    } else {
+        gWifi.ehtHeRetries++;
+    }
     return true;
 }
 
@@ -2731,6 +2758,11 @@ void wifiEhtPrintState() {
                          gWifi.ehtJoins, gWifi.ehtLinks, gWifi.ehtHeRetries,
                          n[opd2515_eht::kFailStart], n[opd2515_eht::kFailAssoc], n[opd2515_eht::kFailPeer],
                          n[opd2515_eht::kFailKeys], n[opd2515_eht::kFailLost], n[opd2515_eht::kFailCrash]);
+    if (gWifi.ehtSilent.status) {
+        const auto &e = gWifi.ehtSilent;
+        sm8845_usbcon_printf("[wifi]   last join without an answer: stage=%u, %u ms after a new channel list; frames sent=%u thrown away=%u looked at=%u noAck=%u; repeated=%u\r\n",
+                             e.stage, e.listMs, e.txEnd[0], e.txEnd[1], e.txEnd[2], e.txEnd[3], gWifi.ehtRetries);
+    }
     if (gWifi.connEht) {
         const PeerEhtCap &c = gWifi.connEhtCap;
         sm8845_usbcon_printf("[wifi]   peer mac=0x%04x phy=0x%08x/0x%08x/0x%02x ops=0x%02x rx=0x%04x/0x%04x tx=0x%04x/0x%04x\r\n",
@@ -3022,6 +3054,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
                 gWifi.awdlMgmtTxConsecErr++;
             }
         }
+        if (tlvLen >= 0x0cu) noteJoinTx(descId, st);
         if (st != 0u) sm8845_usbcon_printf("[wifi] WMI MGMT_TX_COMP desc=0x%x status=%u\r\n", descId, st);
     } else if (evtId == kWmiEvtMgmtTxBundleComp) {
         // WMI_MGMT_TX_BUNDLE_COMPLETION_EVENTID (0x7007):
@@ -3055,6 +3088,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
             opd_wifi_fault_note(WF_MGMT, descId, st);
             gWifi.authTxTrack.noteComp(descId, st);
             apMgmtEnded(descId, st);
+            noteJoinTx(descId, st);
             if (descId & 0x8000u) {
                 if (st == 0u) {
                     gWifi.awdlMgmtTxCompOk++;
@@ -6728,9 +6762,11 @@ void wifiDoConnect(const PendingConnectReq &req) {
     const bool replacingLink = gWifi.vdevUp || gWifi.peerCreated || gWifi.vdevStarted;
     if (replacingLink && wifiDoDisconnect()) return failEarly();
     if (opd2515_wifi_teardown_pending()) return failEarly();
-    wifiEhtSyncChanList();
+    bool newChanList = wifiEhtSyncChanList();
+    gWifi.ehtSilentTries = 0u;
 
-join_again: // once at most, after a join with 802.11be has failed
+join_again: // twice at most, after a join with 802.11be has failed
+    memset(gWifi.joinTxEnd, 0, sizeof(gWifi.joinTxEnd));
     failStage = OPD_JSTG_NONE;
     failStatus = 0u;
     failRes = OPD_WIFI_RES_FAIL;
@@ -6821,17 +6857,26 @@ join_again: // once at most, after a join with 802.11be has failed
         return found;
     };
 
+    auto directedScan = [&](const uint32_t *mhz, uint32_t count) {
+        if (!wifiStartScanHw(req.ssid, req.ssidLen, mhz, count)) return;
+        for (uint32_t ms = 0; ms < 4500u && gWifi.scanActive; ms += 5u) {
+            wmiDrainEvents(16u, false);
+            IOSleep(5);
+        }
+        if (gWifi.scanActive) wifiStopActiveScan(500u);
+    };
+
     int bestIdx = findMatchingAp();
+    if (bestIdx >= 0 && newChanList) {   // let the firmware hear it first
+        newChanList = false;
+        const uint32_t mhz = gWifi.connFreqMhz;
+        directedScan(&mhz, 1u);
+        bestIdx = findMatchingAp();
+    }
     if (bestIdx < 0) {
         sm8845_usbcon_printf("[wifi] JOIN: no fresh match hasBssid=%u, trying directed scan\r\n",
                              req.hasBssid ? 1u : 0u);
-        if (wifiStartScanHw(req.ssid, req.ssidLen, nullptr, 0u)) {
-            for (uint32_t ms = 0; ms < 4500u && gWifi.scanActive; ms += 5u) {
-                wmiDrainEvents(16u, false);
-                IOSleep(5);
-            }
-            if (gWifi.scanActive) wifiStopActiveScan(500u);
-        }
+        directedScan(nullptr, 0u);
         bestIdx = findMatchingAp();
     }
 
@@ -7172,9 +7217,9 @@ fail_join:
                        static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
                        gWifi.connSsidLen ? gWifi.connSsid : req.ssid,
                        gWifi.connSsidLen ? gWifi.connSsidLen : req.ssidLen);
-    const bool withoutEht = wifiEhtRetryWithout(failStage, failStatus);
-    wifiDoDisconnect();
-    if (withoutEht) goto join_again;
+    const bool again = wifiEhtRetry(failStage, failStatus);
+    const bool stop = wifiDoDisconnect() || opd2515_wifi_teardown_pending();   // asked for while the link was taken down
+    if (again && !stop) goto join_again;
     gWifi.lastConnResult = failRes;
     __atomic_store_n(&gWifi.doneConnGen, gWifi.activeConnGen, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gWifi.connDoneSeq, 1u, __ATOMIC_RELEASE);
@@ -7281,7 +7326,7 @@ void wifiFollowTick() {
         wifiFollowSayNo();
         return;
     }
-    if (g.what == kLeave) {
+    if (g.what == kLeave || gWifi.connEht) {   // the move is not written for 802.11be: joined again on the new channel
         gFollow.left++;
         gFollow.nothing();
         wifiFollowSayNo();
