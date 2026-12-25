@@ -44,6 +44,7 @@ extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out
 extern volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped;
 extern volatile uint32_t vt_host_keep;
 extern vtwire::KeepCounts *vt_host_kept;
+extern volatile uint32_t vt_host_ten_bit_frames, vt_host_widened_frames;
 extern volatile uint32_t vt_host_errors, vt_host_error_stage, vt_host_replies;
 extern volatile uint32_t vt_host_unknown, vt_host_last_unknown;
 extern volatile int32_t  vt_host_error_value;
@@ -1002,6 +1003,7 @@ static void doVideoStatus() {
         iris_media_stats[4], iris_media_stats[5],
         vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_frames_dropped, vt_host_frames_skipped,
         vt_host_errors, vt_host_error_stage, vt_host_error_value, vt_host_unknown, vt_host_last_unknown, vt_host_replies);
+    sm8845_usbcon_printf("[video] vt frames: to a Main 10 encoder in 10 bits=%u widened=%u\r\n", vt_host_ten_bit_frames, vt_host_widened_frames);
     const uint32_t tc = vt_host_trace_count;
     if (tc > 0 && (vt_host_errors > 0 || native_video_fw_errors > 0)) {
         const uint32_t start = tc > 4 ? tc - 4 : 0;

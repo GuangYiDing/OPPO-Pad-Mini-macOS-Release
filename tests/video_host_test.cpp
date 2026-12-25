@@ -4,11 +4,13 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <utility>
 #include <vector>
 
 #include "../board/opd2515/package/qcom_iris/kernel/VtKeep.h"
 #include "../board/opd2515/package/Opd2515VideoProto.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtRoom.h"
+#include "../board/opd2515/package/qcom_iris/include/QcomIrisColor.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtWire.h"
 
 using namespace opd2515_video;
@@ -623,6 +625,7 @@ static void testVtWireBplistAndEncoderProps() {
         assert(parseProfileLevel("H264_ConstrainedHigh_AutoLevel", false, spec) && spec.profile == 17 && spec.level == -1);
         assert(parseProfileLevel("H264_High_5_2", false, spec) && spec.profile == 4 && spec.level == 16);
         assert(parseProfileLevel("HEVC_Main_AutoLevel", true, spec) && spec.profile == 0 && spec.level == -1);
+        assert(parseProfileLevel("HEVC_Main10_AutoLevel", true, spec) && spec.profile == 2 && spec.level == -1);
         assert(!parseProfileLevel("HEVC_Main_AutoLevel", false, spec));
         assert(!parseProfileLevel("H264_High_AutoLevel", true, spec));
         assert(!parseProfileLevel("", false, spec));
@@ -657,13 +660,14 @@ static void testVtWireBplistAndEncoderProps() {
             assert(bp.init(supParam.value, supParam.size));
 
             bool sawProfile = false, sawVbv = false, sawPrimaries = false, sawEntropy = false, sawHw = false;
-            bool sawTargetProfile = false;
+            bool sawTargetProfile = false, sawHdr = false;
             const char *wantProfile = hevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel";
             assert(bp.forEachDict(bp.top, [&](const char *k, uint64_t vi) {
                 if (!strcmp(k, "UsingHardwareAcceleratedVideoEncoder")) sawHw = true;
                 else if (!strcmp(k, "VBVMaxBitRate")) sawVbv = true;
                 else if (!strcmp(k, "ColorPrimaries")) sawPrimaries = true;
                 else if (!strcmp(k, "H264EntropyMode")) sawEntropy = true;
+                else if (!strcmp(k, "MasteringDisplayColorVolume")) sawHdr = true;
                 else if (!strcmp(k, "ProfileLevel")) {
                     sawProfile = true;
                     bool sawEnum = false, sawRw = false, sawList = false;
@@ -680,7 +684,7 @@ static void testVtWireBplistAndEncoderProps() {
                             uint64_t off = 0, cnt = 0, at = 0;
                             assert(bp.objectOffset(pvi, off) && (bp.p[off] & 0xf0u) == 0xa0u);
                             assert(bp.readCount(off, cnt, at));
-                            assert(cnt == (hevc ? 1u : 33u));
+                            assert(cnt == (hevc ? 2u : 33u));
                             for (uint64_t i = 0; i < cnt; ++i) {
                                 uint64_t ref = 0;
                                 assert(bp.readBe(at + i * bp.refSize, bp.refSize, ref));
@@ -694,7 +698,7 @@ static void testVtWireBplistAndEncoderProps() {
                 }
             }));
             assert(sawHw && sawProfile && sawVbv && sawPrimaries && sawTargetProfile);
-            assert(sawEntropy == !hevc);
+            assert(sawEntropy == !hevc && sawHdr == hevc);
         };
         verifyEsup(false);
         verifyEsup(true);
@@ -761,6 +765,106 @@ static void testAvcInterlaced() {
     assert(!record({bad}) && !record({bad, sets[0]}) && record({bad, sets[5]}));
 }
 
+static std::vector<uint8_t> hex(const char *h) {
+    std::vector<uint8_t> out;
+    for (; *h; h += 2) {
+        unsigned v = 0;
+        assert(std::sscanf(h, "%2x", &v) == 1);
+        out.push_back(uint8_t(v));
+    }
+    return out;
+}
+
+// The hvcC made of an encoder's parameter sets, against the one ffmpeg 9.1 writes into an mp4 for the same stream of x265's: Main 10
+// (HDR10, 1920x1080p60), Main, and Main 10 in the high tier with three temporal layers. ffmpeg leaves array_completeness 0, because
+// x265 repeats the sets in the stream, and adds an array for the SEI: both apart from what is compared.
+static void testHvcC() {
+    using namespace vtwire;
+    const struct { const char *record; uint8_t profile, depth, level; } cases[] = {
+        {"0102200000009000000000007bf000fcfdfafa00000f04a00001001840010c01ffff02200000030090000003000003007b959809a10001002f"
+         "42010102200000030090000003000003007ba003c08010e4d96566924caf016a12201208000003000800000301e040a2000100074401c172b46240"
+         "27000200094e01900403e8019080001e4e01891833c286c41d4c0bb884d03e803d13404200989680000003000180", 2, 10, 123},
+        {"0101600000009000000000007bf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003000003007b959809a10001002d"
+         "42010101600000030090000003000003007ba003c08010e596566924caf016a020202080000003008000001e04a2000100074401c172b46240", 1, 8, 123},
+        {"01222000000090000000000096f000fcfdfafa00001b03a00001001e40010c04ffff22200000030090000003000003009600009594aca5650240"
+         "a1000100314201042220000003009000000300000300960000a00280802d13659594aca565924caf016808000003000800000300f040"
+         "a2000100074401c172b46240", 0x22, 10, 150},
+    };
+    for (const auto &c : cases) {
+        const std::vector<uint8_t> want = hex(c.record);
+        std::vector<uint8_t> nal[3];
+        size_t at = 23;
+        for (auto &n : nal) {
+            const size_t size = size_t(want[at + 3]) << 8 | want[at + 4];
+            n.assign(want.begin() + long(at + 5), want.begin() + long(at + 5 + size));
+            at += 5 + size;
+        }
+        uint8_t got[512];
+        const uint32_t size = hevcConfigurationRecord(nal[0].data(), uint32_t(nal[0].size()), nal[1].data(), uint32_t(nal[1].size()),
+                                                      nal[2].data(), uint32_t(nal[2].size()), got, sizeof got);
+        assert(size == at);
+        assert(got[1] == c.profile && got[12] == c.level && (got[17] & 7) + 8 == c.depth && (got[18] & 7) + 8 == c.depth);
+        for (size_t i = 0, array = 23; i < at; ++i) {
+            if (i == 22) { assert(got[i] == 3); continue; }   // VPS, SPS and PPS
+            if (i == array) {
+                assert(got[i] == (want[i] | 0x80));
+                array += 5 + (size_t(want[i + 3]) << 8 | want[i + 4]);
+            } else assert(got[i] == want[i]);
+        }
+        assert(!hevcConfigurationRecord(nal[0].data(), uint32_t(nal[0].size()), nal[1].data(), uint32_t(nal[1].size()), nal[2].data(),
+                                        uint32_t(nal[2].size()), got, size - 1));
+        for (size_t n = 0; n < 30; ++n) {   // cut off: no read outside, no record
+            const std::vector<uint8_t> part(nal[1].begin(), nal[1].begin() + long(n));
+            HevcFormat f;
+            assert(!hevcFormat(part.data(), uint32_t(n), f) || n > 20);
+        }
+    }
+
+    // The SEI messages, against the NAL units x265 writes for --master-display
+    // G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1) and --max-cll 1000,400 (the numbers of the payload are H.265
+    // D.2.28's and D.2.35's); the least luminance needs an emulation prevention byte.
+    const std::vector<uint8_t> display = hex("33c286c41d4c0bb884d03e803d1340420098968000000001"), light = hex("03e80190");
+    const std::vector<uint8_t> displayNal = hex("4e01891833c286c41d4c0bb884d03e803d13404200989680000003000180"), lightNal = hex("4e01900403e8019080");
+    assert(display.size() == MasteringDisplayBytes && light.size() == ContentLightBytes);
+    uint8_t out[64];
+    uint32_t n = hevcSei(SeiMasteringDisplay, display.data(), MasteringDisplayBytes, out, sizeof out);
+    assert(n == displayNal.size() && !memcmp(out, displayNal.data(), n));
+    assert(!hevcSei(SeiMasteringDisplay, display.data(), MasteringDisplayBytes, out, n - 1));
+    n = hevcSei(SeiContentLight, light.data(), ContentLightBytes, out, sizeof out);
+    assert(n == lightNal.size() && !memcmp(out, lightNal.data(), n));
+    // The worst payload, all zeros, stays within the room VtHost has for one (60 bytes).
+    const std::vector<uint8_t> zeros(24, 0);
+    n = hevcSei(SeiMasteringDisplay, zeros.data(), 24, out, sizeof out);
+    assert(n && n <= 60);
+
+    // The property as an app's CFData arrives: plistlib.dumps(bytes, fmt=FMT_BINARY) of the light level.
+    const std::vector<uint8_t> plist = hex("62706c69737430304403e80190080000000000000101000000000000000100000000000000000000"
+                                           "00000000000d");
+    BplistView bp;
+    uint8_t value[4] = {};
+    assert(bp.init(plist.data(), uint32_t(plist.size())) && bp.readData(bp.top, value, 4) && !memcmp(value, light.data(), 4));
+    assert(!bp.readData(bp.top, value, 3));
+
+    // Read back by the app: the same bytes, against plistlib's encoding again; nothing while they are not set.
+    const std::vector<uint8_t> displayPlist = hex("62706c69737430304f101833c286c41d4c0bb884d03e803d13404200989680000000010800000000"
+                                                  "00000101000000000000000100000000000000000000000000000023");
+    for (const bool first : {true, false}) {
+        Plist p;
+        const char *name = first ? "MasteringDisplayColorVolume" : "ContentLightLevelInfo";
+        const std::vector<uint8_t> &given = first ? display : light, &file = first ? displayPlist : plist;
+        assert(hdrProperty(p, name, first ? nullptr : display.data(), first ? light.data() : nullptr) == -1);
+        const int top = hdrProperty(p, name, display.data(), light.data());
+        uint8_t written[128], read[24];
+        const uint32_t size = p.write(top, written, sizeof written);
+        for (const auto &[bytes, length] : {std::pair<const uint8_t *, uint32_t>{written, size}, {file.data(), uint32_t(file.size())}}) {
+            BplistView back;
+            assert(back.init(bytes, length) && back.readData(back.top, read, uint32_t(given.size())) && !memcmp(read, given.data(), given.size()));
+        }
+    }
+    Plist other;
+    assert(hdrProperty(other, "CleanAperture", display.data(), light.data()) == -1);
+}
+
 // The frame rate an encoder's rate control is told. The times are CMTimes as CoreMedia defines them (value / timescale seconds);
 // the rates expected are the clips' own.
 static void testEncoderFrameRate() {
@@ -821,6 +925,97 @@ static void testEncoderFrameRate() {
     assert(!frameRateMoved(60u << 16, 3928228u));   // 59.94
 }
 
+// An app's session for Main 10, in the order macOS 27 sends it: the encoder is started before any property of the app's can come.
+static void testEncoderDepth() {
+    using namespace vtwire;
+    // An encoder as VtHost.cpp runs one: the device session of the last open, and whether the next frame starts another.
+    struct Encoder {
+        bool hevc = true, tenWorks = true, eightWorks = true;   // whether the driver's half of a start works
+        bool firmwareTakesTen = true, failed = false;           // the firmware's half: its answer comes after the first frame is given
+        ProfileLevelSpec asked = {};   // none: HEVC Main
+        bool refused = false, running = false, tenBit = false;
+        unsigned given = 0, opened = 0;
+        uint32_t told = 99;   // the profile
+        int open() {
+            return openAtDepth(hevc, asked.profile, refused, [this](bool ten) {
+                ++opened;
+                tenBit = ten;
+                told = encoderProfile(hevc, asked.profile, ten);
+                running = ten ? tenWorks : eightWorks;
+                return running ? 0 : -12911;
+            });
+        }
+        int frame() {
+            const bool wanted = encoderWantsTenBit(hevc, asked.profile, refused);
+            const int r = encoderDepthMoved(running, given, tenBit, wanted) ? open() : 0;
+            if (r || !running) return r ? r : -12902;
+            if (failed) return -12911;
+            ++given;
+            failed = tenBit && !firmwareTakesTen;
+            return 0;
+        }
+    };
+    {
+        // esta: 8 bits, which is all the driver can know then. eset ProfileLevel, the first frame: started again, once.
+        Encoder e;
+        assert(!e.open() && !e.tenBit && e.told == 0 && e.opened == 1);
+        assert(parseProfileLevel("HEVC_Main10_AutoLevel", true, e.asked));
+        assert(!e.frame() && e.tenBit && e.told == 2 && e.opened == 2);
+        assert(!e.frame() && e.opened == 2);
+        // Another profile once frames were given: not in this session.
+        assert(parseProfileLevel("HEVC_Main_AutoLevel", true, e.asked));
+        assert(!e.frame() && e.tenBit && e.opened == 2);
+    }
+    {
+        // Main 10 and back to Main before the first frame; and nothing asked for at all: never started again.
+        Encoder e;
+        assert(parseProfileLevel("HEVC_Main10_AutoLevel", true, e.asked) && !e.open() && e.tenBit && e.opened == 1);
+        assert(parseProfileLevel("HEVC_Main_AutoLevel", true, e.asked) && !e.frame() && !e.tenBit && e.told == 0 && e.opened == 2);
+        Encoder plain;
+        assert(!plain.open() && !plain.frame() && !plain.tenBit && plain.opened == 1);
+    }
+    {
+        // H.264's Main has the number HEVC's Main 10 has: always 8 bits, and told as it is.
+        Encoder e;
+        e.hevc = false;
+        assert(!e.open() && parseProfileLevel("H264_Main_AutoLevel", false, e.asked) && e.asked.profile == 2);
+        assert(!e.frame() && !e.tenBit && e.opened == 1 && encoderProfile(false, 2, false) == 2);
+    }
+    for (const bool before : {false, true}) {
+        // A driver that cannot start with 10 bits: every frame is encoded all the same, as Main in 8, and 10 are tried once.
+        Encoder e;
+        e.tenWorks = false;
+        if (before) assert(parseProfileLevel("HEVC_Main10_AutoLevel", true, e.asked));
+        assert(!e.open());
+        assert(parseProfileLevel("HEVC_Main10_AutoLevel", true, e.asked));
+        for (int i = 0; i < 3; ++i) assert(!e.frame());
+        assert(e.refused && !e.tenBit && e.told == 0 && e.opened == (before ? 2u : 3u));
+    }
+    {
+        // One that starts with neither: the error of the last try, and 10 bits not held against it.
+        Encoder e;
+        e.tenWorks = e.eightWorks = false;
+        assert(parseProfileLevel("HEVC_Main10_AutoLevel", true, e.asked));
+        assert(e.open() == -12911 && !e.refused && e.opened == 2 && e.frame() == -12902);
+    }
+
+    {
+        // Firmware that refuses 10 bits: the start said nothing of it, so this is not caught. The frames fail, and stay 10 bits.
+        Encoder e;
+        e.firmwareTakesTen = false;
+        assert(!e.open() && parseProfileLevel("HEVC_Main10_AutoLevel", true, e.asked) && !e.frame());
+        for (int i = 0; i < 3; ++i) assert(e.frame() == -12911);
+        assert(!e.refused && e.tenBit && e.opened == 2);
+    }
+
+    // Black, white and no colour of BT.709 in 8 bits (16, 235, 128) and BT.2020 in 10 (64, 940, 512).
+    const uint8_t eight[3] = {16, 235, 128};
+    const uint16_t ten[3] = {64, 940, 512};
+    uint8_t wide[6];
+    qcom_iris_widen_samples(wide, eight, 3);
+    for (unsigned i = 0; i < 3; ++i) assert((wide[2 * i] | wide[2 * i + 1] << 8) == ten[i] << 6);
+}
+
 int main() {
     testHardwareConstants();
     testDeviceRoom();
@@ -832,6 +1027,8 @@ int main() {
     testVtWireBplistAndEncoderProps();
     testAvcInterlaced();
     testEncoderFrameRate();
+    testHvcC();
+    testEncoderDepth();
     std::printf("PASS: video_host_test (Iris4 alor regs + HFI Gen2 queues/wrap + SysInit/ImgVer + VtWire bplist00 ASan+UBSan 100%% OK)\n");
     return 0;
 }

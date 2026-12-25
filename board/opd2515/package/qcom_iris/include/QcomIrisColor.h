@@ -216,6 +216,11 @@ static inline uint32_t qcom_iris_apple_pixel_format(bool ten_bit, bool full_rang
     return full_range ? 0x34323066u /* '420f' */ : 0x34323076u /* '420v' */;
 }
 
+/* 8-bit samples as P010's (16 bits, little endian, the ten in the top): H.273 has a code point of ten bits four times that of eight. */
+static inline void qcom_iris_widen_samples(uint8_t *p010, const uint8_t *samples, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) { p010[2 * i] = 0; p010[2 * i + 1] = samples[i]; }
+}
+
 #ifdef __cplusplus
 }
 #endif
