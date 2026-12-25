@@ -297,6 +297,19 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             rb = rb.replace(anchor, "/*PATCHED*/", 1)
         self.assertNotIn("IOMallocZero(4096)", rb, "Unpatched IOMallocZero(4096) remains in NativeRamBlock.cpp")
 
+    def test_ramblock_disk_anchors_match(self) -> None:
+        rb_cpp = UNIXNU_DIR / "drivers" / "RamBlock" / "NativeRamBlock.cpp"
+        if not rb_cpp.is_file():
+            self.skipTest("work/UniXNU/drivers/RamBlock not checked out")
+        rb = rb_cpp.read_text(encoding="utf-8")
+        for anchor in (
+            "          stageFree = (1u << stageCount) - 1;",
+            "    uint64_t done = 0, waited = gated - entered;\n",
+            "    completion->action(completion->target, completion->parameter, result, done);\n",
+            "// A direct-mode request, without the gate (see stagePool for what it locks).",
+        ):
+            self.assertEqual(rb.count(anchor), 1, f"build-opd2515-drivers.py needs exactly one: {anchor!r}")
+
     def test_xnuprelink_unit_tests_pass(self) -> None:
         xp_dir = UNIXNU_DIR / "kits" / "XnuPrelink"
         if not xp_dir.is_dir():

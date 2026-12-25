@@ -31,6 +31,7 @@
 #include "verified_root.h"
 #include "VerifiedBlockPolicy.h"
 #include "VrootTableCache.h"
+#include "Opd2515DiskWorkers.h"
 
 extern "C" {
 int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
@@ -56,6 +57,8 @@ volatile uint32_t opd2515_root_window_integrity_failures = 0;
 volatile uint32_t opd2515_root_window_read_failures = 0;
 volatile uint64_t opd2515_root_window_verified_blocks = 0;
 volatile uint64_t opd2515_root_window_requests = 0;
+
+volatile int opd2515_disk_async_kb = 256;
 }
 
 namespace {
