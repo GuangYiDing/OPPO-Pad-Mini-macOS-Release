@@ -11,7 +11,7 @@
 > - **[.agents/skills/opd2515-pad-gui/SKILL.md](.agents/skills/opd2515-pad-gui/SKILL.md)**：宿主机自动化操作平板 macOS GUI 与 E2E UI 验收 SOP（`scripts/pad_ui.py`）。
 > - **[.agents/skills/opd2515-fast-bringup/SKILL.md](.agents/skills/opd2515-fast-bringup/SKILL.md)**：硬件 Bring-Up、缓存逆向、0 按键迭代与防空转 Runbook。
 > - **[.agents/skills/opd2515-report-issue/SKILL.md](.agents/skills/opd2515-report-issue/SKILL.md)**：AI Agent 一键采集现场、补齐触发步骤、查重脱敏并上报 GitHub Issue SOP（`scripts/report_issue.py`）。
-> - **[.agents/skills/opd2515-pr-review/SKILL.md](.agents/skills/opd2515-pr-review/SKILL.md)**：所有非纯文档 PR 提交前强制遵守的**零上下文冷视角软件 Diff Review 五门禁** SOP（时间窗语义、队列保序、生命周期对称性、停机屏障与可测边界）。
+> - **[.agents/skills/opd2515-pr-review/SKILL.md](.agents/skills/opd2515-pr-review/SKILL.md)**：所有非纯文档 PR（C++ 驱动 / Swift App / Python 与 Shell 脚本）提交前强制遵守的**零上下文冷视角软件 Diff Review** SOP（**清单是底线不是上限**：先开放式通读自由挑错，再用 7 大通用工程域兜底）。
 
 ---
 
@@ -95,9 +95,11 @@
 - 必须先执行 `bash scripts/package_companions.sh`，再执行 `python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust` 与 `bash scripts/build_and_audit.sh` / `scripts/build_ota_manifest.py`，避免 `OPDCamera.systemextension` 的 TrustCache CDHash 或 OTA 清单资产与最新随行套件脱节。
 
 ### 11. 提交 PR 前强制「零上下文冷视角软件 Diff Review」（`opd2515-pr-review`）
-凡非纯文档 PR，在实现完成且 Gate C 单测通过后、提交或更新 PR 前，**必须**按 [.agents/skills/opd2515-pr-review/SKILL.md](.agents/skills/opd2515-pr-review/SKILL.md) 完成一轮**零上下文冷视角审查**（由独立只读审稿人执行，优先跨模型/新会话，**严禁传入排查对话历史**，仅审 `git diff <base>..HEAD` 及触及的完整生命周期函数）：
-- **五门禁逐项过检**：① 时间窗与轮询语义（区分事件跨度与墙钟流逝、防无符号下溢与陈旧条目延迟触发、覆盖脉冲后静默推进三联测试）；② 容器保序与跨路径交接（槽位池复用 per-key FIFO 保序、切队列排空屏障、状态结构抽离至零内核依赖头文件）；③ 全生命周期路径对称性（冷启动 / 热重启 `created && !started` / 错误恢复 / 停止休眠四列核对）；④ 停机屏障与并发入口门控对齐（`L-20`，先清所有并发入口实际检查的门控标志再排空/删资源/等待 FW，清理异步队列并在锁内二次检查）；⑤ 验证盲区与生命周期复测（触及 `start/stop/sleep/recover` 的真机验证须覆盖 `stop → start` 热重启与停机并发流量，未覆盖项须在 PR `已知未覆盖场景 / 局限性` 如实披露）。
-- 审查结论为 `FIX_BEFORE_PR` 时，必须先修复缺陷并补齐 `Red → Green` Gate C 单测、复审通过后再推 PR。
+凡非纯文档 PR（覆盖 C++ 内核驱动、Swift macOS 应用、Python/Shell 工具与构建/OTA 脚本），在实现完成且 Gate C 单测通过后、提交或更新 PR 前，**必须**按 [.agents/skills/opd2515-pr-review/SKILL.md](.agents/skills/opd2515-pr-review/SKILL.md) 完成一轮**零上下文冷视角审查**（由独立只读审稿人执行，优先跨模型/新会话，**严禁传入排查对话历史**，仅审 `git diff <base>..HEAD` 及触及文件的完整上下文函数）：
+- **两阶段原则（清单是底线，绝非上限）**：
+  - **Pass 1 — 开放式红队自由通读（必先执行）**：不看任何清单，直接以生产值班视角通读全量 diff 与上下文函数，自由猎杀任何崩溃、状态损坏、死锁/卡死、泄漏、逻辑反转或静默回归（标为 `[OPEN]`，与清单项同等阻塞）；
+  - **Pass 2 — 7 大通用工程域兜底**：`D1` 并发/锁序/对象生命周期与 `L-20` 停机屏障、`D2` 状态机/边界条件/时间窗与数值安全、`D3` 错误路径/资源泄漏与部分失败回滚、`D4` 数据结构不变量/保序与多路径一致性、`D5` 全生命周期对称性（冷启/热启/恢复/停止四列核对）/跨层契约与回归影响面、`D6` 输入校验/安全边界与破坏性操作防护、`D7` 测试有效性/零内核依赖可测边界与生命周期复测（未覆盖项须在 PR `已知未覆盖场景 / 局限性` 如实披露）。
+- 审查结论为 `FIX_BEFORE_PR` 时（无论缺陷来自 `[OPEN]` 还是 `[D1..D7]`），必须先修复并补齐 `Red → Green` Gate C 单测、复审通过后再推 PR。
 
 ---
 
