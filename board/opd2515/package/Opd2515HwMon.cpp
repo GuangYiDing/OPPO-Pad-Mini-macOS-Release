@@ -1175,7 +1175,7 @@ static void registerSysctls() {
     regChild(&gOidKlog,        "klog",         kRoString, sysctlKlog,        "A", "Newest tail of sm8845_usbcon kernel log ring");
     regChild(&gOidBuildInfo,   "build_info",   kRoString, sysctlBuildInfo,   "A", "OPD2515 release, git SHA, ABI, boot source, vroot SHA-256, and ESP window state");
     regChild(&gOidDiskZero, "disk_zero_copy", kRwIntRoot, sysctlDiskZero, "I", "1: the storage controller reads and writes the memory of a request itself; 0: through a buffer");
-    regChild(&gOidDiskAsync, "disk_async_kb", kRwIntRoot, sysctlDiskAsync, "I", "Requests to the Data disk of this size (KB) and more are done by threads of their own; 0: by the caller");
+    regChild(&gOidDiskAsync, "disk_async_kb", kRwIntRoot, sysctlDiskAsync, "I", "Requests to the Data disk of this size (KB) and more (system volume: a quarter of it) are done by threads of their own; 0: by the caller");
     regChild(&gOidEspRwLease,  "esp_rw_lease", kRwIntRoot, sysctlEspRwLease, "I", "Root-only p17 unixnu_esp RW lease timer (0=lock RO, 1..180s timed RW)");
     regChild(&gOidCmd, "cmd", static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlCmd, "A", "Root only: one s6 console line without the USB cable (s6 wall, s6 tune <name> <number>)");
     regChild(&gOidBootGuard,   "boot_guard",   kRoString, sysctlBootGuard,   "A", "OPD2515 Dual-Slot Boot Guard status (PMK8550 sdam@7100@0xb8)");
