@@ -962,25 +962,30 @@ static void test_finding5a_slot_guard_and_rc_reset_policy() {
     assert(st.isPeerOnChanNow(sccMac, t0 + 63ULL * 1024ULL, 149u) == true);
 
     // 2. 5A-Guard pure policy: awdlShouldResetPeerRateCtrl() boundary matrix
-    // Nominal absorbing-state deadlock: 8 consecutive r2 over 300ms, peer alive 500ms ago, dense, no prior reset -> TRUE
-    assert(awdlShouldResetPeerRateCtrl(8u, 10000u, 10300u, true, 9800u, false, 0u) == true);
+    // Nominal absorbing-state deadlock: 8 consecutive r2 over 300ms (first=10000, last=10300, now=10300), peer alive 500ms ago, dense, no prior reset -> TRUE
+    assert(awdlShouldResetPeerRateCtrl(8u, 10000u, 10300u, 10300u, true, 9800u, false, 0u) == true);
     // Below min consec (7 < 8) -> FALSE
-    assert(awdlShouldResetPeerRateCtrl(7u, 10000u, 10300u, true, 9800u, false, 0u) == false);
-    // Single 65ms ch6 burst (span = 249ms < 250ms) -> FALSE
-    assert(awdlShouldResetPeerRateCtrl(16u, 10000u, 10249u, true, 9800u, false, 0u) == false);
+    assert(awdlShouldResetPeerRateCtrl(7u, 10000u, 10300u, 10300u, true, 9800u, false, 0u) == false);
+    // Single 65ms ch6 burst (lastR2Ms - firstR2Ms = 249ms < 250ms) -> FALSE
+    assert(awdlShouldResetPeerRateCtrl(16u, 10000u, 10249u, 10249u, true, 9800u, false, 0u) == false);
+    // Review #1: short burst that STOPPED (first=10000, last=10045 -> 45ms span) and sat idle until now=10400 -> MUST stay FALSE!
+    assert(awdlShouldResetPeerRateCtrl(16u, 10000u, 10045u, 10400u, true, 10300u, false, 0u) == false);
     // Exact 250ms span -> TRUE
-    assert(awdlShouldResetPeerRateCtrl(8u, 10000u, 10250u, true, 9800u, false, 0u) == true);
-    // Unsigned underflow (nowMs < firstR2Ms) -> FALSE
-    assert(awdlShouldResetPeerRateCtrl(8u, 10500u, 10300u, true, 9800u, false, 0u) == false);
+    assert(awdlShouldResetPeerRateCtrl(8u, 10000u, 10250u, 10250u, true, 9800u, false, 0u) == true);
+    // Stale historical streak (> 5000ms since lastR2Ms) -> FALSE
+    assert(awdlShouldResetPeerRateCtrl(8u, 10000u, 10300u, 15301u, true, 15200u, false, 0u) == false);
+    // Unsigned underflow (lastR2Ms < firstR2Ms or nowMs < lastR2Ms) -> FALSE
+    assert(awdlShouldResetPeerRateCtrl(8u, 10500u, 10300u, 10300u, true, 9800u, false, 0u) == false);
+    assert(awdlShouldResetPeerRateCtrl(8u, 10000u, 10300u, 10200u, true, 9800u, false, 0u) == false);
     // Departed / unreachable peer (!peerAlive or stale > 3000ms) -> FALSE
-    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 10400u, false, 10350u, false, 0u) == false);
-    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 10400u, true, 7399u, false, 0u) == false);
-    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 10400u, true, 7400u, false, 0u) == true);
+    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 10400u, 10400u, false, 10350u, false, 0u) == false);
+    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 10400u, 10400u, true, 7399u, false, 0u) == false);
+    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 10400u, 10400u, true, 7400u, false, 0u) == true);
     // Sparse peer (handled by Finding 4B awdlWakeQ 0x7009) -> FALSE
-    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 10400u, true, 10300u, true, 0u) == false);
+    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 10400u, 10400u, true, 10300u, true, 0u) == false);
     // Per-peer cooldown (< 2000ms -> FALSE; >= 2000ms -> TRUE)
-    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 11999u, true, 11900u, false, 10000u) == false);
-    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 12000u, true, 11900u, false, 10000u) == true);
+    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 11999u, 11999u, true, 11900u, false, 10000u) == false);
+    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 12000u, 12000u, true, 11900u, false, 10000u) == true);
 
     // 3. AwdlTclPeerFailTracker: latch-at-3rd-r2 idle-gap defense, TCP RTO gap survival, r0 clear, multi-peer non-starvation
     AwdlTclPeerFailTracker tr;
@@ -1000,6 +1005,9 @@ static void test_finding5a_slot_guard_and_rc_reset_policy() {
     tr.recordResult(peerA, false, 1010u);
     for (uint32_t i = 0; i < 10u; ++i) tr.recordResult(peerA, false, 3000u + i * 5u);
     assert(tr.copyCandidates(3060u, cands, AwdlTclPeerFailTracker::kMaxTracked) == 0u);
+    // Review #1 (Fail-before-Fix): short 45ms burst that STOPS (no new r2) and sits idle for >= 250ms
+    // MUST NOT false-trigger when nowMs advances to t=3400 (actual r2 span lastR2Ms-firstR2Ms is still 45ms < 250ms!).
+    assert(tr.copyCandidates(3400u, cands, AwdlTclPeerFailTracker::kMaxTracked) == 0u);
 
     // Real TCP RTO backoff survival (1.5s gaps <= 5000ms): 8 r2 spaced 1500ms apart MUST trigger!
     tr.clearPeer(peerA);
@@ -1023,7 +1031,46 @@ static void test_finding5a_slot_guard_and_rc_reset_policy() {
 
     tr.clearPeer(peerA);
     nCand = tr.copyCandidates(24510u, cands, AwdlTclPeerFailTracker::kMaxTracked);
-    assert(nCand == 1u && memcmp(cands[0].mac, peerB, 6u) == 0);
+    assert(nCand == 1u && memcmp(cands[0].mac, peerB, 6u) == 0 && cands[0].lastR2Ms == 24400u);
+
+    // 4. Review #2: AwdlWakeQueueMeta strict FIFO across slot reuse + HoL-free isolation + pending-peer drain check
+    AwdlWakeQueueMeta wq;
+    wq.resetAll();
+    assert(!wq.hasPendingForPeer(peerA));
+    // Enqueue A (slot 0, seq=1), B (slot 1, seq=2) for same peerA -> pop A (slot 0) -> enqueue C (reuses slot 0, seq=3)
+    int slotA = wq.pushSlot(peerA, 1000u);
+    int slotB = wq.pushSlot(peerA, 1000u); // identical enqMs tie MUST still preserve strict FIFO via seq!
+    assert(slotA == 0 && slotB == 1);
+    assert(wq.hasPendingForPeer(peerA));
+    assert(!wq.hasPendingForPeer(peerB));
+    uint32_t expCnt = 0u;
+    int pick1 = wq.pickOldestReady(1005u, 1200u, [&](const uint8_t *) { return true; }, &expCnt);
+    assert(pick1 == slotA && expCnt == 0u);
+    wq.release(static_cast<uint32_t>(pick1));
+    // Now C reuses slot 0 while older B sits at slot 1
+    int slotC = wq.pushSlot(peerA, 1010u);
+    assert(slotC == 0);
+    // MUST pick older B (slot 1, seq=2) BEFORE newer C (slot 0, seq=3)!
+    int pick2 = wq.pickOldestReady(1015u, 1200u, [&](const uint8_t *) { return true; }, &expCnt);
+    assert(pick2 == slotB);
+    wq.release(static_cast<uint32_t>(pick2));
+    // Still pending C for peerA (so sparse->dense transition must keep draining before TCL!)
+    assert(wq.hasPendingForPeer(peerA));
+    // HoL-free across peers: enqueue peerB (seq=4), mark peerA NOT ready -> peerB still dequeues immediately!
+    int slotPeerB = wq.pushSlot(peerB, 1020u);
+    int pickB = wq.pickOldestReady(1025u, 1200u, [&](const uint8_t dst[6]) { return memcmp(dst, peerB, 6u) == 0; }, &expCnt);
+    assert(pickB == slotPeerB);
+    wq.release(static_cast<uint32_t>(pickB));
+    // Finally drain C -> peerA has no pending wake frames left
+    int pick3 = wq.pickOldestReady(1030u, 1200u, [&](const uint8_t *) { return true; }, &expCnt);
+    assert(pick3 == slotC);
+    wq.release(static_cast<uint32_t>(pick3));
+    assert(!wq.hasPendingForPeer(peerA));
+    // TTL expiration (>= 1200ms)
+    int slotStale = wq.pushSlot(peerA, 2000u);
+    assert(slotStale >= 0);
+    assert(wq.pickOldestReady(3200u, 1200u, [&](const uint8_t *) { return false; }, &expCnt) == -1);
+    assert(expCnt == 1u && !wq.hasPendingForPeer(peerA));
 }
 
 int main() {

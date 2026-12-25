@@ -975,13 +975,15 @@ static constexpr uint64_t kAwdlRcResetPeerAliveMs = 3000u;
 static constexpr uint64_t kAwdlRcResetCooldownMs  = 2000u;
 
 // Pure policy for Finding 5A-Guard: returns true iff a dense, actively-seen AWDL peer has hit a
-// sustained per-peer consecutive r2 streak (>= 12 frames spanning >= 250 ms) consistent with the
+// sustained per-peer consecutive r2 streak (>= 8 frames whose actual failure span
+// lastR2Ms - firstR2Ms >= 250 ms, still fresh within kAwdlRcResetMaxGapMs) consistent with the
 // WCN7750 ratectrl 0x300 (VHT20 1SS MCS0) + pdev_leg_allow=0 absorbing state, outside cooldown.
-inline bool awdlShouldResetPeerRateCtrl(uint32_t consecR2, uint64_t firstR2Ms, uint64_t nowMs,
-                                        bool peerAlive, uint64_t peerLastSeenMs,
+inline bool awdlShouldResetPeerRateCtrl(uint32_t consecR2, uint64_t firstR2Ms, uint64_t lastR2Ms,
+                                        uint64_t nowMs, bool peerAlive, uint64_t peerLastSeenMs,
                                         bool peerIsSparse, uint64_t lastResetMs) {
     if (consecR2 < kAwdlRcResetMinConsecR2) return false;
-    if (firstR2Ms == 0u || nowMs < firstR2Ms || (nowMs - firstR2Ms) < kAwdlRcResetMinSpanMs) return false;
+    if (firstR2Ms == 0u || lastR2Ms < firstR2Ms || (lastR2Ms - firstR2Ms) < kAwdlRcResetMinSpanMs) return false;
+    if (nowMs < lastR2Ms || (nowMs - lastR2Ms) > kAwdlRcResetMaxGapMs) return false;
     if (!peerAlive || peerLastSeenMs == 0u || nowMs < peerLastSeenMs ||
         (nowMs - peerLastSeenMs) > kAwdlRcResetPeerAliveMs) {
         return false;
@@ -997,6 +999,7 @@ struct AwdlTclPeerFailCand {
     uint8_t  mac[6] = {};
     uint32_t consecR2 = 0u;
     uint64_t firstR2Ms = 0u;
+    uint64_t lastR2Ms = 0u;
 };
 
 // Fixed-size, lock-free-internals per-peer TCL Bank 1 RAW r0/r2 streak tracker (caller serializes
@@ -1072,16 +1075,91 @@ struct AwdlTclPeerFailTracker {
         for (uint32_t i = 0u; i < kMaxTracked && n < outCap; ++i) {
             const Entry &e = entries[i];
             if (!e.inUse || e.consecR2 < kAwdlRcResetMinConsecR2) continue;
-            if (e.firstR2Ms == 0u || nowMs < e.firstR2Ms ||
-                (nowMs - e.firstR2Ms) < kAwdlRcResetMinSpanMs) {
+            if (e.firstR2Ms == 0u || e.lastR2Ms < e.firstR2Ms ||
+                (e.lastR2Ms - e.firstR2Ms) < kAwdlRcResetMinSpanMs) {
+                continue;
+            }
+            if (nowMs < e.lastR2Ms || (nowMs - e.lastR2Ms) > kAwdlRcResetMaxGapMs) {
                 continue;
             }
             memcpy(out[n].mac, e.mac, 6u);
             out[n].consecR2 = e.consecR2;
             out[n].firstR2Ms = e.firstR2Ms;
+            out[n].lastR2Ms = e.lastR2Ms;
             n++;
         }
         return n;
+    }
+};
+
+// Strict-FIFO (monotonic sequence ordered), HoL-free-across-peers metadata table for awdlWakeQ.
+// Caller serializes under gWifi.lock. Slot reuse (A(0),B(1) -> pop A(0) -> enq C(0)) still
+// dequeues B(seq=2) before C(seq=3), preventing intra-peer TCP/TLS handshake reordering.
+struct AwdlWakeQueueMeta {
+    static constexpr uint32_t kCapacity = 32u;
+    struct Slot {
+        bool     used = false;
+        uint8_t  dst[6] = {};
+        uint64_t enqMs = 0u;
+        uint64_t seq = 0u;
+    };
+    Slot     slots[kCapacity] = {};
+    uint64_t nextSeq = 1u;
+
+    void resetAll() {
+        for (uint32_t i = 0u; i < kCapacity; ++i) slots[i].used = false;
+        nextSeq = 1u;
+    }
+
+    int pushSlot(const uint8_t dst[6], uint64_t enqMs) {
+        if (!dst) return -1;
+        for (uint32_t i = 0u; i < kCapacity; ++i) {
+            if (!slots[i].used) {
+                slots[i].used = true;
+                memcpy(slots[i].dst, dst, 6u);
+                slots[i].enqMs = enqMs;
+                slots[i].seq = nextSeq++;
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
+
+    bool hasPendingForPeer(const uint8_t dst[6]) const {
+        if (!dst) return false;
+        for (uint32_t i = 0u; i < kCapacity; ++i) {
+            if (slots[i].used && memcmp(slots[i].dst, dst, 6u) == 0) return true;
+        }
+        return false;
+    }
+
+    // Expire stale frames (>= ttlMs) and pick the ready slot with the smallest monotonic seq.
+    template <typename ReadyFn>
+    int pickOldestReady(uint64_t nowMs, uint64_t ttlMs, ReadyFn &&isReady, uint32_t *expiredOut = nullptr) {
+        int best = -1;
+        uint64_t bestSeq = 0u;
+        uint32_t expired = 0u;
+        for (uint32_t i = 0u; i < kCapacity; ++i) {
+            Slot &s = slots[i];
+            if (!s.used) continue;
+            if (nowMs >= s.enqMs && (nowMs - s.enqMs) >= ttlMs) {
+                s.used = false;
+                expired++;
+                continue;
+            }
+            if (isReady(s.dst)) {
+                if (best < 0 || s.seq < bestSeq) {
+                    best = static_cast<int>(i);
+                    bestSeq = s.seq;
+                }
+            }
+        }
+        if (expiredOut) *expiredOut += expired;
+        return best;
+    }
+
+    void release(uint32_t idx) {
+        if (idx < kCapacity) slots[idx].used = false;
     }
 };
 
