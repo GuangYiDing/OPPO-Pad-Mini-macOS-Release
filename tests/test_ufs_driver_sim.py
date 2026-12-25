@@ -192,6 +192,10 @@ class UfsDriverSimTests(unittest.TestCase):
             self.run_sim("switches", *args)
         self.run_sim("switch_load")
 
+    def test_write_booster(self) -> None:
+        self.run_sim("booster")
+        self.run_sim("plain", "opd-ufs-wb=0")
+
 
 if __name__ == "__main__":
     unittest.main()

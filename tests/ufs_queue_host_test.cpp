@@ -319,6 +319,23 @@ void testQd1FallbackAndDescriptors() {
     assert(opd_ufs_utrd_dw7(64u) == (((1024u / 4u) << 16) | 64u));
 }
 
+// Write booster, Linux include/ufs/ufs.h: flags 0x0e enable, 0x0f flush, 0x10 flush during hibernate; attributes 0x1c..0x1f describe the buffer.
+// Query opcodes there: 3 read attribute, 4 write attribute, 5 read flag, 6 set, 7 clear, 8 toggle; function 0x01 reads, 0x81 writes.
+void testWriteBoosterQueries() {
+    const OpdUfsPolicy pol = {};
+    const uint32_t dw0 = opd_ufs_utrd_dw0(false, false);
+    for (uint32_t fn = 0; fn < 256u; ++fn) for (uint32_t op = 0; op < 16u; ++op) for (uint32_t idn = 0; idn < 256u; ++idn) {
+        uint8_t u[32] = {};
+        u[0] = 0x16; u[3] = 3; u[5] = static_cast<uint8_t>(fn); u[12] = static_cast<uint8_t>(op); u[13] = static_cast<uint8_t>(idn);
+        const bool flag = idn == 0x0eu || idn == 0x0fu || idn == 0x10u;
+        const bool want = (fn == 0x01u && op == 3u && (idn == 0x02u || (idn >= 0x1cu && idn <= 0x1fu))) || (fn == 0x01u && op == 5u && flag) ||
+                          (fn == 0x81u && (op == 6u || op == 7u) && flag);
+        assert(opd_ufs_permitted(u, dw0, 3u, &pol) == want);
+        u[14] = 1;                                                              // another index of the same flag
+        assert(!opd_ufs_permitted(u, dw0, 3u, &pol));
+    }
+}
+
 // Linux sends READ, WRITE and SYNCHRONIZE CACHE(10) again after a host reset (SBC-4: opcodes 0x28, 0x2a, 0x35); other commands are the caller's matter.
 void testSentAgain() {
     for (uint32_t turn = 0; turn < 4u; ++turn) {
@@ -341,6 +358,7 @@ int main() {
     testMultiSlotQueueAndOutOfOrderReap();
     testQd1FallbackAndDescriptors();
     testSentAgain();
-    std::printf("PASS: ufs_queue_host_test (5/5 suites: what is sent again, per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
+    testWriteBoosterQueries();
+    std::printf("PASS: ufs_queue_host_test (6/6 suites: write booster queries, what is sent again, per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
     return 0;
 }
