@@ -57,3 +57,4 @@
 0075-opd2515-ufs-parallel-reads.patch
 0076-opd2515-ufs-parallel-writes.patch
 0077-opd2515-ufs-direct-transfers.patch
+0078-opd2515-ufs-coherent.patch

@@ -169,6 +169,29 @@ class UfsDriverSimTests(unittest.TestCase):
         for scenario in ("plain", "errors", "resets"):
             self.run_sim(scenario, "opd_ufs_direct=0")
 
+    def test_coherent_only_when_it_is_true(self) -> None:
+        self.run_sim("coherent")
+        self.run_sim("coherent", "plain-controller")
+        self.run_sim("coherent", "half-controller")     # sees the caches when it writes, not when it reads: old data would reach the disk
+        self.run_sim("coherent", "data-controller")     # not for the data of a write, which no read can show
+        self.run_sim("plain", "opd-ufs-coh=0")
+        for stream in ("stream-2", "stream-3", "stream-5"):     # not as expected: another stream, a shared bank, a translation
+            self.run_sim("preconditions", stream)
+
+    def test_a_reset_during_the_proof(self) -> None:
+        for args in ((), ("plain-controller",), ("plain-controller", "opd_ufs_recover=0")):
+            self.run_sim("proof_reset", *args)
+
+    def test_a_platform_sleep_proves_it_again(self) -> None:
+        # Such a sleep takes the settings of the translation unit away: whoever adds one has to repeat the proof before the first request after it.
+        if any("UfsPark" in p.name for p in PKG.iterdir()):
+            self.assertIn("\nsm8845_ufs_coherent_check(void)", (self.dir / "sm8845_ufs.host.c").read_text(encoding="utf-8"))
+
+    def test_switches_under_load(self) -> None:
+        for args in ((), ("ufs-qd=4",), ("plain-controller",)):
+            self.run_sim("switches", *args)
+        self.run_sim("switch_load")
+
 
 if __name__ == "__main__":
     unittest.main()
