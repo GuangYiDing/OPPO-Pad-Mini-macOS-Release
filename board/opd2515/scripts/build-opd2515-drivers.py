@@ -2368,6 +2368,7 @@ bootguard_src = KITS / 'Opd2515BootGuard.cpp'
 flash_src = KITS / 'Opd2515Flash.cpp'
 camera_src = KITS / 'Opd2515Camera.cpp'
 camera_svc_src = KITS / 'Opd2515CameraService.cpp'
+smc_src = KITS / 'Opd2515Smc.cpp'
 
 # 4c2. Stage 5C Wave P4: Remoteproc (SOCCP / ADSP / WPSS) + GLINK + PMIC-GLINK Battery + LUN4 RO Firmware
 QCOM_DIR = KITS / 'qcom'
@@ -2397,6 +2398,7 @@ board_tasks = [
     (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_src, BOARD_OUT / 'Opd2515Camera.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_svc_src, BOARD_OUT / 'Opd2515CameraService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, smc_src, BOARD_OUT / 'Opd2515Smc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
 ]
 for qname in qcom_c_names:
     qsrc = QCOM_DIR / qname
@@ -2619,6 +2621,7 @@ run_parallel(board_tasks)
 agx_accel_late = BOARD_OUT / 'Opd2515AgxAccelerator.late.o'
 battery_late = BOARD_OUT / 'Opd2515Battery.late.o'
 camera_svc_late = BOARD_OUT / 'Opd2515CameraService.late.o'
+smc_late = BOARD_OUT / 'Opd2515Smc.late.o'
 audio_dev_late = BOARD_OUT / 'Opd2515AudioDevice.late.o'
 vt_paravirt_late = BOARD_OUT / 'iris_VtParavirt.late.o'
 run_parallel([
@@ -2631,6 +2634,9 @@ run_parallel([
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515CameraService.cpp',
            BOARD_OUT / 'Opd2515CameraService.o', camera_svc_late]),
+    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+           '--globalize-symbol=__GLOBAL__sub_I_Opd2515Smc.cpp',
+           BOARD_OUT / 'Opd2515Smc.o', smc_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515AudioDevice.cpp',
            BOARD_OUT / 'Opd2515AudioDevice.o', audio_dev_late]),
@@ -3071,6 +3077,7 @@ objects = [
     BOARD_OUT / 'Opd2515Flash.o',
     BOARD_OUT / 'Opd2515Camera.o',
     camera_svc_late,
+    smc_late,
     *qcom_objs,
     BOARD_OUT / 'Opd2515Firmware.o',
     BOARD_OUT / 'Opd2515Rproc.o',
@@ -3219,6 +3226,8 @@ sources = [
     flash_src,
     camera_src,
     camera_svc_src,
+    smc_src,
+    KITS / 'Opd2515SmcProto.h',
     KITS / 'Opd2515TelemetryProto.h',
     KITS / 'Opd2515Backlight.cpp', KITS / 'Opd2515Backlight.h',
     KITS / 'Opd2515PowerProto.h',
