@@ -2363,8 +2363,10 @@ extern "C" uint32_t opd2515_ddr_get_auto(void) {
     return __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE);
 }
 
+static volatile uint32_t gDdrAutoKeepOff = 0u;   // switched off by somebody: the start of the drivers' own policy leaves it so
 extern "C" int opd2515_ddr_set_auto(uint32_t on) {
     if (on > 1u) return -1;
+    __atomic_store_n(&gDdrAutoKeepOff, on == 0u ? 1u : 0u, __ATOMIC_RELEASE);
     if (on == 0u) {
         __atomic_store_n(&gDdr.autoOn, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gDdr.pendingOffDownshift, 1u, __ATOMIC_RELEASE);
@@ -2479,9 +2481,11 @@ static void stage7AutoEnableThread(void *, wait_result_t) {
         (void)opd2515_psci_idle_set_mode(1u); // C4 core retention
         // Wave 1 T1.2 + Wave 2 T2.1: enable CPU-only decoupled DDR auto + ACV BIT(2) perfmode
         if (ddrEnsureProbed()) {
-            __atomic_store_n(&gDdr.acvAutoMask, DdrCpuAutoConfig{}.acvPerfMask, __ATOMIC_RELEASE);
-            __atomic_store_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gDdr.acvAutoMask, DdrCpuAutoConfig{}.acvPerfMask, __ATOMIC_RELEASE);   // also for a later ddr_auto=1
+            if (__atomic_load_n(&gDdrAutoKeepOff, __ATOMIC_ACQUIRE) == 0u) {
+                __atomic_store_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
+            }
         }
     }
     thread_terminate(current_thread());
