@@ -9,6 +9,7 @@
 
 #include "Opd2515BatteryWatch.h"
 #include "Opd2515FastChgProto.h"
+#include "Opd2515PlugTemp.h"
 
 namespace opd2515_guard {
 
@@ -98,10 +99,14 @@ static inline PlugNews plugNews(const PlugSeen &seen, const PlugSeen &now) {
 // case: an empty tablet must not stay without it.
 constexpr int32_t  kGiveLowMv = 6000;
 constexpr uint32_t kGiveWaitMs = 2000u;
+// And what the last kernel knew of the USB socket's temperature is gone: little current until it has been read, but not for ever.
+constexpr int32_t  kBlindIclUa = 1000000;
+constexpr uint32_t kBlindMs = 5000u;
 struct GiveBack {
     bool     due;          // the input waits for it, and the charging thread as well
+    bool     blind;        // nobody has read the socket yet
     bool     asked;        // 5 V
-    uint64_t toldAt;       // 0 = not yet
+    uint64_t toldAt, blindAt;   // 0 = not yet
 };
 enum GiveStep : uint8_t { kGiveNone = 0, kGiveSay, kGiveWait, kGiveNow };
 
@@ -141,7 +146,7 @@ static inline void guardAnew(Guard &g) {
     for (Keep &k : g.k) keepAgain(k);
     g.fresh = true;
     g.back = {};
-    g.back.due = true;
+    g.back.due = g.back.blind = true;
 }
 
 struct Look {
@@ -152,6 +157,7 @@ struct Look {
     bool     screenOn;
     bool     session;      // direct charging: the pumps go past the charger, whose input is off
     bool     userOff;      // running from the battery on request
+    bool     plugOff;      // the USB socket was too hot
     bool     atLimit;      // the charge limit
     bool     newTemp, newCurr;   // read since the last look
     int32_t  iclUa;        // the input current that was agreed with the charger, -1 = its own
@@ -254,11 +260,19 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
     const bool stop = g.noTemp || l.atLimit;
     if (l.plug || g.k[kOutput].used) keepWant(g.k[kOutput], stop ? 0 : 1);
     const bool runOn = l.s.ageMs[opd2515_watch::kSoc] <= kTempAgeMs && l.s.socPct < kKeepRunningPct;
-    const bool inputOff = l.session || l.userOff || (g.noTemp && !runOn);
+    const bool inputOff = l.session || l.userOff || l.plugOff || (g.noTemp && !runOn);
     const int32_t icl = l.plug ? l.iclUa : -1;
     if (inputOff || icl >= 0 || g.k[kInput].used || (l.plug && g.fresh)) keepWant(g.k[kInput], inputOff ? 0 : icl);
     if (l.plug && known) g.fresh = false;  // everything has been said once
     return ev;
+}
+
+// The input current for a socket that nobody has read yet. read: at least one of its contacts.
+static inline int32_t blindIcl(GiveBack &b, bool plug, bool read, int32_t icl, uint64_t now) {
+    if (!b.blind || !plug) return icl;
+    if (b.blindAt == 0u) b.blindAt = stamp(now);
+    if (read || now - b.blindAt >= kBlindMs) { b.blind = false; return icl; }
+    return icl < 0 || icl > kBlindIclUa ? kBlindIclUa : icl;
 }
 
 // After guardStep. send(property, value) puts a message on its way to the firmware; nobody waits for the answers.
@@ -292,6 +306,23 @@ template <class Send> static inline GiveStep giveBack(Guard &g, const Look &l, S
 static inline bool guardDue(const Guard &g, unsigned i, bool session, uint64_t now) {
     if (i == kInput && g.back.due && g.k[i].want != 0) return false;
     return keepDue(g.k[i], now) && !(session && (i == kVolt || i == kCurr)) && (g.plug || g.k[i].tries < kKeepTries);
+}
+
+// One round of the battery driver's loop, with everything that goes to the firmware (Opd2515Battery.cpp; tests/fastchg_worker_host_test.cpp runs
+// the same). up: the channel to the firmware is there. said(i): setting i was sent once more. Returns what guardStep says.
+template <class Send, class Said>
+static inline uint32_t guardRound(Guard &g, Look &l, const opd2515_plug::Plug &p, bool up, GiveStep &give, Send send, Said said) {
+    l.plugOff = p.tripped;
+    l.iclUa = blindIcl(g.back, l.plug, p.ok[0] || p.ok[1], opd2515_plug::hotIcl(p, l.iclUa), l.now);
+    const uint32_t ev = guardStep(g, l);
+    give = up ? giveBack(g, l, send) : kGiveNone;
+    for (unsigned i = 0u; up && i < kSettings; ++i) {
+        if (!guardDue(g, i, l.session, l.now)) continue;
+        send(settingProp(i), g.k[i].want);
+        keepSent(g.k[i], l.now);
+        said(i);
+    }
+    return ev;
 }
 
 } // namespace opd2515_guard

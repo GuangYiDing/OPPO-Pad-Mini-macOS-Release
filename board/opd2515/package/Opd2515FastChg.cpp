@@ -280,6 +280,7 @@ struct FastChgState {
     volatile uint32_t ppsOverrideActive = 0u;
     volatile uint32_t hwTouched = 0u;     // 1 if WAS4783 switched or CP armed/enabled
     volatile uint32_t sessionActive = 0u; // 1 while in SuperVOOC or PPS CP session
+    uint8_t plugCapWas = opd2515_plug::kCapFull;
     uint8_t masterId = kScId8547D;
     uint8_t slaveId  = kScId8547D;
     bool masterCpOn = false;
@@ -826,6 +827,18 @@ uint8_t curveNow(uint32_t socPct, int32_t batCentiC, uint32_t vbatMv, uint32_t d
     return (most == 0u || row == 0u) ? 0u : (most < row) ? most : row;
 }
 
+// The USB socket's temperature: the most current it allows (100 mA), 0 = not through the pumps and not above 5 V.
+__attribute__((noinline))
+uint8_t plugCap() {
+    Opd2515PlugState p = {};
+    opd2515_battery_get_plug(&p);
+    if (p.cap != gFc.plugCapWas) {
+        traceAppendLine("USB PLUG %u->%u00mA (%d/%d C/10, read %u, inside %d)", gFc.plugCapWas, p.cap, p.deciC[0], p.deciC[1], p.ok, p.innerDeciC);
+        gFc.plugCapWas = p.cap;
+    }
+    return p.cap;
+}
+
 __attribute__((noinline))
 void runSvoocSession(uint8_t initLevel) {
     __atomic_store_n(&gFc.activeMode, kFcModeSvooc, __ATOMIC_RELEASE);
@@ -893,6 +906,7 @@ void runSvoocSession(uint8_t initLevel) {
         if (arm == 0u) { exitReason = "user-off"; break; }
         uint8_t effTarget = (arm < sessionCap) ? static_cast<uint8_t>(arm) : sessionCap;
         if (thermalCap < effTarget) effTarget = thermalCap;
+        if (gFc.plugCapWas < effTarget) effTarget = gFc.plugCapWas;
         if (effTarget != lastEffTarget) {
             traceAppendLine("TARGET %u->%u (arm=%u curve=%u therm=%u)",
                             lastEffTarget, effTarget, arm, sessionCap, thermalCap);
@@ -1027,6 +1041,7 @@ void runSvoocSession(uint8_t initLevel) {
             if (!batteryFit(t, "while charging")) { exitReason = "battery-unknown"; break; }
             if (gFc.masterCpOn && !t.watch.plug) { exitReason = "unplugged"; break; }
             if (buckStaysOn()) { exitReason = "buck-stays-on"; break; }
+            if (plugCap() == 0u) { exitReason = "usb-plug-hot"; break; }
             int32_t effTemp = 0;
             const bool tOk = batTemp(t, &effTemp);
             if (gFc.masterCpOn) traceBatTemp(t);
@@ -1398,6 +1413,8 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
         if (!t.watch.plug) { exitReason = "unplugged"; break; }
         if (!batteryFit(t, "while charging")) { exitReason = "battery-unknown"; break; }
         if (buckStaysOn()) { exitReason = "buck-stays-on"; break; }
+        const uint32_t plugMa = plugCap() * 100u;
+        if (plugMa == 0u) { exitReason = "usb-plug-hot"; break; }
         int32_t effTemp = 0;
         const bool tOk = batTemp(t, &effTemp);
         traceBatTemp(t);
@@ -1453,6 +1470,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
         if (static_cast<uint32_t>(sessionCap) * 100u < curTgt) curTgt = static_cast<uint32_t>(sessionCap) * 100u;
         if (static_cast<uint32_t>(thermalCap) * 100u < curTgt) curTgt = static_cast<uint32_t>(thermalCap) * 100u;
         if (pdoMaxMa < curTgt) curTgt = pdoMaxMa;
+        if (plugMa < curTgt) curTgt = plugMa;
         if (curTgt < kPpsMinTargetMa) { exitReason = "target-handoff"; break; }
         if (curTgt != lastLoggedTgt) {
             traceAppendLine("PPS TARGET %u->%umA (arm=%u curve=%u therm=%u)",
@@ -1563,7 +1581,7 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool limPaused, uint32_t
         forgetSupply();
         return;                                     // its profiles are read again first
     }
-    const PdBuckPlan plan = computePdBuckPlan(gFc.pdSel, tempUse, armedLevel, limPaused);
+    const PdBuckPlan plan = computePdBuckPlan(gFc.pdSel, tempUse, plugCap() != 0u ? armedLevel : 0u, limPaused);
     if (!plan.enableCharging) {
         if (__atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u && !dropPdVoltage(limPaused ? "charging is paused" : "too cold or too hot")) return;
         __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
@@ -1640,7 +1658,7 @@ void svoocWorker() {
             // Until the first quick round is in the values may be older than a session allows.
             const bool fit = opd2515_watch::judge(t.watch) == opd2515_watch::kFine && opd2515_watch::restOver(gFc.sampleRest, nowMs());
             const bool limPaused = (opd2515_battery_charging_paused() != 0u);
-            const bool gateOk = thermalGateAllows(gFc.gate, tOk, effTemp);
+            const bool gateOk = thermalGateAllows(gFc.gate, tOk, effTemp) && plugCap() != 0u;
             const bool curveOk = fit && gateOk && svoocCurveMaxLevel(t.socPct, effTemp, vbat) > 0u;
 
             int32_t p7 = 0, p8 = 0, p121 = 0;
@@ -1852,6 +1870,9 @@ void diagAppendBuck(uint32_t *pos) {
     char line[128] = {};
     (void)opd2515_battery_guard_line(line, sizeof(line));
     diagAppend(pos, "buck: %s\n", line);   // a question mark: not confirmed yet
+    Opd2515PlugState p = {};
+    opd2515_battery_get_plug(&p);
+    diagAppend(pos, "usb plug: %d/%d C/10 read=%u fine=%u cap=%u off=%u inside=%d\n", p.deciC[0], p.deciC[1], p.ok, p.fine, p.cap, p.off, p.innerDeciC);
 }
 
 __attribute__((noinline))

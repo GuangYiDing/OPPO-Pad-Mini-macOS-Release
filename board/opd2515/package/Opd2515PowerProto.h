@@ -1556,7 +1556,60 @@ constexpr uint16_t kAdc5ChWlanNtc     = 0x045u; // PMK8550 AMUX2_THM_100K_PU (wl
 constexpr uint16_t kAdc5ChSysTherm3   = 0x144u; // PM8550  AMUX1_THM_100K_PU (SoC/PMIC board)
 constexpr uint16_t kAdc5ChOledNtc     = 0x146u; // PM8550  AMUX3_THM_100K_PU (oled_ntc_usr)
 constexpr uint16_t kAdc5ChBoardNtc    = 0x148u; // PM8550  AMUX5_THM_100K_PU (board_ntc_usr)
-constexpr uint16_t kAdc5ChSysTherm8   = 0x747u; // PM7550BA AMUX4_THM_100K_PU (usb_therm)
+constexpr uint16_t kAdc5ChSysTherm8   = 0x747u; // PM7550BA AMUX4_THM_100K_PU (usb_therm): the USB board's connector inside ("usb_con_therm_adc", live.dts:14576)
+constexpr uint16_t kAdc5ChBattCon     = 0x149u; // PM8550  AMUX6_THM_100K_PU, GPIO 2: the battery's connector ("batt_con_therm_adc", live.dts:14559)
+// The two contacts of the USB socket ("usb_temp_adc_l", "usb_temp_adc_r" in live.dts:14535-14549), with the same
+// 100 kOhm pull-up, settling time and thermistor as the others. The stock kernel reads them as a voltage and looks it up; as a ratio to
+// the supply of the pull-up it is the same temperature (tests/plug_temp_host_test.cpp).
+constexpr uint16_t kAdc5ChPlugL       = 0x74bu; // PM7550BA GPIO 6
+constexpr uint16_t kAdc5ChPlugR       = 0x749u; // PM7550BA AMUX6_THM_100K_PU, a pin of its own
+// Two of these channels come in over a GPIO of their PMIC. The stock system has both pins without a pull and with a high impedance
+// (live.dts:15347-15353, 14669-14675): a pull would bend the voltage that is measured. For the right contact live.dts:15355 names a "gpio18",
+// but this PMIC has eight (pinctrl-spmi-gpio.c:1208): at that address everything reads 0 and nothing that is written stays, and Android's own
+// list of pins does not know it. Registers and values as in Linux 6.12, drivers/pinctrl/qcom/pinctrl-spmi-gpio.c:49-110.
+struct AdcPin { uint16_t ch, ppid; const char *name; };   // PMIC, then (0x8800 + 0x100 for every pin after the first) >> 8
+constexpr AdcPin kAdcPins[] = {
+    { kAdc5ChPlugL,   0x78du, "usb plug left, gpio6" },
+    { kAdc5ChBattCon, 0x189u, "battery connector, gpio2" },
+};
+constexpr unsigned kAdcPinCount = sizeof(kAdcPins) / sizeof(kAdcPins[0]);
+constexpr unsigned adcPinOf(uint16_t ch) {                 // kAdcPinCount: none
+    unsigned i = 0u;
+    while (i < kAdcPinCount && kAdcPins[i].ch != ch) i++;
+    return i;
+}
+constexpr uint8_t  kPinRegMode = 0x40u, kPinRegVin = 0x41u, kPinRegPull = 0x42u, kPinRegEn = 0x46u;
+constexpr uint8_t  kPinPullMask = 7u, kPinPullNone = 5u;   // 0-3 up with 30, 1.5, 31.5 or 1.5+30 uA, 4 down
+constexpr uint8_t  kPinEnable = 0x80u;                     // 0 = high impedance
+inline bool plugPinAsStock(uint8_t pull, uint8_t en) { return (pull & kPinPullMask) == kPinPullNone && (en & kPinEnable) == 0u; }
+
+struct PlugPin {
+    bool    seen;                 // read at least once
+    uint8_t foundPull, foundEn;   // as whoever started the tablet has left them
+    uint8_t pull, en;             // now
+    uint8_t tries;                // writes
+};
+constexpr uint8_t kPlugPinTries = 3u;
+
+// Before every measurement. True: the pin is as the stock system has it, the voltage is the thermistor's. If it is not, it is set like that,
+// in the stock driver's order (pmic_gpio_config_set: the pull first, the enable bit last), and the next look measures: the voltage needs a
+// moment. Not ours to set, or it does not stay: nobody knows what would be measured.
+template <typename Read, typename Write>
+inline bool plugPinSettle(PlugPin &p, bool ours, Read rd, Write wr) {
+    if (rd(kPinRegPull, &p.pull) != 0 || rd(kPinRegEn, &p.en) != 0) return false;
+    if (!p.seen) {
+        p.seen = true;
+        p.foundPull = p.pull;
+        p.foundEn = p.en;
+    }
+    if (plugPinAsStock(p.pull, p.en)) return true;
+    if (!ours || p.tries >= kPlugPinTries) return false;
+    p.tries++;
+    if (wr(kPinRegPull, static_cast<uint8_t>((p.pull & ~kPinPullMask) | kPinPullNone)) == 0) {
+        (void)wr(kPinRegEn, static_cast<uint8_t>(p.en & ~kPinEnable));
+    }
+    return false;
+}
 
 // Strictly whitelisted writable byte offsets on APPS-owned adc-sdam0 (PPID=0x090).
 // NEVER permits writes to SDAM header (0x40..0x44) or periodic TM regs (0x4c..0x4d, 0x56..0x5b).

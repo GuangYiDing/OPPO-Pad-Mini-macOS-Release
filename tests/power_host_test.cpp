@@ -1271,6 +1271,17 @@ struct BatteryPollFixture {
     void finishCycle() { ++finished; }
     void notifyGlinkOwnersState(int) {}
     void sm8845_usbcon_printf(const char *, ...) {}
+    // The USB socket. Two clocks: one of them stands still in sleep.
+    static inline uint64_t awakeMs = 5000u, sleptMs = 0u;
+    static uint64_t mach_absolute_time() { return awakeMs * 1000000ULL; }
+    static uint64_t mach_continuous_time() { return (awakeMs + sleptMs) * 1000000ULL; }
+    static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+    static void IOSleep(uint32_t ms) { awakeMs += ms; }
+    static void IOLog(const char *, ...) {}
+    static int opd2515_usb_is_own_bus() { return 0; }
+    int32_t socketDeciC[4] = { 300, 300, 300, 300 };
+    unsigned socketReads = 0;
+    uint32_t opd2515_spmi_adc5_read_plug(int32_t out[4]) { ++socketReads; memcpy(out, socketDeciC, sizeof(socketDeciC)); return 15u; }
 };
 #define OPD2515_BATTERY_POLL_HOST_TEST
 #include "../board/opd2515/package/Opd2515Battery.cpp"
@@ -1457,6 +1468,42 @@ static void testSupply() {
     assert(b.supply.count == n + 3u && b.supply.iclUa == -1);
 }
 
+// The USB socket before and after a sleep. The stock driver looks every 50 ms and counts a rise of 3 C within thirty looks of it (RISE_FAST,
+// live.dts "oplus_spec,usbtemp_rise_fast_temp_low"); its four hours of rest are an alarm that goes on in sleep (oplus_mms_wired.c:2549-2605).
+static void testSocketAndSleep() {
+    const auto look = [](Opd2515Battery &b, int32_t deciC, unsigned times) {
+        for (unsigned i = 0u; i < times; ++i) {
+            b.socketDeciC[0] = b.socketDeciC[1] = deciC;
+            b.awakeMs += 500u;
+            b.lookAtPlug();
+        }
+        Opd2515PlugState s = {};
+        b.plugState(&s);
+        return s;
+    };
+    for (const uint32_t slept : { 0u, 3600000u }) {
+        Opd2515Battery b{};
+        b.wasOnline = b.watchTempOk = true;
+        b.clockMs = 5000;
+        b.watchCentiC = 3000;
+        for (unsigned i = 0u; i < kPollCount; ++i) b.vals[i] = 0;
+        b.goodAt[kIdxTemp] = b.goodAt[kIdxCurr] = b.clockMs;
+        b.socketDeciC[2] = 310;              // the USB board's connector, the battery's
+        b.socketDeciC[3] = 320;
+        const Opd2515PlugState cool = look(b, 300, 6u);
+        assert(cool.cap == opd2515_plug::kCapFull && cool.fine == 1u && cool.ok == 3u && cool.innerDeciC == 320 && b.socketReads == 6u);
+        b.sleptMs += slept;                  // an hour of charging, the battery has stayed cool and the socket is warmer
+        Opd2515PlugState s = {};
+        b.plugState(&s);
+        assert(s.cap == (slept != 0u ? opd2515_plug::kCapWarm : opd2515_plug::kCapFull));   // too old after a sleep
+        assert(look(b, 440, 3u).off == (slept != 0u ? 0u : 1u));                            // awake, the same rise is a bad contact
+        assert(look(b, 600, 1u).off == 1u);  // too hot, three times at once
+        assert(look(b, 300, 7200u).off == 1u);   // cool for an hour
+        b.sleptMs += slept * 4u;
+        assert(look(b, 300, 4u).off == (slept != 0u ? 0u : 1u));
+    }
+}
+
 // What fast charging decides by: read often enough, dated, and gone together with the channel.
 static void testFreshness() {
     using namespace opd2515_watch;
@@ -1545,6 +1592,7 @@ int main() {
     battery_test::testRounds();
     battery_test::testSupply();
     battery_test::testReadAnew();
+    battery_test::testSocketAndSleep();
     battery_test::testFreshness();
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;

@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#include "Opd2515PlugTemp.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -57,6 +59,7 @@ void opd2515_battery_hold_input(uint32_t on);  // 1: direct charging, the charge
 int  opd2515_battery_input_is_off(void);       // confirmed
 void opd2515_battery_set_icl(int32_t ua, uint32_t when);   // agreed with a PD charger, -1 = none
 int  opd2515_battery_guard_line(char *out, uint32_t size);
+void opd2515_battery_get_plug(Opd2515PlugState *out);   // the USB socket's temperature: Opd2515PlugTemp.h
 void opd2515_thermal_battery_off(int32_t batCentiC);   // the tablet goes off: the battery is too hot
 
 // Around a sleep of the whole tablet, in which nobody watches a session. 1 = off, the way the switch does it, and wait for its end

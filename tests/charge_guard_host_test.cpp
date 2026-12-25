@@ -305,7 +305,7 @@ void testAfterACrash() {
     // What has to be off now stays off.
     Sim h;
     guardAnew(h.g);
-    h.l.plug = h.l.userOff = true;
+    h.l.plug = h.l.plugOff = true;
     h.fw.v[kInput] = 0;
     h.steps(5u);
     assert(h.fw.v[kInput] == 0);
@@ -398,9 +398,27 @@ void testGiveBack() {
     assert(s.told == kGiveNow && s.fw.v[kInput] != 0);
     Sim h;
     guardAnew(h.g);
-    h.l.plug = h.l.userOff = true;
+    h.l.plug = h.l.plugOff = true;
     h.step(200u);
     assert(h.fw.v[kInput] == 0);               // off at once, whatever VBUS is
+}
+
+// The socket: 1 A until it has been read, five seconds at most.
+void testBlind() {
+    for (unsigned after = 0u; after < 12u; ++after) {
+        Sim s;
+        guardAnew(s.g);
+        assert(blindIcl(s.g.back, false, false, -1, s.l.now) == -1);
+        const uint64_t from = s.l.now;
+        for (unsigned i = 0u; i < 30u; ++i) {
+            const uint64_t t = from + 500u * i;
+            const bool little = i < after && 500u * i < 5000u;
+            assert(blindIcl(s.g.back, true, i == after, -1, t) == (little ? 1000000 : -1));
+        }
+        guardAnew(s.g);
+        assert(blindIcl(s.g.back, true, false, 3000000, 1u) == 1000000 && blindIcl(s.g.back, true, false, 500000, 2u) == 500000);
+        assert(blindIcl(s.g.back, true, true, 3000000, 3u) == 3000000 && blindIcl(s.g.back, true, false, 3000000, 4u) == 3000000);
+    }
 }
 
 // What was agreed with the last charger must not reach the next plug, whatever the charging thread is doing while the plug is changed.
@@ -558,6 +576,7 @@ int main() {
     testPlugChange();
     testAfterACrash();
     testGiveBack();
+    testBlind();
     testNoTemperature();
     testPowerOff();
     printf("charge_guard_host_test: ALL PASSED\n");
