@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Gate C host test: the kernel's storage driver, put together from board/opd2515/patches/xnu, runs against a simulated UFS controller.
+
+bsd/dev/sm8845_ufs.c exists only as patches, so it is built here the way setup_build.sh does it: from nothing, in the order of the series. Only the
+few machine instructions in it are replaced; tests/ufs_driver_sim.c has the kernel's side and the controller. OPD_UFS_LAST_PATCH=0044 leaves out
+every later patch, to see what a change is for.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PKG = ROOT / "board" / "opd2515" / "package"
+XNU = ROOT / "board" / "opd2515" / "patches" / "xnu"
+SIM = ROOT / "tests" / "ufs_driver_sim.c"
+FILES = ("sm8845_ufs.c", "opd2515_ufs_queue.h")
+
+
+def assemble(out: Path) -> None:
+    last = os.environ.get("OPD_UFS_LAST_PATCH", "9999")
+    env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(out.parent)}
+    for name in (XNU / "series").read_text(encoding="utf-8").split():
+        text = (XNU / name).read_text(encoding="utf-8") if name.endswith(".patch") else ""
+        if name[:4] > last or not re.search(r"^\+\+\+ b/bsd/dev/(sm8845_ufs\.c|opd2515_ufs_queue\.h)", text, re.M):
+            continue
+        r = subprocess.run(["git", "apply", *(f"--include=bsd/dev/{f}" for f in FILES), str(XNU / name)], cwd=out, env=env, capture_output=True, text=True)
+        if r.returncode:
+            raise AssertionError(f"{name} does not apply:\n{r.stderr}")
+    text = (out / "bsd/dev" / FILES[0]).read_text(encoding="utf-8")
+    text = re.sub(r"^(?:#include <.*>|extern .*;)\n", "", text, flags=re.M)     # the simulation has its own
+    for asm, host in (
+        (r'__asm__ volatile \("ldr %w0, \[%1\]"[^;]*;', "v = sim_rd32(a);"),
+        (r'__asm__ volatile \("str %w0, \[%1\]"[^;]*;', "sim_wr32(a, v);"),
+        (r'__asm__ volatile \("dc civac, %0"[^;]*;', "sim_civac(p);"),
+        (r'__asm__ volatile \("dsb sy"[^;]*;', "__atomic_thread_fence(__ATOMIC_SEQ_CST);"),
+        (r'__asm__ volatile \("(?:yield|isb)"[^;]*;', "sched_yield();"),
+    ):
+        text, n = re.subn(asm, host, text)
+        if not n:
+            raise AssertionError(f"the driver has no {asm} any more: look at it again")
+    if "__asm__" in text:
+        raise AssertionError("an instruction the simulation does not know")
+    if "sm8845_ufs_write_pages" in text:
+        text = "#define HAVE_PAGES 1\n" + text
+    (out / "sm8845_ufs.host.c").write_text(text, encoding="utf-8")
+
+
+class UfsDriverSimTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.dir = Path(tempfile.mkdtemp(prefix="ufs-sim-"))
+        cls.addClassCleanup(shutil.rmtree, cls.dir, True)
+        assemble(cls.dir)
+        cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc") or "cc"
+        cls.exe = cls.dir / "sim"
+        r = subprocess.run([cc, "-std=gnu11", "-w", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-pthread",
+                            "-I", str(cls.dir), "-I", str(cls.dir / "bsd/dev"), str(SIM), "-o", str(cls.exe)], capture_output=True, text=True)
+        if r.returncode:
+            raise AssertionError(r.stderr)
+
+    def run_sim(self, *args: str, log: bool = False) -> str:
+        env = {**os.environ, "ASAN_OPTIONS": "detect_leaks=0", **({"UFS_SIM_LOG": "1"} if log else {})}
+        r = subprocess.run([str(self.exe), *args], capture_output=True, text=True, env=env, timeout=180)
+        self.assertEqual(r.returncode, 0, f"{' '.join(args)}\n{r.stderr[-3000:]}")
+        return r.stderr
+
+    def test_kernel_and_package_have_the_same_header(self) -> None:
+        self.assertEqual((self.dir / "bsd/dev" / FILES[1]).read_bytes(), (PKG / "Opd2515UfsQueue.h").read_bytes())
+
+    def test_data_is_what_was_written(self) -> None:
+        self.run_sim("plain")
+        self.run_sim("plain", "plain-controller")
+
+    def test_errors_are_reported(self) -> None:
+        self.run_sim("real_errors")
+
+    def test_force_unit_access(self) -> None:
+        self.run_sim("fua")
+
+
+if __name__ == "__main__":
+    unittest.main()

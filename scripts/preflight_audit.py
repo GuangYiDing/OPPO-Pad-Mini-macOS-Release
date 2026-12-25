@@ -1213,6 +1213,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    ufs_sim_test = ROOT / "tests/test_ufs_driver_sim.py"
+    if run_portable and ufs_sim_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_ufs_driver_sim",
+                ufs_sim_test,
+                [ROOT / "tests/ufs_driver_sim.c", PKG_DIR / "Opd2515UfsQueue.h", PKG_DIR / "Opd2515RootWindows.cpp",
+                 ROOT / "board/opd2515/patches/xnu/series", *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch"))],
+            )
+        )
+
     kpatch_test = ROOT / "tests/test_unixnu_kernel_patches.py"
     if run_portable and kpatch_test.is_file():
         kpatch_watched = [
