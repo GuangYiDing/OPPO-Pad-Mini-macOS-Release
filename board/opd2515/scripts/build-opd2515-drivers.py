@@ -3180,6 +3180,7 @@ sources = [
     KITS / 'Opd2515IdleDisplayProto.h',
     KITS / 'Opd2515Dp.h',
     KITS / 'Opd2515Sensors.h',
+    KITS / 'Opd2515Colour.h',
     *qcom_srcs,
     KITS / 'Opd2515FwSlot.h',
     fw_src,

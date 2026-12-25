@@ -30,6 +30,7 @@
 #include "Opd2515DisplayProto.h"
 #include "Opd2515IdleDisplay.h"
 #include "Opd2515Backlight.h"
+#include "Opd2515Colour.h"
 #include "Opd2515Dp.h"
 #include "Opd2515DpProto.h"
 
@@ -282,6 +283,35 @@ static bool gPanelAsleep = false; // guarded by gDsiLock
 static opd2515_disp::DsiCmdBatch gFpsBatch;
 static opd2515_disp::DpuVblankState gVblank;
 static volatile uint32_t gVblankOptIn = 0u; // Hot-Toggle First: default OFF unless dpu-hw-vblank=1
+
+// ---- Colour temperature (`dpu colour`), default off ----
+// One PCC block per half of the picture, behind each of the two mixers. Registers: Linux drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.c (PCC v4 and up).
+constexpr uint32_t kPcc0Off          = 0x107700u;
+constexpr uint32_t kPccStep          = 0x8000u;
+constexpr uint32_t kPccCoeffFirst    = 0x04u, kPccCoeffLast = 0x7cu;
+constexpr uint32_t kPccRed           = 0x10u, kPccGreen = 0x20u, kPccBlue = 0x30u;
+constexpr uint32_t kCtl0DsppFlushOff = 0x2013cu;   // one word per block
+constexpr uint32_t kDsppFlushPcc     = 1u << 4;
+constexpr uint32_t kFlushDspp        = 1u << 29;
+static volatile uint32_t gColourKelvin = 0u;       // 0 = off, the blocks stay bypassed
+
+// The new values are taken over with the next frame.
+static bool colourWrite(uint32_t kelvin) {
+    if (!gDir.live || !gDir.mdss) return false;
+    const opd2515_colour::Gains g = opd2515_colour::fromKelvin(kelvin);
+    const uint32_t on = opd2515_colour::neutral(g) ? 0u : 1u;
+    for (uint32_t d = 0u; d < 2u; ++d) {
+        const uint32_t pcc = kPcc0Off + d * kPccStep;
+        for (uint32_t o = kPccCoeffFirst; o <= kPccCoeffLast; o += 4u)
+            mmioWr32(gDir.mdss, pcc + o, o == kPccRed ? g.r : o == kPccGreen ? g.g : o == kPccBlue ? g.b : 0u);
+        mmioWr32(gDir.mdss, pcc, on);
+        mmioWr32(gDir.mdss, kCtl0DsppFlushOff + 4u * d, kDsppFlushPcc);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    mmioWr32(gDir.mdss, kCtl0FlushOff, kFlushDspp);
+    gColourKelvin = on ? kelvin : 0u;
+    return true;
+}
 
 uint32_t vblankRdMdss(void *, uint32_t off) {
     return gDir.mdss ? mmioRd32(gDir.mdss, off) : 0u;
@@ -1069,6 +1099,8 @@ int opd2515DpuUsbconCmd(const char *line) {
             "  dpu dcs_read      - read BOE XN254 panel power mode (DCS 0x0a, expect 0x9c)\r\n"
             "  dpu bl <1..3515|N%%> - set BOE XN254 OLED brightness via DSI0 DCS 0x51\r\n");
         sm8845_usbcon_printf(
+            "  dpu colour [2610..6940|off] - colour temperature of the panel in kelvin\r\n");
+        sm8845_usbcon_printf(
             "  dpu hbm <3516..4094> - set BOE XN254 HBM brightness (0xdbe..0xffe)\r\n"
             "  dpu fps [60|90|120|144] - query or switch BOE XN254 hardware refresh rate\r\n"
             "  dpu ulps [on|off|test|status] - DSI0 sleep ULPS hot-switch & self-test\r\n"
@@ -1093,6 +1125,27 @@ int opd2515DpuUsbconCmd(const char *line) {
     if (strcmp(arg, "direct off") == 0) {
         opd2515_dpu_direct_undo();
         sm8845_usbcon_printf("\r\n[dpu] direct scanout rolled back to 0xfc800000 + CB%u original SCTLR\r\n", gDir.bank);
+        return 1;
+    }
+    if (strcmp(arg, "colour") == 0 || strncmp(arg, "colour ", 7) == 0) {
+        if (arg[6] == ' ') {
+            uint32_t k = 0u;
+            const bool off = strcmp(arg + 7, "off") == 0;
+            if (!off && (!parseU32DecOrHex(arg + 7, k) || k < opd2515_colour::kWarmestK || k > opd2515_colour::kNeutralK)) {
+                sm8845_usbcon_printf("\r\n[dpu] usage: dpu colour <2610..6940>|off\r\n");
+                return 1;
+            }
+            if (!colourWrite(k)) {
+                sm8845_usbcon_printf("\r\n[dpu] colour: direct scanout is not running\r\n");
+                return 1;
+            }
+        }
+        const bool up = gDir.live && gDir.mdss;
+        for (uint32_t d = 0u; d < 2u && up; ++d) {
+            const uint32_t pcc = kPcc0Off + d * kPccStep;
+            sm8845_usbcon_printf("\r\n[dpu] colour: %u K, block %u: on=%u r=0x%04x g=0x%04x b=0x%04x\r\n", gColourKelvin, d, mmioRd32(gDir.mdss, pcc),
+                                 mmioRd32(gDir.mdss, pcc + kPccRed), mmioRd32(gDir.mdss, pcc + kPccGreen), mmioRd32(gDir.mdss, pcc + kPccBlue));
+        }
         return 1;
     }
     if (strncmp(arg, "bl ", 3) == 0) {
