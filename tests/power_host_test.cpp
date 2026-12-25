@@ -471,6 +471,12 @@ static void testWave1ThermalProfiles() {
     assert(prf.dieSoftDeciC == 840 && prf.dieHotDeciC == 950 && prf.mcHotCapKhz[0] == 0u && prf.mcHotCapKhz[1] == 0u);
     assert(!leg.gpuDecoupleDie && leg.dieSoftDeciC == 750 && leg.mcHotCapKhz[0] == 2500000u && leg.mcHotCapKhz[1] == 2400000u);
 
+    // No round of the GPU clock governor comes late while its heat limit can act or has not let go yet, nor without a reading.
+    for (const ThermalPolicyParams *pol : {&bal, &prf, &leg}) {
+        for (int32_t t = pol->gpuCoolDeciC; t <= 1300; ++t) assert(!gpuMayPause(t, pol->gpuCoolDeciC));
+        assert(!gpuMayPause(kTsensInvalidDeciC, pol->gpuCoolDeciC) && gpuMayPause(pol->gpuCoolDeciC - 1, pol->gpuCoolDeciC) && gpuMayPause(350, pol->gpuCoolDeciC));
+    }
+
     // 2. Profile diePressure hysteresis: Balanced stays p=0 at 85 C (no 75 C cliff!)
     uint8_t dp = 0u;
     dp = diePressureStepProfile(850, dp, bal); assert(dp == 0u);

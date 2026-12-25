@@ -831,6 +831,10 @@ inline bool gpuDcvsSyncProfileGen(GpuDcvsState &st, uint32_t &lastGen, uint32_t 
     return true;
 }
 
+// The thermal cap below is looked at in every sixth round. The rounds may only be further apart than 16 ms while the GPU is cooler
+// than the point where that cap lets go again, and only with a reading.
+inline bool gpuMayPause(int32_t gpuDeciC, int32_t gpuCoolDeciC) { return gpuDeciC > kTsensInvalidDeciC && gpuDeciC < gpuCoolDeciC; }
+
 inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint64_t busyNs, uint64_t spanNs, bool fenceMoved,
                             bool uiActive, int32_t gpuTempDeciC, bool checkThermal100ms,

@@ -46,6 +46,8 @@ void    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassive
 uint32_t opd2515_thermal_get_profile_gen(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
+extern "C" void opd2515_gpu_quiet_over(void);
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
 extern volatile uint32_t opd2515_ui_swap_boost;
@@ -1851,6 +1853,17 @@ void gpuDcvsDisable(const char *why) {
     const bool ok = gpuVoteOpp(gFixedGpuOpp, true);
     sm8845_usbcon_printf("\r\n[gpu] dcvs OFF (%s): restored opp=%u(%uMHz) ok=%u changes=%u\r\n",
                          why ? why : "cmd", gFixedGpuOpp, gGpuMhz[gFixedGpuOpp], ok ? 1u : 0u, gDcvs.changes);
+}
+
+// Idle for 200 ms already, cool, and nothing happens on the screen either: four steps of the shared grid. 0 = the usual 16 ms.
+__attribute__((noinline))
+uint32_t gpuQuietMs() {
+    if (gDcvs.idleMs < 200ULL) return 0u;
+    uint8_t press = 0u;
+    int32_t passiveDeci = 1050, coolDeci = 1000;
+    const uint32_t *capTable = nullptr;
+    opd2515_thermal_get_gpu_policy(&press, &passiveDeci, &coolDeci, &capTable);
+    return opd2515_power::gpuMayPause(opd2515_thermal_get_gpu_deci(), coolDeci) ? opd2515_quiet_delay_ms(4u) : 0u;
 }
 
 __attribute__((noinline))
@@ -4118,7 +4131,8 @@ void runGpuProbe(void *arg, wait_result_t) {
                         const uint32_t waitMs = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u) ? 16u : 2000u;
-                        assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, waitMs, NSEC_PER_MSEC);
+                        const uint32_t quietMs = (waitMs == 16u) ? gpuQuietMs() : 0u;
+                        assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, quietMs != 0u ? quietMs : waitMs, NSEC_PER_MSEC);
                         (void)thread_block(THREAD_CONTINUE_NULL);
                         if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) break;
 
@@ -4599,6 +4613,10 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     }
     *fence = f;
     return 0;
+}
+
+void opd2515_gpu_quiet_over(void) {
+    thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
 }
 
 void opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx) {
