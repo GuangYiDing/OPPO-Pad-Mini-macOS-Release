@@ -150,6 +150,14 @@ class UfsDriverSimTests(unittest.TestCase):
         kernel = members((self.dir / "sm8845_ufs.host.c").read_text(encoding="utf-8"))
         self.assertEqual(kernel, members((PKG / "Opd2515RootWindows.cpp").read_text(encoding="utf-8")))
 
+    def test_one_write_has_several_commands_on_their_way(self) -> None:
+        self.run_sim("parallel_write")
+        for depth in ("1", "8"):
+            self.run_sim("errors", f"opd_ufs_write_pipe={depth}")
+
+    def test_a_call_waits_for_all_its_commands(self) -> None:
+        self.run_sim("waits_for_all")
+
 
 if __name__ == "__main__":
     unittest.main()
