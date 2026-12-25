@@ -2258,6 +2258,7 @@ bool startSession(uint32_t mode, uint32_t arm) {
         return true;
     }
     __atomic_store_n(&gFc.dealtWith, 1u, __ATOMIC_RELEASE);
+    opd2515_battery_trying();
     bool ok = true;
     if (mode == kFcModeSvooc) {
         runSvoocSession(static_cast<uint8_t>(arm));
@@ -2329,7 +2330,7 @@ void svoocWorker() {
             const uint32_t ctype = mapChargerType(ok7 ? static_cast<uint32_t>(p7) : 0u,
                                                   ok8 ? static_cast<uint32_t>(p8) : 0u);
             const bool wallOk = isConfirmedWallCharger(ok7, ctype);
-            if (ok7) opd2515_battery_watch(!wallOk ? 0u : isPdChargerType(ctype) ? kOpdWatchPd : kOpdWatchWall, gFc.plug.supply);
+            if (ok7) opd2515_battery_watch(!wallOk ? kOpdWatchHost : isPdChargerType(ctype) ? kOpdWatchPd : kOpdWatchWall, gFc.plug.supply);
             // No PD charger any more, and nobody has seen the other one go.
             if (ok7 && !isPdChargerType(ctype) && (gFc.pdProbedThisPlug || __atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u)) {
                 traceAppendLine("charger type %u instead of PD: begin anew", ctype);

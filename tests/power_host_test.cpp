@@ -1246,6 +1246,7 @@ static void testGpuLeastClock() {
 }
 
 #include "../board/opd2515/package/Opd2515Rproc.h"
+#include "../board/opd2515/package/Opd2515FastChg.h"
 
 // Exercise the driver's workloop methods with only transport, timer and
 // publication side effects replaced. No duplicate model of the transitions.

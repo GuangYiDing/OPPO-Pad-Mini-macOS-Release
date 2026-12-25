@@ -2,6 +2,7 @@
 // Gate C host test (ASan+UBSan) of Opd2515ChargeGuard.h against a charger firmware that loses messages, refuses and restarts.
 #undef NDEBUG
 #include <cassert>
+#include <initializer_list>
 #include <cstdio>
 #include <cstring>
 
@@ -55,6 +56,7 @@ struct Sim {
             fw.got++;
             if (fw.lose > 0) { fw.lose--; continue; }
             if (fw.refuse > 0) { fw.refuse--; keepAnswer(g.k[i], 1); continue; }
+            if (i == kInput && g.k[i].want > 0 && fw.v[i] == 0) { keepAnswer(g.k[i], 0); continue; }   // off until -1, whatever current it gets
             fw.v[i] = g.k[i].want;
             keepAnswer(g.k[i], 0);
         }
@@ -272,7 +274,7 @@ void testInputDuringSession() {
     assert(s.fw.v[kInput] == 0);
     s.l.userOff = false;
     s.l.iclUa = 2000000;                       // agreed with a PD charger
-    s.step();
+    s.steps(2u);                               // on again, and then the current
     assert(s.fw.v[kInput] == 2000000);
 }
 
@@ -413,8 +415,9 @@ void testBlind() {
         for (unsigned i = 0u; i < 30u; ++i) {
             const uint64_t t = from + 500u * i;
             const bool little = i < after && 500u * i < 5000u;
-            assert(blindIcl(s.g.back, true, i == after, -1, t) == (little ? 1000000 : -1));
+            assert(blindIcl(s.g.back, true, i == after, -1, t) == (little ? 1000000 : 500000));   // the firmware keeps 1 A over a -1, a computer has 0.5 A
         }
+        assert(blindIcl(s.g.back, false, false, -1, from) == -1 && blindIcl(s.g.back, true, false, -1, from) == -1);   // the next plug: its own
         guardAnew(s.g);
         assert(blindIcl(s.g.back, true, false, 3000000, 1u) == 1000000 && blindIcl(s.g.back, true, false, 500000, 2u) == 500000);
         assert(blindIcl(s.g.back, true, true, 3000000, 3u) == 3000000 && blindIcl(s.g.back, true, false, 3000000, 4u) == 3000000);
@@ -599,6 +602,351 @@ void testPowerOff() {
     assert(b.events == 0u);
 }
 
+// A plain charger at 5 V: a voltage without load, what is lost on the way, and a current at which it falls down for a second.
+struct Wall { int32_t mv; uint32_t mohm, fallsMa; };
+struct PlainSim {
+    Guard g = {};
+    Look l = {};
+    opd2515_plug::Plug p = {};
+    Wall w = {};
+    int32_t fwUa = -1, limitUa = 500000;            // what it was told; the limit it keeps over a -1, 0.5 A after every plug
+    uint64_t downUntil = 0u;
+    uint32_t falls = 0u, readMs = 500u, everyMs = 500u, tripMs = 0u, overMs = 0u;   // tripMs: so long does it bear too much
+    bool in = true, wall = true, host = false, confirms = true, kept = false;
+    unsigned loseOn = 0u;                           // so many -1 get lost
+    PlainSim(Wall x, uint32_t vbatMv = 4000u) : w(x) {
+        l.now = 1000000u;
+        l.screenOn = true;
+        l.iclUa = -1;
+        l.s.up = l.s.plug = l.s.tempOk = true;
+        l.s.socPct = 50u;
+        l.s.vbatMv = vbatMv;
+        l.s.centiC = 3000;
+        for (uint32_t &a : l.s.ageMs) a = 100u;
+    }
+    uint32_t drawMa() const { return fwUa == 0 ? 0u : static_cast<uint32_t>(limitUa) / 1000u; }
+    void step() {                                   // every 500 ms, as with a wall charger
+        l.now += everyMs;
+        overMs = in && l.now >= downUntil && w.fallsMa != 0u && drawMa() >= w.fallsMa ? overMs + everyMs : 0u;
+        if (overMs > tripMs) { downUntil = l.now + 1000u; falls++; }
+        const bool vbus = in && l.now >= downUntil;
+        l.plug = vbus || (in && kept);              // kept: somebody has looked at the contact, the plug is in
+        l.away = l.plug && !vbus;
+        if (!vbus) { fwUa = -1; limitUa = 500000; }
+        l.wall = wall && l.plug;
+        l.host = host && l.plug;
+        if (l.now - l.vbusAt >= readMs) {
+            l.vbusMv = vbus ? w.mv - static_cast<int32_t>(drawMa() * w.mohm / 1000u) : 0;
+            l.vbusAt = l.now - 10u;
+        }
+        l.newTemp = l.newCurr = true;
+        l.iclUa = -1;
+        GiveStep give = kGiveNone;
+        unsigned answers[kSettings] = {};
+        (void)guardRound(g, l, p, true, give, [&](uint32_t prop, int32_t v) {
+            if (prop == opd2515_fastchg::kPropIclOrSusp && v == -1 && loseOn != 0u) { loseOn--; return; }
+            for (unsigned i = 0u; i < kSettings; ++i) answers[i] += settingProp(i) == prop;
+            if (prop != opd2515_fastchg::kPropIclOrSusp) return;
+            assert(v == -1 || v == 0 || (v >= 500000 && v <= 2000000));
+            if (v > 0) limitUa = v;
+            if (v <= 0 || fwUa != 0) fwUa = v;      // off stays off until -1
+        }, [](unsigned) {});
+        for (unsigned i = 0u; i < kSettings; ++i) while (confirms && answers[i] != 0u) { answers[i]--; (void)keepAnswer(g.k[i], 0); }
+    }
+    void steps(unsigned n) { while (n--) step(); }
+};
+
+// 10 W from a plain charger, as the stock system, and not more than charger and cable give.
+void testPlainCharger() {
+    PlainSim good({ 5100, 100u, 0u });
+    good.steps(3u);
+    assert(good.drawMa() < 2000u);                  // in steps
+    good.steps(60u);
+    assert(good.fwUa == 2000000 && good.falls == 0u);
+    // The input was off for a session, or on request: afterwards from the beginning.
+    good.l.session = true;
+    good.steps(3u);
+    assert(good.fwUa == 0);
+    good.l.session = false;
+    good.step();
+    assert(good.fwUa == -1);                        // on again first, with little, and then the current
+    assert(good.drawMa() == 500u);
+    good.step();
+    assert(good.fwUa == 2000000);                   // it has shown that it can
+    good.steps(60u);
+    assert(good.fwUa == 2000000 && good.falls == 0u);
+    good.in = false;
+    good.steps(4u);
+    good.in = true;
+    good.wall = false;                              // then a computer: the firmware's own, nothing from here
+    good.host = true;
+    good.steps(40u);
+    assert(good.fwUa == -1);
+
+    // A long thin cable: 5.1 V less 0.49 Ohm. 4.5 V are left at 1.2 A, not at 1.5 A; with a full battery 4.55 V are needed.
+    PlainSim thin({ 5100, 490u, 0u });
+    thin.steps(80u);
+    assert(thin.fwUa == 1200000);
+    PlainSim full({ 5100, 490u, 0u }, 4300u);
+    full.steps(80u);
+    assert(full.fwUa == 900000);
+    // Heavy load only later: back then, too.
+    PlainSim later({ 5100, 100u, 0u });
+    later.steps(60u);
+    later.w.mohm = 420u;
+    later.steps(60u);
+    assert(later.fwUa == 1200000);
+
+    // One that switches off at 1.5 A: once, not again and again. After a real unplugging the next one starts without that.
+    for (const uint32_t late : { 0u, 4000u }) for (const bool kept : { false, true }) {
+        PlainSim trips({ 5100, 100u, 1500u });
+        trips.kept = kept;
+        trips.tripMs = late;
+        trips.readMs = 5000u;                       // so rarely is VBUS read
+        trips.steps(600u);
+        assert(trips.falls == 1u && trips.fwUa == 1200000);
+    }
+    // Or only when it is warm: every fall costs one step, and the current is sent again.
+    PlainSim warm({ 5100, 100u, 0u });
+    warm.kept = true;
+    warm.steps(200u);
+    for (const uint32_t ma : { 1750u, 1500u }) {
+        warm.downUntil = warm.l.now + 1500u;
+        warm.steps(200u);
+        assert(warm.drawMa() == ma && warm.fwUa == static_cast<int32_t>(ma) * 1000);
+    }
+    PlainSim weak({ 5100, 100u, 1500u });
+    weak.steps(200u);
+    assert(weak.falls == 1u && weak.fwUa == 1200000);
+    weak.in = false;
+    weak.steps(40u);
+    weak.w = { 5100, 100u, 0u };
+    weak.in = true;
+    weak.steps(60u);
+    assert(weak.fwUa == 2000000);
+
+    // The firmware does not answer: no step that nobody has confirmed. A single look without a type changes nothing.
+    PlainSim mute({ 5100, 100u, 0u });
+    mute.confirms = false;
+    mute.steps(60u);
+    assert(mute.drawMa() == 500u);
+    PlainSim odd({ 5100, 100u, 0u });
+    odd.steps(60u);
+    odd.wall = false;
+    odd.step();
+    assert(odd.fwUa == 2000000);
+    odd.wall = true;
+    odd.steps(3u);
+    assert(odd.fwUa == 2000000);
+    // A sleep: nobody says what is plugged in, and 2 A stay. The charger was changed meanwhile and the firmware is back at 0.5 A: sent again.
+    PlainSim nap({ 5100, 100u, 0u });
+    nap.steps(60u);
+    nap.wall = false;
+    nap.steps(20u);
+    assert(nap.fwUa == 2000000);
+    nap.limitUa = 500000;
+    nap.wall = true;
+    nap.steps(4u);
+    assert(nap.drawMa() == 2000u);
+    // Then it is a computer. Once may be a misreading.
+    nap.wall = false;
+    nap.host = true;
+    nap.step();
+    assert(nap.drawMa() == 2000u);
+    nap.steps(6u);
+    assert(nap.drawMa() == 500u);
+    nap.host = false;                               // and a charger again: from the beginning
+    nap.wall = true;
+    nap.step();
+    assert(nap.drawMa() <= 900u);
+    // The -1 gets lost, and the limit said before it is answered: that is no answer to the -1.
+    PlainSim lost({ 5100, 100u, 0u });
+    lost.steps(60u);
+    lost.l.session = true;
+    lost.steps(3u);
+    lost.l.session = false;
+    lost.loseOn = 1u;
+    lost.steps(100u);
+    assert(lost.drawMa() == 2000u);
+    // Direct charging is tried, and the adapter starts anew because of that: nothing is learned from it.
+    PlainSim tries({ 5100, 100u, 0u });
+    tries.kept = true;
+    tries.steps(4u);
+    assert(tries.drawMa() > 500u);
+    tries.l.trying = true;
+    tries.step();
+    tries.downUntil = tries.l.now + 1500u;
+    const uint32_t shown = tries.g.plain.good;
+    for (unsigned i = 0u; i < 8u; ++i) { tries.step(); assert(tries.g.plain.step <= shown && tries.g.plain.less == 0u); }   // no step up meanwhile
+    tries.l.trying = false;
+    tries.steps(60u);
+    assert(tries.drawMa() == 2000u);
+    // Asleep on a charger: every five minutes awake for some seconds, the attempts begin anew, with a gap. No less than before, however often.
+    for (unsigned wakes = 0u; wakes < 20u; ++wakes) {
+        tries.wall = false;                         // the thread is away
+        tries.steps(2u);
+        tries.l.now += 1000u * (wakes % 2u);        // a clock that stands still in sleep, or nearly so
+        tries.wall = true;
+        tries.l.trying = true;
+        tries.steps(3u);
+        tries.downUntil = tries.l.now + 1500u;
+        for (unsigned i = 0u; i < 20u; ++i) { tries.step(); assert(i < 4u || tries.drawMa() == 500u); }   // is it still the same charger?
+        tries.l.trying = false;
+        tries.steps(4u);
+        assert(tries.drawMa() == 2000u && tries.g.plain.less == 0u);
+    }
+    // Another charger while an attempt goes on, one that bears less: what the last one has shown says nothing about it.
+    tries.l.trying = true;
+    tries.kept = tries.in = false;
+    tries.steps(3u);
+    tries.in = true;
+    for (unsigned i = 0u; i < 20u; ++i) { tries.step(); assert(tries.drawMa() == 500u); }
+    tries.l.trying = false;
+    tries.step();
+    assert(tries.drawMa() <= 900u);
+    // After a fall from the beginning, not from the step before it.
+    PlainSim fell({ 5100, 100u, 1500u });
+    fell.kept = true;
+    while (fell.falls == 0u) fell.step();
+    while (fell.l.away) fell.step();
+    assert(fell.drawMa() == 500u);
+    fell.steps(60u);
+    assert(fell.drawMa() == 1200u && fell.falls == 1u);
+    // 2 A were fine, then VBUS gives way: steps back, and after a session no more than that.
+    PlainSim cord({ 5100, 100u, 0u });
+    cord.steps(80u);
+    cord.w.mohm = 370u;
+    cord.steps(80u);
+    const uint32_t bears = cord.drawMa();
+    assert(bears > 500u && bears < 2000u);
+    cord.l.session = true;
+    cord.steps(3u);
+    cord.l.session = false;
+    for (unsigned i = 0u; i < 20u; ++i) { cord.step(); assert(cord.drawMa() <= bears); }
+    assert(cord.drawMa() == bears);
+    // The step back, and a session before VBUS was read again.
+    PlainSim soon({ 5100, 100u, 0u });
+    soon.steps(80u);
+    soon.w.mohm = 370u;
+    while (soon.g.plain.less == 0u) soon.step();
+    soon.l.session = true;
+    soon.steps(3u);
+    soon.l.session = false;
+    for (unsigned i = 0u; i < 20u; ++i) { soon.step(); assert(soon.drawMa() < 2000u); }
+    // A long session, begun at any time of the climb. Its end takes VBUS away for a moment.
+    for (unsigned before = 1u; before < 80u; before += 3u) {
+        PlainSim lasting({ 5100, 100u, 0u });
+        lasting.kept = true;
+        lasting.steps(before);
+        lasting.l.trying = lasting.l.session = true;
+        lasting.steps(400u);
+        lasting.l.session = false;
+        lasting.steps(before % 2u);
+        lasting.downUntil = lasting.l.now + 1500u;
+        lasting.steps(8u);
+        assert(lasting.drawMa() == 500u);               // the minute began with the end of the session, not with its start
+        lasting.l.trying = false;
+        lasting.steps(4u);
+        assert(before < 40u || lasting.drawMa() == 2000u);   // it had shown it before the session: no new climb
+        lasting.steps(60u);
+        assert(lasting.drawMa() == 2000u && lasting.g.plain.less == 0u);
+    }
+    // The cable's other end moves to a computer in an attempt, only VBUS shows it: 0.5 A until somebody has looked what it is.
+    PlainSim moved({ 5100, 100u, 0u });
+    moved.kept = true;
+    moved.steps(60u);
+    moved.l.trying = true;
+    moved.steps(2u);
+    moved.downUntil = moved.l.now + 1500u;
+    moved.steps(4u);
+    for (unsigned i = 0u; i < 20u; ++i) { moved.step(); assert(moved.drawMa() == 500u); }
+    moved.wall = false;
+    moved.host = true;
+    moved.l.trying = false;
+    for (unsigned i = 0u; i < 20u; ++i) { moved.step(); assert(moved.drawMa() == 500u); }
+    // A charger that bears less than the last one, or than before, falls once in an attempt and once after it. Then it is known.
+    PlainSim tired({ 5100, 100u, 0u });
+    tired.kept = true;
+    tired.steps(60u);
+    tired.l.trying = true;
+    tired.w.fallsMa = 1500u;
+    tired.steps(60u);
+    assert(tired.falls == 1u && tired.g.plain.less == 0u);
+    tired.l.trying = false;
+    tired.steps(200u);
+    assert(tired.drawMa() == 1200u && tired.falls <= 4u);
+    // It falls right after it was back at its old current, and the contact is not seen: learned as after a step up.
+    PlainSim old({ 5100, 100u, 0u });
+    old.steps(60u);
+    old.l.session = true;
+    old.steps(3u);
+    old.l.session = false;
+    old.w.fallsMa = 1800u;
+    while (old.falls == 0u) old.step();
+    assert(old.g.plain.less == 1u);
+    // Attempts without an end, or one that hangs: after a minute they do not count any more.
+    PlainSim endless({ 5100, 100u, 0u });
+    endless.l.trying = true;
+    endless.steps(100u);
+    assert(endless.drawMa() == 500u);
+    for (unsigned i = 0u; i < 200u; ++i) { endless.l.trying = i % 8u != 0u; endless.step(); }
+    assert(endless.drawMa() == 2000u);
+    endless.in = false;                             // the next plug: its own minute, and from the beginning
+    endless.steps(3u);
+    endless.in = true;
+    endless.l.trying = true;
+    endless.steps(60u);
+    assert(endless.drawMa() == 500u);
+    // Too much for the charger, in an attempt that does not end: it still finds what the charger bears.
+    PlainSim both({ 5100, 100u, 1500u });
+    both.kept = true;
+    both.l.trying = true;
+    both.steps(600u);
+    assert(both.drawMa() == 1200u && both.falls <= 2u);
+    // A computer's port that is hot: its own half ampere, not more because it is hot.
+    PlainSim port({ 5100, 100u, 0u });
+    port.wall = false;
+    port.host = true;
+    port.steps(10u);
+    port.p.innerOver = true;
+    port.steps(10u);
+    assert(port.drawMa() == 500u);
+    port.p.innerOver = false;
+    port.steps(10u);
+    assert(port.drawMa() == 500u);
+    // A step counts only with a VBUS from after it: 200 ms, however often somebody looks.
+    PlainSim quick({ 5100, 100u, 0u });
+    quick.everyMs = quick.readMs = 50u;
+    quick.steps(16u);
+    assert(quick.drawMa() <= 1500u);
+    quick.steps(60u);
+    assert(quick.drawMa() == 2000u);
+    // Off on request, and VBUS is away for a moment: the firmware has forgotten it, and is told again.
+    PlainSim off({ 5100, 100u, 0u });
+    off.kept = true;
+    off.steps(60u);
+    off.l.userOff = true;
+    off.steps(4u);
+    assert(off.fwUa == 0);
+    off.downUntil = off.l.now + 1500u;
+    off.steps(10u);
+    assert(off.fwUa == 0);
+    // PD: what was agreed there counts.
+    PlainSim pd({ 9000, 100u, 0u });
+    pd.l.pd = true;
+    pd.steps(20u);
+    assert(pd.fwUa == -1);
+    // The socket is hot: its limit is the lower one.
+    PlainSim hot({ 5100, 100u, 0u });
+    hot.steps(60u);
+    hot.p.tripped = true;
+    hot.steps(4u);
+    assert(hot.fwUa == 0);
+    hot.p.tripped = false;
+    hot.steps(60u);
+    assert(hot.drawMa() == 2000u);
+}
+
 } // namespace
 
 int main() {
@@ -608,6 +956,7 @@ int main() {
     testChargeLimitHolds();
     testInputDuringSession();
     testPlugChange();
+    testPlainCharger();
     testAfterACrash();
     testGiveBack();
     testBlind();

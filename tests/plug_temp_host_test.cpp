@@ -450,6 +450,10 @@ void testAdapterAndInput() {
     assert(g.k[opd2515_guard::kInput].want == 0);
     l.plugOff = false;
     (void)opd2515_guard::guardStep(g, l);
+    assert(g.k[opd2515_guard::kInput].want == -1);      // on again first
+    opd2515_guard::keepSent(g.k[opd2515_guard::kInput], l.now);
+    (void)opd2515_guard::keepAnswer(g.k[opd2515_guard::kInput], 0);
+    (void)opd2515_guard::guardStep(g, l);
     assert(g.k[opd2515_guard::kInput].want == 1000000);
 }
 

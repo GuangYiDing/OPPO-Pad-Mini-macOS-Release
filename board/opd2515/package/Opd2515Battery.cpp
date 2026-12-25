@@ -415,9 +415,12 @@ struct Opd2515Battery : BatteryPollFixture {
         l.now = nowMs();
         l.plug = (wasOnline || kept) && opd2515_usb_is_own_bus() == 0;
         if (l.plug && !guard.plug) lookAtPlug();   // the socket before the charger gets its input
-        const uint32_t watch = __atomic_load_n(&fcWatch, __ATOMIC_ACQUIRE);
-        l.wall = watch != 0u;
+        const uint32_t said = __atomic_load_n(&fcWatch, __ATOMIC_ACQUIRE), watch = said & ~kOpdWatchTrying;
+        l.trying = watch != said;
+        l.wall = watch == kOpdWatchWall || watch == kOpdWatchPd;
         l.pd = watch == kOpdWatchPd;
+        l.host = watch == kOpdWatchHost;
+        l.away = kept && !wasOnline;
         l.screenOn = opd2515_buttons_is_screen_off() == 0;
         l.session = __atomic_load_n(&inputHeld, __ATOMIC_ACQUIRE) != 0u;
         if (opd2515_fastchg_hung(l.session ? 1 : 0) != 0) {
@@ -569,7 +572,7 @@ struct Opd2515Battery : BatteryPollFixture {
         opd2515_glink_send(chan, pkt, sizeof(pkt));
     }
 
-    bool fastPace() const { return (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) | __atomic_load_n(&fcWatch, __ATOMIC_ACQUIRE) | hotWatch) != 0u; }
+    bool fastPace() const { return (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) | (__atomic_load_n(&fcWatch, __ATOMIC_ACQUIRE) & (kOpdWatchWall | kOpdWatchPd)) | hotWatch) != 0u; }
 
     // What a refresh reads: everything, only the plug while something about it has just changed, or only what fast charging needs.
     uint32_t refreshMask() {
@@ -1546,10 +1549,11 @@ public:
     int guardLine(char *out, uint32_t size) const {
         using namespace opd2515_guard;
         const Keep *k = guard.k;
-        return snprintf(out, size, "fv=%d%s fcc=%d%s out=%d%s in=%d%s capped=%u notemp=%u held=%u odd=%u",
+        return snprintf(out, size, "fv=%d%s fcc=%d%s out=%d%s in=%d%s capped=%u notemp=%u held=%u odd=%u plain=%u/%u",
                         k[kVolt].used ? k[kVolt].want : -1, keepDone(k[kVolt]) ? "" : "?", k[kCurr].used ? k[kCurr].want : -1, keepDone(k[kCurr]) ? "" : "?",
                         k[kOutput].used ? k[kOutput].want : 1, keepDone(k[kOutput]) ? "" : "?", k[kInput].used ? k[kInput].want : -1,
-                        keepDone(k[kInput]) ? "" : "?", guard.capped ? 1u : 0u, guard.noTemp ? 1u : 0u, inputHeld, oddSets);
+                        keepDone(k[kInput]) ? "" : "?", guard.capped ? 1u : 0u, guard.noTemp ? 1u : 0u, inputHeld, oddSets,
+                        guard.plain.on ? opd2515_guard::kPlainMa[guard.plain.step] : 0u, guard.plain.less);
     }
 
     // Not older than two rounds.
@@ -1650,6 +1654,7 @@ public:
 
     void setPumps(uint32_t on) { __atomic_store_n(&pumpsOn, on, __ATOMIC_RELEASE); }
 
+    void setTrying() { __atomic_fetch_or(&fcWatch, kOpdWatchTrying, __ATOMIC_ACQ_REL); }
     void setFastWatch(uint32_t on) {
         if (__atomic_exchange_n(&fcWatch, on, __ATOMIC_ACQ_REL) != on) requestRefresh();
     }
@@ -1863,6 +1868,9 @@ extern "C" void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusM
 
 extern "C" void opd2515_battery_watch(uint32_t on, uint32_t when) {
     if (gBattery && (on == 0u || gBattery->supplyCount() == when)) gBattery->setFastWatch(on);
+}
+extern "C" void opd2515_battery_trying(void) {
+    if (gBattery) gBattery->setTrying();
 }
 extern "C" uint32_t opd2515_battery_supply(void) { return gBattery ? gBattery->supplyCount() : 0u; }
 

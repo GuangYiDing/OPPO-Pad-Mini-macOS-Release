@@ -54,8 +54,9 @@ int  opd2515_battery_get_soccp_temp(int32_t *outCentiC);
 // So often have VBUS or the charger's type gone away. What is agreed with a charger names the count it began with ("when") and is refused
 // when that charger is gone.
 uint32_t opd2515_battery_supply(void);
-enum { kOpdWatchWall = 1u, kOpdWatchPd = 2u };   // a wall charger, one that speaks PD
-void opd2515_battery_watch(uint32_t on, uint32_t when);   // not 0: every 500 ms what charging decides by, because a session may begin
+enum { kOpdWatchWall = 1u, kOpdWatchPd = 2u, kOpdWatchHost = 4u, kOpdWatchTrying = 8u };   // a wall charger, one that speaks PD, a computer's port. 0: nobody says
+void opd2515_battery_watch(uint32_t on, uint32_t when);   // a wall charger: every 500 ms what charging decides by, because a session may begin
+void opd2515_battery_trying(void);             // a session begins. Until the next opd2515_battery_watch, which comes some seconds after its end
 void opd2515_battery_set_pumps(uint32_t on);   // told before the pumps start and after they have stopped
 // The switches and limits of ordinary charging (properties 5, 66, 70, 104) belong to the battery driver, which sends them until the firmware
 // has confirmed them (Opd2515ChargeGuard.h).

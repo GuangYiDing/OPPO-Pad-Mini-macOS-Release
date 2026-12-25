@@ -437,7 +437,8 @@ static void tell(uint32_t prop, int32_t val) {                    // a SET on it
     if (prop == kPropFixedPdMv && val > 5000) W.asked9++;
     if (prop == W.lose && W.loseTimes != 0u) { W.loseTimes--; return; }
     if (static_cast<int32_t>(prop) != W.refuse) {
-        W.fw[prop] = val;
+        // An input that is off stays off until -1, whatever current it gets (seen on the tablet: 2 A confirmed and nothing drawn).
+        if (!(prop == kPropIclOrSusp && val > 0 && W.fw[prop] == 0)) W.fw[prop] = val;
         if (prop == kPropFixedPdMv && (W.kind == kPdFixed || W.kind == kPdPps) && W.vbus) { W.mvNext = static_cast<uint32_t>(val); W.mvAt = now() + W.slowMs; }
         if (prop == kPropPpsVoltMv) W.ppsMv = static_cast<uint32_t>(val);
         if (prop == kPropPpsCurrMa && W.kind == kPdPps && W.vbus && !W.keepsMv) { W.mvNext = W.ppsMv; W.mvAt = now() + 50u; }
@@ -484,6 +485,7 @@ extern "C" uint32_t opd2515_battery_charging_paused(void) {
     return (W.paused ? kOpdChargingSuspended : 0u) | (D.guard.noTemp ? kOpdChargingNoTemp : 0u) | (D.guard.back.due ? kOpdChargingGiveBack : 0u);
 }
 extern "C" uint32_t opd2515_battery_supply(void) { return D.supply.count; }
+extern "C" void opd2515_battery_trying(void) { D.fcWatch |= kOpdWatchTrying; }
 extern "C" void opd2515_battery_watch(uint32_t on, uint32_t when) { if (on == 0u || when == D.supply.count) askAnew(D.fcWatch, on); }
 extern "C" void opd2515_battery_set_pumps(uint32_t on) { D.pumps = on; }
 extern "C" void opd2515_battery_hold_input(uint32_t on) { if (D.inputHeld != on) { D.inputHeld = on; D.guardReq = 1u; } }
@@ -564,8 +566,12 @@ static void guardCharger() {
     l.now = now();
     l.plug = D.wasOnline || D.kept;
     if (l.plug && !D.guard.plug) lookAtPlug();
-    l.wall = D.fcWatch != 0u;
-    l.pd = D.fcWatch == kOpdWatchPd;
+    const uint32_t watch = D.fcWatch & ~kOpdWatchTrying;
+    l.trying = watch != D.fcWatch;
+    l.wall = watch == kOpdWatchWall || watch == kOpdWatchPd;
+    l.pd = watch == kOpdWatchPd;
+    l.host = watch == kOpdWatchHost;
+    l.away = D.kept && !D.wasOnline;
     l.userOff = W.paused;
     l.screenOn = true;
     l.session = D.inputHeld != 0u;
@@ -596,7 +602,7 @@ static void driverRound() {
     D.ibatMa = pumpedMa() != 0u ? (W.ibatOdd != 0 ? W.ibatOdd : static_cast<int32_t>(2u * pumpedMa())) : (W.vbus && W.fw[kPropIclOrSusp] != 0) ? 1500 : -500;
     if (!W.vbus && D.online) opd2515_guard::supplyGone(D.supply);
     D.online = W.vbus;
-    const bool fast = (D.fcActive | D.fcWatch | D.inputHeld) != 0u;
+    const bool fast = (D.fcActive | (D.fcWatch & (kOpdWatchWall | kOpdWatchPd)) | D.inputHeld) != 0u;
     if (D.kept || D.waitVbus || D.anew || !fast || D.online != D.wasOnline || now() - D.wholeAt >= 5000u) {
         D.anew = false;
         D.wholeAt = D.vbusAt = now();
@@ -780,6 +786,12 @@ static void same(const char *what, uint32_t got, uint32_t want) {
     printf("%s: %u, wanted %u\n", what, got, want);
 }
 
+// The charger has its input again: the firmware's own limit, or what a plain charger is asked for (Opd2515ChargeGuard.h, plainIcl).
+static bool inputBack() {
+    const int32_t icl = W.fw[kPropIclOrSusp];
+    return icl == -1 || (icl >= 500000 && icl <= 2000000);
+}
+
 // Everything in order: the model's adapters get the thread to charge, and it stops when told.
 static void testCharges() {
     begin(kVooc);
@@ -787,7 +799,7 @@ static void testCharges() {
     at(60000u, [&] { ma = pumpedMa(); });
     run(90);
     assert(W.sessions == 1u && ma >= 2000u && W.watchdogs == 0u);
-    assert(W.fw[kPropIclOrSusp] == -1 && W.fw[kPropCpWorkStart] == 0 && !pumpOn(kMaster) && !pumpOn(kSlave));
+    assert(inputBack() && W.fw[kPropCpWorkStart] == 0 && !pumpOn(kMaster) && !pumpOn(kSlave));
     assert((W.r[kSwitch][kWasRegSwSelect] & 0x80u) == 0u && logHas("worker exited"));
 
     begin(kPdPps);
@@ -819,7 +831,7 @@ static void testCharges() {
     ma = 0u;
     at(60000u, [&] { ma = pumpedMa(); });
     run(90);
-    assert(W.sessions == 1u && W.ufcs == 1u && ma >= 3500u && ma <= 4200u && W.watchdogs == 0u && W.mv == 5000u && W.fw[kPropIclOrSusp] == -1);
+    assert(W.sessions == 1u && W.ufcs == 1u && ma >= 3500u && ma <= 4200u && W.watchdogs == 0u && W.mv == 5000u && inputBack());
     assert(W.ufcsWdFell == 0u && W.ufcsAsks > 300u && logHas("UFCS end"));
 
     // What a plain charger gives the battery: 2.2 A at most.
@@ -926,7 +938,7 @@ static void testPumpsAreOver() {
         same("told that the pumps are over", told, lost == 0u ? 1u : 2u);
         same("before the input came back", toldFirst, told);
         same("the firmware believes that they work", static_cast<uint32_t>(W.fw[kPropCpWorkStart]), lost < 2u ? 0u : 1u);
-        same("the input is on", input, 1u);
+        same("the input is on", input != 0u && inputBack() ? 1u : 0u, 1u);
         assert(logHas("'the pumps are over' NOT CONFIRMED") == (lost == 2u));
     }
 }
@@ -988,7 +1000,7 @@ static void testAfterADeadKernel() {
         const uint64_t waited = first.at - W.said[down - 1u].at;
         same("the first input current with a socket that nobody has read", static_cast<uint32_t>(first.val), 1000000u);
         assert(ms > 2000u ? first.mv == 9000u && waited >= 2000u && waited <= 2300u : first.mv == 5000u && waited >= ms && waited <= ms + 300u);
-        assert(W.fw[kPropIclOrSusp] == -1 && W.fw[kPropCpWorkStart] == 0);
+        assert(inputBack() && W.fw[kPropCpWorkStart] == 0);
     }
 }
 
@@ -1051,7 +1063,7 @@ static void hangs(const Hang &h) {
     same(h.what, W.sessions, sessions);
     same(h.what, gThreadsStarted, started + 1u);
     assert(!pumpOn(kMaster) && !pumpOn(kSlave) && (W.r[kSwitch][kWasRegSwSelect] & 0x80u) == 0u);
-    assert(W.fw[kPropIclOrSusp] == -1 && W.fw[kPropCpWorkStart] == 0 && D.inputHeld == 0u);
+    assert(inputBack() && W.fw[kPropCpWorkStart] == 0 && D.inputHeld == 0u);
     if (h.where == kAnywhere || h.where == kAsking) assert(logHas("teardown: user-off"));                     // at the first look
     if (h.where == kBeforePump) assert(W.enables == enables + 1u && W.enableMs <= enableMs + 2u && logHas("off again"));   // it was about to do just that
     else assert(W.enables == enables && W.enableMs == enableMs);
@@ -1127,7 +1139,7 @@ static void testDriverHangs() {
             assert(pumps != 0u && (c.hotSocket || on == pumps + 2000u));
         }
         if (c.back != 0u) {                                            // and everything is as if nothing had happened
-            assert(W.sessions >= 2u && W.fw[kPropIclOrSusp] == -1 && W.fw[kPropOutputSusp] == 1 && W.fw[kPropFcc] == 3300000);
+            assert(W.sessions >= 2u && inputBack() && W.fw[kPropOutputSusp] == 1 && W.fw[kPropFcc] == 3300000);
         }
         if (c.back == 0u) assert(W.sessions == 1u);
     }
@@ -1345,7 +1357,7 @@ static void testStartIsNotConfirmed() {
         same(kindName(kind), W.bothMs, 0u);
         same(kindName(kind), W.backMs, 0u);
         same(kindName(kind), pumpOn(kMaster) ? 1u : 0u, 0u);
-        same(kindName(kind), W.fw[kPropIclOrSusp] == -1 ? 1u : 0u, 1u);
+        same(kindName(kind), inputBack() ? 1u : 0u, 1u);
     }
 }
 

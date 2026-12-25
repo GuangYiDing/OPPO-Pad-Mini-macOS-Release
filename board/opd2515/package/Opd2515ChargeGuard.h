@@ -22,6 +22,7 @@ struct Keep {
     bool     known;    // have is confirmed
     uint8_t  tries;
     uint8_t  refused;  // so often in a row has the firmware answered with an error
+    bool     skip;     // the next answer is for something said just before (guardRound)
     uint64_t sentAt;   // 0 = not yet
 };
 // Refused five times it is not a moment's trouble: asked for every five minutes only, and at once after a new value, plug or channel. A stop
@@ -55,6 +56,7 @@ static inline void keepSent(Keep &k, uint64_t now) {
 }
 // True: refused so often that it is only asked for now and then from here on.
 static inline bool keepAnswer(Keep &k, int32_t res) {
+    if (k.skip) { k.skip = false; return false; }
     if (k.sentAt == 0u || k.known) return false;
     if (res != 0) {
         if (k.refused < 255u) k.refused++;
@@ -106,6 +108,7 @@ struct GiveBack {
     bool     due;          // the input waits for it, and the charging thread as well
     bool     blind;        // nobody has read the socket yet
     bool     asked;        // 5 V
+    bool     left;         // kBlindIclUa is still in the firmware, which keeps a limit over a -1
     uint64_t toldAt, blindAt;   // 0 = not yet
 };
 enum GiveStep : uint8_t { kGiveNone = 0, kGiveSay, kGiveWait, kGiveNow };
@@ -128,8 +131,28 @@ constexpr int32_t  kOddMa = 100;           // more than this into a battery that
 constexpr uint32_t kOddAfterMs = 5000u;
 constexpr uint8_t  kOddReads = 3u;
 
+// ---- A plain wall charger ----
+// The firmware takes 0.5 A from it until somebody says more, less than the tablet needs with its screen on. The stock driver: 10 W at 5 V, so 2 A
+// ("oplus_spec,input-power-mw", oplus_chg_wired.c:655), in steps, and one step back when VBUS gives way (oplus_hal_adsp.c:7990, 8114-8449).
+// A charger that falls down gets one step less when it comes back.
+constexpr uint16_t kPlainMa[] = {500u, 900u, 1200u, 1500u, 1750u, 2000u};
+constexpr uint8_t  kPlainTop = sizeof(kPlainMa) / sizeof(kPlainMa[0]) - 1u;
+constexpr uint8_t  kPlainLow = 2u;             // so many readings in a row: a step back
+constexpr uint8_t  kPlainHost = 3u;            // so many looks at a computer's port: 0.5 A. A single one is a misreading
+constexpr uint32_t kPlainTryMs = 60000u;        // plainTrying
+constexpr uint32_t kPlainSettleMs = 200u, kPlainFellMs = 15000u, kPlainForgetMs = 10000u;
+struct Plain {
+    uint8_t  step, less, low, host;   // less: so many steps fewer than the top
+    uint8_t  good;                    // the step at which this charger has kept its voltage: from there again once it is known to be the same
+    bool     on;
+    bool     alone;                   // nobody says what is plugged in: the charging thread is away, for a sleep for example
+    uint64_t raisedAt, goneAt, seen;  // the last step up, the end, the last VBUS reading looked at
+    uint64_t tryAt, triedAt;          // direct charging has been tried from here on, and here for the last time
+};
+
 struct Guard {
     Keep     k[kSettings];
+    Plain    plain;
     bool     plug;
     bool     capped;       // the warm limits' hysteresis
     bool     fvLow;        // the lower end voltage's
@@ -139,6 +162,8 @@ struct Guard {
     uint64_t hotAt;
     uint8_t  hot, odd[kSettings];
     GiveBack back;
+    bool     released;     // the input is not switched off in the firmware
+    bool     away;         // Look::away of the last round
 };
 // The channel has come up or gone down: a firmware that has started again knows nothing of what was confirmed, and after a restart of the
 // tablet nobody here knows what it was told.
@@ -147,6 +172,11 @@ static inline void guardAnew(Guard &g) {
     g.fresh = true;
     g.back = {};
     g.back.due = g.back.blind = true;
+    g.released = false;
+}
+static inline void inputAnew(Guard &g) {
+    keepAgain(g.k[kInput]);
+    g.released = false;
 }
 
 struct Look {
@@ -154,6 +184,9 @@ struct Look {
     bool     plug;         // a charger or a computer
     bool     wall;         // a charger for sure: the full current is asked for, not only a lower one
     bool     pd;           // and one that speaks PD
+    bool     host;         // a computer's port. None of these: nobody says
+    bool     away;         // VBUS is gone, the plug is still in
+    bool     trying;       // direct charging is being tried, or was a moment ago: VBUS may go away because of that
     bool     screenOn;
     bool     session;      // direct charging: the pumps go past the charger, whose input is off
     bool     userOff;      // running from the battery on request
@@ -262,17 +295,101 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
     const bool runOn = l.s.ageMs[opd2515_watch::kSoc] <= kTempAgeMs && l.s.socPct < kKeepRunningPct;
     const bool inputOff = l.session || l.userOff || l.plugOff || (g.noTemp && !runOn);
     const int32_t icl = l.plug ? l.iclUa : -1;
-    if (inputOff || icl >= 0 || g.k[kInput].used || (l.plug && g.fresh)) keepWant(g.k[kInput], inputOff ? 0 : icl);
+    // An input that was switched off stays off, whatever current it gets, until the firmware is told -1 (the stock driver's 0xFFFFFFFF,
+    // oplus_hal_adsp.c:7862). So that comes first, and the current when it is confirmed.
+    Keep &in = g.k[kInput];
+    if (inputOff || !l.plug || l.away) g.released = false;
+    else if (in.used && in.known && in.have == -1) g.released = true;
+    if (inputOff || icl >= 0 || in.used || (l.plug && g.fresh)) keepWant(in, inputOff ? 0 : icl > 0 && !g.released ? -1 : icl);
     if (l.plug && known) g.fresh = false;  // everything has been said once
     return ev;
 }
 
 // The input current for a socket that nobody has read yet. read: at least one of its contacts.
 static inline int32_t blindIcl(GiveBack &b, bool plug, bool read, int32_t icl, uint64_t now) {
-    if (!b.blind || !plug) return icl;
-    if (b.blindAt == 0u) b.blindAt = stamp(now);
-    if (read || now - b.blindAt >= kBlindMs) { b.blind = false; return icl; }
+    if (!plug) b.left = false;
+    if (!plug) return icl;
+    if (b.blind && b.blindAt == 0u) b.blindAt = stamp(now);
+    if (b.blind && (read || now - b.blindAt >= kBlindMs)) { b.blind = false; b.left = true; }
+    if (!b.blind) return b.left && icl < 0 ? kPlainMa[0] * 1000 : icl;   // it may be a computer's port
     return icl < 0 || icl > kBlindIclUa ? kBlindIclUa : icl;
+}
+
+// Direct charging is being tried: what VBUS does now says nothing about the charger. Not for ever: attempts that repeat without an end, or one
+// that hangs, count as nothing after a minute. A session that charges is as long as it is, the minute begins with its end.
+static inline bool plainTrying(Plain &p, const Look &l, uint64_t now) {
+    if (!l.trying) {
+        if (now - p.triedAt >= kPlainTryMs) p.tryAt = 0u;
+        return false;
+    }
+    if (p.tryAt == 0u || l.session) p.tryAt = now;
+    p.triedAt = now;
+    return now - p.tryAt < kPlainTryMs;
+}
+
+// The input current for a plain charger.
+static inline int32_t plainIcl(Guard &g, const Look &l) {
+    Plain &p = g.plain;
+    const Keep &in = g.k[kInput];
+    const uint64_t now = stamp(l.now);
+    const bool trying = plainTrying(p, l, now);
+    if (trying) {
+        p.low = 0u;
+        p.raisedAt = 0u;
+    }
+    if (!l.plug || l.away) {
+        if (!l.plug || !trying) p.good = 0u;
+        if (!l.plug) p.tryAt = 0u;
+        if (p.on && p.step != 0u && !trying && (l.away || now - p.raisedAt < kPlainFellMs)) p.less = static_cast<uint8_t>(kPlainTop - (p.step - 1u));
+        if (p.on || l.away) p.goneAt = now;
+        else if (now - p.goneAt >= kPlainForgetMs) p.less = 0u;
+        p.on = p.alone = false;
+        p.step = p.low = p.host = 0u;
+        p.raisedAt = 0u;
+        return l.iclUa;
+    }
+    const bool plain = l.wall && !l.pd;
+    if (plain) {
+        if (p.on && p.alone) inputAnew(g);      // the plug may have been changed meanwhile, and the firmware has forgotten
+        p.on = true;
+        p.alone = false;
+        p.host = 0u;
+    } else if (l.pd) {
+        p.on = false;
+    } else if (!l.host) {
+        p.alone = true;
+        p.tryAt = 0u;
+    } else if (p.host < kPlainHost) {
+        p.host++;
+    }
+    if (!p.on || l.iclUa >= 0 || l.session || in.want == 0 || p.host >= kPlainHost) {   // without a load VBUS says nothing
+        if (!p.on || p.host >= kPlainHost) p.good = 0u;
+        p.step = p.low = 0u;
+        p.raisedAt = 0u;
+        return p.on && l.iclUa < 0 ? kPlainMa[0] * 1000 : l.iclUa;
+    }
+    if (plain && !l.trying && p.step < p.good) {   // after an attempt somebody has looked again what is plugged in, before `trying` ends
+        p.step = p.good;
+        p.raisedAt = now;
+    }
+    const bool done = in.used && in.known && in.have == kPlainMa[p.step] * 1000;
+    if (done && l.vbusAt != p.seen && l.vbusAt > in.sentAt + kPlainSettleMs) {
+        p.seen = l.vbusAt;
+        if (l.vbusMv >= (l.s.vbatMv > 4100 ? 4550 : 4500)) {
+            p.low = 0u;
+            if (p.good < p.step) p.good = p.step;
+            if (plain && !trying && p.step + p.less < kPlainTop) {
+                p.step++;
+                p.raisedAt = now;
+            }
+        } else if (p.low < kPlainLow && ++p.low == kPlainLow && p.step != 0u) {
+            p.less = static_cast<uint8_t>(kPlainTop - --p.step);
+            p.good = p.step;
+            p.low = 0u;
+            p.raisedAt = 0u;
+        }
+    }
+    return kPlainMa[p.step] * 1000;
 }
 
 // By hand (below) without a look at VBUS: both.
@@ -285,7 +402,10 @@ template <class Send> static inline void sayPumpsOver(Send send) {
 template <class Send> static inline void inputByHand(bool leaveOff, Send send) {
     send(settingProp(kOutput), 0);
     send(settingProp(kCurr), 0);
-    if (!leaveOff) send(settingProp(kInput), kBlindIclUa);
+    if (leaveOff) return;
+    send(settingProp(kInput), kBlindIclUa);
+    send(settingProp(kInput), -1);              // it was off: guardStep
+    send(settingProp(kInput), kBlindIclUa);
 }
 
 // After guardStep. send(property, value) puts a message on its way to the firmware; nobody waits for the answers.
@@ -326,11 +446,20 @@ static inline bool guardDue(const Guard &g, unsigned i, bool session, uint64_t n
 template <class Send, class Said>
 static inline uint32_t guardRound(Guard &g, Look &l, const opd2515_plug::Plug &p, bool up, GiveStep &give, Send send, Said said) {
     l.plugOff = p.tripped;
-    l.iclUa = blindIcl(g.back, l.plug, p.ok[0] || p.ok[1], opd2515_plug::hotIcl(p, l.iclUa), l.now);
+    if (g.away && !l.away) inputAnew(g);        // what the firmware was told may be gone with VBUS
+    g.away = l.away;
+    const int32_t own = plainIcl(g, l), hot = opd2515_plug::hotIcl(p, own);
+    // Hot is a reason for less, and the firmware's own (-1) is 0.5 A: a computer's port gets no more than that because it is hot.
+    l.iclUa = blindIcl(g.back, l.plug, p.ok[0] || p.ok[1], own < 0 && hot > 0 && !l.wall ? kPlainMa[0] * 1000 : hot, l.now);
     const uint32_t ev = guardStep(g, l);
     give = up ? giveBack(g, l, send) : kGiveNone;
     for (unsigned i = 0u; up && i < kSettings; ++i) {
         if (!guardDue(g, i, l.session, l.now)) continue;
+        // While it is still off, so that it does not come back with what the last charger was good for. Nobody waits for this answer.
+        if (i == kInput && g.k[i].want == -1 && !g.released && l.plug && l.iclUa > 0) {
+            send(settingProp(i), l.iclUa);
+            g.k[i].skip = true;
+        }
         send(settingProp(i), g.k[i].want);
         keepSent(g.k[i], l.now);
         said(i);
