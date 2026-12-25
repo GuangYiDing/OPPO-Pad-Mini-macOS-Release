@@ -1048,6 +1048,86 @@ static void testGov12msTickTimingContracts() {
     assert(sd.stepDie(1200) == 1u); // 8th consecutive 12 ms tick (96 ms) -> latched
 }
 
+static void testPowerModes() {
+    // Until somebody chooses nothing is different: the default profile, and busy threads stay where patch 0033 puts them.
+    assert(kPowerAtStart == kPowerNone && !powerModeBusyToPrime(kPowerNone) && !powerModeBusyToPrime(kPowerSaver) && powerModeBusyToPrime(kPowerStock));
+    // A mode has its own profile; without one, also after one, the profile chosen by hand is in force.
+    for (uint8_t own = kThermalProfileBalanced; own <= kThermalProfileLegacy; ++own) {
+        assert(powerModeProfile(kPowerNone, own) == own && powerModeProfile(kPowerFree, own) == kThermalProfileFree);
+        assert(powerModeProfile(kPowerStock, own) == kThermalProfileBalanced && powerModeProfile(kPowerSaver, own) == kThermalProfileBalanced);
+    }
+    // Stock: 24 levels, limit at 13. Full speed for 50 ms, then a step every 50..60 ms down to the limit, never below; up again after rest.
+    CpuBounce b = {};
+    uint32_t cap = 23u, ms = 0u;
+    while (cap > 13u && ms < 5000u) { cap = cpuBounceStep(b, 23u, 13u, cap, 12u, false); ms += 12u; if (ms < 48u) assert(cap == 23u); }
+    assert(cap == 13u && ms >= 500u && ms <= 700u);   // recorded on Android: 0.6 s
+    for (uint32_t i = 0; i < 100u; ++i) assert(cpuBounceStep(b, 23u, 13u, 13u, 12u, false) == 13u);
+    ms = 0u;
+    while (cap < 23u && ms < 5000u) { cap = cpuBounceStep(b, 23u, 13u, 2u, 12u, false); ms += 12u; }
+    assert(cap == 23u && ms >= 500u && ms <= 1000u);
+    for (uint32_t i = 0; i < 100u; ++i) cap = cpuBounceStep(b, 23u, 13u, cap, 12u, false);
+    assert(cap == 13u && cpuBounceStep(b, 23u, 13u, cap, 12u, true) == 23u && b.accMs == 0u);   // a touch lifts it at once
+    assert(cpuBounceStep(b, 10u, 13u, 10u, 12u, false) == 10u);
+    // Free: later than every other profile, but the case still counts and the trips stay below the emergency shutdown
+    const ThermalPolicyParams &f = thermalPolicyParams(kThermalProfileFree), &n = thermalPolicyParams(kThermalProfileBalanced);
+    assert(f.dieSoftDeciC > n.dieSoftDeciC && f.dieHotDeciC <= 960 && f.dieTripDeciC[2] < kThermalShutdownDie && f.shellOffsetDeciC == -60);
+    // Its numbers, one by one. Die: the last step down 1 C above the limiter in hardware (95 C, stock device tree), the first 5 C below that limiter, no
+    // boost from 94 C on, the pressure levels behind it. Case: 6 C later than balanced (39 C), so 45 C; the stock system tolerates 43 C and takes its
+    // first step at 48 C (sys_high_temp_protect_25928.xml). GPU: 98 and 93 C and the two lower caps as in the "perf" profile.
+    assert(f.dieSoftDeciC == 900 && f.dieCoolDeciC == 930 && f.dieHotDeciC == 960 && f.boostMaxTempDeciC == 940);
+    assert(f.dieTripDeciC[0] == 980 && f.dieTripDeciC[1] == 1040 && f.dieTripDeciC[2] == 1080);
+    assert(f.mcHotCapKhz[0] == 0u && f.mcHotCapKhz[1] == 0u && f.gpuDecoupleDie);
+    const ThermalPolicyParams &perf = thermalPolicyParams(kThermalProfilePerf);
+    assert(f.gpuPassiveDeciC == 980 && f.gpuPassiveDeciC == perf.gpuPassiveDeciC && f.gpuCoolDeciC == 930 && f.gpuCoolDeciC == perf.gpuCoolDeciC);
+    assert(f.gpuShellCapMhz[0] == 0u && f.gpuShellCapMhz[1] == 0u && f.gpuShellCapMhz[2] == 732u && f.gpuShellCapMhz[3] == 403u);
+    // Charging does not get freer with it.
+    ChargeHeat h = {};
+    h.init();
+    h.stepCase(410);
+    assert(h.pressure() == 1u);
+    h.stepCase(300);
+    h.stepDie(880, false, kThermalProfileFree);
+    assert(h.pressure() == 1u);
+
+    // What a lasting full load gets from the governor's own steps, cool and with the case cool: MHz of the middle and the prime cores.
+    // Right above each limit there is a level one step of the clock's reference (19.2 MHz) higher, so that no limit can move unnoticed.
+    static constexpr uint32_t kKhz[2][11] = {
+        { 384000, 1152000, 1536000, 1785600, 1900800, 1920000, 2016000, 2361600, 2380800, 2745600, 3321600 },
+        { 384000, 1152000, 1708800, 1862400, 1881600, 2016000, 2227200, 2246400, 2476800, 3436800, 3801600 },
+    };
+    const auto cpuMhz = [](uint32_t mode, uint32_t d) {
+        ScmiPerfLevel l[11] = {};
+        for (uint32_t i = 0; i < 11u; ++i) { l[i].level = i; l[i].khz = kKhz[d][i]; }
+        CpuGovConfig cfg = {};
+        cfg.headroomPct = 145u;
+        cfg.topSustainedIdx = d == 0u ? 10u : 9u;
+        cfg.maxBoostIdx = 10u;
+        cfg.allowBoost = d == 1u;
+        cfg.boostMaxTempDeciC = 860;
+        CpuGovDomainState st = {};
+        CpuBounce bounce = {};
+        for (uint32_t i = 0; i < 500u; ++i) {
+            const uint32_t top = powerModeTopIdx(mode, l, 11u, d, kStockHoldKhz[d], bounce, st.curIdx, 12u, false);
+            cfg.maxBoostIdx = top > cfg.topSustainedIdx ? top : cfg.topSustainedIdx;
+            cpuGovStep(l, 11u, cfg, st, 1000u, 500, cfg.topSustainedIdx, top, 0u, false, false);
+        }
+        return l[st.curIdx].khz / 1000u;
+    };
+    assert(cpuMhz(kPowerNone, 0u) == 3321u && cpuMhz(kPowerNone, 1u) == 3801u && cpuMhz(kPowerFree, 0u) == 3321u && cpuMhz(kPowerFree, 1u) == 3801u);
+    assert(cpuMhz(kPowerStock, 0u) == 2361u && cpuMhz(kPowerStock, 1u) == 2227u);
+    assert(cpuMhz(kPowerSaver, 0u) == 1900u && cpuMhz(kPowerSaver, 1u) == 1862u);
+    // The same for the GPU, by the pressure of the case: the saver's limit is there without any pressure.
+    static constexpr uint32_t kGpuMhz[] = { 0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225 };
+    const auto gpuMhz = [](const uint32_t *caps, uint8_t pressure) {
+        GpuDcvsState st = {};
+        st.init(1u);
+        for (uint32_t i = 0; i < 200u; ++i) gpuDcvsStep(kGpuMhz, st, 16000000ULL, 16000000ULL, true, false, 500, i % 6u == 0u, pressure, i * 16ULL, 50u, 860, 810, caps);
+        return kGpuMhz[st.curOpp];
+    };
+    assert(gpuMhz(kSaverGpuMhz, 0u) == 826u && gpuMhz(kSaverGpuMhz, 1u) == 826u && gpuMhz(kSaverGpuMhz, 2u) == 646u && gpuMhz(kSaverGpuMhz, 3u) == 403u);
+    assert(gpuMhz(n.gpuShellCapMhz, 0u) == 1225u && gpuMhz(n.gpuShellCapMhz, 1u) == 826u && gpuMhz(f.gpuShellCapMhz, 1u) == 1225u);
+}
+
 #include "../board/opd2515/package/Opd2515Rproc.h"
 
 // Exercise the driver's workloop methods with only transport, timer and
@@ -1166,6 +1246,7 @@ int main() {
     assert(screenOffCeiling(opp,4,3,false)==3 && screenOffCeiling(opp,4,0,true)==0);
     testTsensV2();
     testScmiPerf();
+    testPowerModes();
     testBatteryAndFbPerf();
     testThermalProtectionAndShellGears();
     testCpuGovernorAndBoost();

@@ -581,6 +581,10 @@ static DdrBcmState gDdr = {
 };
 
 static void ufsPreReadDdrBoost(void);
+static volatile uint32_t gPowerMode = kPowerAtStart;   // kern.opd2515.power_mode, PowerMode
+static volatile uint8_t gOwnProfile = kThermalProfileBalanced;   // the profile chosen by hand; "no mode" gives it back
+static CpuBounce gBounce[kScmiMaxDomains];
+extern "C" unsigned int opd2515_amp_busy;   // XNU patch 0060
 
 __attribute__((noinline))
 static bool ddrEnsureProbed() {
@@ -725,14 +729,16 @@ static void dumpDdrStatus() {
 }
 
 static const char *thermalProfileName(uint8_t p) {
+    if (p == kThermalProfileFree)   return "free";
     if (p == kThermalProfilePerf)   return "perf";
     if (p == kThermalProfileLegacy) return "legacy";
     return "bal";
 }
 
 __attribute__((noinline))
-static void applyThermalProfile(uint8_t p) {
-    if (p > kThermalProfileLegacy) p = kThermalProfileBalanced;
+static void applyThermalProfile(uint8_t p, bool byHand = true) {
+    if (byHand) gOwnProfile = p;
+    if (p > kThermalProfileFree) p = kThermalProfileBalanced;
     const ThermalPolicyParams &pol = thermalPolicyParams(p);
     if (__atomic_load_n(&gMcHotCapUserOverride, __ATOMIC_ACQUIRE) == 0u) {
         __atomic_store_n(&gMcHotCapKhz[0], pol.mcHotCapKhz[0], __ATOMIC_RELEASE);
@@ -1191,6 +1197,11 @@ static void govTickOnce() {
                 const uint32_t bidx = scmiLevelAtMostKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, bgCapPerfKhz);
                 if (bidx < effShellCap) effShellCap = bidx;
             }
+            const uint32_t topIdx = gScmi.dom[d].topSustainedIdx;
+            const uint32_t modeIdx = powerModeTopIdx(gPowerMode, gScmi.dom[d].levels, gScmi.dom[d].numLevels, d, kStockHoldKhz[d],
+                                                     gBounce[d], gGov.dom[d].curIdx, tickMs, !off && inputActive);
+            if (modeIdx < effShellCap) effShellCap = modeIdx;
+            gGov.cfg[d].maxBoostIdx = modeIdx > topIdx ? modeIdx : topIdx;
             if (allCoreHot) {
                 const uint32_t mcap = __atomic_load_n(&gMcHotCapKhz[d], __ATOMIC_ACQUIRE);
                 if (mcap > 0u) {
@@ -2312,7 +2323,7 @@ extern "C" void opd2515_thermal_get_gpu_policy(uint8_t *outPressure,
     if (outPressure)     *outPressure     = blind ? 3u : press;
     if (outPassiveDeciC) *outPassiveDeciC = pol.gpuPassiveDeciC;
     if (outCoolDeciC)    *outCoolDeciC    = pol.gpuCoolDeciC;
-    if (outCapTable)     *outCapTable     = blind ? kBlindGpuMhz : pol.gpuShellCapMhz;
+    if (outCapTable)     *outCapTable     = blind ? kBlindGpuMhz : gPowerMode == kPowerSaver ? kSaverGpuMhz : pol.gpuShellCapMhz;
 }
 
 extern "C" uint32_t opd2515_thermal_get_profile(void) {
@@ -2327,6 +2338,24 @@ extern "C" int opd2515_thermal_set_profile(uint32_t p) {
     if (p > kThermalProfileLegacy) return -1;
     __atomic_store_n(&gMcHotCapUserOverride, 0u, __ATOMIC_RELEASE);
     applyThermalProfile(static_cast<uint8_t>(p));
+    return 0;
+}
+
+static void powerModeApply(void) {
+    const uint32_t mode = gPowerMode;
+    opd2515_amp_busy = powerModeBusyToPrime(mode) ? 1u : 0u;
+    const uint8_t want = powerModeProfile(mode, gOwnProfile);
+    if (__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE) != want) applyThermalProfile(want, false);
+    static const char *const kNames[4] = { "stock", "saver", "free", "none" };
+    sm8845_usbcon_printf("\r\n[freq] power mode: %s\r\n", kNames[mode]);
+}
+
+extern "C" uint32_t opd2515_power_mode_get(void) { return gPowerMode; }
+
+extern "C" int opd2515_power_mode_set(uint32_t mode) {
+    if (mode > kPowerNone) return -1;
+    gPowerMode = mode;
+    powerModeApply();
     return 0;
 }
 
