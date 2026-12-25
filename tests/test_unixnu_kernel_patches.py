@@ -198,6 +198,11 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "pexpert/pexpert/GearImage.h",
                 '__attribute__((section("__DATA,__data")))',
             ],
+            "0060-opd2515-busy-threads-to-prime.patch": [
+                "unsigned int opd2515_amp_busy = 0;",
+                "thread->th_sched_bucket != TH_BUCKET_SHARE_DF || opd2515_amp_busy == 0",
+                "get_threadtask(thread) == kernel_task",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")

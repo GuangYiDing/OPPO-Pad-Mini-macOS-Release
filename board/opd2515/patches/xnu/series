@@ -44,3 +44,4 @@
 0047-opd2515-options-is-nvram.patch
 0048-opd2515-early-watchdog.patch
 0049-opd2515-gear-picture-in-data.patch
+0060-opd2515-busy-threads-to-prime.patch
