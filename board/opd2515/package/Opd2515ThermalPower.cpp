@@ -587,6 +587,8 @@ static volatile uint8_t gOwnProfile = kThermalProfileBalanced;   // the profile 
 static CpuBounce gBounce[kScmiMaxDomains];
 // The owner's own values, `s6 tune <name> <value>`; 0 = what the mode says. The largest clocks are gUserCpuCapKhz.
 static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneCaseC;
+static volatile uint32_t gTuneDisk;
+static DiskFloor gDiskFloor;           // mutated solely by govTickOnce
 static volatile uint32_t gTuneDark = 1u, gTuneAhead = 1u;   // these two are on by themselves, 0 = off
 static uint32_t gHoldLoadMs[kScmiMaxDomains];
 static ThermalPolicyParams gPolicyTuned;
@@ -1214,7 +1216,13 @@ static void govTickOnce() {
 
         const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
         const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
+        const uint32_t diskKhz = gDiskFloor.step(static_cast<uint32_t>(sm8845_ufs_get_io_ops()), tickMs, gTuneDisk);
         const bool lowest = gGov.shutdown.latchedReason != 0u || blindNow != ThermalBlind::kSees;
+        if (const uint32_t awakeMs = diskAwakeMs(diskKhz, off, p, lowest); awakeMs != 0u) {   // not shorter than what a touch asked for above
+            uint64_t hold = 0ULL;
+            nanoseconds_to_absolutetime(static_cast<uint64_t>(awakeMs) * NSEC_PER_MSEC, &hold);
+            opd2515_psci_idle_set_ui_until(nowAbs + hold);
+        }
         const bool ownHold = gPowerMode == kPowerStock && (gTuneHoldMhz | gTuneHoldMs) != 0u;   // whoever chose how long and how fast has chosen the all-core limit too
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = shellCapIdx[d];
@@ -1247,6 +1255,11 @@ static void govTickOnce() {
                                         gGov.cfg[d], gGov.dom[d],
                                         busiest[d], domTemp[d], tceil, effShellCap,
                                         p, uiActive, lowest);
+            if (diskKhz != 0u && p < 2u && !lowest) {
+                uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, diskKhz);
+                if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
+                if (next < f) gGov.dom[d].curIdx = next = f;
+            }
             if (gTuneCpuMin != 0u && !off && p < 2u && !lowest) {
                 uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, gTuneCpuMin * 1000u);
                 if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
@@ -2418,6 +2431,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.max0",   600u,  3801u,  nullptr,       tuneCpuMax0 },   // MHz, the six middle cores
     { "cpu.max1",   600u,  3801u,  nullptr,       tuneCpuMax1 },   // MHz, the two prime cores
     { "cpu.min",    600u,  2400u,  &gTuneCpuMin,  nullptr },       // MHz while the screen is on
+    { "cpu.disk",   1u,    2400u,  &gTuneDisk,    nullptr },       // MHz while the storage works (1700, up to 1000 more when it lasts), 1 = no floor, deep idle too
     { "cpu.hold",   1500u, 3300u,  &gTuneHoldMhz, nullptr },       // MHz a lasting load keeps in the stock mode
     { "cpu.holdms", 100u,  600000u, &gTuneHoldMs, nullptr },       // ms at full speed before that
     { "cpu.temp",   60u,   kWallMaxC - 4u, &gTuneDieC, tunePolicy }, // C; above 93 only with a higher cpu.wall

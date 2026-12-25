@@ -819,6 +819,35 @@ inline uint8_t powerModeProfile(uint32_t mode, uint8_t own) {
 }
 inline bool powerModeBusyToPrime(uint32_t mode) { return mode != kPowerSaver; }   // XNU patch 0060
 
+// Storage at work (an app starts, a file is copied): between two requests the processor waits and looks idle. It gets a low clock and goes into the
+// deep idle state (C4), and then every request takes longer to prepare. Linux raises the clock for a task that waits for storage (iowait boost of
+// schedutil); this does it from the storage's own counter, and with the screen on the cores rest only lightly (WFI) meanwhile. At least 250 requests
+// a second start it, the longer they go on the higher the clock gets, and it ends 60 ms after the last ones.
+constexpr uint32_t kDiskFloorMhz = 1700u, kDiskFloorOff = 1u, kDiskHoldMs = 60u;
+struct DiskFloor {
+    uint32_t last, run, idleMs;   // the counter at the last look, looks with work, ms since the last of them
+    bool     seen, on;
+    // requests: the counter; dtMs: since the last look; mhz: 0 = the default, kDiskFloorOff = none. The lowest clock in kHz, 0 = any.
+    uint32_t step(uint32_t requests, uint32_t dtMs, uint32_t mhz) {
+        const uint32_t n = seen ? requests - last : 0u;
+        last = requests;
+        seen = true;
+        if (n >= 3u && n * 4u >= dtMs) {
+            on = true;
+            idleMs = 0u;
+            if (run < 100u) run++;
+        } else {
+            if (run != 0u) run--;
+            idleMs += dtMs;
+            if (idleMs >= kDiskHoldMs) on = false;
+        }
+        if (!on || mhz == kDiskFloorOff) return 0u;
+        return ((mhz != 0u ? mhz : kDiskFloorMhz) + (run < 4u ? 0u : run < 12u ? 500u : 1000u)) * 1000u;
+    }
+};
+// For how many ms from now no core goes into the deep idle state; khz: what DiskFloor said. Longer than two looks of the governor (12 ms).
+inline uint32_t diskAwakeMs(uint32_t khz, bool dark, uint8_t pressure, bool lowest) { return khz != 0u && !dark && pressure < 2u && !lowest ? 30u : 0u; }
+
 // The stock kernel's cpufreq_bouncing with this tablet's parameters: a clock at or above the limit for 50 ms brings the ceiling down one step
 // every 50 ms, not below the limit; rest lets it rise again at the same pace. Time decides, not temperature. The stock scheduler lifts it while
 // an app starts; here a touch or a key within the last 0.4 s does ("lifted").

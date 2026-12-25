@@ -1061,6 +1061,33 @@ static void testGov12msTickTimingContracts() {
     assert(sd.stepDie(1200) == 1u); // 8th consecutive 12 ms tick (96 ms) -> latched
 }
 
+static void testDiskFloor() {
+    DiskFloor f = {};
+    uint32_t c = 5000000u;
+    assert(f.step(c, 12u, 0u) == 0u);                               // the first look: what was before says nothing
+    for (unsigned i = 0u; i < 50u; ++i) assert(f.step(c += 2u, 12u, 0u) == 0u);   // now and then a request, 170 a second
+    assert(f.step(c += 3u, 12u, 0u) == 1700000u);
+    uint32_t top = 0u;
+    for (unsigned i = 0u; i < 40u; ++i) { const uint32_t khz = f.step(c += 15u, 12u, 0u); assert(khz >= top); top = khz; }
+    assert(top == 2700000u);                                        // a copy goes on: higher
+    // A gap shorter than 60 ms changes little, then it is over.
+    for (unsigned i = 0u; i < 4u; ++i) assert(f.step(c, 12u, 0u) == 2700000u);
+    assert(f.step(c, 12u, 0u) == 0u);
+    assert(f.step(c += 9u, 12u, kDiskFloorOff) == 0u);              // switched off, it still knows
+    assert(f.step(c += 9u, 12u, 2000u) == 3000000u);
+    // Long looks in the dark: 20 requests in 200 ms are few, 60 are not.
+    DiskFloor dark = {};
+    (void)dark.step(0u, 200u, 0u);
+    assert(dark.step(20u, 200u, 0u) == 0u && dark.step(80u, 200u, 0u) == 1700000u && dark.step(80u, 200u, 0u) == 0u);
+    // The cores rest lightly only while the storage works, the screen is on and nothing is hot. A touch asks for 30 ms, never less here.
+    assert(diskAwakeMs(1700000u, false, 1u, false) >= 30u && diskAwakeMs(0u, false, 0u, false) == 0u);
+    assert(diskAwakeMs(1700000u, true, 0u, false) == 0u && diskAwakeMs(1700000u, false, 2u, false) == 0u && diskAwakeMs(1700000u, false, 0u, true) == 0u);
+    // The counter turns over.
+    DiskFloor over = {};
+    (void)over.step(0xfffffffeu, 12u, 0u);
+    assert(over.step(4u, 12u, 0u) == 1700000u);
+}
+
 static void testPowerModes() {
     // Until somebody chooses nothing is different: the default profile, and busy threads stay where patch 0033 puts them.
     assert(kPowerAtStart == kPowerNone && powerModeBusyToPrime(kPowerNone) && !powerModeBusyToPrime(kPowerSaver) && powerModeBusyToPrime(kPowerStock));
@@ -1647,6 +1674,7 @@ int main() {
     assert(screenOffCeiling(dk,7,1,true,1u,9000u)==1 && screenOffCeiling(dk,7,6,false,1u,0u)==6);
     testTsensV2();
     testScmiPerf();
+    testDiskFloor();
     testPowerModes();
     testConsoleWords();
     testTunes();
