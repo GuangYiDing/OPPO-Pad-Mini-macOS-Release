@@ -733,6 +733,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 let rect = tile.frame(on: screen.frame, rotation: rotation)
                 let panel = OPDMaskPanel(contentRect: rect.integral, styleMask: [.borderless, .nonactivatingPanel],
                                          backing: .buffered, defer: true)
+                // Panel decorations belong to the physical display. Capture clients
+                // that honor AppKit's sharing policy should see the desktop underneath.
+                panel.sharingType = .none
                 panel.contentView = view
                 panel.backgroundColor = .clear
                 panel.isOpaque = false
