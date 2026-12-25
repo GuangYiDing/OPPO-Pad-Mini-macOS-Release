@@ -907,6 +907,125 @@ void test_sparse_cold_peer_wake_and_non_sticky_recovery() {
 
 } // namespace
 
+static void test_finding5a_slot_guard_and_rc_reset_policy() {
+    // 1. P2 Slot-End Guard (8 TU before away slot, 0 trigger on consecutive curChan / SCC)
+    const uint8_t selfMac[6] = { 0xc2, 0xef, 0x10, 0xba, 0xd4, 0x80 };
+    const uint8_t peerMac[6] = { 0xae, 0x5e, 0xe0, 0x3a, 0x4d, 0x25 };
+    const uint8_t sccMac[6]  = { 0x62, 0xaa, 0x7d, 0xee, 0x47, 0xa9 };
+
+    AwdlEngineState st;
+    st.init(selfMac, "US", 60u);
+    const uint64_t t0 = 500000000ULL;
+
+    // Dense cross-channel peer: slots 0..7 = ch149, slots 8..11 = ch6, slots 12..15 = ch149
+    // Slot 7 (nextAwSeq=28, txDownTu=64 -> awSeq 28..31 = slot 7) -> Slot 8 hops away from ch149 to ch6.
+    const uint8_t denseHopSeq[16] = { 149,149,149,149, 149,149,149,149, 6,6,6,6, 149,149,149,149 };
+    auto makeMif5a = [](const uint8_t src[6], uint32_t metric, uint16_t nextAwSeq,
+                        const uint8_t seq[16], uint8_t *out, uint32_t cap) -> uint32_t {
+        AwdlBuildActionParams p = {};
+        p.subtype = kAwdlSubtypeMif;
+        p.srcMac = src;
+        p.masterChan = 149u;
+        p.nextAwChan = 149u;
+        p.phyTxTimeUs = 0x10000000u;
+        p.targetTxTimeUs = 0x10000000u;
+        p.nextAwSeq = nextAwSeq;
+        p.txDownCounter = 64u;
+        p.remainingAwLen = 16u;
+        memcpy(p.chanSeq, seq, 16u);
+        memcpy(p.topMaster, src, 6u);
+        memcpy(p.syncAddr, src, 6u);
+        p.topMasterMetric = metric;
+        p.selfMetric = metric;
+        p.distToMaster = 0u;
+        return buildAwdlActionFrame80211(out, cap, p);
+    };
+    uint8_t frm[1024] = {};
+    uint32_t flen = makeMif5a(peerMac, 510u, 28u, denseHopSeq, frm, sizeof(frm));
+    assert(flen > kAwdl80211MgmtHdr);
+    assert(st.onRxActionBody(frm + kAwdl80211MgmtHdr, flen - kAwdl80211MgmtHdr,
+                             peerMac, kAwdlBssid, -35, 5745u, t0, 1000u) != nullptr);
+
+    // At t0 + 55 TU -> txDownTu = 9 TU (> 8 TU guard): still allowed to TX on ch149.
+    assert(st.isPeerOnChanNow(peerMac, t0 + 55ULL * 1024ULL, 149u) == true);
+    // At t0 + 56 TU -> txDownTu = 8 TU (<= 8 TU guard, next slot 8 = ch6): MUST defer! (Fail-before-Fix on 3 TU)
+    assert(st.isPeerOnChanNow(peerMac, t0 + 56ULL * 1024ULL, 149u) == false);
+    // At t0 + 59 TU -> txDownTu = 5 TU (<= 8 TU guard): MUST defer!
+    assert(st.isPeerOnChanNow(peerMac, t0 + 59ULL * 1024ULL, 149u) == false);
+
+    // Consecutive ch149 / SCC peer (all 16 slots = 149): zero guard trigger even at txDownTu = 1 TU!
+    const uint8_t all149Seq[16] = { 149,149,149,149, 149,149,149,149, 149,149,149,149, 149,149,149,149 };
+    flen = makeMif5a(sccMac, 500u, 28u, all149Seq, frm, sizeof(frm));
+    assert(flen > kAwdl80211MgmtHdr);
+    assert(st.onRxActionBody(frm + kAwdl80211MgmtHdr, flen - kAwdl80211MgmtHdr,
+                             sccMac, kAwdlBssid, -35, 5745u, t0, 1000u) != nullptr);
+    assert(st.isPeerOnChanNow(sccMac, t0 + 63ULL * 1024ULL, 149u) == true);
+
+    // 2. 5A-Guard pure policy: awdlShouldResetPeerRateCtrl() boundary matrix
+    // Nominal absorbing-state deadlock: 8 consecutive r2 over 300ms, peer alive 500ms ago, dense, no prior reset -> TRUE
+    assert(awdlShouldResetPeerRateCtrl(8u, 10000u, 10300u, true, 9800u, false, 0u) == true);
+    // Below min consec (7 < 8) -> FALSE
+    assert(awdlShouldResetPeerRateCtrl(7u, 10000u, 10300u, true, 9800u, false, 0u) == false);
+    // Single 65ms ch6 burst (span = 249ms < 250ms) -> FALSE
+    assert(awdlShouldResetPeerRateCtrl(16u, 10000u, 10249u, true, 9800u, false, 0u) == false);
+    // Exact 250ms span -> TRUE
+    assert(awdlShouldResetPeerRateCtrl(8u, 10000u, 10250u, true, 9800u, false, 0u) == true);
+    // Unsigned underflow (nowMs < firstR2Ms) -> FALSE
+    assert(awdlShouldResetPeerRateCtrl(8u, 10500u, 10300u, true, 9800u, false, 0u) == false);
+    // Departed / unreachable peer (!peerAlive or stale > 3000ms) -> FALSE
+    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 10400u, false, 10350u, false, 0u) == false);
+    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 10400u, true, 7399u, false, 0u) == false);
+    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 10400u, true, 7400u, false, 0u) == true);
+    // Sparse peer (handled by Finding 4B awdlWakeQ 0x7009) -> FALSE
+    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 10400u, true, 10300u, true, 0u) == false);
+    // Per-peer cooldown (< 2000ms -> FALSE; >= 2000ms -> TRUE)
+    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 11999u, true, 11900u, false, 10000u) == false);
+    assert(awdlShouldResetPeerRateCtrl(20u, 10000u, 12000u, true, 11900u, false, 10000u) == true);
+
+    // 3. AwdlTclPeerFailTracker: latch-at-3rd-r2 idle-gap defense, TCP RTO gap survival, r0 clear, multi-peer non-starvation
+    AwdlTclPeerFailTracker tr;
+    tr.resetAll();
+    const uint8_t peerA[6] = { 0xaa, 0x11, 0x22, 0x33, 0x44, 0x01 };
+    const uint8_t peerB[6] = { 0xba, 0x11, 0x22, 0x33, 0x44, 0x02 };
+    const uint8_t mcast[6] = { 0x33, 0x33, 0x00, 0x00, 0x00, 0xfb };
+
+    // Multicast must be ignored
+    for (uint32_t i = 0; i < 20u; ++i) tr.recordResult(mcast, false, 1000u + i * 30u);
+    AwdlTclPeerFailCand cands[AwdlTclPeerFailTracker::kMaxTracked] = {};
+    assert(tr.copyCandidates(2000u, cands, AwdlTclPeerFailTracker::kMaxTracked) == 0u);
+
+    // Idle-gap bypass defense (Skeptic Note 4): 2 isolated r2 at t=1000..1010, idle 2s, then 10-frame 50ms ch6 burst at t=3000..3045 ->
+    // firstR2Ms only latches at 3rd r2 (t=3000), so span at t=3060 is 60ms (< 250ms) -> 0 candidates!
+    tr.recordResult(peerA, false, 1000u);
+    tr.recordResult(peerA, false, 1010u);
+    for (uint32_t i = 0; i < 10u; ++i) tr.recordResult(peerA, false, 3000u + i * 5u);
+    assert(tr.copyCandidates(3060u, cands, AwdlTclPeerFailTracker::kMaxTracked) == 0u);
+
+    // Real TCP RTO backoff survival (1.5s gaps <= 5000ms): 8 r2 spaced 1500ms apart MUST trigger!
+    tr.clearPeer(peerA);
+    for (uint32_t i = 0; i < 8u; ++i) tr.recordResult(peerA, false, 10000u + i * 1500u);
+    assert(tr.copyCandidates(21000u, cands, AwdlTclPeerFailTracker::kMaxTracked) == 1u);
+    assert(cands[0].consecR2 == 8u && cands[0].firstR2Ms == 13000u); // latched at 3rd r2 (i=2)
+
+    // r0 clears streak immediately
+    tr.recordResult(peerA, true, 21100u);
+    for (uint32_t i = 0; i < 7u; ++i) tr.recordResult(peerA, false, 24000u + i * 50u);
+    assert(tr.copyCandidates(24400u, cands, AwdlTclPeerFailTracker::kMaxTracked) == 0u);
+
+    // Multi-peer non-starvation (Skeptic Note 3): BOTH peerA (slot 0) and peerB (slot 1) hit >= 8 r2 over >= 250ms.
+    // copyCandidates MUST return BOTH so a departed/cooldown peerA never starves live peerB!
+    tr.recordResult(peerA, false, 24450u); // 8th r2 for peerA (firstR2Ms latched at i=2 = 24100u, span = 350ms)
+    for (uint32_t i = 0; i < 8u; ++i) tr.recordResult(peerB, false, 24050u + i * 50u); // firstR2Ms = 24150u, span = 350ms
+    uint32_t nCand = tr.copyCandidates(24500u, cands, AwdlTclPeerFailTracker::kMaxTracked);
+    assert(nCand == 2u);
+    assert(memcmp(cands[0].mac, peerA, 6u) == 0 && cands[0].consecR2 == 8u && cands[0].firstR2Ms == 24100u);
+    assert(memcmp(cands[1].mac, peerB, 6u) == 0 && cands[1].consecR2 == 8u && cands[1].firstR2Ms == 24150u);
+
+    tr.clearPeer(peerA);
+    nCand = tr.copyCandidates(24510u, cands, AwdlTclPeerFailTracker::kMaxTracked);
+    assert(nCand == 1u && memcmp(cands[0].mac, peerB, 6u) == 0);
+}
+
 int main() {
     test_vdev_guard_and_mac_country();
     test_action_frame_roundtrip_and_apple_sample();
@@ -919,6 +1038,7 @@ int main() {
     test_single_mac_mcc_vht80_guard();
     test_per_peer_cross_cluster_sync_phase();
     test_sparse_cold_peer_wake_and_non_sticky_recovery();
-    std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + per-peer cross-cluster phase + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority + MCC VHT80 guard ASan+UBSan) 100%% OK!\n");
+    test_finding5a_slot_guard_and_rc_reset_policy();
+    std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + per-peer cross-cluster phase + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority + MCC VHT80 guard + Finding 5A slot-end guard & RC reset policy ASan+UBSan) 100%% OK!\n");
     return 0;
 }

@@ -961,6 +961,128 @@ struct AwdlPeerEntry {
     uint16_t awPeriodTu = 16u;
     uint64_t awAnchorLocalUs = 0u;
     uint64_t lastUnicastRxMs = 0u;
+    uint64_t lastRcResetMs = 0u;
+};
+
+// Finding 5A: Slot-end guard before a peer hops off curChan (8 TU = 8.192 ms, preventing in-flight
+// TCL HW-queued MPDUs from spilling into peer's away slot and driving FW ratectrl to 0x300).
+static constexpr uint16_t kAwdlSlotEndGuardTu     = 8u;
+static constexpr uint32_t kAwdlRcResetMinConsecR2 = 8u;
+static constexpr uint32_t kAwdlRcResetLatchAtR2   = 3u;
+static constexpr uint64_t kAwdlRcResetMinSpanMs   = 250u;
+static constexpr uint64_t kAwdlRcResetMaxGapMs    = 5000u;
+static constexpr uint64_t kAwdlRcResetPeerAliveMs = 3000u;
+static constexpr uint64_t kAwdlRcResetCooldownMs  = 2000u;
+
+// Pure policy for Finding 5A-Guard: returns true iff a dense, actively-seen AWDL peer has hit a
+// sustained per-peer consecutive r2 streak (>= 12 frames spanning >= 250 ms) consistent with the
+// WCN7750 ratectrl 0x300 (VHT20 1SS MCS0) + pdev_leg_allow=0 absorbing state, outside cooldown.
+inline bool awdlShouldResetPeerRateCtrl(uint32_t consecR2, uint64_t firstR2Ms, uint64_t nowMs,
+                                        bool peerAlive, uint64_t peerLastSeenMs,
+                                        bool peerIsSparse, uint64_t lastResetMs) {
+    if (consecR2 < kAwdlRcResetMinConsecR2) return false;
+    if (firstR2Ms == 0u || nowMs < firstR2Ms || (nowMs - firstR2Ms) < kAwdlRcResetMinSpanMs) return false;
+    if (!peerAlive || peerLastSeenMs == 0u || nowMs < peerLastSeenMs ||
+        (nowMs - peerLastSeenMs) > kAwdlRcResetPeerAliveMs) {
+        return false;
+    }
+    if (peerIsSparse) return false;
+    if (lastResetMs != 0u && (nowMs < lastResetMs || (nowMs - lastResetMs) < kAwdlRcResetCooldownMs)) {
+        return false;
+    }
+    return true;
+}
+
+struct AwdlTclPeerFailCand {
+    uint8_t  mac[6] = {};
+    uint32_t consecR2 = 0u;
+    uint64_t firstR2Ms = 0u;
+};
+
+// Fixed-size, lock-free-internals per-peer TCL Bank 1 RAW r0/r2 streak tracker (caller serializes
+// exclusively under gWifi.txLock — zero nesting with gWifi.lock).
+struct AwdlTclPeerFailTracker {
+    static constexpr uint32_t kMaxTracked = 8u;
+    struct Entry {
+        bool     inUse = false;
+        uint8_t  mac[6] = {};
+        uint32_t consecR2 = 0u;
+        uint64_t firstR2Ms = 0u;
+        uint64_t lastR2Ms = 0u;
+    };
+    Entry entries[kMaxTracked] = {};
+
+    void resetAll() {
+        memset(entries, 0, sizeof(entries));
+    }
+
+    void clearPeer(const uint8_t mac[6]) {
+        if (!mac) return;
+        for (uint32_t i = 0u; i < kMaxTracked; ++i) {
+            if (entries[i].inUse && memcmp(entries[i].mac, mac, 6u) == 0) {
+                entries[i] = {};
+                return;
+            }
+        }
+    }
+
+    void recordResult(const uint8_t mac[6], bool isR0, uint64_t nowMs) {
+        if (!mac || (mac[0] & 1u) != 0u) return;
+        if ((mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0u) return;
+        int idx = -1;
+        int freeIdx = -1;
+        uint32_t oldestIdx = 0u;
+        for (uint32_t i = 0u; i < kMaxTracked; ++i) {
+            if (entries[i].inUse) {
+                if (memcmp(entries[i].mac, mac, 6u) == 0) { idx = static_cast<int>(i); break; }
+                if (entries[i].lastR2Ms < entries[oldestIdx].lastR2Ms) oldestIdx = i;
+            } else if (freeIdx < 0) {
+                freeIdx = static_cast<int>(i);
+            }
+        }
+        if (isR0) {
+            if (idx >= 0) entries[idx] = {};
+            return;
+        }
+        if (idx < 0) {
+            idx = (freeIdx >= 0) ? freeIdx : static_cast<int>(oldestIdx);
+            entries[idx] = {};
+            entries[idx].inUse = true;
+            memcpy(entries[idx].mac, mac, 6u);
+        }
+        Entry &e = entries[idx];
+        // Restart streak after an idle gap (> 5000 ms, allowing 1s/2s/4s TCP RTO backoff) or clock
+        // underflow; latch firstR2Ms only at kAwdlRcResetLatchAtR2 (3rd r2) so 1-2 isolated historic
+        // r2 frames followed by a single 65 ms ch6 burst can never bypass the 250 ms span guard.
+        if (e.consecR2 == 0u || nowMs < e.lastR2Ms || (nowMs - e.lastR2Ms) > kAwdlRcResetMaxGapMs) {
+            e.consecR2 = 1u;
+            e.firstR2Ms = 0u;
+        } else {
+            e.consecR2++;
+        }
+        if (e.consecR2 == kAwdlRcResetLatchAtR2 && e.firstR2Ms == 0u) {
+            e.firstR2Ms = nowMs;
+        }
+        e.lastR2Ms = nowMs;
+    }
+
+    uint32_t copyCandidates(uint64_t nowMs, AwdlTclPeerFailCand *out, uint32_t outCap) const {
+        if (!out || outCap == 0u) return 0u;
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < kMaxTracked && n < outCap; ++i) {
+            const Entry &e = entries[i];
+            if (!e.inUse || e.consecR2 < kAwdlRcResetMinConsecR2) continue;
+            if (e.firstR2Ms == 0u || nowMs < e.firstR2Ms ||
+                (nowMs - e.firstR2Ms) < kAwdlRcResetMinSpanMs) {
+                continue;
+            }
+            memcpy(out[n].mac, e.mac, 6u);
+            out[n].consecR2 = e.consecR2;
+            out[n].firstR2Ms = e.firstR2Ms;
+            n++;
+        }
+        return n;
+    }
 };
 
 struct AwdlEngineState {
@@ -1216,9 +1338,10 @@ struct AwdlEngineState {
         }
         if (peer->chanSeq[slot] != curChan) return false;
         if (coldAwOnly && eawTu >= 32u && txDownTu < (eawTu - kAwdlColdWakeAwWindowTu)) return false;
-        // Avoid transmitting in the final 3 TU of a single-slot curChan window if the next slot hops away
+        // Avoid transmitting in the final kAwdlSlotEndGuardTu (8 TU = 8.19 ms) of a curChan window
+        // when the next slot hops away, preventing in-flight TCL MPDUs from spilling into peer's away slot.
         uint8_t nextSlot = static_cast<uint8_t>((slot + 1u) & 0x0fu);
-        if (txDownTu <= 3u && peer->chanSeq[nextSlot] != curChan) return false;
+        if (txDownTu <= kAwdlSlotEndGuardTu && peer->chanSeq[nextSlot] != curChan) return false;
         return true;
     }
 
