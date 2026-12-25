@@ -132,6 +132,10 @@ class UfsDriverSimTests(unittest.TestCase):
     def test_recovery_switched_off(self) -> None:
         self.run_sim("old_ways", "opd_ufs_recover=1")
 
+    def test_waiting_as_before(self) -> None:
+        for scenario in ("plain", "errors", "resets"):
+            self.run_sim(scenario, "opd_ufs_no_early_poll=0", "opd_ufs_spin_us=0")
+
 
 if __name__ == "__main__":
     unittest.main()
