@@ -1226,6 +1226,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    ramblock_test = ROOT / "tests/test_ramblock_direct.py"      # skips itself without work/UniXNU
+    if run_portable and ramblock_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_ramblock_direct",
+                ramblock_test,
+                [ROOT / "tests/ramblock_direct_host_test.cpp", PKG_DIR / "Opd2515DiskWorkers.h", ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+                 *sorted(p for p in (ROOT / "work/UniXNU/drivers/RamBlock").glob("*") if p.is_file())],
+            )
+        )
+
     kpatch_test = ROOT / "tests/test_unixnu_kernel_patches.py"
     if run_portable and kpatch_test.is_file():
         kpatch_watched = [

@@ -307,6 +307,13 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             "    uint64_t done = 0, waited = gated - entered;\n",
             "    completion->action(completion->target, completion->parameter, result, done);\n",
             "// A direct-mode request, without the gate (see stagePool for what it locks).",
+            "  uint8_t *buf = takeStage();\n",
+            "  StoreOps store; store.cached = writeBack;\n",
+            "  if (!write && bytes > (uint64_t) kStagePages * 4096) {",
+            "  giveStage(buf);\n  return *actual == bytes",
+            "    bool cached = false;\n    bool read(uint64_t b, uint32_t n, void *d) { ",
+            "    bool write(uint64_t b, uint32_t n, const void *s) { return cached",
+            "  static constexpr unsigned kReadExtra = 3;",
         ):
             self.assertEqual(rb.count(anchor), 1, f"build-opd2515-drivers.py needs exactly one: {anchor!r}")
 

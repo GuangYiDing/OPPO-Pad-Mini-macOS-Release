@@ -39,7 +39,8 @@ extern "C" {
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515Sleep.h"
 
-extern "C" volatile int opd2515_disk_async_kb;   // Opd2515DiskWorkers.h
+extern "C" volatile int opd2515_disk_async_kb, opd2515_disk_zero_copy;   // Opd2515DiskWorkers.h
+extern "C" volatile uint64_t opd2515_disk_zero_count[2];
 
 extern "C" {
 void     sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -172,6 +173,7 @@ static struct sysctl_oid       gOidKlog = {};
 static struct sysctl_oid       gOidBuildInfo = {};
 static struct sysctl_oid       gOidEspRwLease = {};
 static struct sysctl_oid       gOidDiskAsync = {};
+static struct sysctl_oid       gOidDiskZero = {};
 static struct sysctl_oid       gOidBootGuard = {};
 static struct sysctl_oid       gOidCmd = {};
 static struct sysctl_oid       gOidBootGuardConfirm = {};
@@ -993,6 +995,16 @@ static int sysctlDiskAsync(struct sysctl_oid *, void *, int, struct sysctl_req *
     return 0;
 }
 
+static int sysctlDiskZero(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_disk_zero_copy;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 0 || val > 1) return EINVAL;
+    IOLog("opd2515 disk: without a copy %d -> %d (so far %llu requests without, %llu with)\n", opd2515_disk_zero_copy, val, opd2515_disk_zero_count[0], opd2515_disk_zero_count[1]);
+    opd2515_disk_zero_copy = val;
+    return 0;
+}
+
 static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     uint32_t rem = 0u;
     int rw = 0;
@@ -1162,6 +1174,7 @@ static void registerSysctls() {
     regChild(&gOidKlogSize,    "klog_size",    kRoInt,    sysctlKlogSize,    "I", "Active sm8845_usbcon kernel log ring capacity (bytes)");
     regChild(&gOidKlog,        "klog",         kRoString, sysctlKlog,        "A", "Newest tail of sm8845_usbcon kernel log ring");
     regChild(&gOidBuildInfo,   "build_info",   kRoString, sysctlBuildInfo,   "A", "OPD2515 release, git SHA, ABI, boot source, vroot SHA-256, and ESP window state");
+    regChild(&gOidDiskZero, "disk_zero_copy", kRwIntRoot, sysctlDiskZero, "I", "1: the storage controller reads and writes the memory of a request itself; 0: through a buffer");
     regChild(&gOidDiskAsync, "disk_async_kb", kRwIntRoot, sysctlDiskAsync, "I", "Requests to the Data disk of this size (KB) and more are done by threads of their own; 0: by the caller");
     regChild(&gOidEspRwLease,  "esp_rw_lease", kRwIntRoot, sysctlEspRwLease, "I", "Root-only p17 unixnu_esp RW lease timer (0=lock RO, 1..180s timed RW)");
     regChild(&gOidCmd, "cmd", static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlCmd, "A", "Root only: one s6 console line without the USB cable (s6 wall, s6 tune <name> <number>)");
