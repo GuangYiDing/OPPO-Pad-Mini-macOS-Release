@@ -11,7 +11,7 @@
 //       * Volume Down: PM8550  SID 1, pinctrl@8800 gpio6 (PPID 0x18d), INT_RT_STS(0x10) bit 0 (active LOW)
 //
 // Read-Only Bus Architecture:
-//   - NEVER touches SPMI write channels (`chnls@0x0c900000`), PDC, or PMIC IRQ config registers.
+//   - Never writes to the PMICs itself; the keys' interrupts are set up in Opd2515PmicIrq.cpp.
 //   - Uses ONLY the hardware read-only SPMI Observer channel (`obsrvr@0x0c4c0000`, OP_EXT_READL).
 //   - All MMIO accesses use noinline non-writeback ldr/str (Gunyah EL2 ISV=1 compliant).
 //   - Delivers native macOS Volume Up (0x00E9) / Volume Down (0x00EA) / Wake / Brightness combos
@@ -52,6 +52,8 @@ extern "C" void opd2515_penchg_set_screen_on(int on);
 extern "C" void opd2515_flash_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
 extern "C" volatile uint64_t opd2515_ui_touch_abs;
+extern "C" void opd2515_pmic_irq_init(uint32_t volDownPpid, void (*keyDown)(void));
+extern "C" int opd2515_pmic_keys_armed(void);
 
 namespace {
 
@@ -444,6 +446,27 @@ void idleWorker(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 
+// Platform sleep (Opd2515Sleep.cpp). sleep_begin and sleep_poll run on the boot core with interrupts masked while every other core is off:
+// one observer read each, no lock, no print. Only a press that begins while asleep wakes; a key that cannot be read for 5 s does too.
+volatile uint32_t gWakeByPower = 0;
+bool gSleepSeenReleased = false;
+uint32_t gSleepReadErrs = 0;
+
+// A key's interrupt (Opd2515PmicIrq.cpp, only with platform-sleep=1) wakes the thread below, which then reads the keys until they are all up again.
+volatile uint32_t gKeySeq = 0, gKeyDone = 0;   // interrupts seen; the last one whose keys were read until all were up
+constexpr uint32_t kKeyFallbackMs = 1000u;   // looks this often anyway, should an interrupt ever get lost
+void keyDown(void) {
+    __atomic_add_fetch(&gKeySeq, 1u, __ATOMIC_ACQ_REL);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)));
+}
+void waitForKey(uint32_t seen) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(kKeyFallbackMs, NSEC_PER_MSEC, &deadline);
+    (void)assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)), THREAD_UNINT, deadline);
+    if (__atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE) != seen) (void)clear_wait(current_thread(), THREAD_AWAKENED);
+    (void)thread_block(THREAD_CONTINUE_NULL);
+}
+
 void handleButtonTransition(uint32_t prev, uint32_t now, opd2515_buttons::ButtonHoldState &hold, uint64_t nowNs) {
     recordInput();
     const auto step = opd2515_buttons::stepButtonTransition(hold, prev, now, nowNs);
@@ -514,7 +537,20 @@ void buttonPollThread(void *, wait_result_t) {
     while (!__atomic_load_n(&gBtn.stopReq, __ATOMIC_ACQUIRE)) {
         uint8_t pon = 0, gpio = 0xff;
         int rcP = 0, rcG = 0;
+        const uint32_t keySeq = __atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE);
         uint32_t raw = readLiveMask(pon, gpio, rcP, rcG);
+        if (__atomic_exchange_n(&gWakeByPower, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            // The press that ended a system sleep turns the screen on; its release must not turn it off again.
+            // Key not readable: take it as held, or its next good reading would look like a new press.
+            if (rcP != 0) raw |= opd2515_buttons::kBtnPowerBit;
+            candMask = stableMask = raw;
+            candCnt = 2u;
+            opd2515_buttons::initButtonHoldState(gBtn.hold);   // no long press out of it either
+            gBtn.hold.stableMask = raw;
+            gBtn.hold.comboUsed = true;
+            gBtn.pressMask = stableMask;
+            applyScreenOffState(false, "wake");
+        }
         const uint64_t nowNs = btnNowNs();
         gBtn.polls++;
         gBtn.lastPonSts = pon;
@@ -551,7 +587,10 @@ void buttonPollThread(void *, wait_result_t) {
             (stableMask & opd2515_buttons::kBtnPowerBit) != 0u,
             lpmSleep,
             screenOff);
-        IOSleep(pollMs);
+        const bool allUp = raw == 0u && candMask == 0u && stableMask == 0u && rcP == 0 && rcG == 0;
+        if (allUp) __atomic_store_n(&gKeyDone, keySeq, __ATOMIC_RELEASE);
+        if (allUp && opd2515_pmic_keys_armed()) waitForKey(keySeq);
+        else IOSleep(pollMs);
     }
     opd2515_hid_consumer_set(0);
     __atomic_store_n(&gBtn.running, 0u, __ATOMIC_RELEASE);
@@ -830,6 +869,7 @@ void btnAutoInitThread(void *, wait_result_t) {
     IOLog("OPD2515-BTN: SPMI v8.0 RO scan: ver=0x%08x maxApids=%u valid=%u PON=APID%d VOLDOWN=APID%d\n",
           gBtn.spmiVer, gBtn.maxApids, gBtn.validApids, gBtn.ponApid, gBtn.volDownApid);
     unsigned autoStart = 0;
+    if (gBtn.ponApid >= 0) opd2515_pmic_irq_init(gBtn.volDownApid >= 0 ? gBtn.volDownMap : 0u, keyDown);
     if (PE_parse_boot_argn("buttons", &autoStart, sizeof(autoStart)) && autoStart != 0 &&
         (gBtn.ponApid >= 0 || gBtn.volDownApid >= 0)) {
         startPolling();
@@ -841,6 +881,30 @@ void btnAutoInitThread(void *, wait_result_t) {
 
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
     applyScreenOffState(off != 0, reason);
+}
+
+extern "C" void opd2515_buttons_sleep_begin(void) {
+    gSleepSeenReleased = false;
+    gSleepReadErrs = 0;
+}
+
+// The last core asks before it waits: a key whose interrupt came, but whose thread did not get to run any more.
+extern "C" int opd2515_buttons_sleep_pending(void) {
+    return opd2515_pmic_keys_armed() && __atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE) != __atomic_load_n(&gKeyDone, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+extern "C" int opd2515_buttons_sleep_poll(void) {
+    if (gBtn.ponApid < 0 || !gBtn.obsVa) return 0;
+    uint8_t sts = 0;
+    if (spmiObsRead8(gBtn.ponApid, kRegIntRtSts, sts) != 0) return ++gSleepReadErrs >= 50u ? 2 : 0;
+    gSleepReadErrs = 0;
+    if ((sts & kBitPower) == 0u) { gSleepSeenReleased = true; return 0; }
+    return gSleepSeenReleased ? 1 : 0;
+}
+
+extern "C" void opd2515_buttons_wake_by_power(void) {
+    __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
+    keyDown();
 }
 
 extern "C" int opd2515_buttons_is_screen_off(void) {
