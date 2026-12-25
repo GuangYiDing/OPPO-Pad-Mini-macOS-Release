@@ -130,6 +130,7 @@ struct TsensSummary {
     int32_t mdmMaxDeciC;
     int32_t overallMaxDeciC;
     uint8_t validCount;
+    uint8_t emptyCount;   // of these, readings of exactly 0.0 or -0.1 C: the register is all zeros or all ones
     uint8_t hotCtrl;
     uint8_t hotSensor;
 };
@@ -154,6 +155,7 @@ inline void tsensSummarize(const int32_t deciC[kTsensCtrlCount][kTsensMaxSensors
             int32_t v = deciC[c][i];
             if (v <= kTsensInvalidDeciC) continue;
             s.validCount++;
+            if (v == 0 || v == -1) s.emptyCount++;
             if (v > s.overallMaxDeciC) {
                 s.overallMaxDeciC = v;
                 s.hotCtrl = static_cast<uint8_t>(c);
@@ -568,6 +570,26 @@ struct ThermalShutdownTracker {
         return latchedReason;
     }
 };
+
+// Not one of the die's sensors answers. Then there is no throttling and no power-off by temperature, only the limiter in hardware and the sensors'
+// own cut-off at 130 C, if those still see anything. After a second the lowest clocks: the chip makes well below a watt there and cools. A minute
+// of that is more than any restart of the sensors needs, and what is still blind then stays so: switch off.
+// Sensors without power or clock do answer: every register reads all zeros or all ones, 0.0 or -0.1 C. In real frost the 49 sensors of a chip at
+// work differ, they do not all stand at exactly these two values.
+constexpr uint32_t kBlindSlowMs = 1000u, kBlindOffMs = 60000u;
+constexpr uint32_t kBlindGpuMhz[4] = { 195u, 195u, 195u, 195u };   // the GPU's lowest step at every pressure
+inline bool dieUnseen(const TsensSummary &s) { return s.emptyCount == s.validCount; }   // also: none valid
+struct ThermalBlind {
+    uint32_t ms;
+    enum : uint8_t { kSees = 0u, kSlow = 1u, kOff = 2u };
+    uint8_t step(bool unseen, uint32_t dtMs) {
+        if (!unseen) { ms = 0u; return kSees; }
+        ms += dtMs < 200u ? dtMs : 200u;   // a sleep in between is not counted
+        return ms >= kBlindOffMs ? kOff : ms >= kBlindSlowMs ? kSlow : kSees;
+    }
+};
+// The hottest sensor stands in for a group (middle cores, prime cores, GPU) whose own do not answer, or say nothing above zero.
+inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return group > 0 ? group : overall; }
 
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;

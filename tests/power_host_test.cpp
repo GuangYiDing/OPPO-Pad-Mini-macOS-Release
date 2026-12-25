@@ -199,6 +199,45 @@ static void testThermalProtectionAndShellGears() {
     assert(sdBat.stepBattery(6900, true) == 0u);                // cooled -> reset
     assert(sdBat.stepBattery(7050, true) == 0u);
     assert(sdBat.stepBattery(7050, true) == 2u);                // 2nd consecutive -> latched bat shutdown!
+
+    // 5. No sensor answers: lowest clocks after a second, off after a minute, and one good reading ends it. Sensors without power or clock do
+    // answer, with all zeros or all ones in every register.
+    int32_t grid[kTsensCtrlCount][kTsensMaxSensors];
+    const auto all = [&grid](int32_t deciC) {
+        for (auto &ctrl : grid) for (int32_t &v : ctrl) v = deciC;
+        TsensSummary s = {};
+        tsensSummarize(grid, &s);
+        return s;
+    };
+    const auto run = [](const TsensSummary &s, uint32_t forMs) {
+        ThermalBlind b = {};
+        uint8_t seen = ThermalBlind::kSees;
+        for (uint32_t ms = 0u; ms < forMs; ms += 12u) seen = b.step(dieUnseen(s), 12u);
+        return seen;
+    };
+    const int32_t kDead[] = { kTsensInvalidDeciC, tsensResolveReads(0u, 0u, 0u), tsensResolveReads(0xffffffffu, 0xffffffffu, 0xffffffffu) };
+    for (const int32_t dead : kDead) {
+        TsensSummary s = all(dead);
+        assert(run(s, 900u) == ThermalBlind::kSees && run(s, 1100u) == ThermalBlind::kSlow);
+        assert(run(s, 59900u) == ThermalBlind::kSlow && run(s, 60100u) == ThermalBlind::kOff);
+        grid[4][2] = 412;            // one of them sees something
+        tsensSummarize(grid, &s);
+        assert(run(s, 70000u) == ThermalBlind::kSees && groupTempDeciC(s.gpuMaxDeciC, s.overallMaxDeciC) == 412);
+    }
+    // Healthy sensors in the frost: -2 C everywhere, or a few tenths apart around zero.
+    assert(run(all(-20), 70000u) == ThermalBlind::kSees);
+    TsensSummary frost = all(0);
+    grid[0][1] = -2; grid[6][3] = -1;
+    tsensSummarize(grid, &frost);
+    assert(run(frost, 70000u) == ThermalBlind::kSees);
+    ThermalBlind b = {};
+    assert(b.step(true, 7200000u) == ThermalBlind::kSees);   // a sleep in between is not counted
+    // The GPU goes to its lowest step then, whatever it has to do.
+    static const uint32_t kGpuMhz[] = { 0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225 };
+    GpuDcvsState gpu = {};
+    gpu.init(17u);
+    assert(gpuDcvsStep(kGpuMhz, gpu, 16000000ULL, 16000000ULL, true, true, kTsensInvalidDeciC, true, 3u, 1000ULL, 50u, 860, 810, kBlindGpuMhz) == 1u);
+    assert(groupTempDeciC(kTsensInvalidDeciC, 910) == 910 && groupTempDeciC(700, 910) == 700);
 }
 
 static void testCpuGovernorAndBoost() {

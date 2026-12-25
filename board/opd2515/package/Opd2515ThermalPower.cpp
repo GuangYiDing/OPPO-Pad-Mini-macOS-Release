@@ -182,7 +182,11 @@ static bool tsensEnsureMapped() {
 
 __attribute__((noinline))
 static void tsensReadAll() {
-    if (!tsensEnsureMapped()) return;
+    if (!tsensEnsureMapped()) {
+        gTsens.last = {};
+        gTsens.last.perfMaxDeciC = gTsens.last.primeMaxDeciC = gTsens.last.gpuMaxDeciC = gTsens.last.overallMaxDeciC = kTsensInvalidDeciC;   // not 0 C
+        return;
+    }
     for (uint32_t c = 0; c < kTsensCtrlCount; ++c) {
         volatile uint8_t *base = gTsens.va[c];
         const uint32_t n = kTsensCtrls[c].numSensors;
@@ -202,7 +206,7 @@ static void tsensReadAll() {
     }
     tsensSummarize(gTsens.grid, &gTsens.last);
     gTsens.lastReadMs = nowMs();
-    __atomic_store_n(&gTsens.cachedGpuDeciC, gTsens.last.gpuMaxDeciC, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTsens.cachedGpuDeciC, groupTempDeciC(gTsens.last.gpuMaxDeciC, gTsens.last.overallMaxDeciC), __ATOMIC_RELEASE);
     __atomic_store_n(&gTsens.cachedOverallDeciC, gTsens.last.overallMaxDeciC, __ATOMIC_RELEASE);
 }
 
@@ -458,6 +462,7 @@ struct Stage7GovState {
     volatile uint8_t  pressure;      // 0..3 fused max(die, shell)
     volatile uint8_t  diePressure;
     volatile uint8_t  shellPressure;
+    volatile uint8_t  blind;         // no die temperature for a second or more: lowest clocks, also for the GPU
     volatile int8_t   shellGear;
     volatile int32_t  peakDieDeciC;
     volatile int32_t  lastShellDeciC;
@@ -978,16 +983,28 @@ static void govTickOnce() {
     }
     const bool thermOn = (__atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u);
     const bool isBase100ms = ((gGov.ticks % 8u) == 0u);
-    const int32_t domTemp[kScmiMaxDomains] = { ts.perfMaxDeciC, ts.primeMaxDeciC };
+    const int32_t domTemp[kScmiMaxDomains] = { groupTempDeciC(ts.perfMaxDeciC, ts.overallMaxDeciC), groupTempDeciC(ts.primeMaxDeciC, ts.overallMaxDeciC) };
+    const uint64_t spanMs = absDeltaMs(nowAbs, nowAbs - spanAbs);
+    const uint32_t tickMs = spanMs < 200ULL ? static_cast<uint32_t>(spanMs) : 200u;
+    static ThermalBlind blind;
+    static uint8_t blindWas = ThermalBlind::kSees;
+    uint8_t blindNow = ThermalBlind::kSees;
     uint32_t shellCapIdx[kScmiMaxDomains]  = { gScmi.dom[0].topSustainedIdx, gScmi.dom[1].topSustainedIdx };
 
     if (thermOn) {
+        blindNow = blind.step(dieUnseen(ts), tickMs);
+        if (blindNow != blindWas) {
+            sm8845_usbcon_printf("\r\n[thermal] %s\r\n", blindNow != ThermalBlind::kSees ? "NO DIE TEMPERATURE: lowest clocks, off after a minute" : "the die's temperature is back");
+            blindWas = blindNow;
+            __atomic_store_n(&gGov.blind, blindNow, __ATOMIC_RELEASE);
+        }
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+            if (blindNow != ThermalBlind::kSees) gGov.tcap[d].capIdx = 0u;   // rises again by one step a second
             gGov.tcap[d].step20ms(domTemp[d], isBase100ms || profileSwitched, ms,
                                   pol.dieSoftDeciC, pol.dieCoolDeciC, pol.dieHotDeciC);
         }
         if (isBase100ms || profileSwitched) {
-            const uint8_t dp = diePressureStepProfile(ts.overallMaxDeciC, gGov.diePressure, pol);
+            const uint8_t dp = blindNow != ThermalBlind::kSees ? 3u : diePressureStepProfile(ts.overallMaxDeciC, gGov.diePressure, pol);
             __atomic_store_n(&gGov.diePressure, dp, __ATOMIC_RELEASE);
             // Update 8.8" chassis shell gear every ~5 seconds (400 x 12 ms), on first base tick, or on profile switch.
             // Wave 3B T3.1: prefers physical board/OLED NTCs via APPS-exclusive adc-sdam0 (PPID=0x090) with
@@ -1045,6 +1062,10 @@ static void govTickOnce() {
         }
 
         // Check hard die shutdown every 12 ms (8 consecutive ticks = 96 ms >= 120.0 C)
+        if (blindNow == ThermalBlind::kOff) {
+            govHandleEmergencyShutdown(3u, ts.overallMaxDeciC, 0);
+            return;
+        }
         const uint8_t dieSd = gGov.shutdown.stepDie(ts.overallMaxDeciC);
         if (dieSd != 0u) {
             govHandleEmergencyShutdown(dieSd, ts.overallMaxDeciC, 0);
@@ -1100,6 +1121,7 @@ static void govTickOnce() {
 
         const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
         const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
+        const bool lowest = gGov.shutdown.latchedReason != 0u || blindNow != ThermalBlind::kSees;
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = shellCapIdx[d];
             if (d == 0u && bgCapPerfKhz > 0u) {
@@ -1121,7 +1143,7 @@ static void govTickOnce() {
             const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                               gGov.cfg[d], gGov.dom[d],
                                               busiest[d], domTemp[d], tceil, effShellCap,
-                                              p, uiActive, gGov.shutdown.latchedReason != 0u);
+                                              p, uiActive, lowest);
             if (next != prev) {
                 if (scmiFastSet(d, next)) {
                     __atomic_store_n(&gGov.curMhz[d], (gScmi.dom[d].levels[next].khz + 500u) / 1000u, __ATOMIC_RELEASE);
@@ -2219,10 +2241,11 @@ extern "C" void opd2515_thermal_get_gpu_policy(uint8_t *outPressure,
     const uint8_t press = pol.gpuDecoupleDie
         ? __atomic_load_n(&gGov.shellPressure, __ATOMIC_ACQUIRE)
         : __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
-    if (outPressure)     *outPressure     = press;
+    const bool blind = __atomic_load_n(&gGov.blind, __ATOMIC_ACQUIRE) != ThermalBlind::kSees;
+    if (outPressure)     *outPressure     = blind ? 3u : press;
     if (outPassiveDeciC) *outPassiveDeciC = pol.gpuPassiveDeciC;
     if (outCoolDeciC)    *outCoolDeciC    = pol.gpuCoolDeciC;
-    if (outCapTable)     *outCapTable     = pol.gpuShellCapMhz;
+    if (outCapTable)     *outCapTable     = blind ? kBlindGpuMhz : pol.gpuShellCapMhz;
 }
 
 extern "C" uint32_t opd2515_thermal_get_profile(void) {
