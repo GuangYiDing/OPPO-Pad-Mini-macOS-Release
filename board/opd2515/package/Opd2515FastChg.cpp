@@ -622,9 +622,26 @@ void sc8547SvoocHwSetting(BbI2cBus &bus, bool isSlave) {
     if (!isSlave) setUcp(bus, false);
 }
 
+void pumpWatchdogWait() {
+    for (int i = 0; i < 6; ++i) IOSleep(200);
+}
+
+// A pump stops. A write can get lost: read back, three times at most. False: it may still run, and then only its watchdog, one second, stops it,
+// so nobody may turn that off, or talk to the chip and feed it.
 __attribute__((noinline))
-void sc8547ResetVoocphy(BbI2cBus &bus, uint8_t devId, bool isSlave) {
-    (void)bus.writeReg8(kI2cAddrSc8547, kScRegChgCtrl, sc8547ChgCtrlVal(devId, isSlave, false));
+bool pumpStop(BbI2cBus &bus, uint8_t devId, bool isSlave) {
+    for (int i = 0; i < 3; ++i) {
+        uint8_t r07 = 0x80u;
+        (void)bus.writeReg8(kI2cAddrSc8547, kScRegChgCtrl, sc8547ChgCtrlVal(devId, isSlave, false));
+        if (bus.readReg8(kI2cAddrSc8547, kScRegChgCtrl, &r07) == 0 && (r07 & 0x80u) == 0u) return true;
+    }
+    traceAppendLine("%s pump: NOT CONFIRMED as off, left to its watchdog", isSlave ? "slave" : "master");
+    return false;
+}
+
+__attribute__((noinline))
+bool sc8547ResetVoocphy(BbI2cBus &bus, uint8_t devId, bool isSlave) {
+    if (!pumpStop(bus, devId, isSlave)) return false;
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVbatOvp, kScDtVbatOvp);
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVacOvp, 0x01u);
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVbusOvp, kScDtVbusOvp);
@@ -639,6 +656,7 @@ void sc8547ResetVoocphy(BbI2cBus &bus, uint8_t devId, bool isSlave) {
         (void)bus.writeReg16Pair(kI2cAddrSc8547, kScRegVoocPreHi, 0x00u, 0x00u);
     }
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegIntMask, 0x02u);
+    return true;
 }
 
 __attribute__((noinline))
@@ -749,22 +767,21 @@ void safeTeardownSession(const char *reason) {
     traceAppendLine("teardown: %s (mOn=%u sOn=%u sw=%u buck=%u)",
                     reason, gFc.masterCpOn ? 1u : 0u, gFc.slaveCpOn ? 1u : 0u,
                     gFc.wasSwitched ? 1u : 0u, gFc.buckSuspended ? 1u : 0u);
+    const bool ran = gFc.masterCpOn || gFc.slaveCpOn || gFc.cpWorkNotified;   // the last: a pump may have started although its answer got lost
+    bool stopped = false;
     {
         BbI2cBus sb;
-        if (sb.begin(kGpioSlaveSda, kGpioSlaveScl, 2500u)) {
-            sc8547ResetVoocphy(sb, gFc.slaveId, true);
-        }
+        stopped = sb.begin(kGpioSlaveSda, kGpioSlaveScl, 2500u) && sc8547ResetVoocphy(sb, gFc.slaveId, true);
         sb.end();
         gFc.slaveCpOn = false;
     }
     {
         BbI2cBus mb;
-        if (mb.begin(kGpioMasterSda, kGpioMasterScl, 2500u)) {
-            sc8547ResetVoocphy(mb, gFc.masterId, false);
-        }
+        stopped = mb.begin(kGpioMasterSda, kGpioMasterScl, 2500u) && sc8547ResetVoocphy(mb, gFc.masterId, false) && stopped;
         mb.end();
         gFc.masterCpOn = false;
     }
+    if (ran && !stopped) pumpWatchdogWait();   // before the charger's input comes back
     opd2515_battery_set_pumps(0u);
     if (gFc.wasSwitched) {
         (void)was4783SetFastChg(false);
@@ -910,6 +927,7 @@ void runSvoocSession(uint8_t initLevel) {
     uint64_t lastSlowMs = lastRxMs;
     uint32_t txFailCnt = 0u;
     PumpLook look = {};
+    bool vbusOk = false;                       // the adapter was told so, the pumps may start
     uint8_t pumpOver = 0u, pumpCap = 61u;
     uint32_t shiftedLogCnt = 0u;
     uint32_t lastSig = 0xffffffffu;
@@ -982,7 +1000,8 @@ void runSvoocSession(uint8_t initLevel) {
                         sb.end();
                         IOSleep(15); // let ADC settle before first cmd 0x02
                     }
-                    if (step.enableMasterCp && !gFc.masterCpOn) {
+                    if (step.cmdHandled == 0x02u) vbusOk = step.enableMasterCp;
+                    if (vbusOk && !gFc.masterCpOn && opd2515_battery_input_is_off() != 0) {   // not both ways into the battery at once
                         traceAppendLine("VBUS_OK! master CHG_EN=1 (vbus=%u vbat=%u)",
                                         gFc.masterAdc.vbusMv, gFc.masterAdc.vbatMv);
                         opd2515_battery_set_pumps(1u);
@@ -1120,9 +1139,7 @@ void runSvoocSession(uint8_t initLevel) {
                     const uint32_t sf = readCpStatusAndAdc(sb, gFc.slaveAdc, gFc.slaveCpOn);
                     if (sf != 0u && gFc.slaveCpOn) {
                         traceAppendLine("SLAVE FAULT=0x%x -> disable slave", sf);
-                        (void)sb.writeReg8(kI2cAddrSc8547, kScRegChgCtrl,
-                                           sc8547ChgCtrlVal(gFc.slaveId, true, false));
-                        gFc.slaveCpOn = false;
+                        gFc.slaveCpOn = !pumpStop(sb, gFc.slaveId, true);
                     } else {
                         const uint32_t totIb = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
                         const bool wantSlave = evalSlaveCpHyst(gFc.dualCp, totIb, 1400u, 1100u, 3u);
@@ -1133,9 +1150,7 @@ void runSvoocSession(uint8_t initLevel) {
                                 traceAppendLine("SLAVE CP ON (totIb=%umA)", totIb);
                             }
                         } else if (!wantSlave && gFc.slaveCpOn) {
-                            (void)sb.writeReg8(kI2cAddrSc8547, kScRegChgCtrl,
-                                               sc8547ChgCtrlVal(gFc.slaveId, true, false));
-                            gFc.slaveCpOn = false;
+                            gFc.slaveCpOn = !pumpStop(sb, gFc.slaveId, true);
                             traceAppendLine("SLAVE CP OFF (totIb=%umA)", totIb);
                         }
                     }
@@ -1226,9 +1241,7 @@ void ppsUpdateSlaveCp(uint32_t masterIbusMa) {
         const uint32_t sf = readCpStatusAndAdc(sb, gFc.slaveAdc, gFc.slaveCpOn);
         if (sf != 0u && gFc.slaveCpOn) {
             traceAppendLine("PPS SLAVE FAULT=0x%x -> disable slave", sf);
-            (void)sb.writeReg8(kI2cAddrSc8547, kScRegChgCtrl,
-                               sc8547ChgCtrlVal(gFc.slaveId, true, false));
-            gFc.slaveCpOn = false;
+            gFc.slaveCpOn = !pumpStop(sb, gFc.slaveId, true);
         } else {
             const uint32_t totIb = masterIbusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
             const bool wantSlave = evalSlaveCpHyst(gFc.dualCp, totIb, 1400u, 1100u, 3u);
@@ -1239,9 +1252,7 @@ void ppsUpdateSlaveCp(uint32_t masterIbusMa) {
                     traceAppendLine("PPS SLAVE CP ON (totIb=%umA)", totIb);
                 }
             } else if (!wantSlave && gFc.slaveCpOn) {
-                (void)sb.writeReg8(kI2cAddrSc8547, kScRegChgCtrl,
-                                   sc8547ChgCtrlVal(gFc.slaveId, true, false));
-                gFc.slaveCpOn = false;
+                gFc.slaveCpOn = !pumpStop(sb, gFc.slaveId, true);
                 traceAppendLine("PPS SLAVE CP OFF (totIb=%umA)", totIb);
             }
         }
@@ -1336,8 +1347,9 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
         return;
     }
 
-    bool preReady = false;
-    for (int step = 0; step < 12; ++step) {
+    // The voltage has 1.8 s. When it is there the pumps wait until the charger's input is confirmed as off, 5 s at most.
+    bool preReady = false, volts = false;
+    for (int step = 0; step < 12 || volts; ++step) {
         IOSleep(150);
         if (armedNow() == 0u) break;
         const uint32_t mf = readCpStatusAndAdc(mb, gFc.masterAdc, true);
@@ -1348,10 +1360,9 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
         opd2515_battery_get_telemetry(&t0);
         if (opd2515_watch::judge(t0.watch) != opd2515_watch::kFine) break;
         refVbat = opd2515_watch::cellMv(t0.watch, gFc.masterAdc.vbatMv);
-        if (ppsIsPrePosReady(gFc.masterAdc.vbusMv, refVbat)) {
-            preReady = true;
-            break;
-        }
+        volts = ppsIsPrePosReady(gFc.masterAdc.vbusMv, refVbat);
+        preReady = volts && opd2515_battery_input_is_off() != 0;
+        if (preReady || buckStaysOn()) break;
         if (step == 2 || step == 5 || step == 8) {
             const uint32_t adjMv = ppsAdjustPrePosMv(reqMv, gFc.masterAdc.vbusMv, refVbat,
                                                      sel.ppsMinMv, sel.ppsMaxMv);
