@@ -53,43 +53,7 @@ struct InteractionCoreSwiftTest {
         print("PASS: interaction_core_swift_test (7/7 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + multi-display 100% GREEN)")
     }
 
-    private static func testPanelMask() {
-        // Physical top maps to the right at 90 degrees (Opd2515TouchGesture.h).
-        let centers = [(840, 2457), (2457, 840), (840, 63), (63, 840)]
-        for (quarter, center) in centers.enumerated() {
-            let (width, height) = quarter.isMultiple(of: 2) ? (1680.0, 2520.0) : (2520.0, 1680.0)
-            for scale in [2.0, 2.5, 2.625] {
-                let screen = CGRect(x: -1200, y: 80, width: width / scale, height: height / scale)
-                let hole = OPDPanelMask.camera.frame(on: screen, rotation: quarter * 90)
-                check(abs((hole.midX - screen.minX) * scale - Double(center.0)) < 0.01 &&
-                      abs((hole.midY - screen.minY) * scale - Double(center.1)) < 0.01,
-                      "physical camera center at quarter turn \(quarter)")
-                let corners = OPDPanelMask.allCases.filter { $0 != .camera }.map {
-                    $0.frame(on: screen, rotation: quarter * 90)
-                }
-                for x in [screen.minX + 1, screen.maxX - 1] {
-                    for y in [screen.minY + 1, screen.maxY - 1] {
-                        check(corners.filter { $0.contains(CGPoint(x: x, y: y)) }.count == 1, "corner coverage")
-                    }
-                }
-            }
-        }
-        // Integrated alpha from OPD2515 ColorOS 25928 oplus_rc_* (physical pixels).
-        let samples: [(OPDPanelMask, Int, Int, Int, Int)] = [
-            (.topLeft, 3522, 100, 4, 140), (.topRight, 3522, 93, 4, 140),
-            (.bottomLeft, 3544, 100, 189, 177), (.bottomRight, 3544, 93, 189, 177),
-            (.camera, 3419, 2, 36, 54)
-        ]
-        for (tile, area, x, y, expected) in samples {
-            let alpha = tile.alpha
-            check(abs(Int(alpha[y * tile.side + x]) - expected) < 15, "feather for \(tile)")
-            let sum = alpha.reduce(0) { $0 + Int($1) }
-            check(abs(Double(sum) / 255 - Double(area)) < 10, "mask area for \(tile)")
-        }
-    }
-
     private static func testRotationAndCoords() {
-        testPanelMask()
         check(opdNormalizeRotationDeg(0) == 0, "norm 0")
         check(opdNormalizeRotationDeg(90) == 90, "norm 90")
         check(opdNormalizeRotationDeg(180) == 180, "norm 180")
@@ -261,18 +225,6 @@ struct InteractionCoreSwiftTest {
         // 1. Always picks built-in display even when external DP is Main Display
         let picked = opdSelectBuiltinDisplay([extMain, builtinSecondary])
         check(picked?.id == 1, "selectBuiltinDisplay picks builtin id=1 over external main id=2")
-
-        check(builtinSecondary.showsPanelMask, "mask on secondary tablet display")
-        check(!extMain.showsPanelMask, "external main must not inherit the mask")
-        for mirrored in [false, true] {
-            let panel = OPDDisplayDescriptor(
-                id: 1, isBuiltin: false, isMain: false, isInMirrorSet: mirrored,
-                rotationDeg: 90, nativeWidth: 2520, nativeHeight: 1680,
-                frame: builtinSecondary.frame, visibleFrame: builtinSecondary.visibleFrame
-            )
-            let selected = opdSelectBuiltinDisplay([extMain, panel])
-            check(selected?.showsPanelMask == !mirrored, "geometry fallback and mirror suppression")
-        }
 
         // 2. Window adaptation scoping: windows on external monitor MUST NOT be resized when tablet rotates
         let winOnExt = CGRect(x: 100, y: 100, width: 1400, height: 900)

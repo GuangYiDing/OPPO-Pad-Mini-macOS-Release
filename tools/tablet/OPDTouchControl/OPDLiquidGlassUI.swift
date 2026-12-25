@@ -12,13 +12,13 @@ let kCCBlue = Color(red: 0.04, green: 0.52, blue: 1.0)
 // Matches macOS 27 ControlCenter.app dark crystal-clear Liquid Glass.
 let kCCGlassTint = Color.black.opacity(0.24)
 
-/// Resolves the built-in OPD2515 tablet OLED via `CGGetOnlineDisplayList`
+/// Resolves the built-in OPD2515 tablet OLED `CGDirectDisplayID` via `CGGetOnlineDisplayList`
 /// (including when an external DP/HDMI monitor is Main Display or Mirror Master).
-private func opdResolveBuiltinDisplay() -> OPDDisplayDescriptor? {
+func opdResolveBuiltinDisplayID() -> CGDirectDisplayID {
     var ids = [CGDirectDisplayID](repeating: kCGNullDirectDisplay, count: 16)
     var count: UInt32 = 0
     guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success, count > 0 else {
-        return nil
+        return CGMainDisplayID()
     }
     let mainID = CGMainDisplayID()
     var descs: [OPDDisplayDescriptor] = []
@@ -47,25 +47,22 @@ private func opdResolveBuiltinDisplay() -> OPDDisplayDescriptor? {
             visibleFrame: .zero
         ))
     }
-    return opdSelectBuiltinDisplay(descs)
-}
-
-func opdResolveBuiltinDisplayID() -> CGDirectDisplayID {
-    opdResolveBuiltinDisplay()?.id ?? CGMainDisplayID()
-}
-
-@MainActor
-private func opdScreen(for displayID: CGDirectDisplayID) -> NSScreen? {
-    NSScreen.screens.first {
-        ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+    if let picked = opdSelectBuiltinDisplay(descs) {
+        return CGDirectDisplayID(picked.id)
     }
+    return mainID
 }
 
 /// Returns the `NSScreen` corresponding to the built-in OPD2515 tablet display.
 @MainActor
 func opdBuiltinNSScreen(displayID: UInt32 = 0) -> NSScreen? {
     let targetID = displayID != 0 ? displayID : UInt32(opdResolveBuiltinDisplayID())
-    return opdScreen(for: targetID) ?? NSScreen.screens.first ?? NSScreen.main
+    if let match = NSScreen.screens.first(where: {
+        ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == targetID
+    }) {
+        return match
+    }
+    return NSScreen.screens.first ?? NSScreen.main
 }
 
 // -----------------------------------------------------------------------------
@@ -439,61 +436,6 @@ final class OPDGlassHUDController {
     }
 }
 
-// Keep the five static surfaces local to the panel edges. The system can
-// composite them without a full-screen transparent window or a display link.
-private final class OPDMaskPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
-        frameRect // The mask must cover the menu bar and Dock.
-    }
-}
-
-private final class OPDMaskView: NSView {
-    private let tile: OPDPanelMask
-    private let image: CGImage
-    private var rotation = 0
-    private var target = CGRect.zero
-
-    init?(tile: OPDPanelMask) {
-        self.tile = tile
-        let pixels = tile.alpha.map { (UInt32($0) << 24).littleEndian }
-        let bytes = pixels.withUnsafeBytes { Data($0) }
-        guard let provider = CGDataProvider(data: bytes as CFData),
-              let image = CGImage(width: tile.side, height: tile.side,
-                                  bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: tile.side * 4,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
-        else { return nil }
-        self.image = image
-        super.init(frame: .zero)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func place(on screen: NSScreen, rotation: Int) {
-        guard let window else { return }
-        let rect = tile.frame(on: screen.frame, rotation: rotation)
-        // Round the window outwards, retaining sub-point positioning inside it.
-        window.setFrame(rect.integral, display: false)
-        target = rect.offsetBy(dx: -window.frame.minX, dy: -window.frame.minY)
-        self.rotation = rotation
-        needsDisplay = true
-        window.orderFrontRegardless()
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let context = NSGraphicsContext.current?.cgContext else { return }
-        context.clear(bounds)
-        context.translateBy(x: target.midX, y: target.midY)
-        context.scaleBy(x: target.width, y: target.height)
-        context.rotate(by: -CGFloat(rotation) * .pi / 180)
-        context.draw(image, in: CGRect(x: -0.5, y: -0.5, width: 1, height: 1))
-    }
-}
-
 // -----------------------------------------------------------------------------
 // Smooth Full-Screen Rotation Transition Overlay (~220 ms fade)
 // -----------------------------------------------------------------------------
@@ -700,7 +642,6 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindowVisible = false
     private var onboardingWindowVisible = false
     private var transitionController: OPDRotationTransitionController?
-    private var maskPanels: [OPDMaskPanel] = []
     private var windowAdapter: OPDRotationWindowAdapter?
     private var lockKeyMonitor: Any?
     private var sessionActiveObserver: NSObjectProtocol?
@@ -710,51 +651,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         geteuid() < 500
     }
 
-    func applicationDidChangeScreenParameters(_ notification: Notification) {
-        updatePanelMasks()
-    }
-
-    private func updatePanelMasks() {
-        guard let display = opdResolveBuiltinDisplay(), display.showsPanelMask,
-              let screen = opdScreen(for: display.id) else {
-            maskPanels.forEach { $0.orderOut(nil) }
-            return
-        }
-        let rotation = display.rotationDeg
-        // During a mode switch AppKit can still report the previous orientation.
-        let aspect = opdIsLandscapeRotation(rotation) ? 1.5 : 2.0 / 3.0
-        guard abs(screen.frame.width - screen.frame.height * aspect) < 2 else {
-            maskPanels.forEach { $0.orderOut(nil) }
-            return
-        }
-        if maskPanels.isEmpty {
-            maskPanels = OPDPanelMask.allCases.compactMap { tile in
-                guard let view = OPDMaskView(tile: tile) else { return nil }
-                let rect = tile.frame(on: screen.frame, rotation: rotation)
-                let panel = OPDMaskPanel(contentRect: rect.integral, styleMask: [.borderless, .nonactivatingPanel],
-                                         backing: .buffered, defer: true)
-                // Panel decorations belong to the physical display. Capture clients
-                // that honor AppKit's sharing policy should see the desktop underneath.
-                panel.sharingType = .none
-                panel.contentView = view
-                panel.backgroundColor = .clear
-                panel.isOpaque = false
-                panel.hasShadow = false
-                panel.hidesOnDeactivate = false
-                panel.ignoresMouseEvents = true
-                panel.animationBehavior = .none
-                panel.level = .screenSaver
-                panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
-                return panel
-            }
-        }
-        for panel in maskPanels {
-            (panel.contentView as? OPDMaskView)?.place(on: screen, rotation: rotation)
-        }
-    }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
-        updatePanelMasks()
         let kbd = OPDKeyboardController(bridge: store.bridge)
         let focus = OPDFocusMonitor(keyboard: kbd, bridge: store.bridge)
         kbd.focusMonitor = focus

@@ -282,24 +282,19 @@ public struct OPDDisplayDescriptor: Equatable, Sendable {
         self.frame = frame
         self.visibleFrame = visibleFrame
     }
-
-    fileprivate var matchesOpdPanel: Bool {
-        (nativeWidth == 1680 && nativeHeight == 2520) ||
-        (nativeWidth == 2520 && nativeHeight == 1680)
-    }
-
-    var showsPanelMask: Bool {
-        !isInMirrorSet && (isBuiltin || matchesOpdPanel)
-    }
 }
 
 /// Selects the built-in OPD2515 tablet display even when an external USB-C DP/HDMI monitor
 /// becomes the macOS Main Display (`Origin=(0,0)`) or Mirror Master.
 public func opdSelectBuiltinDisplay(_ displays: [OPDDisplayDescriptor]) -> OPDDisplayDescriptor? {
-    if let exact = displays.first(where: { $0.isBuiltin && $0.matchesOpdPanel }) {
+    let matchesOpdPanel: (OPDDisplayDescriptor) -> Bool = {
+        ($0.nativeWidth == 1680 && $0.nativeHeight == 2520) ||
+        ($0.nativeWidth == 2520 && $0.nativeHeight == 1680)
+    }
+    if let exact = displays.first(where: { $0.isBuiltin && matchesOpdPanel($0) }) {
         return exact
     }
-    if let geom = displays.first(where: \.matchesOpdPanel) {
+    if let geom = displays.first(where: matchesOpdPanel) {
         return geom
     }
     if let builtin = displays.first(where: { $0.isBuiltin }) {
@@ -346,82 +341,4 @@ public func opdExternalAlignedRotation(
         return 0
     }
     return nil
-}
-
-// MARK: - OPD2515 physical panel decorations
-
-enum OPDPanelMask: CaseIterable {
-    case topLeft, topRight, bottomLeft, bottomRight, camera
-
-    var side: Int { self == .camera ? 72 : 194 }
-
-    // Portrait panel coordinates, converted to AppKit points after rotation.
-    func frame(on screen: CGRect, rotation: Int) -> CGRect {
-        let half = CGFloat(side) / 2
-        var width: CGFloat = 1680
-        var height: CGFloat = 2520
-        var x = self == .topRight || self == .bottomRight ? width - half : half
-        var y = self == .bottomLeft || self == .bottomRight ? half : height - half
-        if self == .camera {
-            x = width / 2
-            y = height - 63
-        }
-        for _ in 0..<(opdNormalizeRotationDeg(rotation) / 90) {
-            (x, y) = (y, width - x)
-            swap(&width, &height)
-        }
-        let sx = screen.width / width
-        let sy = screen.height / height
-        return CGRect(x: screen.minX + (x - half) * sx, y: screen.minY + (y - half) * sy,
-                      width: 2 * half * sx, height: 2 * half * sy)
-    }
-
-    // Measured from ColorOS OPD2515 25928 oplus_rc_* alpha profiles.
-    // Catmull-Rom interpolation of the 50% contour at 10 px intervals starting at 25.5 px.
-    // The lower corners extend slightly farther along the horizontal edge.
-    // Negative offsets put the center of the feather outside the panel.
-    private static let edge = [47.56, 35.72, 27.02, 20.35, 15.18, 11.15, 8.00, 5.57,
-                               3.72, 2.36, 1.35, 0.77, 0.24, -0.24, -0.56, -1.06, -1.63, -2, -3]
-    private static let lowerEdge = [47.56, 35.72, 27.02, 20.35, 15.18, 11.22, 8.14, 5.78,
-                                    4.02, 2.68, 1.69, 1.10, 0.59, 0.12, -0.27, -0.56, -1.06, -1.3, -2]
-
-    private static func contour(_ samples: [Double], at pixel: Int) -> Double {
-        let position = Double(pixel - 25) / 10
-        let i = Int(position)
-        let t = position - Double(i)
-        let start = samples[i]
-        let end = samples[i + 1]
-        let m0 = (end - samples[i - 1]) / 2
-        let m1 = (samples[i + 2] - start) / 2
-        return start + (end - start) * t * t * (3 - 2 * t)
-            + t * (1 - t) * ((1 - t) * m0 - t * m1)
-    }
-
-    var alpha: [UInt8] {
-        let bottom = self == .bottomLeft || self == .bottomRight
-        let right = self == .topRight || self == .bottomRight
-        let center = Double(side - 1) / 2
-        var pixels = [UInt8](repeating: 255, count: side * side)
-        for row in 0..<side {
-            for column in 0..<side {
-                let x = right ? side - 1 - column : column
-                let y = bottom ? side - 1 - row : row
-                let distance: Double
-                if self == .camera {
-                    let radius = hypot(Double(x) - center, Double(y) - center)
-                    distance = (32.983 - radius) / 0.738
-                } else {
-                    let along = max(x, y)
-                    guard along >= 35 else { continue } // Fully covered inside the corner.
-                    let samples = bottom && x > y ? Self.lowerEdge : Self.edge
-                    let offset = Self.contour(samples, at: along)
-                    let sigma = 0.68 + 0.29 * exp(-Double(along - 35) / 20)
-                    distance = (offset - Double(min(x, y)) - 0.5) / sigma
-                }
-                // Gaussian edge coverage from signed distance in units of sigma.
-                pixels[row * side + column] = UInt8((127.5 * erfc(-distance / sqrt(2.0))).rounded())
-            }
-        }
-        return pixels
-    }
 }
