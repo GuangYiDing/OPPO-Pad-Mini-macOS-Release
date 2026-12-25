@@ -681,6 +681,28 @@ struct ThermalDomainCap {
     }
 };
 
+// ---- The processor's thermal wall ----
+// Below the governor each cluster has a limiter in hardware that takes the clock down at 95 C. Its threshold can be moved, not removed: the stock
+// kernel's qti_dynamic_hw_trip.c does it through the vendor protocol 0x80 of the CPU control processor, algorithm "dyntj", parameter 1.
+constexpr uint8_t  kScmiVendorProto = 0x80u, kScmiVendorSet = 0x10u, kScmiVendorGet = 0x11u;
+constexpr uint64_t kCpucpShmemPhys = 0x1d838000ULL, kCpucpTxPhys = 0x18830000ULL;   // device tree: cpucp-sram, qcom,cpucp
+constexpr uint32_t kWallStockC = 95u, kWallMinC = 80u, kWallMaxC = 105u;   // 105 is where the firmware starts and the most it takes
+// Fills the message, returns its words; 0 = not a request this driver makes. wallC 0 = only ask.
+inline uint32_t buildWallMsg(uint32_t (&out)[6], uint32_t cluster, uint32_t wallC) {
+    if (cluster > 1u || (wallC != 0u && (wallC < kWallMinC || wallC > kWallMaxC))) return 0u;
+    out[0] = 0u; out[1] = 0x746e7964u; out[2] = 0x6au; out[3] = 1u; out[4] = cluster; out[5] = wallC * 1000u;
+    return wallC == 0u ? 5u : 6u;
+}
+
+// After a try: has the firmware taken the value? It is asked for it each time. While its own limiter of a long load is active it refuses, seen
+// for up to half a minute.
+constexpr uint32_t kWallTries = 60u, kWallAgainMs = 5000u;
+enum WallNext : uint8_t { kWallDone, kWallAgain, kWallGiveUp };
+inline WallNext wallNext(const uint32_t milliC[2], uint32_t wallC, uint32_t tries) {
+    if (milliC[0] == wallC * 1000u && milliC[1] == wallC * 1000u) return kWallDone;
+    return tries < kWallTries ? kWallAgain : kWallGiveUp;
+}
+
 // ============================================================================
 // 6. Stage 7B.2 CPU Dynamic Governor (12 ms tick + UI Floor + 3.80 GHz Boost)
 // ============================================================================

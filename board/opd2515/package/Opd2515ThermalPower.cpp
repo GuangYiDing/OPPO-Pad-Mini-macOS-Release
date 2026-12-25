@@ -18,6 +18,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
@@ -270,11 +271,10 @@ static bool scmiEnsureMapped() {
 }
 
 __attribute__((noinline))
-static int scmiXferLocked(uint8_t protoId, uint8_t msgId,
-                          const uint32_t *in, uint32_t nin,
-                          uint32_t *outWords) {
-    if (!scmiEnsureMapped() || nin > kScmiMaxPayloadWords) return -1;
-    volatile uint8_t *sh = gScmi.shmemVa + kPdpShmemTxOff;
+static int scmiXferOn(volatile uint8_t *sh, volatile uint8_t *bell, uint8_t protoId, uint8_t msgId,
+                      const uint32_t *in, uint32_t nin,
+                      uint32_t *outWords) {
+    if (!sh || !bell || nin > kScmiMaxPayloadWords) return -1;
 
     uint32_t st = 0;
     for (uint32_t t = 0; t < 2000u; ++t) {
@@ -297,7 +297,7 @@ static int scmiXferLocked(uint8_t protoId, uint8_t msgId,
         mmioWr32(sh, 0x1cu + i * 4u, in[i]);
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    mmioWr32(gScmi.pdp0Va, kPdpTxDoorbellOff, static_cast<uint32_t>(tok) | 1u);
+    mmioWr32(bell, kPdpTxDoorbellOff, static_cast<uint32_t>(tok) | 1u);
     __asm__ volatile("dsb sy" ::: "memory");
 
     bool done = false;
@@ -323,6 +323,62 @@ static int scmiXferLocked(uint8_t protoId, uint8_t msgId,
     if (outWords) *outWords = nw;
     if (nw == 0u) return -5;
     return static_cast<int32_t>(gScmi.outBuf[0]);
+}
+
+static int scmiXferLocked(uint8_t protoId, uint8_t msgId, const uint32_t *in, uint32_t nin, uint32_t *outWords) {
+    if (!scmiEnsureMapped()) return -1;
+    return scmiXferOn(gScmi.shmemVa + kPdpShmemTxOff, gScmi.pdp0Va, protoId, msgId, in, nin, outWords);
+}
+
+// The processor's thermal wall (Opd2515PowerProto.h, buildWallMsg). The sensors' own power-off (130 C) is not touched.
+static IOMemoryMap *gWallMap[2];
+static volatile uint8_t *gWallSh, *gWallBell;
+static volatile uint32_t gWallMilliC[2];   // what the firmware said last, 0 = never asked
+static volatile int32_t  gWallRc[2];       // 0 fine, -5 out of range, -3 refused for now, or no answer
+// set false: only asks.
+__attribute__((noinline))
+static void wallExchange(bool set, uint32_t wallC) {
+    if (!gScmi.lock) return;
+    IOLockLock(gScmi.lock);
+    if (!gWallSh) gWallMap[0] = mapDevicePage(kCpucpShmemPhys, &gWallSh);
+    if (!gWallBell) gWallMap[1] = mapDevicePage(kCpucpTxPhys, &gWallBell);
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        uint32_t in[6], nw = 0u;
+        int rc = 0;
+        if (set) {
+            const uint32_t n = buildWallMsg(in, c, wallC);
+            rc = n == 0u ? -5 : scmiXferOn(gWallSh, gWallBell, kScmiVendorProto, kScmiVendorSet, in, n, &nw);
+        }
+        const int ask = scmiXferOn(gWallSh, gWallBell, kScmiVendorProto, kScmiVendorGet, in, buildWallMsg(in, c, 0u), &nw);
+        gWallMilliC[c] = ask == 0 && nw >= 2u ? gScmi.outBuf[1] : 0u;
+        gWallRc[c] = rc != 0 ? rc : ask;
+    }
+    IOLockUnlock(gScmi.lock);
+    sm8845_usbcon_printf("\r\n[wall] %s: middle cores %u mC (rc %d), big cores %u mC (rc %d)\r\n", set ? "set" : "asked", gWallMilliC[0], gWallRc[0], gWallMilliC[1], gWallRc[1]);
+}
+// The firmware forgets a value with a restart and starts with 105 C; Android runs with 95 C, so that is what is set. Again until the firmware
+// says the same value.
+static thread_call_t gWallCall;
+static volatile uint32_t gWallTries;
+static void wallApply(thread_call_param_t, thread_call_param_t) {
+    const uint32_t want = kWallStockC;
+    wallExchange(true, want);
+    const uint32_t said[2] = { gWallMilliC[0], gWallMilliC[1] };
+    const uint32_t tries = __atomic_add_fetch(&gWallTries, 1u, __ATOMIC_ACQ_REL);
+    const WallNext next = wallNext(said, want, tries);
+    if (next == kWallGiveUp) {
+        sm8845_usbcon_printf("\r\n[wall] NOT SET to %u C after %u tries, the firmware has %u / %u mC\r\n", want, tries, said[0], said[1]);
+        IOLog("opd2515 thermal: the hardware limiter did not take %u C\n", want);
+    }
+    if (next != kWallAgain || !gWallCall) return;
+    uint64_t when = 0u;
+    clock_interval_to_deadline(kWallAgainMs, kMillisecondScale, &when);
+    thread_call_enter_delayed(gWallCall, when);
+}
+extern "C" void opd2515_wall_apply(void) {
+    if (!gWallCall) gWallCall = thread_call_allocate(wallApply, nullptr);
+    __atomic_store_n(&gWallTries, 0u, __ATOMIC_RELEASE);
+    if (gWallCall) (void)thread_call_enter(gWallCall);
 }
 
 __attribute__((noinline))
@@ -2357,6 +2413,7 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
         dispatchStage7(kCmdBattSuspend, sec ? sec : 35u);
         return 1;
     }
+    if (strcmp(arg, "wall") == 0) { wallExchange(false, 0u); return 1; }
     if (strcmp(arg, "pm chg_resume") == 0) {
         dispatchStage7(kCmdBattResume);
         return 1;
@@ -2375,6 +2432,7 @@ static void stage7AutoEnableThread(void *, wait_result_t) {
     __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
     (void)ensureGovThreadStarted();
+    opd2515_wall_apply();
     opd2515_gpu_set_dcvs(1);
     if (lvl >= 2u) {
         opd2515_gpu_set_ifpc(1);

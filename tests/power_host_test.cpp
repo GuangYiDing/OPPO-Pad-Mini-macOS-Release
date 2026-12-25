@@ -238,6 +238,18 @@ static void testThermalProtectionAndShellGears() {
     gpu.init(17u);
     assert(gpuDcvsStep(kGpuMhz, gpu, 16000000ULL, 16000000ULL, true, true, kTsensInvalidDeciC, true, 3u, 1000ULL, 50u, 860, 810, kBlindGpuMhz) == 1u);
     assert(groupTempDeciC(kTsensInvalidDeciC, 910) == 910 && groupTempDeciC(700, 910) == 700);
+
+    // 6. The hardware limiter. The message of the stock kernel's qti_dynamic_hw_trip.c: algorithm "dyntj", parameter 1, {cluster, milli-C}.
+    // Without a choice it stands at 95 C: trips cpu-hw-trip-0 and -1 of the stock device tree. The firmware takes 105 C at most.
+    assert(kWallStockC == 95u && kWallMinC == 80u && kWallMaxC == 105u);
+    uint32_t m[6] = {};
+    assert(buildWallMsg(m, 0u, 0u) == 5u && buildWallMsg(m, 1u, 100u) == 6u);
+    assert(m[0] == 0u && memcmp(&m[1], "dyntj\0\0", 8u) == 0 && m[3] == 1u && m[4] == 1u && m[5] == 100000u);
+    assert(buildWallMsg(m, 2u, 90u) == 0u && buildWallMsg(m, 0u, 79u) == 0u && buildWallMsg(m, 0u, 106u) == 0u && buildWallMsg(m, 0u, 105u) == 6u && m[5] == 105000u);
+    // It counts as set when the firmware says the same for both groups of cores.
+    const uint32_t both[2] = { 95000u, 95000u }, one[2] = { 95000u, 105000u }, none[2] = { 0u, 0u };
+    assert(wallNext(both, 95u, 1u) == kWallDone && wallNext(both, 90u, 1u) == kWallAgain);
+    assert(wallNext(one, 95u, 1u) == kWallAgain && wallNext(none, 95u, 59u) == kWallAgain && wallNext(none, 95u, 60u) == kWallGiveUp);
 }
 
 static void testCpuGovernorAndBoost() {
