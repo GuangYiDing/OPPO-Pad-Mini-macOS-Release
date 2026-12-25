@@ -105,6 +105,33 @@ class UfsDriverSimTests(unittest.TestCase):
         # Every attribute of the list was readable; gear 4, fast mode both ways, as the simulated boot firmware left them.
         self.assertRegex(self.run_sim("plain", log=True), r"link snapshot: attributes (0x1ffffff) of \1, peer 0x3, gear 4/4 mode 0x11")
 
+    def test_controller_that_stops_answering(self) -> None:
+        self.run_sim("silent")
+        self.run_sim("silent_sync")
+
+    def test_resets_under_load_lose_nothing(self) -> None:
+        self.run_sim("resets")
+
+    def test_resets_of_others_do_not_count(self) -> None:
+        self.run_sim("bystander", "opd-ufs-coh=0")
+
+    def test_one_reset_is_enough_for_all(self) -> None:
+        self.run_sim("one_reset")
+        for depth in ("16", "32"):              # 32: all that the controller has; one is kept for the reset
+            self.run_sim("silent_more", f"ufs-qd={depth}", "opd-ufs-coh=0")
+
+    def test_a_reset_keeps_the_settings(self) -> None:
+        self.run_sim("keeps", "opd-ufs-wb=0")
+
+    def test_device_that_is_busy_after_a_reset(self) -> None:
+        self.run_sim("slow_start")
+
+    def test_link_that_does_not_come_back(self) -> None:
+        self.run_sim("no_link")
+
+    def test_recovery_switched_off(self) -> None:
+        self.run_sim("old_ways", "opd_ufs_recover=1")
+
 
 if __name__ == "__main__":
     unittest.main()
