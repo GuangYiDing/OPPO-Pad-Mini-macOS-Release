@@ -1368,24 +1368,55 @@ static void testPoll() {
     assert(!b.scanning && !b.req.ms && b.cursor == kPollCount);
 }
 
-static void testRounds() {
+static void testPlug() {
     Opd2515Battery b{};
     b.rc = 0;
     b.setChannelUp(true);
-    const auto run = [&] {
+    // Stands for the answers of the charger side.
+    int32_t online = 0, vbus = 0, status = 2;
+    auto run = [&](unsigned *reads) {
         unsigned n = 0;
         while (b.inFlight) {
             assert(++n < 100u && b.cursor < kPollCount);
-            b.vals[b.cursor] = b.cursor == kIdxOnline || b.cursor == kIdxUsbIn ? 0 : 1;
-            b.validMask |= 1u << b.cursor++;
+            const unsigned i = b.cursor;
+            b.vals[i] = i == kIdxOnline ? online : i == kIdxUsbIn ? vbus : i == kIdxStatus ? status : 1;
+            b.validMask |= 1u << i;
             b.req.cancelTimeout();
             b.inFlight = false;
+            b.cursor++;
             b.pumpNext();
         }
-        return n;
+        if (reads) *reads = n;
     };
-    assert(run() == kPollCount - 1u && b.finished == 1u && !(b.validMask & (1u << kIdxContact)));
-    assert(b.refreshPeriod() == kRefreshMs && b.refreshMask() == kPollAll && !b.vbusThere());
+    unsigned n = 0;
+    run(&n);
+    assert(n == kPollCount - 1u && b.finished == 1u && !(b.validMask & (1u << kIdxContact)));
+    assert(b.refreshPeriod() == kRefreshMs && b.refreshMask() == kPollAll);
+    b.wasStatus = 2;   // finishCycle keeps these two; it is a stand-in here
+    // A notification: only the plug is read, five times a second, and macOS hears of it once something changed.
+    b.onPlugNews(0x55u);
+    run(&n);
+    assert(n == 4u && b.finished == 1u && b.refresh.ms == kKeptRefreshMs && b.refreshMask() == kPollPlug);
+    // One that comes during a cycle has another cycle follow, and does not disturb the request on its way.
+    b.beginCycle(kPollPlug);
+    const unsigned sent = b.sent;
+    b.onPlugNews(0x57u);
+    assert(b.sent == sent && b.cycleAgain && b.inFlight);
+    run(&n);
+    assert(n == 4u + kPollCount - 1u && b.finished == 2u && !b.cycleAgain);
+    vbus = 1;
+    b.beginCycle(kPollPlug);
+    while (b.finished == 2u) {
+        b.vals[b.cursor] = b.cursor == kIdxUsbIn ? 1 : b.cursor == kIdxStatus ? 2 : 0;
+        b.validMask |= 1u << b.cursor++;
+        b.inFlight = false;
+        b.pumpNext();
+    }
+    b.wasOnline = true;
+    assert(b.vbusThere() && b.inFlight && b.cycleMask == (kPollAll & ~(1u << kIdxContact)));   // told at once, the rest follows
+    run(nullptr);
+    b.clockMs += kPlugWatchMs;
+    assert(b.refreshPeriod() == kRefreshMs && b.refreshMask() == kPollAll);
     b.waitVbus = true;                   // the charger was told to go back to 5 V: VBUS is only in the whole round
     b.fcWatch = 1u;
     for (unsigned i = 0; i < 4u; ++i) assert(b.refreshPeriod() == kKeptRefreshMs && b.refreshMask() == kPollAll);
@@ -1402,12 +1433,12 @@ static void testRounds() {
     const unsigned told = b.finished;
     b.beginCycle(kPollFast);
     while (b.retryPending) { b.req.cancelTimeout(); b.handleTimeout(); }
-    assert(b.cursor == kPollCount && b.finished == told && !b.vbusThere());
+    assert(b.cursor == kPollCount && b.finished == told && b.vbusThere());
 }
 
 // Somebody wants all values as they are now, whatever is under way at that moment.
 static void testReadAnew() {
-    const uint32_t kUnderWay[] = { 0u, kPollFast, kPollAll };
+    const uint32_t kUnderWay[] = { 0u, kPollFast, kPollPlug, kPollAll };
     for (const uint32_t first : kUnderWay) {
         for (unsigned at = 0u; at < 4u; ++at) {                          // so many values of it have been read
             Opd2515Battery b{};
@@ -1425,6 +1456,7 @@ static void testReadAnew() {
             };
             while (b.inFlight) answer();
             b.wasOnline = b.vbusThere();
+            b.wasStatus = 1;
             b.fcActive = 1u;                                             // the quick rounds of a session
             if (first != 0u) {
                 b.beginCycle(first);
@@ -1590,7 +1622,7 @@ static void testFreshness() {
 
 int main() {
     battery_test::testPoll();
-    battery_test::testRounds();
+    battery_test::testPlug();
     battery_test::testSupply();
     battery_test::testReadAnew();
     battery_test::testSocketAndSleep();

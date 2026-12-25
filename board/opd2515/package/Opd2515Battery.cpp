@@ -66,6 +66,7 @@ constexpr uint32_t kFastRefreshMs   = 500u;     // while fast charging: the adap
 constexpr uint32_t kKeptRefreshMs   = 200u;     // VBUS is away, the plug still in: back within 3 s or unplugged
 constexpr uint32_t kFastFullEvery   = 10u;
 constexpr uint32_t kSocKeepsMs      = 60000u;   // so long the charge limit goes by the last charge level that was read
+constexpr uint32_t kPlugWatchMs     = 3000u;    // as often for this long after the charger side has said that something about the plug changed
 #ifndef OPD2515_BATTERY_POLL_HOST_TEST
 constexpr uint32_t kMaxGlinkOwners  = 4u;
 
@@ -172,11 +173,18 @@ constexpr QuerySpec kPollList[] = {
     { kOpSoccpGet, kPropOemTemp },     // [16]
 };
 constexpr unsigned kPollCount = sizeof(kPollList) / sizeof(kPollList[0]);
-constexpr unsigned kIdxSoc = 2u, kIdxVolt = 3u, kIdxCurr = 4u, kIdxTemp = 5u, kIdxOnline = 10u, kIdxContact = 14u, kIdxUsbIn = 15u,
+constexpr unsigned kIdxStatus = 0u, kIdxSoc = 2u, kIdxVolt = 3u, kIdxCurr = 4u, kIdxTemp = 5u, kIdxOnline = 10u, kIdxContact = 14u, kIdxUsbIn = 15u,
                    kIdxOemTemp = 16u;
 constexpr uint32_t kPollAll = (1u << kPollCount) - 1u;
 // What fast charging decides by (Opd2515BatteryWatch.h) and VBUS.
 constexpr uint32_t kPollFast = (1u << kIdxSoc) | (1u << kIdxVolt) | (1u << kIdxCurr) | (1u << kIdxTemp) | (1u << kIdxOemTemp) | (1u << kIdxOnline);
+constexpr uint32_t kPollPlug = (1u << kIdxStatus) | (1u << 4) | (1u << kIdxOnline) | (1u << kIdxContact) | (1u << kIdxUsbIn);
+
+// Notifications of the charger side after which the stock driver looks at the plug at once (handle_notification in oplus_hal_adsp.c):
+// USB status, OTG off, CID, Type-C state, plug-in interrupt, charger type known.
+static inline bool isPlugNews(uint32_t code) {
+    return code == 0x32u || code == 0x51u || code == 0x53u || code == 0x55u || code == 0x57u || code == 0x58u;
+}
 
 static inline uint32_t le32(const uint8_t *p) {
     return static_cast<uint32_t>(p[0]) |
@@ -268,9 +276,14 @@ struct Opd2515Battery : BatteryPollFixture {
     uint64_t reqStartMs = 0;
     uint32_t cursor = kPollCount;
     uint32_t cycleMask = 0u;          // which of kPollList this cycle reads
+    bool plugCycle = false;           // only the plug (kPollPlug)
     uint32_t fastCycles = 0u;
     bool cycleAgain = false;          // something happened during a cycle
     bool wasOnline = false, kept = false;
+    int32_t wasStatus = -1;
+    uint64_t plugWatchUntil = 0ULL;   // nowMs
+    uint64_t plugNewsAt = 0ULL;       // the first notification since the last change was told to macOS
+    uint32_t plugNews = 0u;           // and which one
     int32_t vals[kPollCount];
     uint32_t validMask = 0;           // answered when last asked
     uint64_t goodAt[kPollCount] = {}; // when the value in vals came, 0 = none since the channel came up
@@ -557,17 +570,20 @@ struct Opd2515Battery : BatteryPollFixture {
 
     bool fastPace() const { return (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) | __atomic_load_n(&fcWatch, __ATOMIC_ACQUIRE) | hotWatch) != 0u; }
 
-    // What a refresh reads: everything, or only what fast charging needs.
+    // What a refresh reads: everything, only the plug while something about it has just changed, or only what fast charging needs.
     uint32_t refreshMask() {
         const bool all = kept || waitVbus;
         const bool fast = !all && fastPace();
+        const bool plug = !all && nowMs() < plugWatchUntil;
         fastCycles = fast ? fastCycles + 1u : 0u;
-        return fast && fastCycles % kFastFullEvery != 0u ? kPollFast : kPollAll;
+        if (fast) return fastCycles % kFastFullEvery == 0u ? kPollAll : plug ? (kPollFast | kPollPlug) : kPollFast;
+        return plug ? kPollPlug : kPollAll;
     }
 
     uint32_t refreshPeriod() const {
         if (kept || waitVbus) return kKeptRefreshMs;
         if (fastPace()) return kFastRefreshMs;
+        if (nowMs() < plugWatchUntil) return kKeptRefreshMs;
         if (__atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE)) return 2000u;
         return kRefreshMs;
     }
@@ -575,7 +591,7 @@ struct Opd2515Battery : BatteryPollFixture {
     void resetPoll() {
         reqTimer->cancelTimeout();
         inFlight = retryPending = scanning = false;
-        cycleAgain = false;
+        plugCycle = cycleAgain = false;
         cursor = kPollCount;
         retryCount = 0;
         reqStartMs = 0;
@@ -782,6 +798,7 @@ public:
             return;
         }
         cycleMask = mask;
+        plugCycle = mask == kPollPlug;
         if (mask != kPollFast && !wasOnline && !kept) {   // nobody asks for the contact while nothing is plugged in
             cycleMask &= ~(1u << kIdxContact);
             validMask &= ~(1u << kIdxContact);
@@ -804,8 +821,28 @@ public:
         return (hasIn && vals[kIdxUsbIn] > 0) || (hasOnline && vals[kIdxOnline] != 0);
     }
 
+    void onPlugNews(uint32_t code) {
+        const uint64_t now = nowMs();
+        sm8845_usbcon_printf("[bat] notification 0x%x at %u ms\r\n", code, static_cast<uint32_t>(now));
+        if (plugNewsAt == 0ULL || now - plugNewsAt > 500u) {   // several belong to one plug, the last ones after an unplugging not to the next
+            plugNewsAt = now;
+            plugNews = code;
+        }
+        plugWatchUntil = now + kPlugWatchMs;
+        if (cursor < kPollCount) cycleAgain = true;      // what this cycle has read may be from before
+        beginCycle(kPollPlug);
+        refreshTimer->setTimeoutMS(refreshPeriod());
+    }
+
     void endCycle() {
-        if (cycleMask != kPollFast) {
+        if (plugCycle) {
+            // macOS hears of a change at once, with the rest as it was last read; that is read anew after it.
+            const bool status = ((validMask >> kIdxStatus) & 1u) != 0u && vals[kIdxStatus] != wasStatus;
+            if (vbusThere() != wasOnline || status) {
+                finishCycle();
+                cycleAgain = true;
+            }
+        } else if (cycleMask != kPollFast) {
             finishCycle();
         } else if (((validMask >> kIdxOnline) & 1u) != 0u && (vals[kIdxOnline] != 0) != wasOnline) {
             cycleAgain = true;
@@ -1007,7 +1044,14 @@ public:
         }
         if (op == kOpNotification) {
             rxNotif++;
-            if (len >= 16u) opd2515_usb_on_battmgr_notif(le32(msg + 12));
+            if (len >= 16u) {
+                opd2515_usb_on_battmgr_notif(le32(msg + 12));
+                // Not while fast charging or while VBUS is away for a moment: those have their own refresh, which needs more than the plug.
+                if (isPlugNews(le32(msg + 12)) && !kept && __atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) == 0u) {
+                    onPlugNews(le32(msg + 12));
+                    return;
+                }
+            }
             if (cursor < kPollCount) cycleAgain = true;
             beginCycle();
             return;
@@ -1196,8 +1240,11 @@ public:
         }
         const bool present  = !has(1) || vals[1] != 0;
         const bool ownBus   = opd2515_usb_is_own_bus() != 0;
+        const bool before = wasOnline;
         wasOnline = vbusThere();
-        const bool keptNow  = opd2515_fastchg_note_vbus(wasOnline, has(kIdxContact) ? (vals[kIdxContact] != 0 ? 1 : 0) : -1) != 0u;
+        if (has(kIdxStatus)) wasStatus = vals[kIdxStatus];
+        const uint32_t fcNote = opd2515_fastchg_note_vbus(wasOnline, has(kIdxContact) ? (vals[kIdxContact] != 0 ? 1 : 0) : -1);
+        const bool keptNow  = (fcNote & kOpdFastChgHold) != 0u;
         if (keptNow != kept) {
             kept = keptNow;
             refreshTimer->setTimeoutMS(refreshPeriod());
@@ -1208,7 +1255,7 @@ public:
         const int ma        = has(4) ? (-vals[4] / 1000) : 0; // macOS: positive = charging
         const int temp      = has(5) ? vals[5] : 0;           // 0.01 C (e.g. 3300 = 33.00 C)
         const bool fc       = (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u);
-        const bool charging = ext && ((has(0) && vals[0] == 1) || (!full && !chgLimit.paused && (keptNow || (fc && ma > 50))));
+        const bool charging = ext && ((has(0) && vals[0] == 1) || (!full && !chgLimit.paused && (fcNote != 0u || (fc && ma > 50))));
 
         setBatteryInstalled(present);
         setExternalConnected(ext);
@@ -1291,6 +1338,14 @@ public:
                                  pct, ext ? 1u : 0u, charging ? 1u : 0u, mv, ma, temp / 100, (temp < 0 ? -temp : temp) % 100);
         }
         updateStatus();
+        if (wasOnline != before) {
+            const uint64_t now = nowMs();
+            sm8845_usbcon_printf("[bat] macOS told: %s%s, %u ms after notification 0x%x (online %d, vbus %d, status %d)\r\n",
+                                 ext ? "plugged in" : "on battery", charging ? ", charging" : "",
+                                 plugNewsAt != 0ULL ? static_cast<uint32_t>(now - plugNewsAt) : 0u, plugNews,
+                                 has(kIdxOnline) ? vals[kIdxOnline] : -1, has(kIdxUsbIn) ? vals[kIdxUsbIn] : -1, wasStatus);
+            plugNewsAt = 0ULL;
+        }
         evalChargeLimitLocked(ext, static_cast<uint32_t>(pct));
         guardCharger();
         if (!ext) {

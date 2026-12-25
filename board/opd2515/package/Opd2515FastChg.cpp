@@ -416,6 +416,7 @@ struct FastChgState {
     volatile uint32_t full = 0u;           // charged as far as fast charging goes
     volatile uint32_t txFails = 0u, garbled = 0u, maxGapMs = 0u, maxAnswerUs = 0u;
     volatile int32_t contact = -1;
+    volatile uint64_t settleUntilMs = 0ULL;
     uint8_t capHold = 61u;                 // svoocHoldThermalCap
     uint32_t ppsReqMv = 0u;
     uint32_t ppsReqMa = 0u;
@@ -1192,6 +1193,7 @@ void runSvoocSession(uint8_t initLevel) {
                         (void)opd2515_battery_soccp_set(kPropCpWorkStart, 1);
                         gFc.cpWorkNotified = true;
                         (void)mb.writeReg16Pair(kI2cAddrSc8547, kScRegVoocPreHi, 0x02u, 0x20u); // 0x2002 LE
+                        __atomic_store_n(&gFc.settleUntilMs, nowMs() + kSvoocSettleMs, __ATOMIC_RELEASE);
                         sc8547SvoocHwSetting(mb, false);
                         BbI2cBus sb;
                         if (sb.begin(kGpioSlaveSda, kGpioSlaveScl, 2500u)) {
@@ -1428,6 +1430,7 @@ void runSvoocSession(uint8_t initLevel) {
     traceAppendLine("session end: %s after %u s of charging, frames=%u lost=%u garbled=%u silence=%u/%u ms irq=%u answer<=%uus",
                     exitReason, chargingSinceMs ? static_cast<uint32_t>((nowMs() - chargingSinceMs) / 1000ULL) : 0u,
                     gFc.fsm.rxFrames, txFailCnt, garbledCnt, gapStartMs, gapRunMs, byIrq, answerUs);
+    __atomic_store_n(&gFc.settleUntilMs, 0ULL, __ATOMIC_RELEASE);
     safeTeardownSession(exitReason);
 }
 
@@ -2537,11 +2540,13 @@ extern "C" uint32_t opd2515_fastchg_note_vbus(int online, int contact) {
     if (ev == kKeepLost) {
         traceAppendLine("VBUS away, plug contact %d", contact);
     } else if (ev == kKeepBack) {
+        __atomic_store_n(&gFc.settleUntilMs, now + kSvoocSettleMs, __ATOMIC_RELEASE);
         traceAppendLine("VBUS back after %u ms, #%u: up to %u00mA%s", static_cast<uint32_t>(now - lostMs), gFc.keep.returns,
                         svoocKeepLimit(gFc.keep.returns, 61u), gFc.keep.returns < kSvoocKeepOff ? "" : ", fast charging off");
     } else if (ev == kKeepUnplugged) {
         traceAppendLine("VBUS gone: unplugged (contact %d)", contact);
         (void)__atomic_add_fetch(&gFc.unplugs, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&gFc.settleUntilMs, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.dealtWith, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.full, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.txFails, 0u, __ATOMIC_RELEASE);
@@ -2549,7 +2554,13 @@ extern "C" uint32_t opd2515_fastchg_note_vbus(int online, int contact) {
         __atomic_store_n(&gFc.maxGapMs, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.maxAnswerUs, 0u, __ATOMIC_RELEASE);
     }
-    return gFc.keep.kept ? 1u : 0u;
+    // Android shows "charging" with the plug, not only when the gauge has seen the current.
+    if (ev == kKeepPlugged || (ev == kKeepUnplugged && online != 0)) {
+        traceAppendLine("VBUS there: plugged in");
+        __atomic_store_n(&gFc.settleUntilMs, now + kSvoocSettleMs, __ATOMIC_RELEASE);
+    }
+    return (gFc.keep.kept ? kOpdFastChgHold : 0u) |
+           (online && now < __atomic_load_n(&gFc.settleUntilMs, __ATOMIC_ACQUIRE) ? kOpdFastChgSettle : 0u);
 }
 
 // Longest honest silence with the input off: about 5 s, when this thread waits for its turn to ask the firmware while somebody reads

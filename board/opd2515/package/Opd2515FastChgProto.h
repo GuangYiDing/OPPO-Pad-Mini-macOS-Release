@@ -966,6 +966,7 @@ constexpr uint8_t  kMaxNoHandshakeRetries    = 3u;
 // one and the count begins at zero.
 constexpr uint32_t kSvoocKeepMaxMs    = 3000u;
 constexpr uint32_t kSvoocKeepForgetMs = 360000u;
+constexpr uint32_t kSvoocSettleMs     = 8000u;     // just plugged in or a session is beginning: charging, though the gauge has not seen the current yet
 constexpr uint8_t  kSvoocKeepOff      = 14u;
 static constexpr uint8_t kSvoocKeepLevel[kSvoocKeepOff] = { 0u, 0u, 70u, 70u, 60u, 60u, 50u, 50u, 40u, 40u, 30u, 30u, 20u, 20u };   // 100 mA, 0 = no limit
 
