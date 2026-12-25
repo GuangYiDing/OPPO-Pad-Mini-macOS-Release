@@ -319,6 +319,20 @@ void testQd1FallbackAndDescriptors() {
     assert(opd_ufs_utrd_dw7(64u) == (((1024u / 4u) << 16) | 64u));
 }
 
+// Linux sends READ, WRITE and SYNCHRONIZE CACHE(10) again after a host reset (SBC-4: opcodes 0x28, 0x2a, 0x35); other commands are the caller's matter.
+void testSentAgain() {
+    for (uint32_t turn = 0; turn < 4u; ++turn) {
+        assert(opd_ufs_send_again(true, false, 0x28u, true, turn));
+        assert(opd_ufs_send_again(false, true, 0x2au, true, turn));
+        assert(opd_ufs_send_again(false, false, 0x35u, true, turn));
+        assert(!opd_ufs_send_again(false, false, 0x1bu, true, turn));           // START STOP UNIT
+        assert(!opd_ufs_send_again(false, false, 0u, true, turn));              // NOP, query
+        assert(opd_ufs_send_again(true, false, 0x28u, false, turn) == (turn == 0u));
+        assert(!opd_ufs_send_again(false, true, 0x2au, false, turn));           // a write without an answer may still arrive later
+        assert(!opd_ufs_send_again(false, false, 0x35u, false, turn));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -326,6 +340,7 @@ int main() {
     testEspWriteWindowSecurity();
     testMultiSlotQueueAndOutOfOrderReap();
     testQd1FallbackAndDescriptors();
-    std::printf("PASS: ufs_queue_host_test (4/4 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
+    testSentAgain();
+    std::printf("PASS: ufs_queue_host_test (5/5 suites: what is sent again, per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
     return 0;
 }

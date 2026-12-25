@@ -83,6 +83,24 @@ class UfsDriverSimTests(unittest.TestCase):
     def test_force_unit_access(self) -> None:
         self.run_sim("fua")
 
+    def test_sync_that_was_refused_is_sent_again(self) -> None:
+        self.run_sim("sync")
+
+    def test_errors_do_not_reach_the_disk(self) -> None:
+        self.run_sim("errors")
+
+    def test_device_that_is_busy_for_seconds(self) -> None:
+        self.run_sim("busy")
+
+    def test_write_without_an_answer_is_not_sent_again(self) -> None:
+        # Without a reset because it is switched off, because no slot is left for it, or because the settings of the link are not known.
+        for args in (("opd_ufs_recover=0", "opd-ufs-coh=0"), ("opd_ufs_recover=0", "opd-ufs-coh=1"), ("one-slot",), ("unknown-link",),
+                     ("unknown-link", "opd-ufs-coh=0")):
+            self.run_sim("silent_write", *args)
+
+    def test_every_slot_lost(self) -> None:
+        self.run_sim("few_slots", "ufs-qd=4", "opd_ufs_recover=0")
+
 
 if __name__ == "__main__":
     unittest.main()
