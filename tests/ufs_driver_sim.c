@@ -59,7 +59,8 @@ typedef uintptr_t vm_offset_t; typedef size_t vm_size_t; typedef int boolean_t, 
 
 #define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "FAILED line %d: %s: ", __LINE__, #c); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); _exit(1); } } while (0)
 static bool g_loud;
-static int klog(const char *fmt, ...) { if (g_loud) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); } return 0; }
+static volatile bool g_quiet;                  // the boot core at the end of a sleep: a print would stop it
+static int klog(const char *fmt, ...) { if (g_quiet) _exit(9); if (g_loud) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); } return 0; }
 #define printf klog
 #define sm8845_usbcon_printf klog
 static void panic(const char *fmt, ...) { (void)fmt; _exit(42); }
@@ -576,7 +577,32 @@ static void s_keeps(void) {     // what was set before a reset is so after it: r
     for (unsigned i = 0; i < sizeof reg / sizeof reg[0]; ++i) CHECK(R(reg[i]) == was[i], "register %#x is %#x, was %#x", reg[i], R(reg[i]), was[i]);
     CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 1u, p, 0) == 0 && !c_wb[0] && !c_wb[1] && !c_wb[2], "the write booster was off");
 }
+#ifdef HAVE_SLEEP
+static int g_lost;      // what the translation unit forgets in the sleep, 0 = nothing
+static void *writer(void *arg) {        // until the disk is gone
+    uint8_t *p = (uint8_t *)take(16u * 4096u); const uint64_t at = WIN_FIRST + (uint64_t)(uintptr_t)arg * 16u;
+    for (uint32_t i = 1; !g_stop; ++i) { memset(p, (int)(i % 251u), 16u * 4096u); if (sm8845_ufs_write_blocks(at, 16u, p, 0) != 0) { __atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED); break; } }
+    return NULL;
+}
+static unsigned all_sent(void) { unsigned n = 0; pthread_mutex_lock(&c_lock); for (unsigned i = 0; i < 256u; ++i) n += c_count[i]; pthread_mutex_unlock(&c_lock); return n; }
+static void s_sleep(void) {     // the platform sleeps under four writers, and the interconnect looks into the caches afterwards only if nothing is forgotten
+    static const struct { uint32_t reg, flip; } lost[] = { { 0, 0 }, { 0x800, 1 }, { 0xc00, 0x100 }, { 0x10000u + 4u * T_BANK, 0x300 }, { 0x10800u + 4u * T_BANK, 1 }, { T_CB, 0x20 }, { T_CB, 1 }, { 0, 1 }, { 0x804, 0x80000100u } };
+    CHECK(g_lost >= 0 && g_lost < (int)(sizeof lost / sizeof lost[0]), "which"); if (g_lost == 8) t_reg[0xc04 / 4] = T_BANK;     // 8: another stream on the same bank
+    const bool relies = coherent_now() == 1; pthread_t t[4]; for (int i = 0; i < 4; ++i) pthread_create(&t[i], NULL, writer, (void *)(uintptr_t)i);
+    for (int i = 0; i < 1000 && relies && ctl("opd_ufs_coherent_writes", false, 0) != 1; ++i) real_sleep(1000000); real_sleep(5000000); CHECK(!g_errors, "before the sleep");
+    for (;;) { lck_spin_lock(&g_q_lock); if (R(REG_UTRLDBR) == 0u) break; lck_spin_unlock(&g_q_lock); real_sleep(20000); }        // no request on its way, and every thread stands somewhere
+    pthread_mutex_lock(&c_lock); t_reg[lost[g_lost].reg / 4] ^= lost[g_lost].flip; if (g_lost) c_coherent = false; pthread_mutex_unlock(&c_lock);
+    const unsigned sent = all_sent(); g_quiet = true; sm8845_ufs_coherent_check(); g_quiet = false; lck_spin_unlock(&g_q_lock);
+    const bool gone = g_lost != 0 && relies; CHECK(ctl("opd_ufs_coherent_lost", false, 0) == gone && g_dead == gone, "%d: %s", g_lost, gone ? "not noticed" : "the disk was given up");
+    real_sleep(20000000); g_stop = true; for (int i = 0; i < 4; ++i) pthread_join(t[i], NULL); CHECK(g_errors == (gone ? 4 : 0), "%d writers failed", g_errors);
+    uint8_t *p = buffer(3); CHECK(gone ? all_sent() == sent : all_sent() > sent, "%u requests after the sleep", all_sent() - sent); if (!gone) { write_and_look(3); return; }
+    CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 1u, p) != 0 && sm8845_ufs_write_blocks(WIN_FIRST, 1u, p, 0) != 0 && sm8845_ufs_sync() != 0 && all_sent() == sent, "a disk that was given up answers");
+}
+#endif
 static const struct { const char *name; void (*fn)(void); int want; } g_all[] = {
+#ifdef HAVE_SLEEP
+    { "sleep", s_sleep, 0 },
+#endif
     { "keeps", s_keeps, 0 }, { "busy", s_busy, 0 }, { "slow_start", s_slow_start, 0 }, { "real_errors", s_real_errors, 0 }, { "waits_for_all", s_waits_for_all, 0 }, { "fua", s_fua, 0 }, { "one_reset", s_one_reset, 0 },
     { "silent_many", s_silent_many, 0 }, { "silent_pages", s_silent_pages, 0 }, { "silent_more", s_silent_more, 0 }, { "silent_write", s_silent_write, 0 }, { "no_clear", s_no_clear, 42 }, { "few_slots", s_few_slots, 0 },
     { "no_stop_many", s_no_stop_many, 42 }, { "preconditions", s_preconditions, 0 }, { "proof_reset", s_proof_reset, 0 }, { "switch_load", s_switch_load, 0 },
@@ -584,13 +610,17 @@ static const struct { const char *name; void (*fn)(void); int want; } g_all[] = 
     { "no_link", s_no_link, 0 }, { "old_ways", s_old_ways, 0 }, { "parallel", s_parallel, 0 }, { "parallel_write", s_parallel_write, 0 }, { "no_stop", s_no_stop, 42 },
     { "bystander", s_bystander, 0 }, { "coherent", s_coherent, 0 }, { "switches", s_switches, 0 }, { "booster", s_booster, 0 }, { "pages", s_pages, 0 }, { "errors_pages", s_errors_pages, 0 }, { "resets_pages", s_resets_pages, 0 } };
 
-// scenario [plain-controller | half-controller | data-controller | one-slot | unknown-link | stream-2 | stream-3 | stream-5] [switch=value | boot-arg=value ...]
+// scenario [plain-controller | half-controller | data-controller | one-slot | unknown-link | stream-2 | stream-3 | stream-5 | forgets-1 ... forgets-8] [switch=value | boot-arg=value ...]
 int main(int argc, char **argv) {
     unsigned args = 2; void (*fn)(void) = NULL; int want = 0;
     for (unsigned i = 0; i < sizeof g_all / sizeof g_all[0] && argc > 1; ++i) if (!strcmp(argv[1], g_all[i].name)) { fn = g_all[i].fn; want = g_all[i].want; }
     if (!fn) return 2;
     g_loud = getenv("UFS_SIM_LOG") != NULL;
-    for (int i = 2; i < argc; ++i) { char *v = strchr(argv[i], '='); if (!v) { if (!strcmp(argv[i], "half-controller")) c_half = true; else if (!strcmp(argv[i], "data-controller")) c_half_data = true; else if (!strcmp(argv[i], "one-slot")) c_one_slot = true; else if (!strcmp(argv[i], "unknown-link")) c_no_gear = true; else if (!strncmp(argv[i], "stream-", 7)) t_wrong = atoi(argv[i] + 7); else c_coherent = false; } else if (!strncmp(argv[i], "opd-", 4) || !strncmp(argv[i], "ufs-", 4)) { *v = 0; g_args[args].name = argv[i]; g_args[args++].value = (uint32_t)atoi(v + 1); } }
+    for (int i = 2; i < argc; ++i) { char *v = strchr(argv[i], '='); if (!v) { if (!strcmp(argv[i], "half-controller")) c_half = true; else if (!strcmp(argv[i], "data-controller")) c_half_data = true; else if (!strcmp(argv[i], "one-slot")) c_one_slot = true; else if (!strcmp(argv[i], "unknown-link")) c_no_gear = true; else if (!strncmp(argv[i], "stream-", 7)) t_wrong = atoi(argv[i] + 7);
+#ifdef HAVE_SLEEP
+        else if (!strncmp(argv[i], "forgets-", 8)) g_lost = atoi(argv[i] + 8);
+#endif
+         else c_coherent = false; } else if (!strncmp(argv[i], "opd-", 4) || !strncmp(argv[i], "ufs-", 4)) { *v = 0; g_args[args].name = argv[i]; g_args[args++].value = (uint32_t)atoi(v + 1); } }
     fflush(NULL); const pid_t child = fork();
     if (child == 0) {
         alarm(120); sim_start();

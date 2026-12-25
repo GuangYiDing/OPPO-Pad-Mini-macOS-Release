@@ -47,6 +47,7 @@ struct armcpu_sleep_stats {
 static_assert(sizeof(armcpu_sleep_board) == 56, "armcpu_sleep_board differs from ArmCpuSleep.h");
 static_assert(sizeof(armcpu_sleep_stats) == 48, "armcpu_sleep_stats differs from ArmCpuSleep.h");
 
+extern "C" void opd2515_wall_apply(void);
 extern "C" {
 #ifdef OPD_ARMCPU_SLEEP_POLL   // set by build-opd2515-drivers.py when ArmCpu has these three
 int armcpu_sleep_register(const struct armcpu_sleep_board *);
@@ -96,6 +97,7 @@ int opd2515_buttons_sleep_poll(void);
 int opd2515_buttons_sleep_pending(void);
 void opd2515_buttons_wake_by_power(void);
 int opd2515_sleep_screen_later(void);
+void sm8845_ufs_coherent_check(void);              // kernel patch 0081
 }
 
 #ifdef OPD_ARMCPU_SLEEP_POLL
@@ -549,6 +551,7 @@ void displayLost(void *, wait_result_t) {
 }
 void comeUp(const char *how) {
     if (!wakingTake(20000u)) return;
+    if (gDepthNow == 3u) opd2515_wall_apply();   // the deepest sleep clears the limiter
     IOPMrootDomain *root = IOService::getPMRootDomain();
     if (__atomic_load_n(&gDown, __ATOMIC_ACQUIRE) == 0u) {   // the second message of a wake, or lateCheck() was here before the cores went off
         guardOff();
@@ -848,6 +851,7 @@ extern "C" void opd2515_sleep_init(void) {
     if (PE_parse_boot_argn("opd-sleep-longest", &v, sizeof(v))) gLongestS = v;
     if (PE_parse_boot_argn("opd-sleep-depth", &v, sizeof(v)) && v <= kDepthMax) gDepth = v;
     if (opd2515_ufs_park_init() != 0) gUfsGroups = 0u;
+    opd2515_ufs_park_before_wake(sm8845_ufs_coherent_check);
     gDumpOff = guard::dumpOff(scm);
     if (!gDumpOff) IOLog("opd2515 sleep: the memory dump could not be switched off, no watchdog during a sleep\n");
     gPcieRc = opd2515_pcie_idle();

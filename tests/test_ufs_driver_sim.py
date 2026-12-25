@@ -48,6 +48,8 @@ def assemble(out: Path) -> None:
         raise AssertionError("an instruction the simulation does not know")
     if "sm8845_ufs_write_pages" in text:
         text = "#define HAVE_PAGES 1\n" + text
+    if "\nsm8845_ufs_coherent_check(void)" in text:
+        text = "#define HAVE_SLEEP 1\n" + text
     (out / "sm8845_ufs.host.c").write_text(text, encoding="utf-8")
 
 
@@ -186,6 +188,12 @@ class UfsDriverSimTests(unittest.TestCase):
         # Such a sleep takes the settings of the translation unit away: whoever adds one has to repeat the proof before the first request after it.
         if any("UfsPark" in p.name for p in PKG.iterdir()):
             self.assertIn("\nsm8845_ufs_coherent_check(void)", (self.dir / "sm8845_ufs.host.c").read_text(encoding="utf-8"))
+
+    def test_disk_is_given_up_when_a_sleep_takes_the_proof_away(self) -> None:
+        # 1-8: stream entry, S2CR, CBAR, CBA2R, SCTLR, a translation, the unit passed by, another stream on the bank. Without the proof they do not matter.
+        for lost in range(9):
+            for args in ((), ("plain-controller",), ("opd-ufs-coh=0",)):
+                self.run_sim("sleep", *([f"forgets-{lost}"] if lost else []), *args)
 
     def test_switches_under_load(self) -> None:
         for args in ((), ("ufs-qd=4",), ("plain-controller",)):
