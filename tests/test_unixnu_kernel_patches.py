@@ -215,6 +215,11 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "now - last_reconn_us >= 10000000ULL",
                 'usbcon_soft_reconnect("frames stopped");',
             ],
+            "0052-opd2515-sleep-late-clients.patch": [
+                "if (IS_ROOT_DOMAIN && fNotifyClientArray) {",
+                "fResponseArray->getObject(i) != kOSBooleanTrue && client != NULL",
+                "getPMRootDomain()->getNotificationClientName(client)",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")
