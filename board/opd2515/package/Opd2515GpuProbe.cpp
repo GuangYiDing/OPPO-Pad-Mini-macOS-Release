@@ -23,6 +23,7 @@
 
 #include "Opd2515Gen8Regs.h"
 #include "Opd2515PowerProto.h"
+#include "Opd2515GpuJobs.h"
 
 using namespace opd2515_gen8;
 
@@ -2458,6 +2459,10 @@ struct GpuSpace {
     IOBufferMemoryDescriptor *l3Descs[kL3Slots];
     uint64_t *l3Va[kL3Slots];
     uint64_t l3Pa[kL3Slots];
+    opd2515_gpu_jobs::Strikes strikes;    // how often its jobs hung the GPU
+    bool compositor;
+    int pid;
+    char name[20];
 };
 
 IOLock *gSubmitLock = nullptr;
@@ -2481,6 +2486,10 @@ IOLock *gSpaceLock = nullptr;
 GpuSpace *gSpaces = nullptr;
 volatile bool gApertureOk = false;
 uint32_t gCurSpace = kSpaceKernel;
+// What is on the ring, and what is to run again after a hang (Opd2515GpuJobs.h). Both under gSubmitLock.
+opd2515_gpu_jobs::Journal *gJobs = nullptr;
+opd2515_gpu_jobs::Plan gPlan = {};
+volatile uint32_t gHangRefused = 0;    // submissions of programs that hung the GPU too often
 volatile uint32_t gRestartLost = 0;
 volatile uint32_t gRestartDone = 0;
 volatile SharedStatLine *gStatLine = nullptr;
@@ -3765,7 +3774,12 @@ bool coreUp(unsigned level, bool again = false) {
     }
 
     if (again) {   // after a sleep: the fence goes on counting where it was
-        const uint32_t f = __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
+        // After a hang the first number is the lost job's: those behind it come back with their own ones when they have run again.
+        const uint32_t f = gPlan.again ? gPlan.hung : __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
+        if (gPlan.again) {
+            gFenceView[kFenceOff / 4u] = f - 1u;
+            settle();
+        }
         ringPkt7(kCpEventWrite7, 4);
         ringPush(kEvCacheClean | kEv7WriteEnabled);
         ringPush(kScratchIova + kFenceOff);
@@ -3914,6 +3928,61 @@ uint32_t msSince(uint64_t t0) {
     return static_cast<uint32_t>(ns / NSEC_PER_MSEC);
 }
 
+// ---- A program's job on the ring ----
+// Full A8XX Turnip submission form: BR/BV sync, per-process TTBR0 switch, IFPC markers,
+// CCU depth/color invalidate, BV fence + BR wait_timestamp, main EV7_IRQ fence.
+void ringJobBegin(uint32_t space, uint64_t tables, uint32_t asid) {
+    ringPkt7(kCpThreadControl, 1);
+    ringPush(kThreadSync | kThreadBr);
+    if (space != gCurSpace) {
+        ringTableSwitch(tables, asid);
+        gCurSpace = space;
+    }
+    ringPkt7(kCpThreadControl, 1);
+    ringPush(kThreadBoth);
+    ringPkt7(kCpSetMarker, 1);
+    ringPush(0x101u);  // IFPC off
+}
+
+void ringJobIb(uint64_t ib, uint32_t dwords) {
+    ringPkt7(kCpIndirectBuffer, 3);
+    ringPush(static_cast<uint32_t>(ib));
+    ringPush(static_cast<uint32_t>(ib >> 32));
+    ringPush(dwords & 0xfffffu);
+}
+
+void ringJobEnd(uint32_t f) {
+    ringPkt7(kCpThreadControl, 1);
+    ringPush(kThreadBr);
+    ringPkt7(kCpEventWrite7, 1);
+    ringPush(kEvCcuInvalidateDepth);
+    ringPkt7(kCpEventWrite7, 1);
+    ringPush(kEvCcuInvalidateColor);
+    ringPkt7(kCpThreadControl, 1);
+    ringPush(kThreadBv);
+    ringPkt7(kCpEventWrite7, 4);
+    ringPush(kEvCacheClean | kEv7WriteEnabled);
+    ringPush(kScratchIova + kBvFenceOff);
+    ringPush(0);
+    ringPush(f);
+    ringPkt7(kCpThreadControl, 1);
+    ringPush(kThreadBr);
+    ringPkt7(kCpWaitTimestamp, 4);
+    ringPush(0);
+    ringPush(kScratchIova + kBvFenceOff);
+    ringPush(0);
+    ringPush(f);
+    ringPkt7(kCpEventWrite7, 4);
+    ringPush(kEvCacheClean | kEv7WriteEnabled | kEv7Irq);
+    ringPush(kScratchIova + kFenceOff);
+    ringPush(0);
+    ringPush(f);
+    ringPkt7(kCpThreadControl, 1);
+    ringPush(kThreadBoth);
+    ringPkt7(kCpSetMarker, 1);
+    ringPush(0x100u);  // IFPC on
+}
+
 void parkDown() {   // everything off, in the order of the bring-up tests
     coreDown();
     if (gmuReadable()) {
@@ -3965,6 +4034,9 @@ void gpuPark() {
     gParkRc = 0;
 }
 
+void gpuHandOverAgain();
+GpuSpace *spaceGetLocked(uint32_t id);
+
 void gpuUnpark() {
     const uint64_t t0 = mach_absolute_time();
     IOLockLock(gSpaceLock);
@@ -3983,12 +4055,15 @@ void gpuUnpark() {
     __atomic_store_n(&gParkState, ok ? 0u : 4u, __ATOMIC_SEQ_CST);
     if (!ok) __atomic_store_n(&gApiUp, false, __ATOMIC_RELEASE);
     IOLockUnlock(gSpaceLock);
-    if (!ok) {   // whoever waits for a job goes on, or the restart would wait for them
+    if (ok) {
+        gpuHandOverAgain();
+    } else {   // whoever waits for a job goes on, or the restart would wait for them
         const uint32_t all = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
         gFenceView[kBvFenceOff / 4u] = all;
         gFenceView[kFenceOff / 4u] = all;
         settle();
     }
+    gPlan.again = false;
     IOLockUnlock(gSubmitLock);
     if (!ok) {
         thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
@@ -4004,6 +4079,126 @@ void gpuUnpark() {
     static char why[] = "GPU lost";
     (void)reboot_kernel(0, why);
     for (;;) IOSleep(60000);
+}
+
+// ---- A job that never ends ----
+// Only with the boot argument opd-gpu-restart=1, or after `gpu hang 1`. Without it the picture stands still until the next restart.
+// The GPU is switched off and on as for a sleep, which also resets it. The job it stood in is given up, with the others of its program;
+// those of all other programs run again (Opd2515GpuJobs.h). Where that does not work, every job that was queued counts as done (a picture
+// or two may show garbage). The answer to GetStatus says "a restart came back".
+constexpr uint32_t kHangMs = 6000u;
+volatile uint32_t gHangMs = 0u;         // so long without any progress; 0 = off: a hang is only reported, as before
+volatile uint32_t gHangWant = 0u;       // console: 1 = queue a job that never ends
+volatile uint32_t gHangReplay = 1u;     // 0 = everything counts as done, as before
+uint32_t gHangSeen = 0u, gHangLostJobs = 0u, gHangLastMs = 0u, gHangRepeated = 0u, gHangBegan = 0u;
+opd2515_gpu_jobs::Watch gHangWatch = {};
+
+bool gpuStuck() {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return opd2515_gpu_jobs::stuck(gHangWatch, __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE), gFenceView[kFenceOff / 4u], gFenceView[0],
+                                   ns / NSEC_PER_MSEC, gHangMs);
+}
+
+// gSubmitLock and gSpaceLock held, the GPU stands still: who has to go, and who runs again.
+__attribute__((noinline))
+void gpuPlanRestart(uint32_t retired, uint32_t issued) {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    gPlan = opd2515_gpu_jobs::plan(gHangReplay != 0u ? gJobs : nullptr, retired, issued, gHangBegan, kRingWords - 64u);
+    gHangBegan = opd2515_gpu_jobs::began(gPlan);
+    gHangLostJobs += gPlan.lost;
+    gHangRepeated += gPlan.repeated;
+    GpuSpace *const s = spaceGetLocked(gPlan.space);
+    if (s && gPlan.again) opd2515_gpu_jobs::strike(s->strikes, ns);
+    sm8845_usbcon_printf("[gpu] stood in a job of %s[%d], its hangs in a row %u%s: %u jobs lost, %u run again%s\r\n", s ? s->name : "the driver",
+                         s ? s->pid : 0, s ? s->strikes.inARow : 0u, s && opd2515_gpu_jobs::refused(s->strikes, s->compositor) ? ", it gets no more" : "",
+                         gPlan.lost, gPlan.repeated, gPlan.again ? "" : " (all of them count as done)");
+}
+
+struct GpuReplay {
+    void job(const opd2515_gpu_jobs::Job &job, const opd2515_gpu_jobs::Journal &from) {
+        ringJobBegin(job.space, job.tables, gSpaces[job.space].asid);
+        for (uint32_t i = 0; i < job.ibs; ++i) {
+            const opd2515_gpu_jobs::Ib &ib = from.ibs[(job.first + i) & (opd2515_gpu_jobs::kIbs - 1u)];
+            ringJobIb(ib.at, ib.dwords);
+        }
+        ringJobEnd(job.fence);
+    }
+    void fence(uint32_t f) {
+        ringPkt7(kCpEventWrite7, 4);
+        ringPush(kEvCacheClean | kEv7WriteEnabled | kEv7Irq);
+        ringPush(kScratchIova + kFenceOff);
+        ringPush(0);
+        ringPush(f);
+    }
+};
+
+// gSubmitLock held, the GPU runs again and its ring is empty.
+void gpuHandOverAgain() {
+    GpuReplay ring;
+    if (!gPlan.again || gPlan.last == gPlan.hung) return;
+    if (gJobs && ringRoom(gPlan.words)) opd2515_gpu_jobs::replay(*gJobs, gPlan, ring);
+    else ring.fence(gPlan.last);    // cannot be: the plan was made for an empty ring
+    ringKick();
+}
+
+void gpuRestartStuck(uint32_t fsr) {
+    const uint64_t t0 = mach_absolute_time();
+    const uint32_t retired = gFenceView[kFenceOff / 4u];
+    IOLockLock(gSubmitLock);
+    const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+    if (gFenceView[kFenceOff / 4u] != retired) {   // it went on after all
+        IOLockUnlock(gSubmitLock);
+        return;
+    }
+    gHangSeen++;
+    sm8845_usbcon_printf("\r\n[gpu] STUCK (issued=%u done=%u irqs=%u fsr=0x%x curSpace=%u), restarting it\r\n",
+                         issued, retired, gIrqCount, fsr, gCurSpace);
+    if (gmuReadable() && (rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u && gCoreOob) coreDumpState("stuck");
+    gpuDcvsDisable("stuck");
+    __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
+    IOLockLock(gSpaceLock);
+    parkBegin();
+    IOSleep(3);
+    parkDown();
+    if (__atomic_load_n(&gGpuAcdQmpOk, __ATOMIC_ACQUIRE) != 0u) (void)sendAopAcdQmp(false);
+    // gParkState stays 1 until gpuUnpark() makes it 3: with 2 a sleep that begins now would take the GPU for off while it comes up again.
+    gpuPlanRestart(retired, issued);
+    IOLockUnlock(gSpaceLock);
+    // Up to here everything is over. With jobs to run again the GPU itself brings the lost one's number back, as its first fence; the other
+    // pipe's fence must not be ahead of them, or their last step would not wait for it.
+    gFenceView[kBvFenceOff / 4u] = gPlan.again ? gPlan.hung : issued;
+    if (!gPlan.again) gFenceView[kFenceOff / 4u] = issued;
+    settle();
+    __atomic_add_fetch(&gRestartDone, 1u, __ATOMIC_ACQ_REL);
+    gpuUnpark();                                    // hands the others' jobs over again and gives gSubmitLock back
+    statPublish();
+    thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
+    checkDisplayWatchRetired();
+    gHangLastMs = msSince(t0);
+    sm8845_usbcon_printf("[gpu] restarted in %u ms, jobs run again\r\n", gHangLastMs);
+}
+
+void gpuQueueEndless() {   // the test: waits for a number that never comes
+    if (!submitLockAwake()) return;
+    if (coreEnsureOobLocked() && ringRoom(32u)) {
+        gFenceView[kTest1Off / 4u] = 0u;
+        settle();
+        const uint32_t f = __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
+        ringPkt7(kCpWaitTimestamp, 4);
+        ringPush(0);
+        ringPush(kScratchIova + kTest1Off);
+        ringPush(0);
+        ringPush(0x7ffffff0u);
+        ringPkt7(kCpEventWrite7, 4);
+        ringPush(kEvCacheClean | kEv7WriteEnabled | kEv7Irq);
+        ringPush(kScratchIova + kFenceOff);
+        ringPush(0);
+        ringPush(f);
+        ringKick();
+    }
+    IOLockUnlock(gSubmitLock);
 }
 
 // One turn of the service thread while the GPU is off. Whoever waits gets it back at once unless a sleep is on its way.
@@ -4296,6 +4491,9 @@ void runGpuProbe(void *arg, wait_result_t) {
                 gSpaceLock = IOLockAlloc();
                 gHfiLock = IOLockAlloc();
                 gSpaces = static_cast<GpuSpace *>(IOMallocZero(sizeof(GpuSpace) * kMaxSpaces));
+                gJobs = static_cast<opd2515_gpu_jobs::Journal *>(IOMallocZero(sizeof(opd2515_gpu_jobs::Journal)));   // without it: as before
+                uint32_t restart = 0u;
+                if (PE_parse_boot_argn("opd-gpu-restart", &restart, sizeof(restart)) && restart == 1u) gHangMs = kHangMs;
                 if (gSubmitLock && gSpaceLock && gHfiLock && gSpaces) {
                     gLastFence = gFenceView ? gFenceView[kFenceOff / 4u] : 32u;
                     gCurSpace = kSpaceKernel;
@@ -4319,6 +4517,14 @@ void runGpuProbe(void *arg, wait_result_t) {
                         if (__atomic_load_n(&gParkState, __ATOMIC_ACQUIRE) == 2u) {
                             parkTurn();
                             lastWatchAbs = mach_absolute_time();
+                            stallTicks = 0;
+                            gHangWatch.sinceMs = 0ULL;
+                            continue;
+                        }
+                        if (__atomic_exchange_n(&gHangWant, 0u, __ATOMIC_ACQ_REL) != 0u) gpuQueueEndless();
+                        if (gpuStuck()) {
+                            gpuRestartStuck(smmuReadable() ? rd32(gSmmu + smmuCb(0) + kCbFsr) : 0u);
+                            gHangWatch.sinceMs = 0ULL;
                             stallTicks = 0;
                             continue;
                         }
@@ -4582,11 +4788,24 @@ int opd2515_gpu_space_create(uint32_t *space) {
     return 0;
 }
 
+// Whose space it is: for the messages, and because the compositor is never locked out.
+void opd2515_gpu_space_owner(uint32_t space, const char *name, int pid, bool compositor) {
+    if (!gSpaceLock || !name) return;
+    IOLockLock(gSpaceLock);
+    if (GpuSpace *s = spaceGetLocked(space)) {
+        strlcpy(s->name, name, sizeof(s->name));
+        s->pid = pid;
+        s->compositor = compositor;
+    }
+    IOLockUnlock(gSpaceLock);
+}
+
 void opd2515_gpu_space_destroy(uint32_t space) {
     if (!gSpaceLock || !gSubmitLock || !gSpaces || space >= kMaxSpaces) return;
 
     // Ensure the GPU is no longer pointing CB0 TTBR0 at this space before freeing its L1.
     submitLock();
+    if (gJobs) opd2515_gpu_jobs::quit(*gJobs, space);
     if (opd2515_gpu_agx_up() && gCurSpace == space && ringRoom(28)) {
         ringPkt7(kCpSetMarker, 1);
         ringPush(0x101u);  // IFPC off
@@ -4764,8 +4983,13 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     GpuSpace *s = spaceGetLocked(id);
     const uint64_t ttbrPa = s ? s->l1Pa : 0ULL;
     const uint32_t asid = s ? s->asid : 0u;
+    const bool refused = s && opd2515_gpu_jobs::refused(s->strikes, s->compositor);
     IOLockUnlock(gSpaceLock);
     if (!ttbrPa) return -1;
+    if (refused) {
+        __atomic_add_fetch(&gHangRefused, 1u, __ATOMIC_RELAXED);
+        return -3;   // kIOReturnNotPermitted: it hung the GPU three times in a row
+    }
 
     const uint32_t need = 16u + 4u * n + 5u + 40u;
     submitLock();
@@ -4795,57 +5019,11 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
         return -2;  // kIOReturnBusy: ring full, Turnip retries cleanly
     }
 
-    // Full A8XX Turnip submission form: BR/BV sync, per-process TTBR0 switch, IFPC markers,
-    // CCU depth/color invalidate, BV fence + BR wait_timestamp, main EV7_IRQ fence.
-    ringPkt7(kCpThreadControl, 1);
-    ringPush(kThreadSync | kThreadBr);
-    if (id != gCurSpace) {
-        ringTableSwitch(ttbrPa, asid);
-        gCurSpace = id;
-    }
-    ringPkt7(kCpThreadControl, 1);
-    ringPush(kThreadBoth);
-    ringPkt7(kCpSetMarker, 1);
-    ringPush(0x101u);  // IFPC off
-
-    for (uint32_t i = 0; i < n; ++i) {
-        ringPkt7(kCpIndirectBuffer, 3);
-        ringPush(static_cast<uint32_t>(ib[i]));
-        ringPush(static_cast<uint32_t>(ib[i] >> 32));
-        ringPush(dwords[i] & 0xfffffu);
-    }
-
+    ringJobBegin(id, ttbrPa, asid);
+    for (uint32_t i = 0; i < n; ++i) ringJobIb(ib[i], dwords[i]);
     const uint32_t f = __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
-    ringPkt7(kCpThreadControl, 1);
-    ringPush(kThreadBr);
-    ringPkt7(kCpEventWrite7, 1);
-    ringPush(kEvCcuInvalidateDepth);
-    ringPkt7(kCpEventWrite7, 1);
-    ringPush(kEvCcuInvalidateColor);
-    ringPkt7(kCpThreadControl, 1);
-    ringPush(kThreadBv);
-    ringPkt7(kCpEventWrite7, 4);
-    ringPush(kEvCacheClean | kEv7WriteEnabled);
-    ringPush(kScratchIova + kBvFenceOff);
-    ringPush(0);
-    ringPush(f);
-    ringPkt7(kCpThreadControl, 1);
-    ringPush(kThreadBr);
-    ringPkt7(kCpWaitTimestamp, 4);
-    ringPush(0);
-    ringPush(kScratchIova + kBvFenceOff);
-    ringPush(0);
-    ringPush(f);
-    ringPkt7(kCpEventWrite7, 4);
-    ringPush(kEvCacheClean | kEv7WriteEnabled | kEv7Irq);
-    ringPush(kScratchIova + kFenceOff);
-    ringPush(0);
-    ringPush(f);
-    ringPkt7(kCpThreadControl, 1);
-    ringPush(kThreadBoth);
-    ringPkt7(kCpSetMarker, 1);
-    ringPush(0x100u);  // IFPC on
-
+    ringJobEnd(f);
+    if (gJobs && gHangMs != 0u) (void)opd2515_gpu_jobs::note(*gJobs, gFenceView[kFenceOff / 4u], f, id, ttbrPa, ib, dwords, n);
     ringKick();
     statPublish();
     IOLockUnlock(gSubmitLock);
@@ -5331,7 +5509,25 @@ static int opd2515GpuUsbconCmd(const char *line) {
                              __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE));
         return 1;
     }
-    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90>\r\n");
+    if (strncmp(line, "gpu hang", 8) == 0 && (line[8] == '\0' || line[8] == ' ')) {   // gpu hang [0 off | 1 on | <ms> | test | replay 0|1]
+        const char *a = line + 8;
+        while (*a == ' ') ++a;
+        if (strcmp(a, "test") == 0 && gHangMs == 0u) sm8845_usbcon_printf("\r\n[gpu] hang: switch it on first (gpu hang 1), nothing would end the test\r\n");
+        else if (strcmp(a, "test") == 0) __atomic_store_n(&gHangWant, 1u, __ATOMIC_RELEASE);
+        else if (*a >= '0' && *a <= '9') {
+            const uint32_t ms = static_cast<uint32_t>(strtoul(a, nullptr, 0));
+            gHangMs = ms == 1u ? kHangMs : ms;
+        }
+        else if (strcmp(a, "replay 0") == 0 || strcmp(a, "replay 1") == 0) gHangReplay = static_cast<uint32_t>(a[7] - '0');
+        thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+        sm8845_usbcon_printf("\r\n[gpu] hang: %s, limit=%u ms seen=%u jobs lost=%u last restart took %u ms, done=%u failed=%u\r\n",
+                             gHangMs != 0u ? "a GPU that stands still is restarted" : "off", gHangMs, gHangSeen, gHangLostJobs,
+                             gHangLastMs, gRestartDone, gRestartLost);
+        sm8845_usbcon_printf("[gpu] hang: replay=%u (run again %u, not written down %u, refused %u)\r\n", gHangReplay, gHangRepeated,
+                             gJobs ? gJobs->missed : ~0u, gHangRefused);
+        return 1;
+    }
+    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90> | gpu hang [0|1|<ms>|test|replay 0|1]\r\n");
     return 1;
 }
 
