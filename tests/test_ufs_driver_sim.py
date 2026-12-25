@@ -101,6 +101,10 @@ class UfsDriverSimTests(unittest.TestCase):
     def test_every_slot_lost(self) -> None:
         self.run_sim("few_slots", "ufs-qd=4", "opd_ufs_recover=0")
 
+    def test_link_settings_are_read_at_the_start(self) -> None:
+        # Every attribute of the list was readable; gear 4, fast mode both ways, as the simulated boot firmware left them.
+        self.assertRegex(self.run_sim("plain", log=True), r"link snapshot: attributes (0x1ffffff) of \1, peer 0x3, gear 4/4 mode 0x11")
+
 
 if __name__ == "__main__":
     unittest.main()
