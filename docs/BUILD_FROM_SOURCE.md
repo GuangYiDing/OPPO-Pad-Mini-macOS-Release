@@ -181,6 +181,8 @@ bash scripts/boot_macos.sh
 
 先按上面的步骤准备普通镜像，确认它能正常启动。默认后端仍是 metal2vulkan + Turnip。试用时保留这套运行时输入，在 Mac 上另打一个镜像：
 
+**执行前请确认信任来源**：此选项会以当前 Mac 用户权限运行 [Weverses 维护的 A829 实验分支构建脚本](https://github.com/Weverses/NativeMetal-A829/blob/ec0c8b730cad2b79f5f29fc88271d4528b8e250b/tools/build-bundle-a829)。临时目录不是沙箱。请先阅读下方的[供应链与更新规则](#nativemetal-供应链与更新规则)；不接受这些依赖时，继续使用默认的 Turnip 镜像。
+
 ```bash
 # 额外依赖：Xcode + macOS 27 SDK、Python 3.11+（mako、pyyaml、packaging）、
 # meson、ninja、flex、bison 3、llvm-objcopy 和 mtools
@@ -188,7 +190,7 @@ rustup toolchain install 1.98.0 -c rust-src
 bash scripts/build_and_audit.sh --pack-and-audit-only --gpu-backend nativemetal
 ```
 
-打包时从 [NativeMetal-A829 的固定提交](https://github.com/Weverses/NativeMetal-A829/tree/9f2197324cabb64b8ae1f18028b92e6d210c0b8f) 拉取源码，在临时目录运行 `tools/build-bundle-a829`。每次都会重新编译，需要联网。脚本校验签名，在 payload 副本中加入 `GPUBundles/NMAdrenoMetal.bundle`、对应的 CDHash 和全进程路由 `agx-nmone=0 agx-nmv2=/`，再回读核对。也可去掉 `--pack-and-audit-only`，同时重编内核。
+打包时从 [NativeMetal-A829 的固定提交](https://github.com/Weverses/NativeMetal-A829/tree/ec0c8b730cad2b79f5f29fc88271d4528b8e250b) 拉取源码，在临时目录运行 `tools/build-bundle-a829`。每次都会重新编译，需要联网。脚本校验签名，在 payload 副本中加入 `GPUBundles/NMAdrenoMetal.bundle`、对应的 CDHash 和全进程路由 `agx-nmone=0 agx-nmv2=/`，再回读核对。也可去掉 `--pack-and-audit-only`，同时重编内核。
 
 普通 checkout 默认输出 `out/opd2515-stage6b-nativemetal.img`；独立 worktree 的文件名同样追加 `-nativemetal`。确认审计通过、进入 **GBL Fastboot** 且 `fastboot getvar product` 为 `canoe` 后，按实际输出路径启动：
 
@@ -199,6 +201,21 @@ bash scripts/boot_macos.sh --image out/opd2515-stage6b-nativemetal.img
 在平板终端运行 `ioreg -rc IOAccelerator -l | grep MetalPluginName`，应看到 `NMAdrenoMetal`。试用后重启并选择原有启动项，确认恢复为 `NativeAdrenoMetal`。插件可能留在平板的 `/Library/GPUBundles`，普通镜像不选择它。请勿用试验镜像做首次初始化、导入常规运行时或升级 ESP。
 
 **已知限制**：默认 2x/4x MSAA 按单采样处理，GPU 卡死可能需要手动重启。此选项不改变调频策略；睡眠唤醒、外接屏和长期运行仍待验证。
+
+#### NativeMetal 供应链与更新规则
+
+[打包器](../scripts/nativemetal.py) 只在显式选择 `nativemetal` 时下载和执行外部代码。A829 由 Weverses 个人维护，不是 Pad Mini 项目或 UniXNU 的官方发行版。普通 Turnip 打包和 Gate C 的路由单测不运行该构建脚本。审查时请同时检查以下输入：
+
+| 输入 | 固定方式与执行范围 |
+|---|---|
+| [NativeMetal-A829](https://github.com/Weverses/NativeMetal-A829/tree/ec0c8b730cad2b79f5f29fc88271d4528b8e250b) | 按 `REVISION` 检出完整提交 `ec0c8b730cad2b79f5f29fc88271d4528b8e250b`，不跟随分支。入口会加载 `tools/a830-build-config` 和 `tools/a830-pac`，编译仓内 C、C++、Objective-C++ 和 Rust 源码。 |
+| Mesa | 默认从 [Chromium 镜像](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49) 获取 `1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49`，核对 Git tree `b7eb8787f9d499670539a56cf22f57748a579eae` 后应用 A829 的 `patches/0003` 至 `0006`，用 Meson/Ninja 构建。设置 `MESA_REMOTE` 仅改变来源，不取消校验。 |
+| [UniXNU 的 rust-pac-rewrite.py](https://github.com/UniXNU/UniXNU/blob/c7c6964d4ec5d4a2d7d9291b32cfa7e3ace31e3e/scripts/rust-pac-rewrite.py) | 从固定提交下载，执行前比对 SHA-256 `a138b706f0738124472322643ec55738d980bbeef5a65f2f73465e9ea21ec48a`，用于处理链接产物。 |
+| 主机工具链 | Cargo 使用 Rust 1.98.0、`--locked` 和 `-Z build-std`。标准库构建可能联网获取依赖。Xcode、SDK、Python 包、`LLVM_OBJCOPY` 等由构建者提供，未由本仓完整锁定。 |
+
+固定提交用于复核源码，不能证明代码安全或保证跨主机逐字节复现。插件采用本地 ad hoc 签名；`codesign --verify --strict` 校验完整性，不认证发布者。镜像把该插件的 CDHash 加入信任缓存，并让所有进程使用它。建议在不含密钥和发布凭据的隔离环境中构建；不要让未审核的外部脚本接触有特权的 CI。
+
+**更新或更换来源**：通过 PR 明确列出旧、新提交，审阅完整差异，尤其是下载地址、构建脚本、补丁和锁文件。同步更新本节、两份第三方声明及发行清单对应行。重跑 Gate C，用同一 payload 分别打包两种后端，核对插件签名、信任缓存增量和启动参数，并注明实际真机验证的版本。下载或校验失败时停止试验构建，不改用浮动版本。需要回退时使用已验证的 Turnip 镜像。
 
 ---
 
