@@ -620,4 +620,98 @@ inline bool shouldReleaseWedgedSwap(bool retirementEnabled, bool retired) {
     return retirementEnabled && !retired;
 }
 
+// ============================================================================
+// 7. Apple Internal Display ProductID Codec & HiDPI Scaling Override Constants
+// ============================================================================
+// Verified against SkyLight CAWSBackend::process_display_connect & QuartzCore IOMFBDisplay:
+//   - Built-in panels use DisplayVendorID = 0x0610 (1552).
+//   - ProductAttributes.ProductID must be a 64-bit little-endian ASCII string "A<decimal>"
+//     (byte 0 = 'A', bytes 1..N = ASCII decimal digits); raw integers fall back to 'unkn'.
+//   - Built-in RGBLayer_MaxScale = 2 enables GPU post-pass 1.25x (2.5x HiDPI, 1344x2016)
+//     and 1.3125x (2.625x HiDPI, 1280x1920) while RGBLayer_MinScaleFraction = 1 blocks
+//     oversized backing surfaces (e.g. 3360x5040) and dpout remains {1, 1}.
+constexpr uint32_t kPanelVendorIdApple       = 0x0610u; // 1552
+constexpr uint32_t kPanelProductIdOpd2515    = 0x2515u; // 9493
+constexpr uint32_t kPanelProductIdUnknown    = 0x756e6b6eu; // 'unkn'
+
+constexpr uint64_t encodeAppleInternalProductId(uint32_t productId) {
+    if (productId > 9999999u) return 0ULL;
+    uint8_t digits[7] = {};
+    uint32_t count = 0u;
+    if (productId == 0u) {
+        digits[count++] = static_cast<uint8_t>('0');
+    } else {
+        uint32_t v = productId;
+        while (v > 0u) {
+            digits[count++] = static_cast<uint8_t>('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    uint64_t encoded = static_cast<uint64_t>('A');
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint8_t ch = digits[count - 1u - i];
+        encoded |= static_cast<uint64_t>(ch) << (8u * (i + 1u));
+    }
+    return encoded;
+}
+
+constexpr uint32_t decodeAppleInternalProductId(uint64_t encoded) {
+    if ((encoded & 0xffULL) != static_cast<uint64_t>('A')) return kPanelProductIdUnknown;
+    uint32_t value = 0u;
+    uint32_t digits = 0u;
+    bool sawZero = false;
+    for (uint32_t i = 1u; i < 8u; ++i) {
+        const uint8_t ch = static_cast<uint8_t>((encoded >> (8u * i)) & 0xffULL);
+        if (ch == 0u) {
+            sawZero = true;
+            continue;
+        }
+        if (sawZero) return kPanelProductIdUnknown;
+        if (ch < static_cast<uint8_t>('0') || ch > static_cast<uint8_t>('9')) {
+            return kPanelProductIdUnknown;
+        }
+        value = value * 10u + static_cast<uint32_t>(ch - static_cast<uint8_t>('0'));
+        ++digits;
+    }
+    return (digits > 0u) ? value : kPanelProductIdUnknown;
+}
+
+constexpr uint64_t kPanelProductIdEncoded = encodeAppleInternalProductId(kPanelProductIdOpd2515);
+static_assert(kPanelProductIdEncoded == 0x3339343941ULL,
+              "OPD2515 internal ProductID must encode to little-endian ASCII 'A9493'");
+static_assert(decodeAppleInternalProductId(kPanelProductIdEncoded) == kPanelProductIdOpd2515,
+              "OPD2515 internal ProductID must round-trip cleanly");
+
+constexpr uint32_t kPanelRgbMinScaleFraction = 1u;
+constexpr uint32_t kPanelRgbMaxScale         = 2u;
+constexpr uint32_t kDpoutScaleLimit          = 1u;
+
+constexpr uint32_t kDefaultHiDpiLogicalW     = 840u;
+constexpr uint32_t kDefaultHiDpiLogicalH     = 1260u;
+constexpr uint32_t kScaled25xBackingW        = 1344u;
+constexpr uint32_t kScaled25xBackingH        = 2016u;
+constexpr uint32_t kScaled2625xBackingW      = 1280u;
+constexpr uint32_t kScaled2625xBackingH      = 1920u;
+
+inline constexpr void encodeScaleResolutionBe(uint32_t w, uint32_t h, uint8_t out[8]) {
+    if (!out) return;
+    out[0] = static_cast<uint8_t>((w >> 24) & 0xffu);
+    out[1] = static_cast<uint8_t>((w >> 16) & 0xffu);
+    out[2] = static_cast<uint8_t>((w >>  8) & 0xffu);
+    out[3] = static_cast<uint8_t>( w        & 0xffu);
+    out[4] = static_cast<uint8_t>((h >> 24) & 0xffu);
+    out[5] = static_cast<uint8_t>((h >> 16) & 0xffu);
+    out[6] = static_cast<uint8_t>((h >>  8) & 0xffu);
+    out[7] = static_cast<uint8_t>( h        & 0xffu);
+}
+
+inline constexpr void encodeDefaultResolutionBe(uint32_t w, uint32_t h, uint32_t flags, uint8_t out[12]) {
+    if (!out) return;
+    encodeScaleResolutionBe(w, h, out);
+    out[8]  = static_cast<uint8_t>((flags >> 24) & 0xffu);
+    out[9]  = static_cast<uint8_t>((flags >> 16) & 0xffu);
+    out[10] = static_cast<uint8_t>((flags >>  8) & 0xffu);
+    out[11] = static_cast<uint8_t>( flags        & 0xffu);
+}
+
 } // namespace opd2515_disp
