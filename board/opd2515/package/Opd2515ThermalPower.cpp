@@ -1022,6 +1022,9 @@ static void govHandleEmergencyShutdown(uint8_t reason, int32_t dieDeciC, int32_t
     psciSystemOff();
 }
 
+// From the battery driver's own loop: it needs neither the governor nor its thread.
+extern "C" void opd2515_thermal_battery_off(int32_t batCentiC) { govHandleEmergencyShutdown(2u, gTsens.last.overallMaxDeciC, batCentiC); }
+
 __attribute__((noinline))
 static void govTickOnce() {
     const uint64_t nowAbs = mach_absolute_time();

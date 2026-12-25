@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <initializer_list>
 
 #include "../board/opd2515/package/Opd2515FastChgProto.h"
 
@@ -396,7 +397,11 @@ static void testThermalCgclTimeCurveAndBuck(void) {
     auto b3 = computeBuckThermalLimit(4000, true, true);
     assert(!b3.apply && b3.capped); // 39..41 C hold hysteresis
     auto b4 = computeBuckThermalLimit(3900, true, true);
-    assert(b4.apply && !b4.capped && b4.fvMv == 4490 && b4.fccUa == 3300000);
+    assert(b4.apply && !b4.capped && b4.fvMv == 4470 && b4.fccUa == 3300000);
+    // "batt-them-thr" ... 350 450 530, "fv-mv" ... 4490 4470 4130 4130 (live.dts:38283-38288); 2 C back
+    assert(computeBuckThermalLimit(3499, true, false).fvMv == 4490 && computeBuckThermalLimit(3500, true, false).fvMv == 4470);
+    assert(computeBuckThermalLimit(3300, true, false, true).fvMv == 4470 && computeBuckThermalLimit(3299, true, false, true).fvMv == 4490);
+    assert(!computeBuckThermalLimit(3600, true, false).apply && computeBuckThermalLimit(3600, true, false).fvLow);
     auto b5 = computeBuckThermalLimit(5300, true, true);
     assert(b5.apply && b5.capped && b5.fccUa == 0 && b5.fvMv == 4130);
 }
@@ -447,19 +452,51 @@ static void testUsbPdAndPpsPolicy(void) {
     assert(!s0.hasPps && !s0.hasFixedHv && s0.fixedMv == 5000u);
 
     // 5. Buck plan policy (cool / user-capped / warm / hot / 80% limit paused / disarmed)
-    const PdBuckPlan pCool = computePdBuckPlan(s1, 2300, true, 61u, false);
+    const PdBuckPlan pCool = computePdBuckPlan(s1, 2300, 61u, false);
     assert(pCool.enableCharging && pCool.fixedPdMv == 9000u &&
-           pCool.iclUa == 3000000 && pCool.fccUa == 3300000 && pCool.fvMv == 4490);
-    const PdBuckPlan pArmCap = computePdBuckPlan(s1, 2300, true, 15u, false);
+           pCool.iclUa == 3000000);
+    const PdBuckPlan pArmCap = computePdBuckPlan(s1, 2300, 15u, false);
     assert(pArmCap.enableCharging && pArmCap.fixedPdMv == 9000u && pArmCap.iclUa == 1500000);
-    const PdBuckPlan pWarm = computePdBuckPlan(s1, 4200, true, 61u, false);
-    assert(pWarm.enableCharging && pWarm.fixedPdMv == 9000u && pWarm.fccUa == 2000000 && pWarm.fvMv == 4470);
-    const PdBuckPlan pHot = computePdBuckPlan(s1, 4600, true, 61u, false);
-    assert(pHot.enableCharging && pHot.fixedPdMv == 5000u && pHot.fccUa == 1000000 && pHot.fvMv == 4130);
-    const PdBuckPlan pLim = computePdBuckPlan(s1, 2300, true, 61u, true);
-    assert(!pLim.enableCharging && pLim.fixedPdMv == 5000u && pLim.fccUa == 0);
-    const PdBuckPlan pOff = computePdBuckPlan(s1, 2300, true, 0u, false);
+    const PdBuckPlan pWarm = computePdBuckPlan(s1, 4200, 61u, false);
+    assert(pWarm.enableCharging && pWarm.fixedPdMv == 9000u);
+    const PdBuckPlan pHot = computePdBuckPlan(s1, 4600, 61u, false);
+    assert(pHot.enableCharging && pHot.fixedPdMv == 5000u && pHot.iclUa == 2000000);
+    const PdBuckPlan pLim = computePdBuckPlan(s1, 2300, 61u, true);
+    assert(!pLim.enableCharging && pLim.fixedPdMv == 5000u);
+    const PdBuckPlan pOff = computePdBuckPlan(s1, 2300, 0u, false);
     assert(pOff.enableCharging && pOff.fixedPdMv == 5000u);
+
+    // Which answer is the thread's. It waits for "5 V" while the battery driver's own settings are answered, in every order. The one that
+    // counts is refused, the others are fine: refused is what the thread must hear.
+    const uint32_t props[4] = { kPropFixedPdMv, kPropIclOrSusp, kPropFcc, kPropFvMv };
+    for (unsigned first = 0u; first < 4u; ++first) {
+        uint32_t waiting = kPropFixedPdMv, heard = 0u;
+        int32_t res = -110;
+        for (unsigned i = 0u; i < 4u; ++i) {
+            const uint32_t prop = props[(first + i) % 4u];
+            if (!setAnswerFor(waiting, prop, prop != kPropFixedPdMv)) continue;
+            res = prop == kPropFixedPdMv ? 5 : 0;
+            waiting = kNoSetProp;
+            heard++;
+        }
+        assert(heard == 1u && res == 5);
+    }
+    assert(!setAnswerFor(kNoSetProp, kPropFixedPdMv, false));                                         // too late, nobody waits
+    assert(setAnswerFor(kPropFixedPdMv, 0u, false) && !setAnswerFor(kPropFixedPdMv, 0u, true));       // a short answer names nothing
+
+    // The charger is at 5 V again and nobody has told: two readings, taken later than the agreement and not the same one twice.
+    PdLow low = {};
+    assert(!pdVoltageGone(low, 9000u, 10000u, 5010, 11000u));          // from before it was up
+    assert(!pdVoltageGone(low, 9000u, 10000u, 5010, 15000u) && !pdVoltageGone(low, 9000u, 10000u, 5010, 15000u));
+    assert(pdVoltageGone(low, 9000u, 10000u, 5010, 20000u));
+    low = {};
+    for (uint64_t at = 15000u; at < 900000u; at += 5000u) {
+        assert(!pdVoltageGone(low, 9000u, 10000u, at % 10000u == 0u ? 5010 : 8600, at));   // one odd reading, and a charger that sags
+        PdLow none = {};
+        assert(!pdVoltageGone(none, 0u, 10000u, 5010, at) && !pdVoltageGone(none, 5000u, 10000u, 5010, at + 1u));   // nothing agreed
+    }
+    low = {};
+    assert(!pdVoltageGone(low, 12000u, 10000u, 0, 15000u) && !pdVoltageGone(low, 12000u, 10000u, 0, 20000u));   // no VBUS: the plug's edge tells it
 
     // 6. PPS pre-positioning & closed-loop voltage-step regulation
     assert(ppsComputePrePosMv(4000u, 5000u, 11000u) == 8200u);

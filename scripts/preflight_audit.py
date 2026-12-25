@@ -66,6 +66,7 @@ FASTCHG_HOST_TEST_CPP = ROOT / "tests/fastchg_host_test.cpp"
 TUNE_SETTINGS_HOST_TEST_CPP = ROOT / "tests/tune_settings_host_test.cpp"
 SMC_HOST_TEST_CPP = ROOT / "tests/smc_host_test.cpp"
 BATTERY_WATCH_HOST_TEST_CPP = ROOT / "tests/battery_watch_host_test.cpp"
+CHARGE_GUARD_HOST_TEST_CPP = ROOT / "tests/charge_guard_host_test.cpp"
 PENCHG_HOST_TEST_CPP = ROOT / "tests/penchg_host_test.cpp"
 DISP_IDLE_HOST_TEST_CPP = ROOT / "tests/disp_idle_host_test.cpp"
 STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
@@ -742,6 +743,7 @@ def gate_c_host_unit_test(
         ("tune_settings_host_test", TUNE_SETTINGS_HOST_TEST_CPP),
         ("smc_host_test", SMC_HOST_TEST_CPP),
         ("battery_watch_host_test", BATTERY_WATCH_HOST_TEST_CPP),
+        ("charge_guard_host_test", CHARGE_GUARD_HOST_TEST_CPP),
         ("penchg_host_test", PENCHG_HOST_TEST_CPP),
         ("disp_idle_host_test", DISP_IDLE_HOST_TEST_CPP),
         ("stylus_host_test", STYLUS_HOST_TEST_CPP),

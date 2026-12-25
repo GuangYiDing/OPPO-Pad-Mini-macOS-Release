@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "../board/opd2515/package/Opd2515PowerProto.h"
+#include "../board/opd2515/package/Opd2515ChargeGuard.h"
 
 using namespace opd2515_power;
 
@@ -1363,7 +1364,7 @@ static void testRounds() {
         unsigned n = 0;
         while (b.inFlight) {
             assert(++n < 100u && b.cursor < kPollCount);
-            b.vals[b.cursor] = b.cursor == kIdxOnline ? 0 : 1;
+            b.vals[b.cursor] = b.cursor == kIdxOnline || b.cursor == kIdxUsbIn ? 0 : 1;
             b.validMask |= 1u << b.cursor++;
             b.req.cancelTimeout();
             b.inFlight = false;
@@ -1373,6 +1374,11 @@ static void testRounds() {
     };
     assert(run() == kPollCount && b.finished == 1u);
     assert(b.refreshPeriod() == kRefreshMs && b.refreshMask() == kPollAll && !b.vbusThere());
+    b.waitVbus = true;                   // the charger was told to go back to 5 V: VBUS is only in the whole round
+    b.fcWatch = 1u;
+    for (unsigned i = 0; i < 4u; ++i) assert(b.refreshPeriod() == kKeptRefreshMs && b.refreshMask() == kPollAll);
+    b.waitVbus = false;
+    b.fcWatch = 0u;
     b.fcActive = 1u;
     assert(b.refreshPeriod() == kFastRefreshMs);
     unsigned full = 0;
@@ -1423,6 +1429,32 @@ static void testReadAnew() {
             for (unsigned i = 0u; i < kPollCount; ++i) assert((b.goodAt[i] & ~1ull) > when);
         }
     }
+}
+
+// VBUS or the charger's type goes away: counted with the answer that says so, not at the end of a cycle, and the agreed current is gone.
+static void testSupply() {
+    Opd2515Battery b{};
+    b.rc = 0;
+    b.setChannelUp(true);
+    const uint32_t n = b.supply.count;
+    b.storeSample(kIdxUsbIn, 1);
+    b.storeSample(kIdxOnline, 1);
+    b.storeSample(kIdxOnline, 1);
+    assert(b.supply.count == n && opd2515_guard::supplyAgree(b.supply, 3000000, n));
+    b.storeSample(kIdxVolt, 0);
+    assert(b.supply.count == n);
+    // Pulled and put back within half a second: there is VBUS at every look, but the type is not known any more.
+    b.storeSample(kIdxOnline, 0);
+    b.storeSample(kIdxUsbIn, 1);
+    assert(b.supply.count == n + 1u && b.supply.iclUa == -1);
+    b.storeSample(kIdxOnline, 1);
+    assert(b.supply.count == n + 1u);
+    b.storeSample(kIdxUsbIn, 0);
+    assert(b.supply.count == n + 2u);
+    // The charger's processor starts again.
+    assert(opd2515_guard::supplyAgree(b.supply, 2000000, n + 2u));
+    b.setChannelUp(false);
+    assert(b.supply.count == n + 3u && b.supply.iclUa == -1);
 }
 
 // What fast charging decides by: read often enough, dated, and gone together with the channel.
@@ -1511,6 +1543,7 @@ static void testFreshness() {
 int main() {
     battery_test::testPoll();
     battery_test::testRounds();
+    battery_test::testSupply();
     battery_test::testReadAnew();
     battery_test::testFreshness();
     ScmiPerfLevel opp[4] = {};

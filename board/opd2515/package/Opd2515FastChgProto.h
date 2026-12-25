@@ -75,6 +75,7 @@ constexpr uint32_t kPropBattTempOem   = 67u;   // 0x43 (centi-C, oplus_sm8350_ge
 constexpr uint32_t kPropOutputSusp    = 70u;   // 0x46 (0=pause, 1=resume)
 constexpr uint32_t kPropFixedPdMv     = 71u;   // 0x47 (mV: 5000/9000/12000 only)
 constexpr uint32_t kPropQcMv          = 72u;   // 0x48 (mV: 5000/9000/12000 only)
+constexpr uint32_t kPropShipMode      = 73u;   // 0x49, OPLUS_SET_SHIP_MODE (oplus_hal_adsp.c:5205), a switch and not a reading: not to be asked for
 constexpr uint32_t kPropFvMv          = 104u;  // 0x68 (mV)
 constexpr uint32_t kPropPdSvooc       = 121u;  // 0x79
 constexpr uint32_t kPropPowerRole     = 126u;  // 0x7e
@@ -151,6 +152,14 @@ static inline void buildSoccpPropSetPkt(uint8_t out[24], uint32_t prop, int32_t 
     putLe32(out + 12, 0u); // battery_id
     putLe32(out + 16, prop);
     putLe32(out + 20, static_cast<uint32_t>(val));
+}
+
+// The answer to a setting names its property (battery_charger_resp_msg: oplus_hal_adsp.h:508, checked in oplus_hal_adsp.c:3095). The stock
+// driver has one request under way at a time; here the battery driver's settings and the charging thread's cross. guardWaits: the battery
+// driver has taken it for one of its own.
+constexpr uint32_t kNoSetProp = 0xffffffffu;
+static inline bool setAnswerFor(uint32_t waiting, uint32_t prop, bool guardWaits) {
+    return waiting != kNoSetProp && (prop != 0u ? prop == waiting : !guardWaits);   // 0: a short answer, which names nothing
 }
 
 static inline void buildPpsReadBufReqPkt(uint8_t out[16]) {
@@ -874,6 +883,7 @@ constexpr int32_t  kSafeReenterMinTempCentiC = 700;   //  7.00 C (2.0 C hysteres
 constexpr int32_t  kSafeReenterMaxTempCentiC = 4000;  // 40.00 C (5.0 C hysteresis)
 constexpr uint32_t kSafeMinVbatMv            = 3200u;
 constexpr uint32_t kSafeMaxVbatMv            = 4560u;
+constexpr uint32_t kSafeMaxPumpVbatMv        = 4650u; // the pump's own reading, only a second opinion
 constexpr uint32_t kSafeMaxSocPct            = 90u;
 constexpr uint8_t  kMaxNoHandshakeRetries    = 3u;
 
@@ -1077,18 +1087,23 @@ static inline uint8_t svoocCurveMaxLevel(uint32_t socPct, int32_t batCentiC, uin
 }
 
 // Main PMIC buck thermal cap (capture/live.dts:38265-38291, oplus,wired & oplus,comm).
-// Only engages when warm (>=41.0 C) or extreme cold (<0 C), and restores once cooled to <=39.0 C,
-// so cool normal charging (including USB host SDP) is left untouched.
+// The current only when warm (>=41.0 C) or extreme cold (<0 C), restored once cooled to <=39.0 C, so cool normal charging (including USB host
+// SDP) is left untouched. The voltage from 35 C on ("oplus_spec,fv-mv" with "batt-them-thr", live.dts:38283-38288; 2 C back,
+// BATT_TEMP_HYST). The battery driver applies it (Opd2515ChargeGuard.h). 3.3 A is for a PD charger; a plain one at 5 V gets kPlainFccUa, also
+// where fast charging has ended ("oplus_spec,fccmax-ma-lv", live.dts:38266: the rows for DCP and PD; oplus_chg_wired.c:569-613).
+constexpr int32_t kPlainFccUa = 2200000;
 struct BuckThermalLimit {
     bool    apply; // true = send fccUa & fvMv to SOCCP
     bool    capped;
     int32_t fccUa;
     int32_t fvMv;
+    bool    fvLow; // from 35 C on 4470 instead of 4490 mV, back below 33 C
 };
 
 static inline BuckThermalLimit computeBuckThermalLimit(int32_t batCentiC, bool screenOn,
-                                                       bool currentlyCapped) {
-    BuckThermalLimit lim = {};
+                                                       bool currentlyCapped, bool fvLowNow = false) {
+    const bool fvLow = batCentiC >= (fvLowNow ? 3300 : 3500);
+    BuckThermalLimit lim = { false, false, 3300000, fvLow ? 4470 : 4490, fvLow };
     if (batCentiC < 0 || batCentiC >= 5300) {
         lim.apply = true; lim.capped = true; lim.fccUa = 0; lim.fvMv = 4130;
     } else if (batCentiC >= 4500) {
@@ -1106,9 +1121,7 @@ static inline BuckThermalLimit computeBuckThermalLimit(int32_t batCentiC, bool s
         lim.fvMv = 4470;
     } else if (currentlyCapped && batCentiC <= 3900) {
         // Cooled back down with 2.0 C hysteresis -> restore stock defaults
-        lim.apply = true; lim.capped = false;
-        lim.fccUa = 3300000;
-        lim.fvMv = 4490;
+        lim.apply = true;
     } else if (currentlyCapped) {
         // Hold current cap inside 39..41 C hysteresis band
         lim.apply = false; lim.capped = true;
@@ -1219,23 +1232,18 @@ static inline PdSelection selectBestPdProfile(const uint32_t pdos[kPpsMaxPdos], 
 }
 
 struct PdBuckPlan {
-    bool     enableCharging; // true -> ensure kPropOutputSusp = 1
+    bool     enableCharging;
     uint16_t fixedPdMv;      // 5000, 9000, or 12000
     int32_t  iclUa;          // 1000000..3000000
-    int32_t  fccUa;          // 0..3300000
-    int32_t  fvMv;           // 4130..4490
-};
+};   // the battery's own limits (FCC, FV) are the battery driver's: computeBuckThermalLimit
 
 static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCentiC,
-                                           bool screenOn, uint32_t armedLevel,
-                                           bool limitPaused) {
+                                           uint32_t armedLevel, bool limitPaused) {
     PdBuckPlan p = {};
     if (limitPaused || batCentiC < 0 || batCentiC >= 5300) {
         p.enableCharging = false;
         p.fixedPdMv = 5000u;
         p.iclUa = 2000000;
-        p.fccUa = 0;
-        p.fvMv = 4130;
         return p;
     }
     p.enableCharging = true;
@@ -1246,26 +1254,29 @@ static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCe
     }
     if (batCentiC >= 4500) {
         p.fixedPdMv = 5000u;
-        p.iclUa = static_cast<int32_t>((iclMa > 2000u ? 2000u : iclMa) * 1000u);
-        p.fccUa = screenOn ? 1000000 : 2000000;
-        p.fvMv = 4130;
-    } else if (batCentiC >= 4300) {
-        p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
-        p.iclUa = static_cast<int32_t>(iclMa * 1000u);
-        p.fccUa = screenOn ? 1500000 : 2000000;
-        p.fvMv = 4470;
-    } else if (batCentiC >= 4100) {
-        p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
-        p.iclUa = static_cast<int32_t>(iclMa * 1000u);
-        p.fccUa = screenOn ? 2000000 : 2500000;
-        p.fvMv = 4470;
+        if (iclMa > 2000u) iclMa = 2000u;
     } else {
         p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
-        p.iclUa = static_cast<int32_t>(iclMa * 1000u);
-        p.fccUa = 3300000;
-        p.fvMv = 4490;
     }
+    p.iclUa = static_cast<int32_t>(iclMa * 1000u);
     return p;
+}
+
+// Is the voltage still there that was agreed with a PD charger? One that starts anew, or a plug pulled and put back quickly, is at 5 V again,
+// and nobody has to tell. Two readings from after the agreement.
+constexpr uint32_t kPdSettleMs = 2000u;
+constexpr uint8_t  kPdLowTimes = 3u;   // so often may an agreed voltage be lost, then the charger stays at 5 V until the plug is pulled
+struct PdLow {
+    uint64_t readAt;
+    uint8_t  looks, times;
+};
+static inline bool pdVoltageGone(PdLow &p, uint32_t agreedMv, uint64_t agreedAt, int32_t vbusMv, uint64_t readAt) {
+    if (agreedMv <= 5000u || readAt == p.readAt || readAt < agreedAt + kPdSettleMs) return false;
+    p.readAt = readAt;
+    if (vbusMv < 3500 || static_cast<uint32_t>(vbusMv) * 2u >= agreedMv + 5000u) { p.looks = 0u; return false; }   // below: no VBUS at all
+    if (++p.looks < 2u) return false;
+    p.looks = 0u;
+    return true;
 }
 
 static inline uint32_t ppsAlignMv(uint32_t mv) {

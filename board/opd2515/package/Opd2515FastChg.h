@@ -29,6 +29,7 @@ int opd2515_was4783_set_dp_aux(int enable, int reverseOrient, uint8_t *outSt1);
 // Bridge hooks exposed by Opd2515Battery.cpp (SOCCP PMIC_RTR_SOCCP_APPS).
 int  opd2515_battery_soccp_get_ro(uint32_t prop);
 int  opd2515_battery_soccp_set(uint32_t prop, int32_t val);
+uint32_t opd2515_battery_expect_set(uint32_t prop);   // the next answer for this property counts (outSetSeq); returns the count before it
 int  opd2515_battery_req_pdo_ro(void);
 int  opd2515_battery_get_soccp_last(uint32_t prop, int32_t *outVal, int32_t *outRes);
 void opd2515_battery_get_soccp_seqs(uint32_t *outGetSeq, uint32_t *outSetSeq,
@@ -38,11 +39,25 @@ void opd2515_battery_get_raw_status(int32_t *outBatStatus, int32_t *outRawUsbTyp
                                     uint32_t *outValidMask);
 int  opd2515_battery_get_pdo_cache(uint32_t outPdos[7], uint32_t *outCount,
                                    uint32_t *outVmax, uint32_t *outImax);
+void opd2515_fastchg_note_vbus(int online);   // every VBUS reading of the battery driver
 void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t ibusMa);
-uint32_t opd2515_battery_get_chg_limit_paused(void);
+enum { kOpdChargingAtLimit = 1u, kOpdChargingSuspended = 2u, kOpdChargingNoTemp = 4u,
+       kOpdChargingGiveBack = 8u };   // the charger is being brought back to 5 V, nothing may be agreed with it
+uint32_t opd2515_battery_charging_paused(void);
 int  opd2515_battery_get_soccp_temp(int32_t *outCentiC);
-void opd2515_battery_watch(uint32_t on);       // 1: every 500 ms what charging decides by, because a session may begin
+// So often have VBUS or the charger's type gone away. What is agreed with a charger names the count it began with ("when") and is refused
+// when that charger is gone.
+uint32_t opd2515_battery_supply(void);
+enum { kOpdWatchWall = 1u, kOpdWatchPd = 2u };   // a wall charger, one that speaks PD
+void opd2515_battery_watch(uint32_t on, uint32_t when);   // not 0: every 500 ms what charging decides by, because a session may begin
 void opd2515_battery_set_pumps(uint32_t on);   // told before the pumps start and after they have stopped
+// The switches and limits of ordinary charging (properties 5, 66, 70, 104) belong to the battery driver, which sends them until the firmware
+// has confirmed them (Opd2515ChargeGuard.h).
+void opd2515_battery_hold_input(uint32_t on);  // 1: direct charging, the charger's input stays off whoever wants it back
+int  opd2515_battery_input_is_off(void);       // confirmed
+void opd2515_battery_set_icl(int32_t ua, uint32_t when);   // agreed with a PD charger, -1 = none
+int  opd2515_battery_guard_line(char *out, uint32_t size);
+void opd2515_thermal_battery_off(int32_t batCentiC);   // the tablet goes off: the battery is too hot
 
 // Around a sleep of the whole tablet, in which nobody watches a session. 1 = off, the way the switch does it, and wait for its end
 // (0 = ended, -1 = not within 5 s); 0 = armed again as before.
