@@ -47,6 +47,7 @@ uint32_t opd2515_thermal_get_tsens_flat(int16_t out[49], uint32_t maxAgeMs);
 void     opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz, uint32_t *outPrimeMhz,
                                        uint8_t *outGovOn, uint8_t *outPressure,
                                        uint32_t *outDdrKbps);
+int      opd2515_buttons_screen_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *now);
 uint32_t opd2515_thermal_get_profile(void);
 int      opd2515_thermal_set_profile(uint32_t p);
 uint32_t opd2515_power_mode_get(void);
@@ -149,6 +150,7 @@ static struct sysctl_oid       gOidHallEnable = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidPowerMode = {};
+static struct sysctl_oid       gOidScreenWait = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidWifiFault = {};
@@ -652,6 +654,19 @@ static int sysctlSubsystems(struct sysctl_oid *, void *, int, struct sysctl_req 
     return err;
 }
 
+// Read: the screen's state (bit 0 off, above it a count of changes). Written {state seen last, milliseconds}, it first waits for another one,
+// so a daemon learns of the power key without polling.
+static int sysctlScreenWait(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    uint32_t ask[2] = {~0u, 1u}, now = 0u;
+    if (req->newptr != USER_ADDR_NULL) {
+        if (req->newlen != sizeof(ask)) return EINVAL;
+        const int err = SYSCTL_IN(req, ask, sizeof(ask));
+        if (err != 0) return err;
+    }
+    const int err = opd2515_buttons_screen_wait(ask[0], ask[1], &now);
+    return err != 0 ? err : SYSCTL_OUT(req, &now, sizeof(now));
+}
+
 static int sysctlThermalProfile(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_thermal_get_profile());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1077,6 +1092,7 @@ static void registerSysctls() {
     regChild(&gOidChargeLimit, "charge_limit", kRwInt,    sysctlChargeLimit, "I", "Battery charge limit (0=off, 60..95)");
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
+    regChild(&gOidScreenWait,  "screen_wait",  kRwIntRoot, sysctlScreenWait, "I", "Screen state, bit 0 = off; written {state seen, ms}: wait for another one");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidPowerMode,   "power_mode",   kRwIntRoot, sysctlPowerMode,   "I", "Processor: 0 = as the stock system, 1 = saver, 2 = free (protections only), 3 = not chosen");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");

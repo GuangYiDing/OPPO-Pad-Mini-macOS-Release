@@ -94,6 +94,15 @@ enum PwrMode : uint32_t {
 volatile uint32_t gScreenOff = 0;
 volatile uint64_t gScreenOffSinceAbs = 0ULL;
 IOLock *gScreenLock = nullptr;
+IOLock *gScreenEventLock = nullptr;   // only for whoever waits for the screen to change
+volatile uint32_t gScreenSeq = 0;
+void screenChanged() {
+    if (!gScreenEventLock) return;
+    IOLockLock(gScreenEventLock);
+    gScreenSeq = gScreenSeq + 1u;
+    IOLockWakeup(gScreenEventLock, const_cast<uint32_t *>(&gScreenSeq), false);
+    IOLockUnlock(gScreenEventLock);
+}
 volatile uint32_t gSavedKeepalive = 45u;
 
 // Low two bits are the mode. Off -> on invalidates old work, including
@@ -350,6 +359,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         opd2515_flash_set_screen_off(1);   // Force rear torch OFF on display sleep
         opd2515_camera_set_screen_off(1);  // Power down camera rails on display sleep
         opd2515_dp_set_screen_off(1);      // Pause external DP stream & audio cleanly on sleep
+        screenChanged();
         if (gBtn.logEdges) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN OFF (%s + panel sleep requested + touch/IMU paused)\r\n",
                                  src, skipLock ? "lock confirmed" : usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
@@ -366,6 +376,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         opd2515_flash_set_screen_off(0);   // Re-allow rear torch when screen is on
         opd2515_dp_set_screen_off(0);      // Resume external DP display if still connected
         opd2515_kbd_send_wake();           // Full macOS display wake
+        screenChanged();
         if (gBtn.logEdges) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN ON (panelOk=%u + IMU resumed + full wake)\r\n", src, panelOk);
         }
@@ -907,6 +918,23 @@ extern "C" void opd2515_buttons_wake_by_power(void) {
     keyDown();
 }
 
+// *now and seen: bit 0 = off, above it a count of changes. Returns when that differs from seen, or after timeoutMs (0 = never).
+extern "C" int opd2515_buttons_screen_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *now) {
+    if (!gScreenEventLock) return ENXIO;
+    int err = 0;
+    AbsoluteTime deadline = 0;
+    if (timeoutMs != 0u) clock_interval_to_deadline(timeoutMs, NSEC_PER_MSEC, &deadline);
+    IOLockLock(gScreenEventLock);
+    while (((gScreenSeq & 0x7fffffffu) << 1 | (gScreenOff ? 1u : 0u)) == seen) {
+        void *event = const_cast<uint32_t *>(&gScreenSeq);
+        const int rc = timeoutMs != 0u ? IOLockSleepDeadline(gScreenEventLock, event, deadline, THREAD_ABORTSAFE) : IOLockSleep(gScreenEventLock, event, THREAD_ABORTSAFE);
+        if (rc == THREAD_TIMED_OUT) break;
+        if (rc != THREAD_AWAKENED) { err = EINTR; break; }
+    }
+    *now = (gScreenSeq & 0x7fffffffu) << 1 | (gScreenOff ? 1u : 0u);
+    IOLockUnlock(gScreenEventLock);
+    return err;
+}
 extern "C" int opd2515_buttons_is_screen_off(void) {
     return __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
@@ -944,6 +972,7 @@ extern "C" void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVo
 
 extern "C" void opd2515_buttons_init(void) {
     if (!gScreenLock) gScreenLock = IOLockAlloc();
+    if (!gScreenEventLock) gScreenEventLock = IOLockAlloc();
     __atomic_store_n(&gLastWakeAbs, mach_absolute_time(), __ATOMIC_RELEASE);
     sm8845_usbcon_register_cmd(opd2515BtnUsbconCmd);
     thread_t th = nullptr;
