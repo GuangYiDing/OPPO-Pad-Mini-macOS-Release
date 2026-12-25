@@ -18,6 +18,7 @@
 #include "Opd2515WifiRate.h"
 #include "Opd2515WifiTxPower.h"
 #include "Opd2515WifiAp.h"
+#include "Opd2515WifiEht.h"
 #include "Opd2515AwdlProto.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
@@ -462,6 +463,8 @@ struct WifiCtrlState {
     uint8_t  connBwMhz = 20u;
     bool     saeEnabled = true;
     bool     heEnabled = true;
+    opd2515_eht::EhtChip ehtChip = {};   // what the firmware reported at start-up
+    opd2515_eht::EhtApInfo ehtShow = {}; // `s6 wifi eht` only: too big for a kernel stack frame
     uint32_t txRelHist[16] = {};
     bool     peerCreated = false;
     bool     vdevStarted = false;
@@ -2586,6 +2589,52 @@ void wifiSarEvent(uint32_t evtId, const uint8_t *tlvs, uint32_t tlvLen) {
     if (p.result != 0u) sm8845_usbcon_printf("[wifi] WARNING: the firmware refused the limits for the body: %u, len=%u\r\n", p.result, tlvLen);
 }
 
+// `s6 wifi eht`: what the chip can do and what each access point in the scan cache offers. No names, no addresses.
+__attribute__((noinline))
+void wifiEhtPrintCaps(const char *band, const opd2515_eht::EhtCaps &c) {
+    sm8845_usbcon_printf("[wifi] eht chip %s: valid=%u mac=0x%04x phy=0x%08x/0x%08x/0x%02x mcs80=%02x%02x%02x mcs160=%02x%02x%02x mcs320=%02x%02x%02x\r\n",
+                         band, c.valid ? 1u : 0u, c.mac, c.phy[0], c.phy[1], c.phy[2],
+                         c.mcs80[0], c.mcs80[1], c.mcs80[2], c.mcs160[0], c.mcs160[1], c.mcs160[2],
+                         c.mcs320[0], c.mcs320[1], c.mcs320[2]);
+}
+
+__attribute__((noinline))
+void wifiEhtPrintOffers() {
+    opd2515_eht::EhtApInfo &a = gWifi.ehtShow;
+    uint32_t shown = 0u, total = 0u;
+    for (uint32_t i = 0u; ; ++i) {
+        uint32_t freq = 0u;
+        int rssi = 0;
+        if (gWifi.lock) IOLockLock(gWifi.lock);
+        const bool have = gWifi.aps && i < gWifi.numAps;
+        if (have) {
+            const Opd2515WifiBss &ap = gWifi.aps[i];
+            freq = ap.freqMhz;
+            rssi = ap.rssiDbm;
+            opd2515_eht::parseEhtAp(ap.ie, ap.ieLen, freq >= 4900u, &a);
+        }
+        if (gWifi.lock) IOLockUnlock(gWifi.lock);
+        if (!have) break;
+        ++total;
+        if (!a.caps.valid && !a.hasOp && !a.hasMl && a.badElements == 0u) continue;
+        ++shown;
+        sm8845_usbcon_printf("[wifi] eht ap%u %u MHz %d dBm: he=0x%02x vht=%u cap=%u mac=0x%04x phy=0x%08x/0x%08x/0x%02x mcs80=%02x%02x%02x mcs160=%02x%02x%02x ppe=%u bad=%u cut=%u\r\n",
+                             i, freq, rssi, a.heWidths, a.vhtWidthMhz, a.caps.valid ? 1u : 0u, a.caps.mac,
+                             a.caps.phy[0], a.caps.phy[1], a.caps.phy[2],
+                             a.caps.mcs80[0], a.caps.mcs80[1], a.caps.mcs80[2],
+                             a.caps.mcs160[0], a.caps.mcs160[1], a.caps.mcs160[2],
+                             a.caps.ppet.present ? 1u : 0u, a.badElements, a.truncated ? 1u : 0u);
+        sm8845_usbcon_printf("[wifi]   op=%u params=0x%02x width=%u ccfs=%u/%u punct=0x%04x basic=%02x%02x%02x%02x | multilink=%u link=%u links=%u\r\n",
+                             a.hasOp ? 1u : 0u, a.opParams, a.opWidthMhz, a.opCcfs0, a.opCcfs1, a.disabledSubch,
+                             a.basicMcs[0], a.basicMcs[1], a.basicMcs[2], a.basicMcs[3],
+                             a.hasMl ? 1u : 0u, a.mlLinkId, a.mlLinks);
+        sm8845_usbcon_printf("[wifi]   rsn=%u akms=0x%08x pairwise=0x%x group=%u mgmt=%u mfpc=%u mfpr=%u h2e=%u bcnprot=%u override=0x%x\r\n",
+                             a.hasRsn ? 1u : 0u, a.akms, a.pairwise, a.groupCipher, a.groupMgmtCipher,
+                             a.mfpc ? 1u : 0u, a.mfpr ? 1u : 0u, a.h2e ? 1u : 0u, a.beaconProtection ? 1u : 0u, a.rsnOverride);
+    }
+    sm8845_usbcon_printf("[wifi] eht: %u of %u cached networks offer Wi-Fi 7\r\n", shown, total);
+}
+
 void wmiProcessOneEvent(bool verboseEvents) {
     uint8_t ep = 0xffu;
     uint8_t *buf = gWifi.wmiEvtBuf;
@@ -2613,6 +2662,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
         sm8845_usbcon_printf(
             "[wifi] WMI SERVICE_READY_EXT2 (0x4022): len=%u tlv0=0x%08x w04=0x%08x w10=0x%08x w14=0x%08x w20=0x%08x\r\n",
             tlvLen, t0, w1, w4, w5, w8);
+        opd2515_eht::parseServiceReadyExt2(tlvs, tlvLen, &gWifi.ehtChip);
     } else if (evtId == kWmiEvtPdevTemp) {
         int32_t degC = (tlvLen >= 8u) ? static_cast<int32_t>(rdLe32(tlvs + 4u)) : 0;
         sm8845_usbcon_printf("[wifi] WMI PDEV_TEMP: %d C (raw=0x%08x len=%u)\r\n",
@@ -8201,6 +8251,13 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
     if (strcmp(subcmd, "rate") == 0 || strncmp(subcmd, "rate ", 5) == 0) {
         if (strcmp(subcmd, "rate 0") == 0 || strcmp(subcmd, "rate 1") == 0) gWifi.radio.on = subcmd[5] == '1';
         wifiPrintRate();
+        return true;
+    }
+    if (strcmp(subcmd, "eht") == 0) {
+        sm8845_usbcon_printf("[wifi] 802.11be: chip entries=%u bad=%u\r\n", gWifi.ehtChip.entries, gWifi.ehtChip.badTlvs);
+        wifiEhtPrintCaps("2.4GHz", gWifi.ehtChip.band2g);
+        wifiEhtPrintCaps("5GHz", gWifi.ehtChip.band5g);
+        wifiEhtPrintOffers();
         return true;
     }
     if (strcmp(subcmd, "regcc") == 0) {

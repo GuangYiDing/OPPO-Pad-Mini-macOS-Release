@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host tests of the Wi-Fi 7 (802.11be) station codecs in board/opd2515/package/Opd2515WifiEht.h.
+//
+// Expected values come from IEEE 802.11be-2024 (bit positions, element layouts, rate formula) and from the
+// layouts in Qualcomm's public firmware interface headers. Frames are written out by bit number here and never
+// built with the code under test. Hostile frames: every cut-off length, random bytes, exact-size heap buffers
+// so that AddressSanitizer sees each read past the end.
+
+#include "Opd2515WifiEht.h"
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <vector>
+
+using namespace opd2515_eht;
+using Bytes = std::vector<uint8_t>;
+
+static void put(Bytes &to, const Bytes &from) { to.insert(to.end(), from.begin(), from.end()); }
+
+static void setBits(uint8_t *field, unsigned first, unsigned count, uint32_t value) {
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned bit = first + i;
+        field[bit / 8] = uint8_t((field[bit / 8] & ~(1u << (bit % 8))) | (((value >> i) & 1u) << (bit % 8)));
+    }
+}
+
+static Bytes element(uint8_t id, const Bytes &body) {
+    assert(body.size() <= 255);
+    Bytes e{ id, uint8_t(body.size()) };
+    put(e, body);
+    return e;
+}
+
+static Bytes extElement(uint8_t ext, const Bytes &body) {
+    Bytes b{ ext };
+    put(b, body);
+    return element(255, b);
+}
+
+// Runs the parser on a heap copy of exactly the given size
+static EhtApInfo parse(const Bytes &ies, bool is5g = true) {
+    std::unique_ptr<uint8_t[]> copy(new uint8_t[ies.size()]);
+    if (!ies.empty()) std::memcpy(copy.get(), ies.data(), ies.size());
+    EhtApInfo info;
+    parseEhtAp(copy.get(), uint32_t(ies.size()), is5g, &info);
+    return info;
+}
+
+// HE Capabilities: 6 bytes MAC, 11 bytes PHY, stream maps. widthBits = B1 40 MHz in 2.4 GHz, B2 40/80, B3 160 in 5 GHz.
+static Bytes heCap(uint8_t widthBits) {
+    Bytes b(6 + 11 + 4, 0);
+    b[6] = widthBits;
+    if (widthBits & 0x08) b.insert(b.end(), 4, 0xfa);
+    return extElement(35, b);
+}
+
+// PPE thresholds of 2 streams for the 242-, 484- and 996-tone sizes (mask 0b00111): 9 + 2*3*6 = 45 bits = 6 bytes
+static const uint8_t kPpetValues[2][3] = { { 0x38, 0x31, 0x2a }, { 0x07, 0x15, 0x3f } };
+static Bytes ppeThresholds() {
+    Bytes b(6, 0);
+    setBits(b.data(), 0, 4, 1);      // NSS - 1
+    setBits(b.data(), 4, 5, 0x07);   // sizes
+    unsigned bit = 9;
+    for (auto &stream : kPpetValues) for (uint8_t v : stream) { setBits(b.data(), bit, 6, v); bit += 6; }
+    return b;
+}
+
+struct CapSpec {
+    bool sets160 = true, set320 = false, ppe = false;
+};
+
+// EHT Capabilities of a 2-stream router: beamformer, 4096-QAM, MCS 15 up to 160 MHz
+static Bytes ehtCapBody(const CapSpec &s) {
+    Bytes b(11, 0);
+    uint8_t *mac = b.data(), *phy = b.data() + 2;
+    setBits(mac, 1, 1, 1);          // EHT OM control
+    setBits(mac, 6, 2, 2);          // longest MPDU 11454 (2.4 GHz)
+    setBits(mac, 8, 1, 1);          // A-MPDU length exponent extension
+    setBits(phy, 1, 1, s.set320);
+    setBits(phy, 5, 1, 1);          // SU beamformer
+    setBits(phy, 7, 3, 3);          // beamformee streams <= 80 MHz
+    setBits(phy, 16, 3, 1);         // sounding dimensions <= 80 MHz
+    setBits(phy, 43, 1, s.ppe);
+    setBits(phy, 44, 2, 2);         // nominal padding 16 us
+    setBits(phy, 51, 3, 7);         // MCS 15
+    setBits(phy, 60, 2, 3);         // MU beamformer 80, 160
+    setBits(phy, 65, 1, 1);         // B65: 4096-QAM in wider bandwidth
+    put(b, { 0x22, 0x22, 0x22 });
+    if (s.sets160) put(b, { 0x22, 0x22, 0x12 });
+    if (s.set320) put(b, { 0x44, 0x34, 0x24 });
+    if (s.ppe) put(b, ppeThresholds());
+    return b;
+}
+
+// EHT Operation: parameters, basic streams, width code, two centre channels, punctured channels
+static Bytes ehtOpBody(uint8_t widthCode, uint8_t ccfs0, uint8_t ccfs1, bool punctured = false, uint16_t map = 0) {
+    Bytes b{ uint8_t(punctured ? 0x03 : 0x01), 0x11, 0x00, 0x00, 0x00, widthCode, ccfs0, ccfs1 };
+    if (punctured) put(b, { uint8_t(map), uint8_t(map >> 8) });
+    return b;
+}
+
+// Basic Multi-Link element with every optional common field and two per-station profiles
+static Bytes multiLinkBody() {
+    Bytes b{ 0xf0, 0x01 };                              // type 0; link id, change count, sync delay, EML, MLD capabilities
+    put(b, { 15, 0x02, 0, 0, 0, 0, 1,                   // length, MLD address (locally administered dummy)
+             0x01, 0x05, 0x11, 0x22, 0x33, 0x44, 0x62, 0x00 });
+    put(b, { 0, 3, 0x02, 0x00, 0xaa });
+    put(b, { 0, 2, 0x03, 0x00 });
+    put(b, { 221, 1, 0x55 });
+    return b;
+}
+
+static Bytes rsnBody(uint8_t group, const Bytes &pairwise, const Bytes &akms, uint16_t caps, int groupMgmt = -1) {
+    Bytes b{ 1, 0, 0x00, 0x0f, 0xac, group, uint8_t(pairwise.size()), 0 };
+    for (uint8_t c : pairwise) put(b, { 0x00, 0x0f, 0xac, c });
+    put(b, { uint8_t(akms.size()), 0 });
+    for (uint8_t a : akms) put(b, { 0x00, 0x0f, 0xac, a });
+    put(b, { uint8_t(caps), uint8_t(caps >> 8) });
+    if (groupMgmt >= 0) put(b, { 0, 0, 0x00, 0x0f, 0xac, uint8_t(groupMgmt) });
+    return b;
+}
+
+static Bytes vhtOp(uint8_t width, uint8_t seg0, uint8_t seg1) { return element(192, { width, seg0, seg1, 0, 0 }); }
+
+// A dual-band Wi-Fi 7 router on channel 44, 160 MHz (centres: 80 MHz = 42, 160 MHz = 50), WPA2-PSK
+static Bytes router160(const CapSpec &s = {}) {
+    Bytes b = element(0, { 't', 'e', 's', 't' });
+    put(b, element(48, rsnBody(4, { 4 }, { 2 }, 0x0000)));
+    put(b, vhtOp(1, 42, 50));
+    put(b, heCap(0x0c));
+    put(b, extElement(107, multiLinkBody()));
+    put(b, extElement(108, ehtCapBody(s)));
+    put(b, extElement(106, ehtOpBody(3, 42, 50)));
+    return b;
+}
+
+static void testRouterOffer() {
+    CapSpec s;
+    s.ppe = true;
+    const EhtApInfo a = parse(router160(s));
+    assert(!a.truncated && a.badElements == 0 && a.hasHe && a.heWidths == 0x0c && a.vhtWidthMhz == 160);
+    assert(a.caps.valid && a.caps.mac == (0x0002 | 0x0080 | 0x0100));
+    // B5, B7..B9 = 3, B16; B43..B45, B51..B53, B60, B61; B65
+    assert(a.caps.phy[0] == ((1u << 5) | (3u << 7) | (1u << 16)));
+    assert(a.caps.phy[1] == ((1u << 11) | (2u << 12) | (7u << 19) | (3u << 28)));
+    assert(a.caps.phy[2] == 0x02u);
+    assert(a.caps.nMcs20 == 0 && a.caps.has80 && a.caps.has160 && !a.caps.has320);
+    assert(a.caps.mcs80[2] == 0x22 && a.caps.mcs160[0] == 0x22 && a.caps.mcs160[2] == 0x12);
+    assert(a.caps.ppet.present && a.caps.ppet.nssM1 == 1 && a.caps.ppet.ruMask == 7);
+    for (int n = 0; n < 2; ++n)
+        assert(a.caps.ppet.ppet[n] == (kPpetValues[n][0] | uint32_t(kPpetValues[n][1]) << 6 | uint32_t(kPpetValues[n][2]) << 12));
+    assert(a.hasOp && a.opWidthMhz == 160 && a.opCcfs0 == 42 && a.opCcfs1 == 50 && a.disabledSubch == 0);
+    assert(a.basicMcs[0] == 0x11 && a.basicMcs[1] == 0);
+    assert(a.hasMl && a.mlLinkId == 1 && a.mlLinks == 3 && a.mlProfiles == 2);
+    assert(a.hasRsn && a.groupCipher == 4 && a.pairwise == 0x10 && a.akms == 0x04 && !a.mfpc && !a.mfpr);
+    assert(!a.h2e && !a.beaconProtection && a.rsnOverride == 0);
+}
+
+// The number of stream-map bytes follows the HE width bits of the band and the 320 MHz bit
+static void testCapabilityLengths() {
+    EhtCaps c;
+    const Bytes fixed(11, 0);
+    auto fits = [&](size_t maps, uint8_t widths, bool ap, bool mhz320 = false) {
+        Bytes b = fixed;
+        if (mhz320) setBits(b.data() + 2, 1, 1, 1);
+        b.insert(b.end(), maps, 0x22);
+        std::unique_ptr<uint8_t[]> copy(new uint8_t[b.size()]);
+        std::memcpy(copy.get(), b.data(), b.size());
+        return parseEhtCaps(copy.get(), uint32_t(b.size()), widths, ap, &c);
+    };
+    assert(!fits(2, 0x00, true) && fits(3, 0x00, true) && c.has80 && !c.has160);
+    assert(!fits(3, 0x00, false) && fits(4, 0x00, false) && c.nMcs20 == 4 && !c.has80);
+    assert(!fits(2, 0x02, true) && fits(3, 0x02, true));
+    assert(!fits(2, 0x04, true) && fits(3, 0x04, true));
+    assert(!fits(5, 0x0c, true) && fits(6, 0x0c, true) && c.has160);
+    assert(!fits(8, 0x0c, true, true) && fits(9, 0x0c, true, true) && c.has320);
+    // On 2.4 GHz the 5 GHz width bits are reserved and must not ask for more maps
+    Bytes b = heCap(0x0e);
+    CapSpec s;
+    s.sets160 = false;
+    put(b, extElement(108, ehtCapBody(s)));
+    EhtApInfo a = parse(b, false);
+    assert(a.caps.valid && a.heWidths == 0x02 && a.caps.has80 && !a.caps.has160 && a.badElements == 0);
+    a = parse(b, true);
+    assert(!a.caps.valid && a.badElements == 1);
+}
+
+static void testOrderAndDuplicates() {
+    // The capabilities may stand before the HE element
+    Bytes b = extElement(108, ehtCapBody({}));
+    put(b, heCap(0x0c));
+    assert(parse(b).caps.has160);
+    // The first of two operation elements counts
+    b = extElement(106, ehtOpBody(2, 42, 0));
+    put(b, extElement(106, ehtOpBody(3, 42, 50)));
+    assert(parse(b).opWidthMhz == 80);
+}
+
+static void testOperation() {
+    const uint16_t widths[5] = { 20, 40, 80, 160, 320 };
+    for (uint8_t i = 0; i < 5; ++i) assert(parse(extElement(106, ehtOpBody(i, 1, 2))).opWidthMhz == widths[i]);
+    for (uint8_t i = 5; i < 8; ++i) {
+        const EhtApInfo a = parse(extElement(106, ehtOpBody(i, 1, 2)));
+        assert(!a.hasOp && a.badElements == 1);
+    }
+    const EhtApInfo p = parse(extElement(106, ehtOpBody(3, 42, 50, true, 0x000c)));
+    assert(p.hasOp && p.disabledSubch == 0x000c);
+    // Without operation information there is no width; the puncturing bit then means nothing
+    const EhtApInfo n = parse(extElement(106, { 0x42, 0x11, 0, 0, 0 }));
+    assert(n.hasOp && n.opWidthMhz == 0 && n.disabledSubch == 0 && n.opParams == 0x42);
+    assert(parse(extElement(106, { 0x01, 0x11, 0, 0, 0, 3, 42 })).badElements == 1);
+    assert(parse(extElement(106, { 0x03, 0x11, 0, 0, 0, 3, 42, 50, 1 })).badElements == 1);
+}
+
+static void testMultiLink() {
+    // Smallest common part: length 7, only the address
+    EhtApInfo a = parse(extElement(107, { 0, 0, 7, 2, 0, 0, 0, 0, 1 }));
+    assert(a.hasMl && a.mlLinkId == 0xff && a.mlLinks == 0 && a.mlProfiles == 0);
+    // A common part shorter than the fields it announces, or longer than the element
+    a = parse(extElement(107, { 0x10, 0, 7, 2, 0, 0, 0, 0, 1, 1 }));
+    assert(!a.hasMl && a.badElements == 1);
+    a = parse(extElement(107, { 0, 0, 9, 2, 0, 0, 0, 0, 1 }));
+    assert(!a.hasMl && a.badElements == 1);
+    a = parse(extElement(107, { 0, 0, 0, 2, 0, 0, 0, 0, 1 }));
+    assert(!a.hasMl && a.badElements == 1);
+    // Probe-request and reconfiguration types are no offer and no error
+    a = parse(extElement(107, { 1, 0 }));
+    assert(!a.hasMl && a.badElements == 0);
+}
+
+static void testSecurityElements() {
+    Bytes b = element(48, rsnBody(4, { 4, 9 }, { 2, 8, 24 }, 0x0080, 12));
+    put(b, element(244, { 0x20 }));
+    Bytes ext(11, 0);
+    setBits(ext.data(), 84, 1, 1);
+    put(b, element(127, ext));
+    EhtApInfo a = parse(b);
+    assert(a.pairwise == ((1u << 4) | (1u << 9)) && a.akms == ((1u << 2) | (1u << 8) | (1u << 24)));
+    assert(a.mfpc && !a.mfpr && a.groupMgmtCipher == 12 && a.h2e && a.beaconProtection);
+    a = parse(element(48, rsnBody(4, { 4 }, { 8 }, 0x00c0)));
+    assert(a.mfpc && a.mfpr && a.groupMgmtCipher == 0);
+    // Extended capabilities that end before bit 84
+    assert(!parse(element(127, Bytes(10, 0xff))).beaconProtection);
+    // WPA3 compatibility mode: the stronger security stands in vendor elements
+    b = element(221, { 0x50, 0x6f, 0x9a, 0x29, 1, 0 });
+    assert(parse(b).rsnOverride == kRsnoWifi6);
+    put(b, element(221, { 0x50, 0x6f, 0x9a, 0x2a, 1, 0 }));
+    put(b, element(221, { 0x50, 0x6f, 0x9a, 0x2b, 0x20 }));
+    assert(parse(b).rsnOverride == (kRsnoWifi6 | kRsnoWifi7 | kRsnoRsnxe));
+    assert(parse(element(221, { 0x00, 0x50, 0xf2, 0x29 })).rsnOverride == 0);
+    // Suite counts far beyond the element; suites of another vendor
+    a = parse(element(48, { 1, 0, 0, 0x0f, 0xac, 4, 0xff, 0xff, 0, 0x0f, 0xac, 4 }));
+    assert(a.hasRsn && a.pairwise == 0 && a.akms == 0);
+    a = parse(element(48, { 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0x50, 0x6f, 0x9a, 2 }));
+    assert(a.pairwise == 0x10 && a.akms == 0);
+    a = parse(element(48, { 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 0xff }));
+    assert(a.pairwise == 0);
+    // PMKID count that would run past the end
+    a = parse(element(48, { 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0, 0xff, 0xff, 1, 2, 3, 4 }));
+    assert(a.akms == 4 && a.groupMgmtCipher == 0);
+}
+
+static void testVhtWidth() {
+    assert(parse(vhtOp(0, 0, 0)).vhtWidthMhz == 20);
+    assert(parse(vhtOp(1, 42, 0)).vhtWidthMhz == 80);
+    assert(parse(vhtOp(1, 42, 50)).vhtWidthMhz == 160 && parse(vhtOp(1, 58, 50)).vhtWidthMhz == 160);
+    assert(parse(vhtOp(1, 42, 155)).vhtWidthMhz == 80); // 80+80 MHz: one half only
+    assert(parse(vhtOp(2, 50, 0)).vhtWidthMhz == 160);
+}
+
+static void testHostileFrames() {
+    CapSpec full;
+    full.set320 = full.ppe = true;
+    Bytes good = router160(full);
+    // Cut the frame at every byte
+    for (size_t n = 0; n <= good.size(); ++n) {
+        const EhtApInfo a = parse(Bytes(good.begin(), good.begin() + long(n)));
+        assert(a.badElements == 0);
+        if (n < good.size()) assert(!a.hasOp);
+    }
+    // Shorten the body of each EHT element with a matching length field: reported or parsed, never read past the end
+    const std::pair<uint8_t, Bytes> bodies[] = { { 108, ehtCapBody(full) }, { 106, ehtOpBody(3, 42, 50, true, 1) }, { 107, multiLinkBody() } };
+    for (const auto &e : bodies) {
+        for (size_t n = 0; n < e.second.size(); ++n) {
+            Bytes b = heCap(0x0c);
+            put(b, extElement(e.first, Bytes(e.second.begin(), e.second.begin() + long(n))));
+            const EhtApInfo a = parse(b);
+            if (e.first != 107) assert(a.badElements == 1 && !a.caps.valid && !a.hasOp);
+            else assert(a.hasMl == (n >= 17));
+        }
+    }
+    // Random damage and random noise, fixed seed
+    std::mt19937 rng(20261225u);
+    for (int i = 0; i < 40000; ++i) {
+        Bytes b = good;
+        for (unsigned k = 1 + rng() % 6; k; --k) b[rng() % b.size()] = uint8_t(rng());
+        b.resize(rng() % (b.size() + 1));
+        (void)parse(b, rng() & 1);
+        Bytes noise(rng() % 300);
+        for (uint8_t &v : noise) v = uint8_t(rng());
+        (void)parse(noise, rng() & 1);
+    }
+    EhtApInfo none;
+    parseEhtAp(nullptr, 100, true, &none);
+    assert(!none.hasHe && none.mlLinkId == 0xff);
+}
+
+// ---- WMI_SERVICE_READY_EXT2: offsets of WMI_MAC_PHY_CAPABILITIES_EXT in wmi_unified.h ----
+static void put32(Bytes &b, uint32_t v) { put(b, { uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24) }); }
+static void set32(Bytes &b, size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) b[at + size_t(i)] = uint8_t(v >> (8 * i)); }
+
+static Bytes macPhyExt(bool on2g, bool on5g) {
+    Bytes e(0xbc, 0);
+    set32(e, 0, (0x036fu << 16) | 0xb8u);
+    if (on2g) {
+        set32(e, 0x14, 0x0080);
+        set32(e, 0x2c, 0x40); set32(e, 0x30, 0x1000); set32(e, 0x34, 0x3);
+        set32(e, 0x98, 0x22222222); set32(e, 0x9c, 0x00222222);
+    }
+    if (on5g) {
+        set32(e, 0x1c, 0x0100);
+        set32(e, 0x38, 0x6c0); set32(e, 0x3c, 0x00382000); set32(e, 0x40, 0x3);
+        set32(e, 0xa0, 0x22222222); set32(e, 0xa4, 0x00222222); set32(e, 0xa8, 0x00122222); set32(e, 0xac, 0);
+    }
+    return e;
+}
+
+static Bytes ext2Event(const std::vector<Bytes> &entries) {
+    Bytes b;
+    put32(b, (0x0334u << 16) | 8u); put32(b, 1); put32(b, 2);
+    put32(b, (0x0012u << 16) | 0u);
+    Bytes other;
+    put32(other, (0x02ddu << 16) | 4u); put32(other, 0xffffffff);
+    put32(b, (0x0012u << 16) | uint32_t(other.size())); put(b, other);
+    Bytes all;
+    for (const Bytes &e : entries) put(all, e);
+    put32(b, (0x0012u << 16) | uint32_t(all.size())); put(b, all);
+    put32(b, (0x0012u << 16) | 0u);
+    return b;
+}
+
+static EhtChip chip(const Bytes &ev) {
+    std::unique_ptr<uint8_t[]> copy(new uint8_t[ev.size()]);
+    if (!ev.empty()) std::memcpy(copy.get(), ev.data(), ev.size());
+    EhtChip c;
+    parseServiceReadyExt2(copy.get(), uint32_t(ev.size()), &c);
+    return c;
+}
+
+static void testChipCaps() {
+    const Bytes ev = ext2Event({ macPhyExt(true, false), macPhyExt(false, true), macPhyExt(false, true) });
+    const EhtChip c = chip(ev);
+    assert(c.entries == 3 && c.badTlvs == 0 && c.band2g.valid && c.band5g.valid);
+    assert(c.band2g.mac == 0x80 && c.band2g.phy[0] == 0x40 && c.band2g.phy[1] == 0x1000 && c.band2g.phy[2] == 3);
+    assert(c.band2g.has80 && !c.band2g.has160 && c.band2g.mcs20[3] == 0x22 && c.band2g.mcs80[2] == 0x22);
+    assert(c.band5g.mac == 0x100 && c.band5g.phy[0] == 0x6c0 && c.band5g.phy[1] == 0x00382000);
+    assert(c.band5g.has160 && !c.band5g.has320 && c.band5g.mcs160[0] == 0x22 && c.band5g.mcs160[2] == 0x12);
+    // No EHT bits at all: nothing to offer
+    const EhtChip none = chip(ext2Event({ macPhyExt(false, false) }));
+    assert(none.entries == 1 && !none.band2g.valid && !none.band5g.valid);
+    // Cut off at every byte, and an entry too short for its stream maps
+    for (size_t n = 0; n < ev.size(); ++n) (void)chip(Bytes(ev.begin(), ev.begin() + long(n)));
+    Bytes shortEntry(0x40, 0xff);
+    set32(shortEntry, 0, (0x036fu << 16) | 0x3cu);
+    const EhtChip s = chip(ext2Event({ shortEntry }));
+    assert(s.entries == 0 && s.badTlvs == 1 && !s.band5g.valid);
+    std::mt19937 rng(7u);
+    for (int i = 0; i < 20000; ++i) {
+        Bytes b = ev;
+        for (unsigned k = 1 + rng() % 4; k; --k) b[rng() % b.size()] = uint8_t(rng());
+        b.resize(rng() % (b.size() + 1));
+        (void)chip(b);
+    }
+}
+
+int main() {
+    testRouterOffer();
+    testCapabilityLengths();
+    testOrderAndDuplicates();
+    testOperation();
+    testMultiLink();
+    testSecurityElements();
+    testVhtWidth();
+    testHostileFrames();
+    testChipCaps();
+    std::printf("PASS: Wi-Fi 7 station codecs\n");
+    return 0;
+}
