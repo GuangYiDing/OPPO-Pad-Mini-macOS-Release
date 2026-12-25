@@ -136,6 +136,12 @@ class UfsDriverSimTests(unittest.TestCase):
         for scenario in ("plain", "errors", "resets"):
             self.run_sim(scenario, "opd_ufs_no_early_poll=0", "opd_ufs_spin_us=0")
 
+    def test_one_read_has_several_commands_on_their_way(self) -> None:
+        self.run_sim("parallel")
+        for depth in ("1", "8"):
+            self.run_sim("errors", f"opd_ufs_read_pipe={depth}")
+        self.run_sim("resets", "ufs-qd=4")
+
 
 if __name__ == "__main__":
     unittest.main()

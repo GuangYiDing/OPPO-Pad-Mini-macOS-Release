@@ -54,3 +54,4 @@
 0072-opd2515-ufs-link-snapshot.patch
 0073-opd2515-ufs-host-reset.patch
 0074-opd2515-ufs-wait-without-lock.patch
+0075-opd2515-ufs-parallel-reads.patch
