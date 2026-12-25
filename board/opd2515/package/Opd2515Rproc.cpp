@@ -345,6 +345,7 @@ int      gWpssSocWakeEntry      = -1;
 int      gWpssEpPsEntry         = -1;
 uint16_t gWpssSocWakeSeq        = 0u;
 uint16_t gWpssEpPsSeq           = 0u;
+uint16_t gWpssWlanSeq           = 0u;
 uint32_t gWpssInWlanLast        = 0u;
 uint32_t gWpssInSocWakeLast     = 0u;
 volatile uint32_t gWpssSocWakeAckSeq = 0u;
@@ -2939,6 +2940,7 @@ void runWpssStop() {
     gWpssEpPsEntry = -1;
     gWpssSocWakeSeq = 0u;
     gWpssEpPsSeq = 0u;
+    gWpssWlanSeq = 0u;
     gWpssInWlanLast = 0u;
     gWpssInSocWakeLast = 0u;
     bzero(&e.glink, sizeof(e.glink));
@@ -3012,7 +3014,14 @@ void runWpssSocWakeCmd() {
     int32_t rc = -19;
     EdgeState &e = gEdges[OPD_EDGE_WPSS];
     const uint32_t wake = __atomic_load_n(&gWpssSocWakeArg, __ATOMIC_ACQUIRE);
-    if (e.p2p.out && gWpssSocWakeEntry >= 0) {
+    if (wake >= 2u) {   // icnss_pm_suspend / icnss_exit_power_save: the 'wlan' entry, 1 = power save enter, 2 = exit; nothing is acknowledged
+        if (e.p2p.out && gWpssWlanEntry >= 0) {
+            const uint32_t word = (static_cast<uint32_t>(gWpssWlanSeq++) << 16) | (wake == 2u ? 1u : 2u);
+            if (qcom_smp2p_update(&e.p2p, gWpssWlanEntry, 0xffffffffu, word)) kickEdgeSmp2p(e);
+            sm8845_usbcon_printf("[rproc] WPSS SMP2P 'wlan' -> 0x%08x (POWER_SAVE_%s)\r\n", word, wake == 2u ? "ENTER" : "EXIT");
+            rc = 0;
+        }
+    } else if (e.p2p.out && gWpssSocWakeEntry >= 0) {
         // Exact stock icnss2.ko icnss_send_smp2p (0x5d84..0x5e40):
         //   val = 4 (SOC WAKE REQUEST), val = 5 (SOC WAKE RELEASE)
         //   word = ((seq++) << 16) | val, mask = 0xffffffff, wait up to 500ms for inbound 'wlan_soc_wake' change!
@@ -4495,10 +4504,10 @@ extern "C" int opd2515_wpss_is_fatal(void) {
     return (__atomic_load_n(&gEdges[OPD_EDGE_WPSS].slaveBits, __ATOMIC_ACQUIRE) & kSmp2pFatal) ? 1 : 0;
 }
 
-extern "C" int opd2515_wpss_smp2p_soc_wake(int wake) {
+static int wpssSmp2pRequest(uint32_t what) {
     if (gCmdApiLock) IOLockLock(gCmdApiLock);
     uint32_t seq0 = __atomic_load_n(&gWpssSocWakeDoneSeq, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&gWpssSocWakeArg, wake ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWpssSocWakeArg, what, __ATOMIC_RELEASE);
     int rc = -60;
     if (enqueueCmd(kCmdWpssSocWake)) {
         wakeWorker(kEvCmd);
@@ -4515,6 +4524,9 @@ extern "C" int opd2515_wpss_smp2p_soc_wake(int wake) {
     if (gCmdApiLock) IOLockUnlock(gCmdApiLock);
     return rc;
 }
+
+extern "C" int opd2515_wpss_smp2p_soc_wake(int wake) { return wpssSmp2pRequest(wake ? 1u : 0u); }
+extern "C" int opd2515_wpss_smp2p_power_save(int enter) { return wpssSmp2pRequest(enter ? 2u : 3u); }
 
 extern "C" void opd2515_wpss_smp2p_dump(void) {
     const EdgeState &e = gEdges[OPD_EDGE_WPSS];
