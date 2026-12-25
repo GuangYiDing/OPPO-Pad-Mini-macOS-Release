@@ -42,6 +42,10 @@ void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t
 uint32_t opd2515_battery_get_chg_limit_paused(void);
 int  opd2515_battery_get_soccp_temp(int32_t *outCentiC);
 
+// Around a sleep of the whole tablet, in which nobody watches a session. 1 = off, the way the switch does it, and wait for its end
+// (0 = ended, -1 = not within 5 s); 0 = armed again as before.
+int  opd2515_fastchg_sleep(int on);
+
 #ifdef __cplusplus
 }
 #endif

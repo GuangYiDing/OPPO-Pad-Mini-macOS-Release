@@ -2125,6 +2125,23 @@ extern "C" void opd2515_fastchg_init(void) {
     }
 }
 
+extern "C" int opd2515_fastchg_sleep(int on) {
+    static uint32_t was = 0u;   // the thread that puts the tablet to sleep is the only caller
+    const auto running = [] { return __atomic_load_n(&gFc.workerRunning, __ATOMIC_ACQUIRE) != 0u; };
+    if (on != 0) {
+        const uint32_t level = __atomic_exchange_n(&gFc.armedLevel, 0u, __ATOMIC_ACQ_REL);
+        if (level != 0u) was = level;
+        for (unsigned i = 0u; i < 250u && running(); ++i) IOSleep(20);
+        return running() ? -1 : 0;
+    }
+    const uint32_t back = was;
+    was = 0u;
+    if (back == 0u || __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE) != 0u) return 0;
+    for (unsigned i = 0u; i < 50u && running(); ++i) IOSleep(20);   // one that had not ended before the sleep ends now
+    setArmedLevel(back);
+    return 0;
+}
+
 extern "C" void opd2515_fastchg_emergency_restore(void) {
     // Panic/reset-safe (lockless): stop worker, disable both CPs FIRST, then drop PD->5V,
     // restore WAS4783 to USB, clear cpWorkStart, and resume main buck.
