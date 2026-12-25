@@ -49,3 +49,4 @@
 0051-opd2515-usbcon-frames-stopped.patch
 0052-opd2515-sleep-late-clients.patch
 0060-opd2515-busy-threads-to-prime.patch
+0070-opd2515-ufs-send-and-wait-apart.patch
