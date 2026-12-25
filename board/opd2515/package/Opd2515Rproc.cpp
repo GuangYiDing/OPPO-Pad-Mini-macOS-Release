@@ -48,6 +48,7 @@ extern "C" {
 #include "Opd2515Usb.h"
 #include "Opd2515Dp.h"
 #include "Opd2515Lpm.h"
+#include "Opd2515Sleep.h"
 #include "Opd2515WifiDiagProto.h"
 
 int opd2515_fw_open(const char *path, void **handle, uint64_t *size);
@@ -748,10 +749,10 @@ int voteWpssRails(uint32_t cxIdx, uint32_t mxIdx) {
 
 // ---- SCM PAS calls ----
 struct ScmResult { int64_t x0; uint64_t x1; };
-ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
+ScmResult callScmSvc(uint32_t service, uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
     ScmResult res = { -1, 0 };
     for (unsigned busy = 0; busy < 20; ++busy) {
-        uint64_t fn = qcom_scm_fn(QCOM_SCM_SVC_PIL, command);
+        uint64_t fn = qcom_scm_fn(service, command);
         uint64_t session = 0;
         unsigned resumes = 0;
         for (;;) {
@@ -776,6 +777,9 @@ ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, ui
         IOSleep(30);
     }
     return res;
+}
+ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
+    return callScmSvc(QCOM_SCM_SVC_PIL, command, arginfo, a, b, c);
 }
 
 void cleanToPoc(const void *start, size_t length) {
@@ -4372,6 +4376,13 @@ extern "C" int opd2515_audio_sleep(int sleeping) {
     return -60;
 }
 
+// A secure call with up to two plain numbers. Thread context.
+extern "C" int64_t opd2515_scm_plain(uint32_t service, uint32_t command, uint32_t count, uint64_t a, uint64_t b, uint64_t *answer) {
+    const ScmResult r = callScmSvc(service, command, qcom_scm_args(count, QCOM_SCM_VAL, QCOM_SCM_VAL, 0), a, b, 0);
+    *answer = r.x1;
+    return r.x0;
+}
+
 extern "C" uint32_t opd2515_wpss_generation(void) {
     return gWpssTickets.generation();
 }
@@ -4712,6 +4723,7 @@ extern "C" void opd2515_rproc_init(void) {
     opd2515_usb_init();
     opd2515_dp_init();
     opd2515_lpm_init();
+    opd2515_sleep_init();
     opd2515_boot_guard_init();
     thread_t th = nullptr;
     if (kernel_thread_start(rprocThread, nullptr, &th) == KERN_SUCCESS) {

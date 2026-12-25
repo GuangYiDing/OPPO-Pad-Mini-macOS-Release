@@ -88,6 +88,8 @@ IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 IRIS_MEDIA_HOST_TEST_CPP = ROOT / "tests/iris_media_host_test.cpp"
 BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
 BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
+SLEEP_PLAN_HOST_TEST_CPP = ROOT / "tests/sleep_plan_host_test.cpp"
+SLEEP_GUARD_HOST_TEST_CPP = ROOT / "tests/sleep_guard_host_test.cpp"
 DISP_GATE_HOST_TEST_CPP = ROOT / "tests/disp_gate_host_test.cpp"
 SOUND_REST_HOST_TEST_CPP = ROOT / "tests/sound_rest_host_test.cpp"
 UFS_PARK_HOST_TEST_CPP = ROOT / "tests/ufs_park_host_test.cpp"
@@ -719,6 +721,8 @@ def gate_c_host_unit_test(
         ("unlock_host_test", UNLOCK_HOST_TEST_CPP),
         ("buttons_host_test", BUTTONS_HOST_TEST_CPP),
         ("battery_host_test", BATTERY_HOST_TEST_CPP),
+        ("sleep_plan_host_test", SLEEP_PLAN_HOST_TEST_CPP),
+        ("sleep_guard_host_test", SLEEP_GUARD_HOST_TEST_CPP),
         ("disp_gate_host_test", DISP_GATE_HOST_TEST_CPP),
         ("sound_rest_host_test", SOUND_REST_HOST_TEST_CPP),
         ("ufs_park_host_test", UFS_PARK_HOST_TEST_CPP),

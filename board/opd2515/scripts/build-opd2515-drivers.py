@@ -2365,6 +2365,10 @@ dp_src = KITS / 'Opd2515Dp.cpp'
 lpm_src = KITS / 'Opd2515Lpm.cpp'
 dog_src = KITS / 'Opd2515Dog.cpp'
 bootguard_src = KITS / 'Opd2515BootGuard.cpp'
+sleep_src = KITS / 'Opd2515Sleep.cpp'
+# The board's sleep needs three entry points in UniXNU/ArmCpu. Without them it compiles all the same and stays off.
+armcpu_cpp = ROOT / 'drivers/ArmCpu/ArmCpu.cpp'
+sleep_flags = ('-DOPD_ARMCPU_SLEEP_POLL=1',) if armcpu_cpp.is_file() and 'armcpu_sleep_register_poll' in armcpu_cpp.read_text() else ()
 pcie_idle_src = KITS / 'Opd2515PcieIdle.cpp'
 disp_cold_src = KITS / 'Opd2515DispCold.cpp'
 ufs_park_src = KITS / 'Opd2515UfsPark.cpp'
@@ -2399,6 +2403,7 @@ board_tasks = [
     (compile_cpp, lpm_src, BOARD_OUT / 'Opd2515Lpm.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, dog_src, BOARD_OUT / 'Opd2515Dog.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, bootguard_src, BOARD_OUT / 'Opd2515BootGuard.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, sleep_src, BOARD_OUT / 'Opd2515Sleep.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only') + sleep_flags, True),
     (compile_cpp, pcie_idle_src, BOARD_OUT / 'Opd2515PcieIdle.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, disp_cold_src, BOARD_OUT / 'Opd2515DispCold.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, ufs_park_src, BOARD_OUT / 'Opd2515UfsPark.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -3082,6 +3087,7 @@ objects = [
     BOARD_OUT / 'Opd2515Lpm.o',
     BOARD_OUT / 'Opd2515Dog.o',
     BOARD_OUT / 'Opd2515BootGuard.o',
+    BOARD_OUT / 'Opd2515Sleep.o',
     BOARD_OUT / 'Opd2515PcieIdle.o',
     BOARD_OUT / 'Opd2515DispCold.o',
     BOARD_OUT / 'Opd2515UfsPark.o',

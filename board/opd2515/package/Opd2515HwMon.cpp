@@ -37,6 +37,7 @@ extern "C" {
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515WifiAwdlBridge.h"
+#include "Opd2515Sleep.h"
 
 extern "C" {
 void     sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -151,6 +152,10 @@ static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidPowerMode = {};
 static struct sysctl_oid       gOidScreenWait = {};
+static struct sysctl_oid       gOidSleepStatus = {};
+static struct sysctl_oid       gOidSleepWakeAfter = {};
+static struct sysctl_oid       gOidSleepDepth = {};
+static struct sysctl_oid       gOidSleepGuard = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidWifiFault = {};
@@ -667,6 +672,40 @@ static int sysctlScreenWait(struct sysctl_oid *, void *, int, struct sysctl_req 
     return err != 0 ? err : SYSCTL_OUT(req, &now, sizeof(now));
 }
 
+static int sysctlSleepStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    constexpr size_t kCap = 896u;   // too large for this file's stack limit
+    char *buf = static_cast<char *>(IOMallocData(kCap));
+    if (!buf) return ENOMEM;
+    opd2515_sleep_format_status(buf, kCap);
+    const int err = SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+    IOFreeData(buf, kCap);
+    return err;
+}
+
+static int sysctlSleepWakeAfter(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_sleep_wake_after(0, 0u);
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 86400) return EINVAL;
+        if (opd2515_sleep_wake_after(1, static_cast<uint32_t>(val)) < 0) return ENXIO;
+    }
+    return err;
+}
+
+static int sysctlSleepDepth(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_sleep_depth(0, 0u);
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL && (val < 0 || opd2515_sleep_depth(1, static_cast<uint32_t>(val)) < 0)) return EINVAL;
+    return err;
+}
+
+static int sysctlSleepGuard(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_sleep_guard(0, 0u);
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL && (val < 0 || opd2515_sleep_guard(1, static_cast<uint32_t>(val)) < 0)) return EINVAL;
+    return err;
+}
+
 static int sysctlThermalProfile(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_thermal_get_profile());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1093,6 +1132,10 @@ static void registerSysctls() {
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidScreenWait,  "screen_wait",  kRwIntRoot, sysctlScreenWait, "I", "Screen state, bit 0 = off; written {state seen, ms}: wait for another one");
+    regChild(&gOidSleepStatus, "sleep_status", kRoString, sysctlSleepStatus, "A", "Platform sleep: counters, the last wake's reason, what each part answered");
+    regChild(&gOidSleepWakeAfter, "sleep_wake_after", kRwIntRoot, sysctlSleepWakeAfter, "I", "Seconds after which a system sleep ends by itself (0=off, for tests)");
+    regChild(&gOidSleepDepth, "sleep_depth", kRwIntRoot, sysctlSleepDepth, "I", "Platform sleep depth of the boot core: 0 WFI, 1 C4, 2 CL5, 3 SS3");
+    regChild(&gOidSleepGuard, "sleep_guard", kRwIntRoot, sysctlSleepGuard, "I", "Watchdog around a platform sleep: 0 off, 1 hypervisor, 2 SoC");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidPowerMode,   "power_mode",   kRwIntRoot, sysctlPowerMode,   "I", "Processor: 0 = as the stock system, 1 = saver, 2 = free (protections only), 3 = not chosen");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
