@@ -51,6 +51,7 @@ uint32_t opd2515_thermal_get_profile(void);
 int      opd2515_thermal_set_profile(uint32_t p);
 uint32_t opd2515_power_mode_get(void);
 int      opd2515_power_mode_set(uint32_t mode);
+int      opd2515_stage7_handle_s6_cmd(const char *arg);   // 1 = done, 0 = not one of its words, -1 = refused or failed
 uint32_t opd2515_ddr_get_auto(void);
 int      opd2515_ddr_set_auto(uint32_t on);
 uint32_t opd2515_psci_idle_get_mode(void);
@@ -162,6 +163,7 @@ static struct sysctl_oid       gOidKlog = {};
 static struct sysctl_oid       gOidBuildInfo = {};
 static struct sysctl_oid       gOidEspRwLease = {};
 static struct sysctl_oid       gOidBootGuard = {};
+static struct sysctl_oid       gOidCmd = {};
 static struct sysctl_oid       gOidBootGuardConfirm = {};
 static struct sysctl_oid       gOidTorchLevel = {};
 static struct sysctl_oid       gOidTorchMa = {};
@@ -941,6 +943,19 @@ static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req 
     return err;
 }
 
+// kern.opd2515.cmd: a console line without the USB cable, for root only and only the words of consoleWordAllowed(). The answer goes to the console
+// log, kern.opd2515.klog. ENOENT: not one of these words; EINVAL: refused, or it failed.
+static int sysctlCmd(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    char line[96] = {};
+    if (req->newptr == USER_ADDR_NULL) return SYSCTL_OUT(req, line, 1u);
+    if (req->newlen == 0u || req->newlen >= sizeof(line)) return EINVAL;
+    const int err = SYSCTL_IN(req, line, req->newlen);
+    if (err != 0) return err;
+    const char *arg = opd2515_power::consoleWordAllowed(line);
+    const int done = arg ? opd2515_stage7_handle_s6_cmd(arg) : 0;
+    return done > 0 ? 0 : done < 0 ? EINVAL : ENOENT;
+}
+
 static int sysctlBootGuard(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 256u, opd2515_boot_guard_format_status);
 }
@@ -1077,6 +1092,7 @@ static void registerSysctls() {
     regChild(&gOidKlog,        "klog",         kRoString, sysctlKlog,        "A", "Newest tail of sm8845_usbcon kernel log ring");
     regChild(&gOidBuildInfo,   "build_info",   kRoString, sysctlBuildInfo,   "A", "OPD2515 release, git SHA, ABI, boot source, vroot SHA-256, and ESP window state");
     regChild(&gOidEspRwLease,  "esp_rw_lease", kRwIntRoot, sysctlEspRwLease, "I", "Root-only p17 unixnu_esp RW lease timer (0=lock RO, 1..180s timed RW)");
+    regChild(&gOidCmd, "cmd", static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlCmd, "A", "Root only: one s6 console line without the USB cable (s6 wall)");
     regChild(&gOidBootGuard,   "boot_guard",   kRoString, sysctlBootGuard,   "A", "OPD2515 Dual-Slot Boot Guard status (PMK8550 sdam@7100@0xb8)");
     regChild(&gOidBootGuardConfirm, "boot_guard_confirm", kRwInt, sysctlBootGuardConfirm, "I", "OPD2515 Dual-Slot Boot Guard control (1=confirm healthy, 2=reset cell)");
     regChild(&gOidTorchLevel,  "torch_level",  kRwInt,    sysctlTorchLevel,  "I", "PM8550 rear torch brightness level (0=off, 1..4 = 50..250mA)");

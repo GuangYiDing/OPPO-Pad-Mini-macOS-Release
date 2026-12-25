@@ -1128,6 +1128,15 @@ static void testPowerModes() {
     assert(gpuMhz(n.gpuShellCapMhz, 0u) == 1225u && gpuMhz(n.gpuShellCapMhz, 1u) == 826u && gpuMhz(f.gpuShellCapMhz, 1u) == 1225u);
 }
 
+static void testConsoleWords() {
+    // kern.opd2515.cmd: only the words on the list. The rest of the console, first of all what switches the protections off, is not reachable.
+    const char *w = consoleWordAllowed("s6 wall");
+    assert(w && std::strcmp(w, "wall") == 0);
+    for (const char *no : { "", "s", "s6", "s6 ", "s6 wal", "s6 walls", "s6  wall", " s6 wall", "S6 wall", "wall", "thermal gov off", "s6 thermal gov off",
+                            "s6 freq gov off", "s6 gpu dcvs off", "s6 pm chg_suspend", "s6 pm", "s6 all", "s6 wifi step power", "swr w 0 0 0", "s6 wall\nthermal gov off" })
+        assert(consoleWordAllowed(no) == nullptr);
+}
+
 #include "../board/opd2515/package/Opd2515Rproc.h"
 
 // Exercise the driver's workloop methods with only transport, timer and
@@ -1247,6 +1256,7 @@ int main() {
     testTsensV2();
     testScmiPerf();
     testPowerModes();
+    testConsoleWords();
     testBatteryAndFbPerf();
     testThermalProtectionAndShellGears();
     testCpuGovernorAndBoost();

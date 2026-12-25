@@ -1952,4 +1952,18 @@ inline uint32_t bgCapStep(const BgCapConfig &cfg, BgCapState &st,
     return 0u;
 }
 
+// What kern.opd2515.cmd passes on to the s6 console: only these words. The console can also switch the heat protections off and write registers;
+// that stays with whoever sits at the USB cable. Returns what follows "s6 ", or nullptr.
+inline const char *consoleWordAllowed(const char *line) {
+    static constexpr const char *kWords[] = { "wall" };
+    if (line[0] != 's' || line[1] != '6' || line[2] != ' ') return nullptr;
+    const char *arg = line + 3;
+    for (const char *w : kWords) {
+        uint32_t n = 0u;
+        while (w[n] != '\0' && arg[n] == w[n]) ++n;
+        if (w[n] == '\0' && (arg[n] == '\0' || arg[n] == ' ')) return arg;
+    }
+    return nullptr;
+}
+
 } // namespace opd2515_power

@@ -2453,7 +2453,7 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
         dispatchStage7(kCmdBattSuspend, sec ? sec : 35u);
         return 1;
     }
-    if (strcmp(arg, "wall") == 0) { wallExchange(false, 0u); return 1; }
+    if (strcmp(arg, "wall") == 0) { wallExchange(false, 0u); return (gWallRc[0] | gWallRc[1]) != 0 ? -1 : 1; }
     if (strcmp(arg, "pm chg_resume") == 0) {
         dispatchStage7(kCmdBattResume);
         return 1;
