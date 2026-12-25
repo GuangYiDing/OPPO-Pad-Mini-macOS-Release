@@ -884,10 +884,12 @@ int main(void) {
             manual = manual[:manual.index("\n\t\t}")]
 
             harness = r'''
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #define os_atomic_load(p, order) (*(p))
+#define PE_parse_boot_argn(name, value, size) ((void)(value), 0)
 #define DWC(reg) (reg)
 #define DSTS 0u
 #define S 1000000ull

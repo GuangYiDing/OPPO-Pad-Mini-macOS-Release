@@ -282,7 +282,7 @@ static void sm8845_usbcon_printf(const char *fmt, ...) {
 }
 static void sm8845_usbcon_register_reset_hook(void (*)(void)) {}
 static int opd2515_buttons_is_screen_off() { return 0; }
-static uint8_t opd2515_thermal_get_pressure() { return W.pressure; }
+static uint8_t opd2515_thermal_get_charge_pressure() { return W.pressure; }
 extern "C" int opd2515_usb_is_host_active(void) { return 0; }
 extern "C" int opd2515_usb_is_own_bus(void) { return 0; }
 extern "C" int opd2515_usb_is_ufp_or_dp_active(void) { return 0; }

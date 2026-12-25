@@ -5,4 +5,6 @@
 #include <stdint.h>
 #include <string.h>
 #include <IOKit/IOLocks.h>
+#define IOMallocType(type) (new type())
+#define IOFreeType(pointer, type) delete static_cast<type *>(pointer)
 #endif
