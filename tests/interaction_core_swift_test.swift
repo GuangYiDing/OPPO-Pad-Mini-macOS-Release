@@ -48,12 +48,27 @@ struct InteractionCoreSwiftTest {
         testPointMatchesFocusedInput()
         testMultiDisplayOrientationAndWindowScoping()
         testPortraitSecondaryWindowFit()
+        testSelectionPolicy()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (8/8 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + multi-display + secondary-sheet fit 100% GREEN)")
+        print("PASS: interaction_core_swift_test (9 suites including touch selection)")
+    }
+
+    private static func testSelectionPolicy() {
+        for source in [OPDPointerSource.unknown, .touch, .pointer] {
+            check(!OPDSelectionMode.off.enablesSelection(source: source, directTouch: true), "disabled selection")
+            check(OPDSelectionMode.always.enablesSelection(source: source, directTouch: false), "forced selection")
+            check(!OPDSelectionMode.automatic.enablesSelection(source: source, directTouch: false), "pointer mode")
+            check(OPDSelectionMode.automatic.enablesSelection(source: source, directTouch: true) == (source == .touch),
+                  "only verified direct contact enables auto selection")
+        }
+        for product in [0x9967, 0x9968] {
+            check(OPDSelectionMode.isScreenDriver(vendor: 0x27c6, product: product, name: ""), "GT9966 pointer")
+            check(!OPDSelectionMode.isScreenDriver(vendor: 0x046d, product: product, name: "Mouse"), "external mouse")
+        }
     }
 
     private static func testRotationAndCoords() {

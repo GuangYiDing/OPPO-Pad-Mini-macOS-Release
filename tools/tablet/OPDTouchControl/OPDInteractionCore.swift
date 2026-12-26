@@ -791,3 +791,38 @@ public func opdExternalAlignedRotation(
     }
     return nil
 }
+
+// MARK: - Touch selection policy
+
+struct OPDTouchPoint {
+    let id: UInt8
+    let position: CGPoint
+}
+
+enum OPDPointerSource: String {
+    case unknown = "等待输入"
+    case touch = "触摸屏"
+    case pointer = "鼠标 / 触控板"
+}
+
+enum OPDSelectionMode: String, CaseIterable {
+    case off, automatic, always
+
+    var title: String {
+        switch self {
+        case .off: return "关闭"
+        case .automatic: return "自动识别"
+        case .always: return "始终启用"
+        }
+    }
+
+    func enablesSelection(source: OPDPointerSource, directTouch: Bool) -> Bool {
+        self == .always || (self == .automatic && directTouch && source == .touch)
+    }
+
+    static func isScreenDriver(vendor: Int, product: Int, name: String) -> Bool {
+        // Both the absolute pointer and the virtual trackpad identify as regular mice.
+        (vendor == 0x27c6 && [0x9966, 0x9967, 0x9968, 0x996a].contains(product))
+            || name.hasPrefix("OPD2515 GT9966")
+    }
+}

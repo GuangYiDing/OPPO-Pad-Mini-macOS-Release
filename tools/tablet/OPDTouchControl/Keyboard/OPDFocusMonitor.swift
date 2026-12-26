@@ -89,6 +89,7 @@ final class OPDFocusMonitor {
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
     var onScreenLockedDetected: (() -> Void)?
     var onScreenUnlockedDetected: (() -> Void)?
+    var onInputProtectionChecked: ((Bool) -> Void)?
     private var wasScreenLocked: Bool = false
     private var wasSessionScreenLocked: Bool = false
 
@@ -508,6 +509,7 @@ final class OPDFocusMonitor {
             isCGLocked = prevCGLocked
         }
 
+        onInputProtectionChecked?(nowSecure || !isValidOnConsole || isCGLocked)
         let locked = nowSecure && isCGLocked
         let prevLocked = wasScreenLocked
         wasScreenLocked = locked

@@ -71,6 +71,7 @@ func opdBuiltinNSScreen(displayID: UInt32 = 0) -> NSScreen? {
 @MainActor
 final class TouchControlStore: ObservableObject {
     let bridge = OPDTouchBridge()
+    lazy var enhancements = OPDTouchEnhancements(bridge: bridge)
 
     @Published var mode: UInt32 = 1
     @Published var modeSeq: UInt32 = 0
@@ -695,6 +696,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         OPDUnlockDaemonClient.primeCacheAsync()
         installStandardEditMenuIfNeeded()
+        // Only the interactive Aqua session owns overlays. Reuse the keyboard's
+        // secure-input/session watcher instead of scheduling another poll.
+        let enhancements = store.enhancements
+        enhancements.keyboard = kbd
+        focus.onInputProtectionChecked = { [weak enhancements] protected in
+            enhancements?.updateProtection(protected)
+        }
         focus.onScreenLockedDetected = { [weak self] in
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
         }
@@ -789,6 +797,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         store.onBridgeStateSynced = { [weak self] in
             self?.syncControlWidgets()
+            enhancements.syncMode()
         }
         store.onTogglePanel = { [weak self] _ in self?.togglePanel() }
         store.onToggleKeyboard = { [weak self] in self?.kbdController?.toggle() }
@@ -924,6 +933,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         adapter.start()
         kbd.start()
         focus.start()
+        enhancements.start()
         telemetry.reconcilePolling()
         syncControlWidgets()
         updateKeyboardStatusItem()
@@ -977,6 +987,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func redirectNativeLockToOPDUnlock(source: String) {
+        store.enhancements.updateProtection(true)
         panelController?.hide()
         kbdController?.hide(animated: false, manual: false)
         guard !sleepHold.holds(now: ProcessInfo.processInfo.systemUptime) else { return }
@@ -1000,6 +1011,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             keyboardStatusItem = nil
         }
         telemetry.stop()
+        if !Self.isLoginWindowSession { store.enhancements.stop() }
         focusMonitor?.stop()
         kbdController?.stop()
         windowAdapter?.stop()
