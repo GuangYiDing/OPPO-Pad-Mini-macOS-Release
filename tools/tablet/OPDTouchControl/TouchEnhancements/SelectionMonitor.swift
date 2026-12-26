@@ -533,9 +533,8 @@ final class SelectionMonitor {
     private var lastTouchLiftTime: TimeInterval = 0
     private var lastShown: SelectionSnapshot?
     private var pendingCheckWork: DispatchWorkItem?
-    private var pendingAXWork: DispatchWorkItem?
     private var pendingScrollReshowWork: DispatchWorkItem?
-    private var deferredAXCheckPending = false
+    private var checkAfterLift = false
 
     private var isPointerActivelyDown: Bool {
         if let hw = hardwareTouchAnchorProvider?(), hw.isFingerDown {
@@ -600,11 +599,9 @@ final class SelectionMonitor {
         pendingInspection = nil
         pendingCheckWork?.cancel()
         pendingCheckWork = nil
-        pendingAXWork?.cancel()
-        pendingAXWork = nil
         pendingScrollReshowWork?.cancel()
         pendingScrollReshowWork = nil
-        deferredAXCheckPending = false
+        checkAfterLift = false
     }
 
     func dismissSelection() {
@@ -630,13 +627,19 @@ final class SelectionMonitor {
 
     func notifyScrollOrGesture() {
         guard isEnabled else { return }
+        let hasPendingSelection = pendingCheckWork != nil || pendingInspection != nil || checkAfterLift
         isPointerDown = false
         invalidateReads()
         suppressUntilUptime = ProcessInfo.processInfo.systemUptime + 0.50
         onScrollPauseRequested?()
 
         // A live handle watchdog owns recovery until the endpoints are visible and stable.
-        guard !isWaitingForScroll(), lastShown?.exactTopCenterCocoa != nil else { return }
+        guard !isWaitingForScroll() else { return }
+        if hasPendingSelection {
+            handleAXSelectionChanged()
+            return
+        }
+        guard lastShown?.exactTopCenterCocoa != nil else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.isWaitingForScroll() else { return }
             self.evaluateSelection(trigger: "scrollSettled", fallbackCocoaPt: self.bestFallbackPointCocoa())
@@ -661,11 +664,17 @@ final class SelectionMonitor {
                                allowEmptyPasteBar: Bool = false, retryDelay: TimeInterval? = nil) {
         pendingCheckWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.evaluateSelection(trigger: trigger, fallbackCocoaPt: point,
-                                    allowEmptyPasteBar: allowEmptyPasteBar, retryDelay: retryDelay)
+            guard let self else { return }
+            self.pendingCheckWork = nil
+            self.checkAfterLift = self.isPointerActivelyDown
+            guard !self.checkAfterLift else { return }
+            self.evaluateSelection(trigger: trigger, fallbackCocoaPt: point,
+                                   allowEmptyPasteBar: allowEmptyPasteBar, retryDelay: retryDelay)
         }
         pendingCheckWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        let wait = OPDSelectionCheck.delay(delay, now: ProcessInfo.processInfo.systemUptime,
+                                          suppressedUntil: suppressUntilUptime)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
     }
 
     func start() {
@@ -753,7 +762,7 @@ final class SelectionMonitor {
         axObserver = nil
         observedPid = 0
         observedWebArea = nil
-        deferredAXCheckPending = false
+        checkAfterLift = false
     }
 
     private func attachToFrontApp(_ app: NSRunningApplication, baselineOnly: Bool = false) {
@@ -890,72 +899,36 @@ final class SelectionMonitor {
         notifyScrollOrGesture()
     }
 
-    func handleDirectTouchLift(anchorCocoa: NSPoint, dragDist: CGFloat, dx: CGFloat, dy: CGFloat, wasVerticalScroll: Bool) {
+    func handleDirectTouchLift(anchorCocoa: NSPoint, dragDist: CGFloat, duration: TimeInterval, wasVerticalScroll: Bool) {
         guard isEnabled, !isDraggingHandle(), AXIsProcessTrusted() else { return }
-        if isPointInsideOwnUI(anchorCocoa) {
-            deferredAXCheckPending = false
-            return
-        }
-        if wasVerticalScroll {
-            deferredAXCheckPending = false
-            return
-        }
-        if ProcessInfo.processInfo.systemUptime < suppressUntilUptime {
-            deferredAXCheckPending = false
-            return
-        }
-
-        if deferredAXCheckPending {
-            deferredAXCheckPending = false
-            scheduleCheck(trigger: "axNotif-afterLift", point: anchorCocoa, delay: 0.08)
-            return
-        }
+        let deferred = checkAfterLift
+        checkAfterLift = false
+        guard !isPointInsideOwnUI(anchorCocoa), !isWaitingForScroll() else { return }
 
         let now = ProcessInfo.processInfo.systemUptime
         let rapidMultiTap = (now - lastTouchLiftTime < 0.45)
             && (hypot(anchorCocoa.x - lastTouchLiftPt.x, anchorCocoa.y - lastTouchLiftPt.y) < 48.0)
         lastTouchLiftPt = anchorCocoa
-        lastTouchLiftTime = now
+        lastTouchLiftTime = wasVerticalScroll ? 0 : now
 
         let screen = CoordHelper.screenContaining(cocoaPoint: anchorCocoa)
         if anchorCocoa.y > screen.frame.maxY - 28 { return }
 
-        guard let frontApp = NSWorkspace.shared.frontmostApplication else { return }
-        let frontID = frontApp.bundleIdentifier ?? ""
-        // Web content also has an AX observer and a lightweight poll.
-        if frontID == "com.apple.Safari" || frontID == "com.apple.finder" || Self.shouldIgnoreBundleID(frontID) {
-            return
-        }
-        if observedWebArea != nil && frontApp.processIdentifier == observedPid {
-            return
-        }
-
-        guard dragDist >= 8.0 || rapidMultiTap else { return }
-
-        scheduleCheck(trigger: "touchLift", point: anchorCocoa, delay: 0.14, retryDelay: 0.18)
+        guard let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier == observedPid,
+              front.bundleIdentifier != "com.apple.finder" else { return }
+        // Safari may issue its only AX notification while a finger is still down.
+        guard deferred || OPDSelectionCheck.needsReadOnLift(distance: dragDist, duration: duration,
+                                                            rapidTap: rapidMultiTap, scrolled: wasVerticalScroll) else { return }
+        scheduleCheck(trigger: "touchLift", point: anchorCocoa, delay: deferred ? 0.08 : 0.14, retryDelay: 0.18)
     }
 
     // MARK: - AX Notification Handler
 
     private func handleAXSelectionChanged() {
         guard isEnabled, AXIsProcessTrusted(), !isDraggingHandle() else { return }
-        if ProcessInfo.processInfo.systemUptime < suppressUntilUptime { return }
-        pendingAXWork?.cancel()
-
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isEnabled, !self.isDraggingHandle() else { return }
-            if ProcessInfo.processInfo.systemUptime < self.suppressUntilUptime {
-                return
-            }
-            if self.isPointerActivelyDown {
-                self.deferredAXCheckPending = true
-                return
-            }
-            self.deferredAXCheckPending = false
-            self.evaluateSelection(trigger: "axNotif", fallbackCocoaPt: self.bestFallbackPointCocoa())
-        }
-        pendingAXWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.34, execute: work)
+        // A queued lift already reads the latest selection and has the more precise anchor.
+        guard pendingCheckWork == nil else { return }
+        scheduleCheck(trigger: "axNotif", point: bestFallbackPointCocoa(), delay: 0.34)
     }
 
     // MARK: - Pointer Coordinate Helpers
@@ -996,11 +969,12 @@ final class SelectionMonitor {
         guard isEnabled, isPointerDown else { return }
         if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == OPDTouchConstants.syntheticEventTag { return }
         isPointerDown = false
+        let deferred = checkAfterLift
+        checkAfterLift = false
         let loc = screenPoint(fromGlobalEvent: event)
         lastEventCocoaPt = loc
         lastEventUptime = ProcessInfo.processInfo.systemUptime
         if isPointInsideOwnUI(loc) || isDraggingHandle() { return }
-        if ProcessInfo.processInfo.systemUptime < suppressUntilUptime { return }
 
         let now = ProcessInfo.processInfo.systemUptime
         let dragDist = hypot(loc.x - downCocoaPt.x, loc.y - downCocoaPt.y)
@@ -1018,7 +992,7 @@ final class SelectionMonitor {
             return
         }
 
-        guard dragDist >= 8.0 || isMultiClick else { return }
+        guard deferred || dragDist >= 8.0 || isMultiClick else { return }
         guard AXIsProcessTrusted() else { return }
 
         let barPt = NSPoint(

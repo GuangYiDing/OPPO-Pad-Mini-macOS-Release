@@ -827,6 +827,18 @@ enum OPDSelectionMode: String, CaseIterable {
     }
 }
 
+enum OPDSelectionCheck {
+    // A selection may change during the last few scroll events. Read it once
+    // the viewport has settled, even when the host sends no further notification.
+    static func delay(_ requested: TimeInterval, now: TimeInterval, suppressedUntil: TimeInterval) -> TimeInterval {
+        max(requested, suppressedUntil - now)
+    }
+
+    static func needsReadOnLift(distance: CGFloat, duration: TimeInterval, rapidTap: Bool, scrolled: Bool) -> Bool {
+        !scrolled && (distance >= 8 || rapidTap || duration >= 0.35)
+    }
+}
+
 // MARK: - Direct-touch full-screen pull
 
 /// Operates in logical AppKit points. A system cancellation is passed to reset(),

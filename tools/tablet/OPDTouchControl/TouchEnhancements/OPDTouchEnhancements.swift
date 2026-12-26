@@ -279,12 +279,11 @@ final class OPDTouchEnhancements: NSObject, ObservableObject {
             }
             return (det.lastTouchAnchorCocoa, det.lastTouchUptime, det.isAnyFingerDown)
         }
-        touchDetector.onSingleTouchLift = { [weak self] anchorCocoa, dragDist, dx, dy, wasVertScroll in
+        touchDetector.onSingleTouchLift = { [weak self] anchorCocoa, dragDist, duration, wasVertScroll in
             self?.selectionMonitor.handleDirectTouchLift(
                 anchorCocoa: anchorCocoa,
                 dragDist: dragDist,
-                dx: dx,
-                dy: dy,
+                duration: duration,
                 wasVerticalScroll: wasVertScroll
             )
         }

@@ -94,6 +94,19 @@ struct InteractionCoreSwiftTest {
     }
 
     private static func testSelectionPolicy() {
+        // A Safari selection 100 ms into a 500 ms scroll pause gets no second notification.
+        check(abs(OPDSelectionCheck.delay(0.34, now: 10.1, suppressedUntil: 10.5) - 0.4) < 0.001,
+              "retain a selection notification until scroll settles")
+        check(OPDSelectionCheck.delay(0.14, now: 10.6, suppressedUntil: 10.5) == 0.14,
+              "normal touch delay after scroll")
+        check(OPDSelectionCheck.needsReadOnLift(distance: 0, duration: 0.52, rapidTap: false, scrolled: false),
+              "stationary long press checks the selection")
+        check(OPDSelectionCheck.needsReadOnLift(distance: 1, duration: 0.1, rapidTap: true, scrolled: false),
+              "double tap checks the selection")
+        check(!OPDSelectionCheck.needsReadOnLift(distance: 1, duration: 0.1, rapidTap: false, scrolled: false),
+              "plain tap avoids showing a stale selection")
+        check(!OPDSelectionCheck.needsReadOnLift(distance: 65, duration: 0.6, rapidTap: true, scrolled: true),
+              "scroll never counts as a selection gesture")
         for source in [OPDPointerSource.unknown, .touch, .pointer] {
             check(!OPDSelectionMode.off.enablesSelection(source: source, directTouch: true), "disabled selection")
             check(OPDSelectionMode.always.enablesSelection(source: source, directTouch: false), "forced selection")

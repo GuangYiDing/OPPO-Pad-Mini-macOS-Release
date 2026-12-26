@@ -16,7 +16,7 @@ final class OPDSelectionTouchTracker {
     /// Fire once per contact sequence so a held finger cannot undo mouse takeover.
     var onTouchBegan: (() -> Void)?
     /// Called when a 1-finger touch lifts. Never fires if gesture grew to 2+ fingers.
-    var onSingleTouchLift: ((NSPoint, CGFloat, CGFloat, CGFloat, Bool) -> Void)?
+    var onSingleTouchLift: ((NSPoint, CGFloat, TimeInterval, Bool) -> Void)?
     /// Called immediately when a fast 1-finger vertical scroll swipe is detected (not a long-press selection drag).
     var onSingleFingerVerticalScroll: (() -> Void)?
     /// Called when 2 fingers touch down (e.g. two-finger scroll/zoom).
@@ -80,7 +80,7 @@ final class OPDSelectionTouchTracker {
                 )
                 : singleTouchCurrentCocoa
             lastTouchAnchorCocoa = anchor
-            onSingleTouchLift?(anchor, dragDist, dx, dy, wasVertScroll)
+            onSingleTouchLift?(anchor, dragDist, now - singleTouchStartUptime, wasVertScroll)
         }
 
         prevTouchCount = count
