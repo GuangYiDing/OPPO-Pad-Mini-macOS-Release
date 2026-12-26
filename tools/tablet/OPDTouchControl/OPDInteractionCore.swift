@@ -826,3 +826,80 @@ enum OPDSelectionMode: String, CaseIterable {
             || name.hasPrefix("OPD2515 GT9966")
     }
 }
+
+// MARK: - Direct-touch full-screen pull
+
+/// Operates in logical AppKit points. A system cancellation is passed to reset(),
+/// never to the normal finger-lift path.
+struct OPDWindowPull {
+    enum Event: Equatable {
+        case progress(CGFloat, readyToExit: Bool)
+        case showPanel
+        case exitFullScreen
+        case cancel
+    }
+
+    private var origins: [UInt8: CGPoint] = [:]
+    private var lockedOut = false
+    private var distance: CGFloat?
+    private var cooldownUntil: TimeInterval = 0
+    private let exitThreshold: CGFloat = 82
+
+    var engaged: Bool { distance != nil }
+
+    mutating func reset() {
+        origins.removeAll(keepingCapacity: true)
+        distance = nil
+        lockedOut = false
+    }
+
+    mutating func update(_ points: [OPDTouchPoint], now: TimeInterval) -> Event? {
+        if points.count > 3 {
+            let cancel = engaged
+            reset()
+            lockedOut = true
+            return cancel ? .cancel : nil
+        }
+        if points.count < 3 {
+            let finalDistance = distance
+            let tracked = !origins.isEmpty || lockedOut
+            reset()
+            lockedOut = tracked && !points.isEmpty
+            guard let finalDistance else { return nil }
+            cooldownUntil = now + 0.45
+            if finalDistance >= exitThreshold { return .exitFullScreen }
+            return finalDistance >= 24 ? .showPanel : .cancel
+        }
+        guard !lockedOut, now >= cooldownUntil else { return nil }
+        if origins.isEmpty {
+            for point in points { origins[point.id] = point.position }
+            return nil
+        }
+
+        var dx: CGFloat = 0
+        var dy: CGFloat = 0
+        var movingDown = 0
+        for point in points {
+            guard let start = origins[point.id] else {
+                let cancel = engaged
+                reset()
+                lockedOut = true
+                return cancel ? .cancel : nil
+            }
+            dx += point.position.x - start.x
+            let delta = start.y - point.position.y
+            dy += delta
+            if delta >= 10 { movingDown += 1 }
+        }
+        dx /= 3
+        dy /= 3
+        if !engaged {
+            guard dy >= 18, dy > abs(dx) * 1.2, movingDown >= 2 else {
+                if abs(dx) >= 34 || dy <= -26 { lockedOut = true }
+                return nil
+            }
+        }
+        distance = max(0, dy)
+        return .progress(max(0, dy), readyToExit: dy >= exitThreshold)
+    }
+}

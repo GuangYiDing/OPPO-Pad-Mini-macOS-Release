@@ -9,11 +9,18 @@ final class OPDTouchEnhancements: NSObject, ObservableObject {
     private enum Keys {
         static let selection = "OPDSelectionMode"
         static let handles = "OPDSelectionHandles"
+        static let tiling = "OPDThreeFingerWindowPull"
     }
 
     @Published var selectionMode = OPDSelectionMode(rawValue: UserDefaults.standard.string(forKey: Keys.selection) ?? "") ?? .off {
         didSet {
             UserDefaults.standard.set(selectionMode.rawValue, forKey: Keys.selection)
+            reconcile()
+        }
+    }
+    @Published var tilingEnabled = UserDefaults.standard.bool(forKey: Keys.tiling) {
+        didSet {
+            UserDefaults.standard.set(tilingEnabled, forKey: Keys.tiling)
             reconcile()
         }
     }
@@ -34,6 +41,10 @@ final class OPDTouchEnhancements: NSObject, ObservableObject {
     private var screenFrame: NSRect = .zero
     private var waitForLift = false
     private let bridge: OPDTouchBridge
+    private let fullScreenManager = FullScreenManager()
+    private lazy var fullScreenHandle = FullScreenHandleController()
+    @Published private(set) var previewTarget: NSRunningApplication?
+    private var previewObserver: NSObjectProtocol?
     weak var keyboard: OPDKeyboardController?
     private let inputMonitor = InputSourceMonitor()
     private let touchDetector = OPDSelectionTouchTracker()
@@ -49,6 +60,12 @@ final class OPDTouchEnhancements: NSObject, ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        fullScreenManager.onStateChanged = { [weak self] snapshot in
+            self?.fullScreenHandle.update(for: snapshot)
+        }
+        fullScreenHandle.onPlacementSelected = { [weak self] placement, pid, frame in
+            self?.fullScreenManager.perform(placement: placement, preferredPid: pid, preferredScreenFrame: frame)
+        }
         directTouch = bridge.mode == 1
         NotificationCenter.default.addObserver(self, selector: #selector(screenChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -75,7 +92,7 @@ final class OPDTouchEnhancements: NSObject, ObservableObject {
         guard started else { return }
         let protectionChanged = value != protected
         protected = value
-        guard selectionMode != .off else { return }
+        guard selectionMode != .off || tilingEnabled else { return }
         let allowed = AXIsProcessTrusted()
         let listenAccess = selectionMode == .automatic && CGPreflightListenEventAccess()
         guard protectionChanged || allowed != trusted || listenAccess != lastListenAccess else { return }
@@ -102,6 +119,14 @@ final class OPDTouchEnhancements: NSObject, ObservableObject {
     private func reconcile() {
         let available = started && !protected && trusted
         let wantsSelection = available && selectionMode != .off
+        let wantsTiling = available && tilingEnabled && directTouch
+        if wantsTiling != fullScreenManager.isEnabled {
+            fullScreenManager.isEnabled = wantsTiling
+            if !wantsTiling {
+                cancelPreview()
+                fullScreenHandle.hideImmediately()
+            }
+        }
         if wantsSelection != observingSelection {
             observingSelection = wantsSelection
             if wantsSelection {
@@ -123,7 +148,7 @@ final class OPDTouchEnhancements: NSObject, ObservableObject {
         }
         pointerUnavailable = detectPointer && !inputMonitor.isRunning
         if wantsSelection { applySelectionMode() }
-        let needsFrames = directTouch && wantsSelection
+        let needsFrames = directTouch && (wantsSelection || wantsTiling)
         if needsFrames {
             screenFrame = opdBuiltinNSScreen(displayID: bridge.builtinDisplayID)?.frame ?? .zero
             bridge.onDirectTouchFrame = { [weak self] contacts, count, cancelled in
@@ -147,18 +172,63 @@ final class OPDTouchEnhancements: NSObject, ObservableObject {
     }
 
     private func receive(_ points: [OPDTouchPoint]) {
+        if fullScreenManager.isEnabled {
+            fullScreenHandle.handleTouches(points, screenFrame: screenFrame)
+        }
         if observingSelection { touchDetector.update(points) }
     }
 
     private func cancelTouches() {
         touchDetector.reset()
         inputMonitor.resetMotion()
+        fullScreenHandle.cancelPull()
         if observingSelection { selectionMonitor.dismissSelection() }
     }
 
     @objc private func screenChanged() {
         cancelTouches()
+        fullScreenHandle.hideImmediately()
+        fullScreenManager.refreshNow()
         reconcile()
+    }
+
+    func rememberFrontWindow() {
+        cancelPreview()
+        guard fullScreenManager.isEnabled,
+              let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        previewTarget = app
+    }
+
+    private func cancelPreview() {
+        previewTarget = nil
+        if let previewObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(previewObserver)
+            self.previewObserver = nil
+        }
+    }
+
+    func presentWindowPanel() {
+        guard fullScreenManager.isEnabled, let app = previewTarget, !app.isTerminated else { return }
+        cancelPreview()
+        let target = app.processIdentifier
+        guard app.activate(options: []) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+            guard let self, self.fullScreenManager.isEnabled, !IsSecureEventInputEnabled(),
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == target,
+                  let screen = opdBuiltinNSScreen() else { return }
+            self.selectionMonitor.dismissSelection()
+            self.fullScreenManager.refreshNow()
+            self.fullScreenHandle.showPreview(for: target, on: screen)
+            self.previewObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.fullScreenHandle.hideImmediately()
+                    self?.cancelPreview()
+                }
+            }
+        }
     }
 
     private func applySelectionMode() {
@@ -190,10 +260,11 @@ final class OPDTouchEnhancements: NSObject, ObservableObject {
             guard let self else { return false }
             return self.actionBar.contains(cocoaPoint: pt)
                 || self.handlesController.contains(cocoaPoint: pt)
+                || self.fullScreenHandle.contains(cocoaPoint: pt)
                 || (self.keyboard?.containsScreenPoint(pt) ?? false)
         }
         selectionMonitor.isDraggingHandle = { [weak self] in
-            self?.handlesController.isDragging ?? false
+            (self?.handlesController.isDragging ?? false) || (self?.fullScreenHandle.isInteracting ?? false)
         }
         selectionMonitor.isBarVisible = { [weak self] in self?.actionBar.isVisible ?? false }
         selectionMonitor.isWaitingForScroll = { [weak self] in
@@ -322,7 +393,13 @@ struct OPDTouchEnhancementSettings: View {
                     LabeledContent("当前输入", value: enhancements.source.rawValue)
                 }
             }
-            if enhancements.selectionMode != .off && !enhancements.trusted {
+            Toggle("全屏三指下滑", isOn: $enhancements.tilingEnabled)
+            if enhancements.tilingEnabled {
+                Text("直触模式下，轻拉显示窗口排版，继续下拉退出全屏。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if (enhancements.selectionMode != .off || enhancements.tilingEnabled) && !enhancements.trusted {
                 Button("开启设备控制和数据访问…") { enhancements.requestAccessibility() }
             }
             if enhancements.pointerUnavailable {

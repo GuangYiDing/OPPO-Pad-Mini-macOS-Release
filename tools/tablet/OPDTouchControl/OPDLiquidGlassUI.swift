@@ -1159,6 +1159,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             panelController.hide()
             statusItem?.button?.highlight(false)
         } else {
+            store.enhancements.rememberFrontWindow()
             store.bridge.refreshNow()
             statusItem?.button?.highlight(true)
             panelController.show(relativeTo: statusItem?.button)

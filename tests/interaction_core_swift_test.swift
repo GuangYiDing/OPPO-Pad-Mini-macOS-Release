@@ -49,12 +49,48 @@ struct InteractionCoreSwiftTest {
         testMultiDisplayOrientationAndWindowScoping()
         testPortraitSecondaryWindowFit()
         testSelectionPolicy()
+        testWindowPull()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (9 suites including touch selection)")
+        print("PASS: interaction_core_swift_test (10 suites including touch selection and full-screen pulls)")
+    }
+
+    private static func testWindowPull() {
+        func points(_ down: CGFloat, dx: CGFloat = 0, count: Int = 3) -> [OPDTouchPoint] {
+            var result: [OPDTouchPoint] = []
+            for n in 0..<count {
+                let position = CGPoint(x: 220 + CGFloat(n) * 65 + dx, y: 600 - down)
+                result.append(OPDTouchPoint(id: UInt8(n), position: position))
+            }
+            return result
+        }
+        var pull = OPDWindowPull()
+        _ = pull.update(points(0), now: 0)
+        check(pull.update(points(24), now: 0.1) == .progress(24, readyToExit: false), "short pull")
+        check(pull.update(points(24, count: 2), now: 0.2) == .showPanel, "staggered lift commits once")
+        check(pull.update([], now: 0.3) == nil, "last lift does not fire twice")
+        _ = pull.update(points(0), now: 1)
+        check(pull.update(points(82), now: 1.1) == .progress(82, readyToExit: true), "exit threshold")
+        check(pull.update([], now: 1.2) == .exitFullScreen, "deep pull")
+        _ = pull.update(points(0), now: 2)
+        _ = pull.update(points(36), now: 2.1)
+        _ = pull.update(points(6), now: 2.2)
+        check(pull.update([], now: 2.3) == .cancel, "retracted pull")
+        _ = pull.update(points(0), now: 3)
+        _ = pull.update(points(95), now: 3.1)
+        check(pull.update(points(95, count: 4), now: 3.2) == .cancel, "fourth finger cancels")
+        check(pull.update([], now: 3.3) == nil, "no exit after fourth finger")
+        _ = pull.update(points(0), now: 4)
+        _ = pull.update(points(3, dx: 60), now: 4.1)
+        check(pull.update(points(100), now: 4.2) == nil, "horizontal edit swipe stays locked out")
+        _ = pull.update([], now: 4.3)
+        _ = pull.update(points(0), now: 5)
+        _ = pull.update(points(90), now: 5.1)
+        pull.reset()
+        check(pull.update([], now: 5.2) == nil, "system cancellation is not a lift")
     }
 
     private static func testSelectionPolicy() {

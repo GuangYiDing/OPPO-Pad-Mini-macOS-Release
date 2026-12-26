@@ -53,6 +53,13 @@ enum KeySender {
     static func paste() { sendKey(CGKeyCode(kVK_ANSI_V), flags: .maskCommand) }
     static func selectAll() { sendKey(CGKeyCode(kVK_ANSI_A), flags: .maskCommand) }
 
+    /// Native macOS Toggle Full Screen (Control + Command + F)
+    static func toggleFullScreen(for pid: pid_t) {
+        sendKey(CGKeyCode(kVK_ANSI_F), flags: [.maskControl, .maskCommand], targetPid: pid)
+    }
+    /// Escape key fallback for borderless / HTML5 video full screen
+    static func escape(for pid: pid_t) { sendKey(CGKeyCode(kVK_Escape), flags: [], targetPid: pid) }
+
     /// Returns modifier flags for any genuinely pressed hardware keyboard keys (empty when using touch only).
     private static func physicalModifierFlags() -> CGEventFlags {
         var held: CGEventFlags = []
