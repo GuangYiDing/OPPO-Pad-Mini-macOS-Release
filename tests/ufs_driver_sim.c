@@ -339,6 +339,13 @@ static void c_late(void) {
         const struct req *q = &c_kept[s]; c_held &= ~(1u << s); ++c_lates; if (q->u[0] == 0x01u && (q->u[16] == 0x88u || q->u[16] == 0x8au)) c_data(q, false);
     }
 }
+// Only hold the multi-block commands whose overlap we are testing. The first write
+// starts with a synchronous one-block coherence check, which cannot have a partner.
+static bool c_wait_for_pair(uint32_t may) {
+    if (c_most >= f_together) return false;
+    struct req q; c_fetch((uint32_t)__builtin_ctz(may), &q);
+    return q.u[0] == 0x01u && (q.u[16] == 0x88u || q.u[16] == 0x8au) && cdb32(q.u + 26) > 1u;
+}
 static void *c_run(void *arg) {
     (void)arg; pthread_mutex_lock(&c_lock);
     for (;;) {
@@ -348,7 +355,7 @@ static void *c_run(void *arg) {
             if (c_held || c_pending) pthread_cond_timedwait(&c_cond, &c_lock, &until); else pthread_cond_wait(&c_cond, &c_lock);
             c_late();
         }
-        if (c_most < f_together) {
+        if (c_wait_for_pair(may)) {
             struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_nsec += 40000000; if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; ++until.tv_sec; }
             while (c_pending && c_most < f_together && pthread_cond_timedwait(&c_cond, &c_lock, &until) == 0) {}
             if ((may = c_may()) == 0u) continue;
@@ -542,7 +549,13 @@ static void s_old_ways(void) {  // recovery off: an error goes to the caller, an
     f_mute = 0; CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 8u, p) == 0, "the next one works");
 }
 static void s_parallel(void) { uint8_t *p = buffer(5); c_most = 0; f_together = 2u; for (int i = 0; i < 20 && c_most < 2u; ++i) CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 256u, p) == 0, "read"); CHECK(c_most >= 2u, "one command at a time"); }
-static void s_parallel_write(void) { uint8_t *p = buffer(5); c_most = 0; f_together = 2u; for (int i = 0; i < 20 && c_most < 2u; ++i) CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 256u, p, 0) == 0, "write"); CHECK(c_most >= 2u, "one command at a time"); }
+static void s_parallel_write(void) {
+    uint8_t *p = buffer(5); const unsigned resets = c_resets;
+    c_most = 0; f_together = 2u;
+    for (int i = 0; i < 20 && c_most < 2u; ++i) CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 256u, p, 0) == 0, "write");
+    CHECK(c_most >= 2u, "one command at a time");
+    CHECK(c_resets == resets, "unexpected reset during parallel write");
+}
 static int coherent_now(void) { for (int i = 0; i < 200 && ctl("opd_ufs_coherent", false, 0) == 0; ++i) real_sleep(10000000); return ctl("opd_ufs_coherent", false, 0); }     // decided by the start thread
 static void s_coherent(void) {  // used only with a controller that looks into the caches, for writes only when that was seen too; may be switched under load
     const bool full = c_coherent && !c_half; const int now = coherent_now(); CHECK((now == 1) == full, "coherent=%d with a controller that is %scoherent", now, full ? "" : "not ");
