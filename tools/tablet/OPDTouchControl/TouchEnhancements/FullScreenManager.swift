@@ -481,114 +481,96 @@ final class FullScreenManager {
         }
 
         let primaryRect = slots[0]
-        setWindowQuartzFrame(primaryRect, on: window, appElem: appElem)
+        guard isCurrentWindow(window, pid: primaryPid),
+              setWindowQuartzFrame(primaryRect, on: window, appElem: appElem) else { return nil }
 
         if slots.count > 1 {
-            let companions = findCompanionWindows(excluding: window, primaryPid: primaryPid, maxCount: slots.count - 1)
-            for (idx, comp) in companions.enumerated() {
-                let slotRect = slots[idx + 1]
-                setWindowQuartzFrame(slotRect, on: comp.window, appElem: comp.appElem)
-                _ = AXUIElementPerformAction(comp.window, kAXRaiseAction as CFString)
+            let companions = findCompanionWindows(excluding: window, maxCount: slots.count - 1)
+            var arranged: [AXUIElement] = []
+            for (slot, companion) in zip(slots.dropFirst(), companions) {
+                guard isCurrentWindow(window, pid: primaryPid) else { return nil }
+                if setWindowQuartzFrame(slot, on: companion.window, appElem: companion.appElem) {
+                    arranged.append(companion.window)
+                }
+            }
+            guard isCurrentWindow(window, pid: primaryPid) else { return nil }
+            for companion in arranged.reversed() {
+                _ = AXUIElementPerformAction(companion, kAXRaiseAction as CFString)
             }
             _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-            NSRunningApplication(processIdentifier: primaryPid)?.activate(options: [])
         }
-
-        OPDTouchLog.debug("Applied window layout \(placement.rawValue) -> (\(Int(primaryRect.origin.x)), \(Int(primaryRect.origin.y)), \(Int(primaryRect.width))x\(Int(primaryRect.height)))")
         return primaryRect
     }
 
-    private func setWindowQuartzFrame(_ rect: CGRect, on window: AXUIElement, appElem: AXUIElement) {
-        // Chromium / Electron apps resize much more reliably if AXEnhancedUserInterface is temporarily disabled
-        let hadEnhancedUI = readBoolAttribute(appElem, attribute: "AXEnhancedUserInterface") == true
-        if hadEnhancedUI {
-            _ = AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
-        }
-
+    @discardableResult
+    private func setWindowQuartzFrame(_ rect: CGRect, on window: AXUIElement, appElem: AXUIElement) -> Bool {
         var size = rect.size
         var pos = rect.origin
-        if let sv = AXValueCreate(.cgSize, &size) {
-            _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sv)
+        guard let sizeValue = AXValueCreate(.cgSize, &size), let posValue = AXValueCreate(.cgPoint, &pos) else { return false }
+        let enhanced = "AXEnhancedUserInterface" as CFString
+        let restoreUI = readBoolAttribute(appElem, attribute: "AXEnhancedUserInterface") == true
+            && AXUIElementSetAttributeValue(appElem, enhanced, kCFBooleanFalse) == .success
+        defer {
+            if restoreUI { _ = AXUIElementSetAttributeValue(appElem, enhanced, kCFBooleanTrue) }
         }
-        if let pv = AXValueCreate(.cgPoint, &pos) {
-            _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, pv)
-        }
-        if let sv2 = AXValueCreate(.cgSize, &size) {
-            _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sv2)
-        }
-
-        if hadEnhancedUI {
-            _ = AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-        }
+        // A second resize after moving is required by some Chromium windows.
+        let result = opdWriteWindowFrame(resize: {
+            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
+        }, move: {
+            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posValue)
+        })
+        if result != .success { OPDTouchLog.debug("Window layout failed: AX error \(result.rawValue)") }
+        return result == .success
     }
+
+    // Match AX windows to on-screen CG windows by identity. Another Space can
+    // contain a window of the same app with exactly the same frame and title.
+    private typealias GetWindowID = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    private static let getWindowID: GetWindowID? = {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return nil }
+        return unsafeBitCast(symbol, to: GetWindowID.self)
+    }()
 
     private func findCompanionWindows(
         excluding primaryWindow: AXUIElement,
-        primaryPid: pid_t,
         maxCount: Int
     ) -> [(window: AXUIElement, appElem: AXUIElement)] {
-        guard maxCount > 0,
-              let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        guard let getWindowID = Self.getWindowID,
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
-
-        var results: [(window: AXUIElement, appElem: AXUIElement)] = []
-        var visitedPids = Set<pid_t>()
-
-        // Walk front-to-back in desktop z-order to grab the most recently used companion windows
-        for info in infoList {
-            if results.count >= maxCount { break }
-            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
-            guard layer == 0 else { continue }
-            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-            guard alpha > 0.1 else { continue }
-            guard let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
-            let pid = pid_t(pidNum.int32Value)
-            guard pid > 0, !visitedPids.contains(pid) else { continue }
-
-            if let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-               let bw = (boundsDict["Width"] as? NSNumber)?.doubleValue,
-               let bh = (boundsDict["Height"] as? NSNumber)?.doubleValue,
-               bw < 220 || bh < 140 {
-                continue
-            }
-
-            if let app = NSRunningApplication(processIdentifier: pid),
-               Self.ignoredBundleIDs.contains(app.bundleIdentifier ?? "") {
-                continue
-            }
-
-            let appElem = AXUIElementCreateApplication(pid)
-            var windowsRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-                  let axWindows = windowsRef as? [AXUIElement] else {
-                visitedPids.insert(pid)
-                continue
-            }
-
-            for w in axWindows {
-                if results.count >= maxCount { break }
-                if pid == primaryPid && CFEqual(w, primaryWindow) { continue }
-                if readBoolAttribute(w, attribute: "AXFullScreen") == true { continue }
-                if readBoolAttribute(w, attribute: kAXMinimizedAttribute) == true { continue }
-                if let subrole = readStringAttribute(w, attribute: kAXSubroleAttribute),
-                   subrole != "AXStandardWindow" {
-                    continue
-                }
-                if let r = readWindowQuartzRect(w), r.width < 220 || r.height < 140 { continue }
-
-                results.append((window: w, appElem: appElem))
-                if pid != primaryPid {
-                    visitedPids.insert(pid)
-                    break
+        var seen = Set<pid_t>()
+        var candidates: [CGWindowID: (window: AXUIElement, appElem: AXUIElement)] = [:]
+        let visible = windows.compactMap { info -> CGWindowID? in
+            guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0.1,
+                  let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds), rect.width >= 220, rect.height >= 140,
+                  let number = info[kCGWindowNumber as String] as? NSNumber,
+                  let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid > 0 else { return nil }
+            if seen.insert(pid).inserted, let app = NSRunningApplication(processIdentifier: pid),
+               !Self.ignoredBundleIDs.contains(app.bundleIdentifier ?? "") {
+                let appElem = AXUIElementCreateApplication(pid)
+                var list: CFTypeRef?
+                if AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &list) == .success,
+                   let elements = list as? [AXUIElement] {
+                    for element in elements where !CFEqual(element, primaryWindow) {
+                        var id = kCGNullWindowID
+                        if getWindowID(element, &id) == .success && id != kCGNullWindowID {
+                            candidates[id] = (element, appElem)
+                        }
+                    }
                 }
             }
-            if pid == primaryPid {
-                visitedPids.insert(pid)
-            }
+            return number.uint32Value
         }
-
-        return results
+        return opdCompanionWindows(visible: visible, maxCount: maxCount) { id in
+            guard let candidate = candidates[id],
+                  readBoolAttribute(candidate.window, attribute: "AXFullScreen") != true,
+                  readBoolAttribute(candidate.window, attribute: kAXMinimizedAttribute) == false,
+                  readStringAttribute(candidate.window, attribute: kAXSubroleAttribute) == kAXStandardWindowSubrole else { return nil }
+            return candidate
+        }
     }
 
     // MARK: - AX Helpers

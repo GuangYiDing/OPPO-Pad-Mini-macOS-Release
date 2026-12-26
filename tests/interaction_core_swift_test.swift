@@ -61,6 +61,17 @@ struct InteractionCoreSwiftTest {
     }
 
     private static func testFullScreenFallback() {
+        // Z-order A1, B1, A2. A1 is the primary and A3 is on another Space.
+        let windows: [CGWindowID: String] = [2: "A2", 3: "A3", 4: "B1"]
+        let companions = opdCompanionWindows(visible: [1, 4, 4, 2], maxCount: 3) { windows[$0] }
+        check(companions == ["B1", "A2"], "visible windows in front-to-back order without duplicates")
+        var moves = 0
+        let refused = opdWriteWindowFrame(resize: { .cannotComplete }, move: { moves += 1; return .success })
+        check(refused == .cannotComplete && moves == 0, "stop at the first rejected resize")
+        var resizes = 0
+        let blocked = opdWriteWindowFrame(resize: { resizes += 1; return .success }, move: { .failure })
+        check(blocked == .failure && resizes == 1, "no retry after a rejected move")
+
         func actions(_ write: AXError, _ button: AXError = .noValue,
                      focused: Bool = true, losesFocus: Bool = false) -> [String] {
             var targetIsCurrent = focused

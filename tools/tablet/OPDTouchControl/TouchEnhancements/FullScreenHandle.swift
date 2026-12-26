@@ -534,7 +534,7 @@ final class FullScreenHandleController {
         // Section 3: Bottom Full-Screen toggle row (退出全屏 / 全屏)
         fullScreenRow.onTap = { [weak self] in
             guard let self else { return }
-            let action: WindowPlacement = self.currentSnapshot.isFullScreen ? .exitOnly : .enterFullScreen
+            let action: WindowPlacement = self.fullScreenRow.isFullScreenMode ? .exitOnly : .enterFullScreen
             self.triggerPlacement(action)
         }
         fullScreenRow.onMultiTouchCancel = cancelOnMulti
@@ -587,6 +587,7 @@ final class FullScreenHandleController {
             hideImmediately()
         }
         currentSnapshot = snapshot
+        if mode == .expanded { syncFullScreenRow() }
         if snapshot.isFullScreen {
             activeScreenFrame = snapshot.screenFrame
         } else if !isPreviewMode {
@@ -723,6 +724,14 @@ final class FullScreenHandleController {
         return linearLimit * 0.78 + damped
     }
 
+    private func syncFullScreenRow() {
+        let inFS = currentSnapshot.isFullScreen && (previewPID == nil || previewPID == currentSnapshot.targetPid)
+        fullScreenRow.isFullScreenMode = inFS
+        fullScreenRow.titleText = inFS
+            ? OPDL10n.s(en: "Exit Full Screen", zh: "退出全屏")
+            : OPDL10n.s(en: "Full Screen", zh: "全屏")
+    }
+
     private func showTilingCard(fromPulling: Bool) {
         guard activeScreenFrame.width > 0 else { return }
         autoHideTimer?.invalidate()
@@ -734,12 +743,7 @@ final class FullScreenHandleController {
         pullTriggered = false
         pull.reset()
 
-        // Sync bottom row text to match current full-screen state
-        let inFS = currentSnapshot.isFullScreen
-        fullScreenRow.isFullScreenMode = inFS
-        fullScreenRow.titleText = inFS
-            ? OPDL10n.s(en: "Exit Full Screen", zh: "退出全屏")
-            : OPDL10n.s(en: "Full Screen", zh: "全屏")
+        syncFullScreenRow()
         moveHeader.detailText = ""
         arrangeHeader.detailText = ""
 

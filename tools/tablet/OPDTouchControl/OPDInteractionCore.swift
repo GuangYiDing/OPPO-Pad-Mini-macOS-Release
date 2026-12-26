@@ -861,6 +861,24 @@ struct OPDSelectionBaseline {
 
 // MARK: - Direct-touch full-screen pull
 
+func opdWriteWindowFrame(resize: () -> AXError, move: () -> AXError) -> AXError {
+    let first = resize()
+    guard first == .success else { return first }
+    let position = move()
+    guard position == .success else { return position }
+    return resize()
+}
+
+func opdCompanionWindows<Window>(visible: [CGWindowID], maxCount: Int, resolve: (CGWindowID) -> Window?) -> [Window] {
+    var seen = Set<CGWindowID>()
+    var result: [Window] = []
+    for id in visible where seen.insert(id).inserted {
+        guard result.count < maxCount else { break }
+        if let window = resolve(id) { result.append(window) }
+    }
+    return result
+}
+
 /// Both the button and Control-Command-F toggle the current state. A successful
 /// write can precede the Space transition, and a timeout can still mean delivery.
 func opdFullScreenFallback(
