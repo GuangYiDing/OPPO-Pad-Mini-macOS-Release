@@ -36,7 +36,7 @@ char PE_builtin_boot_args[] =
     "useractivityd,UniversalControl,AirPlay+Receiver,ContinuityCaptureAgent,"
     "SidecarRelay,SidecarDisplayAgent,avconferenced,callservicesd,chronod,"
     "iPhone+Mirroring "
-    "osver-cap=Skydive,SkydiveHelper,SkyComputerUseService,CUALockScreenGuardian"
+    "osver-cap=Skydive,SkydiveHelper,SkyComputerUseService,SkyComputerUseClient,CUALockScreenGuardian"
     " platform-sleep=1 opd-gpu-restart=1 opd-dispidle=1 opd-quiet=1";
 
 volatile uint32_t native_keyevents_stage;
