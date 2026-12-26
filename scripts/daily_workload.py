@@ -933,7 +933,12 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
 
     tag = args.tag or f"{scenario_name}-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
     out_dir = Path(args.out_dir) / tag
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # Claim the run directory before writing anything: ticks append, but reports replace.
+    try:
+        out_dir.mkdir(parents=True)
+    except FileExistsError:
+        print(f"ERROR: {out_dir} already exists. Choose a new --tag or --out-dir.", file=sys.stderr)
+        return 2
     if mode == "run":
         (out_dir / "scenario_resolved.json").write_text(json.dumps(scenario, ensure_ascii=False, indent=2) + "\n")
 
@@ -1515,7 +1520,7 @@ def cmd_list_scenarios(_args: argparse.Namespace) -> int:
 
 
 def _add_common_monitor_args(ap: argparse.ArgumentParser) -> None:
-    ap.add_argument("--tag", help="Run tag (default: <scenario>-YYYYMMDD-HHMMSS)")
+    ap.add_argument("--tag", help="New directory under --out-dir, must not exist (default: <scenario>-YYYYMMDD-HHMMSS)")
     ap.add_argument("--out-dir", default=str(ROOT / "out" / "daily-workload"), help="Parent output directory")
     ap.add_argument("--host", help="Override SSH target (e.g. macos@<pad-ip>)")
     ap.add_argument("--interval", type=int, default=2, help="Sampling interval in seconds (default 2)")
