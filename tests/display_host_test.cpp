@@ -398,6 +398,40 @@ static void test_dpu_vblank_irq_state_machine() {
     assert(shouldReleaseWedgedSwap(true, false));
 }
 
+static void test_mdss_clkgate_guards_and_l20_drain() {
+    // 1. Hot-Toggle First: default OFF; DP veto blocks gating on any DP state
+    MdssClkGateState st = {};
+    assert(st.enable == 0u && st.gated == 0u && st.activeUsers == 0u);
+    assert(!mdssClkGateAllowed(false, true, false, false, false, 0, 0u));
+    assert(!mdssClkGateAllowed(true, false, false, false, false, 0, 0u));
+    assert(!mdssClkGateAllowed(true, true, true, false, false, 0, 0u));  // dpoutHwOn
+    assert(!mdssClkGateAllowed(true, true, false, true, false, 0, 0u));  // dpActive
+    assert(!mdssClkGateAllowed(true, true, false, false, true, 0, 0u));  // dpHasDisplay
+    assert(!mdssClkGateAllowed(true, true, false, false, false, 4, 0u)); // dpEnableMode
+    assert(!mdssClkGateAllowed(true, true, false, false, false, 0, 1u)); // dpWantMode
+    assert(mdssClkGateAllowed(true, true, false, false, false, 0, 0u));
+
+    // 2. L-20 two-phase Dekker entry + drain barrier
+    assert(mdssClkGateTryEnter(&st) && st.activeUsers == 1u);
+    st.gated = 1u; // Phase 1: gate blocks any new reader
+    assert(!mdssClkGateTryEnter(&st) && st.activeUsers == 1u);
+    struct DrainCtx { MdssClkGateState *s; uint32_t spins; } ctx = { &st, 0u };
+    auto pauseClearAt3 = [](void *p) {
+        auto *c = static_cast<DrainCtx *>(p);
+        if (++c->spins == 3u) mdssClkGateLeave(c->s);
+    };
+    assert(mdssClkGateDrainUsers(&st, 10u, pauseClearAt3, &ctx));
+    assert(ctx.spins == 3u && st.activeUsers == 0u && st.drainTimeouts == 0u);
+
+    // 3. Bounded drain timeout increments drainTimeouts and returns false
+    st.activeUsers = 1u;
+    uint32_t spins = 0u;
+    auto pauseNoop = [](void *p) { ++(*static_cast<uint32_t *>(p)); };
+    assert(!mdssClkGateDrainUsers(&st, 5u, pauseNoop, &spins));
+    assert(spins == 5u && st.drainTimeouts == 1u);
+    st.activeUsers = 0u;
+}
+
 int main() {
     testNativeBrightness();
     test_fps_modes_and_batches();
@@ -405,7 +439,8 @@ int main() {
     testScreenOffPacing();
     test_dci_p3_edid_chromaticity();
     test_dpu_vblank_irq_state_machine();
+    test_mdss_clkgate_guards_and_l20_drain();
     if (idle_display_tests::run() != 0) return 1;
-    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ)\n");
+    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, MDSS ClkGate L-20)\n");
     return 0;
 }

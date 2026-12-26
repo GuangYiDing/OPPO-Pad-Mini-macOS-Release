@@ -67,6 +67,8 @@ void sm8845_ufs_run_bench(void);
 uint64_t sm8845_ufs_get_io_ops(void);
 uint32_t sm8845_ufs_get_inflight(void);
 void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
+int  sm8845_ufs_ah8_status(uint32_t out[9]);
+int  sm8845_ufs_ah8_set(uint32_t req_ms, uint32_t out[9]);
 int  opd2515_battery_chg_suspend(uint32_t sec);
 void opd2515_battery_chg_resume(void);
 void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
@@ -680,7 +682,7 @@ static void applyThermalProfile(uint8_t p) {
 }
 
 __attribute__((noinline))
-static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t sumBusyPm, bool uiActive, bool inputActive) {
+static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t sumBusyPm, bool uiActive, bool inputActive, bool pacedOff) {
     static constexpr DdrCpuAutoConfig kDdrCpuCfg = {};
     if (opd2515_lpm_is_sleeping()) return;
     const uint32_t swaps = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE);
@@ -715,9 +717,16 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
     gDdr.lastUfsOps = ufsOps;
     Opd2515GpuTelemetry gt = {};
     opd2515_gpu_get_telemetry(&gt);
-    const uint32_t targetKbps = ddrAutoStepCpuOnly(kDdrCpuCfg, gDdr.autoSt,
-                                                   busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
-                                                   uiActive, ufsActive, inputActive);
+    const DdrCpuAutoConfig darkCfg = darkStandbyDdrConfig(kDdrCpuCfg);
+    const DdrCpuAutoConfig &effCfg = pacedOff ? darkCfg : kDdrCpuCfg;
+    const uint32_t targetKbps = ddrAutoStepCpuOnly(effCfg, gDdr.autoSt,
+                                                   pacedOff ? 0u : busiestPerf,
+                                                   pacedOff ? 0u : busiestPrime,
+                                                   pacedOff ? 0u : sumBusyPm,
+                                                   pacedOff ? 0u : gt.busyPct,
+                                                   pacedOff ? false : uiActive,
+                                                   ufsActive,
+                                                   pacedOff ? false : inputActive);
     if (targetKbps != 0u) {
         if (targetKbps >= kDdrCpuCfg.highKbps) {
             if (ddrVoteKbps(targetKbps, true, true) == 0) {
@@ -929,6 +938,14 @@ static void govHandleEmergencyShutdown(uint8_t reason, int32_t dieDeciC, int32_t
     psciSystemOff();
 }
 
+// Hot-Toggle First (AGENTS.md §II.3): dark standby pacing (557 MHz CPU cap, 64 ms tick,
+// 2-tick DDR floor) and auto C4 <-> CL5 during settled screen-off both default OFF so
+// background SSH builds / audio / AirPlay keep stock screen-off ceilings until opted in.
+// Opt in/out at runtime via serial `pm darkpace on|off|status` and `pm darkcl5 on|off|status`.
+static volatile uint32_t gDarkPaceEnable = 0u;
+static volatile uint32_t gDarkCl5Enable  = 0u;
+static volatile uint32_t gDarkCl5Applied = 0u;
+
 __attribute__((noinline))
 static void govTickOnce() {
     const uint64_t nowAbs = mach_absolute_time();
@@ -1076,6 +1093,8 @@ static void govTickOnce() {
     const bool fastSwapActive  = (fastSwapAbs != 0ULL && absDeltaMs(nowAbs, fastSwapAbs) < 60ULL);
     const bool off             = opd2515_buttons_is_screen_off() != 0;
     const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
+    const bool darkPaceEnable  = __atomic_load_n(&gDarkPaceEnable, __ATOMIC_ACQUIRE) != 0u;
+    const bool darkPaceActive  = pacedOff && darkPaceEnable;
     const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
     const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
 
@@ -1106,8 +1125,9 @@ static void govTickOnce() {
             }
             gGov.cfg[d].allowBoost = !pacedOff && (d == 1u) && turbo &&
                                      !(allCoreHot && __atomic_load_n(&gMcHotCapKhz[1], __ATOMIC_ACQUIRE) > 0u);
-            const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
-                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff);
+            const uint32_t tceil = darkStandbyCpuCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
+                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx,
+                pacedOff, darkPaceEnable);
             const uint32_t prev  = gGov.dom[d].curIdx;
             const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                               gGov.cfg[d], gGov.dom[d],
@@ -1124,7 +1144,25 @@ static void govTickOnce() {
     // 3b. Wave 1/4 (docs/34 T1.2 + T4.2) CPU-only decoupled DDR/LLCC bandwidth auto-scaling.
     // Decoupled from gGov.freqGovOn so `freq gov off` never silently freezes DDR at 4.8 GB/s.
     // K4.2: pass `inputActive` (real touch/HID only, never fastSwap) to hold 16.5 GB/s during active bursts.
-    govTickDdrAuto(busiest[0], busiest[1], sumBusyPm, uiActive, inputActive);
+    {
+        bool applied = (__atomic_load_n(&gDarkCl5Applied, __ATOMIC_ACQUIRE) != 0u);
+        uint32_t nextMode = 0u;
+        const bool wantSet = darkCl5ModeTransition(
+            __atomic_load_n(&gDarkCl5Enable, __ATOMIC_ACQUIRE) != 0u,
+            opd2515_lpm_is_sleeping() != 0,
+            pacedOff,
+            opd2515_psci_idle_get_mode(),
+            applied,
+            nextMode);
+        if (wantSet) {
+            if (opd2515_psci_idle_set_mode(nextMode) == 0) {
+                __atomic_store_n(&gDarkCl5Applied, (nextMode == 2u) ? 1u : 0u, __ATOMIC_RELEASE);
+            }
+        } else if (!applied) {
+            __atomic_store_n(&gDarkCl5Applied, 0u, __ATOMIC_RELEASE);
+        }
+    }
+    govTickDdrAuto(busiest[0], busiest[1], sumBusyPm, uiActive, inputActive, darkPaceActive);
 }
 
 static uint32_t gGovWakeEvt = 0u;
@@ -1154,8 +1192,11 @@ static void govThreadMain(void *, wait_result_t) {
         if (opd2515_lpm_is_sleeping()) {
             IOSleep(250u);
         } else {
+            const bool darkPaceNow = (opd2515_buttons_is_sleep_paced() != 0) &&
+                                     (__atomic_load_n(&gDarkPaceEnable, __ATOMIC_ACQUIRE) != 0u);
+            const uint32_t tickMs = darkPaceNow ? 64u : 12u;
             __atomic_store_n(&gGovInShortSleep, 1u, __ATOMIC_RELEASE);
-            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, 12u, NSEC_PER_MSEC);
+            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, tickMs, NSEC_PER_MSEC);
             thread_block(THREAD_CONTINUE_NULL);
             __atomic_store_n(&gGovInShortSleep, 0u, __ATOMIC_RELEASE);
         }
@@ -1607,6 +1648,10 @@ enum Stage7Cmd : uint32_t {
     kCmdThermalNtc     = 35,
     kCmdThermalNtcLive = 36,
     kCmdSysId          = 37,
+    kCmdUfsAh8Status   = 38,
+    kCmdUfsAh8Set      = 39,
+    kCmdDarkCl5Set     = 40,
+    kCmdDarkPaceSet    = 41,
 };
 
 static volatile uint32_t gPendingCmd = kCmdNone;
@@ -1635,6 +1680,42 @@ static uint32_t parseU32(const char *&p) {
     return v;
 }
 
+// ============================================================================
+// 6b. UFS 4.0 Hardware Auto-Hibern8 (`ufs ah8 [status|<ms>|0]`, default OFF)
+//     Serialized through sm8845_ufs.c (JEDEC JESD223E §5.2.6 quiesce + DBR==0)
+// ============================================================================
+__attribute__((noinline))
+static void runUfsAh8(bool doSet, uint32_t reqMs) {
+    uint32_t d[9] = {};
+    if (doSet) {
+        const int rc = sm8845_ufs_ah8_set(reqMs, d);
+        if (rc == 0) {
+            sm8845_usbcon_printf(
+                "\r\n[ufs-ah8] SET ms=%u: AHIT=0x%04x->0x%04x(scale=%u,itv=%u) IS=0x%04x(uhes=%u,uhxs=%u) HCS=0x%03x HCLKDIV=0x%x SYS1CLK=0x%x\r\n",
+                reqMs, d[1], d[2], (d[2] >> 10) & 7u, d[2] & 0x3ffu,
+                d[3], (d[3] >> 6) & 1u, (d[3] >> 5) & 1u, d[4], d[7], d[6]);
+        } else if (rc == -3) {
+            sm8845_usbcon_printf(
+                "\r\n[ufs-ah8] BUSY ms=%u: drain timed out (DBR=0x%x HCS=0x%03x inflight=0x%x)\r\n",
+                reqMs, d[5], d[4], sm8845_ufs_get_inflight());
+        } else {
+            sm8845_usbcon_printf(
+                "\r\n[ufs-ah8] REFUSED rc=%d cap=0x%08x hclkdiv=0x%08x req_ms=%u\r\n",
+                rc, d[0], d[7], reqMs);
+        }
+    } else {
+        if (sm8845_ufs_ah8_status(d) != 0) {
+            sm8845_usbcon_printf("\r\n[ufs-ah8] UFS host controller not ready\r\n");
+            return;
+        }
+        const uint32_t hasAutoh8 = (d[0] != 0xffffffffu && (d[0] & (1u << 23)) != 0u) ? 1u : 0u;
+        sm8845_usbcon_printf(
+            "\r\n[ufs-ah8] CAP=0x%08x(autoh8=%u) VER=0x%x AHIT=0x%04x(scale=%u,itv=%u) IS=0x%04x(uhes=%u,uhxs=%u) IE=0x%x HCS=0x%03x DBR=0x%x HCLKDIV=0x%x SYS1CLK=0x%x\r\n",
+            d[0], hasAutoh8, d[1], d[2], (d[2] >> 10) & 7u, d[2] & 0x3ffu,
+            d[3], (d[3] >> 6) & 1u, (d[3] >> 5) & 1u, d[4], d[5], d[6], d[8], d[7]);
+    }
+}
+
 static void stage7Worker(void *, wait_result_t) {
     const uint32_t cmd = __atomic_exchange_n(&gPendingCmd, kCmdNone, __ATOMIC_ACQ_REL);
     const uint32_t a0  = gCmdArg0;
@@ -1644,6 +1725,30 @@ static void stage7Worker(void *, wait_result_t) {
     case kCmdThermalAll:     dumpThermal(true); break;
     case kCmdThermalNtc:     opd2515_spmi_dump_thermal_ntc_ro(); break;
     case kCmdThermalNtcLive: opd2515_spmi_dump_thermal_ntc_live(); break;
+    case kCmdUfsAh8Status:   runUfsAh8(false, 0u); break;
+    case kCmdUfsAh8Set:      runUfsAh8(true, a0); break;
+    case kCmdDarkCl5Set:
+        __atomic_store_n(&gDarkCl5Enable, a0 ? 1u : 0u, __ATOMIC_RELEASE);
+        if (!a0 && __atomic_load_n(&gDarkCl5Applied, __ATOMIC_ACQUIRE) != 0u &&
+            opd2515_lpm_is_sleeping() == 0) {
+            if (opd2515_psci_idle_get_mode() != 2u || opd2515_psci_idle_set_mode(1u) == 0) {
+                __atomic_store_n(&gDarkCl5Applied, 0u, __ATOMIC_RELEASE);
+            }
+        }
+        thread_wakeup(reinterpret_cast<event_t>(&gGovWakeEvt));
+        sm8845_usbcon_printf("\r\n[pm] darkcl5: enable=%u applied=%u idle_mode=%u\r\n",
+                             __atomic_load_n(&gDarkCl5Enable, __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&gDarkCl5Applied, __ATOMIC_ACQUIRE),
+                             opd2515_psci_idle_get_mode());
+        break;
+    case kCmdDarkPaceSet:
+        __atomic_store_n(&gDarkPaceEnable, a0 ? 1u : 0u, __ATOMIC_RELEASE);
+        thread_wakeup(reinterpret_cast<event_t>(&gGovWakeEvt));
+        sm8845_usbcon_printf("\r\n[pm] darkpace: enable=%u active=%u\r\n",
+                             __atomic_load_n(&gDarkPaceEnable, __ATOMIC_ACQUIRE),
+                             (opd2515_buttons_is_sleep_paced() != 0 &&
+                              __atomic_load_n(&gDarkPaceEnable, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u);
+        break;
     case kCmdThermalGovOn:
         __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
         (void)ensureGovThreadStarted();
@@ -1939,6 +2044,15 @@ static int parseStage7Cmd(const char *line) {
         dispatchStage7(kCmdUfsBench);
         return 1;
     }
+    if (strcmp(line, "ufs ah8") == 0 || strcmp(line, "ufs ah8 status") == 0) {
+        dispatchStage7(kCmdUfsAh8Status);
+        return 1;
+    }
+    if (strncmp(line, "ufs ah8 ", 8) == 0) {
+        const char *p = line + 8;
+        dispatchStage7(kCmdUfsAh8Set, parseU32(p));
+        return 1;
+    }
     if (strcmp(line, "isa") == 0 || strcmp(line, "isa status") == 0) {
         uint64_t isar0 = 0;
         __asm__ volatile("mrs %0, ID_AA64ISAR0_EL1" : "=r"(isar0));
@@ -2051,6 +2165,31 @@ static int parseStage7Cmd(const char *line) {
     if (strcmp(line, "pm idle c4") == 0)     { dispatchStage7(kCmdPmIdleSet, 1u); return 1; }
     if (strcmp(line, "pm idle cl5") == 0)    { dispatchStage7(kCmdPmIdleSet, 2u); return 1; }
     if (strcmp(line, "pm idle ss3") == 0)    { dispatchStage7(kCmdPmIdleSet, 3u); return 1; }
+    if (strcmp(line, "pm darkcl5") == 0 || strcmp(line, "pm darkcl5 status") == 0) {
+        sm8845_usbcon_printf("\r\n[pm] darkcl5: enable=%u applied=%u idle_mode=%u\r\n",
+                             __atomic_load_n(&gDarkCl5Enable, __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&gDarkCl5Applied, __ATOMIC_ACQUIRE),
+                             opd2515_psci_idle_get_mode());
+        return 1;
+    }
+    if (strcmp(line, "pm darkcl5 on") == 0 || strcmp(line, "pm darkcl5 1") == 0) {
+        dispatchStage7(kCmdDarkCl5Set, 1u); return 1;
+    }
+    if (strcmp(line, "pm darkcl5 off") == 0 || strcmp(line, "pm darkcl5 0") == 0) {
+        dispatchStage7(kCmdDarkCl5Set, 0u); return 1;
+    }
+    if (strcmp(line, "pm darkpace") == 0 || strcmp(line, "pm darkpace status") == 0) {
+        const uint32_t en = __atomic_load_n(&gDarkPaceEnable, __ATOMIC_ACQUIRE);
+        sm8845_usbcon_printf("\r\n[pm] darkpace: enable=%u active=%u\r\n",
+                             en, (opd2515_buttons_is_sleep_paced() != 0 && en != 0u) ? 1u : 0u);
+        return 1;
+    }
+    if (strcmp(line, "pm darkpace on") == 0 || strcmp(line, "pm darkpace 1") == 0) {
+        dispatchStage7(kCmdDarkPaceSet, 1u); return 1;
+    }
+    if (strcmp(line, "pm darkpace off") == 0 || strcmp(line, "pm darkpace 0") == 0) {
+        dispatchStage7(kCmdDarkPaceSet, 0u); return 1;
+    }
     if (strncmp(line, "pm sleep", 8) == 0 && (line[8] == '\0' || line[8] == ' ')) {
         const char *p = line + 8;
         uint32_t sec = parseU32(p);
