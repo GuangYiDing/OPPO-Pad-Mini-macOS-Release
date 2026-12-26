@@ -319,6 +319,44 @@ void testQd1FallbackAndDescriptors() {
     assert(opd_ufs_utrd_dw7(64u) == (((1024u / 4u) << 16) | 64u));
 }
 
+void testPipelinedBatchPartialAcquire() {
+    OpdUfsQueueState q = {};
+    opd_ufs_q_init(&q, 16);
+
+    // Pre-occupy 14 of 16 slots so only 2 slots remain free
+    uint32_t busy[14] = {};
+    for (uint32_t i = 0; i < 14; ++i) {
+        assert(opd_ufs_q_alloc_slot(&q, &busy[i]));
+        assert(opd_ufs_q_mark_inflight(&q, busy[i]));
+    }
+
+    // Batch of 4: acquire slot 0 (14) + non-blocking slots up to n=4 -> gets k=2 (slots 14, 15) without deadlock
+    uint32_t batch[4] = {};
+    assert(opd_ufs_q_alloc_slot(&q, &batch[0]));
+    uint32_t k = 1u;
+    while (k < 4u && opd_ufs_q_alloc_slot(&q, &batch[k])) {
+        k++;
+    }
+    assert(k == 2u && batch[0] == 14u && batch[1] == 15u);
+    uint32_t mask = 0u;
+    for (uint32_t i = 0; i < k; ++i) {
+        assert(opd_ufs_q_mark_inflight(&q, batch[i]));
+        mask |= (1u << batch[i]);
+    }
+    assert(q.cur_inflight == 16u);
+
+    // Hardware completes batch slots out-of-order (15 first, then 14)
+    assert(opd_ufs_q_reap_hw_dbr(&q, 0xffffu ^ (1u << 15), true) == (1u << 15));
+    assert(opd_ufs_q_is_done(&q, 15) && !opd_ufs_q_is_done(&q, 14));
+    assert(opd_ufs_q_reap_hw_dbr(&q, 0xffffu ^ mask, true) == (1u << 14));
+    assert(opd_ufs_q_is_done(&q, 14));
+
+    for (uint32_t i = 0; i < k; ++i) opd_ufs_q_free_slot(&q, batch[i]);
+    (void)opd_ufs_q_reap_hw_dbr(&q, 0u, false);
+    for (uint32_t i = 0; i < 14; ++i) opd_ufs_q_free_slot(&q, busy[i]);
+    assert(q.cur_inflight == 0u && q.alloc_mask == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -326,6 +364,7 @@ int main() {
     testEspWriteWindowSecurity();
     testMultiSlotQueueAndOutOfOrderReap();
     testQd1FallbackAndDescriptors();
-    std::printf("PASS: ufs_queue_host_test (4/4 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
+    testPipelinedBatchPartialAcquire();
+    std::printf("PASS: ufs_queue_host_test (5/5 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback, pipelined partial batch + ASan/UBSan)\n");
     return 0;
 }

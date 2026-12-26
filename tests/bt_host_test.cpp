@@ -1339,6 +1339,74 @@ void test_host_rand_addr_timeout_and_retry_cap() {
     }
 }
 
+static void test_bt_hid_input_detection() {
+    OpdBtEngine e;
+    opd_bt_engine_init(&e);
+    EmitLog host;
+
+    // 1. Classic L2CAP HID Interrupt (PSM=0x0013) handshake on handle 0x000b
+    uint8_t connReq[17] = {
+        0x02, 0x0b, 0x20, 12, 0,  /* HCI ACL: hdl=0x000b PB=2 len=12 */
+        8, 0, 0x01, 0x00,         /* L2CAP len=8 CID=0x0001 (Signaling) */
+        0x02, 0x01, 4, 0,         /* ConnReq id=1 len=4 */
+        0x13, 0x00,               /* PSM=0x0013 (HID Interrupt) */
+        0x44, 0x00                /* scid=0x0044 (host) */
+    };
+    assert(opd_bt_process_host_pkt(&e, connReq, sizeof(connReq), 100u, EmitLog::emit, &host));
+    assert(e.hid_chans[0].state == 1u && e.hid_chans[0].local_cid == 0x0044u);
+
+    uint8_t connResp[21] = {
+        0x02, 0x0b, 0x20, 16, 0,
+        12, 0, 0x01, 0x00,
+        0x03, 0x01, 8, 0,         /* ConnResp id=1 len=8 */
+        0x55, 0x00,               /* dcid=0x0055 (remote) */
+        0x44, 0x00,               /* scid=0x0044 (local) */
+        0x00, 0x00, 0x00, 0x00    /* result=0, status=0 */
+    };
+    opd_bt_process_chip_pkt(&e, connResp, sizeof(connResp), 105u, EmitLog::emit, &host);
+    assert(!e.hid_input_seen && e.hid_chans[0].state == 2u && e.hid_chans[0].remote_cid == 0x0055u);
+
+    // Classic HID report arrives on CID=0x0044 -> hid_input_seen=true
+    uint8_t hidRep[14] = {
+        0x02, 0x0b, 0x20, 9, 0,
+        5, 0, 0x44, 0x00,
+        0xa1, 0x01, 0x00, 0x05, 0xfe
+    };
+    opd_bt_process_chip_pkt(&e, hidRep, sizeof(hidRep), 110u, EmitLog::emit, &host);
+    assert(e.hid_input_seen && e.hid_rx == 1u);
+
+    // Non-HID L2CAP channel (e.g. A2DP CID=0x0048) must NOT trigger hid_input_seen
+    uint8_t a2dpPkt[14] = {
+        0x02, 0x0b, 0x20, 9, 0,
+        5, 0, 0x48, 0x00,
+        0x80, 0x60, 0x01, 0x02, 0x03
+    };
+    opd_bt_process_chip_pkt(&e, a2dpPkt, sizeof(a2dpPkt), 115u, EmitLog::emit, &host);
+    assert(!e.hid_input_seen && e.hid_rx == 1u);
+
+    // Disconnect Complete evicts Classic HID channel
+    uint8_t discEvt[6] = { 0x04, 0x05, 0x04, 0x00, 0x0b, 0x00 };
+    opd_bt_process_chip_pkt(&e, discEvt, sizeof(discEvt), 120u, EmitLog::emit, &host);
+    opd_bt_process_chip_pkt(&e, hidRep, sizeof(hidRep), 125u, EmitLog::emit, &host);
+    assert(!e.hid_input_seen && e.hid_rx == 1u);
+
+    // 2. BLE HOGP ATT Handle Value Notification (CID=0x0004, op=0x1b, <=48B) on LE handle
+    uint8_t leConn[22] = { 0x04, 0x3e, 19, 0x01, 0x00, 0x40, 0x00, 0x00, 0x01 };
+    opd_bt_process_chip_pkt(&e, leConn, sizeof(leConn), 200u, EmitLog::emit, &host);
+    uint8_t attNotif[15] = {
+        0x02, 0x40, 0x20, 10, 0,
+        6, 0, 0x04, 0x00,         /* CID=0x0004 (ATT) */
+        0x1b, 0x2a, 0x00, 0x01, 0x02, 0x03 /* ATT Handle Value Notification */
+    };
+    opd_bt_process_chip_pkt(&e, attNotif, sizeof(attNotif), 210u, EmitLog::emit, &host);
+    assert(e.hid_input_seen && e.hid_rx == 2u);
+
+    // ATT Read Response (op=0x0b) must NOT trigger hid_input_seen
+    attNotif[9] = 0x0bu;
+    opd_bt_process_chip_pkt(&e, attNotif, sizeof(attNotif), 215u, EmitLog::emit, &host);
+    assert(!e.hid_input_seen && e.hid_rx == 2u);
+}
+
 } // namespace
 
 int main() {
@@ -1356,6 +1424,7 @@ int main() {
     test_hci_scan_serialization_bug3();
     test_host_rand_addr_and_madv_during_conn();
     test_rlist_translation_and_serialization();
+    test_bt_hid_input_detection();
     test_rlist_multibatch_abort_recovery();
     test_host_rand_addr_timeout_and_retry_cap();
     std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");

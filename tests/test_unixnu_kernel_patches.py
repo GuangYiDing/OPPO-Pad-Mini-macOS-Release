@@ -116,6 +116,8 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "swap_high_pct",
                 "XNU_TARGET_OS_OSX",
                 "vm: macOS proactive swap watermark",
+                "vm_swap_high_pct = 40;",
+                "VM_PAGE_COMPRESSOR_COUNT",
             ],
             "0029-upstream-macos-gpu-bundles-sandbox-map.patch": [
                 "gpu-bundle-mmap",
@@ -298,6 +300,8 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         self.assertIsNotNone(m, "KeyStoreProbe.cpp missing strong PE_builtin_boot_args[] definition")
         self.assertNotIn("__attribute__((weak))", ks, "Kernel drivers must not define weak symbols")
         builtin_val = "".join(re.findall(r'"([^"]*)"', m.group(1)))
+        self.assertNotIn("vm_max_num_swap_files=", builtin_val)  # keep compressor submap at 14G so kmem_data_private stays 1105M for ADSP/WPSS/GPU
+        self.assertIn("vm-swapin-io=1", builtin_val)
         vm = re.search(r'(?:^|\s)vmm-hide=(\S+)', builtin_val)
         self.assertIsNotNone(vm, f"PE_builtin_boot_args missing vmm-hide=...: {builtin_val!r}")
         vmm_hide = vm.group(1)
@@ -816,6 +820,21 @@ int main(void) {
             self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stdout}\n{c_res.stderr}")
             r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=30)
             self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+
+
+    def test_ufs_pipelined_io_patch_and_series(self) -> None:
+        series = (XNU_DIR / "series").read_text(encoding="utf-8").splitlines()
+        self.assertIn("0045-opd2515-ufs-pipelined-io.patch", series)
+        patch = (XNU_DIR / "0045-opd2515-ufs-pipelined-io.patch").read_text(encoding="utf-8")
+        for needle in (
+            "+int sm8845_ufs_readv(",
+            "+ufs_try_acquire_slot(",
+            "+run_rw_batch(",
+            "+#define UFS_BATCH_MAX 4u",
+            "+\t\t__atomic_fetch_add(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);",
+            "+\t\tif (!opd_ufs_permitted(check, rd32(utrd + 0u), slots[i], &pol)) {",
+        ):
+            self.assertIn(needle, patch, f"Missing {needle!r} in 0045 patch")
 
 
 if __name__ == "__main__":

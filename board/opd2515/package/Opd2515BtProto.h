@@ -721,6 +721,15 @@ typedef struct {
     uint8_t  pkt[OPD_BT_CHIP_Q_PKT_MAX];
 } OpdBtChipCmdSlot;
 
+#define OPD_BT_HID_CHANS_MAX 8u
+typedef struct {
+    uint16_t hdl;
+    uint16_t psm;
+    uint16_t local_cid;
+    uint16_t remote_cid;
+    uint8_t  state; /* 0=unused, 1=pending, 2=open */
+} OpdBtHidChan;
+
 typedef struct {
     /* Configuration */
     uint8_t  bcm_chipid;     /* 0x98 = BCM_4378 for 0xFC79 */
@@ -767,6 +776,9 @@ typedef struct {
     uint32_t pb_fix;
     uint32_t conn_evts;
     uint32_t enc_evts;
+    uint32_t hid_rx;
+    bool     hid_input_seen;
+    OpdBtHidChan hid_chans[OPD_BT_HID_CHANS_MAX];
 
     /* Read-only HFP/SCO protocol telemetry (`bt status` / `bt trace`) */
     uint32_t sco_setup_cmds;
@@ -877,6 +889,8 @@ static inline void opd_bt_engine_clear_links(OpdBtEngine *e) {
     memset(e->le_handles, 0, sizeof(e->le_handles));
     memset(e->lerdy, 0, sizeof(e->lerdy));
     memset(e->lesec, 0, sizeof(e->lesec));
+    memset(e->hid_chans, 0, sizeof(e->hid_chans));
+    e->hid_input_seen = false;
     memset(e->madv, 0, sizeof(e->madv));
     e->chip_q_head = 0u;
     e->chip_q_tail = 0u;
@@ -938,6 +952,95 @@ static inline bool opd_bt_host_cmd_deferred(const OpdBtEngine *e) {
 static inline bool opd_bt_is_le_handle(const OpdBtEngine *e, uint16_t h) {
     for (uint32_t i = 0; i < e->le_handle_count; ++i) {
         if (e->le_handles[i] == h) return true;
+    }
+    return false;
+}
+
+static inline void opd_bt_hid_evict_handle(OpdBtEngine *e, uint16_t h) {
+    for (uint32_t i = 0u; i < OPD_BT_HID_CHANS_MAX; ++i) {
+        if (e->hid_chans[i].state != 0u && e->hid_chans[i].hdl == h) {
+            memset(&e->hid_chans[i], 0, sizeof(e->hid_chans[i]));
+        }
+    }
+}
+
+static inline void opd_bt_hid_on_l2cap_sig(OpdBtEngine *e, uint16_t hdl, const uint8_t *acl, uint32_t acl_len, bool from_host) {
+    /* L2CAP header (4B: len, cid=0x0001) + signaling header (4B: code, id, slen) */
+    if (acl_len < 8u) return;
+    uint16_t cid = opd_bt_rd16(acl + 2u);
+    if (cid != 0x0001u) return;
+    uint8_t code = acl[4];
+    uint16_t slen = opd_bt_rd16(acl + 6u);
+    if ((uint32_t)slen + 8u > acl_len) return;
+    const uint8_t *sig = acl + 8u;
+    if (code == 0x02u && slen >= 4u) {
+        uint16_t psm = opd_bt_rd16(sig);
+        uint16_t scid = opd_bt_rd16(sig + 2u);
+        if ((psm == 0x0011u || psm == 0x0013u) && scid >= 0x0040u) {
+            OpdBtHidChan *slot = NULL;
+            for (uint32_t i = 0u; i < OPD_BT_HID_CHANS_MAX; ++i) {
+                if (e->hid_chans[i].state == 0u) { slot = &e->hid_chans[i]; break; }
+            }
+            if (slot) {
+                memset(slot, 0, sizeof(*slot));
+                slot->hdl = hdl;
+                slot->psm = psm;
+                if (from_host) slot->local_cid = scid;
+                else           slot->remote_cid = scid;
+                slot->state = 1u;
+            }
+        }
+    } else if (code == 0x03u && slen >= 8u) {
+        uint16_t dcid = opd_bt_rd16(sig);
+        uint16_t scid = opd_bt_rd16(sig + 2u);
+        uint16_t res  = opd_bt_rd16(sig + 4u);
+        for (uint32_t i = 0u; i < OPD_BT_HID_CHANS_MAX; ++i) {
+            OpdBtHidChan *c = &e->hid_chans[i];
+            if (c->state != 1u || c->hdl != hdl) continue;
+            if (from_host && c->remote_cid == scid) {
+                if (res == 0u && dcid >= 0x0040u) { c->local_cid = dcid; c->state = 2u; }
+                else if (res != 1u) { memset(c, 0, sizeof(*c)); }
+                break;
+            } else if (!from_host && c->local_cid == scid) {
+                if (res == 0u && dcid >= 0x0040u) { c->remote_cid = dcid; c->state = 2u; }
+                else if (res != 1u) { memset(c, 0, sizeof(*c)); }
+                break;
+            }
+        }
+    } else if ((code == 0x06u || code == 0x07u) && slen >= 4u) {
+        uint16_t dcid = opd_bt_rd16(sig);
+        uint16_t scid = opd_bt_rd16(sig + 2u);
+        for (uint32_t i = 0u; i < OPD_BT_HID_CHANS_MAX; ++i) {
+            OpdBtHidChan *c = &e->hid_chans[i];
+            if (c->state == 0u || c->hdl != hdl) continue;
+            bool match = (code == 0x06u)
+                ? (from_host ? (c->remote_cid == dcid && c->local_cid == scid)
+                             : (c->local_cid == dcid && c->remote_cid == scid))
+                : (from_host ? (c->local_cid == dcid && c->remote_cid == scid)
+                             : (c->remote_cid == dcid && c->local_cid == scid));
+            if (match) memset(c, 0, sizeof(*c));
+        }
+    }
+}
+
+static inline bool opd_bt_is_hid_input_acl(OpdBtEngine *e, uint16_t hdl, uint8_t pb,
+                                           const uint8_t *acl, uint32_t acl_len) {
+    if (pb == 1u || acl_len < 5u) return false;
+    uint16_t l2len = opd_bt_rd16(acl);
+    uint16_t cid   = opd_bt_rd16(acl + 2u);
+    if (cid == 0x0001u) {
+        opd_bt_hid_on_l2cap_sig(e, hdl, acl, acl_len, false);
+        return false;
+    }
+    for (uint32_t i = 0u; i < OPD_BT_HID_CHANS_MAX; ++i) {
+        if (e->hid_chans[i].state == 2u && e->hid_chans[i].hdl == hdl &&
+            e->hid_chans[i].local_cid == cid) {
+            return true;
+        }
+    }
+    /* BLE HOGP: ATT Handle Value Notification (op=0x1b) <= 48 B on active LE handle */
+    if (cid == 0x0004u && opd_bt_is_le_handle(e, hdl) && l2len <= 48u && acl[4] == 0x1bu) {
+        return true;
     }
     return false;
 }
@@ -2228,6 +2331,9 @@ static inline bool opd_bt_process_host_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
             p[2] &= 0xcfu;
             e->pb_fix++;
         }
+        if (pb != 1u && n >= 9u) {
+            opd_bt_hid_on_l2cap_sig(e, hdl, p + 5u, n - 5u, true);
+        }
         opd_bt_lerdy_on_host_acl(e, p + 1u, n - 1u);
         opd_bt_lesec_on_host_acl(e, p, n, now_ms);
         return true;
@@ -2241,6 +2347,7 @@ static inline bool opd_bt_process_host_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
 static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t n,
                                            uint32_t now_ms, OpdBtEmitFn emit_to_host, void *ctx) {
     if (!p || !n) return;
+    e->hid_input_seen = false;
     if (p[0] == 0x05u && n >= 5u) {
         /* iceland icebt_iso2acl: H4 ISO (0x05) on a known LE ACL handle -> ACL (0x02) */
         uint16_t hdl = opd_bt_rd16(p + 1u) & 0x0fffu;
@@ -2252,6 +2359,13 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
     if (p[0] == 0x02u) {
         e->acl_rx++;
         if (opd_bt_lesec_on_chip_acl(e, p, n)) return; /* drop late ATT response */
+        if (n >= 9u) {
+            uint16_t hf = opd_bt_rd16(p + 1u);
+            if (opd_bt_is_hid_input_acl(e, hf & 0x0fffu, (uint8_t)((hf >> 12) & 3u), p + 5u, n - 5u)) {
+                e->hid_rx++;
+                e->hid_input_seen = true;
+            }
+        }
         if (emit_to_host) emit_to_host(ctx, p, n);
         return;
     }
@@ -2304,6 +2418,7 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
             if (p[3] == 0u) {
                 uint16_t hdl = opd_bt_rd16(p + 4u) & 0x0fffu;
                 opd_bt_track_le_handle(e, hdl, false);
+                opd_bt_hid_evict_handle(e, hdl);
                 if (hdl == e->sco_conn_hdl) e->sco_conn_hdl = 0xffffu;
             }
         } else if (p[1] == 0x08u || p[1] == 0x59u) {

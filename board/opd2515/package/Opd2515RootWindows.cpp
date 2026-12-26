@@ -34,6 +34,7 @@
 
 extern "C" {
 int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
+int sm8845_ufs_readv(const uint64_t *lbas, const uint32_t *counts, void **dsts, uint32_t n);
 void sm8845_usbcon_printf(const char *fmt, ...);
 int sm8845_ufs_gpt_verify(void);
 int sm8845_ufs_set_data_window(uint64_t first_lba, uint64_t blocks, int rw);
@@ -128,10 +129,39 @@ struct NativeUfsStoreRun {
 };
 
 __attribute__((visibility("hidden"))) int native_ufs_store_readv(const NativeUfsStoreRun *runs, uint32_t count) {
-    if (!runs && count) return 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!native_ufs_store_read(runs[i].rel, runs[i].blocks, runs[i].dst)) {
-            return 0;
+    if (!count) return 1;
+    if (!__atomic_load_n(&gDataStore.openMode, __ATOMIC_ACQUIRE) || !runs) return 0;
+    uint32_t idx = 0;
+    while (idx < count) {
+        constexpr uint32_t kRunBatch = 8u;
+        uint64_t lbas[kRunBatch];
+        uint32_t counts[kRunBatch];
+        void *dsts[kRunBatch];
+        uint32_t batch = 0u;
+        while (idx + batch < count && batch < kRunBatch) {
+            const NativeUfsStoreRun &r = runs[idx + batch];
+            if (!r.dst || !r.blocks || r.rel >= gDataStore.openBlocks ||
+                r.blocks > gDataStore.openBlocks - r.rel) {
+                return 0;
+            }
+            if (r.blocks > 64u) {
+                break;
+            }
+            lbas[batch] = gDataStore.openFirst + r.rel;
+            counts[batch] = r.blocks;
+            dsts[batch] = r.dst;
+            batch++;
+        }
+        if (batch > 0u) {
+            if (sm8845_ufs_readv(lbas, counts, dsts, batch) != 0) {
+                return 0;
+            }
+            idx += batch;
+        } else {
+            if (!native_ufs_store_read(runs[idx].rel, runs[idx].blocks, runs[idx].dst)) {
+                return 0;
+            }
+            idx++;
         }
     }
     return 1;
@@ -170,7 +200,8 @@ __attribute__((visibility("hidden"))) unsigned native_ufs_store_gpt_check(void) 
 namespace {
 
 constexpr uint64_t kBlock = 4096;
-constexpr uint32_t kChunk = 256 * 1024;  // 64 x 4 KiB blocks per UFS READ(16)
+constexpr uint32_t kChunk = 256 * 1024;       // 64 x 4 KiB blocks per UFS slot
+constexpr uint32_t kReadChunk = 1024 * 1024;  // 256 x 4 KiB blocks (4-slot pipelined UFS read)
 constexpr size_t kDigestBytes = 48;
 
 uint32_t crc32Le(const uint8_t *p, size_t n)
@@ -251,7 +282,7 @@ IOReturn ufsReadPartition(const UfsPartitionSource &src, uint64_t offset, uint64
 
     IOReturn status = kIOReturnSuccess;
     while (blocksLeft > 0) {
-        const uint32_t take = blocksLeft > 64 ? 64u : static_cast<uint32_t>(blocksLeft);
+        const uint32_t take = blocksLeft > 256 ? 256u : static_cast<uint32_t>(blocksLeft);
         if (sm8845_ufs_read_blocks(lba, take, out) != 0) {
             status = kIOReturnIOError;
             break;
@@ -340,7 +371,7 @@ class Opd2515RootWindow : public IOBlockStorageDevice {
     mutable uint8_t envelopeDigest[kDigestBytes] = {};
     mutable volatile bool envelopeDigestReady = false;
 
-    static constexpr unsigned kReadPool = 8;
+    static constexpr unsigned kReadPool = 4;
     unsigned char *snapshotPool[kReadPool] = {};
     uint32_t poolInUseMask = 0;
     IOLock *lock = nullptr;
@@ -434,7 +465,7 @@ bool Opd2515RootWindow::configureCachedTable(const uint8_t *manifest, uint64_t h
     }
 
     auto *pageHashes = reinterpret_cast<uint8_t *>(tableHashStorage);
-    auto *scratch = static_cast<uint8_t *>(IOMalloc(kChunk));
+    auto *scratch = static_cast<uint8_t *>(IOMalloc(kReadChunk));
     if (!scratch) {
         cachedTableUndo();
         return false;
@@ -445,7 +476,7 @@ bool Opd2515RootWindow::configureCachedTable(const uint8_t *manifest, uint64_t h
     if (!whole || !outer) {
         if (outer) IOFree(outer, sizeof(SHA384_CTX));
         if (whole) IOFree(whole, sizeof(SHA256_CTX));
-        IOFree(scratch, kChunk);
+        IOFree(scratch, kReadChunk);
         cachedTableUndo();
         return false;
     }
@@ -456,7 +487,7 @@ bool Opd2515RootWindow::configureCachedTable(const uint8_t *manifest, uint64_t h
     bool good = true;
     while (good && done < hashBytes) {
         const uint64_t left = hashBytes - done;
-        const uint64_t want = left > kChunk ? kChunk : (left + kBlock - 1) & ~(kBlock - 1);
+        const uint64_t want = left > kReadChunk ? kReadChunk : (left + kBlock - 1) & ~(kBlock - 1);
         if (at + done + want > src->partBytes ||
             ufsReadPartition(*src, at + done, want, scratch) != kIOReturnSuccess) {
             good = false;
@@ -590,15 +621,15 @@ bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *
         dev->release();
     }
 
-    setProperty(kIOMaximumByteCountReadKey, static_cast<uint64_t>(kChunk), 64);
+    setProperty(kIOMaximumByteCountReadKey, static_cast<uint64_t>(kReadChunk), 64);
     setProperty(kIOMaximumByteCountWriteKey, static_cast<uint64_t>(0), 64);
-    setProperty(kIOMaximumBlockCountReadKey, static_cast<uint64_t>(kChunk / 512), 64);
+    setProperty(kIOMaximumBlockCountReadKey, static_cast<uint64_t>(kReadChunk / 512), 64);
     setProperty(kIOMaximumBlockCountWriteKey, static_cast<uint64_t>(0), 64);
 
     lock = IOLockAlloc();
     if (!lock) return false;
     for (unsigned i = 0; i < kReadPool; ++i) {
-        snapshotPool[i] = static_cast<unsigned char *>(IOMalloc(kChunk + kBlock));
+        snapshotPool[i] = static_cast<unsigned char *>(IOMalloc(kReadChunk + kBlock));
         if (!snapshotPool[i]) return false;
     }
     poolInUseMask = 0;
@@ -695,7 +726,7 @@ void Opd2515RootWindow::releaseBuf(unsigned slot)
 
 IOReturn Opd2515RootWindow::readVerified(uint64_t sector, uint32_t bytes, unsigned char *buf)
 {
-    if (!bytes || bytes > kChunk || (bytes & 511) || sector >= capacity || bytes / 512 > capacity - sector)
+    if (!bytes || bytes > kReadChunk || (bytes & 511) || sector >= capacity || bytes / 512 > capacity - sector)
         return kIOReturnBadArgument;
     if (!verified.hashes && !shared) return kIOReturnNotReady;
 
@@ -742,7 +773,7 @@ IOReturn Opd2515RootWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 
     const unsigned slot = acquireBuf(&buf);
     while (src && actual < count * 512) {
         const uint32_t bytes = static_cast<uint32_t>(
-            (count * 512 - actual > kChunk) ? kChunk : (count * 512 - actual));
+            (count * 512 - actual > kReadChunk) ? kReadChunk : (count * 512 - actual));
         result = readVerified(block + actual / 512, bytes, buf);
         if (result != kIOReturnSuccess) break;
         if (buffer->writeBytes(actual, buf, bytes) != bytes) {
@@ -768,7 +799,7 @@ void Opd2515RootWindow::free()
         vrootTableDrop(shared->cache, ops, table);
     }
     for (unsigned i = 0; i < kReadPool; ++i) {
-        if (snapshotPool[i]) { IOFree(snapshotPool[i], kChunk + kBlock); snapshotPool[i] = nullptr; }
+        if (snapshotPool[i]) { IOFree(snapshotPool[i], kReadChunk + kBlock); snapshotPool[i] = nullptr; }
     }
     if (lock) { IOLockFree(lock); lock = nullptr; }
     if (tableHashStorage) { kmem_free(kernel_map, tableHashStorage, tableHashBytes); tableHashStorage = 0; }

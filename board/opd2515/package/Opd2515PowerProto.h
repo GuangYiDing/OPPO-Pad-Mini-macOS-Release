@@ -474,9 +474,9 @@ inline const ThermalPolicyParams &thermalPolicyParams(uint8_t profile) {
     // - CPU two-stage soft/hot caps sit at 80/86/92 C (mcap 2800/2500 MHz) in Balanced and
     //   84/89/95 C (mcap disabled) in Perf, while keeping 105/112/114 C safety floors intact.
     static constexpr ThermalPolicyParams kBalanced = {
-        800, 860, 920,
-        { 880, 960, 1060 },
-        860,
+        840, 890, 950,
+        { 930, 1000, 1070 },
+        900,
         { 2800000u, 2500000u },
         0,
         true, 860, 810,
@@ -723,14 +723,19 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
 
     const uint32_t curIdx = (st.curIdx <= maxIdx) ? st.curIdx : 0u;
     const uint64_t curKhz = levels[curIdx].khz;
-    const uint32_t effHeadroom =
+    uint32_t effHeadroom =
         (smooth && cfg.nonTouchHeadroomPct >= 105u && cfg.nonTouchHeadroomPct <= 160u)
             ? cfg.nonTouchHeadroomPct
             : cfg.headroomPct;
+    // Prevent mid-load (45-59% busy, e.g. IPC/I/O-interleaved UI & WebKit work) from trapping below
+    // UI floor when `headroomPct=145` (break-even 69%) would otherwise compute wantKhz < curKhz.
+    if (!smooth && curIdx < cfg.uiFloorIdx && busyPm >= 450u && effHeadroom < 175u) {
+        effHeadroom = 175u;
+    }
     uint64_t wantKhz = (curKhz * static_cast<uint64_t>(busyPm) * static_cast<uint64_t>(effHeadroom)) / 100000ULL;
-    // Fast burst ramp: at >=75% busy (cold launch, dyld/cs-lazy, HEIC decode), jump at least 2x
-    // instead of creeping 1 OPP step per tick out of 384 MHz idle (suppressed when nonTouchSmooth).
-    if (!smooth && busyPm >= 750u && wantKhz < curKhz * 2ULL) {
+    // Fast burst ramp: at >=60% busy (cold launch, dyld/cs-lazy, HEIC decode, WebKit render), jump
+    // at least 2x instead of creeping 1 OPP step per tick out of 384 MHz idle (suppressed when nonTouchSmooth).
+    if (!smooth && busyPm >= 600u && wantKhz < curKhz * 2ULL) {
         wantKhz = curKhz * 2ULL;
     }
 
@@ -742,11 +747,13 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
         next = lim; // full burst into 3.80 GHz boost tier
     }
 
-    // UI Floor Boost (touch / display swap / HID key) OR heavy burst launch floor (>=75% busy),
-    // yielding under thermal pressure. Eliminates the 384 MHz -> 2.19 GHz multi-tick cold-start lag.
-    if ((uiActive || (!smooth && busyPm >= 750u)) && cfg.uiFloorIdx > 0u && pressure < 2u && !shutdownLatched) {
+    // UI Floor Boost (touch / display swap / HID key) OR burst launch floor (>=60% busy),
+    // yielding under thermal pressure. Eliminates the 384 MHz -> 1.65+ GHz multi-tick cold-start lag.
+    uint32_t activeUiFloor = 0u;
+    if ((uiActive || (!smooth && busyPm >= 600u)) && cfg.uiFloorIdx > 0u && pressure < 2u && !shutdownLatched) {
         uint32_t f = (cfg.uiFloorIdx < lim) ? cfg.uiFloorIdx : lim;
         if (pressure == 1u && f > cfg.yieldFloorIdx) f = cfg.yieldFloorIdx;
+        if (uiActive) activeUiFloor = f;
         if (next < f) {
             next = f;
             if (uiActive) st.uiFloorTicks++;
@@ -760,9 +767,11 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
         next = curIdx + cfg.nonTouchMaxUpStep;
     }
 
-    // Slew-rate guard above 80 C: never jump more than +2 levels in a single 12 ms tick
+    // Slew-rate guard above 80 C: cap climb to +2 levels/tick, while letting active touch/HID
+    // still snap immediately to its bounded UI floor instead of creeping out of 384 MHz.
     if (domTempDeciC > kThermalRiseGuardDeciC && next > curIdx + kThermalRiseMaxStep) {
-        next = curIdx + kThermalRiseMaxStep;
+        const uint32_t slewCap = curIdx + kThermalRiseMaxStep;
+        next = (activeUiFloor > slewCap) ? activeUiFloor : slewCap;
     }
 
     // Immediate drop if ceiling fell below current level; otherwise require 7 quiet ticks (84 ms >= 80 ms)

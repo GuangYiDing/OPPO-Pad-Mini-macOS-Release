@@ -43,6 +43,8 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void IOSleep(unsigned int milliseconds);
 extern int  opd2515_lpm_is_sleeping(void);
 extern void IODelay(unsigned int microseconds);
+extern volatile uint64_t opd2515_ui_hid_abs;
+extern void opd2515_gov_wake_on_input(uint64_t nowAbs);
 extern void *IOMallocData(vm_size_t size);
 extern void IOFreeData(void *address, vm_size_t size);
 extern void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -1056,6 +1058,12 @@ static void pump_on_chip_pkt(void *ctx, uint8_t *p, uint32_t n) {
         }
     }
     opd_bt_process_chip_pkt(&gEngine, p, n, now, rx_push_cb, NULL);
+    if (gEngine.hid_input_seen) {
+        gEngine.hid_input_seen = false;
+        const uint64_t hidNow = mach_absolute_time();
+        __atomic_store_n(&opd2515_ui_hid_abs, hidNow, __ATOMIC_RELEASE);
+        opd2515_gov_wake_on_input(hidNow);
+    }
 }
 
 static void pump_chip_feed_byte(void *ctx, uint8_t b) {

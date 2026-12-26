@@ -1,0 +1,399 @@
+# OPD2515 UFS 4.0 Gear 5 Pipelined Multi-Slot Batch I/O (QD=4 per multi-chunk read/write/readv)
+#
+# Before:
+# - sm8845_ufs_read_blocks() / sm8845_ufs_write_blocks() executed >256 KiB transfers one
+#   256 KiB slot at a time serially, and Opd2515RootWindows native_ufs_store_readv() looped
+#   run-by-run serially despite NativeRamBlock collecting up to 4 concurrent runs (1 MiB).
+#
+# Fix:
+# - Add non-blocking ufs_try_acquire_slot() + run_rw_batch() (UFS_BATCH_MAX=4): acquires slot 0
+#   blocking and slots 1..k-1 non-blocking (100% hold-and-wait deadlock-free), validates
+#   opd_ufs_permitted() on every slot before ringing UTRLDBR with the combined bitmask in
+#   one MMIO write, preserves 0034 g_ufs_read_active SEQ_CST + DDR/ACV boost guard, and
+#   pipelines multi-chunk reads/writes and exported sm8845_ufs_readv().
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -44,6 +44,7 @@
+ uint64_t sm8845_ufs_get_io_ops(void);
+ uint32_t sm8845_ufs_get_inflight(void);
+ void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
++int sm8845_ufs_readv(const uint64_t *lbas, const uint32_t *counts, void **dsts, uint32_t n);
+ int sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
+ int sm8845_ufs_esp_set_lease(uint32_t seconds);
+ int sm8845_ufs_esp_rw_active(void);
+@@ -493,6 +494,20 @@
+ 	}
+ }
+ 
++static bool
++ufs_try_acquire_slot(uint32_t *out_slot)
++{
++	if (g_dead) {
++		return false;
++	}
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	lck_spin_lock(&g_q_lock);
++	bool ok = opd_ufs_q_alloc_slot(&g_q, out_slot);
++	lck_spin_unlock(&g_q_lock);
++	(void)ml_set_interrupts_enabled(intr);
++	return ok;
++}
++
+ static void
+ ufs_release_slot(uint32_t slot, bool timed_out)
+ {
+@@ -710,6 +725,235 @@
+ 		return err;
+ 	}
+ 	return run_cmd_slot_inner(c, dst, src, resp, timeout_us);
++}
++
++#define UFS_BATCH_MAX 4u
++
++__attribute__((noinline))
++static int
++run_rw_batch(bool is_write, int fua, const uint64_t *lbas, const uint32_t *counts,
++    void **dsts, const void **srcs, uint32_t n)
++{
++	uint32_t slots[UFS_BATCH_MAX];
++	uint32_t lens[UFS_BATCH_MAX];
++	uint8_t check[32];
++	uint8_t cdb[16];
++	uint8_t local_resp[64];
++	struct ufs_cmd c;
++	OpdUfsPolicy pol;
++	uint32_t k = 0u, submit_mask = 0u;
++	uint64_t t0;
++	bool all_done = false, batch_err = false;
++
++	if (n == 0u || n > UFS_BATCH_MAX || g_dead) {
++		return -1;
++	}
++	if (!(rd32(g_hc + REG_UTRLRSR) & 1u) || !(rd32(g_hc + REG_HCS) & HCS_UTRLRDY)) {
++		return -1;
++	}
++
++	if (!is_write) {
++		__atomic_fetch_add(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++		void (*hook)(void) = __atomic_load_n(&g_ufs_io_boost_hook, __ATOMIC_ACQUIRE);
++		if (hook != NULL) {
++			hook();
++		}
++	}
++
++	/* Always block for slot 0 only, then non-blocking for slots 1..n-1 (zero hold-and-wait deadlock). */
++	if (!ufs_acquire_slot(&slots[0], false)) {
++		if (!is_write) {
++			__atomic_fetch_sub(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++		}
++		return -1;
++	}
++	k = 1u;
++	while (k < n && ufs_try_acquire_slot(&slots[k])) {
++		k++;
++	}
++
++	pol = current_policy();
++	for (uint32_t i = 0u; i < k; i++) {
++		uint32_t cnt = counts[i];
++		uint32_t len = cnt * BLOCK_SIZE;
++		uint32_t prdt = (len + PAGE_SIZE - 1u) / PAGE_SIZE;
++		if (cnt == 0u || cnt > BUF_BLOCKS || prdt > PRDT_MAX) {
++			batch_err = true;
++			break;
++		}
++		lens[i] = len;
++		vm_offset_t utrd = g_utrd_io + (vm_offset_t)slots[i] * 32u;
++		vm_offset_t ucd  = g_slots[slots[i]].ucd_va;
++		vm_offset_t buf  = g_slots[slots[i]].buf_va;
++		if (is_write && srcs[i] != NULL) {
++			memcpy((void *)buf, srcs[i], len);
++		}
++		cache_sync(buf, len);
++
++		bzero(cdb, sizeof(cdb));
++		if (is_write) {
++			cdb[0] = 0x8a; /* WRITE(16) */
++			cdb[1] = fua ? 0x08u : 0x00u;
++		} else {
++			cdb[0] = 0x88; /* READ(16) */
++		}
++		put_be32(cdb + 2, (uint32_t)(lbas[i] >> 32));
++		put_be32(cdb + 6, (uint32_t)lbas[i]);
++		put_be32(cdb + 10, cnt);
++		if (is_write) {
++			make_write_cmd(&c, cdb, len);
++		} else {
++			make_cmd(&c, 0, cdb, 16, len);
++		}
++
++		bzero((void *)(ucd + UCD_CMD), 32);
++		bzero((void *)(ucd + UCD_RESP), 64);
++		memcpy((void *)(ucd + UCD_CMD), c.upiu, 32);
++		((uint8_t *)(ucd + UCD_CMD))[3] = (uint8_t)slots[i];
++		for (uint32_t e = 0u; e < prdt; e++) {
++			uint64_t pa = kvtophys(buf + (vm_offset_t)e * PAGE_SIZE);
++			uint32_t rem = len - e * PAGE_SIZE;
++			uint32_t bytes = rem < PAGE_SIZE ? rem : PAGE_SIZE;
++			wr32(ucd + UCD_PRDT + 16u * e + 0u, (uint32_t)pa);
++			wr32(ucd + UCD_PRDT + 16u * e + 4u, (uint32_t)(pa >> 32));
++			wr32(ucd + UCD_PRDT + 16u * e + 8u, 0u);
++			wr32(ucd + UCD_PRDT + 16u * e + 12u, bytes - 1u);
++		}
++		wr32(utrd + 0u, opd_ufs_utrd_dw0(!is_write, is_write));
++		wr32(utrd + 4u, 0u);
++		wr32(utrd + 8u, 0x0fu);
++		wr32(utrd + 12u, 0u);
++		wr32(utrd + 28u, opd_ufs_utrd_dw7(prdt));
++		dsb_sy();
++
++		memcpy(check, (const void *)(ucd + UCD_CMD), 32);
++		if (!opd_ufs_permitted(check, rd32(utrd + 0u), slots[i], &pol)) {
++			batch_err = true;
++			break;
++		}
++		cache_sync(ucd, PAGE_SIZE);
++		submit_mask |= (1u << slots[i]);
++	}
++	if (batch_err) {
++		for (uint32_t i = 0u; i < k; i++) {
++			ufs_release_slot(slots[i], false);
++		}
++		if (!is_write) {
++			__atomic_fetch_sub(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++		}
++		return -1;
++	}
++
++	{
++		boolean_t intr = ml_set_interrupts_enabled(FALSE);
++		lck_spin_lock(&g_q_lock);
++		for (uint32_t i = 0u; i < k; i++) {
++			(void)opd_ufs_q_mark_inflight(&g_q, slots[i]);
++		}
++		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) == 0u) {
++			wr32(g_hc + REG_IS, IS_UTRCS);
++		}
++		wr32(g_hc + REG_UTRLDBR, submit_mask);
++		dsb_sy();
++		lck_spin_unlock(&g_q_lock);
++		(void)ml_set_interrupts_enabled(intr);
++	}
++
++	t0 = now_us();
++	for (;;) {
++		uint32_t pending_slot = OPD_UFS_MAX_SLOTS;
++		boolean_t intr = ml_set_interrupts_enabled(FALSE);
++		lck_spin_lock(&g_q_lock);
++		uint32_t reaped = opd_ufs_q_reap_hw_dbr(&g_q, rd32(g_hc + REG_UTRLDBR), false);
++		for (uint32_t i = 0u; i < k; i++) {
++			if (!opd_ufs_q_is_done(&g_q, slots[i])) {
++				pending_slot = slots[i];
++				break;
++			}
++		}
++		if (pending_slot == OPD_UFS_MAX_SLOTS) {
++			all_done = true;
++			lck_spin_unlock(&g_q_lock);
++			(void)ml_set_interrupts_enabled(intr);
++			reaped &= ~submit_mask;
++			while (reaped != 0u) {
++				uint32_t o = (uint32_t)__builtin_ctz(reaped);
++				reaped &= ~(1u << o);
++				thread_wakeup(&g_slots[o].wait_ev);
++			}
++			break;
++		}
++		if (now_us() - t0 > 5000000ULL) {
++			lck_spin_unlock(&g_q_lock);
++			(void)ml_set_interrupts_enabled(intr);
++			break;
++		}
++		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (now_us() - t0 >= 10ULL)) {
++			assert_wait_timeout(&g_slots[pending_slot].wait_ev, THREAD_UNINT, 250, NSEC_PER_MSEC);
++			lck_spin_unlock(&g_q_lock);
++			(void)ml_set_interrupts_enabled(intr);
++			reaped &= ~submit_mask;
++			while (reaped != 0u) {
++				uint32_t o = (uint32_t)__builtin_ctz(reaped);
++				reaped &= ~(1u << o);
++				thread_wakeup(&g_slots[o].wait_ev);
++			}
++			thread_block(THREAD_CONTINUE_NULL);
++		} else {
++			lck_spin_unlock(&g_q_lock);
++			(void)ml_set_interrupts_enabled(intr);
++			reaped &= ~submit_mask;
++			while (reaped != 0u) {
++				uint32_t o = (uint32_t)__builtin_ctz(reaped);
++				reaped &= ~(1u << o);
++				thread_wakeup(&g_slots[o].wait_ev);
++			}
++			__asm__ volatile ("yield" ::: "memory");
++		}
++	}
++
++	if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) == 0u && (rd32(g_hc + REG_IS) & IS_UTRCS)) {
++		wr32(g_hc + REG_IS, IS_UTRCS);
++	}
++
++	for (uint32_t i = 0u; i < k; i++) {
++		bool slot_done = all_done;
++		if (!slot_done) {
++			boolean_t intr = ml_set_interrupts_enabled(FALSE);
++			lck_spin_lock(&g_q_lock);
++			slot_done = opd_ufs_q_is_done(&g_q, slots[i]);
++			lck_spin_unlock(&g_q_lock);
++			(void)ml_set_interrupts_enabled(intr);
++		}
++		if (!slot_done) {
++			ufs_log("BATCH TIMEOUT slot=%u diag: IS=%#x DBR=%#x\n",
++			    slots[i], rd32(g_hc + REG_IS), rd32(g_hc + REG_UTRLDBR));
++			ufs_release_slot(slots[i], true);
++			batch_err = true;
++			continue;
++		}
++		vm_offset_t utrd = g_utrd_io + (vm_offset_t)slots[i] * 32u;
++		vm_offset_t ucd  = g_slots[slots[i]].ucd_va;
++		vm_offset_t buf  = g_slots[slots[i]].buf_va;
++		uint32_t ocs = rd32(utrd + 8u) & 0xffu;
++		cache_sync(ucd, PAGE_SIZE);
++		memcpy(local_resp, (const void *)(ucd + UCD_RESP), 64);
++		if (!is_write) {
++			cache_sync(buf, lens[i]);
++			if (dsts[i] != NULL && ocs == 0u && local_resp[6] == 0 && local_resp[7] == 0) {
++				memcpy(dsts[i], (const void *)buf, lens[i]);
++			}
++		}
++		ufs_release_slot(slots[i], false);
++		if (ocs != 0u || local_resp[6] != 0 || local_resp[7] != 0) {
++			batch_err = true;
++		}
++	}
++
++	if (!is_write) {
++		__atomic_fetch_sub(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++	}
++	return batch_err ? -1 : (int)k;
+ }
+ 
+ static bool
+@@ -1117,6 +1361,49 @@
+ 	}
+ 	if (out_blocks) *out_blocks = g_lun0_blocks;
+ 	if (out_block_size) *out_block_size = BLOCK_SIZE;
++	return 0;
++}
++
++int
++sm8845_ufs_readv(const uint64_t *lbas, const uint32_t *counts, void **dsts, uint32_t n)
++{
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead ||
++	    (n != 0u && (!lbas || !counts || !dsts))) {
++		return -1;
++	}
++	for (uint32_t i = 0u; i < n; i++) {
++		if (counts[i] == 0u || counts[i] > BUF_BLOCKS || dsts[i] == NULL ||
++		    lbas[i] >= g_lun0_blocks || counts[i] > g_lun0_blocks - lbas[i]) {
++			return -1;
++		}
++	}
++	uint32_t idx = 0u;
++	while (idx < n) {
++		uint32_t want = n - idx;
++		if (want > UFS_BATCH_MAX) {
++			want = UFS_BATCH_MAX;
++		}
++		if (want == 1u) {
++			if (read_blocks_lun_into(0, lbas[idx], counts[idx], dsts[idx]) != NULL) {
++				return -1;
++			}
++			__atomic_fetch_add(&g_read_ops, 1u, __ATOMIC_RELAXED);
++			__atomic_fetch_add(&g_read_blocks, counts[idx], __ATOMIC_RELAXED);
++			idx += 1u;
++			continue;
++		}
++		int done = run_rw_batch(false, 0, &lbas[idx], &counts[idx], &dsts[idx], NULL, want);
++		if (done <= 0) {
++			return -1;
++		}
++		uint32_t blk_sum = 0u;
++		for (int j = 0; j < done; j++) {
++			blk_sum += counts[idx + (uint32_t)j];
++		}
++		__atomic_fetch_add(&g_read_ops, (uint64_t)done, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&g_read_blocks, blk_sum, __ATOMIC_RELAXED);
++		idx += (uint32_t)done;
++	}
+ 	return 0;
+ }
+ 
+@@ -1132,8 +1419,28 @@
+ 	if (lba >= g_lun0_blocks || count > g_lun0_blocks - lba) {
+ 		return -1;
+ 	}
+-	/* Lock-free across concurrent callers: each chunk acquires an independent hardware slot! */
++	/* Lock-free across concurrent callers; pipeline up to UFS_BATCH_MAX slots for multi-chunk reads. */
+ 	while (done < count) {
++		if (count - done > BUF_BLOCKS) {
++			uint64_t b_lba[UFS_BATCH_MAX];
++			uint32_t b_cnt[UFS_BATCH_MAX];
++			void *b_dst[UFS_BATCH_MAX];
++			uint32_t n = 0u;
++			uint32_t rem = count - done;
++			while (n < UFS_BATCH_MAX && rem > 0u) {
++				uint32_t ch = (rem > BUF_BLOCKS) ? BUF_BLOCKS : rem;
++				b_lba[n] = lba + done;
++				b_cnt[n] = ch;
++				b_dst[n] = out + (size_t)done * BLOCK_SIZE;
++				done += ch;
++				rem -= ch;
++				n++;
++			}
++			if (sm8845_ufs_readv(b_lba, b_cnt, b_dst, n) != 0) {
++				return -1;
++			}
++			continue;
++		}
+ 		uint32_t chunk = (count - done > BUF_BLOCKS) ? BUF_BLOCKS : (count - done);
+ 		const char *err = read_blocks_lun_into(0, lba + done, chunk, out + (size_t)done * BLOCK_SIZE);
+ 		if (err != NULL) {
+@@ -1230,6 +1537,37 @@
+ 		return -1;
+ 	}
+ 	while (done < count) {
++		if (count - done > BUF_BLOCKS) {
++			uint64_t b_lba[UFS_BATCH_MAX];
++			uint32_t b_cnt[UFS_BATCH_MAX];
++			const void *b_src[UFS_BATCH_MAX];
++			uint32_t n = 0u;
++			uint32_t rem = count - done;
++			while (n < UFS_BATCH_MAX && rem > 0u) {
++				uint32_t ch = (rem > BUF_BLOCKS) ? BUF_BLOCKS : rem;
++				b_lba[n] = lba + done;
++				b_cnt[n] = ch;
++				b_src[n] = in + (size_t)done * BLOCK_SIZE;
++				done += ch;
++				rem -= ch;
++				n++;
++			}
++			uint32_t idx = 0u;
++			while (idx < n) {
++				int k = run_rw_batch(true, fua, &b_lba[idx], &b_cnt[idx], NULL, &b_src[idx], n - idx);
++				if (k <= 0) {
++					return -1;
++				}
++				uint32_t blk_sum = 0u;
++				for (int j = 0; j < k; j++) {
++					blk_sum += b_cnt[idx + (uint32_t)j];
++				}
++				__atomic_fetch_add(&g_write_ops, (uint64_t)k, __ATOMIC_RELAXED);
++				__atomic_fetch_add(&g_write_blocks, blk_sum, __ATOMIC_RELAXED);
++				idx += (uint32_t)k;
++			}
++			continue;
++		}
+ 		uint32_t chunk = (count - done > BUF_BLOCKS) ? BUF_BLOCKS : (count - done);
+ 		uint8_t cdb[16];
+ 		uint8_t resp[64];

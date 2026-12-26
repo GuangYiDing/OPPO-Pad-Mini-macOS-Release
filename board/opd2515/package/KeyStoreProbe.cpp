@@ -24,6 +24,7 @@ extern "C" {
 // than the 27.3 Beta 2+ HIServices symbols absent from 26C5035r. Explicit `vmm-hide=...` or
 // `osver-cap=...` on the command line overrides these defaults.
 char PE_builtin_boot_args[] =
+    "vm-swapin-io=1 "
     "vmm-hide=bluetoothd,BlueTool,sharingd,rapportd,wifip2pd,"
     "adid,fairplayd,fairplaydeviceidentityd,akd,apsd,identityservicesd,imagent,"
     "corebrightnessd,AirPlayXPCHelper,AirPlayUIAgent,ControlCenter,"

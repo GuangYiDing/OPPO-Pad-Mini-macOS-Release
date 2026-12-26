@@ -1089,7 +1089,7 @@ static void govTickOnce() {
         const uint8_t p = __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
         const bool turbo = (__atomic_load_n(&gGov.turboOn, __ATOMIC_ACQUIRE) != 0u);
 
-        const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
+        const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 860);
         const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = shellCapIdx[d];
@@ -2336,8 +2336,8 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
 // Strictly OFF when boot-arg is absent (preserves Hot-Toggle Default OFF bring-up invariant!).
 static uint32_t gStage7BootLevel = 0u;
 static void stage7AutoEnableThread(void *, wait_result_t) {
-    // Wait 75s so boot, desktop login, Wi-Fi/BT, and USB-C serial settle cleanly first
-    IOSleep(75000);
+    // Wait 25s so boot, desktop login, Wi-Fi/BT, and USB-C serial settle before activating Stage 7
+    IOSleep(25000);
     const uint32_t lvl = __atomic_load_n(&gStage7BootLevel, __ATOMIC_ACQUIRE);
     sm8845_usbcon_printf("\r\n[s7] opd-stage7=%u auto-activating verified Stage 7 policy...\r\n", lvl);
     __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);

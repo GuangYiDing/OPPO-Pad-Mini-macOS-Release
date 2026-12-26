@@ -565,6 +565,7 @@ public:
         absolutetime_to_nanoseconds(now, &ns);
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
+        opd2515_gov_wake_on_input(now);
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kMouseReportLen)));
     }
 
@@ -578,6 +579,7 @@ public:
         absolutetime_to_nanoseconds(now, &ns);
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
+        opd2515_gov_wake_on_input(now);
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kTrackpadReportLen)));
     }
 
@@ -609,6 +611,7 @@ public:
         absolutetime_to_nanoseconds(now, &ns);
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
+        opd2515_gov_wake_on_input(now);
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kKbdReportLen)));
     }
 

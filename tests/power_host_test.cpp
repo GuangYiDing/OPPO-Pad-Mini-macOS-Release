@@ -239,9 +239,12 @@ static void testCpuGovernorAndBoost() {
     // 4. Temp rises to 76 C (>= 75 C boost cap): smoothly drops immediately back to sustained 3436.8 MHz (idx 20)!
     assert(cpuGovStep(lvls, 25u, cfg, st, 980u, 760, 20u, 20u, 0u, false, false) == 20u);
 
-    // 5. Slew-rate guard above 80 C: from idx 5 -> max +2 levels (idx 7) per tick
+    // 5. Slew-rate guard above 80 C: non-UI from idx 5 -> max +2 levels (idx 7) per tick,
+    //    while active touch/HID snaps directly from 384 MHz (idx 0) to uiFloorIdx (idx 7) even at 82 C!
     st.curIdx = 5u;
     assert(cpuGovStep(lvls, 25u, cfg, st, 980u, 820, 20u, 20u, 0u, false, false) == 7u);
+    st.curIdx = 0u;
+    assert(cpuGovStep(lvls, 25u, cfg, st, 50u, 820, 20u, 20u, 0u, true, false) == cfg.uiFloorIdx);
 
     // 6. Responsive 145% headroom: 75% busy at UI floor ramps UP instead of trapping at floor
     cfg.headroomPct = 145u;
@@ -293,6 +296,29 @@ static void testCpuGovernorAndBoost() {
         assert(nxt <= 20u);
     }
     assert(st.curIdx == 20u);
+
+    // 11. Mid-load dead-zone regression fix:
+    //     - At 384 MHz idle, 60% busy (e.g. IPC/I/O-interleaved UI work) snaps to >= UI floor in 1 tick
+    //       instead of computing 384 * 0.60 * 1.45 = 334 MHz and staying trapped at 384 MHz.
+    //     - At idx 1 (~556 MHz), 58% busy climbs (175% headroom -> 556 * 0.58 * 1.75 > 556), while
+    //       light 20% background work still decays to 384 MHz after 7 quiet ticks.
+    st.curIdx = 0u;
+    st.quietTicks = 0u;
+    assert(cpuGovStep(lvls, 25u, cfg, st, 600u, 550, 20u, 20u, 0u, false, false) >= cfg.uiFloorIdx);
+    st.curIdx = 1u;
+    st.quietTicks = 0u;
+    assert(cpuGovStep(lvls, 25u, cfg, st, 580u, 550, 20u, 20u, 0u, false, false) > 1u);
+    for (int t = 0; t < 7; ++t) {
+        cpuGovStep(lvls, 25u, cfg, st, 200u, 550, 20u, 20u, 0u, false, false);
+    }
+    assert(st.curIdx == 0u);
+
+    // 12. Balanced profile die headroom: transient 87.2 C die burst on a cool chassis stays press=0
+    //     and keeps Prime boost unlocked, while >= 94 C trips press=1.
+    const ThermalPolicyParams &bal = thermalPolicyParams(kThermalProfileBalanced);
+    assert(diePressureStepProfile(872, 0u, bal) == 0u);
+    assert(bal.boostMaxTempDeciC > 872);
+    assert(diePressureStepProfile(935, 0u, bal) == 1u);
 }
 
 static void testGpuDcvs() {
@@ -466,17 +492,17 @@ static void testWave1ThermalProfiles() {
     const auto &prf = thermalPolicyParams(kThermalProfilePerf);
     const auto &leg = thermalPolicyParams(kThermalProfileLegacy);
     assert(bal.gpuDecoupleDie && bal.gpuPassiveDeciC == 860 && bal.gpuCoolDeciC == 810);
-    assert(bal.dieSoftDeciC == 800 && bal.dieHotDeciC == 920 && bal.mcHotCapKhz[0] == 2800000u && bal.mcHotCapKhz[1] == 2500000u);
+    assert(bal.dieSoftDeciC == 840 && bal.dieHotDeciC == 950 && bal.mcHotCapKhz[0] == 2800000u && bal.mcHotCapKhz[1] == 2500000u);
     assert(prf.gpuDecoupleDie && prf.gpuPassiveDeciC == 980 && prf.gpuCoolDeciC == 930 && prf.shellOffsetDeciC == -20);
     assert(prf.dieSoftDeciC == 840 && prf.dieHotDeciC == 950 && prf.mcHotCapKhz[0] == 0u && prf.mcHotCapKhz[1] == 0u);
     assert(!leg.gpuDecoupleDie && leg.dieSoftDeciC == 750 && leg.mcHotCapKhz[0] == 2500000u && leg.mcHotCapKhz[1] == 2400000u);
 
     // 2. Profile diePressure hysteresis: Balanced stays p=0 at 85 C (no 75 C cliff!)
     uint8_t dp = 0u;
-    dp = diePressureStepProfile(850, dp, bal); assert(dp == 0u);
-    dp = diePressureStepProfile(880, dp, bal); assert(dp == 1u);
-    dp = diePressureStepProfile(840, dp, bal); assert(dp == 1u); // >= 83 C hyst
-    dp = diePressureStepProfile(820, dp, bal); assert(dp == 0u); // < 83 C
+    dp = diePressureStepProfile(880, dp, bal); assert(dp == 0u);
+    dp = diePressureStepProfile(930, dp, bal); assert(dp == 1u);
+    dp = diePressureStepProfile(890, dp, bal); assert(dp == 1u); // >= 88 C hyst
+    dp = diePressureStepProfile(870, dp, bal); assert(dp == 0u); // < 88 C
     dp = diePressureStepProfile(920, 0u, prf); assert(dp == 0u); // Perf stays p=0 at 92 C
     dp = diePressureStepProfile(940, 0u, prf); assert(dp == 1u);
 

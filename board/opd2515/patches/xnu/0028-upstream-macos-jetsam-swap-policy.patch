@@ -21,7 +21,7 @@ cleanly under real desktop workloads:
   macOS APFS Data volumes without MNT_CPROTECT reject with EINVAL unless owner-dataprotect emulates it.
 
 On XNU_TARGET_OS_OSX: align VM_CHECK_MEMORYSTATUS to AVAILABLE_NON_COMPRESSED_MEMORY; trigger proactive
-swapout once the in-core compressor pool reaches vm_swap_high_pct (default 60% on <=8 GiB or 75% on >8 GiB usable RAM, boot-arg clamped 30..90%,
+swapout once the in-core compressor pool reaches vm_swap_high_pct (default 50% on <=8 GiB or 40% on >8 GiB usable RAM, plus physical compressor RAM guard, boot-arg clamped 30..90%,
 exposed via sysctl vm.compressor.swap_high_pct) and wake c_compressor_swap_trigger from c_current_seg_filled();
 promote VM_swapout to T0_PASSIVE (limit=6) at >=vm_swap_high_pct and unthrottled T0 (limit=8) at urgent
 >=85% (92% if vm_swap_high_pct>=85) or vm_compressor_low_on_space(); report vm_swap_low_on_space() on
@@ -140,7 +140,7 @@ index 729ee54..408795f 100644
  	    vm_swapin_iotier_boost_enabled ? "enabled" : "disabled");
 +#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
 +	if (max_mem > (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
-+		vm_swap_high_pct = 75;
++		vm_swap_high_pct = 40;
 +	}
 +	uint32_t swap_high_pct = vm_swap_high_pct;
 +	if (PE_parse_boot_argn("vm_swap_high_pct", &swap_high_pct, sizeof(swap_high_pct))) {
@@ -157,12 +157,12 @@ index 729ee54..408795f 100644
  #if RECORD_THE_COMPRESSED_DATA
  	vm_size_t       c_compressed_record_sbuf_size = 0;
  #endif /* RECORD_THE_COMPRESSED_DATA */
-@@ -2833,6 +2849,53 @@ vm_compressor_swapout_is_ripe()
+@@ -2833,6 +2849,57 @@ vm_compressor_swapout_is_ripe()
  	return is_ripe;
  }
  
 +#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
-+uint32_t vm_swap_high_pct = 60;
++uint32_t vm_swap_high_pct = 50;
 +
 +static bool
 +vm_compressor_incore_pool_at_pct(uint32_t pct)
@@ -172,6 +172,10 @@ index 729ee54..408795f 100644
 +
 +	if (c_segment_pages_compressed_limit > 0 &&
 +	    vm_compressor_pages_compressed() >= ((uint64_t)c_segment_pages_compressed_limit * pct) / 100ULL) {
++		return true;
++	}
++	if (max_mem > 0 &&
++	    ((uint64_t)VM_PAGE_COMPRESSOR_COUNT * PAGE_SIZE_64) >= ((uint64_t)max_mem * pct) / 200ULL) {
 +		return true;
 +	}
 +#if CONFIG_FREEZE
