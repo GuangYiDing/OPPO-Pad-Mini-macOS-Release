@@ -861,16 +861,18 @@ enum OPDSelectionCheck {
 
 /// A cancelled read cannot consume the first poll after switching from a mouse.
 struct OPDSelectionBaseline {
+    enum Decision { case ignore, record, compare }
     private(set) var pending = false
 
     mutating func start(skipExisting: Bool) {
         pending = skipExisting
     }
 
-    mutating func acceptPoll(isCurrent: Bool) -> Bool {
-        guard isCurrent else { return false }
+    mutating func acceptPoll(isCurrent: Bool, windowAvailable: Bool, checkScheduled: Bool) -> Decision {
+        // A transient AX failure must not replace the last focus or cancel a lift retry.
+        guard isCurrent, windowAvailable, !checkScheduled else { return .ignore }
         defer { pending = false }
-        return !pending
+        return pending ? .record : .compare
     }
 }
 

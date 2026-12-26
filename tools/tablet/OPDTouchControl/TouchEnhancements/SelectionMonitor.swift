@@ -883,9 +883,10 @@ final class SelectionMonitor {
                 let valid = generation == self.readGeneration && self.isEnabled && !IsSecureEventInputEnabled()
                     && (baselineOnly || self.canReadSelection) && self.observedPid == expectedPid
                     && NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPid
-                let allowPresentation = self.baseline.acceptPoll(isCurrent: valid)
-                guard valid else { return }
-                self.applyPoll(result, baselineOnly: !allowPresentation)
+                let decision = self.baseline.acceptPoll(isCurrent: valid, windowAvailable: result.focus.window != nil,
+                                                        checkScheduled: self.pendingCheckWork != nil)
+                guard decision != .ignore else { return }
+                self.applyPoll(result, baselineOnly: decision == .record)
             }
         }
     }

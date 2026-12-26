@@ -174,11 +174,17 @@ struct InteractionCoreSwiftTest {
               "a menu-only action cannot follow focus to another window")
         var baseline = OPDSelectionBaseline()
         baseline.start(skipExisting: true)
-        check(!baseline.acceptPoll(isCurrent: false) && baseline.pending, "mouse down invalidated first read")
-        check(!baseline.acceptPoll(isCurrent: true), "retry only records the original mouse selection")
-        check(baseline.acceptPoll(isCurrent: true), "subsequent changes can show the toolbar")
+        func poll(current: Bool = true, window: Bool = true, scheduled: Bool = false) -> OPDSelectionBaseline.Decision {
+            baseline.acceptPoll(isCurrent: current, windowAvailable: window, checkScheduled: scheduled)
+        }
+        check(poll(current: false) == .ignore && baseline.pending, "mouse down invalidated first read")
+        check(poll(window: false) == .ignore && baseline.pending, "unknown window cannot consume the baseline")
+        check(poll() == .record, "retry only records the original mouse selection")
+        check(poll(window: false, scheduled: true) == .ignore, "invalid poll must not cancel a pending lift retry")
+        check(poll(scheduled: true) == .ignore, "the lift retry has priority once the window recovers")
+        check(poll() == .compare, "subsequent changes can show the toolbar")
         baseline.start(skipExisting: false)
-        check(baseline.acceptPoll(isCurrent: true), "always-on mode needs no baseline")
+        check(poll() == .compare, "always-on mode needs no baseline")
         // A Safari selection 100 ms into a 500 ms scroll pause gets no second notification.
         check(abs(OPDSelectionCheck.delay(0.34, now: 10.1, suppressedUntil: 10.5) - 0.4) < 0.001,
               "retain a selection notification until scroll settles")
