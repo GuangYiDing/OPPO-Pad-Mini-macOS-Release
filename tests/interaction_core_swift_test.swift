@@ -65,11 +65,25 @@ struct InteractionCoreSwiftTest {
         let windows: [CGWindowID: String] = [2: "A2", 3: "A3", 4: "B1"]
         let companions = opdCompanionWindows(visible: [1, 4, 4, 2], maxCount: 3) { windows[$0] }
         check(companions == ["B1", "A2"], "visible windows in front-to-back order without duplicates")
+        var queries: [CGWindowID] = []
+        _ = opdCompanionWindows(visible: [1, 4, 2], maxCount: 1) { id in
+            queries.append(id)
+            return windows[id]
+        }
+        check(queries == [1, 4], "stop querying applications when all slots have a window")
         var moves = 0
-        let refused = opdWriteWindowFrame(resize: { .cannotComplete }, move: { moves += 1; return .success })
+        var changes: [Bool] = []
+        let refused = opdWriteWindowFrame(enhancedUI: true, setEnhancedUI: { value in
+            changes.append(value)
+            return value ? .success : .cannotComplete
+        }, resize: { .cannotComplete }, move: { moves += 1; return .success })
+        check(changes == [false, true], "restore an originally enabled AX setting after a timeout")
         check(refused == .cannotComplete && moves == 0, "stop at the first rejected resize")
         var resizes = 0
-        let blocked = opdWriteWindowFrame(resize: { resizes += 1; return .success }, move: { .failure })
+        let blocked = opdWriteWindowFrame(enhancedUI: false, setEnhancedUI: { _ in
+            check(false, "leave an originally disabled AX setting alone")
+            return .failure
+        }, resize: { resizes += 1; return .success }, move: { .failure })
         check(blocked == .failure && resizes == 1, "no retry after a rejected move")
 
         func actions(_ write: AXError, _ button: AXError = .noValue,
@@ -144,6 +158,11 @@ struct InteractionCoreSwiftTest {
         check(!OPDSelectionCheck.acceptsAction(original: "field A", current: "field B", protected: false),
               "focus changed in the same app")
         check(!OPDSelectionCheck.acceptsAction(original: "A", current: "A", protected: true), "protected input")
+        let menuFocus: [Int?] = [12, nil]
+        check(OPDSelectionCheck.acceptsAction(original: menuFocus, current: [12, nil], protected: false),
+              "a menu-only app can copy from the same window without a focused field")
+        check(!OPDSelectionCheck.acceptsAction(original: menuFocus, current: [13, nil], protected: false),
+              "a menu-only action cannot follow focus to another window")
         var baseline = OPDSelectionBaseline()
         baseline.start(skipExisting: true)
         check(!baseline.acceptPoll(isCurrent: false) && baseline.pending, "mouse down invalidated first read")

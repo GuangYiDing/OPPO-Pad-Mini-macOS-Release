@@ -267,14 +267,15 @@ final class SelectionInspector {
     func isCurrent(_ snapshot: SelectionSnapshot) -> Bool {
         let app = AXUIElementCreateApplication(snapshot.pid)
         let focus = currentFocus(app: app, bundleID: snapshot.frontBundleID, poll: false)
-        guard focus.window != nil, let field = focus.focused,
-              OPDSelectionCheck.acceptsAction(original: snapshot.focus, current: focus, protected: protectedInput(field)) else { return false }
+        guard focus.window != nil,
+              OPDSelectionCheck.acceptsAction(original: snapshot.focus, current: focus, protected: protectedInput(focus.focused)) else { return false }
         if let expected = snapshot.identity {
             return selection(in: expected.element, focus: focus)?.identity == expected
         }
         if snapshot.source == "MenuCopyEnabled" {
             return readCachedEditMenuCapabilities(pid: snapshot.pid).canCopy
         }
+        guard let field = focus.focused else { return false }
         return !snapshot.hasSelection && checkEditable(field) && selection(in: field, focus: focus) == nil
     }
 
@@ -336,7 +337,7 @@ final class SelectionInspector {
 
         let isEditable = candidates.contains(where: checkEditable)
         let isWebAreaApp = focus.webArea != nil
-        let canUseMenu = allowMenuFallback && !bundleID.hasPrefix("com.apple.") && !isWebAreaApp
+        let canUseMenu = allowMenuFallback && focus.window != nil && !bundleID.hasPrefix("com.apple.") && !isWebAreaApp
         var caps = EditMenuCapabilities()
         if !isWebAreaApp && (selected != nil || canUseMenu) {
             caps = readCachedEditMenuCapabilities(pid: pid)
@@ -348,9 +349,9 @@ final class SelectionInspector {
             selectedText: selected?.identity.text ?? "",
             exactTopCenterCocoa: exactTopCenter,
             handleGeometry: handleGeom,
-            canCut: caps.canCut || isEditable,
-            canPaste: caps.canPaste || isEditable,
-            isEditable: caps.canCut || isEditable,
+            canCut: focus.focused != nil && (caps.canCut || isEditable),
+            canPaste: focus.focused != nil && (caps.canPaste || isEditable),
+            isEditable: focus.focused != nil && (caps.canCut || isEditable),
             frontBundleID: bundleID,
             source: source,
             identity: selected?.identity,
@@ -1044,6 +1045,10 @@ final class SelectionMonitor {
                 self.pendingInspection = nil
                 guard self.canReadSelection, self.observedPid == pid,
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                guard snap.focus.window != nil else {
+                    self.dismissSelection()
+                    return
+                }
 
                 var anchor = fallbackCocoaPt
                 if let frame = snap.windowFrame, frame.width > 120, frame.height > 120,

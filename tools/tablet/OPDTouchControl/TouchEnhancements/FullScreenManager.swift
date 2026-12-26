@@ -509,12 +509,12 @@ final class FullScreenManager {
         guard let sizeValue = AXValueCreate(.cgSize, &size), let posValue = AXValueCreate(.cgPoint, &pos) else { return false }
         let enhanced = "AXEnhancedUserInterface" as CFString
         let restoreUI = readBoolAttribute(appElem, attribute: "AXEnhancedUserInterface") == true
-            && AXUIElementSetAttributeValue(appElem, enhanced, kCFBooleanFalse) == .success
-        defer {
-            if restoreUI { _ = AXUIElementSetAttributeValue(appElem, enhanced, kCFBooleanTrue) }
-        }
         // A second resize after moving is required by some Chromium windows.
-        let result = opdWriteWindowFrame(resize: {
+        let result = opdWriteWindowFrame(enhancedUI: restoreUI, setEnhancedUI: { enabled in
+            let status = AXUIElementSetAttributeValue(appElem, enhanced, enabled ? kCFBooleanTrue : kCFBooleanFalse)
+            if status != .success { OPDTouchLog.error("AXEnhancedUserInterface update failed: \(status.rawValue)") }
+            return status
+        }, resize: {
             AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
         }, move: {
             AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posValue)
@@ -539,8 +539,7 @@ final class FullScreenManager {
               let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
-        var seen = Set<pid_t>()
-        var candidates: [CGWindowID: (window: AXUIElement, appElem: AXUIElement)] = [:]
+        var owners: [CGWindowID: pid_t] = [:]
         let visible = windows.compactMap { info -> CGWindowID? in
             guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
                   ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0.1,
@@ -548,9 +547,17 @@ final class FullScreenManager {
                   let rect = CGRect(dictionaryRepresentation: bounds), rect.width >= 220, rect.height >= 140,
                   let number = info[kCGWindowNumber as String] as? NSNumber,
                   let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid > 0 else { return nil }
+            owners[number.uint32Value] = pid
+            return number.uint32Value
+        }
+        var seen = Set<pid_t>()
+        var candidates: [CGWindowID: (window: AXUIElement, appElem: AXUIElement)] = [:]
+        return opdCompanionWindows(visible: visible, maxCount: maxCount) { id in
+            guard let pid = owners[id] else { return nil }
             if seen.insert(pid).inserted, let app = NSRunningApplication(processIdentifier: pid),
                !Self.ignoredBundleIDs.contains(app.bundleIdentifier ?? "") {
                 let appElem = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(appElem, 0.2)
                 var list: CFTypeRef?
                 if AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &list) == .success,
                    let elements = list as? [AXUIElement] {
@@ -562,9 +569,6 @@ final class FullScreenManager {
                     }
                 }
             }
-            return number.uint32Value
-        }
-        return opdCompanionWindows(visible: visible, maxCount: maxCount) { id in
             guard let candidate = candidates[id],
                   readBoolAttribute(candidate.window, attribute: "AXFullScreen") != true,
                   readBoolAttribute(candidate.window, attribute: kAXMinimizedAttribute) == false,

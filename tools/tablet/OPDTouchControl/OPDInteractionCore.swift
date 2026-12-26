@@ -861,7 +861,13 @@ struct OPDSelectionBaseline {
 
 // MARK: - Direct-touch full-screen pull
 
-func opdWriteWindowFrame(resize: () -> AXError, move: () -> AXError) -> AXError {
+func opdWriteWindowFrame(enhancedUI: Bool, setEnhancedUI: (Bool) -> AXError,
+                         resize: () -> AXError, move: () -> AXError) -> AXError {
+    // A timed-out AX write can take effect. Restore based on the original value.
+    defer {
+        if enhancedUI { _ = setEnhancedUI(true) }
+    }
+    if enhancedUI { _ = setEnhancedUI(false) }
     let first = resize()
     guard first == .success else { return first }
     let position = move()
