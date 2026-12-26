@@ -10,6 +10,7 @@
 //      rejection, JSON round-trip & malformed/truncated JSON resilience
 //   6) Anti-bruteforce lockout state machine: 5 (30s) / 8 (300s) / 10 (forceNative),
 //      clock-rollback guard, success reset, JSON round-trip
+//   7) Who may ask opd-unlockd for what: look-alike paths, users, the password for switching off
 
 #include <cstdio>
 #include <cstdlib>
@@ -905,6 +906,30 @@ static void testAudioSpinGuard() {
               "external SIGCONT detected via CPU advance");
     }
 
+    // 8b. A paused target breathes: it is stopped again while it spins, and left running once it does not
+    {
+        AudioSpinGuard g;
+        AudioSpinSample s;
+        s.consoleIsUid0 = true;
+        s.targetPid = 900;
+        s.nowNs = 1 * kSec; s.targetCpuTimeNs = 0; (void)g.evaluateSample(s);
+        s.nowNs = 2 * kSec; s.targetCpuTimeNs = 700 * kMs; (void)g.evaluateSample(s);
+        s.nowNs = 3 * kSec; s.targetCpuTimeNs = 1400 * kMs;
+        CHECK(g.evaluateSample(s).action == AudioSpinAction::StopTarget, "stop pid 900");
+        s.targetIsStopped = true;
+        s.nowNs = 4 * kSec; s.targetCpuTimeNs = 1404 * kMs;   // SIGSTOP took 4 ms to take hold
+        auto d1 = g.evaluateSample(s);
+        CHECK(d1.action == AudioSpinAction::None && d1.pausedByGuard, "a little CPU time after SIGSTOP is no external resume");
+        auto b1 = g.onBreathEnd(900, s.nowNs, 1404 * kMs, s.nowNs + 50 * kMs, 1442 * kMs);
+        CHECK(b1.action == AudioSpinAction::StopTarget && b1.actionPid == 900 && g.isPausedByGuard(), "still spinning: stopped again");
+        s.nowNs = 5 * kSec; s.targetCpuTimeNs = 1445 * kMs;
+        CHECK(g.evaluateSample(s).pausedByGuard, "the CPU time of a breath is no external resume");
+        CHECK(g.onBreathEnd(901, s.nowNs, 0, s.nowNs + 50 * kMs, 50 * kMs).action == AudioSpinAction::None, "another PID is never stopped");
+        auto b2 = g.onBreathEnd(900, s.nowNs, 1445 * kMs, s.nowNs + 50 * kMs, 1447 * kMs);
+        CHECK(b2.action == AudioSpinAction::None && !g.isPausedByGuard(), "the loop is over: left running");
+        CHECK(g.onBreathEnd(900, s.nowNs, 0, s.nowNs + 50 * kMs, 50 * kMs).action == AudioSpinAction::None, "not paused: a late breath stops nothing");
+    }
+
     // 9. Daemon startup self-heal & shutdown cleanup
     {
         AudioSpinGuard g;
@@ -1027,6 +1052,44 @@ static void testAuthDbBackupPlanning() {
     ++gPassed;
 }
 
+static void testPeerRights() {
+    // The place of the helper as macOS 26/27 has it, running as _securityagent.
+    const std::string helper =
+        "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/XPCServices/"
+        "SecurityAgentHelper-arm64.xpc/Contents/MacOS/SecurityAgentHelper-arm64";
+    const std::string app = "/Applications/OPDTouchControl.app/Contents/MacOS/OPDTouchControl";
+
+    PeerRights r = peerRights(92u, helper);
+    CHECK(r.lockScreen && r.screenControls && !r.root && !r.controlCentre, "the lock screen's helper");
+    CHECK(mayTrySecret(r) && !mayDisableAuthDb(r, true), "the helper tries PINs and does not switch the PIN screen off");
+    CHECK(peerRights(0u, helper).lockScreen, "the helper of a privileged mechanism runs as root");
+
+    // A folder of the same name anywhere else, and the real helper started by a person.
+    CHECK(!peerRights(501u, "/Users/x/SecurityAgent.bundle/SecurityAgentHelper").lockScreen, "look-alike in a home folder");
+    CHECK(!peerRights(92u, "/tmp/SecurityAgent.bundle/SecurityAgentHelper-arm64").lockScreen, "look-alike in /tmp");
+    CHECK(!peerRights(92u, "/tmp/System/Library/SecurityAgent.bundle/SecurityAgentHelper").lockScreen, "/System/Library must be the start");
+    CHECK(!peerRights(501u, helper).lockScreen, "the real helper, run by a person");
+    CHECK(!mayTrySecret(peerRights(501u, app)), "the control centre cannot use up the PIN attempts");
+    CHECK(!mayTrySecret(peerRights(501u, "")), "a program without a path cannot either");
+
+    // A helper that is not recognised still gets the touch screen; a person's program does not.
+    r = peerRights(92u, "/System/Elsewhere/Helper");
+    CHECK(!r.lockScreen && r.screenControls && !mayTrySecret(r), "unknown program of the system");
+    CHECK(!peerRights(501u, app).screenControls, "no touch screen control for a person's program");
+
+    r = peerRights(501u, app);
+    CHECK(r.controlCentre && !r.root, "the control centre at its place");
+    CHECK(!mayDisableAuthDb(r, false), "switching the PIN screen off needs the password");
+    CHECK(mayDisableAuthDb(r, true), "with the password it is done");
+    CHECK(!peerRights(501u, "/tmp/OPDTouchControl.app/x").controlCentre, "look-alike of the control centre");
+    CHECK(!peerRights(501u, app + "2").controlCentre, "the whole path counts");
+    CHECK(!mayDisableAuthDb(peerRights(501u, "/tmp/opd-unlock-ctl"), true), "not for other programs, password or not");
+    CHECK(mayDisableAuthDb(peerRights(0u, "/bin/sh"), false), "root needs no password");
+    CHECK(!peerRights(65534u, "").screenControls, "user unknown: nothing");
+
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -1038,12 +1101,13 @@ int main() {
     testDisplayOrientationAlignment();
     testAudioSpinGuard();
     testAuthDbBackupPlanning();
+    testPeerRights();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/10 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/11 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PeerRights + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }
