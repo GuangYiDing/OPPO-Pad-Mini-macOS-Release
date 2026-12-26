@@ -9,6 +9,7 @@
 //   7. Multi-display built-in selection, external orientation alignment, and window scoping
 //   8. Portrait secondary window (AXSheet / AXDialog / oversized panel) fit, pan HUD, and cooldown
 
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -50,12 +51,39 @@ struct InteractionCoreSwiftTest {
         testPortraitSecondaryWindowFit()
         testSelectionPolicy()
         testWindowPull()
+        testFullScreenFallback()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (10 suites including touch selection and full-screen pulls)")
+        print("PASS: interaction_core_swift_test (11 suites including touch selection, full-screen pulls and fallback)")
+    }
+
+    private static func testFullScreenFallback() {
+        func actions(_ write: AXError, _ button: AXError = .noValue,
+                     focused: Bool = true, losesFocus: Bool = false) -> [String] {
+            var targetIsCurrent = focused
+            var calls: [String] = []
+            opdFullScreenFallback(after: write, canToggle: { targetIsCurrent }, pressButton: {
+                calls.append("button")
+                if losesFocus { targetIsCurrent = false }
+                return button
+            }, sendShortcut: {
+                calls.append("shortcut")
+            })
+            return calls
+        }
+        // A slow AppKit host still reports full screen after accepting the exit.
+        check(actions(.success).isEmpty, "no toggle while the Space transition is pending")
+        check(actions(.cannotComplete).isEmpty, "write timeout may mean delivery")
+        check(actions(.invalidUIElement).isEmpty, "stale window")
+        check(actions(.attributeUnsupported, .success) == ["button"], "button accepted")
+        check(actions(.attributeUnsupported, .cannotComplete) == ["button"], "button timeout")
+        check(actions(.attributeUnsupported) == ["button", "shortcut"], "missing button")
+        check(actions(.notImplemented, .actionUnsupported) == ["button", "shortcut"], "no press action")
+        check(actions(.attributeUnsupported, focused: false).isEmpty, "window already changed")
+        check(actions(.attributeUnsupported, losesFocus: true) == ["button"], "focus lost before shortcut")
     }
 
     private static func testWindowPull() {

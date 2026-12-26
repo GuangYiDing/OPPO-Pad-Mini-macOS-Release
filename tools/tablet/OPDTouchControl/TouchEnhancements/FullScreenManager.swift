@@ -45,7 +45,6 @@ final class FullScreenManager {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var pendingRechecks: [DispatchWorkItem] = []
     private var layoutRetryWork: DispatchWorkItem?
-    private var exitFallbackWork: DispatchWorkItem?
 
     private(set) var currentState: FullScreenSnapshot = .none
     var isEnabled = false {
@@ -236,8 +235,6 @@ final class FullScreenManager {
     // MARK: - Actions (Exit Full Screen & Tile)
 
     private func cancelPendingActions() {
-        exitFallbackWork?.cancel()
-        exitFallbackWork = nil
         layoutRetryWork?.cancel()
         layoutRetryWork = nil
     }
@@ -280,7 +277,7 @@ final class FullScreenManager {
             if placement == .enterFullScreen {
                 return
             }
-            requestExitNativeFullScreen(window: win, pid: targetPid)
+            requestNativeFullScreen(false, window: win, pid: targetPid)
             if placement == .exitOnly {
                 scheduleBurstRefresh()
             } else {
@@ -296,11 +293,7 @@ final class FullScreenManager {
         }
 
         if placement == .enterFullScreen {
-            guard isCurrentWindow(win, pid: targetPid) else { return }
-            let setErr = AXUIElementSetAttributeValue(win, "AXFullScreen" as CFString, kCFBooleanTrue)
-            if setErr != .success, isCurrentWindow(win, pid: targetPid) {
-                KeySender.toggleFullScreen(for: targetPid)
-            }
+            requestNativeFullScreen(true, window: win, pid: targetPid)
             scheduleBurstRefresh()
             return
         }
@@ -335,29 +328,30 @@ final class FullScreenManager {
         scheduleBurstRefresh()
     }
 
-    private func requestExitNativeFullScreen(window: AXUIElement, pid: pid_t) {
+    private func requestNativeFullScreen(_ desired: Bool, window: AXUIElement, pid: pid_t) {
         guard isCurrentWindow(window, pid: pid) else { return }
-        let setErr = AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanFalse)
-        if setErr != .success {
-            var fsBtnRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(window, "AXFullScreenButton" as CFString, &fsBtnRef) == .success,
-               let fsBtn = fsBtnRef {
-                _ = AXUIElementPerformAction(fsBtn as! AXUIElement, kAXPressAction as CFString)
-            } else {
-                if isCurrentWindow(window, pid: pid) { KeySender.toggleFullScreen(for: pid) }
-                return
-            }
+        let attribute = "AXFullScreen" as CFString
+        var writable: DarwinBoolean = false
+        let query = AXUIElementIsAttributeSettable(window, attribute, &writable)
+        let write: AXError
+        if query == .success && !writable.boolValue {
+            write = .attributeUnsupported
+        } else {
+            write = AXUIElementSetAttributeValue(window, attribute, desired ? kCFBooleanTrue : kCFBooleanFalse)
         }
-
-        // Safety fallback: if the app ignored AXFullScreen=false (some Electron/custom players), send Ctrl+Cmd+F
-        let fallback = DispatchWorkItem { [weak self] in
-            guard let self, self.isCurrentWindow(window, pid: pid),
-                  self.readBoolAttribute(window, attribute: "AXFullScreen") == true else { return }
-            OPDTouchLog.debug("AXFullScreen still true after 0.32s; sending Ctrl+Cmd+F fallback")
+        func canToggle() -> Bool {
+            readBoolAttribute(window, attribute: "AXFullScreen") == !desired && isCurrentWindow(window, pid: pid)
+        }
+        opdFullScreenFallback(after: write, canToggle: canToggle, pressButton: {
+            var button: CFTypeRef?
+            let result = AXUIElementCopyAttributeValue(window, "AXFullScreenButton" as CFString, &button)
+            guard result == .success else { return result }
+            guard let button, CFGetTypeID(button) == AXUIElementGetTypeID() else { return .noValue }
+            guard canToggle() else { return .invalidUIElement }
+            return AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString)
+        }, sendShortcut: {
             KeySender.toggleFullScreen(for: pid)
-        }
-        exitFallbackWork = fallback
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: fallback)
+        })
     }
 
     private func waitForFullScreenExitThenLayout(
@@ -390,7 +384,8 @@ final class FullScreenManager {
             let applyWork = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 let app = AXUIElementCreateApplication(pid)
-                if self.isCurrentWindow(window, pid: pid) {
+                if self.isCurrentWindow(window, pid: pid),
+                   self.readBoolAttribute(window, attribute: "AXFullScreen") == false {
                     let expected = self.applyLayout(placement, to: window, appElem: app, primaryPid: pid, preferredScreenFrame: preferredScreenFrame)
                     // Some apps (Safari/Electron) finish restoring their pre-fullscreen frame slightly late;
                     // verify once after 0.35s and re-apply if the window drifted away.

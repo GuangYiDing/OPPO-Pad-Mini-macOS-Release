@@ -4,6 +4,7 @@
 //   - OPDFocusMonitor (double-tap focused input area to show virtual keyboard)
 //   - Host-side Gate C unit tests (tests/interaction_core_swift_test.swift)
 
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -840,6 +841,23 @@ enum OPDSelectionCheck {
 }
 
 // MARK: - Direct-touch full-screen pull
+
+/// Both the button and Control-Command-F toggle the current state. A successful
+/// write can precede the Space transition, and a timeout can still mean delivery.
+func opdFullScreenFallback(
+    after write: AXError,
+    canToggle: () -> Bool,
+    pressButton: () -> AXError,
+    sendShortcut: () -> Void
+) {
+    guard write == .attributeUnsupported || write == .notImplemented, canToggle() else { return }
+    switch pressButton() {
+    case .attributeUnsupported, .actionUnsupported, .noValue, .notImplemented:
+        if canToggle() { sendShortcut() }
+    default:
+        return
+    }
+}
 
 /// Operates in logical AppKit points. A system cancellation is passed to reset(),
 /// never to the normal finger-lift path.
