@@ -376,11 +376,7 @@ struct OPDDisplaySensorsSettingsView: View {
                 }
             }
 
-            Section(OPDL10n.s(en: "Ambient Light and Hall Sensors", zh: "环境光与霍尔传感器")) {
-                Toggle(OPDL10n.s(en: "TCS3720 auto-brightness", zh: "tcs3720 自动亮度"), isOn: Binding(
-                    get: { telemetry.alsEnable },
-                    set: { telemetry.setAlsEnable($0) }
-                ))
+            Section(OPDL10n.s(en: "Hall Sensor", zh: "霍尔传感器")) {
                 Toggle(OPDL10n.s(en: "Hall sensor screen-off with flip case", zh: "霍尔磁吸皮套合盖息屏"), isOn: Binding(
                     get: { telemetry.hallEnable },
                     set: { telemetry.setHallEnable($0) }

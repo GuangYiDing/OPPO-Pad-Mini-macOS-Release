@@ -1692,7 +1692,6 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
 }
 
 - (void)syncControlWidgetStateWithKeyboardVisible:(BOOL)kbdVis
-                                        alsEnable:(BOOL)als
                                     chargeLimitOn:(BOOL)chgOn
                                    chargeLimitPct:(int32_t)chgPct {
     static NSString *sLastJson = nil;
@@ -1704,7 +1703,6 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
         @"rotationLocked": @(_cfg.rotationLocked),
         @"rotationDeg": @(_displayRotDeg),
         @"autoRotate": @(_cfg.autoRotateEnable),
-        @"alsEnable": @(als),
         @"chargeLimitOn": @(chgOn),
         @"chargeLimitPct": @(chgPct > 0 ? chgPct : 80),
     };

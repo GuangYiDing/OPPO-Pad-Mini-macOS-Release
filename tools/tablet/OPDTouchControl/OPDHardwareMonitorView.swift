@@ -438,9 +438,9 @@ struct OPDHardwareMonitorView: View {
 
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Image(systemName: s.alsAutoOn ? "sun.max.fill" : "sun.max")
+                            Image(systemName: s.alsStreaming ? "sun.max.fill" : "sun.max")
                                 .foregroundStyle(.orange)
-                            Text(OPDL10n.s(en: "ALS light perception: \(s.alsLux >= 0 ? "\(s.alsLux) lux" : "--") → Backlight \(s.blPct)%", zh: "ALS 光感：\(s.alsLux >= 0 ? "\(s.alsLux) lux" : "--") → 背光 \(s.blPct)%"))
+                            Text(OPDL10n.s(en: "Ambient light: \(s.alsLux >= 0 ? "\(s.alsLux) lux" : "--") · Backlight \(s.blPct)%", zh: "环境光：\(s.alsLux >= 0 ? "\(s.alsLux) lux" : "--") · 背光 \(s.blPct)%"))
                                 .font(.caption.monospacedDigit())
                         }
                         HStack {

@@ -144,7 +144,6 @@ final class OPDTelemetryStore: ObservableObject {
     }
 
     // Safe kernel switch states mirrored from hw.opd2515.*
-    @Published var alsEnable: Bool = false
     @Published var chargeLimitOn: Bool = false
     @Published var chargeLimitPct: Int = 80
     @Published var hallEnable: Bool = false
@@ -223,10 +222,6 @@ final class OPDTelemetryStore: ObservableObject {
                 OPDLogRecorder.shared.recordTick(sample: s, bridge: self.bridge, enabled: self.blackBoxEnabled)
                 if s.kernelAvailable {
                     var changed = false
-                    if self.alsEnable != s.alsAutoOn {
-                        self.alsEnable = s.alsAutoOn
-                        changed = true
-                    }
                     if self.chargeLimitOn != s.chgLimitOn {
                         self.chargeLimitOn = s.chgLimitOn
                         changed = true
@@ -267,7 +262,6 @@ final class OPDTelemetryStore: ObservableObject {
     }
 
     func refreshSwitchesFromKernel() {
-        alsEnable = bridge.readAlsEnable()
         let cl = Int(bridge.readChargeLimit())
         if cl >= 60 && cl <= 95 {
             chargeLimitOn = true
@@ -359,13 +353,6 @@ final class OPDTelemetryStore: ObservableObject {
         if usbStatus.available {
             _ = bridge.setUsbVbusMa(Int32(clamped))
             refreshUsbStatusFromKernel()
-        }
-    }
-
-    func setAlsEnable(_ on: Bool) {
-        if bridge.setAlsEnable(on) {
-            alsEnable = on
-            onControlSwitchesChanged?()
         }
     }
 

@@ -126,7 +126,6 @@ FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 
 + (void)postRemoteCommand:(NSString *)notificationName object:(nullable NSString *)obj;
 - (void)syncControlWidgetStateWithKeyboardVisible:(BOOL)kbdVis
-                                        alsEnable:(BOOL)als
                                     chargeLimitOn:(BOOL)chgOn
                                    chargeLimitPct:(int32_t)chgPct;
 
