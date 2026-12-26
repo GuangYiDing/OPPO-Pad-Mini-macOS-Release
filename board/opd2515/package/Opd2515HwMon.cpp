@@ -622,7 +622,7 @@ static void fillCoreLocked(Opd2515CoreTelemetryV1 *out, int forceTsens) {
 
     // Sensors & RTC
     if (opd2515_sensors_get_telemetry(out->accelMmS2, &out->imuOrient,
-                                      &out->alsAutoOn, &out->alsLux,
+                                      &out->alsStreaming, &out->alsLux,
                                       &out->hallEnable, &out->hallClosed)) {
         out->flags |= OPD_TELEM_FLAG_SENSORS;
     }
