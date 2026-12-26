@@ -800,22 +800,12 @@ struct OPDTouchPoint {
     let position: CGPoint
 }
 
-enum OPDPointerSource: String {
-    case unknown = "等待输入"
-    case touch = "触摸屏"
-    case pointer = "鼠标 / 触控板"
+enum OPDPointerSource {
+    case unknown, touch, pointer
 }
 
 enum OPDSelectionMode: String, CaseIterable {
     case off, automatic, always
-
-    var title: String {
-        switch self {
-        case .off: return "关闭"
-        case .automatic: return "自动识别"
-        case .always: return "始终启用"
-        }
-    }
 
     func enablesSelection(source: OPDPointerSource, directTouch: Bool) -> Bool {
         self == .always || (self == .automatic && directTouch && source == .touch)

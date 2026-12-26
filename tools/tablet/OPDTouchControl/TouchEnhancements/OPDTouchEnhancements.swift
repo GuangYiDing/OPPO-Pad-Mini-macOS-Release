@@ -335,22 +335,22 @@ final class OPDTouchEnhancements: NSObject, ObservableObject {
             self?.selectionMonitor.dismissSelection()
         }
 
-        let copyAction = MenuAction(title: "拷贝", symbol: "doc.on.doc", keepOpenAfterTap: false) {
+        let copyAction = MenuAction(title: OPDL10n.s(en: "Copy", zh: "拷贝"), symbol: "doc.on.doc", keepOpenAfterTap: false) {
             KeySender.copy()
             hideAll()
         }
-        let cutAction = MenuAction(title: "剪切", symbol: "scissors", keepOpenAfterTap: false) {
+        let cutAction = MenuAction(title: OPDL10n.s(en: "Cut", zh: "剪切"), symbol: "scissors", keepOpenAfterTap: false) {
             KeySender.cut()
             hideAll()
         }
-        let pasteAction = MenuAction(title: "粘贴", symbol: "doc.on.clipboard", keepOpenAfterTap: false) {
+        let pasteAction = MenuAction(title: OPDL10n.s(en: "Paste", zh: "粘贴"), symbol: "doc.on.clipboard", keepOpenAfterTap: false) {
             KeySender.paste()
             hideAll()
         }
-        let searchAction = MenuAction(title: "搜索网页", symbol: "magnifyingglass", keepOpenAfterTap: false) { [weak self] in
+        let searchAction = MenuAction(title: OPDL10n.s(en: "Search Web", zh: "搜索网页"), symbol: "magnifyingglass", keepOpenAfterTap: false) { [weak self] in
             self?.selectionMonitor.searchSelection(snapshot)
         }
-        let selectAllAction = MenuAction(title: "全选", symbol: "selection.pin.in.out", keepOpenAfterTap: true) {
+        let selectAllAction = MenuAction(title: OPDL10n.s(en: "Select All", zh: "全选"), symbol: "selection.pin.in.out", keepOpenAfterTap: true) {
             KeySender.selectAll()
         }
 
@@ -376,33 +376,59 @@ final class OPDTouchEnhancements: NSObject, ObservableObject {
     }
 }
 
+private extension OPDPointerSource {
+    var title: String {
+        switch self {
+        case .unknown: return OPDL10n.s(en: "Waiting for input", zh: "等待输入")
+        case .touch: return OPDL10n.s(en: "Touchscreen", zh: "触摸屏")
+        case .pointer: return OPDL10n.s(en: "Mouse / Trackpad", zh: "鼠标 / 触控板")
+        }
+    }
+}
+
+private extension OPDSelectionMode {
+    var title: String {
+        switch self {
+        case .off: return OPDL10n.s(en: "Off", zh: "关闭")
+        case .automatic: return OPDL10n.s(en: "Automatic", zh: "自动识别")
+        case .always: return OPDL10n.s(en: "Always On", zh: "始终启用")
+        }
+    }
+}
+
 struct OPDTouchEnhancementSettings: View {
     @ObservedObject var enhancements: OPDTouchEnhancements
 
     var body: some View {
-        Section("触屏增强") {
-            Picker("选字浮条", selection: $enhancements.selectionMode) {
+        Section(OPDL10n.s(en: "Touch Enhancements", zh: "触屏增强")) {
+            Picker(OPDL10n.s(en: "Selection Toolbar", zh: "选字浮条"), selection: $enhancements.selectionMode) {
                 ForEach(OPDSelectionMode.allCases, id: \.self) { mode in
                     Text(mode.title).tag(mode)
                 }
             }
             if enhancements.selectionMode != .off {
-                Toggle("显示选区拉杆", isOn: $enhancements.showHandles)
+                Toggle(OPDL10n.s(en: "Show Selection Handles", zh: "显示选区拉杆"), isOn: $enhancements.showHandles)
                 if enhancements.selectionMode == .automatic {
-                    LabeledContent("当前输入", value: enhancements.source.rawValue)
+                    LabeledContent(OPDL10n.s(en: "Current Input", zh: "当前输入"), value: enhancements.source.title)
                 }
             }
-            Toggle("全屏三指下滑", isOn: $enhancements.tilingEnabled)
+            Toggle(OPDL10n.s(en: "Three-Finger Swipe Down in Full Screen", zh: "全屏三指下滑"), isOn: $enhancements.tilingEnabled)
             if enhancements.tilingEnabled {
-                Text("直触模式下，轻拉显示窗口排版，继续下拉退出全屏。")
+                Text(OPDL10n.s(
+                    en: "In direct touch mode, pull down to show window layouts. Pull farther to exit full screen.",
+                    zh: "直触模式下，轻拉显示窗口排版，继续下拉退出全屏。"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
             if (enhancements.selectionMode != .off || enhancements.tilingEnabled) && !enhancements.trusted {
-                Button("开启设备控制和数据访问…") { enhancements.requestAccessibility() }
+                Button(OPDL10n.s(en: "Allow Accessibility Access…", zh: "开启设备控制和数据访问…")) {
+                    enhancements.requestAccessibility()
+                }
             }
             if enhancements.pointerUnavailable {
-                Button("开启输入监控以识别外接鼠标…") { enhancements.requestInputMonitoring() }
+                Button(OPDL10n.s(en: "Allow Input Monitoring to Detect a Mouse…", zh: "开启输入监控以识别外接鼠标…")) {
+                    enhancements.requestInputMonitoring()
+                }
             }
         }
     }

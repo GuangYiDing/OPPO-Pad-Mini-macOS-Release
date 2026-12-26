@@ -28,7 +28,9 @@ private final class PullStatusContentView: NSView {
         }
 
         let symbolName = isTriggered ? "arrow.down.right.and.arrow.up.left" : "chevron.compact.down"
-        let title = isTriggered ? "松手退出全屏" : "松手排版窗口 · 再滑退全屏"
+        let title = isTriggered
+            ? OPDL10n.s(en: "Release to Exit Full Screen", zh: "松手退出全屏")
+            : OPDL10n.s(en: "Layouts · Pull Farther to Exit", zh: "松手排版窗口 · 再滑退全屏")
         let fg: NSColor = isTriggered
             ? NSColor.controlAccentColor
             : NSColor.labelColor.withAlphaComponent(0.90)
@@ -259,7 +261,7 @@ private final class TilingHairlineView: NSView {
 }
 
 private final class TilingFullScreenRowButton: OPDOverlayButton {
-    var titleText: String = "退出全屏" {
+    var titleText: String = OPDL10n.s(en: "Exit Full Screen", zh: "退出全屏") {
         didSet {
             if oldValue != titleText { needsDisplay = true }
         }
@@ -418,8 +420,8 @@ final class FullScreenHandleController {
         pullStatusView.autoresizingMask = [.width, .height]
         pullStatusView.isHidden = true
 
-        moveHeader = TilingSectionHeaderView(title: "移动与调整大小")
-        arrangeHeader = TilingSectionHeaderView(title: "填充与排列")
+        moveHeader = TilingSectionHeaderView(title: OPDL10n.s(en: "Move & Resize", zh: "移动与调整大小"))
+        arrangeHeader = TilingSectionHeaderView(title: OPDL10n.s(en: "Fill & Arrange", zh: "填充与排列"))
         fullScreenRow = TilingFullScreenRowButton(frame: .zero)
 
         cardStack = NSStackView()
@@ -510,10 +512,10 @@ final class FullScreenHandleController {
         // Section 1: 移动与调整大小 (左半屏 / 右半屏 / 上半屏 / 下半屏)
         addHeader(moveHeader)
         addTileRow([
-            (.leftHalf, "左侧", .leftHalf),
-            (.rightHalf, "右侧", .rightHalf),
-            (.topHalf, "顶部", .topHalf),
-            (.bottomHalf, "底部", .bottomHalf)
+            (.leftHalf, OPDL10n.s(en: "Left", zh: "左侧"), .leftHalf),
+            (.rightHalf, OPDL10n.s(en: "Right", zh: "右侧"), .rightHalf),
+            (.topHalf, OPDL10n.s(en: "Top", zh: "顶部"), .topHalf),
+            (.bottomHalf, OPDL10n.s(en: "Bottom", zh: "底部"), .bottomHalf)
         ], header: moveHeader)
 
         addDivider()
@@ -521,10 +523,10 @@ final class FullScreenHandleController {
         // Section 2: 填充与排列 (填充 / 左右排列 / 左一右二 / 四宫格)
         addHeader(arrangeHeader)
         addTileRow([
-            (.fill, "填充", .fill),
-            (.arrangeLeftRight, "左右排列", .arrangeLeftRight),
-            (.arrangeLeftRightQuarters, "左一右二", .arrangeLeftRightQuarters),
-            (.arrangeQuarters, "四宫格", .arrangeQuarters)
+            (.fill, OPDL10n.s(en: "Fill", zh: "填充"), .fill),
+            (.arrangeLeftRight, OPDL10n.s(en: "Side by Side", zh: "左右排列"), .arrangeLeftRight),
+            (.arrangeLeftRightQuarters, OPDL10n.s(en: "One Left, Two Right", zh: "左一右二"), .arrangeLeftRightQuarters),
+            (.arrangeQuarters, OPDL10n.s(en: "Quarters", zh: "四宫格"), .arrangeQuarters)
         ], header: arrangeHeader)
 
         addDivider()
@@ -735,7 +737,9 @@ final class FullScreenHandleController {
         // Sync bottom row text to match current full-screen state
         let inFS = currentSnapshot.isFullScreen
         fullScreenRow.isFullScreenMode = inFS
-        fullScreenRow.titleText = inFS ? "退出全屏" : "全屏"
+        fullScreenRow.titleText = inFS
+            ? OPDL10n.s(en: "Exit Full Screen", zh: "退出全屏")
+            : OPDL10n.s(en: "Full Screen", zh: "全屏")
         moveHeader.detailText = ""
         arrangeHeader.detailText = ""
 

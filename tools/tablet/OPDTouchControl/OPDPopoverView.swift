@@ -1017,7 +1017,7 @@ private struct OPDWindowLayoutShortcut: View {
                 onDismiss()
                 enhancements.presentWindowPanel()
             } label: {
-                Label("窗口排版", systemImage: "rectangle.split.2x1")
+                Label(OPDL10n.s(en: "Window Layout", zh: "窗口排版"), systemImage: "rectangle.split.2x1")
                     .font(.system(size: 12, weight: .medium))
                     .frame(maxWidth: .infinity, minHeight: 30)
                     .contentShape(Capsule())
