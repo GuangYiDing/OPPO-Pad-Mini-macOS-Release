@@ -62,15 +62,19 @@ struct InteractionCoreSwiftTest {
 
     private static func testFullScreenFallback() {
         // Z-order A1, B1, A2. A1 is the primary and A3 is on another Space.
-        let windows: [CGWindowID: String] = [2: "A2", 3: "A3", 4: "B1"]
-        let companions = opdCompanionWindows(visible: [1, 4, 4, 2], maxCount: 3) { windows[$0] }
-        check(companions == ["B1", "A2"], "visible windows in front-to-back order without duplicates")
-        var queries: [CGWindowID] = []
-        _ = opdCompanionWindows(visible: [1, 4, 2], maxCount: 1) { id in
-            queries.append(id)
-            return windows[id]
+        let owners: [CGWindowID: pid_t] = [1: 10, 2: 10, 3: 10, 4: 20, 5: 30]
+        var queries: [pid_t] = []
+        func load(_ pid: pid_t) -> [CGWindowID: String] {
+            queries.append(pid)
+            return pid == 10 ? [2: "A2", 3: "A3"] : [4: "B1"]
         }
-        check(queries == [1, 4], "stop querying applications when all slots have a window")
+        let companions = opdCompanionWindows(visible: [1, 4, 4, 2], owners: owners, maxCount: 3,
+                                             load: load, eligible: { _ in true })
+        check(companions == ["B1", "A2"], "visible windows in front-to-back order without duplicates")
+        check(queries == [10, 20], "query each application once")
+        queries.removeAll()
+        _ = opdCompanionWindows(visible: [1, 4, 5], owners: owners, maxCount: 1, load: load, eligible: { _ in true })
+        check(queries == [10, 20], "stop before querying the unused third application")
         var moves = 0
         var changes: [Bool] = []
         let refused = opdWriteWindowFrame(enhancedUI: true, setEnhancedUI: { value in
@@ -147,6 +151,11 @@ struct InteractionCoreSwiftTest {
     }
 
     private static func testSelectionPolicy() {
+        check(OPDSelectionCheck.validWindow(12, fieldOwner: 13) == nil, "reject conflicting AX field owner")
+        check(OPDSelectionCheck.validWindow(12, fieldOwner: nil) == 12, "menu-only window")
+        check(OPDSelectionCheck.windowRead(available: false, retryDelay: 0.18) == .retry(0.18), "retry after lift")
+        check(OPDSelectionCheck.windowRead(available: false, retryDelay: nil) == .dismiss, "only one retry")
+        check(OPDSelectionCheck.windowRead(available: true, retryDelay: nil) == .ready, "window recovered")
         check(!OPDSelectionCheck.confirmsEmpty(nil), "AX timeout cannot confirm a collapsed selection")
         check(!OPDSelectionCheck.confirmsEmpty(1), "whitespace can still be dragged")
         check(OPDSelectionCheck.confirmsEmpty(0), "explicitly empty selection")

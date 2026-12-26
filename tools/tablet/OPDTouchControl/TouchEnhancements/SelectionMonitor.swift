@@ -163,10 +163,10 @@ final class SelectionInspector {
     }
 
     private func currentFocus(app: AXUIElement, bundleID: String, poll: Bool) -> SelectionFocus {
-        let window = focusedWindow(of: app)
-        var focused = element(app, kAXFocusedUIElementAttribute)
-        if let window, let item = focused, let owner = element(item, kAXWindowAttribute), !sameElement(owner, window) {
-            focused = nil
+        let focused = element(app, kAXFocusedUIElementAttribute)
+        let owner = focused.flatMap { element($0, kAXWindowAttribute) }
+        guard let window = OPDSelectionCheck.validWindow(focusedWindow(of: app), fieldOwner: owner) else {
+            return SelectionFocus(window: nil, focused: nil, webArea: nil)
         }
         var webArea: AXUIElement?
         if !bundleID.hasPrefix("com.apple.") {
@@ -182,7 +182,7 @@ final class SelectionInspector {
             }
 
             // Some Electron windows expose only a generic container as focus.
-            if webArea == nil, let window, (!poll || discoveryAttempts < 5),
+            if webArea == nil, (!poll || discoveryAttempts < 5),
                focused == nil || sameElement(focused, window) || focused.flatMap({ role(of: $0) }) == "AXGroup" {
                 webArea = visibleWebArea(in: window)
                 if poll && webArea == nil { discoveryAttempts += 1 }
@@ -283,7 +283,7 @@ final class SelectionInspector {
                  displays: DisplayGeometry) -> SelectionSnapshot {
         let app = AXUIElementCreateApplication(pid)
         let focus = currentFocus(app: app, bundleID: bundleID, poll: false)
-        guard !protectedInput(focus.focused) else {
+        guard focus.window != nil, !protectedInput(focus.focused) else {
             return SelectionSnapshot(pid: pid, focus: focus, hasSelection: false, selectedText: "", exactTopCenterCocoa: nil,
                                      handleGeometry: nil, canCut: false, canPaste: false,
                                      isEditable: false, frontBundleID: bundleID, source: "protected")
@@ -1045,7 +1045,13 @@ final class SelectionMonitor {
                 self.pendingInspection = nil
                 guard self.canReadSelection, self.observedPid == pid,
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-                guard snap.focus.window != nil else {
+                switch OPDSelectionCheck.windowRead(available: snap.focus.window != nil, retryDelay: retryDelay) {
+                case .ready: break
+                case .retry(let delay):
+                    self.scheduleCheck(trigger: trigger + "-retry", point: fallbackCocoaPt, delay: delay,
+                                       allowEmptyPasteBar: allowEmptyPasteBar)
+                    return
+                case .dismiss:
                     self.dismissSelection()
                     return
                 }

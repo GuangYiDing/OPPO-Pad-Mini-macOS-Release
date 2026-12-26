@@ -819,6 +819,21 @@ enum OPDSelectionMode: String, CaseIterable {
 }
 
 enum OPDSelectionCheck {
+    enum WindowRead: Equatable {
+        case ready, retry(TimeInterval), dismiss
+    }
+
+    static func windowRead(available: Bool, retryDelay: TimeInterval?) -> WindowRead {
+        if available { return .ready }
+        if let retryDelay { return .retry(retryDelay) }
+        return .dismiss
+    }
+
+    static func validWindow<Window: Equatable>(_ window: Window?, fieldOwner: Window?) -> Window? {
+        guard let window, fieldOwner == nil || fieldOwner == window else { return nil }
+        return window
+    }
+
     static let syntheticEventTag: Int64 = 0x4F504453 // "OPDS"
 
     static func confirmsEmpty(_ length: Int?) -> Bool {
@@ -875,12 +890,16 @@ func opdWriteWindowFrame(enhancedUI: Bool, setEnhancedUI: (Bool) -> AXError,
     return resize()
 }
 
-func opdCompanionWindows<Window>(visible: [CGWindowID], maxCount: Int, resolve: (CGWindowID) -> Window?) -> [Window] {
+func opdCompanionWindows<Window>(visible: [CGWindowID], owners: [CGWindowID: pid_t], maxCount: Int,
+                                 load: (pid_t) -> [CGWindowID: Window], eligible: (Window) -> Bool) -> [Window] {
     var seen = Set<CGWindowID>()
+    var byOwner: [pid_t: [CGWindowID: Window]] = [:]
     var result: [Window] = []
     for id in visible where seen.insert(id).inserted {
         guard result.count < maxCount else { break }
-        if let window = resolve(id) { result.append(window) }
+        guard let pid = owners[id] else { continue }
+        if byOwner[pid] == nil { byOwner[pid] = load(pid) }
+        if let window = byOwner[pid]?[id], eligible(window) { result.append(window) }
     }
     return result
 }

@@ -550,31 +550,27 @@ final class FullScreenManager {
             owners[number.uint32Value] = pid
             return number.uint32Value
         }
-        var seen = Set<pid_t>()
-        var candidates: [CGWindowID: (window: AXUIElement, appElem: AXUIElement)] = [:]
-        return opdCompanionWindows(visible: visible, maxCount: maxCount) { id in
-            guard let pid = owners[id] else { return nil }
-            if seen.insert(pid).inserted, let app = NSRunningApplication(processIdentifier: pid),
-               !Self.ignoredBundleIDs.contains(app.bundleIdentifier ?? "") {
-                let appElem = AXUIElementCreateApplication(pid)
-                AXUIElementSetMessagingTimeout(appElem, 0.2)
-                var list: CFTypeRef?
-                if AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &list) == .success,
-                   let elements = list as? [AXUIElement] {
-                    for element in elements where !CFEqual(element, primaryWindow) {
-                        var id = kCGNullWindowID
-                        if getWindowID(element, &id) == .success && id != kCGNullWindowID {
-                            candidates[id] = (element, appElem)
-                        }
-                    }
+        return opdCompanionWindows(visible: visible, owners: owners, maxCount: maxCount, load: { pid in
+            guard let app = NSRunningApplication(processIdentifier: pid),
+                  !Self.ignoredBundleIDs.contains(app.bundleIdentifier ?? "") else { return [:] }
+            let appElem = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appElem, 0.2)
+            var list: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &list) == .success,
+                  let elements = list as? [AXUIElement] else { return [:] }
+            var candidates: [CGWindowID: (window: AXUIElement, appElem: AXUIElement)] = [:]
+            for element in elements where !CFEqual(element, primaryWindow) {
+                var id = kCGNullWindowID
+                if getWindowID(element, &id) == .success && id != kCGNullWindowID {
+                    candidates[id] = (element, appElem)
                 }
             }
-            guard let candidate = candidates[id],
-                  readBoolAttribute(candidate.window, attribute: "AXFullScreen") != true,
-                  readBoolAttribute(candidate.window, attribute: kAXMinimizedAttribute) == false,
-                  readStringAttribute(candidate.window, attribute: kAXSubroleAttribute) == kAXStandardWindowSubrole else { return nil }
-            return candidate
-        }
+            return candidates
+        }, eligible: { candidate in
+            readBoolAttribute(candidate.window, attribute: "AXFullScreen") != true
+                && readBoolAttribute(candidate.window, attribute: kAXMinimizedAttribute) == false
+                && readStringAttribute(candidate.window, attribute: kAXSubroleAttribute) == kAXStandardWindowSubrole
+        })
     }
 
     // MARK: - AX Helpers
