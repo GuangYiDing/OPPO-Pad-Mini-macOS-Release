@@ -163,6 +163,9 @@ struct InteractionCoreSwiftTest {
         check(afterPresentation(nil, previous: nil) == .dismiss, "selection presented then cleared between two empty polls")
         check(afterPresentation("C", previous: "A") == .inspect, "new selection after presentation")
         check(afterPresentation("A", previous: "A") == .inspect, "selection reverted after presentation")
+        let paste = OPDSelectionCheck.pollAction(selection: nil as String?, previous: nil, presented: nil,
+                                                 focusChanged: false, previousCopy: nil, copy: false)
+        check(paste == .keep, "an empty paste toolbar starts with no earlier selection to dismiss")
         check(OPDSelectionCheck.validWindow(12, fieldOwner: 13) == nil, "reject conflicting AX field owner")
         check(OPDSelectionCheck.validWindow(12, fieldOwner: nil) == 12, "menu-only window")
         check(OPDSelectionCheck.windowRead(available: false, retryDelay: 0.18) == .retry(0.18), "retry after lift")

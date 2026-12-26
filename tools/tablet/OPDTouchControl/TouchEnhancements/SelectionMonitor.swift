@@ -187,6 +187,8 @@ final class SelectionInspector {
                 webArea = visibleWebArea(in: window)
                 if poll && webArea == nil { discoveryAttempts += 1 }
             }
+            // A detailed read can find a web view after the periodic search budget ran out.
+            if webArea != nil { discoveryAttempts = 0 }
         }
         return SelectionFocus(window: window, focused: focused, webArea: webArea)
     }
@@ -1098,6 +1100,8 @@ final class SelectionMonitor {
                 self.lastShown = nil
                 if allowEmptyPasteBar, snap.isEditable || snap.canPaste,
                    NSPasteboard.general.string(forType: .string)?.isEmpty == false {
+                    self.presentedSincePoll = nil
+                    self.lastPoll = nil
                     self.onSelectionDetected?(anchor, false, snap)
                 } else if let retryDelay {
                     self.scheduleCheck(trigger: trigger + "-retry", point: fallbackCocoaPt, delay: retryDelay)
