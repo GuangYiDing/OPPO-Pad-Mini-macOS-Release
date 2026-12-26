@@ -885,8 +885,13 @@ final class SelectionMonitor {
                     && NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPid
                 let decision = self.baseline.acceptPoll(isCurrent: valid, windowAvailable: result.focus.window != nil,
                                                         checkScheduled: self.pendingCheckWork != nil)
-                guard decision != .ignore else { return }
-                self.applyPoll(result, baselineOnly: decision == .record)
+                switch decision {
+                case .ignore: return
+                case .dismiss:
+                    if self.lastShown != nil || self.isBarVisible() { self.dismissSelection() }
+                case .record, .compare:
+                    self.applyPoll(result, baselineOnly: decision == .record)
+                }
             }
         }
     }
@@ -1074,6 +1079,12 @@ final class SelectionMonitor {
                         return
                     }
                     self.lastShown = snap
+                    // Copy can dismiss the toolbar before the next poll sees this selection.
+                    // Only record elements the poll reads, not hit-tested descendants.
+                    if let identity = snap.identity,
+                       sameElement(identity.element, snap.focus.focused) || sameElement(identity.element, snap.focus.webArea) {
+                        self.lastPoll = SelectionPoll(focus: snap.focus, selection: identity, copyEnabled: nil)
+                    }
                     self.onSelectionDetected?(snap.exactTopCenterCocoa ?? anchor,
                                               snap.exactTopCenterCocoa != nil, snap)
                     return

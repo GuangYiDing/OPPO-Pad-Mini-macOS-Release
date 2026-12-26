@@ -178,11 +178,12 @@ struct InteractionCoreSwiftTest {
             baseline.acceptPoll(isCurrent: current, windowAvailable: window, checkScheduled: scheduled)
         }
         check(poll(current: false) == .ignore && baseline.pending, "mouse down invalidated first read")
-        check(poll(window: false) == .ignore && baseline.pending, "unknown window cannot consume the baseline")
-        check(poll() == .record, "retry only records the original mouse selection")
+        check(poll(window: false) == .dismiss && baseline.pending, "missing window hides stale UI without consuming the baseline")
+        check(poll(scheduled: true) == .record, "record a valid initial baseline even with a pending lift check")
         check(poll(window: false, scheduled: true) == .ignore, "invalid poll must not cancel a pending lift retry")
         check(poll(scheduled: true) == .ignore, "the lift retry has priority once the window recovers")
         check(poll() == .compare, "subsequent changes can show the toolbar")
+        check(poll(window: false) == .dismiss, "closing the last window hides the selection")
         baseline.start(skipExisting: false)
         check(poll() == .compare, "always-on mode needs no baseline")
         // A Safari selection 100 ms into a 500 ms scroll pause gets no second notification.
