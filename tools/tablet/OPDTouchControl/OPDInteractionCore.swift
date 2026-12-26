@@ -831,9 +831,19 @@ enum OPDSelectionCheck {
         return rangeOnly
     }
 
-    static func isNewSelection<Identity: Equatable>(_ value: Identity, previous: Identity?,
-                                                     shown: Identity?, presented: Identity?) -> Bool {
-        value != previous && value != shown && value != presented
+    enum PollAction { case keep, dismiss, inspect, inspectMenu }
+
+    static func pollAction<Identity: Equatable>(selection: Identity?, previous: Identity?,
+                                               presented: Identity?, focusChanged: Bool,
+                                               previousCopy: Bool?, copy: Bool?) -> PollAction {
+        if let selection {
+            if selection == presented { return .keep }
+            return selection != previous || presented != nil ? .inspect : .keep
+        }
+        if focusChanged { return .dismiss }
+        if previousCopy == false && copy == true { return .inspectMenu }
+        if presented != nil || previous != nil || (previousCopy == true && copy == false) { return .dismiss }
+        return .keep
     }
 
     enum WindowRead: Equatable {

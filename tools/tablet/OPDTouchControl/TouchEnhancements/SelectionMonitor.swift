@@ -901,16 +901,19 @@ final class SelectionMonitor {
         lastPoll = result
         updateObservedWebArea(result.focus.webArea)
         guard !baselineOnly else { return }
-        let changedFocus = previous != nil && previous?.focus != result.focus
-        if changedFocus { dismissSelection() }
-        if let selection = result.selection {
-            if OPDSelectionCheck.isNewSelection(selection, previous: previous?.selection,
-                                                shown: lastShown?.identity, presented: presented) {
-                evaluateSelection(trigger: "appPoll", fallbackCocoaPt: bestFallbackPointCocoa())
-            }
-        } else if !changedFocus && previous?.copyEnabled == false && result.copyEnabled == true {
+        let latestFocus = presented?.focus ?? lastShown?.focus ?? previous?.focus
+        let changedFocus = latestFocus != nil && latestFocus != result.focus
+        let action = OPDSelectionCheck.pollAction(selection: result.selection, previous: previous?.selection,
+                                                  presented: presented, focusChanged: changedFocus,
+                                                  previousCopy: previous?.copyEnabled, copy: result.copyEnabled)
+        switch action {
+        case .keep: break
+        case .inspect:
+            if changedFocus { dismissSelection() }
+            evaluateSelection(trigger: "appPoll", fallbackCocoaPt: bestFallbackPointCocoa())
+        case .inspectMenu:
             evaluateSelection(trigger: "menuFlip", fallbackCocoaPt: bestFallbackPointCocoa(), allowMenuFallback: true)
-        } else if previous?.selection != nil || (previous?.copyEnabled == true && result.copyEnabled == false) {
+        case .dismiss:
             dismissSelection()
         }
     }
@@ -1081,7 +1084,12 @@ final class SelectionMonitor {
                     }
                     self.lastShown = snap
                     // Copy can dismiss the toolbar before the next poll sees this selection.
-                    if self.activeAppPollTimer != nil { self.presentedSincePoll = snap.identity }
+                    if self.activeAppPollTimer != nil, let identity = snap.identity,
+                       sameElement(identity.element, snap.focus.focused) || sameElement(identity.element, snap.focus.webArea) {
+                        self.presentedSincePoll = identity
+                    } else {
+                        self.presentedSincePoll = nil
+                    }
                     self.onSelectionDetected?(snap.exactTopCenterCocoa ?? anchor,
                                               snap.exactTopCenterCocoa != nil, snap)
                     return
