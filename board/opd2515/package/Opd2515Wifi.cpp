@@ -33,6 +33,8 @@ extern "C" void sm8845_usbcon_printf(const char *fmt, ...);
 extern "C" int  opd2515_wpss_smp2p_soc_wake(int wake);
 extern "C" int  opd2515_wpss_restart(void);
 extern "C" int  opd2515_wpss_smp2p_power_save(int enter);
+extern "C" int  opd2515_sleep_on_its_way(void);
+extern "C" int  opd2515_lpm_is_sleeping(void);
 extern "C" int  opd2515_wpss_is_fatal(void);
 extern "C" void opd2515_wpss_dump_crash_reason(void);
 extern "C" uint32_t opd2515_rpmh_get_done0_count(void);
@@ -499,6 +501,7 @@ struct WifiCtrlState {
     PendingScanReq    pendScan = {};
     PendingConnectReq pendConn = {};
     volatile bool     pendDisconnect = false;
+    LinkCheck         linkCheck;
     volatile bool     dbglogEnabled = true;
     volatile bool     diagAutoDisable = false;
     volatile bool     pendDbglogOff = false;
@@ -2118,6 +2121,10 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
             gWifi.connRssiDbm = rssi;
         }
     }
+    // Any frame from the connected AP on its channel answers a link check, whether or not the cache took it.
+    if (!chInfo.offChannelBleed && gWifi.staState == OPD_STA_UP && memcmp(bssid, gWifi.connBssid, 6u) == 0) {
+        gWifi.linkCheck.heard(nowMs);
+    }
     if (gWifi.lock) IOLockUnlock(gWifi.lock);
 }
 
@@ -2496,14 +2503,12 @@ void wmiProcessOneEvent(bool verboseEvents) {
             }
         }
     } else if (evtId == kWmiEvtRoam) {
-        // Preserve the disconnect policy for BETTER_AP (1) and RSO_STATUS (7).
+        // Verified from wmi_tlv_attach @ 0x101d98 & extract_roam_event_tlv @ 0x5d3ed8: +0x04 vdev, +0x08 reason (kRoamReason*)
         uint32_t vdevId = (tlvLen >= 0x08u) ? rdLe32(tlvs + 0x04u) : 0u;
         uint32_t reason = (tlvLen >= 0x0cu) ? rdLe32(tlvs + 0x08u) : 0u;
         sm8845_usbcon_printf("[wifi] WMI ROAM_EVENT (0xb001) vdev=%u reason=%u state=%u\r\n",
                              vdevId, reason, gWifi.staState);
-        if (gWifi.staState == OPD_STA_UP && vdevId == 0u && (reason == 1u || reason == 7u)) {
-            wifiQueueLinkLoss(reason);
-        }
+        if (gWifi.staState == OPD_STA_UP && vdevId == 0u && roamMayBeLinkLoss(reason)) gWifi.linkCheck.start(wifiNowMs());
     } else if (evtId == kWmiEvtVdevStartResp) {
         uint32_t vdevId = (tlvLen >= 0x08u) ? rdLe32(tlvs + 0x04u) : 0u;
         uint32_t rtype  = (tlvLen >= 0x10u) ? rdLe32(tlvs + 0x0cu) : 0u;
@@ -2576,6 +2581,8 @@ void wmiProcessOneEvent(bool verboseEvents) {
                 }
                 gWifi.awdlMgmtTxConsecErr++;
             }
+        } else if (tlvLen >= 0x0cu) {
+            gWifi.linkCheck.txDone(descId, st == 0u, wifiNowMs());
         }
         if (st != 0u) sm8845_usbcon_printf("[wifi] WMI MGMT_TX_COMP desc=0x%x status=%u\r\n", descId, st);
     } else if (evtId == kWmiEvtMgmtTxBundleComp) {
@@ -2623,6 +2630,8 @@ void wmiProcessOneEvent(bool verboseEvents) {
                         sm8845_usbcon_printf("[wifi] WMI MGMT_TX_BUNDLE_COMP desc=0x%x status=%u\r\n", descId, st);
                     }
                 }
+            } else {
+                gWifi.linkCheck.txDone(descId, st == 0u, wifiNowMs());
             }
         }
     } else if (evtId == kWmiEvtOffchanDataTxComp) {
@@ -3451,6 +3460,7 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
         } else if (gWifi.staState == OPD_STA_UP && gWifi.cb.onRxEth) {
             gWifi.en0LastDataMs = wifiNowMs();
             __atomic_store_n(&gLastRxMs, wifiNowMs(), __ATOMIC_RELAXED);
+            gWifi.linkCheck.heard(wifiNowMs());
             gWifi.cb.onRxEth(eth, ethLen);
             delivered++;
         } else if (gWifi.staState == OPD_STA_KEYS && gWifi.dpRxKeysNonEapolLogged < 4u) {
@@ -5438,6 +5448,7 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
 // A join replacing an old link must honor a disconnect requested during teardown.
 bool wifiDoDisconnect() {
 #ifndef OPD2515_WIFI_QUEUE_HOST_TEST
+    gWifi.linkCheck.stop();
     // Send clean 802.11 Deauth (reason 3 = DEAUTH_LEAVING) before teardown so AP clears STA state cleanly
     if (gWifi.vdevUp && gWifi.peerCreated) {
         const bool pmfProt = gWifi.connPmf && gWifi.wpa2.hasPtk;
@@ -6239,6 +6250,25 @@ bool wifiSocTick() {
     return false;
 }
 
+// Worker thread, after the events and frames that came in were read: asks the AP whether it is still there, and ends the
+// connection when it does not answer.
+__attribute__((noinline))
+void wifiLinkCheckTick(uint64_t nowMs) {
+    LinkCheck &c = gWifi.linkCheck;
+    if (!c.active) return;
+    if (gWifi.staState != OPD_STA_UP) return c.stop();
+    const LinkStep step = c.step(nowMs, opd2515_sleep_on_its_way() != 0 || opd2515_lpm_is_sleeping() != 0, gWifi.scanActive);
+    if (step == LinkStep::Probe) {
+        const uint32_t len = buildProbeReqFrame(gWifi.mgmtFrameBuf, sizeof(gWifi.mgmtFrameBuf), gWifi.macAddr, gWifi.connBssid,
+                                                gWifi.connSsid, gWifi.connSsidLen, gWifi.connFreqMhz > 3000u, gWifi.mgmtSeqNum++);
+        const uint32_t descId = gWifi.mgmtDescSeq & 0x7fffu;
+        if (len && wifiSendMgmtFrame(gWifi.mgmtFrameBuf, len, 0u)) c.sent(descId);
+    } else if (step == LinkStep::Lost) {
+        sm8845_usbcon_printf("[wifi] AP does not answer %u probes after a beacon miss: disconnecting\r\n", kLinkProbes);
+        wifiQueueLinkLoss(kRoamReasonBeaconMiss);
+    }
+}
+
 // ---- Main Wi-Fi background worker thread ----
 void wifiWorkerLoop(void *, wait_result_t) {
     wifiEnsureLocks();
@@ -6392,6 +6422,7 @@ static void runQueueStep() {
         // 5. Timeouts for active scan or WPA2 handshake + AWDL S1 worker tick
         uint64_t nowMs = wifiNowMs();
         wifiAwdlTickWorker(nowMs);
+        wifiLinkCheckTick(nowMs);
         if (gWifi.scanActive && nowMs >= gWifi.scanDeadlineMs) {
             opd_wifi_fault_note(WF_TIMEOUT, gWifi.activeRequestSeq, gWifi.activeScanId);
             wifiStopActiveScan(200u);
@@ -6731,6 +6762,7 @@ extern "C" void opd2515_wifi_reset_state(void) {
     __atomic_store_n(&gWifi.dbglogEnabled, true, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.staPsEnabled, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.pendStaPsOp, 0u, __ATOMIC_RELEASE);
+    gWifi.linkCheck.stop();
     gWifi.htcReady = false;
     gWifi.wmiSvcReady = false;
     gWifi.wmiReady = false;
