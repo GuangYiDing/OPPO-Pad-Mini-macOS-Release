@@ -177,45 +177,67 @@ bash scripts/boot_macos.sh
 # 存量升级用户请按 docs/UPGRADE_GUIDE.md 完成双槽无损升级（严禁 --init-data）！
 ```
 
-### 在已安装的平板上试用 NativeMetal（可选，仅 RAM boot）
+### 可选：原生 Metal 驱动 NativeMetal（默认关闭）
 
-先按上面的步骤准备普通镜像，确认它能正常启动。默认后端仍是 metal2vulkan + Turnip。试用时保留这套运行时输入，在 Mac 上另打一个镜像：
+默认图形驱动仍是 AdrenoMetal（metal2vulkan + Turnip）。NativeMetal 把 Metal 着色器和绘图命令直接编译成 Adreno 指令。它和默认驱动装在同一个镜像里，由启动参数决定用哪一个。默认驱动必须保留：内核回退时要用它。
 
-**执行前请确认信任来源**：此选项会以当前 Mac 用户权限运行 [Weverses 维护的 A829 实验分支构建脚本](https://github.com/Weverses/NativeMetal-A829/blob/ec0c8b730cad2b79f5f29fc88271d4528b8e250b/tools/build-bundle-a829)。临时目录不是沙箱。请先阅读下方的[供应链与更新规则](#nativemetal-供应链与更新规则)；不接受这些依赖时，继续使用默认的 Turnip 镜像。
-
-```bash
-# 额外依赖：Xcode + macOS 27 SDK、Python 3.11+（mako、pyyaml、packaging）、
-# meson、ninja、flex、bison 3、llvm-objcopy 和 mtools
-rustup toolchain install 1.98.0 -c rust-src
-bash scripts/build_and_audit.sh --pack-and-audit-only --gpu-backend nativemetal
-```
-
-打包时从 [NativeMetal-A829 的固定提交](https://github.com/Weverses/NativeMetal-A829/tree/ec0c8b730cad2b79f5f29fc88271d4528b8e250b) 拉取源码，在临时目录运行 `tools/build-bundle-a829`。每次都会重新编译，需要联网。脚本校验签名，在 payload 副本中加入 `GPUBundles/NMAdrenoMetal.bundle`、对应的 CDHash 和全进程路由 `agx-nmone=0 agx-nmv2=/`，再回读核对。也可去掉 `--pack-and-audit-only`，同时重编内核。
-
-普通 checkout 默认输出 `out/opd2515-stage6b-nativemetal.img`；独立 worktree 的文件名同样追加 `-nativemetal`。确认审计通过、进入 **GBL Fastboot** 且 `fastboot getvar product` 为 `canoe` 后，按实际输出路径启动：
+**1. 编译并放进运行时输入**（先按上面的步骤准备好普通镜像，确认能启动）
 
 ```bash
-bash scripts/boot_macos.sh --image out/opd2515-stage6b-nativemetal.img
+python3 scripts/nativemetal.py add        # 编译固定提交，和默认驱动放在一起；默认驱动不变
+python3 scripts/nativemetal.py status     # 查看固定的提交、已编译和已放入的版本
+bash scripts/build_and_audit.sh           # 照常打包，之后的镜像两个驱动都有
 ```
 
-在平板终端运行 `ioreg -rc IOAccelerator -l | grep MetalPluginName`，应看到 `NMAdrenoMetal`。试用后重启并选择原有启动项，确认恢复为 `NativeAdrenoMetal`。插件可能留在平板的 `/Library/GPUBundles`，普通镜像不选择它。请勿用试验镜像做首次初始化、导入常规运行时或升级 ESP。
+只需要 Command Line Tools（含 macOS 27 SDK）。Python、Meson、Ninja、Bison、Rust 和 Mesa 按哈希下载到 `work/nativemetal/`，不装进系统，不需要 root；共约 2 GB，删掉该目录就清干净。全新生成运行时输入时，也可以用 `prepare_runtime_inputs.py build-gpu-and-trust --with-nativemetal` 一步完成。
 
-**已知限制**：默认 2x/4x MSAA 按单采样处理，GPU 卡死可能需要手动重启。此选项不改变调频策略；睡眠唤醒、外接屏和长期运行仍待验证。
+**2. 打开**（二选一）
+
+| 方式 | 命令 | 何时失效 |
+|---|---|---|
+| 单独的 RAM 镜像 | `bash scripts/build_and_audit.sh --pack-and-audit-only --gpu-backend nativemetal`，再用 `scripts/boot_macos.sh --image out/opd2515-stage6b-nativemetal.img` 启动 | 重启 |
+| ESP 的 `macos-next` 启动项 | `python3 scripts/nativemetal.py select <unixnu.toml> on --apply` | 执行 `select … off --apply` |
+
+`select` 只改 `macos-next` 的启动参数，原文件留作 `unixnu.toml.before-nm`。它拒绝改 `macos-stable`：Boot Guard 要靠这个启动项退回。
+
+确认方法：`ioreg -rc IOAccelerator -l | grep MetalPluginName` 应显示 `NMAdrenoMetal`。只想给个别程序用：把启动参数写成 `agx-nmv2=程序名,程序名`，其他程序仍用默认驱动。
+
+**3. 退回**
+
+- 从启动项去掉：`python3 scripts/nativemetal.py select <unixnu.toml> off --apply`。
+- 从运行时输入去掉：`python3 scripts/nativemetal.py remove`，两个文件恢复成加入前的内容。
+
+**4. 自动回退**
+
+| 情况 | 结果 |
+|---|---|
+| WindowServer 用 NativeMetal 启动后，还没显示画面就退出，连续两次（插件无法加载、签名不受信任、着色器编译失败等） | 内核在本次启动中改回默认驱动，下一个 WindowServer 使用 AdrenoMetal。不需要重启 |
+| 内核崩溃，或 WindowServer 在 120 秒内没有稳定运行 | Boot Guard 重启；`macos-next` 连续失败两次后，改为启动 `macos-stable` |
+| WindowServer 一直在运行，但亮屏累计 60 秒没有显示任何画面 | 内核结束这个 WindowServer，本次启动改回默认驱动 |
+| WindowServer 显示过画面以后才退出 | 不计入，仍用 NativeMetal |
+| 只有某个普通程序崩溃或显示错误 | 不会自动处理，改用上面按程序名打开的方式 |
+
+每次启动都会重新尝试 NativeMetal，回退不会写入磁盘。第一种和第三种（内核内的回退）有主机单测（`tests/agx_nm_fallback_host_test.cpp`），也在真机上用两个故意弄坏的驱动包各触发过一次（一个启动就崩，一个卡住不出画面，用的是贡献者自己分支的内核），都自动换回了默认驱动。`agx-nmfb=0` 关闭内核回退。
+
+**已知限制**：RAM 镜像不要用于首次初始化、导入运行时或升级 ESP。连续运行 2 小时以上还没有测过。
 
 #### NativeMetal 供应链与更新规则
 
-[打包器](../scripts/nativemetal.py) 只在显式选择 `nativemetal` 时下载和执行外部代码。A829 由 Weverses 个人维护，不是 Pad Mini 项目或 UniXNU 的官方发行版。普通 Turnip 打包和 Gate C 的路由单测不运行该构建脚本。审查时请同时检查以下输入：
+[`scripts/nativemetal.py`](../scripts/nativemetal.py) 只在执行 `build`、`add`、`--with-nativemetal` 或 `--gpu-backend nativemetal` 时下载并运行外部代码。默认构建、CI 和 Gate C 都不运行它。它以当前用户的权限运行，不是沙箱；不接受这些来源时，继续使用默认驱动即可。
 
-| 输入 | 固定方式与执行范围 |
+| 输入 | 固定方式 |
 |---|---|
-| [NativeMetal-A829](https://github.com/Weverses/NativeMetal-A829/tree/ec0c8b730cad2b79f5f29fc88271d4528b8e250b) | 按 `REVISION` 检出完整提交 `ec0c8b730cad2b79f5f29fc88271d4528b8e250b`，不跟随分支。入口会加载 `tools/a830-build-config` 和 `tools/a830-pac`，编译仓内 C、C++、Objective-C++ 和 Rust 源码。 |
-| Mesa | 默认从 [Chromium 镜像](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49) 获取 `1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49`，核对 Git tree `b7eb8787f9d499670539a56cf22f57748a579eae` 后应用 A829 的 `patches/0003` 至 `0006`，用 Meson/Ninja 构建。设置 `MESA_REMOTE` 仅改变来源，不取消校验。 |
-| [UniXNU 的 rust-pac-rewrite.py](https://github.com/UniXNU/UniXNU/blob/c7c6964d4ec5d4a2d7d9291b32cfa7e3ace31e3e/scripts/rust-pac-rewrite.py) | 从固定提交下载，执行前比对 SHA-256 `a138b706f0738124472322643ec55738d980bbeef5a65f2f73465e9ea21ec48a`，用于处理链接产物。 |
-| 主机工具链 | Cargo 使用 Rust 1.98.0、`--locked` 和 `-Z build-std`。标准库构建可能联网获取依赖。Xcode、SDK、Python 包、`LLVM_OBJCOPY` 等由构建者提供，未由本仓完整锁定。 |
+| [Songyt1110/NativeMetal](https://github.com/Songyt1110/NativeMetal) 的 `opd2515` 分支，由本项目的贡献者维护，不是 UniXNU 的官方发行版 | `REVISION` 写完整提交，不跟随分支。改动基于 [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)，来源和许可见该仓的 `NOTICE` |
+| Mesa `1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49` | 核对 Git tree `b7eb8787f9d499670539a56cf22f57748a579eae`，再应用该仓 `patches/` 里的补丁。`MESA_REMOTE` 只改变下载地址，不取消校验 |
+| Python、Meson、Ninja、Mako、MarkupSafe、PyYAML、packaging、Bison、Rust 1.98.0，以及 UniXNU 的 `rust-pac-rewrite.py` | 该仓 `manifests/bundle_downloads.txt` 逐个写明地址和 SHA-256，不符就停止 |
+| Rust 依赖 | 该仓没有外部 crate；标准库的依赖取自 Rust 源码包，编译时不联网 |
+| 编译器和 SDK | 由本机的 Command Line Tools 提供，未固定；版本写进 `build.txt` |
 
-固定提交用于复核源码，不能证明代码安全或保证跨主机逐字节复现。插件采用本地 ad hoc 签名；`codesign --verify --strict` 校验完整性，不认证发布者。镜像把该插件的 CDHash 加入信任缓存，并让所有进程使用它。建议在不含密钥和发布凭据的隔离环境中构建；不要让未审核的外部脚本接触有特权的 CI。
+固定提交便于复核，但不能证明代码安全，也不保证在不同的 Mac 上逐字节相同。插件是本地 ad hoc 签名，`codesign --verify --strict` 只检查完整性。只有它的 CDHash 会加入信任缓存。
 
-**更新或更换来源**：通过 PR 明确列出旧、新提交，审阅完整差异，尤其是下载地址、构建脚本、补丁和锁文件。同步更新本节、两份第三方声明及发行清单对应行。重跑 Gate C，用同一 payload 分别打包两种后端，核对插件签名、信任缓存增量和启动参数，并注明实际真机验证的版本。下载或校验失败时停止试验构建，不改用浮动版本。需要回退时使用已验证的 Turnip 镜像。
+**更新**：在 PR 里写明旧提交和新提交，审阅两者之间的全部差异，重点看下载地址、构建脚本和补丁。改 `REVISION`，重跑 Gate C，在真机上跑驱动自带的测试并确认能退回默认驱动。校验失败时停止，不改用浮动版本。如果项目希望由维护者掌握来源，只需把 `SOURCE` 换成维护者的镜像仓，提交号不变。
+
+RAM 镜像和启动路由的做法来自 Weverses 的 [PR #137](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/137)。
 
 ---
 

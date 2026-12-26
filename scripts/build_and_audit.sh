@@ -11,7 +11,7 @@
 #   bash scripts/build_and_audit.sh --no-fast-gate-c     # skip pre-compile Gate C fast-fail (still runs full audit at [3/3])
 #   bash scripts/build_and_audit.sh --skip-gate-c        # skip Gate C in [3/3] audit (used when Gate C already passed)
 #   bash scripts/build_and_audit.sh --skip-companion-sync # skip automatic stale companion kit repack check
-#   bash scripts/build_and_audit.sh --gpu-backend nativemetal  # experimental A829 RAM image; default: turnip
+#   bash scripts/build_and_audit.sh --gpu-backend nativemetal  # RAM image on NativeMetal; default: turnip
 #   bash scripts/build_and_audit.sh --output out/foo.img
 set -euo pipefail
 
