@@ -1702,7 +1702,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
         }
     }
 
-    uint8_t tmp[256];
+    static uint8_t tmp[256];
     for (;;) {
         if (__atomic_load_n(&gRestAsk, __ATOMIC_ACQUIRE) != 0u) bt_rest_worker();
         if (gNvmDumpReq) {
