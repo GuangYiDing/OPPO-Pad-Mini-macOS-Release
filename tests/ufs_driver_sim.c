@@ -190,7 +190,8 @@ struct req { uint64_t utrd, ucd, at; uint32_t dw6, dw7, entries; uint8_t u[32]; 
 static struct req c_kept[32]; static uint32_t c_held;   // never answered, but the controller still has them: carried out six seconds later, unless it is stopped or told to forget
 static bool f_hold;                                     // answer nothing for now but the requests of a reset (slot 16)
 static uint64_t f_hold_lba;                             // answer no read or write behind this block for now
-static unsigned f_together, f_gather;                   // keep an answer back until so many commands are there (together: 40 ms at most; gather: once)
+static uint8_t f_parallel_op;                         // READ(16) or WRITE(16) in the parallel scenarios
+static unsigned f_gather;                              // keep answers back until this many commands are there, once
 static uint64_t f_busy_until, f_busy_after, f_bad_lba = ~0ull;         // BUSY or TASK SET FULL until then, and so long after a reset; a block that cannot be read or written
 static int f_busy, f_ocs, f_mute, f_mute_after, f_op, f_nolink, f_nostop, f_noclear; static unsigned f_rate; static bool f_each; static uint32_t c_each;    // f_each: only reads and writes stay without an answer, and each group of 16 blocks once
 static uint32_t c_seed = 99u;
@@ -272,7 +273,7 @@ static void sim_wr32(vm_offset_t a, uint32_t v) {
     case REG_UTRLDBR:
         CHECK((R(REG_UTRLDBR) & v) == 0u, "slot %#x sent while it is busy", v);
         CHECK((R(REG_HCE) & 1u) && (R(REG_UTRLRSR) & 1u) && (R(REG_HCS) & HCS_DP), "request to a stopped controller"); CHECK((c_held & v) == 0u, "slot %#x sent again while the controller has its last request", v);
-        R(REG_UTRLDBR) |= v; c_pending |= v; if ((unsigned)__builtin_popcount(c_pending) > c_most) c_most = (unsigned)__builtin_popcount(c_pending);
+        R(REG_UTRLDBR) |= v; c_pending |= v;
         pthread_cond_signal(&c_cond); break;
     default: R(a - IO_VA) = v;
     }
@@ -339,6 +340,21 @@ static void c_late(void) {
         const struct req *q = &c_kept[s]; c_held &= ~(1u << s); ++c_lates; if (q->u[0] == 0x01u && (q->u[16] == 0x88u || q->u[16] == 0x8au)) c_data(q, false);
     }
 }
+// With c_lock held, count only pieces of the transfer under test. The synchronous one-block
+// coherency check must finish before a write can submit two pieces. Its read times out in
+// 25 ms of host time, less than the 40 ms wait below. Never hold up unrelated commands.
+static bool c_wait_for_peer(void) {
+    if (!f_parallel_op || c_most >= 2u) return false;
+    unsigned pieces = 0;
+    for (uint32_t bits = c_pending; bits; bits &= bits - 1u) {
+        struct req q;
+        c_fetch((uint32_t)__builtin_ctz(bits), &q);
+        if (q.u[0] == 0x01u && q.u[16] == f_parallel_op && c_lba(&q) - WIN_FIRST < 256u && cdb32(q.u + 26) > 1u)
+            ++pieces;
+    }
+    if (pieces > c_most) c_most = pieces;
+    return pieces == 1u && __builtin_popcount(c_pending) == 1;
+}
 static void *c_run(void *arg) {
     (void)arg; pthread_mutex_lock(&c_lock);
     for (;;) {
@@ -348,9 +364,10 @@ static void *c_run(void *arg) {
             if (c_held || c_pending) pthread_cond_timedwait(&c_cond, &c_lock, &until); else pthread_cond_wait(&c_cond, &c_lock);
             c_late();
         }
-        if (c_most < f_together) {
+        if (c_wait_for_peer()) {
             struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_nsec += 40000000; if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; ++until.tv_sec; }
-            while (c_pending && c_most < f_together && pthread_cond_timedwait(&c_cond, &c_lock, &until) == 0) {}
+            int rc;
+            do { rc = pthread_cond_timedwait(&c_cond, &c_lock, &until); } while (c_wait_for_peer() && rc == 0);
             if ((may = c_may()) == 0u) continue;
         }
         uint32_t pick = rnd(&c_seed) % 32u; while (!((may >> pick) & 1u)) pick = (pick + 1u) % 32u;       // any order
@@ -541,8 +558,26 @@ static void s_old_ways(void) {  // recovery off: an error goes to the caller, an
     if (ctl("opd_ufs_direct", false, 0) == 1) CHECK((R(REG_UTRLDBR) | c_held) == 0u, "the controller still has the request");
     f_mute = 0; CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 8u, p) == 0, "the next one works");
 }
-static void s_parallel(void) { uint8_t *p = buffer(5); c_most = 0; f_together = 2u; for (int i = 0; i < 20 && c_most < 2u; ++i) CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 256u, p) == 0, "read"); CHECK(c_most >= 2u, "one command at a time"); }
-static void s_parallel_write(void) { uint8_t *p = buffer(5); c_most = 0; f_together = 2u; for (int i = 0; i < 20 && c_most < 2u; ++i) CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 256u, p, 0) == 0, "write"); CHECK(c_most >= 2u, "one command at a time"); }
+static void parallel_io(bool write) {
+    uint8_t *p = buffer(5);
+    unsigned most = 0;
+    pthread_mutex_lock(&c_lock);
+    c_most = 0;
+    f_parallel_op = write ? 0x8a : 0x88;
+    pthread_mutex_unlock(&c_lock);
+    for (int i = 0; i < 20 && most < 2u; ++i) {
+        if (write) CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 256u, p, 0) == 0, "write");
+        else CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 256u, p) == 0, "read");
+        pthread_mutex_lock(&c_lock);
+        most = c_most;
+        const unsigned resets = c_resets;
+        pthread_mutex_unlock(&c_lock);
+        CHECK(resets == 0u, "unexpected controller resets: %u", resets);
+    }
+    CHECK(most >= 2u, "one command at a time");
+}
+static void s_parallel(void) { parallel_io(false); }
+static void s_parallel_write(void) { parallel_io(true); }
 static int coherent_now(void) { for (int i = 0; i < 200 && ctl("opd_ufs_coherent", false, 0) == 0; ++i) real_sleep(10000000); return ctl("opd_ufs_coherent", false, 0); }     // decided by the start thread
 static void s_coherent(void) {  // used only with a controller that looks into the caches, for writes only when that was seen too; may be switched under load
     const bool full = c_coherent && !c_half; const int now = coherent_now(); CHECK((now == 1) == full, "coherent=%d with a controller that is %scoherent", now, full ? "" : "not ");
