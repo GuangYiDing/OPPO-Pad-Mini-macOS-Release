@@ -71,15 +71,22 @@
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include <sys/proc.h>
+#include <sys/signal.h>
 #include <vm/memory_types.h>
 #include "Opd2515AgxBoHold.h"
+#include "Opd2515AgxNmFallback.h"
 
 #if defined(XNU_TARGET_OS_OSX)
 
 extern "C" void proc_selfname(char * buf, int size);
 extern "C" int proc_selfpid(void);
-static uint32_t native_gop_swaps_accepted(void) { return 0; }
+extern "C" void psignal(proc_t p, int sig);
+extern "C" int opd2515_buttons_is_screen_off(void);
+extern "C" volatile uint32_t native_legacy_swap_accepted_count;
+static uint32_t native_gop_swaps_accepted(void) { return native_legacy_swap_accepted_count; }
 extern "C" void agx_nm_left(int pid);
+static volatile int agx_render_pid;     /* the render server that opened the GPU last */
 static volatile int native_gpu_nm_kind = 0;
 static uint32_t hakios_icequiet(uint32_t family) { (void)family; return 0; }
 extern "C" void opd2515_agx_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515AgxAccelerator.cpp");
@@ -1836,6 +1843,9 @@ AGXDeviceUserClient::mount(void)
 			next_ = 1;
 			queues_ = 1;
 			live_ = true;
+			if (agx_is_render_server(name_, sizeof(name_))) {
+				agx_render_pid = pid_;
+			}
 			link_ = agx_clients;
 			agx_clients = this;
 		}
@@ -3594,18 +3604,10 @@ agx_list_has(const char * list, const char * name)
  *   off     the second strike in a row: agx_nmv2() answers false for every process until the next boot, so the next
  *           WindowServer launchd starts reads the registry's names, AdrenoMetal's. Nothing is stored: each boot tries
  *           NativeMetal again.
- * Two strikes take about 2 s in wsnm1's pattern; the watchdog waits 120 s. 20 bytes of __bss (the strong kernel's __DATA
- * had 6871 bytes of slack at db6b4ece).
+ *   hung    OPD2515: that process lives and the display accepted no swap for a minute with the screen on (agx_nm_look): off as
+ *           after two strikes, and the process is ended, so that launchd starts the next one.
+ * Two strikes take about 2 s in wsnm1's pattern; the watchdog waits 120 s. The counting is in Opd2515AgxNmFallback.h.
  */
-struct agx_nmfb {
-	volatile SInt32 pid;    /* the render server that was told NativeMetal's names; 0: none */
-	uint32_t swaps;         /* the display's accepted swaps then */
-	uint32_t strikes;       /* ends before a swap, in a row */
-	uint32_t off;           /* 1: agx-nmv2 is off for this boot */
-	uint32_t said;          /* the "armed" line is out */
-};
-enum { kAGXNmfbNone = 0, kAGXNmfbCleared, kAGXNmfbStrike, kAGXNmfbOff };
-
 static struct agx_nmfb agx_nmfb_live;
 
 static uint32_t agx_nm_one(void);     /* NMP2, below */
@@ -3619,37 +3621,10 @@ static uint32_t agx_nm_one(void);     /* NMP2, below */
 static bool
 agx_nmfb_armed(void)
 {
-	uint32_t v = 0;         /* (default 0 here; built in =1) */
+	uint32_t v = 1;         /* OPD2515: armed unless agx-nmfb=0 */
 
-	return agx_nm_one() == 0 && PE_parse_boot_argn("agx-nmfb", &v, sizeof(v)) && v != 0;
-}
-
-static void
-agx_nmfb_told(struct agx_nmfb * s, int pid, uint32_t swaps)
-{
-	if (pid != 0 && s->pid != pid) {
-		s->swaps = swaps;
-		s->pid = pid;
-	}
-}
-
-static int
-agx_nmfb_left(struct agx_nmfb * s, int pid, uint32_t swaps, bool armed)
-{
-	if (pid == 0 || s->pid != pid) {
-		return kAGXNmfbNone;
-	}
-	s->pid = 0;
-	if (swaps != s->swaps) {
-		s->strikes = 0;
-		return kAGXNmfbCleared;
-	}
-	s->strikes++;
-	if (armed && s->strikes >= 2 && s->off == 0) {
-		s->off = 1;
-		return kAGXNmfbOff;
-	}
-	return kAGXNmfbStrike;
+	PE_parse_boot_argn("agx-nmfb", &v, sizeof(v));
+	return agx_nm_one() == 0 && v != 0;
 }
 
 /* the same steps on a counter of its own (the kernel client's self-test calls it: QEMU has no render server that swaps) */
@@ -3674,20 +3649,89 @@ agx_nmfb_selftest(void)
 	return ok;
 }
 
+/* OPD2515: looks after a render server that was told NativeMetal's names, until it shows a picture, is gone or has hung */
+static thread_call_t agx_nm_look_call;
+
+static void
+agx_nm_look_later(void)
+{
+	uint64_t deadline;
+
+	clock_interval_to_deadline(kAGXNmfbLookSeconds, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(agx_nm_look_call, deadline);
+}
+
+static void
+agx_nm_look(thread_call_param_t p0, thread_call_param_t p1)
+{
+	struct agx_nmfb * s = &agx_nmfb_live;
+	const int pid = s->pid;
+	char name[33] = {};
+	proc_t p;
+
+	(void)p0;
+	(void)p1;
+	switch (agx_nmfb_look(s, pid, native_gop_swaps_accepted(), opd2515_buttons_is_screen_off() != 0, agx_nmfb_armed())) {
+	case kAGXNmfbLookAgain:
+		agx_nm_look_later();
+		break;
+	case kAGXNmfbLookHung:
+		proc_name(pid, name, sizeof(name));
+		p = agx_is_render_server(name, sizeof(name)) ? proc_find(pid) : NULL;
+		IOLog("agx: nm fallback: %s[%d] showed nothing for %u s on NativeMetal: agx-nmv2 is off for this boot, the process %s\n",
+		    kRenderServer, pid, s->dark, p != NULL ? "is ended" : "is gone");
+		if (p != NULL) {
+			psignal(p, SIGKILL);
+			proc_rele(p);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+static void
+agx_nm_look_start(void)
+{
+	if (agx_nm_look_call == NULL) {
+		thread_call_t call = thread_call_allocate(agx_nm_look, NULL);
+
+		if (call == NULL) {
+			IOLog("agx: nm fallback: no timer, a render server that hangs is not noticed\n");
+			return;
+		}
+		if (!OSCompareAndSwapPtr(NULL, call, (void * volatile *)&agx_nm_look_call)) {
+			thread_call_free(call);
+		}
+	}
+	agx_nm_look_later();
+}
+
 /* the render server is being told NativeMetal's names */
 static void
 agx_nm_told(void)
 {
 	struct agx_nmfb * s = &agx_nmfb_live;
+	const int pid = proc_selfpid();
 
-	agx_nmfb_told(s, proc_selfpid(), native_gop_swaps_accepted());
+	/* OPD2515: nothing calls agx_nm_left at a process's end here; the next render server's question shows that the last one is gone */
+	if (s->pid != 0 && s->pid != pid) {
+		agx_nm_left(s->pid);
+	}
+	if (s->off != 0) {
+		return;
+	}
+	/* (one that has the GPU open already runs, and an idle desktop may stay as it is for a minute) */
+	if (agx_nmfb_told(s, pid, native_gop_swaps_accepted()) && agx_nmfb_armed() && agx_render_pid != pid) {
+		agx_nm_look_start();
+	}
 	if (s->said == 0) {
 		s->said = 1;
 		if (agx_nm_one() != 0) {
 			IOLog("agx: NM-ONLY (agx-nmone=1): %s is on NativeMetal with no fallback; ends before its first swap are "
 			    "logged, the route stays (agx-nmone=0 brings the AdrenoMetal fallback back)\n", kRenderServer);
 		} else {
-			IOLog("agx: nm fallback %s: 2 ends of %s before its first swap %s\n", agx_nmfb_armed() ? "armed (agx-nmfb=1)" :
+			IOLog("agx: nm fallback %s: 2 ends of %s before its first swap, or a minute without one, %s\n", agx_nmfb_armed() ? "armed (agx-nmfb=1)" :
 			    "not armed (agx-nmfb=0)", kRenderServer, agx_nmfb_armed() ? "turn agx-nmv2 off for this boot" :
 			    "are counted, agx-nmv2 stays");
 		}

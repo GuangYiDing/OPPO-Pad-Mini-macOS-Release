@@ -75,6 +75,7 @@ CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
+AGX_NM_FALLBACK_HOST_TEST_CPP = ROOT / "tests/agx_nm_fallback_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 TFA9866_CNT_HOST_TEST_CPP = ROOT / "tests/tfa9866_cnt_host_test.cpp"
 AUDIOX_HOST_TEST_C = ROOT / "tests/audiox_host_test.c"
@@ -730,6 +731,7 @@ def gate_c_host_unit_test(
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
+        ("agx_nm_fallback_host_test", AGX_NM_FALLBACK_HOST_TEST_CPP),
         ("tfa9866_host_test", TFA9866_HOST_TEST_CPP),
         ("audio_host_test", AUDIO_HOST_TEST_CPP),
         ("power_thermal_sim_host_test", POWER_THERMAL_SIM_HOST_TEST_CPP),
@@ -1331,7 +1333,8 @@ def gate_c_host_unit_test(
     for py_label, test_rel, watched_rels in (
         ("test_nativemetal", "tests/test_nativemetal.py", [
             "scripts/nativemetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
-            "scripts/prepare_runtime_inputs.py", "scripts/build_and_audit.sh",
+            "scripts/prepare_runtime_inputs.py", "scripts/prepare_esp_upgrade.py", "scripts/build_and_audit.sh",
+            "docs/BUILD_FROM_SOURCE.md", "THIRD_PARTY_NOTICES.md",
             "board/opd2515/board.toml", "board/opd2515/configs/unixnu.toml.template",
         ]),
         ("test_companion_freshness", "tests/test_companion_freshness.py", [
