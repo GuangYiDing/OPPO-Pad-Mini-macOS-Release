@@ -819,6 +819,20 @@ enum OPDSelectionMode: String, CaseIterable {
 }
 
 enum OPDSelectionCheck {
+    static let syntheticEventTag: Int64 = 0x4F504453 // "OPDS"
+
+    static func confirmsEmpty(_ length: Int?) -> Bool {
+        length == 0
+    }
+
+    static func mayWrite(_ operation: Operation, secure: Bool) -> Bool {
+        !operation.isCancelled && !secure
+    }
+
+    static func acceptsAction<Focus: Equatable>(original: Focus, current: Focus, protected: Bool) -> Bool {
+        !protected && original == current
+    }
+
     // A selection may change during the last few scroll events. Read it once
     // the viewport has settled, even when the host sends no further notification.
     static func delay(_ requested: TimeInterval, now: TimeInterval, suppressedUntil: TimeInterval) -> TimeInterval {
@@ -827,6 +841,21 @@ enum OPDSelectionCheck {
 
     static func needsReadOnLift(distance: CGFloat, duration: TimeInterval, rapidTap: Bool, scrolled: Bool) -> Bool {
         !scrolled && (distance >= 8 || rapidTap || duration >= 0.35)
+    }
+}
+
+/// A cancelled read cannot consume the first poll after switching from a mouse.
+struct OPDSelectionBaseline {
+    private(set) var pending = false
+
+    mutating func start(skipExisting: Bool) {
+        pending = skipExisting
+    }
+
+    mutating func acceptPoll(isCurrent: Bool) -> Bool {
+        guard isCurrent else { return false }
+        defer { pending = false }
+        return !pending
     }
 }
 

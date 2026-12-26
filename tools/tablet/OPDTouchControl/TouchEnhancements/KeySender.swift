@@ -6,7 +6,7 @@ import Carbon.HIToolbox
 let OPDTouchLog = Logger(subsystem: OPDTouchConstants.bundleID, category: "TouchEnhancements")
 
 enum OPDTouchConstants {
-    static let syntheticEventTag: Int64 = 0x4F504453 // "OPDS"
+    static let syntheticEventTag = OPDSelectionCheck.syntheticEventTag
     static let bundleID = Bundle.main.bundleIdentifier ?? "org.unixnu.OPDTouchControl"
 }
 
@@ -48,10 +48,10 @@ enum CoordHelper {
 }
 
 enum KeySender {
-    static func copy() { sendKey(CGKeyCode(kVK_ANSI_C), flags: .maskCommand) }
-    static func cut() { sendKey(CGKeyCode(kVK_ANSI_X), flags: .maskCommand) }
-    static func paste() { sendKey(CGKeyCode(kVK_ANSI_V), flags: .maskCommand) }
-    static func selectAll() { sendKey(CGKeyCode(kVK_ANSI_A), flags: .maskCommand) }
+    static func copy(_ pid: pid_t) { sendKey(CGKeyCode(kVK_ANSI_C), flags: .maskCommand, targetPid: pid) }
+    static func cut(_ pid: pid_t) { sendKey(CGKeyCode(kVK_ANSI_X), flags: .maskCommand, targetPid: pid) }
+    static func paste(_ pid: pid_t) { sendKey(CGKeyCode(kVK_ANSI_V), flags: .maskCommand, targetPid: pid) }
+    static func selectAll(_ pid: pid_t) { sendKey(CGKeyCode(kVK_ANSI_A), flags: .maskCommand, targetPid: pid) }
 
     /// Native macOS Toggle Full Screen (Control + Command + F)
     static func toggleFullScreen(for pid: pid_t) {
@@ -82,16 +82,11 @@ enum KeySender {
         return held
     }
 
-    private static func sendKey(_ keyCode: CGKeyCode, flags: CGEventFlags, targetPid: pid_t? = nil) {
-        guard !IsSecureEventInputEnabled() else { return }
-        if let targetPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != targetPid { return }
+    private static func sendKey(_ keyCode: CGKeyCode, flags: CGEventFlags, targetPid: pid_t) {
+        guard !IsSecureEventInputEnabled(), NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPid else { return }
         func post(_ event: CGEvent) {
             event.setIntegerValueField(.eventSourceUserData, value: OPDTouchConstants.syntheticEventTag)
-            if let targetPid {
-                event.postToPid(targetPid)
-            } else {
-                event.post(tap: .cgSessionEventTap)
-            }
+            event.postToPid(targetPid)
         }
 
         guard let source = CGEventSource(stateID: .privateState) else { return }

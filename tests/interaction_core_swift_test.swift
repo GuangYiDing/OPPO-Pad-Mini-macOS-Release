@@ -122,6 +122,24 @@ struct InteractionCoreSwiftTest {
     }
 
     private static func testSelectionPolicy() {
+        check(!OPDSelectionCheck.confirmsEmpty(nil), "AX timeout cannot confirm a collapsed selection")
+        check(!OPDSelectionCheck.confirmsEmpty(1), "whitespace can still be dragged")
+        check(OPDSelectionCheck.confirmsEmpty(0), "explicitly empty selection")
+        let drag = BlockOperation {}
+        check(OPDSelectionCheck.mayWrite(drag, secure: false), "active drag")
+        check(!OPDSelectionCheck.mayWrite(drag, secure: true), "secure input blocks the write")
+        drag.cancel()
+        check(!OPDSelectionCheck.mayWrite(drag, secure: false), "cancelled during marker lookup")
+        check(!OPDSelectionCheck.acceptsAction(original: "field A", current: "field B", protected: false),
+              "focus changed in the same app")
+        check(!OPDSelectionCheck.acceptsAction(original: "A", current: "A", protected: true), "protected input")
+        var baseline = OPDSelectionBaseline()
+        baseline.start(skipExisting: true)
+        check(!baseline.acceptPoll(isCurrent: false) && baseline.pending, "mouse down invalidated first read")
+        check(!baseline.acceptPoll(isCurrent: true), "retry only records the original mouse selection")
+        check(baseline.acceptPoll(isCurrent: true), "subsequent changes can show the toolbar")
+        baseline.start(skipExisting: false)
+        check(baseline.acceptPoll(isCurrent: true), "always-on mode needs no baseline")
         // A Safari selection 100 ms into a 500 ms scroll pause gets no second notification.
         check(abs(OPDSelectionCheck.delay(0.34, now: 10.1, suppressedUntil: 10.5) - 0.4) < 0.001,
               "retain a selection notification until scroll settles")

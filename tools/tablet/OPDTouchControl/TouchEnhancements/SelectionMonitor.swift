@@ -51,6 +51,8 @@ struct SelectionPoll {
 }
 
 struct SelectionSnapshot {
+    let pid: pid_t
+    let focus: SelectionFocus
     let hasSelection: Bool
     let selectedText: String
     let exactTopCenterCocoa: NSPoint?
@@ -64,7 +66,7 @@ struct SelectionSnapshot {
     var windowFrame: NSRect?
 
     func matches(_ previous: SelectionSnapshot) -> Bool {
-        identity == previous.identity && frontBundleID == previous.frontBundleID &&
+        pid == previous.pid && focus == previous.focus && identity == previous.identity && frontBundleID == previous.frontBundleID &&
             source == previous.source && selectedText == previous.selectedText &&
             exactTopCenterCocoa == previous.exactTopCenterCocoa &&
             handleGeometry?.startCaretCocoa == previous.handleGeometry?.startCaretCocoa &&
@@ -262,10 +264,18 @@ final class SelectionInspector {
         return SelectionPoll(focus: focus, selection: selected?.identity, copyEnabled: copyEnabled)
     }
 
-    func isCurrent(_ expected: SelectionIdentity, pid: pid_t, bundleID: String) -> Bool {
-        let app = AXUIElementCreateApplication(pid)
-        let focus = currentFocus(app: app, bundleID: bundleID, poll: false)
-        return !protectedInput(focus.focused) && focus == expected.focus && selection(in: expected.element, focus: focus)?.identity == expected
+    func isCurrent(_ snapshot: SelectionSnapshot) -> Bool {
+        let app = AXUIElementCreateApplication(snapshot.pid)
+        let focus = currentFocus(app: app, bundleID: snapshot.frontBundleID, poll: false)
+        guard focus.window != nil, let field = focus.focused,
+              OPDSelectionCheck.acceptsAction(original: snapshot.focus, current: focus, protected: protectedInput(field)) else { return false }
+        if let expected = snapshot.identity {
+            return selection(in: expected.element, focus: focus)?.identity == expected
+        }
+        if snapshot.source == "MenuCopyEnabled" {
+            return readCachedEditMenuCapabilities(pid: snapshot.pid).canCopy
+        }
+        return !snapshot.hasSelection && checkEditable(field) && selection(in: field, focus: focus) == nil
     }
 
     func inspect(pid: pid_t, bundleID: String, atQuartzPoint point: CGPoint, allowMenuFallback: Bool,
@@ -273,7 +283,7 @@ final class SelectionInspector {
         let app = AXUIElementCreateApplication(pid)
         let focus = currentFocus(app: app, bundleID: bundleID, poll: false)
         guard !protectedInput(focus.focused) else {
-            return SelectionSnapshot(hasSelection: false, selectedText: "", exactTopCenterCocoa: nil,
+            return SelectionSnapshot(pid: pid, focus: focus, hasSelection: false, selectedText: "", exactTopCenterCocoa: nil,
                                      handleGeometry: nil, canCut: false, canPaste: false,
                                      isEditable: false, frontBundleID: bundleID, source: "protected")
         }
@@ -333,6 +343,7 @@ final class SelectionInspector {
         }
         if selected == nil && canUseMenu && caps.canCopy { source = "MenuCopyEnabled" }
         return SelectionSnapshot(
+            pid: pid, focus: focus,
             hasSelection: selected != nil || source == "MenuCopyEnabled",
             selectedText: selected?.identity.text ?? "",
             exactTopCenterCocoa: exactTopCenter,
@@ -520,6 +531,7 @@ final class SelectionMonitor {
     private var observedWebArea: AXUIElement?
     private var activeAppPollTimer: Timer?
     private var lastPoll: SelectionPoll?
+    private var baseline = OPDSelectionBaseline()
 
     private var isPointerDown = false
     private var pointerDownUptime: TimeInterval = 0
@@ -610,17 +622,21 @@ final class SelectionMonitor {
         onDismissRequested?()
     }
 
-    func searchSelection(_ snapshot: SelectionSnapshot) {
-        let pid = observedPid
-        dismissSelection()
-        guard let identity = snapshot.identity, !identity.text.isEmpty, pid > 0 else { return }
+    func performAction(_ snapshot: SelectionSnapshot, keepOpen: Bool = false, action: @escaping (pid_t) -> Void) {
+        let pid = snapshot.pid
+        guard isEnabled, observedPid == pid, !IsSecureEventInputEnabled() else { return }
+        if !keepOpen { dismissSelection() }
         let generation = readGeneration
         axQueue.async { [weak self, inspector] in
-            guard inspector.isCurrent(identity, pid: pid, bundleID: snapshot.frontBundleID) else { return }
+            let valid = inspector.isCurrent(snapshot)
             DispatchQueue.main.async { [weak self] in
-                guard let self, generation == self.readGeneration, self.observedPid == pid,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-                KeySender.searchWeb(selectedText: identity.text)
+                guard let self, generation == self.readGeneration, self.isEnabled, self.observedPid == pid else { return }
+                guard valid, !IsSecureEventInputEnabled(), AXIsProcessTrusted(),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                    self.dismissSelection()
+                    return
+                }
+                action(pid)
             }
         }
     }
@@ -828,10 +844,11 @@ final class SelectionMonitor {
     }
 
     private func startActiveAppPoll(forPid pid: pid_t, bundleID: String, baselineOnly: Bool) {
+        baseline.start(skipExisting: baselineOnly)
         activeAppPollTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
             self?.activeAppPollTick(expectedPid: pid, bundleID: bundleID)
         }
-        activeAppPollTick(expectedPid: pid, bundleID: bundleID, baselineOnly: baselineOnly)
+        activeAppPollTick(expectedPid: pid, bundleID: bundleID)
     }
 
     private func stopActiveAppPoll() {
@@ -849,7 +866,8 @@ final class SelectionMonitor {
         !isWaitingForScroll() && canRestoreAfterScroll
     }
 
-    private func activeAppPollTick(expectedPid: pid_t, bundleID: String, baselineOnly: Bool = false) {
+    private func activeAppPollTick(expectedPid: pid_t, bundleID: String) {
+        let baselineOnly = baseline.pending
         // Only the baseline may be read during the first touch. It records an old mouse
         // selection before a long press changes it, without presenting any UI.
         guard !pollInFlight, pendingInspection == nil, !IsSecureEventInputEnabled(), baselineOnly || canReadSelection,
@@ -861,10 +879,12 @@ final class SelectionMonitor {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.pollInFlight = false
-                guard generation == self.readGeneration, baselineOnly || self.canReadSelection,
-                      self.observedPid == expectedPid,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPid else { return }
-                self.applyPoll(result, baselineOnly: baselineOnly)
+                let valid = generation == self.readGeneration && self.isEnabled && !IsSecureEventInputEnabled()
+                    && (baselineOnly || self.canReadSelection) && self.observedPid == expectedPid
+                    && NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPid
+                let allowPresentation = self.baseline.acceptPoll(isCurrent: valid)
+                guard valid else { return }
+                self.applyPoll(result, baselineOnly: !allowPresentation)
             }
         }
     }

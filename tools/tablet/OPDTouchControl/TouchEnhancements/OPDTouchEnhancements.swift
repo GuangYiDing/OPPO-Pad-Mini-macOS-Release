@@ -331,27 +331,20 @@ final class OPDTouchEnhancements: NSObject, ObservableObject {
             handlesController.hide()
         }
 
-        let hideAll: () -> Void = { [weak self] in
-            self?.selectionMonitor.dismissSelection()
+        let copyAction = MenuAction(title: OPDL10n.s(en: "Copy", zh: "拷贝"), symbol: "doc.on.doc", keepOpenAfterTap: false) { [weak self] in
+            self?.selectionMonitor.performAction(snapshot, action: KeySender.copy)
         }
-
-        let copyAction = MenuAction(title: OPDL10n.s(en: "Copy", zh: "拷贝"), symbol: "doc.on.doc", keepOpenAfterTap: false) {
-            KeySender.copy()
-            hideAll()
+        let cutAction = MenuAction(title: OPDL10n.s(en: "Cut", zh: "剪切"), symbol: "scissors", keepOpenAfterTap: false) { [weak self] in
+            self?.selectionMonitor.performAction(snapshot, action: KeySender.cut)
         }
-        let cutAction = MenuAction(title: OPDL10n.s(en: "Cut", zh: "剪切"), symbol: "scissors", keepOpenAfterTap: false) {
-            KeySender.cut()
-            hideAll()
-        }
-        let pasteAction = MenuAction(title: OPDL10n.s(en: "Paste", zh: "粘贴"), symbol: "doc.on.clipboard", keepOpenAfterTap: false) {
-            KeySender.paste()
-            hideAll()
+        let pasteAction = MenuAction(title: OPDL10n.s(en: "Paste", zh: "粘贴"), symbol: "doc.on.clipboard", keepOpenAfterTap: false) { [weak self] in
+            self?.selectionMonitor.performAction(snapshot, action: KeySender.paste)
         }
         let searchAction = MenuAction(title: OPDL10n.s(en: "Search Web", zh: "搜索网页"), symbol: "magnifyingglass", keepOpenAfterTap: false) { [weak self] in
-            self?.selectionMonitor.searchSelection(snapshot)
+            self?.selectionMonitor.performAction(snapshot) { _ in KeySender.searchWeb(selectedText: snapshot.selectedText) }
         }
-        let selectAllAction = MenuAction(title: OPDL10n.s(en: "Select All", zh: "全选"), symbol: "selection.pin.in.out", keepOpenAfterTap: true) {
-            KeySender.selectAll()
+        let selectAllAction = MenuAction(title: OPDL10n.s(en: "Select All", zh: "全选"), symbol: "selection.pin.in.out", keepOpenAfterTap: true) { [weak self] in
+            self?.selectionMonitor.performAction(snapshot, keepOpen: true, action: KeySender.selectAll)
         }
 
         var pillActions: [MenuAction] = []

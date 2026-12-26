@@ -267,6 +267,7 @@ final class OPDFocusMonitor {
         //    focused inputs (even when autoPopupEnabled == false), and fires an early probe so
         //    clicks into Spotlight, sheets, or already-focused fields pop BEFORE finger lift.
         mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] ev in
+            guard ev.cgEvent?.getIntegerValueField(.eventSourceUserData) != OPDSelectionCheck.syntheticEventTag else { return }
             let loc = NSEvent.mouseLocation
             let tDown = CACurrentMediaTime()
             let clicks = ev.clickCount
@@ -275,6 +276,7 @@ final class OPDFocusMonitor {
             }
         }
         localMouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] ev in
+            guard ev.cgEvent?.getIntegerValueField(.eventSourceUserData) != OPDSelectionCheck.syntheticEventTag else { return ev }
             let loc = NSEvent.mouseLocation
             let tDown = CACurrentMediaTime()
             let clicks = ev.clickCount
@@ -340,7 +342,8 @@ final class OPDFocusMonitor {
         // 2) leftMouseUp catches focus changes finalized on release (e.g., web inputs or
         //    controls that focus on mouseUp), SecurityAgent password sheets, double-tap
         //    follow-up when focus settled on release, and auto-hide.
-        mouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
+        mouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] ev in
+            guard ev.cgEvent?.getIntegerValueField(.eventSourceUserData) != OPDSelectionCheck.syntheticEventTag else { return }
             let mouseLoc = NSEvent.mouseLocation
             Task { @MainActor [weak self] in
                 guard let self, let kbd = self.keyboard else { return }

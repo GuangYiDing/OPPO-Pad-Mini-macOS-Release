@@ -127,23 +127,20 @@ enum AXTextMarkerBridge {
         return outMarker
     }
 
-    static func setWebKitSelection(element: AXUIElement, markerA: CFTypeRef, markerB: CFTypeRef) -> Bool {
+    static func setWebKitSelection(element: AXUIElement, markerA: CFTypeRef, markerB: CFTypeRef, operation: Operation) -> Bool {
         var outRange: CFTypeRef?
         let arr = [markerA, markerB] as CFArray
         let rErr = AXUIElementCopyParameterizedAttributeValue(element, "AXTextMarkerRangeForUnorderedTextMarkers" as CFString, arr, &outRange)
         let finalRange: CFTypeRef? = (rErr == .success && outRange != nil) ? outRange : createRange(start: markerA, end: markerB)
-        guard let rangeRef = finalRange else { return false }
+        guard let rangeRef = finalRange, OPDSelectionCheck.mayWrite(operation, secure: IsSecureEventInputEnabled()) else { return false }
         return AXUIElementSetAttributeValue(element, "AXSelectedTextMarkerRange" as CFString, rangeRef) == .success
     }
 
-    static func hasNonEmptyWebKitSelection(element: AXUIElement) -> Bool {
+    static func webKitSelectionLength(element: AXUIElement) -> Int? {
         var mr: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, "AXSelectedTextMarkerRange" as CFString, &mr) == .success,
-              let markerRange = mr else {
-            return false
-        }
-        let selStr = stringForRange(element: element, range: markerRange) ?? ""
-        return !selStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              let markerRange = mr else { return nil }
+        return stringForRange(element: element, range: markerRange)?.utf16.count
     }
 
     static func webKitStatus(element: AXUIElement, displays: DisplayGeometry) -> (selected: Bool, geometry: SelectionHandleGeometry?) {
@@ -195,13 +192,13 @@ enum AXTextMarkerBridge {
         return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, val) == .success
     }
 
-    static func selectedRange(element: AXUIElement) -> CFRange? {
+    static func selectedRange(element: AXUIElement, allowEmpty: Bool = false) -> CFRange? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &ref) == .success,
               let value = ref, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var range = CFRange(location: 0, length: 0)
         guard AXValueGetValue(value as! AXValue, .cfRange, &range),
-              range.location >= 0, range.length > 0, range.location <= Int.max - range.length else { return nil }
+              range.location >= 0, range.length >= (allowEmpty ? 0 : 1), range.location <= Int.max - range.length else { return nil }
         return range
     }
 
@@ -271,11 +268,11 @@ enum AXTextMarkerBridge {
         return false
     }
 
-    static func hasNonEmptyPDFSelection(container: AXUIElement) -> Bool {
+    static func pdfSelectionText(container: AXUIElement) -> String? {
         var val: CFTypeRef?
         guard AXUIElementCopyAttributeValue(container, kAXSelectedTextAttribute as CFString, &val) == .success,
-              let s = val as? String else { return false }
-        return !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              let s = val as? String else { return nil }
+        return s
     }
 
     private static func pdfCaretRect(element: AXUIElement, range: CFRange, isEnd: Bool, displays: DisplayGeometry) -> NSRect? {
@@ -365,7 +362,8 @@ enum AXTextMarkerBridge {
         endNode: AXUIElement,
         displays: DisplayGeometry
     ) -> (selected: Bool, geometry: SelectionHandleGeometry?) {
-        guard hasNonEmptyPDFSelection(container: container) else { return (false, nil) }
+        guard let text = pdfSelectionText(container: container),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return (false, nil) }
         // Fast path (~1ms): re-read the cached start & end AXStaticText nodes directly when still selected
         if let r1 = validPDFSelectedRange(of: startNode), let r2 = validPDFSelectedRange(of: endNode) {
             let c1 = pdfCaretRect(element: startNode, range: r1, isEnd: false, displays: displays)
@@ -922,7 +920,7 @@ final class SelectionHandlesController {
                     return .ignored
                 }
                 guard !operation.isCancelled, !IsSecureEventInputEnabled() else { return .ignored }
-                if AXTextMarkerBridge.setWebKitSelection(element: element, markerA: marker, markerB: anchor) {
+                if AXTextMarkerBridge.setWebKitSelection(element: element, markerA: marker, markerB: anchor, operation: operation) {
                     return .updated(AXTextMarkerBridge.webKitStatus(element: element, displays: displays).geometry)
                 }
             }
@@ -932,8 +930,8 @@ final class SelectionHandlesController {
             }
             // Chromium must collapse the old highlight before a drag, or it starts HTML drag-and-drop.
             guard !operation.isCancelled, !IsSecureEventInputEnabled() else { return .ignored }
-            let collapsed = AXTextMarkerBridge.setWebKitSelection(element: element, markerA: anchor, markerB: anchor)
-                && !AXTextMarkerBridge.hasNonEmptyWebKitSelection(element: element)
+            let collapsed = AXTextMarkerBridge.setWebKitSelection(element: element, markerA: anchor, markerB: anchor, operation: operation)
+                && OPDSelectionCheck.confirmsEmpty(AXTextMarkerBridge.webKitSelectionLength(element: element))
             return .fallback(shift: false, needsClick: !collapsed)
 
         case .cfRange(let element, let location, let length):
@@ -958,7 +956,7 @@ final class SelectionHandlesController {
             var empty = CFRange(location: 0, length: 0)
             if let val = AXValueCreate(.cfRange, &empty),
                AXUIElementSetAttributeValue(startNode, kAXSelectedTextRangeAttribute as CFString, val) == .success {
-                collapsed = !AXTextMarkerBridge.hasNonEmptyPDFSelection(container: container)
+                collapsed = OPDSelectionCheck.confirmsEmpty(AXTextMarkerBridge.pdfSelectionText(container: container)?.utf16.count)
             }
             return .fallback(shift: false, needsClick: !collapsed)
         }
@@ -1022,22 +1020,27 @@ final class SelectionHandlesController {
 
     private func verifyCollapse(at target: NSPoint, generation: Int, backend: SelectionHandleBackend, remaining: Int) {
         handleQueue.asyncAfter(deadline: .now() + 0.015) { [weak self] in
-            let cleared: Bool
+            let length: Int?
             switch backend {
             case .webKit(let element, _, _):
-                cleared = !AXTextMarkerBridge.hasNonEmptyWebKitSelection(element: element)
+                length = AXTextMarkerBridge.webKitSelectionLength(element: element)
             case .cfRange(let element, _, _):
-                cleared = AXTextMarkerBridge.selectedRange(element: element) == nil
+                length = AXTextMarkerBridge.selectedRange(element: element, allowEmpty: true)?.length
             case .pdfContainer(let container, _, _):
-                cleared = !AXTextMarkerBridge.hasNonEmptyPDFSelection(container: container)
+                length = AXTextMarkerBridge.pdfSelectionText(container: container)?.utf16.count
             }
+            let cleared = OPDSelectionCheck.confirmsEmpty(length)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCurrentDrag(generation) else { return }
                 if !cleared && remaining > 1 {
                     self.verifyCollapse(at: target, generation: generation, backend: backend, remaining: remaining - 1)
                     return
                 }
-                if cleared { self.beginSyntheticMouseDrag(at: target, shift: false) }
+                guard cleared else {
+                    self.hide()
+                    return
+                }
+                self.beginSyntheticMouseDrag(at: target, shift: false)
                 self.pendingMove = nil
                 self.processNextDrag()
             }
