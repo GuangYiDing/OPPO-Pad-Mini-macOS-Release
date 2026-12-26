@@ -1144,6 +1144,37 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
             add_args.extend(["--addon", str(boot_shims)])
         subprocess.run(add_args, check=True)
 
+        # 3b. Compile & 4K-sign MusicBridge (/usr/lib/libunixnu_music_bridge.dylib)
+        #     and pure-arm64 unixnu-corefp-helper daemon (/private/var/ngpu/bin/unixnu-corefp-helper)
+        music_build = ROOT / "board/opd2515/tools/music-bridge/build.py"
+        corefp_build = ROOT / "board/opd2515/tools/corefp-helper/build.py"
+        if music_build.is_file() and corefp_build.is_file():
+            print("==> [3b/5] Compiling & 4K-signing MusicBridge dylib and unixnu-corefp-helper daemon...")
+            music_out = td_p / "music-bridge"
+            corefp_out = td_p / "corefp-helper"
+            subprocess.run(
+                [sys.executable, str(music_build), str(music_out), "macos27", "--pagesize", "4096"],
+                check=True,
+            )
+            subprocess.run(
+                [sys.executable, str(corefp_build), str(corefp_out), "macos27", "--pagesize", "4096"],
+                check=True,
+            )
+            with_music_addon = td_p / "gpu-with-music.bin"
+            music_add_args = [
+                sys.executable, str(unixnu_dir / "scripts/addon-add-dir.py"),
+                str(with_bt_addon), str(with_music_addon),
+                "lib", str(music_out / "lib"),
+                "Library/LaunchAgents", str(music_out / "agents"),
+                "bin", str(corefp_out / "bin"),
+                "Library/LaunchDaemons", str(corefp_out / "daemons"),
+            ]
+            local_corefp_dir = os.environ.get("UNIXNU_COREFP_LOCAL_DIR")
+            if local_corefp_dir and (Path(local_corefp_dir) / "libCoreFP.so").is_file():
+                music_add_args.extend(["lib/corefp", local_corefp_dir])
+            subprocess.run(music_add_args, check=True)
+            with_bt_addon = with_music_addon
+
         # 4. Add AutoLogin daemon for user:password
         print(f"==> [4/5] Adding AutoLogin addon for user '{args.user.split(':', 1)[0]}'...")
         final_addon_tmp = td_p / "opd2515-gpu-addon.bin"
