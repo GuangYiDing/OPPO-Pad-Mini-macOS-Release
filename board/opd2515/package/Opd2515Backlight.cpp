@@ -16,6 +16,7 @@ extern "C" void opd2515_bl_init_classes() __asm__("__GLOBAL__sub_I_Opd2515Backli
 extern "C" int opd2515_dpu_get_backlight_pct();
 extern "C" void opd2515_dpu_set_backlight_pct(int);
 extern "C" int opd2515_buttons_is_screen_off();
+extern "C" void opd2515_als_hid_register();
 extern "C" volatile uint32_t native_legacy_retirement_calls;
 extern "C" void sm8845_usbcon_register_cmd(int (*)(const char *));
 extern "C" void sm8845_usbcon_printf(const char *, ...) __printflike(1, 2);
@@ -130,12 +131,12 @@ extern "C" void opd2515_backlight_publish(int pct) {
     IOService *bl = __atomic_load_n(&gBacklight, __ATOMIC_ACQUIRE);
     if (bl) (void)publish(bl,pct);
 }
-static void registerBacklight(IOService *fb) {
-    if (AppleARMBacklight::metaClass->getClassSize() != sizeof(AppleARMBacklight)) return;
+static bool registerBacklight(IOService *fb) {
+    if (AppleARMBacklight::metaClass->getClassSize() != sizeof(AppleARMBacklight)) return false;
     void *load = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (!load) return;
+    if (!load) return false;
     opd2515_bl_init_classes();
-    if (OSMetaClass::postModLoad(load) != 0) return;
+    if (OSMetaClass::postModLoad(load) != 0) return false;
     IOService *parent = IOService::getResourceService();
     auto *bl = new Opd2515Backlight;
     OSDictionary *match = OSDictionary::withCapacity(1);
@@ -156,6 +157,7 @@ static void registerBacklight(IOService *fb) {
     }
     OSSafeReleaseNULL(props);
     OSSafeReleaseNULL(match);
+    return __atomic_load_n(&gBacklight, __ATOMIC_ACQUIRE) != nullptr;
 }
 
 // A backlight capability can change the synchronous display-server startup
@@ -169,7 +171,7 @@ static void backlightWorker(void *arg, wait_result_t) {
         for (unsigned i = 0; i < 120 && opd2515_buttons_is_screen_off(); ++i) IOSleep(500);
         if (!opd2515_buttons_is_screen_off() && !fb->isInactive()) {
             sm8845_usbcon_printf("[bl] registering at retire=%u\r\n", native_legacy_retirement_calls);
-            registerBacklight(fb);
+            if (registerBacklight(fb)) opd2515_als_hid_register();
         }
     }
     fb->release();
