@@ -246,7 +246,19 @@ cp "$REPO_ROOT/scripts/prepare_runtime_inputs.py" "$APP/Contents/Resources/ota/p
 chmod 644 "$APP/Contents/Resources/ota/firmware_pins.py" "$APP/Contents/Resources/ota/ota_local_build.py" "$APP/Contents/Resources/ota/prepare_esp_upgrade.py" "$APP/Contents/Resources/ota/prepare_runtime_inputs.py"
 cp "$UPDATER_STAGE/org.unixnu.opd-updaterd.plist" "$APP/Contents/Library/LaunchDaemons/org.unixnu.opd-updaterd.plist"
 
-echo "==> [5/5] Signing appex, opd-updater helper & app..."
+echo "==> [4.6/5] Building & bundling opd-tuned daemon + LaunchDaemon plist + install.sh..."
+clang -arch "$ARCH" -mmacosx-version-min=26.0 -isysroot "$SDK" -O2 -Wall -Wextra \
+  "$REPO_ROOT/tools/tablet/opd-tuned/opd-tuned.c" \
+  -framework CoreFoundation -framework IOKit \
+  -o "$APP/Contents/Helpers/opd-tuned"
+mkdir -p "$APP/Contents/Resources/opd-tuned"
+cp "$REPO_ROOT/tools/tablet/opd-tuned/org.unixnu.opd-tuned.plist" "$APP/Contents/Resources/opd-tuned/org.unixnu.opd-tuned.plist"
+cp "$REPO_ROOT/tools/tablet/opd-tuned/install.sh" "$APP/Contents/Resources/opd-tuned/install.sh"
+cp "$REPO_ROOT/tools/tablet/opd-tuned/org.unixnu.opd-tuned.plist" "$APP/Contents/Library/LaunchDaemons/org.unixnu.opd-tuned.plist"
+chmod 644 "$APP/Contents/Resources/opd-tuned/org.unixnu.opd-tuned.plist" "$APP/Contents/Library/LaunchDaemons/org.unixnu.opd-tuned.plist"
+chmod 755 "$APP/Contents/Resources/opd-tuned/install.sh"
+
+echo "==> [5/5] Signing appex, opd-updater & opd-tuned helpers & app..."
 # Prefer a stable local signing identity so macOS TCC (Accessibility / Device Control)
 # binds by Team ID + Bundle ID instead of volatile ad-hoc CDHash across rebuilds.
 # Override explicitly via OPD_CODESIGN_ID="-" for ad-hoc or a specific SHA-1/name.
@@ -266,6 +278,7 @@ if [ -z "$SIGN_ID" ]; then
 fi
 echo "    Signing mode: $SIGN_DESC"
 codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-updater"
+codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-tuned"
 codesign --force --sign "$SIGN_ID" --entitlements "$OUT_DIR/widget.entitlements" "$APPEX"
 codesign --force --sign "$SIGN_ID" "$APP"
 
