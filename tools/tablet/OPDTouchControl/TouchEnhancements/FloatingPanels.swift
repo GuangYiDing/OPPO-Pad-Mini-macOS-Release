@@ -49,7 +49,7 @@ final class OPDTouchOverlayPanel: NSPanel {
     }
 }
 
-// MARK: - Native Apple Liquid Glass Surface (Single Default: Clear Untinted Liquid Glass)
+// MARK: - Window layout glass
 
 final class LiquidGlassSurfaceView: NSView {
     private let contentHost = NSView()
@@ -78,7 +78,7 @@ final class LiquidGlassSurfaceView: NSView {
             let g = NSGlassEffectView(frame: bounds)
             g.style = .regular
             g.cornerRadius = cornerRadius
-            g.tintColor = nil // Pure untinted Apple Liquid Glass matching macOS 26/27 native menus
+            g.tintColor = nil
             g.clipsToBounds = true
             g.autoresizingMask = [.width, .height]
             contentHost.frame = g.bounds
@@ -90,10 +90,7 @@ final class LiquidGlassSurfaceView: NSView {
             ve.material = .hudWindow
             ve.blendingMode = .behindWindow
             ve.state = .active
-            ve.maskImage = Self.roundedMaskImage(cornerRadius: cornerRadius)
-            ve.wantsLayer = true
-            ve.layer?.cornerRadius = cornerRadius
-            ve.layer?.masksToBounds = true
+            ve.applyRoundedMask(radius: cornerRadius)
             ve.autoresizingMask = [.width, .height]
             contentHost.frame = ve.bounds
             ve.addSubview(contentHost)
@@ -107,13 +104,18 @@ final class LiquidGlassSurfaceView: NSView {
     private func applyCornerRadius() {
         if #available(macOS 26.0, *), let g = glassView as? NSGlassEffectView {
             g.cornerRadius = currentCornerRadius
-        } else if let ve = fallbackBackdrop {
-            ve.maskImage = Self.roundedMaskImage(cornerRadius: currentCornerRadius)
-            ve.layer?.cornerRadius = currentCornerRadius
+        } else {
+            fallbackBackdrop?.applyRoundedMask(radius: currentCornerRadius)
         }
     }
+}
 
-    private static func roundedMaskImage(cornerRadius r: CGFloat) -> NSImage {
+private extension NSVisualEffectView {
+    func applyRoundedMask(radius r: CGFloat) {
+        // The behind-window blur needs the same silhouette as the content layer.
+        wantsLayer = true
+        layer?.cornerRadius = r
+        layer?.masksToBounds = true
         let edge = ceil(r * 2 + 2)
         let size = NSSize(width: edge, height: edge)
         let img = NSImage(size: size, flipped: false) { rect in
@@ -125,7 +127,7 @@ final class LiquidGlassSurfaceView: NSView {
         }
         img.capInsets = NSEdgeInsets(top: r, left: r, bottom: r, right: r)
         img.resizingMode = .stretch
-        return img
+        maskImage = img
     }
 }
 
@@ -221,11 +223,11 @@ class OPDOverlayButton: NSView {
     }
 }
 
-// MARK: - Pill & Sheet Item Controls
+// MARK: - Selection menu items
 
 private final class PillTextButton: OPDOverlayButton {
     let titleText: String
-    private static let font = NSFont.systemFont(ofSize: 14, weight: .regular)
+    private static let font = NSFont.menuFont(ofSize: 14)
 
     init(title: String, onTap: @escaping () -> Void) {
         self.titleText = title
@@ -242,13 +244,13 @@ private final class PillTextButton: OPDOverlayButton {
 
     override func draw(_ dirtyRect: NSRect) {
         if isPressed {
-            let r = bounds.insetBy(dx: 2, dy: 4)
-            NSColor.labelColor.withAlphaComponent(0.09).setFill()
-            NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2).fill()
+            let r = bounds.insetBy(dx: 1, dy: 4)
+            NSColor.selectedContentBackgroundColor.setFill()
+            NSBezierPath(roundedRect: r, xRadius: 9, yRadius: 9).fill()
         }
         let attrs: [NSAttributedString.Key: Any] = [
             .font: Self.font,
-            .foregroundColor: NSColor.labelColor.withAlphaComponent(0.92)
+            .foregroundColor: isPressed ? NSColor.selectedMenuItemTextColor : NSColor.labelColor
         ]
         let sz = (titleText as NSString).size(withAttributes: attrs)
         let tr = NSRect(
@@ -261,7 +263,7 @@ private final class PillTextButton: OPDOverlayButton {
     }
 }
 
-// MARK: - Compact Liquid Glass Pill Action Bar Controller
+// MARK: - Floating selection menu
 
 struct MenuAction {
     let title: String
@@ -274,7 +276,6 @@ final class ActionBarController {
     private let pillHeight: CGFloat = 40
 
     private let panel: OPDTouchOverlayPanel
-    private let glassSurface: LiquidGlassSurfaceView
     private let pillStack: NSStackView
 
     private var hideTimer: Timer?
@@ -286,7 +287,12 @@ final class ActionBarController {
     init() {
         let initialRect = NSRect(x: 0, y: 0, width: 240, height: pillHeight)
         panel = OPDTouchOverlayPanel(contentRect: initialRect)
-        glassSurface = LiquidGlassSurfaceView(frame: initialRect, cornerRadius: pillHeight / 2)
+        let backdrop = NSVisualEffectView(frame: initialRect)
+        backdrop.material = .menu
+        backdrop.blendingMode = .behindWindow
+        // Keep the menu active while the document retains keyboard focus.
+        backdrop.state = .active
+        backdrop.applyRoundedMask(radius: 14)
 
         pillStack = NSStackView()
         pillStack.orientation = .horizontal
@@ -296,15 +302,14 @@ final class ActionBarController {
         pillStack.wantsLayer = true
         pillStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let host = glassSurface.contentContainer
-        host.addSubview(pillStack)
+        backdrop.addSubview(pillStack)
 
         NSLayoutConstraint.activate([
-            pillStack.centerXAnchor.constraint(equalTo: host.centerXAnchor),
-            pillStack.centerYAnchor.constraint(equalTo: host.centerYAnchor)
+            pillStack.centerXAnchor.constraint(equalTo: backdrop.centerXAnchor),
+            pillStack.centerYAnchor.constraint(equalTo: backdrop.centerYAnchor)
         ])
 
-        panel.contentView = glassSurface
+        panel.contentView = backdrop
         panel.onScrollOrGestureInterrupt = { [weak self] in
             self?.hideImmediately()
             self?.onScrollOrGestureInterrupt?()
@@ -354,7 +359,6 @@ final class ActionBarController {
 
         pillStack.isHidden = false
         pillStack.alphaValue = 1
-        glassSurface.currentCornerRadius = pillHeight / 2
 
         let barSize = NSSize(width: max(ceil(totalW), 108), height: pillHeight)
         let screen = CoordHelper.screenContaining(cocoaPoint: pt)
