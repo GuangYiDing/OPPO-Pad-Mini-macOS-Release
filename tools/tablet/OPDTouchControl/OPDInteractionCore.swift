@@ -819,6 +819,23 @@ enum OPDSelectionMode: String, CaseIterable {
 }
 
 enum OPDSelectionCheck {
+    static func preferredSelection<Element, Selection>(in elements: ArraySlice<Element>,
+                                                        read: (Element) -> Selection?,
+                                                        hasText: (Selection) -> Bool) -> Selection? {
+        var rangeOnly: Selection?
+        for element in elements {
+            guard let result = read(element) else { continue }
+            if hasText(result) { return result }
+            if rangeOnly == nil { rangeOnly = result }
+        }
+        return rangeOnly
+    }
+
+    static func isNewSelection<Identity: Equatable>(_ value: Identity, previous: Identity?,
+                                                     shown: Identity?, presented: Identity?) -> Bool {
+        value != previous && value != shown && value != presented
+    }
+
     enum WindowRead: Equatable {
         case ready, retry(TimeInterval), dismiss
     }

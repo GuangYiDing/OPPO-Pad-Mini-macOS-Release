@@ -151,6 +151,13 @@ struct InteractionCoreSwiftTest {
     }
 
     private static func testSelectionPolicy() {
+        let ranges = ["", "field text"]
+        let preferred = OPDSelectionCheck.preferredSelection(in: ranges[...], read: { $0 }, hasText: { !$0.isEmpty })
+        check(preferred == "field text", "poll and inspection prefer focused text over a range-only web area")
+        check(!OPDSelectionCheck.isNewSelection("B", previous: "A", shown: nil, presented: "B"),
+              "copy dismissed a selection before the next poll")
+        check(OPDSelectionCheck.isNewSelection("C", previous: "A", shown: nil, presented: "B"),
+              "a genuinely different selection can appear before the next poll")
         check(OPDSelectionCheck.validWindow(12, fieldOwner: 13) == nil, "reject conflicting AX field owner")
         check(OPDSelectionCheck.validWindow(12, fieldOwner: nil) == 12, "menu-only window")
         check(OPDSelectionCheck.windowRead(available: false, retryDelay: 0.18) == .retry(0.18), "retry after lift")

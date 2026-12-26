@@ -252,10 +252,10 @@ final class SelectionInspector {
         guard !protectedInput(focus.focused) else {
             return SelectionPoll(focus: focus, selection: nil, copyEnabled: nil)
         }
-        var selected = focus.webArea.flatMap { selection(in: $0, focus: focus) }
-        if selected == nil, let field = focus.focused, !sameElement(field, focus.webArea) {
-            selected = selection(in: field, focus: focus)
-        }
+        var candidates = [AXUIElement]()
+        if let area = focus.webArea { candidates.append(area) }
+        if let field = focus.focused, !sameElement(field, focus.webArea) { candidates.append(field) }
+        let selected = firstSelection(in: candidates[...], focus: focus)
         var copyEnabled: Bool?
         if !bundleID.hasPrefix("com.apple."), focus.webArea == nil {
             let caps = readCachedEditMenuCapabilities(pid: pid)
@@ -360,13 +360,8 @@ final class SelectionInspector {
     }
 
     private func firstSelection(in elements: ArraySlice<AXUIElement>, focus: SelectionFocus) -> ReadSelection? {
-        var rangeOnly: ReadSelection?
-        for element in elements {
-            guard let result = selection(in: element, focus: focus) else { continue }
-            if !result.identity.text.isEmpty { return result }
-            if rangeOnly == nil { rangeOnly = result }
-        }
-        return rangeOnly
+        OPDSelectionCheck.preferredSelection(in: elements, read: { selection(in: $0, focus: focus) },
+                                            hasText: { !$0.identity.text.isEmpty })
     }
 
     private func topCenterFromHandles(_ geom: SelectionHandleGeometry?) -> NSPoint? {
@@ -532,6 +527,7 @@ final class SelectionMonitor {
     private var observedWebArea: AXUIElement?
     private var activeAppPollTimer: Timer?
     private var lastPoll: SelectionPoll?
+    private var presentedSincePoll: SelectionIdentity?
     private var baseline = OPDSelectionBaseline()
 
     private var isPointerDown = false
@@ -837,6 +833,7 @@ final class SelectionMonitor {
 
     private func handleFocusChanged() {
         let pid = observedPid
+        presentedSincePoll = nil
         updateObservedWebArea(nil)
         lastPoll = nil
         axQueue.async { [inspector] in inspector.invalidateCaches(for: pid) }
@@ -853,6 +850,7 @@ final class SelectionMonitor {
     }
 
     private func stopActiveAppPoll() {
+        presentedSincePoll = nil
         activeAppPollTimer?.invalidate()
         activeAppPollTimer = nil
         lastPoll = nil
@@ -898,13 +896,16 @@ final class SelectionMonitor {
 
     private func applyPoll(_ result: SelectionPoll, baselineOnly: Bool) {
         let previous = lastPoll
+        let presented = presentedSincePoll
+        presentedSincePoll = nil
         lastPoll = result
         updateObservedWebArea(result.focus.webArea)
         guard !baselineOnly else { return }
         let changedFocus = previous != nil && previous?.focus != result.focus
         if changedFocus { dismissSelection() }
         if let selection = result.selection {
-            if selection != previous?.selection && selection != lastShown?.identity {
+            if OPDSelectionCheck.isNewSelection(selection, previous: previous?.selection,
+                                                shown: lastShown?.identity, presented: presented) {
                 evaluateSelection(trigger: "appPoll", fallbackCocoaPt: bestFallbackPointCocoa())
             }
         } else if !changedFocus && previous?.copyEnabled == false && result.copyEnabled == true {
@@ -1080,11 +1081,7 @@ final class SelectionMonitor {
                     }
                     self.lastShown = snap
                     // Copy can dismiss the toolbar before the next poll sees this selection.
-                    // Only record elements the poll reads, not hit-tested descendants.
-                    if let identity = snap.identity,
-                       sameElement(identity.element, snap.focus.focused) || sameElement(identity.element, snap.focus.webArea) {
-                        self.lastPoll = SelectionPoll(focus: snap.focus, selection: identity, copyEnabled: nil)
-                    }
+                    if self.activeAppPollTimer != nil { self.presentedSincePoll = snap.identity }
                     self.onSelectionDetected?(snap.exactTopCenterCocoa ?? anchor,
                                               snap.exactTopCenterCocoa != nil, snap)
                     return
