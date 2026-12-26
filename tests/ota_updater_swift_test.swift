@@ -725,6 +725,29 @@ private func testGitHubRateLimitAndDirectReleaseFallback() {
     expect(directUrls["opd2515-source-v0.5.2.tar.gz"] == "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/opd2515-source-v0.5.2.tar.gz", "source tarball direct URL")
 }
 
+private func testKitOwnershipNormalization() {
+    // launchd rejects /Library/LaunchDaemons plists that are not root:wheel
+    // (bootstrap EIO) — a user-owned plist silently kills opd-unlockd and
+    // therefore autologin/unlock handoff after every companion update.
+    let rootWheel: OPDKitOwner? = OPDKitOwner(uid: 0, gid: 0)
+    expect(OPDKitOwnership.ownerFor(targetPath: "/Library/LaunchDaemons/org.unixnu.opd-unlockd.plist") == rootWheel,
+           "LaunchDaemons plist must normalize to root:wheel")
+    expect(OPDKitOwnership.ownerFor(targetPath: "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle") == rootWheel,
+           "system plugin bundle must normalize to root:wheel")
+    expect(OPDKitOwnership.ownerFor(targetPath: "/usr/local/bin/opd-unlock-ctl") == rootWheel,
+           "system bin must normalize to root:wheel")
+    expect(OPDKitOwnership.ownerFor(targetPath: "/usr/lib/opd2515/foo") == rootWheel,
+           "the whole /usr system domain must normalize to root:wheel")
+    expect(OPDKitOwnership.ownerFor(targetPath: "/Library/LaunchAgents/org.unixnu.example.plist") == rootWheel,
+           "LaunchAgents plist must normalize to root:wheel")
+    expect(OPDKitOwnership.ownerFor(targetPath: "~/Library/OPDCamera/OPDCamera.systemextension") == nil,
+           "user-home destination must inherit owner")
+    expect(OPDKitOwnership.ownerFor(targetPath: "/Applications/OPDTouchControl.app") == nil,
+           "Applications destination keeps inherited owner")
+    expect(OPDKitOwnership.ownerFor(targetPath: "/LibraryFoo/bin/x") == nil,
+           "prefix match must be path-exact (/Library/ not /LibraryFoo/)")
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -737,6 +760,7 @@ struct OtaUpdaterSwiftTestMain {
         testCompliantSchemaV2SourceBuildAndOssOnly()
         testVrootContentDigestAndLocalOwnerKeyCompatibility()
         testGitHubRateLimitAndDirectReleaseFallback()
-        print("PASS: ota_updater_swift_test (9/9 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback 100% GREEN)")
+        testKitOwnershipNormalization()
+        print("PASS: ota_updater_swift_test (10/10 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, kit ownership normalization 100% GREEN)")
     }
 }

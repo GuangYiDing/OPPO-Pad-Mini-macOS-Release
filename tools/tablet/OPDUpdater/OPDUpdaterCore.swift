@@ -1645,3 +1645,32 @@ public enum OPDGitHubReleaseHelper {
         return urls
     }
 }
+
+// MARK: - Companion kit install ownership
+
+// launchd rejects /Library/LaunchDaemons plists whose files are not root-owned
+// (bootstrap fails with EIO), which silently kills the daemon — and with it
+// autologin/unlock handoff — after every companion update that re-swaps the
+// plist with a user-owned inode. Kit installs must therefore normalize the
+// owner of system-domain destinations instead of inheriting the /tmp staging
+// directory's owner.
+
+public struct OPDKitOwner: Equatable, Sendable {
+    public let uid: UInt32
+    public let gid: UInt32
+}
+
+public enum OPDKitOwnership {
+    /// Ownership a staged kit member must carry at `targetPath`, or `nil` when
+    /// the install should keep the staged owner. System domains (`/Library/`,
+    /// `/usr/`) are root:wheel so launchd accepts LaunchDaemons/LaunchAgents
+    /// plists across reboots; `~/...` user-home targets are wired separately
+    /// to `inheritKitOwner` (destination-parent owner), and other paths (e.g.
+    /// `/Applications/...`) keep the staged owner.
+    public static func ownerFor(targetPath: String) -> OPDKitOwner? {
+        if targetPath.hasPrefix("/Library/") || targetPath.hasPrefix("/usr/") {
+            return OPDKitOwner(uid: 0, gid: 0)
+        }
+        return nil
+    }
+}
