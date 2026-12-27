@@ -91,12 +91,14 @@ final class SelectionInspector {
         return app
     }
 
-    func attach(pid: pid_t, bundleID: String) {
+    func attach(pid: pid_t, bundleID: String, operation: Operation) {
         cachedMenuItemsByPid.removeAll()
         retryMenuAfter = 0
         discoveryAttempts = 0
         guard !bundleID.hasPrefix("com.apple.") else { return }
         let app = applicationElement(for: pid)
+        guard OPDSelectionCheck.mayWrite(operation, secure: IsSecureEventInputEnabled()),
+              AXIsProcessTrusted(), NSRunningApplication(processIdentifier: pid)?.isActive == true else { return }
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
 
@@ -285,8 +287,15 @@ final class SelectionInspector {
         if snapshot.source == "MenuCopyEnabled" {
             return readCachedEditMenuCapabilities(pid: snapshot.pid).canCopy
         }
-        guard let field = focus.focused else { return false }
-        return !snapshot.hasSelection && checkEditable(field) && selection(in: field, focus: focus) == nil
+        guard !snapshot.hasSelection, let field = focus.focused, checkEditable(field),
+              selection(in: field, focus: focus) == nil else { return false }
+        return confirmsEmptyField(field)
+    }
+
+    private func confirmsEmptyField(_ field: AXUIElement) -> Bool {
+        let length = AXTextMarkerBridge.selectedRange(element: field, allowEmpty: true)?.length
+            ?? AXTextMarkerBridge.webKitSelectionLength(element: field)
+        return OPDSelectionCheck.confirmsEmpty(length)
     }
 
     func inspect(pid: pid_t, bundleID: String, atQuartzPoint point: CGPoint, allowMenuFallback: Bool,
@@ -355,6 +364,8 @@ final class SelectionInspector {
             caps = readCachedEditMenuCapabilities(pid: pid)
         }
         if selected == nil && canUseMenu && caps.canCopy { source = "MenuCopyEnabled" }
+        let mayEdit = selected != nil || source == "MenuCopyEnabled"
+            || (isEditable && focus.focused.map(confirmsEmptyField) == true)
         return SelectionSnapshot(
             pid: pid, focus: focus,
             hasSelection: selected != nil || source == "MenuCopyEnabled",
@@ -362,8 +373,8 @@ final class SelectionInspector {
             exactTopCenterCocoa: exactTopCenter,
             handleGeometry: handleGeom,
             canCut: focus.focused != nil && (caps.canCut || isEditable),
-            canPaste: focus.focused != nil && (caps.canPaste || isEditable),
-            isEditable: focus.focused != nil && (caps.canCut || isEditable),
+            canPaste: mayEdit && focus.focused != nil && (caps.canPaste || isEditable),
+            isEditable: mayEdit && focus.focused != nil && (caps.canCut || isEditable),
             frontBundleID: bundleID,
             source: source,
             identity: selected?.identity,
@@ -527,6 +538,7 @@ final class SelectionMonitor {
     private var workspaceObserver: NSObjectProtocol?
 
     private var axObserver: AXObserver?
+    private var pendingAttachment: BlockOperation?
     private var observedPid: pid_t = 0
     private var observedWebArea: AXUIElement?
     private var deferredRead: DispatchWorkItem?
@@ -763,6 +775,8 @@ final class SelectionMonitor {
     // MARK: - Frontmost App Attachment (AXObserver + Third-Party AX Prep + Event-Driven Comparison)
 
     private func detachAXObserver() {
+        pendingAttachment?.cancel()
+        pendingAttachment = nil
         if let obs = axObserver {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
         }
@@ -783,7 +797,13 @@ final class SelectionMonitor {
         guard pid != ProcessInfo.processInfo.processIdentifier, !Self.shouldIgnoreBundleID(bundleID) else { return }
 
         observedPid = pid
-        axQueue.async { [inspector] in inspector.attach(pid: pid, bundleID: bundleID) }
+        let attachment = BlockOperation()
+        attachment.addExecutionBlock { [weak attachment, inspector] in
+            guard let attachment, !attachment.isCancelled else { return }
+            inspector.attach(pid: pid, bundleID: bundleID, operation: attachment)
+        }
+        pendingAttachment = attachment
+        axQueue.async { attachment.start() }
 
         var obs: AXObserver?
         let refcon = Unmanaged.passUnretained(self).toOpaque()
@@ -965,7 +985,10 @@ final class SelectionMonitor {
         guard deferred || OPDSelectionCheck.needsReadOnLift(distance: dragDist, duration: duration,
                                                             rapidTap: rapidMultiTap, scrolled: wasVerticalScroll) else { return }
         scheduleComparison()
-        scheduleCheck(trigger: "touchLift", point: anchorCocoa, delay: deferred ? 0.08 : 0.14, retryDelay: 0.18)
+        let allowPaste = OPDSelectionCheck.allowsPasteOnLift(rapidTap: rapidMultiTap,
+                                                             scrolled: wasVerticalScroll, distance: dragDist)
+        scheduleCheck(trigger: "touchLift", point: anchorCocoa, delay: deferred ? 0.08 : 0.14,
+                      allowEmptyPasteBar: allowPaste, retryDelay: 0.18)
     }
 
     // MARK: - AX Notification Handler
@@ -1119,7 +1142,8 @@ final class SelectionMonitor {
                     self.lastPoll = nil
                     self.onSelectionDetected?(anchor, false, snap)
                 } else if let retryDelay {
-                    self.scheduleCheck(trigger: trigger + "-retry", point: fallbackCocoaPt, delay: retryDelay)
+                    self.scheduleCheck(trigger: trigger + "-retry", point: fallbackCocoaPt, delay: retryDelay,
+                                       allowEmptyPasteBar: allowEmptyPasteBar)
                 } else {
                     self.onDismissRequested?()
                 }

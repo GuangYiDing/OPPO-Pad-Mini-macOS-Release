@@ -9,6 +9,13 @@ enum SelectionHandleBackend {
     case webKit(element: AXUIElement, startMarker: CFTypeRef, endMarker: CFTypeRef)
     case cfRange(element: AXUIElement, location: Int, length: Int)
     case pdfContainer(container: AXUIElement, startNode: AXUIElement, endNode: AXUIElement)
+
+    var owner: AXUIElement {
+        switch self {
+        case .webKit(let element, _, _), .cfRange(let element, _, _), .pdfContainer(let element, _, _):
+            return element
+        }
+    }
 }
 
 struct SelectionHandleGeometry {
@@ -598,6 +605,7 @@ final class SelectionHandlesController {
     private let rightTouchView: LollipopTouchCaptureView
 
     private var currentBackend: SelectionHandleBackend?
+    private var selectionTarget: (pid: pid_t, window: AXUIElement)?
     private var shownStartCaret: NSRect?
     private var shownEndCaret: NSRect?
 
@@ -669,7 +677,7 @@ final class SelectionHandlesController {
             self.isDragging = true
             self.draggedHandleIsStart = isStart
             self.dragBackend = self.currentBackend
-            self.dragPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            self.dragPid = self.selectionTarget?.pid
             visualView.isActive = true
 
             // Keep the opposite endpoint fixed throughout the gesture.
@@ -748,7 +756,8 @@ final class SelectionHandlesController {
         return NSEvent.mouseLocation
     }
 
-    func show(geometry: SelectionHandleGeometry) {
+    func show(geometry: SelectionHandleGeometry, pid: pid_t, window: AXUIElement) {
+        selectionTarget = (pid, window)
         currentBackend = geometry.backend
         shownStartCaret = geometry.startCaretCocoa
         shownEndCaret = geometry.endCaretCocoa
@@ -834,11 +843,9 @@ final class SelectionHandlesController {
                 case .updated(let geometry):
                     if let geometry { self.applyDragGeometry(geometry) }
                 case .fallback(let shift, let needsClick):
-                    if needsClick {
-                        self.clearSelectionThenDrag(at: target, generation: generation, backend: backend)
-                        return
-                    }
-                    self.beginSyntheticMouseDrag(at: target, shift: shift)
+                    self.requestSyntheticDrag(at: target, generation: generation, backend: backend,
+                                              shift: shift, needsClick: needsClick)
+                    return
                 case .ignored:
                     break
                 }
@@ -933,7 +940,7 @@ final class SelectionHandlesController {
     private static func isAnchorInsideLink(element: AXUIElement, marker: CFTypeRef) -> Bool {
         var elemRef: CFTypeRef?
         guard AXUIElementCopyParameterizedAttributeValue(element, "AXUIElementForTextMarker" as CFString, marker, &elemRef) == .success,
-              let el = elemRef else {
+              let el = elemRef, CFGetTypeID(el) == AXUIElementGetTypeID() else {
             return false
         }
         var cur = el as! AXUIElement
@@ -945,7 +952,7 @@ final class SelectionHandlesController {
             }
             var parentRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &parentRef) == .success,
-                  let p = parentRef else { break }
+                  let p = parentRef, CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
             cur = p as! AXUIElement
         }
         return false
@@ -961,17 +968,75 @@ final class SelectionHandlesController {
         return event
     }
 
+    // A different window can cover the anchor while the original app stays active.
+    // Hit-test the system-wide surface before each press, including after collapse.
+    private static func ownsPress(at point: CGPoint, pid: pid_t, window: AXUIElement,
+                                  owner: AXUIElement) -> Bool {
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
+              var node = hit else { return false }
+        var hitPID: pid_t = 0
+        guard AXUIElementGetPid(node, &hitPID) == .success, hitPID == pid else { return false }
+        AXUIElementSetMessagingTimeout(node, 0.10)
+        var rawWindow: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(node, kAXWindowAttribute as CFString, &rawWindow) == .success,
+              let rawWindow, CFGetTypeID(rawWindow) == AXUIElementGetTypeID() else { return false }
+        let hitWindow = rawWindow as! AXUIElement
+        for _ in 0..<16 {
+            if CFEqual(node, owner) { break }
+            var role: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &role) == .success,
+                  let role = role as? String,
+                  ["AXStaticText", "AXGroup", "AXParagraph", "AXHeading", "AXCell", "AXRow", "AXTable"].contains(role)
+            else { return false }
+            var parent: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parent) == .success,
+                  let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
+            node = parent as! AXUIElement
+            AXUIElementSetMessagingTimeout(node, 0.10)
+        }
+        return OPDSelectionCheck.acceptsDragHit(pid: pid, hitPid: hitPID, window: window,
+                                                hitWindow: hitWindow, inSelection: CFEqual(node, owner))
+    }
+
+    private func requestSyntheticDrag(at target: NSPoint, generation: Int, backend: SelectionHandleBackend,
+                                      shift: Bool, needsClick: Bool) {
+        guard let anchor = dragAnchorOppositeQuartzPt, let selectionTarget else {
+            hide()
+            return
+        }
+        let press = shift ? CoordHelper.cocoaToQuartz(target) : anchor
+        handleQueue.async { [weak self] in
+            let allowed = Self.ownsPress(at: press, pid: selectionTarget.pid,
+                                         window: selectionTarget.window, owner: backend.owner)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrentDrag(generation) else { return }
+                guard allowed, AXIsProcessTrusted() else {
+                    self.hide()
+                    return
+                }
+                if needsClick {
+                    self.clearSelectionThenDrag(at: target, generation: generation, backend: backend)
+                } else {
+                    self.beginSyntheticMouseDrag(at: target, shift: shift)
+                    self.pendingMove = nil
+                    self.processNextDrag()
+                }
+            }
+        }
+    }
+
     private func clearSelectionThenDrag(at target: NSPoint, generation: Int, backend: SelectionHandleBackend) {
-        guard let anchor = dragAnchorOppositeQuartzPt,
+        guard let dragPid, let anchor = dragAnchorOppositeQuartzPt,
               let down = mouseEvent(.leftMouseDown, at: anchor), let up = mouseEvent(.leftMouseUp, at: anchor) else {
             pendingMove = nil
             processNextDrag()
             return
         }
         onSyntheticPointerMove?()
-        mouseEvent(.mouseMoved, at: anchor)?.post(tap: .cgSessionEventTap)
-        down.post(tap: .cgSessionEventTap)
-        up.post(tap: .cgSessionEventTap)
+        mouseEvent(.mouseMoved, at: anchor)?.postToPid(dragPid)
+        down.postToPid(dragPid)
+        up.postToPid(dragPid)
         verifyCollapse(at: target, generation: generation, backend: backend, remaining: 5)
     }
 
@@ -997,25 +1062,24 @@ final class SelectionHandlesController {
                     self.hide()
                     return
                 }
-                self.beginSyntheticMouseDrag(at: target, shift: false)
-                self.pendingMove = nil
-                self.processNextDrag()
+                self.requestSyntheticDrag(at: target, generation: generation, backend: backend,
+                                          shift: false, needsClick: false)
             }
         }
     }
 
     private func beginSyntheticMouseDrag(at target: NSPoint, shift: Bool) {
         let point = CoordHelper.cocoaToQuartz(target)
-        guard let anchor = dragAnchorOppositeQuartzPt,
+        guard let dragPid, let anchor = dragAnchorOppositeQuartzPt,
               let down = mouseEvent(.leftMouseDown, at: shift ? point : anchor, shift: shift),
               let drag = mouseEvent(.leftMouseDragged, at: point, shift: shift) else { return }
         onSyntheticPointerMove?()
-        down.post(tap: .cgSessionEventTap)
+        down.postToPid(dragPid)
         if !shift {
             let middle = CGPoint(x: (anchor.x + point.x) / 2, y: (anchor.y + point.y) / 2)
-            mouseEvent(.leftMouseDragged, at: middle)?.post(tap: .cgSessionEventTap)
+            mouseEvent(.leftMouseDragged, at: middle)?.postToPid(dragPid)
         }
-        drag.post(tap: .cgSessionEventTap)
+        drag.postToPid(dragPid)
         isSyntheticMouseDragging = true
         isSyntheticShiftDrag = shift
         lastSyntheticDragQuartzPt = point
@@ -1023,9 +1087,9 @@ final class SelectionHandlesController {
     }
 
     private func continueSyntheticMouseDrag(toQuartzPt point: CGPoint) {
-        guard let drag = mouseEvent(.leftMouseDragged, at: point, shift: isSyntheticShiftDrag) else { return }
+        guard let dragPid, let drag = mouseEvent(.leftMouseDragged, at: point, shift: isSyntheticShiftDrag) else { return }
         onSyntheticPointerMove?()
-        drag.post(tap: .cgSessionEventTap)
+        drag.postToPid(dragPid)
         lastSyntheticDragQuartzPt = point
     }
 
@@ -1036,7 +1100,7 @@ final class SelectionHandlesController {
     }
 
     private func finishSyntheticMouseDragIfNeeded(pointerTakeover: Bool) {
-        guard isSyntheticMouseDragging else { return }
+        guard isSyntheticMouseDragging, let dragPid else { return }
         onSyntheticPointerMove?()
         let wasShift = isSyntheticShiftDrag
         isSyntheticMouseDragging = false
@@ -1057,13 +1121,13 @@ final class SelectionHandlesController {
             up.setIntegerValueField(.mouseEventClickState, value: 1)
             up.flags = wasShift ? .maskShift : []
             up.setIntegerValueField(.eventSourceUserData, value: OPDTouchConstants.syntheticEventTag)
-            up.post(tap: .cgSessionEventTap)
+            up.postToPid(dragPid)
             if wasShift {
                 if let clr = CGEvent(source: src) {
                     clr.type = .flagsChanged
                     clr.flags = []
                     clr.setIntegerValueField(.eventSourceUserData, value: OPDTouchConstants.syntheticEventTag)
-                    clr.post(tap: .cgSessionEventTap)
+                    clr.postToPid(dragPid)
                 }
             }
             // A physical pointer now owns the cursor. Do not warp it back to the selection.
@@ -1073,7 +1137,7 @@ final class SelectionHandlesController {
             if let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: settlePt, mouseButton: .left) {
                 mv.flags = []
                 mv.setIntegerValueField(.eventSourceUserData, value: OPDTouchConstants.syntheticEventTag)
-                mv.post(tap: .cgSessionEventTap)
+                mv.postToPid(dragPid)
             }
         }
         OPDTouchLog.debug("handles: finished synthetic drag at (\(Int(endPt.x)),\(Int(endPt.y)))")
@@ -1095,6 +1159,7 @@ final class SelectionHandlesController {
 
     /// Full hide & teardown (called when user clears selection, switches app, or taps an action).
     func hide(pointerTakeover: Bool = false) {
+        selectionTarget = nil
         shownStartCaret = nil
         shownEndCaret = nil
         currentBackend = nil

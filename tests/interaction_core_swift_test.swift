@@ -94,6 +94,18 @@ struct InteractionCoreSwiftTest {
         check(!OPDSelectionCheck.confirmsEmpty(nil), "AX timeout cannot confirm a collapsed selection")
         check(!OPDSelectionCheck.confirmsEmpty(1), "whitespace can still be dragged")
         check(OPDSelectionCheck.confirmsEmpty(0), "explicitly empty selection")
+        check(OPDSelectionCheck.allowsPasteOnLift(rapidTap: true, scrolled: false, distance: 1),
+              "a direct double tap can request paste without a mouse-up event")
+        check(!OPDSelectionCheck.allowsPasteOnLift(rapidTap: true, scrolled: true, distance: 1),
+              "scroll cannot request paste")
+        check(!OPDSelectionCheck.allowsPasteOnLift(rapidTap: true, scrolled: false, distance: 25),
+              "drag cannot request paste")
+        func hit(_ pid: pid_t, _ window: Int?, _ selected: Bool) -> Bool {
+            OPDSelectionCheck.acceptsDragHit(pid: 5, hitPid: pid, window: 27, hitWindow: window, inSelection: selected)
+        }
+        check(hit(5, 27, true), "selection owns the press")
+        check(!hit(6, 27, true) && !hit(5, 28, true), "foreign process or covering window")
+        check(!hit(5, nil, true) && !hit(5, 27, false), "unknown window or a different control")
         let drag = BlockOperation {}
         check(OPDSelectionCheck.mayWrite(drag, secure: false), "active drag")
         check(!OPDSelectionCheck.mayWrite(drag, secure: true), "secure input blocks the write")

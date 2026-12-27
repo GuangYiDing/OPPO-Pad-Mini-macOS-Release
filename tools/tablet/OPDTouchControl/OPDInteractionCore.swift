@@ -885,6 +885,15 @@ enum OPDSelectionCheck {
         length == 0
     }
 
+    static func allowsPasteOnLift(rapidTap: Bool, scrolled: Bool, distance: CGFloat) -> Bool {
+        rapidTap && !scrolled && distance < 8
+    }
+
+    static func acceptsDragHit<Window: Equatable>(pid: pid_t, hitPid: pid_t, window: Window,
+                                                   hitWindow: Window?, inSelection: Bool) -> Bool {
+        pid == hitPid && hitWindow == window && inSelection
+    }
+
     static func mayWrite(_ operation: Operation, secure: Bool) -> Bool {
         !operation.isCancelled && !secure
     }

@@ -171,8 +171,8 @@ final class OPDSelectionBar: ObservableObject, OPDTouchConsumer {
             selectionMonitor.dismissSelection()
             return
         }
-        if showHandles, let geom = snapshot.handleGeometry {
-            handlesController.show(geometry: geom)
+        if showHandles, let geom = snapshot.handleGeometry, let window = snapshot.focus.window {
+            handlesController.show(geometry: geom, pid: snapshot.pid, window: window)
         } else {
             handlesController.hide()
         }
