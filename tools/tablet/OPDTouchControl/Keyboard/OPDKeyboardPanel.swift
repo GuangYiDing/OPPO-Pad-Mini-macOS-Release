@@ -533,14 +533,18 @@ private struct OPDComboDeckPopoverView: View {
 private struct OPDDockFloatMenuView: View {
     let currentMode: OPDKeyboardPresentationMode
     let isDark: Bool
+    /// Lock screen only offers split + floating; the full-width docked keyboard is excluded.
+    let lockScreenOnly: Bool
     let onChoose: (OPDKeyboardPresentationMode) -> Void
     let onDismiss: () -> Void
 
     var body: some View {
         let tint = isDark ? Color.black.opacity(0.36) : Color.white.opacity(0.72)
         VStack(alignment: .leading, spacing: 3) {
-            menuRow(icon: "rectangle.bottomhalf.inset.filled", title: OPDL10n.s(en: "Docked Bottom Full Width", zh: "停靠底部全宽"), selected: currentMode == .docked) {
-                onChoose(.docked)
+            if !lockScreenOnly {
+                menuRow(icon: "rectangle.bottomhalf.inset.filled", title: OPDL10n.s(en: "Docked Bottom Full Width", zh: "停靠底部全宽"), selected: currentMode == .docked) {
+                    onChoose(.docked)
+                }
             }
             menuRow(icon: "macwindow.on.rectangle", title: OPDL10n.s(en: "Floating mini keyboard", zh: "悬浮迷你键盘"), selected: currentMode == .floating) {
                 onChoose(.floating)
@@ -1083,13 +1087,19 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     @Published var presentationMode: OPDKeyboardPresentationMode = .docked {
         didSet {
             guard oldValue != presentationMode else { return }
+            // Lock screen only supports split and floating. A docked preference
+            // (persisted or requested remotely) falls back to split.
+            if nativeLockSpaceActive && presentationMode == .docked {
+                presentationMode = .split
+                return
+            }
             finishTransition()
             dismissPopover()
             if !suppressPresentationModePersistence {
                 UserDefaults.standard.set(presentationMode.rawValue, forKey: Self.prefKeyFloat)
             }
             let floating = (presentationMode == .floating)
-            if isVisible, morph == nil, candidateGridView.isHidden,
+            if isVisible, morph == nil, candidateGridView.isHidden, !nativeLockSpaceActive,
                oldValue != .split, presentationMode != .split,
                !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 beginMorph(fromFloating: oldValue == .floating, source: panel.frame, target: computeTargetFrame())
@@ -1098,9 +1108,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             keyView.isSplitLayout = (presentationMode == .split)
             topBarView.isFloating = floating
             candidateGridView.isFloating = floating
+            if nativeLockSpaceActive {
+                applyLockScreenClearance(presentationMode == .split)
+            }
             updateBackdrop()
             if isVisible {
-                relayoutPanel(animated: true)
+                relayoutPanel(animated: !nativeLockSpaceActive)
                 sendIMEKeyboardState()
                 refreshSystemCandidates()
             }
@@ -1223,7 +1236,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var lastIMEPongTime: CFTimeInterval = 0
     private var isCandidateGridExpanded: Bool = false
     private var undoHighlightWork: DispatchWorkItem?
-    private var popoverPanel: OPDNonActivatingPanel?
+    private var popoverPanel: NSWindow?
+    private var popoverLockAttached = false
     private var popoverGlobalMonitor: Any?
     private var variantsPanel: OPDNonActivatingPanel?
     private var edgeCapsulePanel: OPDNonActivatingPanel?
@@ -1875,14 +1889,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             return
         }
         if isVisible { hide(animated: false, manual: false) }
-        if presentationMode != .split {
-            lockPreviousPresentationMode = presentationMode
-            suppressPresentationModePersistence = true
-            presentationMode = .split
-            suppressPresentationModePersistence = false
-        }
+        // Lock screen keeps the user's split/floating choice; docked (the default)
+        // falls back to split because the full-width keyboard hides the password field.
+        lockPreviousPresentationMode = presentationMode
+        let lockMode: OPDKeyboardPresentationMode = (presentationMode == .floating) ? .floating : .split
+        suppressPresentationModePersistence = true
+        presentationMode = lockMode
+        suppressPresentationModePersistence = false
 
-        applyLockScreenClearance(true)
+        applyLockScreenClearance(lockMode == .split)
         let sourceFrame = computeTargetFrame()
         layoutContainerSubviews(in: sourceFrame.size)
         panel.contentView = nil
@@ -1902,7 +1917,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         lockKeyboardAttached = false
         isVisible = false
         showLockToggle()
-        opdKbdPerfLog(String(format: "[kbd-lock-space] attached hidden frame=(%.0f,%.0f,%.0f,%.0f)",
+        opdKbdPerfLog(String(format: "[kbd-lock-space] attached hidden mode=%@ frame=(%.0f,%.0f,%.0f,%.0f)",
+                             presentationMode == .floating ? "floating" : "split",
                              sourceFrame.minX, sourceFrame.minY, sourceFrame.width, sourceFrame.height))
     }
 
@@ -2267,9 +2283,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let vf = scr?.visibleFrame ?? sf
 
         if presentationMode == .floating {
-            let size = OPDKeyboardGeometry.floatingSize(in: vf)
-            let origin = floatingOrigin ?? CGPoint(x: vf.maxX - size.width, y: vf.minY + 40)
-            let frame = OPDKeyboardGeometry.floatingFrame(CGRect(origin: origin, size: size), in: vf, snap: true)
+            let bounds = nativeLockSpaceActive ? sf : vf
+            let size = OPDKeyboardGeometry.floatingSize(in: bounds)
+            let origin = floatingOrigin ?? CGPoint(x: bounds.maxX - size.width, y: bounds.minY + 40)
+            let frame = OPDKeyboardGeometry.floatingFrame(CGRect(origin: origin, size: size), in: bounds, snap: true)
             floatingOrigin = frame.origin
             return frame
         } else if presentationMode == .split {
@@ -2399,6 +2416,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let scr = opdBuiltinNSScreen(displayID: resolvedId)
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let rot = Int32(CGDisplayRotation(resolvedId).rounded())
+        let lockPopoverFrame: NSRect? = popoverLockAttached ? popoverPanel?.frame : nil
         if isVisible && presentationMode == .split {
             let wings = OPDKeyboardGeometry.wings(in: targetFrame)
             var left = wings.left
@@ -2407,10 +2425,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 if left.intersects(lt.frame) { left = left.union(lt.frame) }
                 if right.intersects(lt.frame) { right = right.union(lt.frame) }
             }
+            if let pf = lockPopoverFrame {
+                if left.intersects(pf) { left = left.union(pf) }
+                if right.intersects(pf) { right = right.union(pf) }
+            }
             _ = bridge?.syncLogicalPanelFrame(left, inScreenFrame: sf, rotationDeg: rot)
             _ = bridge?.syncSecondaryLogicalPanelFrame(right, inScreenFrame: sf, rotationDeg: rot)
         } else {
-            _ = bridge?.syncLogicalPanelFrame(targetFrame, inScreenFrame: sf, rotationDeg: rot)
+            let rect = lockPopoverFrame.map { targetFrame.union($0) } ?? targetFrame
+            _ = bridge?.syncLogicalPanelFrame(rect, inScreenFrame: sf, rotationDeg: rot)
             _ = bridge?.syncSecondaryLogicalPanelFrame(.zero, inScreenFrame: sf, rotationDeg: rot)
         }
     }
@@ -2496,9 +2519,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {
+        let lockOnly = nativeLockSpaceActive
         let view = OPDDockFloatMenuView(
             currentMode: presentationMode,
             isDark: effectiveDark,
+            lockScreenOnly: lockOnly,
             onChoose: { [weak self] mode in
                 self?.dismissPopover()
                 self?.presentationMode = mode
@@ -2508,7 +2533,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 self?.hide(animated: true, manual: true)
             }
         )
-        showNonActivatingPopover(rootView: view, size: NSSize(width: 236, height: 188), anchorRectInScreen: anchorRectInScreen)
+        showNonActivatingPopover(rootView: view,
+                                 size: NSSize(width: 236, height: lockOnly ? 150 : 188),
+                                 anchorRectInScreen: anchorRectInScreen)
     }
 
     func keyboardViewDidRequestEmoji() {
@@ -2561,7 +2588,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func keyboardViewDidPinch(scale: CGFloat, center: CGPoint, ended: Bool, cancelled: Bool) {
-        guard isVisible, candidateGridView.isHidden,
+        guard !nativeLockSpaceActive, isVisible, candidateGridView.isHidden,
               let screen = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) else { return }
         let floating = presentationMode == .floating
         let now = CACurrentMediaTime()
@@ -2617,6 +2644,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func keyboardViewDidRequestPinchMorph(shrink: Bool) {
+        if nativeLockSpaceActive {
+            // Docked is not offered on the lock screen; expanding maps to split.
+            presentationMode = shrink ? .floating : .split
+            return
+        }
         if shrink && presentationMode != .floating {
             presentationMode = .floating
         } else if !shrink && presentationMode != .docked {
@@ -3086,7 +3118,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             dragVelocity.y += (deltaScreen.y / dt - dragVelocity.y) * smoothing
         }
         lastDragTime = ended ? 0 : now
-        let bounds = screen.visibleFrame
+        let bounds = nativeLockSpaceActive ? screen.frame : screen.visibleFrame
         var frame = panel.frame.offsetBy(dx: deltaScreen.x, dy: deltaScreen.y)
         let docking = OPDKeyboardGeometry.inDockingRegion(frame, screen: screen.frame)
         if ended {
@@ -3114,31 +3146,47 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     private func showNonActivatingPopover<V: View>(rootView: V, size: NSSize, anchorRectInScreen: NSRect) {
         dismissPopover()
-        let p = OPDNonActivatingPanel(
-            contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
+        // Inside the lock screen space a regular panel is invisible: host the
+        // popover in an AXVWindow attached to the same private space.
+        let lockHosted = nativeLockSpaceActive && lockSpace != nil
+        let p: NSWindow
+        if lockHosted, let lockSpace, let lw = lockSpace.makeWindow(withContentRect: NSRect(origin: .zero, size: size)) {
+            p = lw
+        } else {
+            p = OPDNonActivatingPanel(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+        }
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false
         p.appearance = NSAppearance(named: effectiveDark ? .darkAqua : .aqua)
         p.canBecomeVisibleWithoutLogin = true
-        p.level = NSWindow.Level(rawValue: Self.keyboardBaseLevel.rawValue + 1)
+        p.level = NSWindow.Level(rawValue: Self.keyboardBaseLevel.rawValue + (lockHosted ? 2 : 1))
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         let host = NSHostingView(rootView: rootView)
         host.sizingOptions = []
         host.frame = NSRect(origin: .zero, size: size)
         p.contentView = host
 
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) ?? NSScreen.main ?? NSScreen.screens.first
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let x = min(max(anchorRectInScreen.midX - size.width * 0.5, sf.minX + 6), sf.maxX - size.width - 6)
         let y = min(anchorRectInScreen.maxY + 4, sf.maxY - size.height - 28)
         p.setFrame(NSRect(x: round(x), y: round(y), width: size.width, height: size.height), display: true)
+        if lockHosted, let lockSpace {
+            popoverLockAttached = lockSpace.opdAttachPanel(p)
+        } else {
+            popoverLockAttached = false
+        }
         p.orderFrontRegardless()
         popoverPanel = p
+        if popoverLockAttached {
+            syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
+        }
 
         popoverGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -3155,7 +3203,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             NSEvent.removeMonitor(m)
             popoverGlobalMonitor = nil
         }
-        popoverPanel?.orderOut(nil)
+        if let p = popoverPanel {
+            let wasLockAttached = popoverLockAttached
+            if popoverLockAttached {
+                lockSpace?.opdDetachPanel(p)
+                popoverLockAttached = false
+            }
+            p.orderOut(nil)
+            if wasLockAttached {
+                syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
+            }
+        }
         popoverPanel = nil
     }
 
