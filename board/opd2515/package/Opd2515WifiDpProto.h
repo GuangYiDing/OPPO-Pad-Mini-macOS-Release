@@ -122,12 +122,64 @@ inline RingSource invalidRingHead(uint32_t dma, uint32_t reg, uint32_t tail, uin
     return validRingOffset(tail, words, stride) ? RingValid : RingSoftware;
 }
 
-inline bool readRingHead(uint32_t dma, uint32_t reg, uint32_t tail,
-                         uint32_t words, uint32_t stride, uint32_t &head) {
-    if (invalidRingHead(dma, reg, tail, words, stride) != RingValid) return false;
-    head = dma != tail ? dma : reg;
-    return true;
-}
+// The head of a ring the chip fills exists twice: in memory, where the chip copies it once the entries are written, and in a register
+// that runs ahead of it. The stock driver only ever uses the copy (hal_srng_access_start). Believing the register moves the tail past
+// the copy; a look before the copy has caught up then takes the old value for a new one, and the whole ring is read a second time:
+// buffers are handed back twice, and finished sends free some that are in use.
+// So the copy decides. Should it stand still for kRingRescueMs although the register has moved on, the register helps out.
+constexpr uint32_t kRingRescueMs = 20u;
+// The processor waits for the chip while it reads the register. A ring without anything new is asked that rarely, and every
+// millisecond once it was ahead, or while the last rescue is not long ago.
+constexpr uint32_t kRingAskMs    = 50u;
+constexpr uint32_t kRingAlertMs  = 10000u;
+
+struct RingLook {
+    uint32_t   head;
+    RingSource src = RingValid;      // which of the three is no place in this ring; `head` is the tail then
+    uint32_t   dma = 0u, reg = 0u;   // for the record of the fault
+};
+
+struct RingHead {
+    bool     believed;     // the register was, and the copy has not caught up yet:
+    uint32_t from;         //   where the copy stands; from here to the tail it is an old one
+    uint32_t upTo;         //   how far the register was believed; the ring may be read in portions
+    uint64_t aheadMs;      // since when the register has been ahead of a copy that stands still; 0 = it is not
+    uint32_t seen;         // what it said then: these entries have had kRingRescueMs to be written, later ones have not
+    uint64_t askedMs, rescuedMs;     // 0 = never
+    uint32_t late, rescues;          // for the console: times the register was ahead, times it had to help out
+
+    template <typename Register>
+    RingLook look(uint32_t dma, uint32_t tail, uint32_t words, uint32_t stride, uint64_t nowMs, Register readRegister) {
+        if (!validRingOffset(dma, words, stride) || !validRingOffset(tail, words, stride)) {
+            const uint32_t reg = readRegister();
+            return {tail, invalidRingHead(dma, reg, tail, words, stride), dma, reg};
+        }
+        const bool old = believed && (dma + words - from) % words < (tail + words - from) % words;
+        if (dma != tail && !old) {
+            believed = false;
+            aheadMs = 0u;
+            return {dma};
+        }
+        if (believed && dma != from) { from = dma; aheadMs = 0u; }   // it moves
+        if (dma == tail) believed = false;
+        else if (tail != upTo) return {upTo};
+        const bool alert = aheadMs != 0u || (rescuedMs != 0u && nowMs - rescuedMs < kRingAlertMs);
+        if (nowMs - askedMs < (alert ? 1u : kRingAskMs)) return {tail};
+        askedMs = nowMs;
+        const uint32_t reg = readRegister();
+        if (!validRingOffset(reg, words, stride)) return {tail, RingBar, dma, reg};
+        if (reg == tail) { aheadMs = 0u; return {tail}; }
+        if (aheadMs == 0u) { aheadMs = nowMs; seen = reg; late++; }
+        if (nowMs - aheadMs < kRingRescueMs) return {tail};
+        rescues++;
+        rescuedMs = nowMs;
+        aheadMs = 0u;
+        believed = true;
+        from = dma;
+        upTo = seen;
+        return {upTo};
+    }
+};
 
 // ---- Static 3-window BAR address translator (hal_get_window_address_7750 @ 0x42fdd0) ----
 inline uint32_t socToBar7750(uint32_t socAddr) {

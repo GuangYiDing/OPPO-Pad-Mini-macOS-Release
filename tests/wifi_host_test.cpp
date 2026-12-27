@@ -368,6 +368,237 @@ static void testCeHtcWmiWire() {
     assert(opd2515_wmi::rdLe32(pa80 + vhtOff + 0x10u) == 0xfffau);
 }
 
+// A ring filled by a chip whose register runs ahead of the entries, and whose copy of the head in memory comes after them. Each entry
+// carries its number, so that a second reading, a skipped entry and one that was not written yet all show.
+struct RingChip {
+    static constexpr uint32_t kEntries = 64u, kStride = 8u, kWords = kEntries * kStride;
+    uint64_t entry[kEntries] = {};
+    uint64_t counted = 0u, written = 0u, copied = 0u;   // by the register, in the ring, by the copy
+    uint64_t taken = 0u, wrong = 0u, asked = 0u;
+    uint32_t tail = 0u;
+    RingHead head = {};
+
+    void write() { for (; written < counted; ++written) entry[written % kEntries] = written + 1u; }
+    void comes(uint32_t n) { counted += n; write(); }
+    static uint32_t at(uint64_t n) { return static_cast<uint32_t>(n % kEntries) * kStride; }
+    void take(uint32_t h, uint32_t most) {
+        for (uint32_t n = 0u; tail != h && n < most; ++n) {
+            if (entry[tail / kStride] != taken + 1u) wrong++;
+            taken++;
+            tail = (tail + kStride) % kWords;
+        }
+    }
+    void look(uint64_t nowMs, uint32_t most = 256u) {
+        const RingLook l = head.look(at(copied), tail, kWords, kStride, nowMs, [this] { asked++; return at(counted); });
+        assert(l.src == RingValid);
+        take(l.head, most);
+    }
+    void lookAsBefore(uint32_t most = 256u) { take(at(copied) != tail ? at(copied) : at(counted), most); }
+    bool allRight() const { return wrong == 0u && taken == counted; }
+};
+
+static void runRing(RingChip &c, bool before, uint32_t seed, uint32_t steps) {
+    uint32_t x = seed;
+    const auto dice = [&](uint32_t n) { x = x * 1103515245u + 12345u; return (x >> 16) % n; };
+    const auto look = [&](uint64_t ms) { if (before) c.lookAsBefore(16u); else c.look(ms, 16u); };
+    for (uint32_t i = 0u; i < steps; ++i) {
+        if (dice(2) == 0u) {
+            const uint64_t read = c.taken < c.counted ? c.taken : c.counted;
+            for (uint32_t n = dice(6); n != 0u && c.counted - read < RingChip::kEntries - 1u; --n) c.counted++;
+        }
+        if (dice(2) == 0u) c.write();
+        if (dice(2) == 0u) c.copied = c.written;
+        look(1000u + i / 8u);
+    }
+    c.write();
+    c.copied = c.written;
+    for (uint32_t i = 0u; i < 2u * RingChip::kEntries; ++i) look(5000u + steps + i);
+}
+
+static void testRingHead() {
+    for (uint32_t seed = 1u; seed <= 50u; ++seed) {
+        RingChip now;   // no entry is taken twice or left out
+        runRing(now, false, seed, 4000u);
+        assert(now.allRight() && now.counted > 3000u && now.head.late != 0u && now.head.rescues == 0u);
+        RingChip was;
+        runRing(was, true, seed, 4000u);
+        assert(was.wrong != 0u && was.taken > was.counted && (was.taken - was.counted) % RingChip::kEntries == 0u);
+    }
+    {   // As it was, step by step: the register is believed, the copy is still the old one, 63 finished entries are read again
+        RingChip c;
+        c.comes(10u);
+        c.copied = 10u;
+        c.lookAsBefore();
+        c.comes(1u);
+        c.lookAsBefore();
+        assert(c.taken == 11u && c.wrong == 0u);
+        c.lookAsBefore();
+        assert(c.taken == 11u + 63u && c.wrong != 0u);
+        // Now, in the same place: the entry waits for the copy
+        RingChip n;
+        n.comes(10u);
+        n.copied = 10u;
+        n.look(100u);
+        n.comes(1u);
+        n.look(101u);
+        n.look(102u);
+        assert(n.taken == 10u && n.head.late == 1u);
+        n.copied = 11u;
+        n.look(103u);
+        assert(n.allRight());
+    }
+    {   // The copy never moves: after 20 ms the register helps out, and the standing copy is not taken for a new head
+        RingChip c;
+        c.comes(5u);
+        c.look(100u);
+        c.look(119u);
+        assert(c.taken == 0u);
+        c.look(120u);
+        assert(c.allRight() && c.head.rescues == 1u);
+        c.look(121u);
+        c.look(300u);
+        assert(c.taken == 5u);
+        c.comes(3u);
+        c.look(301u);
+        c.look(320u);
+        assert(c.taken == 5u);
+        c.look(321u);
+        assert(c.allRight() && c.head.rescues == 2u);
+        c.look(321u);   // the copy still stands where it stood before the first time
+        assert(c.taken == 8u);
+        // It moves again, to a place behind the tail first, then past it
+        c.copied = 7u;
+        c.look(322u);
+        assert(c.taken == 8u);
+        c.comes(1u);
+        c.copied = 9u;
+        c.look(323u);
+        assert(c.allRight() && !c.head.believed);
+    }
+    {   // A copy that never moves, an entry every other millisecond, written one millisecond after the register: none is read too early
+        RingChip c;
+        for (uint64_t t = 1000u; t < 3000u; ++t) {
+            c.write();
+            if (t % 2u == 0u) c.counted++;
+            c.look(t);
+        }
+        assert(c.wrong == 0u && c.taken > 950u && c.head.rescues > 50u);
+    }
+    {   // What the register was believed for is read in portions without another wait
+        RingChip c;
+        c.comes(40u);
+        uint64_t t = 1000u;
+        for (; c.taken != 40u && t < 2000u; ++t) c.look(t, 1u);
+        assert(c.allRight() && t == 1000u + 20u + 40u && c.head.rescues == 1u && c.asked == 21u);
+        // The copy catches up in the middle of the next ones
+        c.comes(20u);
+        for (; c.taken != 45u && t < 2000u; ++t) c.look(t, 1u);
+        c.copied = 45u;
+        c.look(++t, 1u);
+        c.copied = 60u;
+        for (uint32_t n = 0u; n < 15u; ++n) c.look(++t, 1u);
+        assert(c.allRight() && !c.head.believed);
+    }
+    {   // The copy follows a part of the way and stands again, for several laps
+        RingChip c;
+        uint64_t t = 1000u;
+        c.comes(5u);
+        for (; c.taken != 5u; ++t) c.look(t);
+        c.copied = 3u;
+        c.look(++t);
+        for (uint32_t n = 0u; n < 200u; ++n, t += 100u) {
+            c.comes(1u);
+            for (uint32_t k = 0u; k < 90u; ++k) c.look(t + k);
+            assert(c.allRight());
+        }
+    }
+    {   // A copy that moves, however slowly, gets its 20 ms again each time
+        RingChip c;
+        uint64_t t = 1000u;
+        c.comes(40u);
+        for (; c.taken != 40u; ++t) c.look(t);
+        c.comes(1u);
+        for (; c.copied != 41u; ++c.copied) for (uint32_t k = 0u; k < 15u; ++k) c.look(++t);
+        c.look(++t);
+        assert(c.allRight() && c.head.rescues == 1u && !c.head.believed);
+    }
+    {   // Caught up once: a copy at an old place is a new lap. Also when the old stretch goes over the end of the ring
+        RingChip c;
+        uint64_t t = 1000u;
+        c.comes(60u);
+        c.copied = 60u;
+        c.look(t);
+        c.comes(10u);
+        for (; c.taken != 70u; ++t) c.look(t);
+        for (uint32_t k = 0u; k < 60u; ++k) c.look(++t);
+        c.copied = 63u;
+        c.look(++t);
+        c.copied = 66u;
+        c.look(++t);
+        assert(c.allRight() && c.head.believed);
+        c.copied = 70u;
+        c.look(++t);
+        assert(c.allRight() && !c.head.believed);
+        c.comes(60u);
+        c.copied = 128u;
+        c.look(++t);
+        assert(c.taken == 128u && c.wrong == 0u);
+    }
+    {   // The register is not read while the copy brings something, and for a quiet ring every 50 ms
+        RingChip c;
+        c.comes(1u);
+        c.copied = 1u;
+        c.look(1000u);
+        assert(c.taken == 1u && c.asked == 0u);
+        for (uint64_t t = 1001u; t <= 2000u; ++t) for (uint32_t k = 0u; k < 4u; ++k) c.look(t);
+        assert(c.asked == 20u);
+        // Ahead of the copy: every millisecond, until the copy is there
+        c.counted++;
+        c.look(2001u);
+        assert(c.asked == 21u && c.head.late == 1u);
+        c.asked = 0u;
+        for (uint64_t t = 2002u; t <= 2010u; ++t) for (uint32_t k = 0u; k < 4u; ++k) c.look(t);
+        assert(c.asked == 9u && c.taken == 1u);
+        c.write();
+        c.copied = 2u;
+        c.look(2011u);
+        c.look(2011u);
+        c.look(2012u);
+        assert(c.allRight() && c.asked == 9u && c.head.rescues == 0u);
+        // After a rescue every millisecond for ten seconds, then rarely again
+        c.comes(1u);
+        uint64_t t = 3000u;
+        for (; c.taken != 3u; ++t) c.look(t);
+        assert(t == 3021u);
+        c.asked = 0u;
+        for (; t < 13020u; ++t) c.look(t);
+        assert(c.asked == 9999u);
+        for (; t < 14020u; ++t) c.look(t);
+        assert(c.asked == 9999u + 20u);
+    }
+    {   // A copy that stands still for good: a frame waits 75 ms the first time and 25 ms after that, looked at every 4 ms
+        RingChip c;
+        for (uint32_t n = 0u; n < 40u; ++n) {
+            c.comes(1u);
+            uint32_t wait = 0u;
+            for (; c.taken != c.counted && wait < 400u; wait += 4u) c.look(5000u + n * 200u + wait);
+            assert(c.allRight() && wait <= (n == 0u ? 76u : 28u));
+        }
+    }
+    // A place that is none stops the ring; the record has the register's value, read for it if need be
+    const auto fault = [](uint32_t dma, uint32_t tail, uint32_t reg) {
+        RingHead h = {};
+        const RingLook l = h.look(dma, tail, 64u, 8u, 1000u, [reg] { return reg; });
+        assert(l.head == tail && (l.src == RingValid || (l.dma == dma && l.reg == reg)));
+        return l.src;
+    };
+    for (uint32_t bad : {0xffffffffu, 64u, 7u}) {
+        assert(fault(bad, 8u, 16u) == RingDma && fault(8u, bad, 16u) == RingSoftware && fault(8u, 8u, bad) == RingBar);
+        assert(fault(bad, 8u, bad) == RingBar);
+    }
+    assert(fault(8u, 8u, 16u) == RingValid);
+}
+
 static void testDpAndHttCodecs() {
     assert(rxBaWindow(256, 0) == 0);
     assert(rxBaWindow(256, 8) == 8);
@@ -437,16 +668,12 @@ static void testDpAndHttCodecs() {
         assert(qs[2] == 0xb016e200u);
         assert(qs[3] == (1u | 0x100u));
     }
-    uint32_t head = 0;
-    assert(readRingHead(8, 16, 0, 32, 8, head) && head == 8);
-    assert(readRingHead(24, 0, 24, 32, 8, head) && head == 0);
-    assert(readRingHead(8, 8, 8, 32, 8, head) && head == 8);
+    assert(invalidRingHead(8, 16, 0, 32, 8) == RingValid && invalidRingHead(24, 0, 24, 32, 8) == RingValid);
     for (uint32_t bad : {0xffffffffu, 32u, 7u}) {
-        assert(!readRingHead(8, bad, 8, 32, 8, head));
-        assert(!readRingHead(16, bad, 8, 32, 8, head));
-        assert(!readRingHead(bad, 8, 8, 32, 8, head));
-        assert(!readRingHead(0, 8, bad, 32, 8, head));
+        assert(invalidRingHead(8, bad, 8, 32, 8) == RingBar && invalidRingHead(16, bad, 8, 32, 8) == RingBar);
+        assert(invalidRingHead(bad, 8, 8, 32, 8) == RingDma && invalidRingHead(0, 8, bad, 32, 8) == RingSoftware);
     }
+    testRingHead();
     assert(!validRingOffset(0, 32, 0));
     assert(!validRingOffset(0, 0, 8));
     // 1. BAR window translator (hal_get_window_address_7750)
