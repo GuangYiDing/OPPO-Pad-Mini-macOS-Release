@@ -118,18 +118,38 @@ struct InteractionCoreSwiftTest {
         check(afterPresentation("C", previous: "A") == .inspect, "new selection after presentation")
         check(afterPresentation("A", previous: "A") == .inspect, "selection reverted after presentation")
         // 550 ms comparison drained after a 600 ms inspection showed B through a hit element.
-        let hidden = OPDSelectionCheck.pollBaseline(presenting: "B", observable: false, last: "A")
-        let drained = OPDSelectionCheck.pollAction(selection: nil as String?, previous: hidden.last,
-                                                   presented: hidden.presented, focusChanged: false,
-                                                   previousCopy: nil, copy: true)
-        check(drained == .keep, "a fast poll that cannot see a hit-element selection must not dismiss it")
-        let late = OPDSelectionCheck.pollAction(selection: "B", previous: hidden.last, presented: hidden.presented,
-                                                focusChanged: false, previousCopy: nil, copy: true)
-        check(late == .inspect, "a late focused publication of the same selection is still inspected")
-        let seen = OPDSelectionCheck.pollBaseline(presenting: "B", observable: true, last: "A")
-        check(seen.presented == "B" && seen.last == "A", "focused selections keep the poll baseline")
-        let unnamed = OPDSelectionCheck.pollBaseline(presenting: nil as String?, observable: true, last: "A")
-        check(unnamed.presented == nil && unnamed.last == nil, "an unnamed selection cannot be compared to an old poll")
+        func hiddenBaseline(copy previousCopy: Bool?, inspected: Bool?) -> (presented: String?, previous: String?, copy: Bool?) {
+            OPDSelectionCheck.pollBaseline(presenting: "B", observable: false, previous: "A",
+                                           previousCopy: previousCopy, inspectedCopy: inspected)
+        }
+        func afterHidden(_ base: (presented: String?, previous: String?, copy: Bool?), _ selection: String?,
+                         copy: Bool?, changed: Bool = false) -> OPDSelectionCheck.PollAction {
+            OPDSelectionCheck.pollAction(selection: selection, previous: base.previous, presented: base.presented,
+                                         focusChanged: changed, previousCopy: base.copy, copy: copy)
+        }
+        let hidden = hiddenBaseline(copy: true, inspected: nil)
+        check(afterHidden(hidden, nil, copy: true) == .keep,
+              "a fast poll that cannot see a hit-element selection must not dismiss it")
+        check(afterHidden(hidden, nil, copy: false) == .dismiss,
+              "the host clearing a hit-element selection still flips Copy off")
+        check(afterHidden(hiddenBaseline(copy: false, inspected: nil), nil, copy: true) == .inspectMenu,
+              "a selection published only through Copy turning on is still inspected")
+        check(afterHidden(hidden, nil, copy: true, changed: true) == .dismiss,
+              "moving focus away from a hit-element selection dismisses it")
+        check(afterHidden(hidden, "B", copy: true) == .inspect,
+              "a late focused publication of the same selection is still inspected")
+        let inspected = hiddenBaseline(copy: false, inspected: true)
+        check(inspected.copy == true, "the inspection's Copy state replaces an older poll's")
+        check(afterHidden(inspected, nil, copy: false) == .dismiss,
+              "Copy turning off after an inspection saw it on dismisses the selection")
+        let seen = OPDSelectionCheck.pollBaseline(presenting: "B", observable: true, previous: "A",
+                                                  previousCopy: false, inspectedCopy: true)
+        check(seen.presented == "B" && seen.previous == "A" && seen.copy == false,
+              "focused selections keep the poll baseline")
+        let unnamed = OPDSelectionCheck.pollBaseline(presenting: nil as String?, observable: true, previous: "A",
+                                                     previousCopy: nil, inspectedCopy: true)
+        check(unnamed.presented == nil && unnamed.previous == nil && unnamed.copy == true,
+              "an unnamed selection cannot be compared to an old poll selection")
         let paste = OPDSelectionCheck.pollAction(selection: nil as String?, previous: nil, presented: nil,
                                                  focusChanged: false, previousCopy: nil, copy: false)
         check(paste == .keep, "an empty paste toolbar starts with no earlier selection to dismiss")

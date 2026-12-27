@@ -64,6 +64,8 @@ struct SelectionSnapshot {
     let source: String
     var identity: SelectionIdentity?
     var windowFrame: NSRect?
+    /// Copy menu state under the same rule the fast poll uses; nil when it was not read.
+    var copyEnabled: Bool?
 
     func matches(_ previous: SelectionSnapshot) -> Bool {
         pid == previous.pid && focus == previous.focus && identity == previous.identity && frontBundleID == previous.frontBundleID &&
@@ -378,7 +380,8 @@ final class SelectionInspector {
             frontBundleID: bundleID,
             source: source,
             identity: selected?.identity,
-            windowFrame: exactTopCenter == nil ? focus.window.flatMap { windowFrame($0, displays: displays) } : nil
+            windowFrame: exactTopCenter == nil ? focus.window.flatMap { windowFrame($0, displays: displays) } : nil,
+            copyEnabled: !bundleID.hasPrefix("com.apple.") && !isWebAreaApp && caps.foundCopyMenuItem ? caps.canCopy : nil
         )
     }
 
@@ -1170,10 +1173,16 @@ final class SelectionMonitor {
                     let observable = snap.identity.map {
                         sameElement($0.element, snap.focus.focused) || sameElement($0.element, snap.focus.webArea)
                     } ?? false
+                    let last = self.lastPoll
                     let baseline = OPDSelectionCheck.pollBaseline(presenting: snap.identity, observable: observable,
-                                                                  last: self.lastPoll)
+                                                                  previous: last?.selection,
+                                                                  previousCopy: last?.copyEnabled,
+                                                                  inspectedCopy: snap.copyEnabled)
                     self.presentedSincePoll = baseline.presented
-                    self.lastPoll = baseline.last
+                    if last != nil || baseline.copy != nil {
+                        self.lastPoll = SelectionPoll(focus: last?.focus ?? snap.focus, selection: baseline.previous,
+                                                      copyEnabled: baseline.copy)
+                    }
                     self.onSelectionDetected?(snap.exactTopCenterCocoa ?? anchor,
                                               snap.exactTopCenterCocoa != nil, snap)
                     return

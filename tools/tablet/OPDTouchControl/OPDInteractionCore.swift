@@ -882,12 +882,15 @@ enum OPDSelectionCheck {
     }
 
     /// The fast poll reads only the focused element and web area. A selection confirmed
-    /// through a hit or ancestor element is invisible to it, so an older poll must not
-    /// later read as the user clearing the selection that was just presented.
-    static func pollBaseline<Identity, Poll>(presenting identity: Identity?, observable: Bool,
-                                             last: Poll?) -> (presented: Identity?, last: Poll?) {
-        guard let identity, observable else { return (nil, nil) }
-        return (identity, last)
+    /// through a hit or ancestor element is invisible to it, so an older poll selection must
+    /// not later read as the user clearing the selection that was just presented. The Copy
+    /// menu state is independent of that identity and stays comparable, preferring the state
+    /// the inspection just read.
+    static func pollBaseline<Identity>(presenting identity: Identity?, observable: Bool, previous: Identity?,
+                                       previousCopy: Bool?, inspectedCopy: Bool?)
+        -> (presented: Identity?, previous: Identity?, copy: Bool?) {
+        guard let identity, observable else { return (nil, nil, inspectedCopy ?? previousCopy) }
+        return (identity, previous, previousCopy)
     }
 
     enum WindowRead: Equatable {
