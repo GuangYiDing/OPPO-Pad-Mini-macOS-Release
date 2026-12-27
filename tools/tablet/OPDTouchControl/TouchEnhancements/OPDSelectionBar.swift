@@ -154,6 +154,9 @@ final class OPDSelectionBar: ObservableObject, OPDTouchConsumer {
         handlesController.onScrollStarted = { [weak self] in
             self?.selectionMonitor.notifyScrollOrGesture()
         }
+        handlesController.onDragCancelled = { [weak self] in
+            self?.selectionMonitor.dismissSelection()
+        }
         handlesController.onDragStarted = { [weak self] in
             self?.selectionMonitor.invalidateReads()
             self?.actionBar.hideImmediately()

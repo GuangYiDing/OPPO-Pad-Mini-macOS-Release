@@ -448,7 +448,7 @@ private final class LollipopTouchCaptureView: NSView {
     var onDragBegan: (() -> Void)?
     var onDragMoved: ((NSPoint) -> Void)?
     var onDragEnded: (() -> Void)?
-    var onMultiTouchCancel: (() -> Void)?
+    var onDragCancelled: (() -> Void)?
 
     private var isDragging = false
     private var hasExceededDeadzone = false
@@ -512,6 +512,12 @@ private final class LollipopTouchCaptureView: NSView {
         hasExceededDeadzone = false
     }
 
+    private func interruptDrag() {
+        lastDirectTouchTime = ProcessInfo.processInfo.systemUptime
+        cancelDrag()
+        onDragCancelled?()
+    }
+
     private func finishDrag() {
         guard isDragging else { return }
         isDragging = false
@@ -521,9 +527,7 @@ private final class LollipopTouchCaptureView: NSView {
 
     override func touchesBegan(with event: NSEvent) {
         if event.touches(matching: .touching, in: nil).count >= 2 {
-            activeTouchID = nil
-            cancelDrag()
-            onMultiTouchCancel?()
+            interruptDrag()
             return
         }
         guard let t = event.touches(matching: .began, in: self).first else { return }
@@ -534,9 +538,7 @@ private final class LollipopTouchCaptureView: NSView {
 
     override func touchesMoved(with event: NSEvent) {
         if event.touches(matching: .touching, in: nil).count >= 2 {
-            activeTouchID = nil
-            cancelDrag()
-            onMultiTouchCancel?()
+            interruptDrag()
             return
         }
         guard let id = activeTouchID,
@@ -555,9 +557,7 @@ private final class LollipopTouchCaptureView: NSView {
     }
 
     override func touchesCancelled(with event: NSEvent) {
-        activeTouchID = nil
-        cancelDrag()
-        onMultiTouchCancel?()
+        interruptDrag()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -618,6 +618,7 @@ final class SelectionHandlesController {
     var onDragStarted: (() -> Void)?
     var onSyntheticPointerMove: (() -> Void)?
     var onDragFinished: ((NSPoint) -> Void)?
+    var onDragCancelled: (() -> Void)?
     /// Fired when scrolling begins: hide the toolbar until the next settled read.
     var onScrollStarted: (() -> Void)?
     var isVisible: Bool { leftVisualPanel.isVisible || rightVisualPanel.isVisible }
@@ -655,14 +656,13 @@ final class SelectionHandlesController {
         }
         leftTouchPanel.onScrollOrGestureInterrupt = scrollInterrupt
         rightTouchPanel.onScrollOrGestureInterrupt = scrollInterrupt
-        leftTouchView.onMultiTouchCancel = scrollInterrupt
-        rightTouchView.onMultiTouchCancel = scrollInterrupt
 
         wireHandle(touchView: leftTouchView, visualView: leftVisualView, isStart: true)
         wireHandle(touchView: rightTouchView, visualView: rightVisualView, isStart: false)
     }
 
     private func wireHandle(touchView: LollipopTouchCaptureView, visualView: LollipopVisualView, isStart: Bool) {
+        touchView.onDragCancelled = { [weak self] in self?.onDragCancelled?() }
         touchView.onDragBegan = { [weak self] in
             guard let self else { return }
             self.resetDrag()

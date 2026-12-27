@@ -61,6 +61,10 @@ struct InteractionCoreSwiftTest {
         let cn = Locale(identifier: "zh_CN")
         let cnURL = OPDSelectionCheck.searchURL(text: " C++ & 中文# ", locale: cn)
         check(cnURL?.host == "www.baidu.com" && cnURL?.path == "/s", "mainland search provider")
+        let hans = OPDSelectionCheck.searchURL(text: "资料", locale: Locale(identifier: "zh-Hans"))
+        check(hans?.host == "www.baidu.com", "simplified Chinese without an explicit region")
+        let singapore = OPDSelectionCheck.searchURL(text: "资料", locale: Locale(identifier: "zh-Hans-SG"))
+        check(singapore?.host == "www.bing.com", "explicit region takes precedence over script")
         let items = cnURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }
         check(items == [URLQueryItem(name: "wd", value: "C++ & 中文#")] && cnURL?.absoluteString.contains("%2B") == true,
               "search data stays in a single form-safe query item")

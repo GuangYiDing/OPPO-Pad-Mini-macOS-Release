@@ -391,10 +391,7 @@ final class SelectionInspector {
     private func appendParents(of elem: AXUIElement, depth: Int, into list: inout [AXUIElement]) {
         var curr = elem
         for _ in 0..<depth {
-            var parentRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(curr, kAXParentAttribute as CFString, &parentRef) == .success,
-                  let p = parentRef else { break }
-            let pe = p as! AXUIElement
+            guard let pe = element(curr, kAXParentAttribute) else { break }
             if !list.contains(where: { CFEqual($0, pe) }) { list.append(pe) }
             curr = pe
         }
@@ -462,17 +459,12 @@ final class SelectionInspector {
         let now = ProcessInfo.processInfo.systemUptime
         guard now >= retryMenuAfter else { return EditMenuItems() }
         retryMenuAfter = now + 1.5
-        let appElem = AXUIElementCreateApplication(pid)
+        let appElem = applicationElement(for: pid)
         var result = EditMenuItems()
 
-        var menuBarRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElem, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
-              let menuBar = menuBarRef else {
-            return result
-        }
-
         var topItemsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(menuBar as! AXUIElement, kAXChildrenAttribute as CFString, &topItemsRef) == .success,
+        guard let menuBar = element(appElem, kAXMenuBarAttribute),
+              AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &topItemsRef) == .success,
               let topItems = topItemsRef as? [AXUIElement] else {
             return result
         }
@@ -935,7 +927,11 @@ final class SelectionMonitor {
     // MARK: - Direct-Touch Hardware Events (GT9966)
 
     func handleTwoFingerTouchBegan() {
-        guard isEnabled, !isDraggingHandle() else { return }
+        guard isEnabled else { return }
+        if isDraggingHandle() {
+            dismissSelection()
+            return
+        }
         notifyScrollOrGesture()
     }
 
