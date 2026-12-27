@@ -482,6 +482,14 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     BOOL     _rotationAnimation;
     BOOL     _rotationInFlight;
     BOOL     _hidConnected;
+    // Last ID-7 direct-touch Feature reports, replayed once the HID control device
+    // attaches. At boot the lock-screen toggle publishes its touch rect before
+    // 0x27c6:0x9969 enumerates; without replay the report is dropped and the
+    // toggle is visible but untouchable until some later relayout re-publishes it.
+    BOOL     _hasDirectRectPrimary;
+    uint8_t  _directRectPrimary[opd2515_kbd::kKbdInjectReportLen];
+    BOOL     _hasDirectRectSecondary;
+    uint8_t  _directRectSecondary[opd2515_kbd::kKbdInjectReportLen];
     BOOL     _hasExternalHardwareKeyboard;
     BOOL     _suppressPrefLoop;
     opd2515_touch::GestureConfig _cfg;
@@ -1145,6 +1153,8 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     if (_hidConnected) {
         [self pullFromKernelNotify:NO];
         [self pushConfigToKernelWithMode:0];
+        if (_hasDirectRectPrimary) [self sendKbdInjectPacket:_directRectPrimary];
+        if (_hasDirectRectSecondary) [self sendKbdInjectPacket:_directRectSecondary];
         [self notifyStateChanged];
     }
 }
@@ -1427,6 +1437,13 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
     opd2515_kbd::KbdDirectRect r = { x0, y0, x1, y1 };
     opd2515_kbd::encodeKbdSetDirectRect(r, flags, pkt);
+    if (flags & opd2515_kbd::kKbdRectFlagSecondary) {
+        memcpy(_directRectSecondary, pkt, sizeof(pkt));
+        _hasDirectRectSecondary = YES;
+    } else {
+        memcpy(_directRectPrimary, pkt, sizeof(pkt));
+        _hasDirectRectPrimary = YES;
+    }
     return [self sendKbdInjectPacket:pkt];
 }
 
@@ -1461,7 +1478,15 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 }
 
 - (BOOL)clearDirectTouchRect {
-    return [self setDirectTouchRectX0:0 y0:0 x1:0 y1:0 flags:0];
+    _hasDirectRectPrimary = NO;
+    _hasDirectRectSecondary = NO;
+    uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
+    opd2515_kbd::KbdDirectRect zero = { 0, 0, 0, 0 };
+    opd2515_kbd::encodeKbdSetDirectRect(zero, 0, pkt);
+    BOOL primaryOk = [self sendKbdInjectPacket:pkt];
+    opd2515_kbd::encodeKbdSetDirectRect(zero, opd2515_kbd::kKbdRectFlagSecondary, pkt);
+    BOOL secondaryOk = [self sendKbdInjectPacket:pkt];
+    return primaryOk && secondaryOk;
 }
 
 // -----------------------------------------------------------------------------
