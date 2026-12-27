@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Pure, zero-AppKit lock-screen keyboard state decisions shared by:
+//   - OPDKeyboardController (native Aqua lock-screen keyboard, toggle and direct-touch rects)
+//   - Host-side Gate C unit tests (tests/lock_screen_keyboard_swift_test.swift)
+
+import CoreGraphics
+import Foundation
+
+/// Presentation modes a keyboard may take while hosted in the native Aqua lock screen.
+/// The full-width docked keyboard is never offered there; any docked preference falls
+/// back to split so the password field stays visible.
+public enum OPDLockScreenKeyboardMode: Int, Equatable, Sendable {
+    case split = 0
+    case floating = 1
+
+    /// Maps a desktop preference to the lock-screen mode.
+    public static func resolved(desktopMode: Int) -> OPDLockScreenKeyboardMode {
+        // OPDKeyboardPresentationMode raw values: docked = 0, floating = 1, split = 2.
+        desktopMode == 1 ? .floating : .split
+    }
+}
+
+/// Pair of direct-touch rects published to the kernel. The kernel accepts exactly two:
+/// `primary` and `secondary` (zero-sized secondary clears it).
+public struct OPDDirectTouchRects: Equatable, Sendable {
+    public let primary: CGRect
+    public let secondary: CGRect
+
+    public init(primary: CGRect, secondary: CGRect) {
+        self.primary = primary
+        self.secondary = secondary
+    }
+}
+
+/// Pure geometry for the lock-screen keyboard toggle and its direct-touch region.
+public enum OPDLockScreenKeyboardGeometry {
+    /// Side length of the square glass toggle button.
+    public static let toggleSide: CGFloat = 48
+    /// Distance between the toggle and the screen edge / keyboard top.
+    public static let toggleMargin: CGFloat = 8
+
+    /// Frame of the toggle button: bottom-left of the screen, stacked just above the
+    /// split keyboard band so it never overlaps a wing or the central password channel.
+    public static func toggleRect(in screenFrame: CGRect) -> CGRect {
+        let splitHeight = min(344, screenFrame.height * 0.40).rounded()
+        let x = (screenFrame.minX + toggleMargin).rounded()
+        let y = (min(screenFrame.maxY - toggleSide - toggleMargin,
+                     screenFrame.minY + 4 + splitHeight + toggleMargin)).rounded()
+        return CGRect(x: x, y: y, width: toggleSide, height: toggleSide)
+    }
+
+    /// Builds the two direct-touch rects published to the kernel while the keyboard is
+    /// visible in the lock screen. The toggle stays tappable in both layouts and the
+    /// central channel between split wings is never covered:
+    /// - split: the toggle is unioned into the left wing (same left side of the channel).
+    /// - floating: primary is the floating keyboard, secondary is the toggle.
+    public static func directTouchRects(
+        keyboardFrame: CGRect,
+        mode: OPDLockScreenKeyboardMode,
+        wings: (left: CGRect, right: CGRect)?,
+        toggleFrame: CGRect?
+    ) -> OPDDirectTouchRects {
+        let toggle: CGRect? = (toggleFrame.map { $0.isEmpty } ?? true) ? nil : toggleFrame
+        if mode == .split, let wings {
+            var left = wings.left
+            if let t = toggle { left = left.union(t) }
+            return OPDDirectTouchRects(primary: left, secondary: wings.right)
+        }
+        return OPDDirectTouchRects(primary: keyboardFrame, secondary: toggle ?? .zero)
+    }
+
+    /// Direct-touch rects while the keyboard is hidden: only the toggle button.
+    public static func hiddenDirectTouchRects(toggleFrame: CGRect?) -> OPDDirectTouchRects {
+        let toggle: CGRect? = (toggleFrame.map { $0.isEmpty } ?? true) ? nil : toggleFrame
+        return OPDDirectTouchRects(primary: toggle ?? .zero, secondary: .zero)
+    }
+}
+
+/// Pure decision for what a lock-screen notification does when the lock screen is
+/// already active. A repeated notification must never collapse a keyboard the user
+/// already expanded.
+public enum OPDLockScreenNotificationAction: Equatable, Sendable {
+    case enter
+    case alreadyActive
+    case leave
+
+    public static func onLocked(alreadyActive: Bool) -> OPDLockScreenNotificationAction {
+        alreadyActive ? .alreadyActive : .enter
+    }
+
+    public static func onUnlocked(alreadyActive: Bool) -> OPDLockScreenNotificationAction {
+        alreadyActive ? .leave : .alreadyActive
+    }
+}
+
+/// Pure guard deciding whether the keyboard view may publish/show state after the
+/// lock-screen window failed to attach. Showing a keyboard that is not on screen
+/// would publish touch rects the user cannot see.
+public enum OPDLockScreenAttachOutcome: Equatable, Sendable {
+    case attached
+    case failed
+}
+
+public enum OPDLockScreenVisibilityPolicy {
+    /// Commits visible state only when the keyboard is actually attached in the lock space.
+    public static func shouldCommitVisible(lockActive: Bool, attach: OPDLockScreenAttachOutcome) -> Bool {
+        if !lockActive { return true }
+        return attach == .attached
+    }
+}
