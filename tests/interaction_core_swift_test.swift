@@ -58,6 +58,20 @@ struct InteractionCoreSwiftTest {
     }
 
     private static func testSelectionPolicy() {
+        var comparison = OPDDeferredComparison()
+        comparison.request()
+        check(!comparison.takeIfIdle(inspecting: true, scheduled: false, comparing: false),
+              "550 ms deadline arrives during the second inspection")
+        check(comparison.takeIfIdle(inspecting: false, scheduled: false, comparing: false),
+              "600 ms empty result releases the delayed comparison")
+        check(!comparison.takeIfIdle(inspecting: false, scheduled: false, comparing: false),
+              "completion callbacks cannot replay a consumed comparison")
+        comparison.request()
+        check(!comparison.takeIfIdle(inspecting: false, scheduled: true, comparing: false), "wait for a retry")
+        check(!comparison.takeIfIdle(inspecting: false, scheduled: false, comparing: true), "wait for the baseline")
+        comparison.cancel()
+        check(!comparison.takeIfIdle(inspecting: false, scheduled: false, comparing: false),
+              "switching focus or stopping cancels a due comparison")
         var observed = OPDSelectionCheck.observedWindow(12) { _ in false }
         check(observed == nil, "a failed destruction observer must not be cached")
         if observed != 12 { observed = OPDSelectionCheck.observedWindow(12) { _ in true } }

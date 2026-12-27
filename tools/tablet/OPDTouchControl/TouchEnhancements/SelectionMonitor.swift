@@ -543,6 +543,7 @@ final class SelectionMonitor {
     private var observedWebArea: AXUIElement?
     private var observedWindow: AXUIElement?
     private var deferredRead: DispatchWorkItem?
+    private var deferredComparison = OPDDeferredComparison()
     private var lastPoll: SelectionPoll?
     private var presentedSincePoll: SelectionIdentity?
     private var baseline = OPDSelectionBaseline()
@@ -619,6 +620,7 @@ final class SelectionMonitor {
 
     func invalidateReads() {
         readGeneration += 1
+        deferredComparison.cancel()
         deferredRead?.cancel()
         deferredRead = nil
         pendingInspection?.cancel()
@@ -683,6 +685,7 @@ final class SelectionMonitor {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingCheckWork = nil
+            defer { self.runDueComparison() }
             self.checkAfterLift = self.isPointerActivelyDown
             guard !self.checkAfterLift else { return }
             self.evaluateSelection(trigger: trigger, fallbackCocoaPt: point,
@@ -890,12 +893,14 @@ final class SelectionMonitor {
         guard isEnabled, let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier == observedPid, let bundleID = front.bundleIdentifier,
               bundleID != "com.apple.Safari", bundleID != "com.apple.finder" else { return }
+        deferredComparison.cancel()
         deferredRead?.cancel()
         let pid = observedPid
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isEnabled, self.observedPid == pid else { return }
             self.deferredRead = nil
-            self.compareSelection(expectedPid: pid, bundleID: bundleID)
+            self.deferredComparison.request()
+            self.runDueComparison()
         }
         deferredRead = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: work)
@@ -903,9 +908,18 @@ final class SelectionMonitor {
 
     private func clearComparison() {
         presentedSincePoll = nil
+        deferredComparison.cancel()
         deferredRead?.cancel()
         deferredRead = nil
         lastPoll = nil
+    }
+
+    private func runDueComparison() {
+        guard deferredComparison.takeIfIdle(inspecting: pendingInspection != nil,
+                                            scheduled: pendingCheckWork != nil, comparing: pollInFlight),
+              isEnabled, let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier == observedPid, let bundleID = front.bundleIdentifier else { return }
+        compareSelection(expectedPid: observedPid, bundleID: bundleID)
     }
 
     private var canReadSelection: Bool {
@@ -926,6 +940,7 @@ final class SelectionMonitor {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.pollInFlight = false
+                defer { self.runDueComparison() }
                 let valid = generation == self.readGeneration && self.isEnabled && !IsSecureEventInputEnabled()
                     && (baselineOnly || self.canReadSelection) && self.observedPid == expectedPid
                     && NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPid
@@ -1118,6 +1133,7 @@ final class SelectionMonitor {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.readGeneration == generation else { return }
                 self.pendingInspection = nil
+                defer { self.runDueComparison() }
                 guard self.canReadSelection, self.observedPid == pid,
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
                 self.updateObservedWebArea(snap.focus.webArea)

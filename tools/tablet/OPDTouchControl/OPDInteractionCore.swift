@@ -962,6 +962,20 @@ enum OPDSelectionCheck {
     }
 }
 
+/// A single comparison can become due while the AX queue is still reading.
+struct OPDDeferredComparison {
+    private var due = false
+
+    mutating func request() { due = true }
+    mutating func cancel() { due = false }
+
+    mutating func takeIfIdle(inspecting: Bool, scheduled: Bool, comparing: Bool) -> Bool {
+        guard due, !inspecting, !scheduled, !comparing else { return false }
+        due = false
+        return true
+    }
+}
+
 /// A cancelled read cannot consume the first poll after switching from a mouse.
 struct OPDSelectionBaseline {
     enum Decision { case ignore, record, compare, dismiss }
