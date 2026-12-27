@@ -10,6 +10,7 @@
 #import <IOKit/IOMessage.h>
 #import <IOKit/hid/IOHIDManager.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <objc/message.h>
 
 #include <dlfcn.h>
 #include <math.h>
@@ -52,6 +53,77 @@ BOOL OPDIdleLockIsCurrent(NSDictionary *intent) {
            readIdle(idle) && idle >= kIntentMs / 1000 && // also catch fresh USB HID input
            uptimeMs() - issued < kIntentMs;
 }
+
+@interface OPDLockScreenSpaceController ()
+@property (nonatomic, strong) id space;
+@end
+
+@implementation OPDLockScreenSpaceController
+
+- (nullable instancetype)initWithUUID:(NSString *)uuid {
+    self = [super init];
+    if (!self) return nil;
+
+    void *framework = dlopen(
+        "/System/Library/PrivateFrameworks/AccessibilitySupport.framework/Versions/A/Frameworks/AccessibilityVisuals.framework/AccessibilityVisuals",
+        RTLD_LAZY);
+    if (!framework) return nil;
+
+    Class mutableSpaceClass = NSClassFromString(@"AXVMutableWindowSpace");
+    SEL spaceWithUUID = sel_registerName("spaceWithUUID:");
+    id space = mutableSpaceClass
+        ? ((id (*)(id, SEL, id))objc_msgSend)(mutableSpaceClass, spaceWithUUID, uuid)
+        : nil;
+    if (!space) return nil;
+    self.space = space;
+
+    SEL setLevel = sel_registerName("setLevel:");
+    SEL setAutoRise = sel_registerName("setAutomaticallyRiseToVoiceOverLevelInLockScreen:");
+    SEL show = sel_registerName("show");
+    ((void (*)(id, SEL, unsigned long long))objc_msgSend)(space, setLevel, 6ULL);
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(space, setAutoRise, YES);
+    ((void (*)(id, SEL))objc_msgSend)(space, show);
+    return self;
+}
+
+- (nullable NSWindow *)makeWindowWithContentRect:(NSRect)rect {
+    Class windowClass = NSClassFromString(@"AXVWindow");
+    if (!windowClass || ![windowClass isSubclassOfClass:[NSWindow class]]) return nil;
+    NSWindow *window = (NSWindow *)[[windowClass alloc]
+        initWithContentRect:rect
+                  styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    window.canBecomeVisibleWithoutLogin = YES;
+    window.hidesOnDeactivate = NO;
+    return window;
+}
+
+- (BOOL)opdAttachPanel:(NSWindow *)window {
+    if (!self.space || !window) return NO;
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(self.space, sel_registerName("addWindow:"), window);
+        ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("show"));
+        return YES;
+    } @catch (NSException *exception) {
+        NSLog(@"[kbd-lock-space] addWindow failed: %s",
+              exception.reason.UTF8String ?: "unknown");
+        return NO;
+    }
+}
+
+- (void)opdDetachPanel:(NSWindow *)window {
+    if (!self.space || !window) return;
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(self.space, sel_registerName("removeWindow:"), window);
+        ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("hide"));
+    } @catch (NSException *exception) {
+        NSLog(@"[kbd-lock-space] removeWindow failed: %s",
+              exception.reason.UTF8String ?: "unknown");
+    }
+}
+
+@end
 
 extern "C" void opd_reload_control_center(void);
 

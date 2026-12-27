@@ -1185,7 +1185,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     var onManualDismiss: (() -> Void)?
     var onVisibilityChanged: ((Bool) -> Void)?
 
-    private let panel: OPDNonActivatingPanel
+    private let normalPanel: OPDNonActivatingPanel
+    private var panel: NSWindow
+    private let lockSpace: OPDLockScreenSpaceController?
+    private var nativeLockWindow: NSWindow?
+    private var nativeLockSpaceActive = false
     private let containerView: NSView
     private let backdropView: OPDKeyboardBackdropView
     private let topBarView: OPDTopBarView
@@ -1270,20 +1274,23 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
         let baseLevel = Self.keyboardBaseLevel
         let initRect = NSRect(x: 0, y: 0, width: 656, height: 300)
-        panel = OPDNonActivatingPanel(
+        let normalPanel = OPDNonActivatingPanel(
             contentRect: initRect,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.isFloatingPanel = true
-        panel.hidesOnDeactivate = false
-        panel.canBecomeVisibleWithoutLogin = true
-        panel.level = baseLevel
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        self.normalPanel = normalPanel
+        self.panel = normalPanel
+        self.lockSpace = OPDLockScreenSpaceController(uuid: "org.unixnu.opd.native-lock-keyboard")
+        normalPanel.isOpaque = false
+        normalPanel.backgroundColor = .clear
+        normalPanel.hasShadow = false
+        normalPanel.isFloatingPanel = true
+        normalPanel.hidesOnDeactivate = false
+        normalPanel.canBecomeVisibleWithoutLogin = true
+        normalPanel.level = baseLevel
+        normalPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
         backdropView = OPDKeyboardBackdropView(frame: initRect)
 
@@ -1698,11 +1705,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "extsilence:off": silenceOnExternalKeyboard = false
         case "debug:touch:on":
             keyView.debugTouchLogging = true
-            panel.debugEventLogging = true
             focusMonitor?.debugLogging = true
         case "debug:touch:off":
             keyView.debugTouchLogging = false
-            panel.debugEventLogging = false
             focusMonitor?.debugLogging = false
         case "ime:ping":
             imeIPC?.send(.imePing)
@@ -1833,6 +1838,71 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     func toggle() {
         if isVisible { hide(animated: true, manual: true) }
         else         { show(animated: true) }
+    }
+
+    /// Moves the already-rendered OPD keyboard view into the private window space
+    /// that macOS exposes above the native Aqua LockScreen. Password verification
+    /// continues to receive the same HID reports from the existing key handlers.
+    func enterNativeLockScreen() {
+        guard !nativeLockSpaceActive else {
+            panel.orderFrontRegardless()
+            return
+        }
+        if !isVisible {
+            show(animated: false)
+        }
+        guard let lockSpace,
+              let lockWindow = lockSpace.makeWindow(withContentRect: panel.frame),
+              let content = panel.contentView else {
+            opdKbdPerfLog("[kbd-lock-space] unavailable, keeping the Aqua panel path")
+            return
+        }
+
+        let sourceFrame = panel.frame
+        panel.contentView = nil
+        lockWindow.contentView = content
+        lockWindow.setFrame(sourceFrame, display: false)
+        lockWindow.isOpaque = false
+        lockWindow.backgroundColor = .clear
+        lockWindow.hasShadow = false
+        lockWindow.level = Self.keyboardBaseLevel
+        lockWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        lockWindow.ignoresMouseEvents = false
+        lockWindow.alphaValue = 1.0
+
+        guard lockSpace.opdAttachPanel(lockWindow) else {
+            lockWindow.contentView = nil
+            panel.contentView = content
+            opdKbdPerfLog("[kbd-lock-space] addWindow failed")
+            return
+        }
+
+        nativeLockWindow = lockWindow
+        panel = lockWindow
+        nativeLockSpaceActive = true
+        isVisible = true
+        panel.orderFrontRegardless()
+        syncDirectTouchRectToKernel(panelFrame: sourceFrame, force: true)
+        opdKbdPerfLog(String(format: "[kbd-lock-space] attached frame=(%.0f,%.0f,%.0f,%.0f)",
+                             sourceFrame.minX, sourceFrame.minY, sourceFrame.width, sourceFrame.height))
+    }
+
+    func leaveNativeLockScreen() {
+        guard nativeLockSpaceActive, let lockWindow = nativeLockWindow else { return }
+        lockSpace?.opdDetachPanel(lockWindow)
+        let content = lockWindow.contentView
+        lockWindow.contentView = nil
+        lockWindow.orderOut(nil)
+        if let content {
+            normalPanel.contentView = content
+        }
+        panel = normalPanel
+        nativeLockWindow = nil
+        nativeLockSpaceActive = false
+        if isVisible {
+            hide(animated: false, manual: false)
+        }
+        opdKbdPerfLog("[kbd-lock-space] detached after Aqua unlock")
     }
 
     func show(animated: Bool = true, perfContext: OPDFocusPerfContext? = nil) {
