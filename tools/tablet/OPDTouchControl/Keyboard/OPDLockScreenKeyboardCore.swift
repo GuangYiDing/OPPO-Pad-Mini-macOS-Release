@@ -74,6 +74,38 @@ public enum OPDLockScreenKeyboardGeometry {
         let toggle: CGRect? = (toggleFrame.map { $0.isEmpty } ?? true) ? nil : toggleFrame
         return OPDDirectTouchRects(primary: toggle ?? .zero, secondary: .zero)
     }
+
+    /// Folds a lock-screen popover frame into the published direct-touch rects. The
+    /// popover sits above the keyboard with a 4 pt gap, so it intersects neither
+    /// wing; the kernel only accepts two rects and the central password channel
+    /// between split wings must never be covered. Rules:
+    /// - intersects a wing: union into that wing (unchanged behaviour);
+    /// - touches neither wing: join whichever wing is nearer (by horizontal centre),
+    ///   so the union stays on one side of the channel;
+    /// - no secondary wing (floating keyboard): join the primary rect.
+    public static func mergingPopover(
+        into rects: OPDDirectTouchRects,
+        popoverFrame: CGRect
+    ) -> OPDDirectTouchRects {
+        var primary = rects.primary
+        var secondary = rects.secondary
+        let pf = popoverFrame
+        if primary.intersects(pf) {
+            primary = primary.union(pf)
+        } else if secondary.intersects(pf) {
+            secondary = secondary.union(pf)
+        } else if secondary.isEmpty {
+            primary = primary.union(pf)
+        } else {
+            let primaryIsNearer = abs(pf.midX - primary.midX) < abs(pf.midX - secondary.midX)
+            if primaryIsNearer {
+                primary = primary.union(pf)
+            } else {
+                secondary = secondary.union(pf)
+            }
+        }
+        return OPDDirectTouchRects(primary: primary, secondary: secondary)
+    }
 }
 
 /// Pure decision for what a lock-screen notification does when the lock screen is
@@ -92,6 +124,7 @@ public enum OPDLockScreenNotificationAction: Equatable, Sendable {
         alreadyActive ? .leave : .alreadyActive
     }
 }
+
 
 /// Pure guard deciding whether the keyboard view may publish/show state after the
 /// lock-screen window failed to attach. Showing a keyboard that is not on screen

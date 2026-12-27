@@ -8,6 +8,8 @@
 //   5. Hidden state publishes only the toggle
 //   6. Repeated lock notification never collapses an expanded keyboard
 //   7. Failed lock-space attach never publishes visible state
+//   8. A popover that touches neither split wing joins the nearer wing, so the
+//      central password channel is never covered
 
 import CoreGraphics
 import Foundation
@@ -44,12 +46,13 @@ struct LockScreenKeyboardSwiftTest {
         testAttachVisibilityPolicy()
         testHostReconcile()
         testLoginWindowAutoPopupPolicy()
+        testPopoverMerge()
 
         if failures > 0 {
             fputs("FAILED: lock_screen_keyboard_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: lock_screen_keyboard_swift_test (9/9 suites: mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility + loginwindow-auto-popup)")
+        print("PASS: lock_screen_keyboard_swift_test (10/10 suites: mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility + loginwindow-auto-popup + popover-merge)")
     }
 
     private static func testModeMapping() {
@@ -165,5 +168,45 @@ struct LockScreenKeyboardSwiftTest {
               "root session overrides must not be written to the user's defaults domain")
         check(OPDLockScreenAutoPopupPolicy.shouldPersist(isLoginWindowSession: false),
               "logged-in session persists its preferences normally")
+    }
+    private static func testPopoverMerge() {
+        // Review finding 3: the popover sits 4 pt above the keyboard and touches neither
+        // wing. Before the fix it was always folded into the left wing, so the left
+        // union crossed the 260 pt channel and swallowed taps meant for the right wing.
+        let left = CGRect(x: 0, y: 4, width: 374, height: 269)
+        let right = CGRect(x: 634, y: 4, width: 374, height: 269)
+        let rects = OPDDirectTouchRects(primary: left, secondary: right)
+        // Same numbers as the split suite above; neither wing covers the screen centre.
+        let center = CGPoint(x: 504, y: 140)
+        check(!rects.primary.contains(center) && !rects.secondary.contains(center),
+              "precondition: wings leave the central password channel clear")
+
+        // A popover over the right wing (midX 640): the nearer wing is the right one.
+        let overRight = CGRect(x: 560, y: 281, width: 200, height: 44)
+        let rightJoined = OPDLockScreenKeyboardGeometry.mergingPopover(into: rects, popoverFrame: overRight)
+        checkRect(rightJoined.primary, left, "left wing must stay untouched when the popover is nearer the right wing")
+        checkRect(rightJoined.secondary, right.union(overRight), "popover over the right wing joins the right wing")
+        check(!rightJoined.primary.contains(center),
+              "a right-side popover must not make the left rect cross the central channel")
+
+        // A popover over the left wing (midX 184): the nearer wing is the left one.
+        let overLeft = CGRect(x: 84, y: 281, width: 200, height: 44)
+        let leftJoined = OPDLockScreenKeyboardGeometry.mergingPopover(into: rects, popoverFrame: overLeft)
+        checkRect(leftJoined.primary, left.union(overLeft), "popover over the left wing joins the left wing")
+        checkRect(leftJoined.secondary, right, "right wing must stay untouched when the popover is nearer the left wing")
+        check(!leftJoined.secondary.contains(center),
+              "a left-side popover must not make the right rect cross the central channel")
+
+        // No secondary rect (floating keyboard or hidden keyboard): fold into primary.
+        let floating = OPDDirectTouchRects(primary: CGRect(x: 666, y: 40, width: 334, height: 334), secondary: .zero)
+        let pf = CGRect(x: 700, y: 378, width: 200, height: 44)
+        let only = OPDLockScreenKeyboardGeometry.mergingPopover(into: floating, popoverFrame: pf)
+        checkRect(only.primary, floating.primary.union(pf), "without a secondary rect the popover joins the primary rect")
+        check(only.secondary.isEmpty, "without a secondary rect the popover must not create one")
+
+        // A popover that intersects a wing still joins that wing directly.
+        let touching = CGRect(x: 300, y: 260, width: 80, height: 40)
+        let touchJoined = OPDLockScreenKeyboardGeometry.mergingPopover(into: rects, popoverFrame: touching)
+        checkRect(touchJoined.primary, left.union(touching), "a popover intersecting the left wing joins it")
     }
 }

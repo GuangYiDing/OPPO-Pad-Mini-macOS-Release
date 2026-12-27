@@ -2550,15 +2550,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             } else {
                 rects = OPDLockScreenKeyboardGeometry.hiddenDirectTouchRects(toggleFrame: lockToggleWindow?.frame)
             }
-            var primary = rects.primary
-            var secondary = rects.secondary
-            if let pf = lockPopoverFrame {
-                if primary.intersects(pf) { primary = primary.union(pf) }
-                else if secondary.intersects(pf) { secondary = secondary.union(pf) }
-                else { primary = primary.union(pf) }
-            }
-            _ = bridge?.syncLogicalPanelFrame(primary, inScreenFrame: sf, rotationDeg: rot)
-            _ = bridge?.syncSecondaryLogicalPanelFrame(secondary, inScreenFrame: sf, rotationDeg: rot)
+            let merged = lockPopoverFrame.map {
+                OPDLockScreenKeyboardGeometry.mergingPopover(into: rects, popoverFrame: $0)
+            } ?? rects
+            _ = bridge?.syncLogicalPanelFrame(merged.primary, inScreenFrame: sf, rotationDeg: rot)
+            _ = bridge?.syncSecondaryLogicalPanelFrame(merged.secondary, inScreenFrame: sf, rotationDeg: rot)
             return
         }
         if isVisible && presentationMode == .split {
