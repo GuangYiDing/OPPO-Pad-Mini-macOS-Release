@@ -7,6 +7,17 @@
 import CoreGraphics
 import Foundation
 
+struct OPDTouchPoint {
+    let id: UInt8
+    let position: CGPoint
+}
+
+/// AppKit can briefly report zero screens during wake or display reconfiguration.
+func opdScreen<Screen>(at point: CGPoint, screens: [Screen], main: Screen?, frame: (Screen) -> CGRect) -> Screen? {
+    guard let first = screens.first else { return nil }
+    return screens.first { frame($0).contains(point) } ?? main ?? first
+}
+
 // MARK: - Display Rotation & Coordinate Helpers
 
 public func opdNormalizeRotationDeg(_ deg: Int) -> Int {

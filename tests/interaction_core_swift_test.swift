@@ -53,10 +53,16 @@ struct InteractionCoreSwiftTest {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (8/8 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + multi-display + secondary-sheet fit 100% GREEN)")
+        print("PASS: interaction_core_swift_test")
     }
 
     private static func testRotationAndCoords() {
+        let primary = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let left = primary.offsetBy(dx: -800, dy: 0)
+        let point = CGPoint(x: -10, y: 40)
+        check(opdScreen(at: point, screens: [], main: primary, frame: { $0 }) == nil, "display list unavailable")
+        check(opdScreen(at: point, screens: [primary, left], main: primary, frame: { $0 }) == left, "screen under finger")
+        check(opdScreen(at: point, screens: [primary], main: nil, frame: { $0 }) == primary, "main unavailable")
         check(opdNormalizeRotationDeg(0) == 0, "norm 0")
         check(opdNormalizeRotationDeg(90) == 90, "norm 90")
         check(opdNormalizeRotationDeg(180) == 180, "norm 180")
