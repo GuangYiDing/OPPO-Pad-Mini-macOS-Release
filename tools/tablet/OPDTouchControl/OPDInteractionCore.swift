@@ -802,3 +802,125 @@ public func opdExternalAlignedRotation(
     }
     return nil
 }
+
+// MARK: - Touch selection policy
+
+enum OPDPointerSource {
+    case unknown, touch, pointer
+}
+
+enum OPDSelectionMode: String, CaseIterable {
+    case off, automatic, always
+
+    func enablesSelection(source: OPDPointerSource, directTouch: Bool) -> Bool {
+        self == .always || (self == .automatic && directTouch && source == .touch)
+    }
+
+    static func isScreenDriver(vendor: Int, product: Int, name: String) -> Bool {
+        // Both the absolute pointer and the virtual trackpad identify as regular mice.
+        (vendor == 0x27c6 && [0x9966, 0x9967, 0x9968, 0x996a].contains(product))
+            || name.hasPrefix("OPD2515 GT9966")
+    }
+}
+
+enum OPDSelectionCheck {
+    static func preferredSelection<Element, Selection>(in elements: ArraySlice<Element>,
+                                                        read: (Element) -> Selection?,
+                                                        hasText: (Selection) -> Bool) -> Selection? {
+        var rangeOnly: Selection?
+        for element in elements {
+            guard let result = read(element) else { continue }
+            if hasText(result) { return result }
+            if rangeOnly == nil { rangeOnly = result }
+        }
+        return rangeOnly
+    }
+
+    enum PollAction { case keep, dismiss, inspect, inspectMenu }
+
+    static func pollAction<Identity: Equatable>(selection: Identity?, previous: Identity?,
+                                               presented: Identity?, focusChanged: Bool,
+                                               previousCopy: Bool?, copy: Bool?) -> PollAction {
+        if let selection {
+            if selection == presented { return .keep }
+            return selection != previous || presented != nil ? .inspect : .keep
+        }
+        if focusChanged { return .dismiss }
+        if previousCopy == false && copy == true { return .inspectMenu }
+        if presented != nil || previous != nil || (previousCopy == true && copy == false) { return .dismiss }
+        return .keep
+    }
+
+    enum WindowRead: Equatable {
+        case ready, retry(TimeInterval), dismiss
+    }
+
+    static func windowRead(available: Bool, retryDelay: TimeInterval?) -> WindowRead {
+        if available { return .ready }
+        if let retryDelay { return .retry(retryDelay) }
+        return .dismiss
+    }
+
+    static func validWindow<Window: Equatable>(_ window: Window?, fieldOwner: Window?) -> Window? {
+        guard let window, fieldOwner == nil || fieldOwner == window else { return nil }
+        return window
+    }
+
+    static func searchURL(text: String, locale: Locale) -> URL? {
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return nil }
+        let useBaidu = locale.region?.identifier == "CN" ||
+            (locale.region == nil && locale.language.script?.identifier == "Hans")
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = useBaidu ? "www.baidu.com" : "www.bing.com"
+        components.path = useBaidu ? "/s" : "/search"
+        components.queryItems = [URLQueryItem(name: useBaidu ? "wd" : "q", value: String(query.prefix(240)))]
+        // Both endpoints use form decoding, where an unescaped plus would become a space.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return components.url
+    }
+
+    static func confirmsEmpty(_ length: Int?) -> Bool {
+        length == 0
+    }
+
+    static func mayWrite(_ operation: Operation, secure: Bool) -> Bool {
+        !operation.isCancelled && !secure
+    }
+
+    static func acceptsAction<Focus: Equatable>(original: Focus, current: Focus, protected: Bool) -> Bool {
+        !protected && original == current
+    }
+
+    // A selection may change during the last few scroll events. Read it once
+    // the viewport has settled, even when the host sends no further notification.
+    static func delay(_ requested: TimeInterval, now: TimeInterval, suppressedUntil: TimeInterval) -> TimeInterval {
+        max(requested, suppressedUntil - now)
+    }
+
+    static func needsReadOnLift(distance: CGFloat, duration: TimeInterval, rapidTap: Bool, scrolled: Bool) -> Bool {
+        !scrolled && (distance >= 8 || rapidTap || duration >= 0.35)
+    }
+}
+
+/// A cancelled read cannot consume the first poll after switching from a mouse.
+struct OPDSelectionBaseline {
+    enum Decision { case ignore, record, compare, dismiss }
+    private(set) var pending = false
+
+    mutating func start(skipExisting: Bool) {
+        pending = skipExisting
+    }
+
+    mutating func acceptPoll(isCurrent: Bool, windowAvailable: Bool, checkScheduled: Bool) -> Decision {
+        // A transient AX failure must not replace the last focus or cancel a lift retry.
+        guard isCurrent else { return .ignore }
+        guard windowAvailable else { return checkScheduled ? .ignore : .dismiss }
+        if pending {
+            pending = false
+            return .record
+        }
+        return checkScheduled ? .ignore : .compare
+    }
+}

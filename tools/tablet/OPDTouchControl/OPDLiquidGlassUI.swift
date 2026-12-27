@@ -71,6 +71,7 @@ func opdBuiltinNSScreen(displayID: UInt32 = 0) -> NSScreen? {
 @MainActor
 final class TouchControlStore: ObservableObject {
     let bridge = OPDTouchBridge()
+    lazy var selectionBar = OPDSelectionBar()
     lazy var enhancements = OPDTouchSession(bridge: bridge)
 
     @Published var mode: UInt32 = 1
@@ -699,6 +700,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         // Only the interactive Aqua session owns overlays. Reuse the keyboard's
         // secure-input/session watcher instead of scheduling another poll.
         let enhancements = store.enhancements
+        store.selectionBar.keyboard = kbd
+        enhancements.register(store.selectionBar)
         focus.onInputProtectionChecked = { [weak enhancements] protected in
             enhancements?.updateProtection(protected)
         }

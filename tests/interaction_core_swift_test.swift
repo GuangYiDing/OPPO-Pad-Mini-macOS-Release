@@ -48,12 +48,99 @@ struct InteractionCoreSwiftTest {
         testPointMatchesFocusedInput()
         testMultiDisplayOrientationAndWindowScoping()
         testPortraitSecondaryWindowFit()
+        testSelectionPolicy()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
         print("PASS: interaction_core_swift_test")
+    }
+
+    private static func testSelectionPolicy() {
+        let cn = Locale(identifier: "zh_CN")
+        let cnURL = OPDSelectionCheck.searchURL(text: " C++ & 中文# ", locale: cn)
+        check(cnURL?.host == "www.baidu.com" && cnURL?.path == "/s", "mainland search provider")
+        let items = cnURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }
+        check(items == [URLQueryItem(name: "wd", value: "C++ & 中文#")] && cnURL?.absoluteString.contains("%2B") == true,
+              "search data stays in a single form-safe query item")
+        check(OPDSelectionCheck.searchURL(text: "  ", locale: cn) == nil, "empty selection stays local")
+        let other = OPDSelectionCheck.searchURL(text: "help", locale: Locale(identifier: "en_GB"))
+        check(other?.host == "www.bing.com" && other?.query == "q=help", "other regions")
+        let ranges = ["", "field text"]
+        let preferred = OPDSelectionCheck.preferredSelection(in: ranges[...], read: { $0 }, hasText: { !$0.isEmpty })
+        check(preferred == "field text", "poll and inspection prefer focused text over a range-only web area")
+        func afterPresentation(_ selection: String?, previous: String?, changed: Bool = false) -> OPDSelectionCheck.PollAction {
+            OPDSelectionCheck.pollAction(selection: selection, previous: previous, presented: "B",
+                                         focusChanged: changed, previousCopy: nil, copy: nil)
+        }
+        check(afterPresentation("B", previous: "A", changed: true) == .keep, "new field already presented before poll")
+        check(afterPresentation("B", previous: "A") == .keep, "copy dismissed the selection before poll")
+        check(afterPresentation(nil, previous: nil) == .dismiss, "selection presented then cleared between two empty polls")
+        check(afterPresentation("C", previous: "A") == .inspect, "new selection after presentation")
+        check(afterPresentation("A", previous: "A") == .inspect, "selection reverted after presentation")
+        let paste = OPDSelectionCheck.pollAction(selection: nil as String?, previous: nil, presented: nil,
+                                                 focusChanged: false, previousCopy: nil, copy: false)
+        check(paste == .keep, "an empty paste toolbar starts with no earlier selection to dismiss")
+        check(OPDSelectionCheck.validWindow(12, fieldOwner: 13) == nil, "reject conflicting AX field owner")
+        check(OPDSelectionCheck.validWindow(12, fieldOwner: nil) == 12, "menu-only window")
+        check(OPDSelectionCheck.windowRead(available: false, retryDelay: 0.18) == .retry(0.18), "retry after lift")
+        check(OPDSelectionCheck.windowRead(available: false, retryDelay: nil) == .dismiss, "only one retry")
+        check(OPDSelectionCheck.windowRead(available: true, retryDelay: nil) == .ready, "window recovered")
+        check(!OPDSelectionCheck.confirmsEmpty(nil), "AX timeout cannot confirm a collapsed selection")
+        check(!OPDSelectionCheck.confirmsEmpty(1), "whitespace can still be dragged")
+        check(OPDSelectionCheck.confirmsEmpty(0), "explicitly empty selection")
+        let drag = BlockOperation {}
+        check(OPDSelectionCheck.mayWrite(drag, secure: false), "active drag")
+        check(!OPDSelectionCheck.mayWrite(drag, secure: true), "secure input blocks the write")
+        drag.cancel()
+        check(!OPDSelectionCheck.mayWrite(drag, secure: false), "cancelled during marker lookup")
+        check(!OPDSelectionCheck.acceptsAction(original: "field A", current: "field B", protected: false),
+              "focus changed in the same app")
+        check(!OPDSelectionCheck.acceptsAction(original: "A", current: "A", protected: true), "protected input")
+        let menuFocus: [Int?] = [12, nil]
+        check(OPDSelectionCheck.acceptsAction(original: menuFocus, current: [12, nil], protected: false),
+              "a menu-only app can copy from the same window without a focused field")
+        check(!OPDSelectionCheck.acceptsAction(original: menuFocus, current: [13, nil], protected: false),
+              "a menu-only action cannot follow focus to another window")
+        var baseline = OPDSelectionBaseline()
+        baseline.start(skipExisting: true)
+        func poll(current: Bool = true, window: Bool = true, scheduled: Bool = false) -> OPDSelectionBaseline.Decision {
+            baseline.acceptPoll(isCurrent: current, windowAvailable: window, checkScheduled: scheduled)
+        }
+        check(poll(current: false) == .ignore && baseline.pending, "mouse down invalidated first read")
+        check(poll(window: false) == .dismiss && baseline.pending, "missing window hides stale UI without consuming the baseline")
+        check(poll(scheduled: true) == .record, "record a valid initial baseline even with a pending lift check")
+        check(poll(window: false, scheduled: true) == .ignore, "invalid poll must not cancel a pending lift retry")
+        check(poll(scheduled: true) == .ignore, "the lift retry has priority once the window recovers")
+        check(poll() == .compare, "subsequent changes can show the toolbar")
+        check(poll(window: false) == .dismiss, "closing the last window hides the selection")
+        baseline.start(skipExisting: false)
+        check(poll() == .compare, "always-on mode needs no baseline")
+        // A Safari selection 100 ms into a 500 ms scroll pause gets no second notification.
+        check(abs(OPDSelectionCheck.delay(0.34, now: 10.1, suppressedUntil: 10.5) - 0.4) < 0.001,
+              "retain a selection notification until scroll settles")
+        check(OPDSelectionCheck.delay(0.14, now: 10.6, suppressedUntil: 10.5) == 0.14,
+              "normal touch delay after scroll")
+        check(OPDSelectionCheck.needsReadOnLift(distance: 0, duration: 0.52, rapidTap: false, scrolled: false),
+              "stationary long press checks the selection")
+        check(OPDSelectionCheck.needsReadOnLift(distance: 1, duration: 0.1, rapidTap: true, scrolled: false),
+              "double tap checks the selection")
+        check(!OPDSelectionCheck.needsReadOnLift(distance: 1, duration: 0.1, rapidTap: false, scrolled: false),
+              "plain tap avoids showing a stale selection")
+        check(!OPDSelectionCheck.needsReadOnLift(distance: 65, duration: 0.6, rapidTap: true, scrolled: true),
+              "scroll never counts as a selection gesture")
+        for source in [OPDPointerSource.unknown, .touch, .pointer] {
+            check(!OPDSelectionMode.off.enablesSelection(source: source, directTouch: true), "disabled selection")
+            check(OPDSelectionMode.always.enablesSelection(source: source, directTouch: false), "forced selection")
+            check(!OPDSelectionMode.automatic.enablesSelection(source: source, directTouch: false), "pointer mode")
+            check(OPDSelectionMode.automatic.enablesSelection(source: source, directTouch: true) == (source == .touch),
+                  "only verified direct contact enables auto selection")
+        }
+        for product in [0x9967, 0x9968] {
+            check(OPDSelectionMode.isScreenDriver(vendor: 0x27c6, product: product, name: ""), "GT9966 pointer")
+            check(!OPDSelectionMode.isScreenDriver(vendor: 0x046d, product: product, name: "Mouse"), "external mouse")
+        }
     }
 
     private static func testRotationAndCoords() {
