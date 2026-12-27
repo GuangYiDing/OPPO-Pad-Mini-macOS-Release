@@ -856,9 +856,9 @@ final class SelectionMonitor {
         if let previous = observedWindow {
             AXObserverRemoveNotification(observer, previous, notification)
         }
-        observedWindow = window
-        if let window {
-            AXObserverAddNotification(observer, window, notification, Unmanaged.passUnretained(self).toOpaque())
+        observedWindow = OPDSelectionCheck.observedWindow(window) { target in
+            let status = AXObserverAddNotification(observer, target, notification, Unmanaged.passUnretained(self).toOpaque())
+            return status == .success || status == .notificationAlreadyRegistered
         }
     }
 
@@ -1138,6 +1138,7 @@ final class SelectionMonitor {
                     anchor = NSPoint(x: frame.midX, y: frame.minY + frame.height * 0.64)
                 }
                 if snap.hasSelection {
+                    self.observeSelectionWindow(snap.focus.window)
                     if trigger == "scrollSettled" {
                         guard let previous = self.lastShown, snap.exactTopCenterCocoa != nil,
                               previous.handleGeometry == nil || snap.handleGeometry != nil,
@@ -1148,7 +1149,6 @@ final class SelectionMonitor {
                     } else if let previous = self.lastShown, snap.matches(previous), self.isBarVisible() {
                         return
                     }
-                    self.observeSelectionWindow(snap.focus.window)
                     self.lastShown = snap
                     // Copy can dismiss the toolbar before the next poll sees this selection.
                     if let identity = snap.identity,
@@ -1163,17 +1163,21 @@ final class SelectionMonitor {
                 }
 
                 self.lastShown = nil
-                if allowEmptyPasteBar, snap.isEditable || snap.canPaste,
-                   NSPasteboard.general.string(forType: .string)?.isEmpty == false {
+                let canShowPaste = allowEmptyPasteBar && (snap.isEditable || snap.canPaste)
+                    && NSPasteboard.general.string(forType: .string)?.isEmpty == false
+                switch OPDSelectionCheck.emptyResult(canShowPaste: canShowPaste, retryDelay: retryDelay) {
+                case .paste:
                     self.observeSelectionWindow(snap.focus.window)
                     self.presentedSincePoll = nil
                     self.lastPoll = nil
                     self.onSelectionDetected?(anchor, false, snap)
-                } else if let retryDelay {
-                    self.scheduleCheck(trigger: trigger + "-retry", point: fallbackCocoaPt, delay: retryDelay,
+                case .retry(let delay):
+                    self.scheduleCheck(trigger: trigger + "-retry", point: fallbackCocoaPt, delay: delay,
                                        allowEmptyPasteBar: allowEmptyPasteBar)
-                } else {
-                    self.dismissSelection()
+                case .hideOnly:
+                    // Keep the pending comparison alive even when both early reads were empty.
+                    self.observeSelectionWindow(nil)
+                    self.onDismissRequested?()
                 }
             }
         }

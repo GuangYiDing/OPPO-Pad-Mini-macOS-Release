@@ -58,6 +58,16 @@ struct InteractionCoreSwiftTest {
     }
 
     private static func testSelectionPolicy() {
+        var observed = OPDSelectionCheck.observedWindow(12) { _ in false }
+        check(observed == nil, "a failed destruction observer must not be cached")
+        if observed != 12 { observed = OPDSelectionCheck.observedWindow(12) { _ in true } }
+        check(observed == 12, "retry registration for the same window")
+        check(OPDSelectionCheck.emptyResult(canShowPaste: false, retryDelay: 0.18) == .retry(0.18),
+              "first empty read schedules a retry")
+        check(OPDSelectionCheck.emptyResult(canShowPaste: false, retryDelay: nil) == .hideOnly,
+              "second empty read leaves the delayed comparison scheduled")
+        check(OPDSelectionCheck.emptyResult(canShowPaste: true, retryDelay: 0.18) == .paste,
+              "empty-field paste takes priority over a retry")
         let visible = CGRect(x: 0, y: 74, width: 1008, height: 566)
         let keyboard = CGRect(x: 0, y: 88, width: 346, height: 362)
         let bar = CGRect(x: 277, y: 372, width: 304, height: 40)

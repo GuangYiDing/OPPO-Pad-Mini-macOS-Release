@@ -824,6 +824,20 @@ enum OPDSelectionMode: String, CaseIterable {
 }
 
 enum OPDSelectionCheck {
+    static func observedWindow<Window>(_ window: Window?, register: (Window) -> Bool) -> Window? {
+        guard let window, register(window) else { return nil }
+        return window
+    }
+
+    enum EmptyResult: Equatable { case paste, retry(TimeInterval), hideOnly }
+
+    // An empty inspection may precede an Electron or PDF host's late selection.
+    static func emptyResult(canShowPaste: Bool, retryDelay: TimeInterval?) -> EmptyResult {
+        if canShowPaste { return .paste }
+        if let retryDelay { return .retry(retryDelay) }
+        return .hideOnly
+    }
+
     static func toolbarFrame(_ frame: CGRect, avoiding keyboard: CGRect?, visible: CGRect) -> CGRect {
         guard let keyboard, frame.intersects(keyboard) else { return frame }
         let gap: CGFloat = 8
