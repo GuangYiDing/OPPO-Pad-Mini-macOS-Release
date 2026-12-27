@@ -71,18 +71,28 @@ BOOL OPDIdleLockIsCurrent(NSDictionary *intent) {
 
     Class mutableSpaceClass = NSClassFromString(@"AXVMutableWindowSpace");
     SEL spaceWithUUID = sel_registerName("spaceWithUUID:");
-    id space = mutableSpaceClass
-        ? ((id (*)(id, SEL, id))objc_msgSend)(mutableSpaceClass, spaceWithUUID, uuid)
-        : nil;
+    // Verify every private selector before messaging it: a missing selector must
+    // fail cleanly instead of raising an unrecognized-selector exception.
+    if (!mutableSpaceClass || ![mutableSpaceClass respondsToSelector:spaceWithUUID]) return nil;
+    id space = ((id (*)(id, SEL, id))objc_msgSend)(mutableSpaceClass, spaceWithUUID, uuid);
     if (!space) return nil;
-    self.space = space;
 
     SEL setLevel = sel_registerName("setLevel:");
     SEL setAutoRise = sel_registerName("setAutomaticallyRiseToVoiceOverLevelInLockScreen:");
     SEL show = sel_registerName("show");
-    ((void (*)(id, SEL, unsigned long long))objc_msgSend)(space, setLevel, 6ULL);
-    ((void (*)(id, SEL, BOOL))objc_msgSend)(space, setAutoRise, YES);
-    ((void (*)(id, SEL))objc_msgSend)(space, show);
+    if (![space respondsToSelector:setLevel] ||
+        ![space respondsToSelector:setAutoRise] ||
+        ![space respondsToSelector:show]) return nil;
+    @try {
+        ((void (*)(id, SEL, unsigned long long))objc_msgSend)(space, setLevel, 6ULL);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(space, setAutoRise, YES);
+        ((void (*)(id, SEL))objc_msgSend)(space, show);
+    } @catch (NSException *exception) {
+        NSLog(@"[kbd-lock-space] space setup failed: %s",
+              exception.reason.UTF8String ?: "unknown");
+        return nil;
+    }
+    self.space = space;
     return self;
 }
 
@@ -101,11 +111,22 @@ BOOL OPDIdleLockIsCurrent(NSDictionary *intent) {
 
 - (BOOL)opdAttachPanel:(NSWindow *)window {
     if (!self.space || !window) return NO;
+    SEL addWindow = sel_registerName("addWindow:");
+    SEL show = sel_registerName("show");
+    SEL removeWindow = sel_registerName("removeWindow:");
+    if (![self.space respondsToSelector:addWindow] || ![window respondsToSelector:show]) return NO;
     @try {
-        ((void (*)(id, SEL, id))objc_msgSend)(self.space, sel_registerName("addWindow:"), window);
-        ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("show"));
+        ((void (*)(id, SEL, id))objc_msgSend)(self.space, addWindow, window);
+        ((void (*)(id, SEL))objc_msgSend)(window, show);
         return YES;
     } @catch (NSException *exception) {
+        // A throw after addWindow: leaves the window registered in the space;
+        // roll back so a later retry does not double-add.
+        @try {
+            if ([self.space respondsToSelector:removeWindow]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(self.space, removeWindow, window);
+            }
+        } @catch (NSException *ignored) {}
         NSLog(@"[kbd-lock-space] addWindow failed: %s",
               exception.reason.UTF8String ?: "unknown");
         return NO;
@@ -115,8 +136,14 @@ BOOL OPDIdleLockIsCurrent(NSDictionary *intent) {
 - (void)opdDetachPanel:(NSWindow *)window {
     if (!self.space || !window) return;
     @try {
-        ((void (*)(id, SEL, id))objc_msgSend)(self.space, sel_registerName("removeWindow:"), window);
-        ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("hide"));
+        SEL removeWindow = sel_registerName("removeWindow:");
+        if ([self.space respondsToSelector:removeWindow]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(self.space, removeWindow, window);
+        }
+        SEL hide = sel_registerName("hide");
+        if ([window respondsToSelector:hide]) {
+            ((void (*)(id, SEL))objc_msgSend)(window, hide);
+        }
     } @catch (NSException *exception) {
         NSLog(@"[kbd-lock-space] removeWindow failed: %s",
               exception.reason.UTF8String ?: "unknown");

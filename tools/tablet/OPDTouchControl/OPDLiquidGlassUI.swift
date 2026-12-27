@@ -1015,13 +1015,20 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func redirectNativeLockToOPDUnlock(source: String) {
-        panelController?.hide()
-        kbdController?.hide(animated: false, manual: false)
-        guard !sleepHold.holds(now: ProcessInfo.processInfo.systemUptime) else { return }
         if OPDUnlockDaemonClient.preferNativeAquaLockScreen {
+            // Repeated lock notifications must never collapse a keyboard the user
+            // already expanded in the native lock space.
+            let alreadyActive = kbdController?.isInNativeLockScreen ?? false
+            guard OPDLockScreenNotificationAction.onLocked(alreadyActive: alreadyActive) == .enter else { return }
+            panelController?.hide()
+            kbdController?.hide(animated: false, manual: false)
+            guard !sleepHold.holds(now: ProcessInfo.processInfo.systemUptime) else { return }
             kbdController?.enterNativeLockScreen()
             return
         }
+        panelController?.hide()
+        kbdController?.hide(animated: false, manual: false)
+        guard !sleepHold.holds(now: ProcessInfo.processInfo.systemUptime) else { return }
         OPDUnlockDaemonClient.switchToLoginWindowIfAuthDBEnabled(source: source)
     }
 
