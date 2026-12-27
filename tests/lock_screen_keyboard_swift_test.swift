@@ -43,12 +43,13 @@ struct LockScreenKeyboardSwiftTest {
         testNotificationActions()
         testAttachVisibilityPolicy()
         testHostReconcile()
+        testLoginWindowAutoPopupPolicy()
 
         if failures > 0 {
             fputs("FAILED: lock_screen_keyboard_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: lock_screen_keyboard_swift_test (8/8 suites: mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility)")
+        print("PASS: lock_screen_keyboard_swift_test (9/9 suites: mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility + loginwindow-auto-popup)")
     }
 
     private static func testModeMapping() {
@@ -148,5 +149,21 @@ struct LockScreenKeyboardSwiftTest {
               "failed lock-space attach must never publish visible state")
         check(OPDLockScreenVisibilityPolicy.shouldCommitVisible(lockActive: false, attach: .failed),
               "desktop path is unaffected by the lock-space attach result")
+    }
+
+    private static func testLoginWindowAutoPopupPolicy() {
+        // Root login-window host: no focus, SecureEventInput or double-tap auto-summon.
+        check(!OPDLockScreenAutoPopupPolicy.effective(configured: true, isLoginWindowSession: true),
+              "root login-window session must never auto-summon the keyboard")
+        check(!OPDLockScreenAutoPopupPolicy.effective(configured: false, isLoginWindowSession: true),
+              "root login-window session stays off even if configured off")
+        check(OPDLockScreenAutoPopupPolicy.effective(configured: true, isLoginWindowSession: false),
+              "logged-in session keeps the user's auto-popup preference")
+        check(!OPDLockScreenAutoPopupPolicy.effective(configured: false, isLoginWindowSession: false),
+              "logged-in session keeps an explicit opt-out")
+        check(!OPDLockScreenAutoPopupPolicy.shouldPersist(isLoginWindowSession: true),
+              "root session overrides must not be written to the user's defaults domain")
+        check(OPDLockScreenAutoPopupPolicy.shouldPersist(isLoginWindowSession: false),
+              "logged-in session persists its preferences normally")
     }
 }

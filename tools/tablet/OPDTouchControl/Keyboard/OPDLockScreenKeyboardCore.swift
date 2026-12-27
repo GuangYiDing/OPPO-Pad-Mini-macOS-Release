@@ -120,3 +120,17 @@ public enum OPDLockScreenVisibilityPolicy {
         return attach == .attached
     }
 }
+
+/// Root (login-window) sessions host the keyboard in the native lock space and must
+/// never auto-summon it: focus tracking, SecureEventInput and double-tap summoning are
+/// all gated off, so only the 48 pt lock-screen toggle can expand the keyboard.
+/// Overrides are in-memory only — the logged-in user's defaults domain must stay untouched.
+public enum OPDLockScreenAutoPopupPolicy {
+    public static func effective(configured: Bool, isLoginWindowSession: Bool) -> Bool {
+        isLoginWindowSession ? false : configured
+    }
+
+    public static func shouldPersist(isLoginWindowSession: Bool) -> Bool {
+        !isLoginWindowSession
+    }
+}

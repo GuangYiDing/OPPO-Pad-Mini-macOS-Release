@@ -700,6 +700,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 self.loginWindowKbdStarted = true
                 self.kbdController?.start()
                 self.focusMonitor?.start()
+                // The boot login window is itself a lock screen: host the keyboard in the
+                // native lock space so the 48 pt toggle capsule exists and split/floating
+                // mode mapping applies, while the keyboard stays hidden until summoned.
+                self.kbdController?.enterNativeLockScreen()
             }
             store.onToggleKeyboard = { [weak self] in
                 ensureLWKeyboardStarted()

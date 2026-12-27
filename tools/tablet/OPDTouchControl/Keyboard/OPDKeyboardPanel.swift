@@ -1083,6 +1083,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private static let prefKeyHitBias     = "KbdDynamicHitBiasEnabled"
     private static let prefKeyLongPress   = "TouchPrecisionLongPressRightClick"
 
+    /// Login-window sessions run as root (`geteuid() < 500`). They host the keyboard in the
+    /// native lock space and must never auto-summon it — only the 48 pt toggle may expand it.
+    static var isLoginWindowSession: Bool { geteuid() < 500 }
+
     @Published private(set) var isVisible: Bool = false
     @Published var presentationMode: OPDKeyboardPresentationMode = .docked {
         didSet {
@@ -1141,13 +1145,20 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
     @Published var autoPopupEnabled: Bool = true {
         didSet {
-            UserDefaults.standard.set(autoPopupEnabled, forKey: Self.prefKeyAutoPopup)
+            // Root login-window host never persists or honours auto-summon; the value is
+            // forced off in loadPreferences()/handleRemoteCommand() instead of here
+            // (self-assignment inside didSet would recurse on @Published).
+            if OPDLockScreenAutoPopupPolicy.shouldPersist(isLoginWindowSession: Self.isLoginWindowSession) {
+                UserDefaults.standard.set(autoPopupEnabled, forKey: Self.prefKeyAutoPopup)
+            }
             onAutoPopupSettingChanged?(autoPopupEnabled)
         }
     }
     @Published var doubleTapToShowEnabled: Bool = true {
         didSet {
-            UserDefaults.standard.set(doubleTapToShowEnabled, forKey: Self.prefKeyDoubleTap)
+            if OPDLockScreenAutoPopupPolicy.shouldPersist(isLoginWindowSession: Self.isLoginWindowSession) {
+                UserDefaults.standard.set(doubleTapToShowEnabled, forKey: Self.prefKeyDoubleTap)
+            }
         }
     }
     @Published var silenceOnExternalKeyboard: Bool = true {
@@ -1613,17 +1624,24 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.syncAllLayersNow()
         keyView.warmUpAudioAndSymbols()
         guard !isVisible else { return }
-        panel.ignoresMouseEvents = true
-        panel.alphaValue = 0.0
-        panel.orderFrontRegardless()
-        panel.displayIfNeeded()
+        // Capture the desktop panel: enterNativeLockScreen() may swap `panel` to the lock-space
+        // window within the 80 ms prewarm window, and the delayed cleanup must never order out
+        // or un-gate the lock window.
+        let warmPanel = panel
+        warmPanel.ignoresMouseEvents = true
+        warmPanel.alphaValue = 0.0
+        warmPanel.orderFrontRegardless()
+        warmPanel.displayIfNeeded()
         let warmMs = (CACurrentMediaTime() - t0) * 1000.0
         opdKbdPerfLog(String(format: "[kbd-perf] prewarm frame=(%.0f,%.0f,%.0f,%.0f) ms=%.1f",
                              target.origin.x, target.origin.y, target.width, target.height, warmMs))
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            guard let self, !self.isVisible else { return }
-            self.panel.orderOut(nil)
-            self.panel.ignoresMouseEvents = false
+            guard let self else { return }
+            // Only the desktop panel can be mid-show; once `panel` was swapped to the
+            // lock-space window, the captured prewarm window is always safe to order out.
+            if self.panel === warmPanel && self.isVisible { return }
+            warmPanel.orderOut(nil)
+            warmPanel.ignoresMouseEvents = false
         }
     }
 
@@ -1666,11 +1684,18 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if ud.object(forKey: Self.prefKeyCapsule) != nil {
             showEdgeCapsule = ud.bool(forKey: Self.prefKeyCapsule)
         }
-        if ud.object(forKey: Self.prefKeyAutoPopup) != nil {
-            autoPopupEnabled = ud.bool(forKey: Self.prefKeyAutoPopup)
-        }
-        if ud.object(forKey: Self.prefKeyDoubleTap) != nil {
-            doubleTapToShowEnabled = ud.bool(forKey: Self.prefKeyDoubleTap)
+        if Self.isLoginWindowSession {
+            // Root login-window host: no auto-summon path at all. In-memory only, so the
+            // logged-in user's defaults domain is never written from this process.
+            autoPopupEnabled = false
+            doubleTapToShowEnabled = false
+        } else {
+            if ud.object(forKey: Self.prefKeyAutoPopup) != nil {
+                autoPopupEnabled = ud.bool(forKey: Self.prefKeyAutoPopup)
+            }
+            if ud.object(forKey: Self.prefKeyDoubleTap) != nil {
+                doubleTapToShowEnabled = ud.bool(forKey: Self.prefKeyDoubleTap)
+            }
         }
         if ud.object(forKey: Self.prefKeyExtSilence) != nil {
             silenceOnExternalKeyboard = ud.bool(forKey: Self.prefKeyExtSilence)
@@ -1742,9 +1767,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             dismissPopover()
         case "capsule:on":  showEdgeCapsule = true
         case "capsule:off": showEdgeCapsule = false
-        case "autopopup:on":  autoPopupEnabled = true
+        case "autopopup:on":
+            autoPopupEnabled = OPDLockScreenAutoPopupPolicy.effective(configured: true, isLoginWindowSession: Self.isLoginWindowSession)
         case "autopopup:off": autoPopupEnabled = false
-        case "doubletap:on":  doubleTapToShowEnabled = true
+        case "doubletap:on":
+            doubleTapToShowEnabled = OPDLockScreenAutoPopupPolicy.effective(configured: true, isLoginWindowSession: Self.isLoginWindowSession)
         case "doubletap:off": doubleTapToShowEnabled = false
         case "extsilence:on":  silenceOnExternalKeyboard = true
         case "extsilence:off": silenceOnExternalKeyboard = false
