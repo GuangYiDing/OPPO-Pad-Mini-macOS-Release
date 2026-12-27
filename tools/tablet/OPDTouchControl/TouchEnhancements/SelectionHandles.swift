@@ -522,7 +522,7 @@ private final class LollipopTouchCaptureView: NSView {
     override func touchesBegan(with event: NSEvent) {
         if event.touches(matching: .touching, in: nil).count >= 2 {
             activeTouchID = nil
-            finishDrag()
+            cancelDrag()
             onMultiTouchCancel?()
             return
         }
@@ -535,7 +535,7 @@ private final class LollipopTouchCaptureView: NSView {
     override func touchesMoved(with event: NSEvent) {
         if event.touches(matching: .touching, in: nil).count >= 2 {
             activeTouchID = nil
-            finishDrag()
+            cancelDrag()
             onMultiTouchCancel?()
             return
         }
@@ -556,7 +556,8 @@ private final class LollipopTouchCaptureView: NSView {
 
     override func touchesCancelled(with event: NSEvent) {
         activeTouchID = nil
-        finishDrag()
+        cancelDrag()
+        onMultiTouchCancel?()
     }
 
     override func mouseDown(with event: NSEvent) {

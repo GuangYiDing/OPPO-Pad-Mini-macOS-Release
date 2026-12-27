@@ -85,12 +85,18 @@ final class SelectionInspector {
     private var retryMenuAfter: TimeInterval = 0
     private var discoveryAttempts = 0
 
+    private func applicationElement(for pid: pid_t) -> AXUIElement {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.20)
+        return app
+    }
+
     func attach(pid: pid_t, bundleID: String) {
         cachedMenuItemsByPid.removeAll()
         retryMenuAfter = 0
         discoveryAttempts = 0
         guard !bundleID.hasPrefix("com.apple.") else { return }
-        let app = AXUIElementCreateApplication(pid)
+        let app = applicationElement(for: pid)
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
 
@@ -126,7 +132,9 @@ final class SelectionInspector {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(parent, attribute as CFString, &ref) == .success,
               let value = ref, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return (value as! AXUIElement)
+        let element = value as! AXUIElement
+        AXUIElementSetMessagingTimeout(element, 0.20)
+        return element
     }
 
     private func role(of element: AXUIElement) -> String? {
@@ -250,7 +258,7 @@ final class SelectionInspector {
     }
 
     func poll(pid: pid_t, bundleID: String) -> SelectionPoll {
-        let focus = currentFocus(app: AXUIElementCreateApplication(pid), bundleID: bundleID, poll: true)
+        let focus = currentFocus(app: applicationElement(for: pid), bundleID: bundleID, poll: true)
         guard !protectedInput(focus.focused) else {
             return SelectionPoll(focus: focus, selection: nil, copyEnabled: nil)
         }
@@ -267,7 +275,7 @@ final class SelectionInspector {
     }
 
     func isCurrent(_ snapshot: SelectionSnapshot) -> Bool {
-        let app = AXUIElementCreateApplication(snapshot.pid)
+        let app = applicationElement(for: snapshot.pid)
         let focus = currentFocus(app: app, bundleID: snapshot.frontBundleID, poll: false)
         guard focus.window != nil,
               OPDSelectionCheck.acceptsAction(original: snapshot.focus, current: focus, protected: protectedInput(focus.focused)) else { return false }
@@ -283,12 +291,14 @@ final class SelectionInspector {
 
     func inspect(pid: pid_t, bundleID: String, atQuartzPoint point: CGPoint, allowMenuFallback: Bool,
                  displays: DisplayGeometry) -> SelectionSnapshot {
-        let app = AXUIElementCreateApplication(pid)
+        let app = applicationElement(for: pid)
         let focus = currentFocus(app: app, bundleID: bundleID, poll: false)
-        guard focus.window != nil, !protectedInput(focus.focused) else {
+        let isProtected = protectedInput(focus.focused)
+        guard focus.window != nil, !isProtected else {
             return SelectionSnapshot(pid: pid, focus: focus, hasSelection: false, selectedText: "", exactTopCenterCocoa: nil,
                                      handleGeometry: nil, canCut: false, canPaste: false,
-                                     isEditable: false, frontBundleID: bundleID, source: "protected")
+                                     isEditable: false, frontBundleID: bundleID,
+                                     source: isProtected ? "protected" : "unavailable")
         }
         var candidates: [AXUIElement] = []
         if let webArea = focus.webArea { candidates.append(webArea) }
