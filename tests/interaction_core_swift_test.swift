@@ -117,6 +117,19 @@ struct InteractionCoreSwiftTest {
         check(afterPresentation(nil, previous: nil) == .dismiss, "selection presented then cleared between two empty polls")
         check(afterPresentation("C", previous: "A") == .inspect, "new selection after presentation")
         check(afterPresentation("A", previous: "A") == .inspect, "selection reverted after presentation")
+        // 550 ms comparison drained after a 600 ms inspection showed B through a hit element.
+        let hidden = OPDSelectionCheck.pollBaseline(presenting: "B", observable: false, last: "A")
+        let drained = OPDSelectionCheck.pollAction(selection: nil as String?, previous: hidden.last,
+                                                   presented: hidden.presented, focusChanged: false,
+                                                   previousCopy: nil, copy: true)
+        check(drained == .keep, "a fast poll that cannot see a hit-element selection must not dismiss it")
+        let late = OPDSelectionCheck.pollAction(selection: "B", previous: hidden.last, presented: hidden.presented,
+                                                focusChanged: false, previousCopy: nil, copy: true)
+        check(late == .inspect, "a late focused publication of the same selection is still inspected")
+        let seen = OPDSelectionCheck.pollBaseline(presenting: "B", observable: true, last: "A")
+        check(seen.presented == "B" && seen.last == "A", "focused selections keep the poll baseline")
+        let unnamed = OPDSelectionCheck.pollBaseline(presenting: nil as String?, observable: true, last: "A")
+        check(unnamed.presented == nil && unnamed.last == nil, "an unnamed selection cannot be compared to an old poll")
         let paste = OPDSelectionCheck.pollAction(selection: nil as String?, previous: nil, presented: nil,
                                                  focusChanged: false, previousCopy: nil, copy: false)
         check(paste == .keep, "an empty paste toolbar starts with no earlier selection to dismiss")

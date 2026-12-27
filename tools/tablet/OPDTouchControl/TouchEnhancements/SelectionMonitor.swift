@@ -1167,12 +1167,13 @@ final class SelectionMonitor {
                     }
                     self.lastShown = snap
                     // Copy can dismiss the toolbar before the next poll sees this selection.
-                    if let identity = snap.identity,
-                       sameElement(identity.element, snap.focus.focused) || sameElement(identity.element, snap.focus.webArea) {
-                        self.presentedSincePoll = identity
-                    } else {
-                        self.presentedSincePoll = nil
-                    }
+                    let observable = snap.identity.map {
+                        sameElement($0.element, snap.focus.focused) || sameElement($0.element, snap.focus.webArea)
+                    } ?? false
+                    let baseline = OPDSelectionCheck.pollBaseline(presenting: snap.identity, observable: observable,
+                                                                  last: self.lastPoll)
+                    self.presentedSincePoll = baseline.presented
+                    self.lastPoll = baseline.last
                     self.onSelectionDetected?(snap.exactTopCenterCocoa ?? anchor,
                                               snap.exactTopCenterCocoa != nil, snap)
                     return

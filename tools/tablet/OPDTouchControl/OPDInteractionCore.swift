@@ -881,6 +881,15 @@ enum OPDSelectionCheck {
         return .keep
     }
 
+    /// The fast poll reads only the focused element and web area. A selection confirmed
+    /// through a hit or ancestor element is invisible to it, so an older poll must not
+    /// later read as the user clearing the selection that was just presented.
+    static func pollBaseline<Identity, Poll>(presenting identity: Identity?, observable: Bool,
+                                             last: Poll?) -> (presented: Identity?, last: Poll?) {
+        guard let identity, observable else { return (nil, nil) }
+        return (identity, last)
+    }
+
     enum WindowRead: Equatable {
         case ready, retry(TimeInterval), dismiss
     }
