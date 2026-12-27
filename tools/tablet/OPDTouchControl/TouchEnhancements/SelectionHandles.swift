@@ -828,7 +828,8 @@ final class SelectionHandlesController {
             return
         }
 
-        let canSynthesize = dragAnchorOppositeQuartzPt != nil
+        let anchor = dragAnchorOppositeQuartzPt
+        let selection = selectionTarget
         let displays = DisplayGeometry()
         let generation = dragGeneration
         let move = BlockOperation()
@@ -836,7 +837,12 @@ final class SelectionHandlesController {
         move.addExecutionBlock { [weak self, weak move] in
             guard let move, !move.isCancelled else { return }
             let result = Self.moveEndpoint(backend: backend, isStart: isStart, point: point,
-                                           target: target, displays: displays, canSynthesize: canSynthesize, operation: move)
+                                           target: target, displays: displays, operation: move) {
+                guard let selection, !move.isCancelled else { return false }
+                return OPDSelectionCheck.canStartDrag(anchor: anchor) { press in
+                    Self.ownsPress(at: press, pid: selection.pid, window: selection.window, owner: backend.owner)
+                }
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCurrentDrag(generation) else { return }
                 switch result {
@@ -872,8 +878,8 @@ final class SelectionHandlesController {
     }
 
     private static func moveEndpoint(backend: SelectionHandleBackend, isStart: Bool, point: CGPoint,
-                                     target: NSPoint, displays: DisplayGeometry, canSynthesize: Bool,
-                                     operation: Operation) -> DragResult {
+                                     target: NSPoint, displays: DisplayGeometry, operation: Operation,
+                                     canSynthesize: () -> Bool) -> DragResult {
         switch backend {
         case .webKit(let element, let start, let end):
             let anchor = isStart ? end : start
@@ -888,12 +894,11 @@ final class SelectionHandlesController {
                     return .updated(AXTextMarkerBridge.webKitStatus(element: element, displays: displays).geometry)
                 }
             }
-            guard canSynthesize else { return .ignored }
             if isAnchorInsideLink(element: element, marker: anchor) {
                 return .fallback(shift: true, needsClick: false)
             }
             // Chromium must collapse the old highlight before a drag, or it starts HTML drag-and-drop.
-            guard !operation.isCancelled, !IsSecureEventInputEnabled() else { return .ignored }
+            guard canSynthesize(), !operation.isCancelled, !IsSecureEventInputEnabled() else { return .ignored }
             let collapsed = AXTextMarkerBridge.setWebKitSelection(element: element, markerA: anchor, markerB: anchor, operation: operation)
                 && OPDSelectionCheck.confirmsEmpty(AXTextMarkerBridge.webKitSelectionLength(element: element))
             return .fallback(shift: false, needsClick: !collapsed)
@@ -909,11 +914,12 @@ final class SelectionHandlesController {
                     return .updated(AXTextMarkerBridge.cfRangeStatus(element: element, displays: displays).geometry)
                 }
             }
+            guard canSynthesize() else { return .ignored }
             return .fallback(shift: false, needsClick: true)
 
         case .pdfContainer(let container, let startNode, _):
-            guard canSynthesize else { return .ignored }
-            guard !operation.isCancelled, !IsSecureEventInputEnabled() else { return .ignored }
+            // Verify the opposite endpoint before collapsing the user's selection.
+            guard canSynthesize(), !operation.isCancelled, !IsSecureEventInputEnabled() else { return .ignored }
             // Preview PDFKit selections can span multiple AXStaticText blocks/table cells, and AXRangeForPosition returns garbage length.
             // Collapse cleanly via AXSelectedTextRange=(0,0) first, then drag natively across any number of lines/cells!
             var collapsed = false
@@ -974,7 +980,7 @@ final class SelectionHandlesController {
                                   owner: AXUIElement) -> Bool {
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
-              var node = hit else { return false }
+              let node = hit else { return false }
         var hitPID: pid_t = 0
         guard AXUIElementGetPid(node, &hitPID) == .success, hitPID == pid else { return false }
         AXUIElementSetMessagingTimeout(node, 0.10)
@@ -982,26 +988,29 @@ final class SelectionHandlesController {
         guard AXUIElementCopyAttributeValue(node, kAXWindowAttribute as CFString, &rawWindow) == .success,
               let rawWindow, CFGetTypeID(rawWindow) == AXUIElementGetTypeID() else { return false }
         let hitWindow = rawWindow as! AXUIElement
-        for _ in 0..<16 {
-            if CFEqual(node, owner) { break }
+        return OPDSelectionCheck.acceptsDragHit(pid: pid, hitPid: hitPID, window: window, hitWindow: hitWindow,
+                                                owner: owner, hit: node, role: { element in
             var role: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &role) == .success,
-                  let role = role as? String,
-                  ["AXStaticText", "AXGroup", "AXParagraph", "AXHeading", "AXCell", "AXRow", "AXTable"].contains(role)
-            else { return false }
+            guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success else { return nil }
+            return role as? String
+        }, parent: { element in
             var parent: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parent) == .success,
-                  let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
-            node = parent as! AXUIElement
-            AXUIElementSetMessagingTimeout(node, 0.10)
-        }
-        return OPDSelectionCheck.acceptsDragHit(pid: pid, hitPid: hitPID, window: window,
-                                                hitWindow: hitWindow, inSelection: CFEqual(node, owner))
+            guard AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &parent) == .success,
+                  let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+            let next = parent as! AXUIElement
+            AXUIElementSetMessagingTimeout(next, 0.10)
+            return next
+        })
     }
 
     private func requestSyntheticDrag(at target: NSPoint, generation: Int, backend: SelectionHandleBackend,
                                       shift: Bool, needsClick: Bool) {
-        guard let anchor = dragAnchorOppositeQuartzPt, let selectionTarget else {
+        guard let anchor = dragAnchorOppositeQuartzPt else {
+            pendingMove = nil
+            processNextDrag()
+            return
+        }
+        guard let selectionTarget else {
             hide()
             return
         }

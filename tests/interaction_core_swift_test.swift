@@ -100,12 +100,21 @@ struct InteractionCoreSwiftTest {
               "scroll cannot request paste")
         check(!OPDSelectionCheck.allowsPasteOnLift(rapidTap: true, scrolled: false, distance: 25),
               "drag cannot request paste")
-        func hit(_ pid: pid_t, _ window: Int?, _ selected: Bool) -> Bool {
-            OPDSelectionCheck.acceptsDragHit(pid: 5, hitPid: pid, window: 27, hitWindow: window, inSelection: selected)
+        func hit(_ pid: pid_t, _ window: Int?, _ roles: [String]) -> Bool {
+            OPDSelectionCheck.acceptsDragHit(pid: 5, hitPid: pid, window: 27, hitWindow: window,
+                                             owner: roles.count, hit: 0, role: { roles[$0] }, parent: { $0 + 1 })
         }
-        check(hit(5, 27, true), "selection owns the press")
-        check(!hit(6, 27, true) && !hit(5, 28, true), "foreign process or covering window")
-        check(!hit(5, nil, true) && !hit(5, 27, false), "unknown window or a different control")
+        check(hit(5, 27, []), "selection owns the press")
+        check(!hit(6, 27, []) && !hit(5, 28, []), "foreign process or covering window")
+        check(!hit(5, nil, []) && !hit(5, 27, ["AXButton"]), "unknown window or a different control")
+        let pdf = ["AXStaticText", "AXPage"]
+        check(OPDSelectionCheck.canStartDrag(anchor: .zero) { _ in hit(5, 27, pdf) },
+              "PDF text belongs to its document through a page")
+        check(!OPDSelectionCheck.canStartDrag(anchor: .zero) { _ in hit(5, 28, pdf) },
+              "do not collapse a PDF selection behind another window")
+        check(!hit(5, 27, ["AXStaticText", "AXLink", "AXPage"]), "never click through a PDF link")
+        check(!OPDSelectionCheck.canStartDrag(anchor: nil) { _ in fatalError("no opposite endpoint") },
+              "ignore one unavailable CFRange move when only one endpoint is visible")
         let drag = BlockOperation {}
         check(OPDSelectionCheck.mayWrite(drag, secure: false), "active drag")
         check(!OPDSelectionCheck.mayWrite(drag, secure: true), "secure input blocks the write")

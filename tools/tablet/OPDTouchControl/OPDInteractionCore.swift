@@ -889,9 +889,28 @@ enum OPDSelectionCheck {
         rapidTap && !scrolled && distance < 8
     }
 
-    static func acceptsDragHit<Window: Equatable>(pid: pid_t, hitPid: pid_t, window: Window,
-                                                   hitWindow: Window?, inSelection: Bool) -> Bool {
-        pid == hitPid && hitWindow == window && inSelection
+    static func canStartDrag(anchor: CGPoint?, ownsPress: (CGPoint) -> Bool) -> Bool {
+        guard let anchor else { return false }
+        return ownsPress(anchor)
+    }
+
+    static func acceptsDragHit<Node: Equatable>(pid: pid_t, hitPid: pid_t, window: Node, hitWindow: Node?,
+                                                owner: Node, hit: Node, role: (Node) -> String?,
+                                                parent: (Node) -> Node?) -> Bool {
+        guard pid == hitPid, hitWindow == window else { return false }
+        var node = hit
+        for _ in 0..<16 {
+            if node == owner { return true }
+            // PDFKit groups text under AXPage. Never cross an interactive control.
+            switch role(node) {
+            case "AXStaticText", "AXGroup", "AXParagraph", "AXHeading", "AXCell", "AXRow", "AXTable", "AXPage":
+                guard let next = parent(node) else { return false }
+                node = next
+            default:
+                return false
+            }
+        }
+        return node == owner
     }
 
     static func mayWrite(_ operation: Operation, secure: Bool) -> Bool {
