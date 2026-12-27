@@ -101,6 +101,18 @@ public enum OPDLockScreenAttachOutcome: Equatable, Sendable {
     case failed
 }
 
+/// Reconciles a lock-space keyboard host with the real session lock state.
+/// An unlock notification can be dropped (sleep/wake, off-console switch), which
+/// would otherwise leave the controller permanently hosted in the private
+/// lock-screen space and silently break desktop summoning (double-tap/toggle).
+public enum OPDLockScreenHostReconcile {
+    /// True when a lock-space host must be torn down because the session is
+    /// verifiably on-console and unlocked.
+    public static func shouldLeave(lockActive: Bool, onConsole: Bool, screenIsLocked: Bool) -> Bool {
+        lockActive && onConsole && !screenIsLocked
+    }
+}
+
 public enum OPDLockScreenVisibilityPolicy {
     /// Commits visible state only when the keyboard is actually attached in the lock space.
     public static func shouldCommitVisible(lockActive: Bool, attach: OPDLockScreenAttachOutcome) -> Bool {

@@ -892,7 +892,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             forName: NSWorkspace.sessionDidBecomeActiveNotification,
             object: nil,
             queue: .main
-        ) { _ in
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.kbdController?.leaveNativeLockScreenIfUnlocked()
+            }
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "session_active")
         }
         sleepObservers = [
@@ -906,7 +909,20 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.sleepHold.displayIsBack() else { return }
-                    self.redirectNativeLockToOPDUnlock(source: "after_sleep")
+                    // A wake does not imply a lock: only enter the lock-space host when
+                    // the session is verifiably locked, otherwise tear a stale host down.
+                    switch self.sessionLockSnapshot() {
+                    case .valid(_, let screenIsLocked):
+                        if screenIsLocked {
+                            self.redirectNativeLockToOPDUnlock(source: "after_sleep")
+                        } else {
+                            self.kbdController?.leaveNativeLockScreen()
+                        }
+                    case .unknown:
+                        // Unreadable lock state (or LoginWindow): keep the previous
+                        // notification-driven behaviour rather than guessing.
+                        self.redirectNativeLockToOPDUnlock(source: "after_sleep")
+                    }
                 }
             },
         ]
@@ -1012,6 +1028,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             self.kbdController?.leaveNativeLockScreen()
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")
         }
+    }
+
+    /// LoginWindow sessions (root, euid < 500) have no Aqua lock state to read;
+    /// report `.unknown` so callers fall back to the pre-existing notification path.
+    private func sessionLockSnapshot() -> OPDSessionLockSnapshot {
+        guard geteuid() >= 500 else { return .unknown }
+        return OPDSessionLockSnapshot.fromCGSessionDictionary(CGSessionCopyCurrentDictionary() as? [String: Any])
     }
 
     private func redirectNativeLockToOPDUnlock(source: String) {

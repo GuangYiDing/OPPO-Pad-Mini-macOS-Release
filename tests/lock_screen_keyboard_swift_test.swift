@@ -42,12 +42,13 @@ struct LockScreenKeyboardSwiftTest {
         testHiddenTouchRects()
         testNotificationActions()
         testAttachVisibilityPolicy()
+        testHostReconcile()
 
         if failures > 0 {
             fputs("FAILED: lock_screen_keyboard_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: lock_screen_keyboard_swift_test (7/7 suites: mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + attach-visibility)")
+        print("PASS: lock_screen_keyboard_swift_test (8/8 suites: mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility)")
     }
 
     private static func testModeMapping() {
@@ -125,6 +126,19 @@ struct LockScreenKeyboardSwiftTest {
               "unlock leaves the lock space")
         check(OPDLockScreenNotificationAction.onUnlocked(alreadyActive: false) == .alreadyActive,
               "unlock without an active lock space is a no-op")
+    }
+
+    private static func testHostReconcile() {
+        // A wake without a lock must never keep the desktop keyboard hosted in the
+        // private lock space: that silently swallows double-tap summoning.
+        check(OPDLockScreenHostReconcile.shouldLeave(lockActive: true, onConsole: true, screenIsLocked: false),
+              "an on-console unlocked session must tear a stale lock-space host down")
+        check(!OPDLockScreenHostReconcile.shouldLeave(lockActive: true, onConsole: true, screenIsLocked: true),
+              "a still-locked session keeps the lock-space host")
+        check(!OPDLockScreenHostReconcile.shouldLeave(lockActive: true, onConsole: false, screenIsLocked: false),
+              "an off-console session must not be treated as unlocked desktop")
+        check(!OPDLockScreenHostReconcile.shouldLeave(lockActive: false, onConsole: true, screenIsLocked: false),
+              "desktop sessions without a lock host are untouched")
     }
 
     private static func testAttachVisibilityPolicy() {

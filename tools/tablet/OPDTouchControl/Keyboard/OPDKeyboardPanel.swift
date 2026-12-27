@@ -1883,14 +1883,41 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func toggle() {
+        leaveStaleNativeLockHostIfUnlocked()
         if isVisible { hide(animated: true, manual: true) }
         else         { show(animated: true) }
+    }
+
+    /// Verified CGSession lock snapshot. The LoginWindow session (root, euid < 500)
+    /// has no meaningful Aqua lock state, and a failed query is not evidence of an
+    /// unlocked desktop: both report `.unknown` so the host is never torn down on a guess.
+    private func sessionLockSnapshot() -> OPDSessionLockSnapshot {
+        guard geteuid() >= 500 else { return .unknown }
+        return OPDSessionLockSnapshot.fromCGSessionDictionary(CGSessionCopyCurrentDictionary() as? [String: Any])
+    }
+
+    /// Tears down a stale lock-screen host when the session is verifiably unlocked.
+    /// Unlock notifications can be dropped (sleep/wake, off-console switch), which
+    /// would otherwise leave desktop summoning drawing into the private lock space.
+    /// Public entry for unlock notifications that may arrive late or out of order.
+    func leaveNativeLockScreenIfUnlocked() {
+        leaveStaleNativeLockHostIfUnlocked()
+    }
+
+    private func leaveStaleNativeLockHostIfUnlocked() {
+        guard nativeLockSpaceActive else { return }
+        guard case .valid(let onConsole, let screenIsLocked) = sessionLockSnapshot() else { return }
+        guard OPDLockScreenHostReconcile.shouldLeave(
+            lockActive: nativeLockSpaceActive, onConsole: onConsole, screenIsLocked: screenIsLocked) else { return }
+        opdKbdPerfLog("[kbd-lock-space] stale host detected on desktop, leaving lock space")
+        leaveNativeLockScreen()
     }
 
     /// Moves the already-rendered OPD keyboard view into the private window space
     /// that macOS exposes above the native Aqua LockScreen. Password verification
     /// continues to receive the same HID reports from the existing key handlers.
     func enterNativeLockScreen() {
+        leaveStaleNativeLockHostIfUnlocked()
         guard !nativeLockSpaceActive else {
             // Repeated lock notifications must not collapse a keyboard the user
             // already expanded; only make sure the toggle entry exists.
@@ -2082,6 +2109,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func show(animated: Bool = true, perfContext: OPDFocusPerfContext? = nil) {
+        leaveStaleNativeLockHostIfUnlocked()
         if pinch != nil { relayoutPanel(animated: false) }
         finishTransition()
         let tShowStart = CACurrentMediaTime()
@@ -2312,6 +2340,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     /// True if screenPoint falls inside our keyboard panel or active popover/capsule (for AX focus filtering).
     func containsScreenPoint(_ pt: NSPoint) -> Bool {
+        leaveStaleNativeLockHostIfUnlocked()
         // Must mirror the kernel direct-touch rects exactly (see syncDirectTouchRectToKernel).
         if nativeLockSpaceActive {
             let frame = currentPanelFrame
