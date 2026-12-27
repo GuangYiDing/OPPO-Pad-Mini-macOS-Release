@@ -2533,6 +2533,7 @@ extern "C" int opd2515_power_mode_set(uint32_t mode) {
     return 0;
 }
 
+extern "C" volatile uint32_t opd2515_touch_tap_wake;  // Opd2515TouchProbe.cpp
 extern "C" void opd2515_gpu_tune_max(uint32_t mhz);   // Opd2515GpuProbe.cpp
 extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
 extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
@@ -2576,6 +2577,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "gpu.temp",   60u,   98u,    &gTuneGpuC,    tunePolicy },    // C
     { "gpu.mem",    1u,    2u,     nullptr,       opd2515_gpu_tune_mem },   // memory clock with the GPU: 1 less, 2 stock also in the saver mode
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
+    { "touch.wake", 1u,    1u,     &opd2515_touch_tap_wake, nullptr },   // a double tap lights the dark screen and ends a sleep
 };
 static bool tuneCmd(const char *p) {
     for (const auto &t : kTunes) {
