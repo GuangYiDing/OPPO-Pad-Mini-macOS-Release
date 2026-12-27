@@ -288,6 +288,36 @@ void testHilAutoResetWatchdog() {
     assert(dyn.armed && dyn.deadlineSec == UINT32_MAX);
 }
 
+// A round of the monitor ends while its looking thread sleeps or hangs in the process list, and "bootguard autoreset" begins the next one: the old
+// thread has to stop when it wakes, not go on beside the new one.
+static void testLookRounds() {
+    volatile uint32_t round = 0u;
+    const uint32_t first = bgLookBegin(&round);
+    assert(bgLookGoesOn(&round, first));
+    bgLookEnd(&round, first);
+    assert(!bgLookGoesOn(&round, first));
+    const uint32_t second = bgLookBegin(&round);
+    assert(!bgLookGoesOn(&round, first) && bgLookGoesOn(&round, second));
+
+    // The monitor says it every turn while an autoreset still runs, and a round that is over ends no other.
+    bgLookEnd(&round, first);
+    assert(bgLookGoesOn(&round, second));
+    bgLookEnd(&round, second);
+    bgLookEnd(&round, second);
+    const uint32_t third = bgLookBegin(&round);
+    assert(!bgLookGoesOn(&round, first) && !bgLookGoesOn(&round, second) && bgLookGoesOn(&round, third));
+
+    // A round that began without the one before having ended (the thread could not be started) takes over as well.
+    const uint32_t fourth = bgLookBegin(&round);
+    assert(!bgLookGoesOn(&round, third) && bgLookGoesOn(&round, fourth));
+
+    // Round again after 2^32: the numbers in use still differ.
+    round = 0xffffffffu;
+    const uint32_t wrapped = bgLookBegin(&round);
+    bgLookEnd(&round, 0xffffffffu);
+    assert(bgLookGoesOn(&round, wrapped));
+}
+
 } // namespace
 
 int main() {
@@ -295,7 +325,8 @@ int main() {
     testMultiBootCrashLoopAndFallback();
     testCrashAfterDesktop();
     testWatchdogStateMachine();
+    testLookRounds();
     testHilAutoResetWatchdog();
-    std::printf("PASS: boot_guard_host_test (5/5 suites: cell-guard, crash-loop fallback, crash after the desktop, WS watchdog, HIL autoreset + ASan/UBSan)\n");
+    std::printf("PASS: boot_guard_host_test (6/6 suites: cell-guard, crash-loop fallback, crash after the desktop, WS watchdog, rounds of the look, HIL autoreset + ASan/UBSan)\n");
     return 0;
 }

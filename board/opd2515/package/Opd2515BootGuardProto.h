@@ -291,6 +291,20 @@ struct BgLookState {
     uint32_t turns;   // turns since the last of them
 };
 
+// The looking thread serves one round of the monitor. It can come back from the process list, or from its sleep, long after its round is over and
+// the next one has begun ("bootguard autoreset"), so it asks for its own round and not for a flag that the next round takes back.
+static inline uint32_t bgLookBegin(volatile uint32_t *round) {
+    return __atomic_add_fetch(round, 1u, __ATOMIC_ACQ_REL);
+}
+
+static inline void bgLookEnd(volatile uint32_t *round, uint32_t mine) {
+    (void)__atomic_compare_exchange_n(round, &mine, mine + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static inline bool bgLookGoesOn(const volatile uint32_t *round, uint32_t mine) {
+    return __atomic_load_n(round, __ATOMIC_ACQUIRE) == mine;
+}
+
 static inline BgWatchdogAction bgWatchdogTurn(BgWatchdogState &st, BgLookState &look, uint32_t looks, bool wsAlive, uint32_t uptimeSec) {
     if (looks != look.seen) {
         look.seen = looks;

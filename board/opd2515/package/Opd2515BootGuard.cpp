@@ -70,7 +70,7 @@ struct BgDriverState {
     BgWatchdogState  wdog;
     BgLookState      look;
     volatile uint32_t looks;     // finished looks for WindowServer
-    volatile uint32_t lookEnd;   // the looking thread may stop
+    volatile uint32_t lookRound; // whose looking thread goes on (bgLookBegin)
     BgAutoResetState autoReset;
     IOLock          *lock;
     volatile uint32_t busy;
@@ -171,7 +171,7 @@ int doConfirmHealthy(const char *why) {
         gBg.wdog.armed = false;
         gBg.confirmUptimeS = uptimeSeconds();
         sm8845_usbcon_printf("\r\n[boot-guard] confirmed healthy (%s, ws_pid=%d, up=%us): sdam@71b8 -> 0x%08x\r\n",
-                             why, gBg.wsPid, gBg.confirmUptimeS, rb);
+                             why, __atomic_load_n(&gBg.wsPid, __ATOMIC_RELAXED), gBg.confirmUptimeS, rb);
     } else {
         sm8845_usbcon_printf("\r\n[boot-guard] confirm write FAILED rc=%d (new=0x%08x rb=0x%08x)\r\n",
                              rc, newRaw, rb);
@@ -248,7 +248,7 @@ void formatStatus(char *buf, size_t cap) {
              gBg.wdog.armed ? 1u : 0u,
              gBg.wdog.timeoutSec,
              arDeadline,
-             gBg.wsPid,
+             __atomic_load_n(&gBg.wsPid, __ATOMIC_RELAXED),
              gBg.wdog.confirmed ? 1u : 0u,
              gBg.lastRaw);
 }
@@ -348,14 +348,17 @@ IOReturn bgLeaving(void *, void *, natural_t message, IOService *, void *, vm_si
     return kIOReturnSuccess;
 }
 
-void lookOnce() {
-    __atomic_store_n(&gBg.wsPid, findWindowServerPid(), __ATOMIC_RELAXED);
+void lookDone(int pid) {
+    __atomic_store_n(&gBg.wsPid, pid, __ATOMIC_RELAXED);
     __atomic_fetch_add(&gBg.looks, 1u, __ATOMIC_RELEASE);
 }
 
-void bgLookThread(void *, wait_result_t) {
-    while (__atomic_load_n(&gBg.lookEnd, __ATOMIC_ACQUIRE) == 0u) {
-        lookOnce();
+void bgLookThread(void *round, wait_result_t) {
+    const uint32_t mine = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(round));
+    while (bgLookGoesOn(&gBg.lookRound, mine)) {
+        const int pid = findWindowServerPid();
+        if (!bgLookGoesOn(&gBg.lookRound, mine)) break;   // an old answer is none for the next round
+        lookDone(pid);
         IOSleep(2000);
     }
     thread_terminate(current_thread());
@@ -399,11 +402,12 @@ void bgMonitorThread(void *, wait_result_t) {
         }
     }
     bool looksItself = false;
+    uint32_t round = 0u;
     if (!gBg.wdog.confirmed) {
         gBg.look = {__atomic_load_n(&gBg.looks, __ATOMIC_ACQUIRE), 0u};
-        __atomic_store_n(&gBg.lookEnd, 0u, __ATOMIC_RELEASE);
+        round = bgLookBegin(&gBg.lookRound);
         thread_t th = nullptr;
-        if (kernel_thread_start(bgLookThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+        if (kernel_thread_start(bgLookThread, reinterpret_cast<void *>(static_cast<uintptr_t>(round)), &th) == KERN_SUCCESS) thread_deallocate(th);
         else looksItself = true;
     }
 
@@ -413,7 +417,7 @@ void bgMonitorThread(void *, wait_result_t) {
     for (;;) {
         const uint32_t up = uptimeSeconds();
         if (!wdogDone) {
-            if (looksItself) lookOnce();
+            if (looksItself) lookDone(findWindowServerPid());
             const uint32_t looks = __atomic_load_n(&gBg.looks, __ATOMIC_ACQUIRE);
             const BgWatchdogAction act = bgWatchdogTurn(gBg.wdog, gBg.look, looks, __atomic_load_n(&gBg.wsPid, __ATOMIC_RELAXED) > 1, up);
             if (act == kBgWdogConfirm) {
@@ -445,12 +449,13 @@ void bgMonitorThread(void *, wait_result_t) {
             if (arAct != kBgAutoResetReboot &&
                 (wdogDone || (!gBg.wdog.armed && up >= maxPassiveWaitS)) &&
                 !gBg.autoReset.armed) {
-                __atomic_store_n(&gBg.lookEnd, 1u, __ATOMIC_RELEASE);   // under the lock: the next monitor starts a look of its own
+                bgLookEnd(&gBg.lookRound, round);
                 gBg.monitorRunning = false;
                 shouldExit = true;
             }
             IOLockUnlock(gBg.lock);
         } else if (wdogDone || (!gBg.wdog.armed && up >= maxPassiveWaitS)) {
+            bgLookEnd(&gBg.lookRound, round);
             shouldExit = true;
         }
 
@@ -466,7 +471,7 @@ void bgMonitorThread(void *, wait_result_t) {
         if (shouldExit) {
             break;
         }
-        if (wdogDone) __atomic_store_n(&gBg.lookEnd, 1u, __ATOMIC_RELEASE);
+        if (wdogDone) bgLookEnd(&gBg.lookRound, round);
         IOSleep(2000);
     }
 
