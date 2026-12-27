@@ -824,6 +824,22 @@ enum OPDSelectionMode: String, CaseIterable {
 }
 
 enum OPDSelectionCheck {
+    static func toolbarFrame(_ frame: CGRect, avoiding keyboard: CGRect?, visible: CGRect) -> CGRect {
+        guard let keyboard, frame.intersects(keyboard) else { return frame }
+        let gap: CGFloat = 8
+        let candidates = [
+            frame.offsetBy(dx: keyboard.maxX + gap - frame.minX, dy: 0),
+            frame.offsetBy(dx: keyboard.minX - gap - frame.maxX, dy: 0),
+            frame.offsetBy(dx: 0, dy: keyboard.maxY + gap - frame.minY),
+            frame.offsetBy(dx: 0, dy: keyboard.minY - gap - frame.maxY)
+        ]
+        func distance(_ rect: CGRect) -> CGFloat {
+            abs(frame.minX - rect.minX) + abs(frame.minY - rect.minY)
+        }
+        let bounds = visible.insetBy(dx: gap, dy: gap)
+        return candidates.filter { bounds.contains($0) }.min { distance($0) < distance($1) } ?? frame
+    }
+
     static func preferredSelection<Element, Selection>(in elements: ArraySlice<Element>,
                                                         read: (Element) -> Selection?,
                                                         hasText: (Selection) -> Bool) -> Selection? {

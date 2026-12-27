@@ -111,6 +111,7 @@ final class ActionBarController {
     func showPill(
         nearCocoaPoint pt: NSPoint,
         isExactSelectionBounds: Bool,
+        avoiding keyboard: NSRect?,
         pillActions: [MenuAction]
     ) {
         guard !pillActions.isEmpty else { return }
@@ -170,7 +171,8 @@ final class ActionBarController {
         x = max(vf.minX + 10, min(x, vf.maxX - barSize.width - 10))
         y = max(vf.minY + 10, min(y, vf.maxY - barSize.height - 10))
 
-        let targetFrame = NSRect(origin: NSPoint(x: round(x), y: round(y)), size: barSize)
+        let proposed = NSRect(origin: NSPoint(x: round(x), y: round(y)), size: barSize)
+        let targetFrame = OPDSelectionCheck.toolbarFrame(proposed, avoiding: keyboard, visible: vf)
         panel.setFrame(targetFrame, display: true)
         panel.invalidateShadow()
 

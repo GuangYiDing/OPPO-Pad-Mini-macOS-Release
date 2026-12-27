@@ -58,6 +58,16 @@ struct InteractionCoreSwiftTest {
     }
 
     private static func testSelectionPolicy() {
+        let visible = CGRect(x: 0, y: 74, width: 1008, height: 566)
+        let keyboard = CGRect(x: 0, y: 88, width: 346, height: 362)
+        let bar = CGRect(x: 277, y: 372, width: 304, height: 40)
+        let shifted = OPDSelectionCheck.toolbarFrame(bar, avoiding: keyboard, visible: visible)
+        check(visible.contains(shifted) && shifted.minX > keyboard.maxX && shifted.minY == bar.minY,
+              "keep the Terminal copy button beside the floating keyboard")
+        check(OPDSelectionCheck.toolbarFrame(bar, avoiding: nil, visible: visible) == bar, "keyboard hidden")
+        let docked = CGRect(x: 0, y: 0, width: 1008, height: 380)
+        let raised = OPDSelectionCheck.toolbarFrame(bar, avoiding: docked, visible: visible)
+        check(visible.contains(raised) && raised.minY > docked.maxY, "move above a docked keyboard")
         let cn = Locale(identifier: "zh_CN")
         let cnURL = OPDSelectionCheck.searchURL(text: " C++ & 中文# ", locale: cn)
         check(cnURL?.host == "www.baidu.com" && cnURL?.path == "/s", "mainland search provider")

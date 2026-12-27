@@ -541,6 +541,7 @@ final class SelectionMonitor {
     private var pendingAttachment: BlockOperation?
     private var observedPid: pid_t = 0
     private var observedWebArea: AXUIElement?
+    private var observedWindow: AXUIElement?
     private var deferredRead: DispatchWorkItem?
     private var lastPoll: SelectionPoll?
     private var presentedSincePoll: SelectionIdentity?
@@ -629,6 +630,7 @@ final class SelectionMonitor {
 
     func dismissSelection() {
         invalidateReads()
+        observeSelectionWindow(nil)
         lastShown = nil
         onDismissRequested?()
     }
@@ -783,6 +785,7 @@ final class SelectionMonitor {
         axObserver = nil
         observedPid = 0
         observedWebArea = nil
+        observedWindow = nil
         checkAfterLift = false
     }
 
@@ -807,11 +810,16 @@ final class SelectionMonitor {
 
         var obs: AXObserver?
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        let err = AXObserverCreate(pid, { observer, _, name, userInfo in
+        let err = AXObserverCreate(pid, { observer, element, name, userInfo in
             guard let userInfo else { return }
             let mon = Unmanaged<SelectionMonitor>.fromOpaque(userInfo).takeUnretainedValue()
             guard mon.axObserver === observer else { return }
-            if name as String == kAXWindowMovedNotification || name as String == kAXWindowResizedNotification {
+            if name as String == kAXUIElementDestroyedNotification {
+                if sameElement(element, mon.observedWindow) {
+                    mon.observedWindow = nil
+                    mon.handleFocusChanged()
+                }
+            } else if name as String == kAXWindowMovedNotification || name as String == kAXWindowResizedNotification {
                 if mon.lastShown != nil || mon.isBarVisible() { mon.notifyScrollOrGesture() }
             } else if name as String == kAXSelectedTextChangedNotification {
                 mon.handleAXSelectionChanged()
@@ -827,6 +835,7 @@ final class SelectionMonitor {
             AXObserverAddNotification(observer, appElem, kAXWindowResizedNotification as CFString, refcon)
             AXObserverAddNotification(observer, appElem, kAXSelectedTextChangedNotification as CFString, refcon)
             AXObserverAddNotification(observer, appElem, kAXFocusedWindowChangedNotification as CFString, refcon)
+            AXObserverAddNotification(observer, appElem, kAXMainWindowChangedNotification as CFString, refcon)
             AXObserverAddNotification(observer, appElem, kAXFocusedUIElementChangedNotification as CFString, refcon)
             CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
             axObserver = observer
@@ -837,6 +846,19 @@ final class SelectionMonitor {
             baseline.start(skipExisting: baselineOnly)
             compareSelection(expectedPid: pid, bundleID: bundleID)
             scheduleComparison()
+        }
+    }
+
+    // Closing the last window can leave the same app active, with no new focus event.
+    private func observeSelectionWindow(_ window: AXUIElement?) {
+        guard !sameElement(observedWindow, window), let observer = axObserver else { return }
+        let notification = kAXUIElementDestroyedNotification as CFString
+        if let previous = observedWindow {
+            AXObserverRemoveNotification(observer, previous, notification)
+        }
+        observedWindow = window
+        if let window {
+            AXObserverAddNotification(observer, window, notification, Unmanaged.passUnretained(self).toOpaque())
         }
     }
 
@@ -983,7 +1005,11 @@ final class SelectionMonitor {
               front.bundleIdentifier != "com.apple.finder" else { return }
         // Safari may issue its only AX notification while a finger is still down.
         guard deferred || OPDSelectionCheck.needsReadOnLift(distance: dragDist, duration: duration,
-                                                            rapidTap: rapidMultiTap, scrolled: wasVerticalScroll) else { return }
+                                                            rapidTap: rapidMultiTap, scrolled: wasVerticalScroll) else {
+            // A local window control can consume the click before the global monitor sees it.
+            if lastShown != nil || isBarVisible() { dismissSelection() }
+            return
+        }
         scheduleComparison()
         let allowPaste = OPDSelectionCheck.allowsPasteOnLift(rapidTap: rapidMultiTap,
                                                              scrolled: wasVerticalScroll, distance: dragDist)
@@ -1122,6 +1148,7 @@ final class SelectionMonitor {
                     } else if let previous = self.lastShown, snap.matches(previous), self.isBarVisible() {
                         return
                     }
+                    self.observeSelectionWindow(snap.focus.window)
                     self.lastShown = snap
                     // Copy can dismiss the toolbar before the next poll sees this selection.
                     if let identity = snap.identity,
@@ -1138,6 +1165,7 @@ final class SelectionMonitor {
                 self.lastShown = nil
                 if allowEmptyPasteBar, snap.isEditable || snap.canPaste,
                    NSPasteboard.general.string(forType: .string)?.isEmpty == false {
+                    self.observeSelectionWindow(snap.focus.window)
                     self.presentedSincePoll = nil
                     self.lastPoll = nil
                     self.onSelectionDetected?(anchor, false, snap)
@@ -1145,7 +1173,7 @@ final class SelectionMonitor {
                     self.scheduleCheck(trigger: trigger + "-retry", point: fallbackCocoaPt, delay: retryDelay,
                                        allowEmptyPasteBar: allowEmptyPasteBar)
                 } else {
-                    self.onDismissRequested?()
+                    self.dismissSelection()
                 }
             }
         }

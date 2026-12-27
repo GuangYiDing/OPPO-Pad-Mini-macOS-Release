@@ -210,6 +210,7 @@ final class OPDSelectionBar: ObservableObject, OPDTouchConsumer {
         actionBar.showPill(
             nearCocoaPoint: cocoaPt,
             isExactSelectionBounds: isExactBounds,
+            avoiding: keyboard?.isVisible == true ? keyboard?.currentPanelFrame : nil,
             pillActions: pillActions
         )
     }
