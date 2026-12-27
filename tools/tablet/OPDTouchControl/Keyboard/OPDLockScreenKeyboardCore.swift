@@ -125,6 +125,31 @@ public enum OPDLockScreenNotificationAction: Equatable, Sendable {
     }
 }
 
+/// Pure decisions for where the keyboard lives while the screen is locked.
+/// Shared by the desktop lock-notification handler, the root login-window
+/// launch path and the Gate C unit tests.
+public enum OPDLockScreenKeyboardEntryPolicy {
+    /// - `true`: host the keyboard in the native lock space.
+    /// - `false`: OPDUnlock is on, so the lock switches to its login window and our
+    ///   keyboard must stay out of the native lock space.
+    /// - `nil`: the AuthDB state is unknown (cache not warmed). The caller resolves it
+    ///   with a daemon lookup first; an unreachable daemon counts as "off".
+    public static func shouldEnterNativeLockSpace(preferNativeAqua: Bool, authdbEnabled: Bool?) -> Bool? {
+        if preferNativeAqua { return true }
+        guard let enabled = authdbEnabled else { return nil }
+        return !enabled
+    }
+
+    /// Root (login-window) session: the boot login window is itself a lock screen, so
+    /// the keyboard is hosted in the native lock space unless OPDUnlock AuthDB is
+    /// active. With AuthDB on, `OPDUnlockPlugin` draws its own keyboard over it and
+    /// our capsule + direct-touch region must not be layered on top.
+    /// Unknown (`nil`) is treated as off: an unreachable daemon means no OPDUnlock
+    /// plugin is running to cover the login window keyboard.
+    public static func shouldHostInLoginWindowSession(authdbEnabled: Bool?) -> Bool {
+        !(authdbEnabled ?? false)
+    }
+}
 
 /// Pure guard deciding whether the keyboard view may publish/show state after the
 /// lock-screen window failed to attach. Showing a keyboard that is not on screen

@@ -8,7 +8,10 @@
 //   5. Hidden state publishes only the toggle
 //   6. Repeated lock notification never collapses an expanded keyboard
 //   7. Failed lock-space attach never publishes visible state
-//   8. A popover that touches neither split wing joins the nearer wing, so the
+//   8. Lock entry policy: OPDUnlock off / native-Aqua opt-in hosts the keyboard in the
+//      native lock space; OPDUnlock on keeps it out
+//   9. Root login-window session only enters the lock space when OPDUnlock is off
+//  10. A popover that touches neither split wing joins the nearer wing, so the
 //      central password channel is never covered
 
 import CoreGraphics
@@ -46,13 +49,15 @@ struct LockScreenKeyboardSwiftTest {
         testAttachVisibilityPolicy()
         testHostReconcile()
         testLoginWindowAutoPopupPolicy()
+        testLockEntryPolicy()
+        testLoginWindowHostPolicy()
         testPopoverMerge()
 
         if failures > 0 {
             fputs("FAILED: lock_screen_keyboard_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: lock_screen_keyboard_swift_test (10/10 suites: mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility + loginwindow-auto-popup + popover-merge)")
+        print("PASS: lock_screen_keyboard_swift_test (12/12 suites: mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility + loginwindow-auto-popup + lock-entry-policy + loginwindow-host-policy + popover-merge)")
     }
 
     private static func testModeMapping() {
@@ -169,6 +174,36 @@ struct LockScreenKeyboardSwiftTest {
         check(OPDLockScreenAutoPopupPolicy.shouldPersist(isLoginWindowSession: false),
               "logged-in session persists its preferences normally")
     }
+    private static func testLockEntryPolicy() {
+        // Review finding 1: a user without OPDUnlock (and without the opt-in, which is
+        // only shown while OPDUnlock is enabled) must get the native lock-screen keyboard.
+        check(OPDLockScreenKeyboardEntryPolicy.shouldEnterNativeLockSpace(preferNativeAqua: false, authdbEnabled: false) == true,
+              "OPDUnlock off must host the keyboard in the native lock space")
+        check(OPDLockScreenKeyboardEntryPolicy.shouldEnterNativeLockSpace(preferNativeAqua: true, authdbEnabled: false) == true,
+              "native-Aqua opt-in hosts the keyboard even when OPDUnlock is off")
+        // Review finding 2 (desktop half): with OPDUnlock on the lock switches to its
+        // login window, where OPDUnlockPlugin draws the only keyboard.
+        check(OPDLockScreenKeyboardEntryPolicy.shouldEnterNativeLockSpace(preferNativeAqua: true, authdbEnabled: true) == true,
+              "native-Aqua opt-in wins over an enabled OPDUnlock")
+        check(OPDLockScreenKeyboardEntryPolicy.shouldEnterNativeLockSpace(preferNativeAqua: false, authdbEnabled: true) == false,
+              "OPDUnlock on keeps our keyboard out of the native lock space")
+        check(OPDLockScreenKeyboardEntryPolicy.shouldEnterNativeLockSpace(preferNativeAqua: false, authdbEnabled: nil) == nil,
+              "unknown AuthDB state is reported as unknown, not guessed off")
+        check(OPDLockScreenKeyboardEntryPolicy.shouldEnterNativeLockSpace(preferNativeAqua: true, authdbEnabled: nil) == true,
+              "native-Aqua opt-in needs no AuthDB answer")
+    }
+
+    private static func testLoginWindowHostPolicy() {
+        // Review finding 2 (root half): the boot login window hosts our keyboard only
+        // while OPDUnlock is off; with AuthDB on its plugin renders the only keyboard.
+        check(OPDLockScreenKeyboardEntryPolicy.shouldHostInLoginWindowSession(authdbEnabled: false) == true,
+              "root login-window session without OPDUnlock must host the lock-screen keyboard")
+        check(OPDLockScreenKeyboardEntryPolicy.shouldHostInLoginWindowSession(authdbEnabled: true) == false,
+              "root login-window session with OPDUnlock must not cover OPDUnlockPlugin")
+        check(OPDLockScreenKeyboardEntryPolicy.shouldHostInLoginWindowSession(authdbEnabled: nil) == true,
+              "unreachable daemon in the root session means no OPDUnlock plugin to cover")
+    }
+
     private static func testPopoverMerge() {
         // Review finding 3: the popover sits 4 pt above the keyboard and touches neither
         // wing. Before the fix it was always folded into the left wing, so the left

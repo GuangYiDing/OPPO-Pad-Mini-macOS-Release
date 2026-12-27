@@ -671,6 +671,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var sleepObservers: [NSObjectProtocol] = []
     private var sleepHold = OPDSleepSwitchHold()
     private var loginWindowKbdStarted = false
+    /// OPDUnlock AuthDB state reported by the root-session daemon status lookup
+    /// (`nil` until it answers). Decides whether our keyboard may enter the lock space.
+    private var loginWindowAuthDBEnabled: Bool?
 
     private static var isLoginWindowSession: Bool {
         geteuid() < 500
@@ -703,6 +706,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 // The boot login window is itself a lock screen: host the keyboard in the
                 // native lock space so the 48 pt toggle capsule exists and split/floating
                 // mode mapping applies, while the keyboard stays hidden until summoned.
+                // With OPDUnlock AuthDB active its plugin renders its own Liquid Glass
+                // keyboard, which our capsule and direct-touch region must not cover.
+                guard OPDLockScreenKeyboardEntryPolicy.shouldHostInLoginWindowSession(
+                    authdbEnabled: self.loginWindowAuthDBEnabled) else { return }
                 self.kbdController?.enterNativeLockScreen()
             }
             store.onToggleKeyboard = { [weak self] in
@@ -713,6 +720,11 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.global(qos: .utility).async {
                 let st = OPDUnlockDaemonClient.send(["cmd": "status"])
                 let authdbOn = (st?["authdbEnabled"] as? Bool) ?? false
+                // Remembered before the (possibly 3.5 s delayed) start so the start
+                // decision never runs on a stale "AuthDB off" default.
+                DispatchQueue.main.async {
+                    self.loginWindowAuthDBEnabled = authdbOn
+                }
                 let delay: TimeInterval = authdbOn ? 3.5 : 0.0
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                     Task { @MainActor in ensureLWKeyboardStarted() }
@@ -1042,7 +1054,20 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func redirectNativeLockToOPDUnlock(source: String) {
-        if OPDUnlockDaemonClient.preferNativeAquaLockScreen {
+        // Only an OPDUnlock login-window cycle keeps our keyboard out of the native
+        // lock space.
+        var enterNative = OPDLockScreenKeyboardEntryPolicy.shouldEnterNativeLockSpace(
+            preferNativeAqua: OPDUnlockDaemonClient.preferNativeAquaLockScreen,
+            authdbEnabled: OPDUnlockDaemonClient.getCachedAuthDBEnabled())
+        if enterNative == nil {
+            // The legacy login-window switch below runs the same daemon lookup, so
+            // running it here first changes only the order, never the answer.
+            _ = OPDUnlockDaemonClient.send(["cmd": "status"])
+            enterNative = OPDLockScreenKeyboardEntryPolicy.shouldEnterNativeLockSpace(
+                preferNativeAqua: OPDUnlockDaemonClient.preferNativeAquaLockScreen,
+                authdbEnabled: OPDUnlockDaemonClient.getCachedAuthDBEnabled()) ?? true
+        }
+        if enterNative == true {
             // Repeated lock notifications must never collapse a keyboard the user
             // already expanded in the native lock space.
             let alreadyActive = kbdController?.isInNativeLockScreen ?? false
@@ -1056,6 +1081,11 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         panelController?.hide()
         kbdController?.hide(animated: false, manual: false)
         guard !sleepHold.holds(now: ProcessInfo.processInfo.systemUptime) else { return }
+        if enterNative == false {
+            // OPDUnlock AuthDB on: leave the native lock screen as is so the login
+            // window's OPDUnlockPlugin keyboard is the only one on screen.
+            return
+        }
         OPDUnlockDaemonClient.switchToLoginWindowIfAuthDBEnabled(source: source)
     }
 
