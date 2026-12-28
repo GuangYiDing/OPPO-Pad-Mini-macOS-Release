@@ -1,9 +1,21 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 import com.opd2515.switchtomac.EfispStore;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 public class EfispStoreTest {
     public static void main(String[] args) {
+        // 1. Device gate tests (Redline #4: OPD2515 / OP6548L1 only)
+        if (!EfispStore.isSupportedDevice("OPD2515", "OP6548L1")) throw new AssertionError("OPD2515/OP6548L1 rejected");
+        if (!EfispStore.isSupportedDevice("opd2515", "op6548l1")) throw new AssertionError("lowercase OPD2515 rejected");
+        if (!EfispStore.isSupportedDevice("OPD2515", "OPD2515")) throw new AssertionError("OPD2515/OPD2515 rejected");
+        if (EfispStore.isSupportedDevice("OPD2516", "OP6548L1")) throw new AssertionError("OPD2516 accepted");
+        if (EfispStore.isSupportedDevice("OPD2515", "other")) throw new AssertionError("unknown device accepted");
+        if (EfispStore.isSupportedDevice("Pixel 9", "tokay")) throw new AssertionError("non-OPPO device accepted");
+        if (EfispStore.isSupportedDevice(null, "OP6548L1")) throw new AssertionError("null model accepted");
+        if (EfispStore.isSupportedDevice("OPD2515", "")) throw new AssertionError("empty device accepted");
+
+        // 2. Partition block calculation & MZ header checks
         assertEq(767L, EfispStore.computeLastBlockIndex(3145728L), "lastBlock for 3MiB");
         expectThrows(() -> EfispStore.computeLastBlockIndex(512L * 1024L), "size < 1MiB");
         expectThrows(() -> EfispStore.computeLastBlockIndex(3145729L), "unaligned size");
@@ -11,6 +23,7 @@ public class EfispStoreTest {
         if (!EfispStore.hasMzHeader(new byte[]{'M', 'Z', 0, 0})) throw new AssertionError("MZ failed");
         if (EfispStore.hasMzHeader(new byte[]{0, 0, 0, 0})) throw new AssertionError("bad MZ accepted");
 
+        // 3. SuperFbStore RMW preservation & round-trip tests
         byte[] orig = new byte[4096];
         for (int i = 0; i < 2048; i++) orig[i] = (byte) ((i * 31 + 7) & 0xFF);
         byte[] slot1 = "SFB1||\\efisp\\custom.efi|Custom".getBytes(StandardCharsets.US_ASCII);

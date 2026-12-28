@@ -1,8 +1,10 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 package com.opd2515.switchtomac;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Arrays;
+import java.util.Locale;
 
 /**
  * Pure binary implementation of SuperFbStore (gbl_root_canoe SuperFbStore.c & SuperFbEntries.c).
@@ -29,6 +31,17 @@ public final class EfispStore {
     public static final String RECORD_ANDROID = "SFB1||\\efisp\\ABL_normal.efi|Normal Boot";
 
     private EfispStore() {}
+
+    /**
+     * Hard device gate (Redline #4): only permit efisp writes on OPPO Pad Mini (OPD2515 / OP6548L1).
+     */
+    public static boolean isSupportedDevice(String model, String device) {
+        String m = (model == null) ? "" : model.trim().toUpperCase(Locale.ROOT);
+        String d = (device == null) ? "" : device.trim().toUpperCase(Locale.ROOT);
+        boolean modelOk = m.equals("OPD2515") || m.startsWith("OPD2515_") || m.startsWith("OPD2515 ");
+        boolean deviceOk = d.equals("OP6548L1") || d.equals("OPD2515");
+        return modelOk && deviceOk;
+    }
 
     public static long computeLastBlockIndex(long efispSizeBytes) {
         if (efispSizeBytes < MIN_PARTITION_BYTES || (efispSizeBytes % BLOCK_SIZE) != 0) {

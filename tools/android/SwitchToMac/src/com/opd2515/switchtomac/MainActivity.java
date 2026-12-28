@@ -1,10 +1,14 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 package com.opd2515.switchtomac;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -28,7 +32,16 @@ import java.io.InputStreamReader;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+/**
+ * OPPO Pad Mini (OPD2515 / OP6548L1) Android -> macOS 0-button dual-boot switcher.
+ * Author: MarzerWong (https://github.com/MarzerWong)
+ */
 public class MainActivity extends Activity {
+
+    private static final String APP_VERSION = "v2.1";
+    private static final String AUTHOR_GITHUB_URL = "https://github.com/MarzerWong";
+    private static final String RELEASES_URL =
+            "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases";
 
     private static final String EFISP_DEV = "/dev/block/by-name/efisp";
     private static final String UNIXNU_ESP_DEV = "/dev/block/by-name/unixnu_esp";
@@ -39,6 +52,7 @@ public class MainActivity extends Activity {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
+    private TextView tvDeviceStatus;
     private TextView tvRootStatus;
     private TextView tvEfispStatus;
     private TextView tvEspStatus;
@@ -46,10 +60,13 @@ public class MainActivity extends Activity {
     private Button btnSwitchMac;
     private Button btnSetAndroid;
 
+    private boolean deviceSupported = false;
     private boolean hasRoot = false;
     private boolean efispValid = false;
     private boolean macReady = false;
     private long efispSize = 0L;
+    private String detectedModel = "";
+    private String detectedDevice = "";
     private String lastBootEntries = "";
     private String currentSlot0 = "";
 
@@ -73,6 +90,38 @@ public class MainActivity extends Activity {
 
         setContentView(buildUi());
         refreshStatus();
+    }
+
+    @Override
+    protected void onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null);
+        executor.shutdownNow();
+        super.onDestroy();
+    }
+
+    private boolean isUiAlive() {
+        return !isFinishing() && !isDestroyed();
+    }
+
+    private void showAlertIfAlive(String title, String message) {
+        if (!isUiAlive()) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(message)
+                .setPositiveButton("确定", null)
+                .show();
+    }
+
+    private void openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Exception e) {
+            if (isUiAlive()) {
+                Toast.makeText(this, "无法打开浏览器: " + url, Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     private int dp(int v) {
@@ -99,6 +148,21 @@ public class MainActivity extends Activity {
         return tv;
     }
 
+    private Button makeSmallActionButton(String label, int leftMarginDp, int rightMarginDp, View.OnClickListener listener) {
+        Button btn = new Button(this);
+        btn.setText(label);
+        btn.setAllCaps(false);
+        btn.setTextColor(Color.parseColor("#8B949E"));
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        btn.setBackground(roundedBg(Color.parseColor("#0D1117"), 10, Color.parseColor("#30363D"), 1));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        lp.leftMargin = dp(leftMarginDp);
+        lp.rightMargin = dp(rightMarginDp);
+        btn.setLayoutParams(lp);
+        btn.setOnClickListener(listener);
+        return btn;
+    }
+
     private View buildUi() {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Color.parseColor("#0D1117"));
@@ -119,7 +183,7 @@ public class MainActivity extends Activity {
         card.setLayoutParams(cardLp);
 
         TextView title = new TextView(this);
-        title.setText("OPPO Pad Mini 双系统切换 v2.0");
+        title.setText("OPPO Pad Mini 双系统切换 " + APP_VERSION);
         title.setTextColor(Color.WHITE);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -137,11 +201,13 @@ public class MainActivity extends Activity {
         statusBox.setBackground(roundedBg(Color.parseColor("#0D1117"), 16, Color.parseColor("#21262D"), 1));
         statusBox.setPadding(dp(18), dp(14), dp(18), dp(14));
 
-        tvRootStatus = makeStatusLine("⏳ KernelSU Root：检测中...");
+        tvDeviceStatus = makeStatusLine("⏳ 机型校验：检测中...");
+        tvRootStatus = makeStatusLine("⏳ Root 权限：检测中...");
         tvEfispStatus = makeStatusLine("⏳ efisp 引导分区：检测中...");
         tvEspStatus = makeStatusLine("⏳ macOS 双系统组件：检测中...");
         tvCurrentDefault = makeStatusLine("⏳ 当前开机默认项：读取中...");
 
+        statusBox.addView(tvDeviceStatus);
         statusBox.addView(tvRootStatus);
         statusBox.addView(tvEfispStatus);
         statusBox.addView(tvEspStatus);
@@ -182,38 +248,26 @@ public class MainActivity extends Activity {
         rowLp.topMargin = dp(10);
         row.setLayoutParams(rowLp);
 
-        Button btnRefresh = new Button(this);
-        btnRefresh.setText("刷新状态");
-        btnRefresh.setAllCaps(false);
-        btnRefresh.setTextColor(Color.parseColor("#8B949E"));
-        btnRefresh.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        btnRefresh.setBackground(roundedBg(Color.parseColor("#0D1117"), 10, Color.parseColor("#30363D"), 1));
-        LinearLayout.LayoutParams half1 = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        half1.rightMargin = dp(6);
-        btnRefresh.setLayoutParams(half1);
-        btnRefresh.setOnClickListener(v -> refreshStatus());
-
-        Button btnEntries = new Button(this);
-        btnEntries.setText("查看启动菜单");
-        btnEntries.setAllCaps(false);
-        btnEntries.setTextColor(Color.parseColor("#8B949E"));
-        btnEntries.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        btnEntries.setBackground(roundedBg(Color.parseColor("#0D1117"), 10, Color.parseColor("#30363D"), 1));
-        LinearLayout.LayoutParams half2 = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        half2.leftMargin = dp(6);
-        btnEntries.setLayoutParams(half2);
-        btnEntries.setOnClickListener(v -> showBootEntriesDialog());
-
-        row.addView(btnRefresh);
-        row.addView(btnEntries);
+        row.addView(makeSmallActionButton("刷新状态", 0, 4, v -> refreshStatus()));
+        row.addView(makeSmallActionButton("启动菜单", 4, 4, v -> showBootEntriesDialog()));
+        row.addView(makeSmallActionButton("检查更新", 4, 0, v -> openUrl(RELEASES_URL)));
         card.addView(row);
 
         TextView tip = new TextView(this);
-        tip.setText("说明：只改写 efisp 尾部 1 KiB 默认记录（不动 BDS.efi 本体，也不动其他分区），写入后强制回读 4096 B SHA-256 校验通过才重启。");
+        tip.setText("说明：零网络权限、仅适配 OPD2515 (OP6548L1)；只改写 efisp 尾部 1 KiB 默认记录（不动 BDS.efi 本体），写入后强制回读 4096 B SHA-256 校验通过才重启。");
         tip.setTextColor(Color.parseColor("#6E7681"));
         tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         tip.setPadding(0, dp(16), 0, 0);
         card.addView(tip);
+
+        TextView footer = new TextView(this);
+        footer.setText("SwitchToMac " + APP_VERSION + " · Author: MarzerWong (github.com/MarzerWong)");
+        footer.setTextColor(Color.parseColor("#58A6FF"));
+        footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        footer.setGravity(Gravity.CENTER_HORIZONTAL);
+        footer.setPadding(0, dp(12), 0, 0);
+        footer.setOnClickListener(v -> openUrl(AUTHOR_GITHUB_URL));
+        card.addView(footer);
 
         outer.addView(card);
         scroll.addView(outer);
@@ -278,10 +332,30 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void writeSlot0Verified(String targetRecord) throws Exception {
-        if (!hasRoot || !efispValid) {
-            throw new IllegalStateException("环境未通过安全检查，拒绝写入 efisp");
+    private void verifyHardwareModelOrThrow() {
+        String model = Build.MODEL;
+        String device = Build.DEVICE;
+        ShellResult propRes = runSu("printf '%s|%s' \"$(getprop ro.product.model)\" \"$(getprop ro.product.device)\"");
+        if (propRes.code == 0 && propRes.out.contains("|")) {
+            String[] parts = propRes.out.split("\\|", -1);
+            if (parts.length >= 2) {
+                if (!parts[0].trim().isEmpty()) model = parts[0].trim();
+                if (!parts[1].trim().isEmpty()) device = parts[1].trim();
+            }
         }
+        if (!EfispStore.isSupportedDevice(model, device)) {
+            throw new IllegalStateException(
+                    "机型硬门禁拦截：当前设备为 " + model + " / " + device + "，仅允许 OPPO Pad Mini (OPD2515 / OP6548L1) 写入 efisp！");
+        }
+    }
+
+    private void writeSlot0Verified(String targetRecord) throws Exception {
+        if (!deviceSupported || !hasRoot || !efispValid) {
+            throw new IllegalStateException("环境或机型未通过安全检查，拒绝写入 efisp");
+        }
+        // 0. Re-verify OPD2515 / OP6548L1 right before any block write (Redline #4)
+        verifyHardwareModelOrThrow();
+
         long lastBlock = EfispStore.computeLastBlockIndex(efispSize);
 
         // 1. Re-verify MZ header at block 0 right before writing
@@ -306,16 +380,16 @@ public class MainActivity extends Activity {
 
         try {
             String path = stage.getAbsolutePath();
-            // 5. Verify staged file size & SHA-256 as root, write last block with conv=notrunc, sync, readback SHA-256
+            // 5. Verify staged file size & SHA-256 using POSIX cut (toybox-safe, no awk), write with conv=notrunc, sync, readback SHA-256
             String cmd = "set -e; "
                     + "SZ=$(stat -c %s '" + path + "'); "
-                    + "SHA=$(sha256sum '" + path + "' | awk '{print $1}'); "
+                    + "SHA=$(sha256sum '" + path + "' | cut -d' ' -f1); "
                     + "if [ \"$SZ\" != \"4096\" ] || [ \"$SHA\" != \"" + expectedSha + "\" ]; then "
                     + "  echo \"PRE_CHECK_FAIL:$SZ:$SHA\"; exit 2; "
                     + "fi; "
                     + "dd if='" + path + "' of=" + EFISP_DEV + " bs=4096 seek=" + lastBlock + " count=1 conv=notrunc 2>/dev/null; "
                     + "sync; "
-                    + "RB=$(dd if=" + EFISP_DEV + " bs=4096 skip=" + lastBlock + " count=1 2>/dev/null | sha256sum | awk '{print $1}'); "
+                    + "RB=$(dd if=" + EFISP_DEV + " bs=4096 skip=" + lastBlock + " count=1 2>/dev/null | sha256sum | cut -d' ' -f1); "
                     + "echo \"READBACK:$RB\"";
             ShellResult wr = runSu(cmd);
             if (wr.code != 0) {
@@ -333,8 +407,23 @@ public class MainActivity extends Activity {
     private void refreshStatus() {
         setButtonsEnabled(false);
         executor.execute(() -> {
+            String model = Build.MODEL;
+            String device = Build.DEVICE;
+
             ShellResult idRes = runSu("id");
             boolean rootOk = (idRes.code == 0 && idRes.out.contains("uid=0"));
+
+            if (rootOk) {
+                ShellResult propRes = runSu("printf '%s|%s' \"$(getprop ro.product.model)\" \"$(getprop ro.product.device)\"");
+                if (propRes.code == 0 && propRes.out.contains("|")) {
+                    String[] parts = propRes.out.split("\\|", -1);
+                    if (parts.length >= 2) {
+                        if (!parts[0].trim().isEmpty()) model = parts[0].trim();
+                        if (!parts[1].trim().isEmpty()) device = parts[1].trim();
+                    }
+                }
+            }
+            boolean devOk = EfispStore.isSupportedDevice(model, device);
 
             boolean efispOk = false;
             long sizeBytes = 0L;
@@ -343,7 +432,7 @@ public class MainActivity extends Activity {
             String slot0 = "";
             String efispErr = "";
 
-            if (rootOk) {
+            if (rootOk && devOk) {
                 try {
                     ShellResult szRes = runSu("blockdev --getsize64 " + EFISP_DEV);
                     if (szRes.code != 0) {
@@ -372,6 +461,9 @@ public class MainActivity extends Activity {
                 entriesText = (catRes.code == 0) ? catRes.out : "";
             }
 
+            final boolean fDevOk = devOk;
+            final String fModel = model;
+            final String fDevice = device;
             final boolean fRoot = rootOk;
             final boolean fEfisp = efispOk;
             final long fSize = sizeBytes;
@@ -381,6 +473,12 @@ public class MainActivity extends Activity {
             final String fErr = efispErr;
 
             mainHandler.post(() -> {
+                if (!isUiAlive()) {
+                    return;
+                }
+                deviceSupported = fDevOk;
+                detectedModel = fModel;
+                detectedDevice = fDevice;
                 hasRoot = fRoot;
                 efispValid = fEfisp;
                 efispSize = fSize;
@@ -388,15 +486,30 @@ public class MainActivity extends Activity {
                 currentSlot0 = fSlot0;
                 lastBootEntries = fEntries;
 
+                if (fDevOk) {
+                    tvDeviceStatus.setText("✅ 机型校验：" + fModel + " (" + fDevice + ")");
+                    tvDeviceStatus.setTextColor(Color.parseColor("#3FB950"));
+                } else {
+                    tvDeviceStatus.setText("❌ 非适配机型：" + fModel + " (" + fDevice + ")，已禁止写盘");
+                    tvDeviceStatus.setTextColor(Color.parseColor("#F85149"));
+                }
+
                 if (fRoot) {
-                    tvRootStatus.setText("✅ KernelSU Root：已授权");
+                    tvRootStatus.setText("✅ Root 权限：已授权 (uid=0)");
                     tvRootStatus.setTextColor(Color.parseColor("#3FB950"));
                 } else {
-                    tvRootStatus.setText("❌ KernelSU Root：未授权（请在 KernelSU 中授予本应用超级用户权限）");
+                    tvRootStatus.setText("❌ Root 权限：未授权（请在 KernelSU / Magisk 中授权）");
                     tvRootStatus.setTextColor(Color.parseColor("#F85149"));
                 }
 
-                if (!fRoot) {
+                if (!fDevOk) {
+                    tvEfispStatus.setText("⛔ efisp 引导分区：非 OPD2515 已拒绝访问");
+                    tvEfispStatus.setTextColor(Color.parseColor("#F85149"));
+                    tvEspStatus.setText("⛔ macOS 双系统组件：非 OPD2515 已拒绝访问");
+                    tvEspStatus.setTextColor(Color.parseColor("#F85149"));
+                    tvCurrentDefault.setText("⛔ 当前开机默认项：已锁定");
+                    tvCurrentDefault.setTextColor(Color.parseColor("#F85149"));
+                } else if (!fRoot) {
                     tvEfispStatus.setText("⏳ efisp 引导分区：等待 Root 授权");
                     tvEfispStatus.setTextColor(Color.parseColor("#8B949E"));
                     tvEspStatus.setText("⏳ macOS 双系统组件：等待 Root 授权");
@@ -424,7 +537,7 @@ public class MainActivity extends Activity {
                     tvCurrentDefault.setTextColor(Color.parseColor("#58A6FF"));
                 }
 
-                setButtonsEnabled(true);
+                setButtonsEnabled(fDevOk);
             });
         });
     }
@@ -435,17 +548,21 @@ public class MainActivity extends Activity {
     }
 
     private void confirmSwitchToMac() {
+        if (!isUiAlive()) {
+            return;
+        }
+        if (!deviceSupported) {
+            showAlertIfAlive("机型不匹配",
+                    "当前设备为 " + detectedModel + " / " + detectedDevice + "，仅允许 OPPO Pad Mini (OPD2515 / OP6548L1) 使用。");
+            return;
+        }
         if (!hasRoot) {
-            Toast.makeText(this, "请先在 KernelSU 中授予本应用 Root 权限", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "请先在 KernelSU / Magisk 中授予本应用 Root 权限", Toast.LENGTH_LONG).show();
             refreshStatus();
             return;
         }
         if (!efispValid || !macReady) {
-            new AlertDialog.Builder(this)
-                    .setTitle("安全检查未通过")
-                    .setMessage("检测到 efisp 分区或 macOS 双系统文件未就绪，已拒绝写入以保护系统。")
-                    .setPositiveButton("确定", null)
-                    .show();
+            showAlertIfAlive("安全检查未通过", "检测到 efisp 分区或 macOS 双系统文件未就绪，已拒绝写入以保护系统。");
             return;
         }
         new AlertDialog.Builder(this)
@@ -462,20 +579,23 @@ public class MainActivity extends Activity {
         executor.execute(() -> {
             try {
                 writeSlot0Verified(EfispStore.RECORD_MACOS);
-                mainHandler.post(() -> btnSwitchMac.setText("校验 100% 通过，正在重启进入 macOS..."));
+                mainHandler.post(() -> {
+                    if (isUiAlive()) {
+                        btnSwitchMac.setText("校验 100% 通过，正在重启进入 macOS...");
+                    }
+                });
                 ShellResult rb = runSu("sync; svc power reboot || reboot");
                 if (rb.code != 0) {
                     throw new IllegalStateException("默认项已写入成功，但触发重启失败: " + rb.out);
                 }
             } catch (Exception e) {
                 mainHandler.post(() -> {
+                    if (!isUiAlive()) {
+                        return;
+                    }
                     btnSwitchMac.setText("一键切换到 macOS 27.3");
-                    setButtonsEnabled(true);
-                    new AlertDialog.Builder(this)
-                            .setTitle("切换已中止")
-                            .setMessage(e.getMessage())
-                            .setPositiveButton("确定", null)
-                            .show();
+                    setButtonsEnabled(deviceSupported);
+                    showAlertIfAlive("切换已中止", e.getMessage());
                     refreshStatus();
                 });
             }
@@ -483,8 +603,11 @@ public class MainActivity extends Activity {
     }
 
     private void setDefaultAndroidOnly() {
-        if (!hasRoot || !efispValid) {
-            Toast.makeText(this, "Root 或 efisp 校验未就绪", Toast.LENGTH_SHORT).show();
+        if (!isUiAlive()) {
+            return;
+        }
+        if (!deviceSupported || !hasRoot || !efispValid) {
+            Toast.makeText(this, "机型、Root 或 efisp 校验未就绪", Toast.LENGTH_SHORT).show();
             refreshStatus();
             return;
         }
@@ -494,28 +617,33 @@ public class MainActivity extends Activity {
             try {
                 writeSlot0Verified(EfispStore.RECORD_ANDROID);
                 mainHandler.post(() -> {
+                    if (!isUiAlive()) {
+                        return;
+                    }
                     btnSetAndroid.setText("仅将开机默认设为安卓（不重启）");
                     Toast.makeText(this, "✅ 已将默认项设为原厂安卓（SHA-256 回读校验通过）", Toast.LENGTH_LONG).show();
                     refreshStatus();
                 });
             } catch (Exception e) {
                 mainHandler.post(() -> {
+                    if (!isUiAlive()) {
+                        return;
+                    }
                     btnSetAndroid.setText("仅将开机默认设为安卓（不重启）");
-                    setButtonsEnabled(true);
-                    new AlertDialog.Builder(this)
-                            .setTitle("写入失败")
-                            .setMessage(e.getMessage())
-                            .setPositiveButton("确定", null)
-                            .show();
+                    setButtonsEnabled(deviceSupported);
+                    showAlertIfAlive("写入失败", e.getMessage());
                 });
             }
         });
     }
 
     private void showBootEntriesDialog() {
+        if (!isUiAlive()) {
+            return;
+        }
         String msg = hasRoot
                 ? (lastBootEntries.isEmpty() ? "(空)" : lastBootEntries)
-                : "请先在 KernelSU 中授予本应用超级用户权限。";
+                : "请先在 KernelSU / Magisk 中授予本应用超级用户权限。";
         new AlertDialog.Builder(this)
                 .setTitle(BOOTENTRIES)
                 .setMessage(msg)
