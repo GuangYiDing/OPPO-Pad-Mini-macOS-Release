@@ -5658,11 +5658,9 @@ extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uin
     IOFreeData(db, kCmdDbSize);
     if (rc != 0 || !addr) return -2;
     if (out_addr) *out_addr = addr;
+    if (out_idx)  *out_idx  = idx;
+
     IOLockLock(gRpmhLock);
-    const bool mxc = gNpuEnabled && strcmp(name, "mxc.lvl") == 0;
-    const uint32_t requested = idx;
-    if (mxc) idx = opd2515_rproc::cdspMxcVote(requested, gCdspMxcFloor);
-    if (out_idx) *out_idx = idx;
     constexpr unsigned kTcs = 1u;
     const uint32_t bit = 1u << kTcs;
     __atomic_fetch_and(&gRscDone, ~bit, __ATOMIC_ACQ_REL);
@@ -5684,7 +5682,6 @@ extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uin
     const unsigned m = qcom_rpmh_finish(&gRscLayout, kTcs, writes, 24);
     for (unsigned i = 0; i < m; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
     __atomic_fetch_and(&gRscDone, ~bit, __ATOMIC_ACQ_REL);
-    if (mxc && done) gMxcRequested = requested;
     IOLockUnlock(gRpmhLock);
     return done ? 0 : -60;
 }

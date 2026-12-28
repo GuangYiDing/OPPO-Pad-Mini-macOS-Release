@@ -49,11 +49,6 @@ struct CdspRpcState {
 };
 CdspRpcState gCdspCall = {};
 
-// Serialized with opd2515_rpmh_arc_vote. VPU/camera own a persistent MXC
-// request; dropping it to zero on DSP handover would also drop their vote.
-uint32_t gMxcRequested = 0;
-uint32_t gCdspMxcFloor = 0;
-
 bool cdspInspectImage(const OpdCdspImage &region, FwImg &img) {
     const ScmResult supported = callScm(QCOM_SCM_PAS_IS_SUPPORTED, qcom_scm_args(1, 0, 0, 0), region.pas, 0, 0);
     sm8845_usbcon_printf("[cdsp] %s PAS=%u supported x0=%lld x1=0x%llx\r\n",
@@ -120,15 +115,22 @@ opd2515_cdsp::Result cdspLoadState(bool on) {
     return ack ? Result::Confirmed : Result::Unconfirmed;
 }
 
-// All writers use the common TCS #1 lock, MXC floor and CE0 count.
+// The shared rail voter takes gRailLock before gRpmhLock. Raise MXC before
+// CX/NSP, drop it only after their release, never while holding gRpmhLock.
 // A release retries its hardware command only, never the software decrement.
 opd2515_cdsp::Result cdspSetVote(opd2515_cdsp::Vote vote, bool on) {
     using namespace opd2515_cdsp;
     if (vote == Vote::Load) return cdspLoadState(on);
+    if (vote == Vote::Rails && on) {
+        if (!opd_npu_accepting()) return Result::Skipped;
+        if (opd2515_rail_need(opd2515_rails::kCdsp, 0, opd2515_rails::kTurbo, 0))
+            return Result::Unconfirmed;
+    }
     IOLockLock(gRpmhLock);
     if (on && !opd_npu_accepting()) {
         IOLockUnlock(gRpmhLock);
-        return Result::Skipped;
+        // MXC may already be raised. The start owner must run rollback.
+        return vote == Vote::Rails ? Result::Unconfirmed : Result::Skipped;
     }
     const auto &r = gCdspRes;
     int rc = 0;
@@ -143,16 +145,12 @@ opd2515_cdsp::Result cdspSetVote(opd2515_cdsp::Vote vote, bool on) {
         const uint32_t vals[] = {on ? kBcmCommit | kBcmValid | 1u : kBcmCommit, on ? 3u : 0u};
         rc = rpmhDirectTcs1Locked(addr, vals, 2, on ? "cdsp CO0/XO on" : "cdsp CO0/XO release");
     } else {
-        const uint32_t floor = on ? r.level[CdspResources::Mxc] : 0;
-        const uint32_t vals[] = {
-            on ? r.level[CdspResources::Cx] : 0,
-            opd2515_rproc::cdspMxcVote(gMxcRequested, floor),
-            on ? r.level[CdspResources::Nsp] : 0,
-        };
-        rc = rpmhDirectTcs1Locked(r.addr, vals, 3, on ? "cdsp rails on" : "cdsp rails release");
-        if (on || !rc) gCdspMxcFloor = floor;
+        const uint32_t addr[] = {r.addr[CdspResources::Cx], r.addr[CdspResources::Nsp]};
+        const uint32_t vals[] = {on ? r.level[CdspResources::Cx] : 0, on ? r.level[CdspResources::Nsp] : 0};
+        rc = rpmhDirectTcs1Locked(addr, vals, 2, on ? "cdsp rails on" : "cdsp rails release");
     }
     IOLockUnlock(gRpmhLock);
+    if (vote == Vote::Rails && !on && !rc) rc = opd2515_rail_need(opd2515_rails::kCdsp, 0, 0, 0);
     return rc ? Result::Unconfirmed : Result::Confirmed;
 }
 

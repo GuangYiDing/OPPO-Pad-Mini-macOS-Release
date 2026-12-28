@@ -3403,6 +3403,7 @@ sources = [
     KITS / 'Opd2515MicGain.h',
     KITS / 'Opd2515MicSource.h',
     KITS / 'Opd2515Rproc.h',
+    KITS / 'Opd2515Rails.h', KITS / 'Opd2515SleepPlan.h',
     KITS / 'Opd2515CdspProto.h', KITS / 'Opd2515CdspStart.h', KITS / 'Opd2515NpuReserve.h',
     KITS / 'Opd2515CdspRpc.h', KITS / 'Opd2515Cdsp.inc', KITS / 'Opd2515NpuPower.h',
     npu_svc_src, npu_dma_src, ane_svc_src,
