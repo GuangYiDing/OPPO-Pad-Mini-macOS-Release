@@ -120,7 +120,9 @@ constexpr uint32_t kIntf1Frame   = 0x18f0acu;
 
 constexpr uint32_t kDisplaySid   = 0x800u;
 constexpr uint32_t kFsrFault     = 0x1feu | (1u << 30) | (1u << 31);
-constexpr uint32_t kSctlrOn      = (1u << 12) | (1u << 5) | (1u << 2) | (1u << 1) | (1u << 0); // ASIDPNE|CFRE|AFE|TRE|M
+// ASIDPNE|HUPCF|CFRE|AFE|TRE|M. HUPCF: a fault nobody has cleared yet does not end the fetches after it. Without it a still picture would stay black.
+// Whether an SMMU can do that is up to its maker (Arm IHI 0062, 3.7.3), and the bit can be written either way.
+constexpr uint32_t kSctlrOn      = (1u << 12) | (1u << 8) | (1u << 5) | (1u << 2) | (1u << 1) | (1u << 0);
 constexpr uint32_t kSctlrCheck   = kSctlrOn & ~(1u << 12);   // read back after a sleep
 constexpr uint32_t kTcr32Bit     = (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8) | 32u;     // EPD1, IS WB, 4KB, T0SZ=32
 constexpr uint32_t kTcrLpae      = (1u << 31) | (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8);
@@ -243,6 +245,8 @@ struct DirectState {
     uint32_t lastStride = 0;
 };
 static DirectState gDir;
+static opd2515_disp::FaultRun gFaultRun = {};   // under gCb3Lock
+static_assert(opd2515_disp::kFaultClean >= kSlots, "a bad slot has to come back before its faults are forgotten");
 static volatile uint32_t gFlipHold = 0u;   // pictures are only remembered
 static opd2515_dispgate::Gate gMdss = {};  // shut while the display's power domains are off
 struct MdssUse : opd2515_dispgate::Use {
@@ -1910,16 +1914,43 @@ static void flipLocked(uint32_t iova, uint32_t stride) {
     gDir.flipCount++;
 }
 
+// Before a flip of either display: both fetch through the same bank. A fault costs the picture it hit: it is counted, told and cleared, and the pictures
+// go on. True once they are no accident any more: direct scan-out has to end. `found` counts those that the external display's flips came upon.
+// Thread context.
+__attribute__((noinline))
+static bool faultsRun(uint32_t *found = nullptr) {
+    uint32_t fsr = mmioRd32(gDir.smmu, gDir.cbOff + 0x58u), farLo = 0u, farHi = 0u, seen = 0u;
+    if ((fsr & kFsrFault) == 0u && gFaultRun.row == 0u) return gFaultRun.over;
+    if (gCb3Lock) IOLockLock(gCb3Lock);
+    const bool before = gFaultRun.over;
+    fsr = mmioRd32(gDir.smmu, gDir.cbOff + 0x58u);   // the other display's flip may have had it meanwhile
+    if (fsr & kFsrFault) {
+        farLo = mmioRd32(gDir.smmu, gDir.cbOff + 0x60u);   // only valid until the status is cleared
+        farHi = mmioRd32(gDir.smmu, gDir.cbOff + 0x64u);
+        mmioWr32(gDir.smmu, gDir.cbOff + 0x58u, fsr);
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        opd2515_disp::faultFound(gFaultRun, static_cast<uint32_t>(ns / NSEC_PER_MSEC));
+        seen = ++gDir.faultCount;
+        if (found) ++*found;
+    } else {
+        opd2515_disp::faultNone(gFaultRun);
+    }
+    const bool over = gFaultRun.over;
+    if (gCb3Lock) IOLockUnlock(gCb3Lock);
+    if (seen != 0u && (seen <= 8u || seen % 1000u == 0u || over != before)) {   // the one that ends it is always told
+        sm8845_usbcon_printf("\r\n[dpu] display fault #%u: CB%u FSR=0x%08x FAR=0x%08x%08x, cleared, %s\r\n",
+                             seen, gDir.bank, fsr, farHi, farLo, over ? "too many" : "the pictures go on");
+    }
+    return over;
+}
+
 bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
     const MdssUse use;
     if (!gDir.live) return false;
-    const uint32_t fsr = use.ok && !flipsHeld() ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
-    if (fsr & kFsrFault) {
-        gDir.faultCount++;
-        sm8845_usbcon_printf(
-            "\r\n[dpu] DIRECT FAULT on flip #%u: CB%u FSR=0x%08x FAR=0x%08x%08x -> rolling back to CPU copy\r\n",
-            gDir.flipCount, gDir.bank, fsr,
-            mmioRd32(gDir.smmu, gDir.cbOff + 0x64u), mmioRd32(gDir.smmu, gDir.cbOff + 0x60u));
+    if (use.ok && !flipsHeld() && faultsRun()) {   // held: nothing goes to the pipes, the next one that does looks
+        sm8845_usbcon_printf("\r\n[dpu] DIRECT FAULT on flip #%u: too many faults, %u since the start -> rolling back to CPU copy\r\n",
+                             gDir.flipCount, gDir.faultCount);
         opd2515_dpu_direct_undo();
         return false;
     }
@@ -2577,7 +2608,7 @@ namespace {
 struct DpoState {
     bool                 inited;
     IOLock              *lock;
-    IOLock              *flipLock;   // leaf lock: ONLY opd2515_dpout_flip & hwOn=0 transition (strict DAG)
+    IOLock              *flipLock;   // leaf lock but for gCb3Lock: ONLY opd2515_dpout_flip & hwOn=0 transition (strict DAG)
     volatile uint32_t    wantMode;   // 0=off, 1=macOS desktop, 2=RAM 8-bar test pattern
     volatile uint32_t    hwOn;
     volatile uint32_t    killed;
@@ -3015,14 +3046,8 @@ bool opd2515_dpout_flip(uint32_t iova, uint32_t stride,
         if (gDpo.flipLock) IOLockUnlock(gDpo.flipLock);
         return false;
     }
-    const uint32_t fsr = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
-    if (fsr & kFsrFault) {
-        gDpo.directFaults++;
-        const uint32_t farHi = mmioRd32(gDir.smmu, gDir.cbOff + 0x64u);
-        const uint32_t farLo = mmioRd32(gDir.smmu, gDir.cbOff + 0x60u);
+    if (faultsRun(&gDpo.directFaults)) {   // the panel's next flip ends direct scan-out, this display's included
         if (gDpo.flipLock) IOLockUnlock(gDpo.flipLock);
-        sm8845_usbcon_printf("[dpout] DIRECT FAULT on flip #%u: CB%u FSR=0x%08x FAR=0x%08x%08x\r\n",
-                             gDpo.directFlips, gDir.bank, fsr, farHi, farLo);
         return false;
     }
     const uint32_t mixers = (gDpo.mixers == 2u) ? 2u : 1u;

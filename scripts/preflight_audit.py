@@ -1991,6 +1991,15 @@ def gate_c_host_unit_test(
             ],
         ),
         (
+            "test_display_fault",
+            "tests/test_display_fault.py",
+            [
+                "board/opd2515/package/Opd2515DpuProbe.cpp",
+                "board/opd2515/package/Opd2515DisplayProto.h",
+                "board/opd2515/package/Opd2515DispGate.h",
+            ],
+        ),
+        (
             "test_panel_mask_rebuild",
             "tests/test_panel_mask_rebuild.py",
             [

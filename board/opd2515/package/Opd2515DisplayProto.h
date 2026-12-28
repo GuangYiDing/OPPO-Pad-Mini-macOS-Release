@@ -851,4 +851,39 @@ inline bool copySubrectWithBlackBars(volatile void *dstBase, uint64_t dstBytes,
     return true;
 }
 
+// ============================================================================
+// 9. Faults of the Display's Translation
+// ============================================================================
+// One fault costs the picture it hit: the stock device tree calls the display's faults "non-fatal" (qcom,smmu_sde_unsec_cb), and the stock kernel tells
+// a fault, clears it and goes on. More than kFaultMax flips that found one are a table or a surface that is really wrong, if they came
+//   within kFaultMs, or
+//   with less than kFaultClean clean flips after each: a fault that stays while new pictures are rare (a clock, a cursor). Used in turn, one bad slot of the
+//   four comes back after three clean flips.
+// An accident is over with the next picture. Two flips find it at most, the second one if the bad picture was fetched once more before the next was taken
+// over; so it does not come near nine. The numbers are our choice.
+constexpr uint32_t kFaultMs    = 2000u;
+constexpr uint32_t kFaultMax   = 8u;
+constexpr uint32_t kFaultClean = 4u;
+
+struct FaultRun {
+    uint32_t sinceMs, count;   // within kFaultMs
+    uint32_t row, clean;       // flips that found one, and the clean ones since the last of them
+    bool over;                 // stays: direct scan-out does not come back before a restart
+};
+
+inline void faultFound(FaultRun &run, uint32_t nowMs) {
+    if (run.count == 0u || nowMs - run.sinceMs > kFaultMs) {
+        run.sinceMs = nowMs;
+        run.count = 0u;
+    }
+    run.clean = 0u;
+    ++run.count;
+    ++run.row;
+    if (run.count > kFaultMax || run.row > kFaultMax) run.over = true;
+}
+
+inline void faultNone(FaultRun &run) {
+    if (run.row != 0u && ++run.clean >= kFaultClean) run.row = 0u;
+}
+
 } // namespace opd2515_disp

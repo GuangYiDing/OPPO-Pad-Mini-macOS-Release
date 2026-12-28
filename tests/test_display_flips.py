@@ -54,6 +54,11 @@ template <class T> static T exchanged(volatile T *p, T v) { const T was = *p; *p
 #define __atomic_load_n(p, order) loaded(p)
 #define __atomic_exchange_n(p, v, order) exchanged(p, v)
 #include "Opd2515DispGate.h"
+#include "Opd2515DisplayProto.h"
+#define NSEC_PER_MSEC 1000000ull
+static uint64_t mach_absolute_time() { return 5000u; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t * NSEC_PER_MSEC; }
+static opd2515_disp::FaultRun gFaultRun;
 
 constexpr uint32_t kFsrFault = 0x1feu, kPanelStride = 6720u, kFlushMask = 3u, kCtl0FlushOff = 0x20018u, kRecAddr = 0x4cu, kRecStride = 0x5cu, kVigRec0[2] = {0x2d000u, 0x36000u};
 struct Direct { volatile uint8_t *mdss, *smmu; bool live; uint32_t flipCount, lastIova, lastStride, cbOff, bank, faultCount; };
@@ -66,6 +71,7 @@ static uint32_t mmioRd32(volatile uint8_t *, uint32_t) { point(); return gFault;
 static void mmioWr32(volatile uint8_t *, uint32_t off, uint32_t v) {
     CHECK(!opd2515_dispgate::isClosed(gMdss));
     ++gWrites;
+    if (off == 0x58u) gFault &= ~v;      // ones clear the fault
     for (uint32_t p = 0u; p < 2u; ++p) if (off == kVigRec0[p] + kRecAddr) gStaged[p] = v;
     if (off == kCtl0FlushOff) { gShown[0] = gStaged[0]; gShown[1] = gStaged[1]; }
     point();
@@ -162,8 +168,7 @@ int main() {
     gFlipHold = 1u;                          // nothing goes to the pipes: it is looked at when something does
     CHECK(opd2515_dpu_flip(kNew, kPanelStride) && gShown[0] == kOld && gDir.faultCount == 0u && gDir.lastIova == kNew);
     gFlipHold = 0u;
-    CHECK(!opd2515_dpu_flip(kNewest, kPanelStride) && !gDir.live && gDir.faultCount == 1u && gShown[0] == kOld);
-    CHECK(!opd2515_dpu_flip(kNewest, kPanelStride) && gShown[0] == kOld && !gLockMemory.held);
+    CHECK(opd2515_dpu_flip(kNewest, kPanelStride) && gDir.live && gFault == 0u && gDir.faultCount == 1u && gShown[0] == kNewest && !gLockMemory.held);
     std::puts("panel: ok");
     return 0;
 }
