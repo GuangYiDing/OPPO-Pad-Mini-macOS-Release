@@ -31,6 +31,7 @@
 #include "Opd2515DispIdle.h"
 #include "Opd2515IdleDisplay.h"
 #include "Opd2515DispGate.h"
+#include "Opd2515AodProto.h"
 #include "Opd2515Backlight.h"
 #include "Opd2515AuxProto.h"
 #include "Opd2515Colour.h"
@@ -72,10 +73,22 @@ void     dpoPrintStatus(void);
 int      opd2515_dpu_power_save(void);
 int      opd2515_dpu_power_back(void);
 uint32_t opd2515_dpu_rest_state(void);
+uint32_t opd2515_dpu_aod_map(const uint64_t *pages, uint32_t count);
+int      opd2515_dpu_aod_show(uint32_t address, uint32_t level, uint64_t epoch);
+int      opd2515_dpu_aod_renew(uint32_t address);
+int      opd2515_dpu_aod_dark(void);
+uint32_t opd2515_dpu_aod_shown(void);
+void     opd2515_aod_init(void);                 // Opd2515Aod.cpp
+bool     opd2515_aod_begin(uint64_t epoch);
+void     opd2515_aod_status(void);
 }
 
-static int powerBackLocked(uint32_t *bankWords);   // both further down
+static int powerBackLocked(uint32_t *bankWords);   // all further down
 static bool externalIdle(void);
+static bool aodLinkUpLocked(volatile uint8_t *dsi, volatile uint8_t *pkt);
+static bool aodBackLocked(volatile uint8_t *dsi, volatile uint8_t *pkt);
+static bool aodLeaveLateLocked(volatile uint8_t *dsi, volatile uint8_t *pkt);
+static void aodGoneLocked(void);
 
 namespace {
 
@@ -232,6 +245,9 @@ static opd2515_dispgate::Gate gMdss = {};  // shut while the display's power dom
 struct MdssUse : opd2515_dispgate::Use {
     MdssUse() : Use(gMdss) {}
 };
+static volatile uint32_t gAodShown = 0u;   // the level of the always-on picture, 0 = none is shown; written under gDsiLock
+static opd2515_aod::Leave gAodLeave = {};  // under gDsiLock
+static bool gAodEnding = false;            // under gDsiLock: shown, but the way to a dark panel has begun, "display off" may arrive or not
 
 static inline uint64_t *ptPage(uint32_t idx) {
     return reinterpret_cast<uint64_t *>(gDir.tablesVa + static_cast<size_t>(idx) * 4096u);
@@ -1202,8 +1218,12 @@ void recordDcs(bool sent, uint32_t bit, const char *stage) {
     else gPanelResult.lastFailure = stage;
 }
 
-bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
+bool runDsiPanelSleep(bool sleepIn, uint64_t epoch, bool onlyAod = false) {
     if (gDsiLock) IOLockLock(gDsiLock);
+    if (onlyAod && gAodShown == 0u) {   // the screen was lit meanwhile
+        if (gDsiLock) IOLockUnlock(gDsiLock);
+        return true;
+    }
     // The platform sleep may have taken the display's power between the caller's decision and this lock.
     if (opd2515_dispgate::isClosed(gMdss)) {
         uint32_t bank = 0u;
@@ -1239,6 +1259,8 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         gPanelAsleep = true;
         __atomic_fetch_add(&gAlsRampGen, 1u, __ATOMIC_ACQ_REL);
         (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
+        const bool deaf = gAodShown != 0u && !aodLinkUpLocked(dsi, pkt) && gUlpsActive != 0u;   // all of the following is sent all the same
+        gAodEnding = gAodShown != 0u;
         uint32_t bl0[2]  = { 0xc0390003u, 0x00000051u };
         uint32_t dOff[1] = { 0x80050028u }; // DCS Display Off (0x28)
         uint32_t sIn[1]  = { 0x80050010u }; // DCS Sleep In (0x10)
@@ -1247,6 +1269,7 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         recordDcs(dsi0SendDma(dsi, pkt, dOff, 1u, 4u, "DCS_DISPOFF(0x28)"), 2u, "displayOff");
         IOSleep(20);
         recordDcs(dsi0SendDma(dsi, pkt, sIn,  1u, 4u, "DCS_SLPIN(0x10)"), 4u, "sleepIn");
+        if (gAodShown != 0u && opd2515_aod::isDark(!deaf, gPanelResult.dcsMask)) aodGoneLocked();   // else it is still lit, and Opd2515Aod.cpp tries again
         IOSleep(120);
         if (!__atomic_load_n(&gUlpsEnable, __ATOMIC_ACQUIRE))
             gPanelResult.lastFailure = "ulpsDisabled";
@@ -1255,6 +1278,8 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         sm8845_usbcon_printf("\r\n[dpu] panel SLEEP IN dma=0x%x (bl=0, 0x28, 0x10, ulps=%u)\r\n",
                              gPanelResult.dcsMask, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
     } else {
+        const bool ending = gAodEnding;
+        const bool awake = gAodShown != 0u && aodBackLocked(dsi, pkt) && !ending;   // the clock was shown: the panel never slept, it needs neither 0x11 nor 0x29
         if (__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE)) {
             if (!dsi0ExitUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5)) {
                 cleanCycle = false;
@@ -1265,10 +1290,15 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         }
         uint32_t sOut[1] = { 0x80050011u }; // DCS Sleep Out (0x11)
         uint32_t dOn[1]  = { 0x80050029u }; // DCS Display On (0x29)
-        recordDcs(dsi0SendDma(dsi, pkt, sOut, 1u, 4u, "DCS_SLPOUT(0x11)"), 1u, "sleepOut");
-        IOSleep(120);
-        recordDcs(dsi0SendDma(dsi, pkt, dOn,  1u, 4u, "DCS_DISPON(0x29)"), 2u, "displayOn");
-        IOSleep(20);
+        if (awake) {
+            gPanelResult.dcsMask = 3u;
+        } else {
+            recordDcs(dsi0SendDma(dsi, pkt, sOut, 1u, 4u, "DCS_SLPOUT(0x11)"), 1u, "sleepOut");
+            IOSleep(120);
+            if (!aodLeaveLateLocked(dsi, pkt)) gPanelResult.lastFailure = "aodLeave";
+            recordDcs(dsi0SendDma(dsi, pkt, dOn,  1u, 4u, "DCS_DISPON(0x29)"), 2u, "displayOn");
+            IOSleep(20);
+        }
         int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED);
         if (pct < 5) pct = 55;
         uint32_t lvl = __atomic_load_n(&gBlAppliedDbv, __ATOMIC_ACQUIRE);
@@ -1421,7 +1451,8 @@ int opd2515DpuUsbconCmd(const char *line) {
             "\r\n[dpu] commands:\r\n"
             "  dpu probe         - read-only dump (MDSS/CTL/VIG + INTF/TEAR + DSI0 + Display SMMU)\r\n"
             "  dpu pipes|intf|dsi|smmu - individual read-only dumps\r\n"
-            "  dpu direct        - show DPU 13.0 direct-scanout status\r\n");
+            "  dpu direct        - show DPU 13.0 direct-scanout status\r\n"
+            "  dpu aod           - the clock on the dark screen\r\n");
         sm8845_usbcon_printf(
             "  dpu direct off    - safely roll back DPU direct scanout to GOP 0xfc800000 + CB3 bypass\r\n"
             "  dpu dcs_read      - read BOE XN254 panel power mode (DCS 0x0a, expect 0x9c)\r\n"
@@ -1625,6 +1656,10 @@ int opd2515DpuUsbconCmd(const char *line) {
     }
     if (strcmp(arg, "dpout") == 0) {
         dpoPrintStatus();
+        return 1;
+    }
+    if (strcmp(arg, "aod") == 0) {
+        opd2515_aod_status();
         return 1;
     }
     sm8845_usbcon_printf("\r\n[dpu] unknown subcommand; try 'dpu help'\r\n");
@@ -1846,7 +1881,7 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
     return kSlotBase + slot * kSlotBytes;
 }
 
-static bool flipsHeld(void) { return __atomic_load_n(&gFlipHold, __ATOMIC_ACQUIRE) != 0u; }
+static bool flipsHeld(void) { return __atomic_load_n(&gFlipHold, __ATOMIC_SEQ_CST) != 0u; }
 
 // Under gCb3Lock: whether the pipes are free, what they show and which picture is the newest change together. macOS's flips and flipsBack() come from
 // two threads. The gate is asked here, too: it may have been opened while this waited for the lock.
@@ -2025,6 +2060,7 @@ void opd2515_dpu_panel_result(OpdPanelResult *out) {
 }
 
 bool opd2515_dpu_panel_transition(bool sleep, uint64_t epoch) {
+    if (sleep && opd2515_aod_begin(epoch)) return true;   // off, as far as everybody else is concerned
     return runDsiPanelSleep(sleep, epoch);
 }
 
@@ -2124,6 +2160,218 @@ int opd2515_dpu_power_back(void) {
     if (gDsiLock) IOLockUnlock(gDsiLock);
     if (rc != 0 || bank) sm8845_usbcon_printf("\r\n[dpu] display power back: rc=%d, translation words written again: %u\r\n", rc, bank);
     return rc;
+}
+
+// ---- Always-on display ----
+// Opd2515Aod.cpp decides and draws, Opd2515AodProto.h has the panel's commands and the order on the link. While our picture is shown everything
+// else sees a panel that sleeps with its lanes at rest: the same flags, and macOS's newest picture waiting in the pipes.
+constexpr uint32_t kAodIova = 0x94000000u, kAodTables = 9u;   // behind the external display's memory; 18 MiB of addresses, one more page per table
+static_assert(kAodIova >= kDpoIova + (kDpoL3Count << 21), "the external display's addresses end before");
+static volatile uint8_t *gAodLink = nullptr;                  // the DSI host and its PHY
+
+struct AodIo {
+    static uint32_t rd(uint32_t off) { return off >= opd2515_aod::kDsi ? mmioRd32(gAodLink, off - opd2515_aod::kDsi) : mmioRd32(gDir.mdss, off); }
+    static void wr(uint32_t off, uint32_t v) {
+        if (off >= opd2515_aod::kDsi) mmioWr32(gAodLink, off - opd2515_aod::kDsi, v); else mmioWr32(gDir.mdss, off, v);
+    }
+    static uint64_t now() {   // 19.2 MHz
+        uint64_t t = 0;
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
+        return t * 10u / 192u;
+    }
+    static void us(uint32_t n) { IODelay(n); }
+    static void nap() { IOSleep(1); }
+};
+static bool aodSend(volatile uint8_t *dsi, volatile uint8_t *pkt, const opd2515_aod::Batch &b, const char *label) {
+    bool ok = !b.bad;
+    for (uint32_t i = 0u; i < b.count && ok; ++i) ok = dsi0SendDma(dsi, pkt, b.pkt[i].words, b.pkt[i].nWords, b.pkt[i].byteLen, label, true);
+    return ok;
+}
+static bool aodLeave(volatile uint8_t *dsi, volatile uint8_t *pkt, const char *label) {   // out of the low power mode
+    return gAodLeave.now([&]() { return aodSend(dsi, pkt, opd2515_aod::leaveBatch(), label); });
+}
+static bool aodLeaveLateLocked(volatile uint8_t *dsi, volatile uint8_t *pkt) {   // what an earlier way out did not deliver
+    return gAodLeave.late([&]() { return aodSend(dsi, pkt, opd2515_aod::leaveBatch(), "AOD leave, late"); });
+}
+
+static bool flipsOut(void) {   // nobody is in opd2515_dpu_flip() any more
+    for (uint32_t ms = 0u; ms < 100u && !opd2515_dispgate::isEmpty(gMdss); ++ms) IOSleep(1);
+    return opd2515_dispgate::isEmpty(gMdss);
+}
+// From here to aodGive() the pipes are ours, macOS's pictures are only remembered. false = somebody is still at them, or macOS has gone back to its
+// other way to the screen: our address means nothing then.
+static bool aodTake(opd2515_aod::Picture *theirs) {
+    __atomic_store_n(&gFlipHold, 1u, __ATOMIC_SEQ_CST);
+    const bool ours = flipsOut() && gDir.live;
+    *theirs = {gDir.lastIova, gDir.lastStride};
+    return ours;
+}
+// macOS's newest picture waits in the pipes again, also one that came just now.
+static void aodGive(bool ours) {
+    AodIo io;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const opd2515_aod::Picture newest = {gDir.lastIova, gDir.lastStride};
+        if (ours) opd2515_aod::point(io, newest);
+        __atomic_store_n(&gFlipHold, 0u, __ATOMIC_SEQ_CST);
+        if (!ours || (flipsOut() && gDir.lastIova == newest.address)) return;
+        __atomic_store_n(&gFlipHold, 1u, __ATOMIC_SEQ_CST);
+        (void)flipsOut();
+    }
+    __atomic_store_n(&gFlipHold, 0u, __ATOMIC_SEQ_CST);
+}
+// One at an address of ours is taken back: macOS's next picture would end the direct way to the screen because of it.
+static bool aodFault(void) {
+    const uint32_t fsr = mmioRd32(gDir.smmu, gDir.cbOff + 0x58u);
+    if ((fsr & kFsrFault) == 0u) return false;
+    const uint32_t at = mmioRd32(gDir.smmu, gDir.cbOff + 0x60u);
+    if (at >= kAodIova && at < kAodIova + (kAodTables << 21)) mmioWr32(gDir.smmu, gDir.cbOff + 0x58u, fsr);
+    return true;
+}
+
+static int aodShowLocked(volatile uint8_t *dsi, volatile uint8_t *pkt, uint32_t address, opd2515_aod::Level level) {
+    using namespace opd2515_aod;
+    AodIo io;
+    const uint32_t bl0[2] = {0xc0390003u, 0x00000051u};
+    gPanelAsleep = true;   // nobody else sends anything now, also not after a failure: the caller switches the panel off then
+    (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
+    int rc = dsi0SendDma(dsi, pkt, bl0, 2u, 8u, "AOD dark", true) ? 0 : -10;
+    IOSleep(16);
+    arefHold(true);
+    const uint32_t every = io.rd(kRepeat);
+    if ((every & kRepeatOn) != 0u) __atomic_store_n(&gSavedAutoref, every, __ATOMIC_RELEASE);
+    Picture theirs = {};
+    const bool ours = aodTake(&theirs);
+    if (!ours && rc == 0) rc = -11;
+    if (rc == 0 && !sendPicture(io, Picture{address, kPanelStride}, kFrameLimitUs)) rc = -12;
+    if (rc == 0 && aodFault()) rc = -13;
+    if (rc == 0 && !aodSend(dsi, pkt, enterBatch(level), "AOD enter")) rc = -14;
+    if (rc == 0 && !dsi0EnterUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5)) rc = -15;
+    if (rc <= -14) (void)aodLeave(dsi, pkt, "AOD undo");
+    aodGive(ours);
+    if (rc == 0) {
+        gAodShown = level;
+    } else {   // as it was, for the usual way to switch the panel off
+        io.wr(kRepeat, every);
+        arefHold(false);
+    }
+    return rc;
+}
+
+// Addresses for the picture: `count` pages of 4 KiB. Tables of their own, made at the first use. 0 = no.
+uint32_t opd2515_dpu_aod_map(const uint64_t *pages, uint32_t count) {
+    static IOBufferMemoryDescriptor *tables = nullptr;
+    if (tables || !gDir.live || !gCb3Lock || !pages || count == 0u || count > kAodTables * 512u) return 0u;
+    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+        static_cast<mach_vm_size_t>(kAodTables) * 4096u, 0x000000ffffffffffULL);
+    if (!buf) return 0u;
+    IOByteCount len = 0;
+    uint64_t *l3 = buf->prepare() == kIOReturnSuccess ? static_cast<uint64_t *>(buf->getBytesNoCopy()) : nullptr;
+    const uint64_t pa = l3 ? buf->getPhysicalSegment(0, &len, kIOMemoryMapperNone) : 0u;
+    if (!pa || (pa & 0xfffu) != 0u || len < static_cast<IOByteCount>(kAodTables) * 4096u) { buf->release(); return 0u; }
+    for (uint32_t i = 0u; i < kAodTables * 512u; ++i) l3[i] = i < count ? pteLeafRo(pages[i]) : 0ULL;
+    cleanDcacheRange(l3, static_cast<size_t>(kAodTables) * 4096u);
+    IOLockLock(gCb3Lock);
+    uint64_t *l2 = ptPage(1) + ((kAodIova >> 21) & 0x1ffu);
+    for (uint32_t k = 0u; k < kAodTables; ++k) l2[k] = (pa + static_cast<uint64_t>(k) * 4096u) | 3ULL;
+    cleanDcacheRange(l2, kAodTables * sizeof(uint64_t));
+    cbTlbAll();
+    IOLockUnlock(gCb3Lock);
+    tables = buf;
+    return kAodIova;
+}
+
+// 0 = the panel shows the picture at `address` in its low power mode and rests. Below -9 it is dark and has to be switched off the usual way,
+// above that nothing was done.
+int opd2515_dpu_aod_show(uint32_t address, uint32_t level, uint64_t epoch) {
+    if (!gDsiLock || !address || !gDir.live || !externalIdle()) return -1;
+    IOLockLock(gDsiLock);
+    if (!gAodLink) (void)mapMmio(kDsi0Phys, 0x2000u, &gAodLink);
+    int rc = -2;
+    volatile uint8_t *pkt = nullptr;
+    const bool can = gAodLink && gDir.live && gDir.lastIova != 0u && !opd2515_dispgate::isClosed(gMdss) && !gPanelAsleep && gFlipHold == 0u &&
+                     __atomic_load_n(&gUlpsEnable, __ATOMIC_ACQUIRE) != 0u && !aodFault();
+    IOMemoryMap *pktMap = can ? mapMmio(kDsiPktPhys, 0x1000u, &pkt) : nullptr;
+    if (pktMap) {
+        rc = aodShowLocked(gAodLink, pkt, address, static_cast<opd2515_aod::Level>(level));
+        pktMap->release();
+    }
+    if (rc == 0) {
+        gPanelResult.epoch = epoch;
+        gPanelResult.dcsMask = 7u;
+        gPanelResult.sleepIn = gPanelResult.valid = true;
+    }
+    IOLockUnlock(gDsiLock);
+    return rc;
+}
+
+static void aodGoneLocked(void) {   // our picture is not shown any more
+    gAodShown = 0u;
+    gAodEnding = false;
+}
+// The way out of the low power mode, dark, before any frame. The panel sleeps no longer after this, its lanes are awake.
+static bool aodLinkUpLocked(volatile uint8_t *dsi, volatile uint8_t *pkt) {
+    AodIo io;
+    const uint32_t clock = __atomic_load_n(&gSavedPhyClkLn, __ATOMIC_ACQUIRE);
+    uint32_t rest = __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE);
+    gAodLeave.owed = true;
+    if (rest != 0u) {
+        rest = opd2515_aod::lanesWake(io, clock);
+        if (rest != 0u) rest = opd2515_aod::lanesWake(io, clock);
+        __atomic_store_n(&gUlpsActive, rest, __ATOMIC_RELEASE);
+        if (rest == 0u) __atomic_fetch_add(&gUlpsExitCnt, 1u, __ATOMIC_RELAXED);
+    }
+    return rest == 0u && aodLeave(dsi, pkt, "AOD leave");
+}
+// The screen is wanted: macOS's newest picture reaches the panel while it is dark, the caller sets the brightness. As long as the usual way takes
+// (0x11 and 0x29 with their waits), so that macOS has the same time for a fresh picture. false = the usual way has to follow.
+static bool aodBackLocked(volatile uint8_t *dsi, volatile uint8_t *pkt) {
+    constexpr uint32_t kDarkUs = 140000u;
+    AodIo io;
+    const uint64_t t0 = io.now();
+    const bool left = aodLinkUpLocked(dsi, pkt);
+    aodGoneLocked();
+    if (__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) != 0u) return false;
+    const uint32_t every = __atomic_load_n(&gSavedAutoref, __ATOMIC_ACQUIRE);
+    io.wr(opd2515_aod::kRepeat, every != 0u ? every : opd2515_aod::kEveryRefresh);
+    arefHold(false);
+    const bool there = opd2515_aod::arrived(io, kDarkUs);
+    while (left && there && io.now() - t0 < kDarkUs) io.nap();
+    return left && there;
+}
+
+uint32_t opd2515_dpu_aod_shown(void) { return gAodShown; }   // for a look; the functions below ask again under the lock
+
+// The next picture. 0 = shown, 1 = not now (the display is stored for a sleep), -1 = the panel did not take it, -2 = our picture is not shown any more.
+int opd2515_dpu_aod_renew(uint32_t address) {
+    using namespace opd2515_aod;
+    if (!gDsiLock) return -2;
+    IOLockLock(gDsiLock);
+    int rc = gAodShown != 0u ? -1 : -2;   // -1: the lanes did not come to rest the last time, or the panel is on its way to dark
+    if (gAodShown != 0u && gUlpsActive != 0u && !gAodEnding) {
+        rc = 1;
+        if (!opd2515_dispgate::isClosed(gMdss) && gFlipHold == 0u) {
+            AodIo io;
+            Picture theirs = {};
+            const bool ours = aodTake(&theirs);
+            rc = -1;
+            if (ours) {
+                const Renewed r = renew(io, Picture{address, kPanelStride}, theirs, __atomic_load_n(&gSavedPhyClkLn, __ATOMIC_ACQUIRE), kFrameLimitUs);
+                __atomic_store_n(&gUlpsActive, r.rest, __ATOMIC_RELEASE);
+                if (!aodFault() && r.sent && r.rest == kLanes) rc = 0;
+            }
+            aodGive(ours);
+        }
+    }
+    IOLockUnlock(gDsiLock);
+    return rc;
+}
+
+// Our picture goes, the panel sleeps for real. 0 = dark, 1 = it is still lit.
+int opd2515_dpu_aod_dark(void) {
+    if (gAodShown == 0u) return 0;
+    (void)runDsiPanelSleep(true, gPanelResult.epoch, true);
+    return gAodShown == 0u ? 0 : 1;
 }
 
 bool opd2515_dpu_set_fps(uint32_t hz) {
@@ -2277,6 +2525,7 @@ void opd2515_dpu_probe_init(void) {
     __atomic_store_n(&gIdleRefreshHz, gPmCtrl.idleRefreshHz, __ATOMIC_RELEASE);
     __atomic_store_n(&opd2515_fb_idle_fps, gPmCtrl.idlePaceFps, __ATOMIC_RELEASE);
     if (gProMotionLock) IOLockUnlock(gProMotionLock);
+    opd2515_aod_init();
     sm8845_usbcon_register_cmd(opd2515DpuUsbconCmd);
     sm8845_usbcon_register_reset_hook(opd2515_dpu_direct_undo);
     uint32_t level = 0;

@@ -82,6 +82,8 @@ void opd2515_dpu_set_panel_sleep(int sleep);
 int opd2515_dpu_power_save(void);
 int opd2515_dpu_power_back(void);
 uint32_t opd2515_dpu_rest_state(void);        // bit 0 the panel sleeps, bit 1 the display is stored and off
+void opd2515_aod_before_sleep(void);          // Opd2515Aod.cpp
+void opd2515_aod_after_sleep(void);
 int opd2515_dispcold_line(char *out, size_t cap);
 int opd2515_gpu_sleep_vote(void);
 int opd2515_gpu_park(int on, uint32_t ms);
@@ -512,6 +514,7 @@ void goDown(void) {
     gDepthNow = gDepth;
     gEntriesBefore = armcpu_sleep_stats.entries;
     gVideoRc = gVideoRest == 0u ? 1 : gVideoRest == 2u ? -1 : opd2515_video_sleep(1);
+    opd2515_aod_before_sleep();
     gDispRc[0] = gDispOff && gDepthNow == 3u ? opd2515_dpu_power_save() : 1;
     if (opd2515_buttons_is_screen_off() == 0) __atomic_store_n(&gScreenWanted, 1u, __ATOMIC_SEQ_CST);   // a key press lit it just before this
     // Charging while everything still works: nobody follows a fast charging session in the sleep. With a charger the sleep is short, so that
@@ -592,6 +595,7 @@ void comeUp(const char *how) {
     opd2515_battery_refresh_now();   // no charging by what was read before the sleep
     (void)opd2515_fastchg_sleep(0);
     gDispRc[1] = gDispRc[0] == 0 || gDispRc[0] == -4 ? opd2515_dpu_power_back() : 1;
+    opd2515_aod_after_sleep();
     gUsbRc[1] = opd2515_usb_console_sleep(0);
     (void)opd2515_gpu_park(0, 0u);   // the first frame brings it back
     guardOff();
