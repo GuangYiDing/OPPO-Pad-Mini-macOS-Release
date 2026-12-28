@@ -22,7 +22,7 @@ extern "C" {
 void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid);
 void vt_host_client_close(void *host);
 int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount);
-extern volatile uint32_t vt_host_errors, vt_host_error_stage;
+extern volatile uint32_t vt_host_errors, vt_host_error_stage, vt_host_encoder_drains;
 int proc_selfpid(void) { return 1; }
 ipc_space_t get_task_ipcspace(task_t) { return nullptr; }
 vm_map_t get_task_map(task_t) { return nullptr; }
@@ -37,7 +37,8 @@ struct Buffer { uint32_t index, type, bytesused, flags, field, pad; int64_t sec;
 static_assert(sizeof(Buffer) == 88 + 64);
 struct Coder {
     uint32_t width = 0, height = 0;
-    bool stopping = false;
+    bool stopping = false, over = false;                                 // told to stop; the last picture from before that is out: nothing more until it may go on
+    size_t before = 0;                                                   // given before the stop, and still inside
     std::vector<Buffer> raw;                                             // given, not yet coded
     std::vector<std::pair<uint32_t, IOMemoryDescriptor *>> room;         // for coded pictures
     unsigned coded = 0;
@@ -45,6 +46,8 @@ struct Coder {
 std::recursive_mutex gDevice;
 std::map<uint32_t, Coder> gCoders;
 bool gRefuses;             // it takes no frame
+size_t gKeepsBack;         // so many pictures it codes only when it is told to stop
+std::atomic<unsigned> gStops, gGoesOn;  // how often it was told to stop, and to go on
 int64_t gSpoilt = -1;      // this frame comes out spoilt: what it does then
 uint32_t gSpoiltFlags, gSpoiltBytes;
 void (*gSink)(void *, const uint8_t *, uint32_t);
@@ -58,8 +61,9 @@ void tell(uint32_t kind, uint32_t session, const void *body, uint32_t size) {
     gSink(gSinkContext, e, 8 + size);
 }
 void endIfEmpty(uint32_t session, Coder &c) {
-    if (!c.stopping || !c.raw.empty()) return;
+    if (!c.stopping || c.before) return;
     c.stopping = false;
+    c.over = true;
     const uint32_t end = 2;
     tell(2, session, &end, 4);
 }
@@ -68,9 +72,10 @@ bool codeOne() {
     std::lock_guard<std::recursive_mutex> l(gDevice);
     for (auto &open : gCoders) {
         Coder &c = open.second;
-        if (c.raw.empty() || c.room.empty()) continue;
+        if (c.raw.empty() || c.room.empty() || c.over || (c.raw.size() <= gKeepsBack && !c.stopping)) continue;
         const Buffer in = c.raw.front();
         c.raw.erase(c.raw.begin());
+        if (c.stopping) --c.before;
         const auto [index, memory] = c.room.front();
         c.room.erase(c.room.begin());
         const uint8_t slice[8] = {0, 0, 0, 1, uint8_t(c.coded++ ? 0x41 : 0x65), 0x80, 0x11, 0x22};
@@ -113,7 +118,8 @@ int iris_media_ioctl(unsigned, uint32_t session, uint32_t code, void *payload, u
     else if (code == Querybuf) {
         Buffer *b = static_cast<Buffer *>(payload);
         b->length = b->type == Output ? (c.width + 127) / 128 * 128 * ((c.height + 31) / 32 * 32) * 3 / 2 + 65536 : 65536;
-    } else if (code == EncoderCmd && w[0] == 1) { c.stopping = true; endIfEmpty(session, c); }
+    } else if (code == EncoderCmd && w[0] == 1) { ++gStops; c.stopping = true; c.before = c.raw.size(); endIfEmpty(session, c); }
+    else if (code == EncoderCmd) { ++gGoesOn; c.over = false; }
     return 0;
 }
 static int queued(uint32_t session, void *buffer, IOMemoryDescriptor *memory) {
@@ -291,6 +297,67 @@ bool exportsAFile() {
     device.join();
     g.end();
     return most > 8;      // the encoder always has work
+}
+
+// A program that asks for its frames every few pictures, as one for calls or streams may: the encoder is waited for and never told to stop, however
+// slow it is. After every stop the next picture is a key frame and its rate control begins anew.
+bool asksOften() {
+    Guest g;
+    assert(!g.start());
+    gStops = gGoesOn = 0;
+    std::atomic<bool> over{false};
+    std::atomic<unsigned> needs{1};
+    std::thread device([&] { while (!over) { usleep(needs * 1000); codeOne(); } });
+    for (int64_t n = 0; n < 60; ++n) {
+        assert(!g.answer(g.give(n)));
+        if (n % 4 == 3) assert(!g.finish() && g.out() == size_t(n + 1));
+    }
+    needs = 120;
+    for (int64_t n = 60; n < 66; ++n) assert(!g.answer(g.give(n)));
+    assert(!g.finish() && g.inOrder(0, 66, 0));
+    const bool never = !gStops && !gGoesOn;      // a computer that stands still for 80 ms makes a gap long enough for a stop
+    over = true;
+    device.join();
+    g.end();
+    return never;
+}
+
+// An encoder that keeps two pictures back until it is told to stop: it is, soon and once, and goes on afterwards.
+bool keepsSomeBack() {
+    gKeepsBack = 2;
+    opdHostSleepsThrough = true;
+    const uint32_t drained = vt_host_encoder_drains;
+    std::atomic<bool> waits{false};
+    Guest g;
+    assert(!g.start());
+    gStops = gGoesOn = 0;
+    std::atomic<bool> over{false};
+    std::thread device([&] { while (!over) { usleep(1000); if (!waits || gStops < 3) codeOne(); } });
+    for (int64_t n = 0; n < 8; ++n) assert(!g.answer(g.give(n)));
+    const uint64_t from = mach_absolute_time();
+    assert(!g.finish() && g.inOrder(0, 8, 0));
+    const bool ok = milliseconds(from) < 1500;
+    assert(gStops == 1);
+    for (int64_t n = 8; n < 16; ++n) assert(!g.answer(g.give(n)));
+    assert(!g.finish() && g.inOrder(0, 16, 0));
+    assert(gStops == 2);
+    for (unsigned ms = 0; ms < 2000 && gGoesOn < 2; ++ms) usleep(1000);
+    assert(gGoesOn == 2);
+    // Four more are given while it is stopped: two of them stay inside after it went on, and it is stopped once more for them.
+    for (int64_t n = 16; n < 20; ++n) assert(!g.answer(g.give(n)));
+    waits = true;
+    std::thread asks([&] { assert(!g.finish()); });
+    while (gStops < 3) usleep(1000);
+    for (int64_t n = 20; n < 24; ++n) assert(!g.answer(g.give(n)));
+    waits = false;
+    asks.join();
+    assert(g.inOrder(0, 24, 0) && gStops == 4 && vt_host_encoder_drains - drained == 4);
+    over = true;
+    device.join();
+    g.end();
+    gKeepsBack = 0;
+    opdHostSleepsThrough = false;
+    return ok;
 }
 
 // Four threads more than the 16 frames that may be inside: theirs are answered once four pictures are out, the oldest first, not before.
@@ -532,6 +599,8 @@ int main() {
     SurfaceRoot root;
     opdHostSurfaceRoot = &root;
     inTime("exportsAFile", exportsAFile);
+    inTime("asksOften", asksOften);
+    inTime("keepsSomeBack", keepsSomeBack);
     answersWhenCaughtUp();
     inTime("losesAPicture", losesAPicture);
     standsStill();
@@ -542,5 +611,5 @@ int main() {
     neverTakesAFrame();
     endsWhileHeld();
     fillsUp();
-    printf("PASS: vt_host_export_host_test (300 frames as fast as they are taken, more threads than frames may be inside, a spoilt picture, an encoder that stands still, a lock held over a frame and over a burst, a slow callback and one that never returns, a failure, a refusal and an end while an answer is held, a full ring)\n");
+    printf("PASS: vt_host_export_host_test (300 frames as fast as they are taken, a finish every few frames without a stop, an encoder that keeps two back, more threads than frames may be inside, a spoilt picture, an encoder that stands still, a lock held over a frame and over a burst, a slow callback and one that never returns, a failure, a refusal and an end while an answer is held, a full ring)\n");
 }

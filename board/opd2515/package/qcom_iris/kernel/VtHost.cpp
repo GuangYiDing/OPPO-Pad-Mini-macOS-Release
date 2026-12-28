@@ -86,6 +86,7 @@ volatile uint32_t vt_host_frames_too_large;   // refused: more than the decoder'
 volatile uint32_t vt_host_error_stage;
 volatile int32_t vt_host_error_value;
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
+volatile uint32_t vt_host_encoder_drains;   // finishes that had to stop the encoder for its frames (answerEncodeFinish)
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
 char vt_host_trace[64][112];
 volatile uint32_t vt_host_trace_count;
@@ -246,6 +247,8 @@ constexpr uint32_t DbufPauseMs = 500;
 // both end it.
 constexpr unsigned EncodeInFlight = 16, EncodeLate = 32, EncodeOwnLock = 48, EncodeFull = 60, MaxHeldEncodes = 16;
 constexpr uint32_t EncodeStallMs = 2000, EncodeReplyMs = 2, EncodeBlockedMs = 100, EncodeSoonMs = 10;
+// ecfr: with no coded frame for this long, those still inside are taken for ones the encoder keeps back, and it is drained (answerEncodeFinish).
+constexpr uint32_t EncodeKeptMs = 200;
 constexpr unsigned FrameTimes = 256;   // frames given to the device and not yet out: OUTPUT + the codec's delay + CAPTURE   // Qualcomm's AVC decoder asks 21 output slots at 720p
 constexpr uint32_t OutputBytes = 2u << 20;
 
@@ -614,6 +617,7 @@ struct Session {
     unsigned heldEncodeCount = 0;
     bool encStalled = false;    // no frame handed over since an efrm was held for EncodeStallMs
     unsigned encOwnLock = 0;    // callbacks in a row that waited for a lock the program holds while it gives a frame; two are enough
+    uint64_t encDrainAt = 0;    // when the finish waited for drains the encoder; 0: it did
     // The device session failed: every frame was handed back, and the next ones are refused until esta makes a new one.
     bool encFailed = false;
     // A MediaEvtError came for the device session: kept here as well, as the event ring may have been full.
@@ -2662,6 +2666,7 @@ Session::Frame *findFrame(Session *s, int64_t frame) {
 void retireFrame(Session *s, Session::Frame *f) {
     IOLockLock(s->lock);
     s->encStalled = false;
+    if (s->encDrainAt) clock_interval_to_deadline(EncodeKeptMs, kMillisecondScale, &s->encDrainAt);
     f->frame = INT64_MIN;
     while (s->frameTail != s->frameHead && s->frames[s->frameTail % 64].frame == INT64_MIN) ++s->frameTail;
     IOLockUnlock(s->lock);
@@ -2802,15 +2807,22 @@ void handBackFrames(Session *s) {
     IOLockLock(s->lock);
 }
 
-// ecfr's answer, once every frame given is handed over: a codec that keeps frames back is drained; at the deadline the frames
-// still out are handed over dropped. The lock held.
+// ecfr's answer, once every frame given is handed over; at the deadline those still out are handed over dropped. The encoder codes what it has
+// without being told to, so it is waited for. A drain is only for one that keeps frames back: it ends the stream for the firmware, the next picture
+// is a key frame and the rate control begins anew. A program that finishes after every frame got nothing but key frames, at 19 Mbit/s for the 1 it
+// had asked for. The lock held.
 void answerEncodeFinish(Session *s) {
     if (!s->finishWanted) return;
     bool fedAll = true;
     for (unsigned i = s->frameTail; i != s->frameHead; ++i) if (!s->frames[i % 64].fed) fedAll = false;
     const bool pending = s->frameTail != s->frameHead;
-    if (pending && fedAll && !s->draining && mach_absolute_time() < s->finishDeadline) {
+    const uint64_t now = mach_absolute_time();
+    const bool silent = s->encDrainAt && now >= s->encDrainAt;
+    if (silent) s->encDrainAt = 0;
+    if (silent && !fedAll) clock_interval_to_deadline(EncodeKeptMs, kMillisecondScale, &s->encDrainAt);
+    if (silent && pending && fedAll && !s->draining && now < s->finishDeadline) {
         s->draining = true;
+        vt_host_encoder_drains = vt_host_encoder_drains + 1;
         IOLockUnlock(s->lock);
         const int r = encoderCommand(s, EncCmdStop);
         IOLockLock(s->lock);
@@ -2839,6 +2851,8 @@ void endEncodeDrain(Session *s) {
     IOLockLock(s->lock);
     const bool draining = s->draining;
     s->draining = false;
+    // Frames given since the stop may be kept back as well.
+    if (draining && s->finishWanted) clock_interval_to_deadline(EncodeKeptMs, kMillisecondScale, &s->encDrainAt);
     IOLockUnlock(s->lock);
     if (draining) {
         const int r = encoderCommand(s, EncCmdStart);
@@ -2846,9 +2860,10 @@ void endEncodeDrain(Session *s) {
     }
 }
 
-// The worker with nothing to do: until an event, a frame, or the first of its two deadlines (the lock held, released for the answers).
+// The worker with nothing to do: until an event, a frame, or the first of its three deadlines (the lock held, released for the answers).
 void encoderSleep(Session *s) {
     uint64_t until = s->finishWanted ? s->finishDeadline : ~0ull;
+    if (s->finishWanted && s->encDrainAt && s->encDrainAt < until) until = s->encDrainAt;
     if (s->heldEncodeCount) {
         if (mach_absolute_time() >= s->heldEncodes[0].until) {
             s->encStalled = true;
@@ -3201,6 +3216,7 @@ void teardown(Session *s, bool ending) {
     s->frameHead = s->frameTail = 0;
     s->finishWanted = s->draining = s->drained = s->encFailed = s->encStalled = s->deviceFailed = false;
     s->encOwnLock = 0;
+    s->encDrainAt = 0;
     if (s->surfaces || s->lockResultBuf) {
         IOLockLock(s->surfaceLock);
         if (s->surfaces) {
@@ -4243,6 +4259,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             s->finishRequest = h.request;
             s->pendingAtDeadline = s->frameHead - s->frameTail;
             clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+            clock_interval_to_deadline(EncodeKeptMs, kMillisecondScale, &s->encDrainAt);
             IOLockUnlock(s->lock);
             IOLockWakeup(s->lock, &s->events, false);
         } else {
