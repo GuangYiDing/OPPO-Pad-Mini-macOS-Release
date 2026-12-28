@@ -179,6 +179,8 @@ static struct sysctl_oid       gOidSleepStatus = {};
 static struct sysctl_oid       gOidSleepWakeAfter = {};
 static struct sysctl_oid       gOidSleepDepth = {};
 static struct sysctl_oid       gOidSleepGuard = {};
+static struct sysctl_oid       gOidSleepAlarms = {};
+static struct sysctl_oid       gOidSleepUntil = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidWifiFault = {};
@@ -745,6 +747,20 @@ static int sysctlSleepGuard(struct sysctl_oid *, void *, int, struct sysctl_req 
     return err;
 }
 
+static int sysctlSleepAlarms(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_sleep_alarms(0, 0u);
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL && (val < 0 || opd2515_sleep_alarms(1, static_cast<uint32_t>(val)) < 0)) return EINVAL;
+    return err;
+}
+
+static int sysctlSleepUntil(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int64_t val = opd2515_sleep_until(0, 0);
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL && opd2515_sleep_until(1, val) < 0) return EINVAL;
+    return err;
+}
+
 static int sysctlThermalProfile(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_thermal_get_profile());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1298,6 +1314,7 @@ static void registerSysctls() {
     const int kRoQuad   = static_cast<int>(CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
     const int kRwInt    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
     const int kRwIntRoot = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    const int kRwQuadRoot = static_cast<int>(CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
 
     const int kWoStructRoot = static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2);
     regChild(&gOidIdleEnable, "idle_display_enable", kRwIntRoot, sysctlIdleEnable, "I", "Idle display policy (0=off 1=observe 2=enforce)");
@@ -1318,6 +1335,8 @@ static void registerSysctls() {
     regChild(&gOidSleepWakeAfter, "sleep_wake_after", kRwIntRoot, sysctlSleepWakeAfter, "I", "Seconds after which a system sleep ends by itself (0=off, for tests)");
     regChild(&gOidSleepDepth, "sleep_depth", kRwIntRoot, sysctlSleepDepth, "I", "Platform sleep depth of the boot core: 0 WFI, 1 C4, 2 CL5, 3 SS3");
     regChild(&gOidSleepGuard, "sleep_guard", kRwIntRoot, sysctlSleepGuard, "I", "Watchdog around a platform sleep: 0 off, 1 hypervisor, 2 SoC");
+    regChild(&gOidSleepAlarms, "sleep_alarms", kRwIntRoot, sysctlSleepAlarms, "I", "1: the date in sleep_until ends a system sleep, with the screen on; 0: it does not");
+    regChild(&gOidSleepUntil, "sleep_until", kRwQuadRoot, sysctlSleepUntil, "Q", "The next wake somebody has asked for, seconds since 1970 (0=none); set by opd-sleepd before a sleep");
     regChild(&gOidThermalProfile, "thermal_profile", kRwIntRoot, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidPowerMode,   "power_mode",   kRwIntRoot, sysctlPowerMode,   "I", "Processor: 0 = as the stock system, 1 = saver, 2 = free (protections only), 3 = not chosen");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwIntRoot, sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");

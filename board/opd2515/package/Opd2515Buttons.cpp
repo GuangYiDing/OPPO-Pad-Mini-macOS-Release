@@ -38,6 +38,7 @@ void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void opd2515_hid_consumer_set(uint16_t usage);
 void opd2515_hid_key_tap(uint8_t mods, uint8_t usage);
 void opd2515_kbd_send_wake(void);
+uint64_t opd2515_kbd_wake_abs(void);
 void opd2515_kbd_set_keepalive(uint32_t sec);
 uint32_t opd2515_kbd_get_keepalive(void);
 void opd2515_dpu_step_backlight(int deltaPct);
@@ -1031,11 +1032,14 @@ extern "C" void opd2515_idle_status(char *buf, uint32_t size) {
     static const char *const reasons[] = {"none", "invalid", "disabled", "off", "epoch",
         "expired", "input", "dp", "camera", "lpm", "replay", "busy", "worker"};
     const auto h = idleHardware(cameraActive());
+    // The key the driver sends to light macOS's display sets HIDIdleTime back as well: its age tells it from a person's.
+    const uint64_t pulse = opd2515_kbd_wake_abs(), now = mach_absolute_time();
+    const uint64_t pulseAge = pulse ? (now > pulse ? idleMs(now - pulse) / 1000 : 0) : UINT64_MAX;
     const int n = snprintf(buf, size,
         "enable=%u screenOff=%u epoch=%llu lastWakeAge=%llu dpActive=%u camActive=%u "
-        "lpm=%u inputBusy=%u activity=%llu modeToken=%llu inputAge=%llu ",
+        "lpm=%u inputBusy=%u activity=%llu modeToken=%llu inputAge=%llu pulseAge=%llu ",
         h.mode(), h.screenOff, h.epoch, h.wakeAge, h.dp, h.camera, h.lpm, h.inputBusy,
-        h.activity, h.modeToken, h.inputAge);
+        h.activity, h.modeToken, h.inputAge, pulseAge);
     if (n < 0 || static_cast<uint32_t>(n) >= size) return;
     const uint32_t offset = static_cast<uint32_t>(n);
     OpdPanelResult p{};

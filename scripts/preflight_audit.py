@@ -144,6 +144,7 @@ VT_HOST_TESTS_CPP = [ROOT / "tests" / name for name in ("vt_encode_settings_host
 BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
 BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
 SLEEP_PLAN_HOST_TEST_CPP = ROOT / "tests/sleep_plan_host_test.cpp"
+WAKE_DATES_HOST_TEST_CPP = ROOT / "tests/wake_dates_host_test.cpp"
 SLEEP_GUARD_HOST_TEST_CPP = ROOT / "tests/sleep_guard_host_test.cpp"
 DISP_GATE_HOST_TEST_CPP = ROOT / "tests/disp_gate_host_test.cpp"
 AOD_HOST_TEST_CPP = ROOT / "tests/aod_host_test.cpp"
@@ -930,6 +931,7 @@ def gate_c_host_unit_test(
         ("battery_host_test", BATTERY_HOST_TEST_CPP),
         ("sleep_plan_host_test", SLEEP_PLAN_HOST_TEST_CPP),
         ("opd_chime_host_test", OPD_CHIME_HOST_TEST_CPP),
+        ("wake_dates_host_test", WAKE_DATES_HOST_TEST_CPP),
         ("sleep_guard_host_test", SLEEP_GUARD_HOST_TEST_CPP),
         ("disp_gate_host_test", DISP_GATE_HOST_TEST_CPP),
         ("aod_host_test", AOD_HOST_TEST_CPP),

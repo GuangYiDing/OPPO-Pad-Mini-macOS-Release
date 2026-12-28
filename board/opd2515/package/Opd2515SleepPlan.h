@@ -73,6 +73,24 @@ constexpr uint32_t secondsOf(uint32_t planned, uint32_t longest, bool charger) {
     return charger && (s == 0u || s > kChargerS) ? kChargerS : s;
 }
 
+// The time somebody has asked to be woken at (an alarm, `pmset schedule wake`), in seconds since 1970, UTC: another time zone changes nothing. After how
+// many seconds does it end a sleep that begins now? 0 = it does not. One second more than the difference, so that it is not woken too early: the clock's
+// fraction is not known here. A time that passed on the way down, or just before that with a dark screen, ends the sleep at once; one that is long over is
+// not made up for. rang: the time that has ended a sleep already. It does not do so again, also when the clock is set back a little afterwards, so
+// whatever goes wrong with it cannot end sleep after sleep.
+constexpr int64_t kJustPassedS = 600;
+constexpr uint32_t kFarS = 0x7fffffffu;
+constexpr uint32_t secondsTo(int64_t date, int64_t now, int64_t rang) {
+    if (date <= 0 || now <= 0) return 0u;
+    const int64_t s = date - now + 1;
+    if (s <= -kJustPassedS || (date == rang && s <= kJustPassedS)) return 0u;
+    return s <= 0 ? 1u : s < static_cast<int64_t>(kFarS) ? static_cast<uint32_t>(s) : kFarS;
+}
+// Does that end the sleep, or something before it? other: when the sleep ends without it, 0 = never. A date that comes right after that takes its place:
+// in the seconds of the short wake in between it would light nothing. So with a charger a sleep can last a minute more than kChargerS.
+constexpr uint32_t kSoonAfterS = 60u;
+constexpr bool comesFirst(uint32_t toDate, uint32_t other) { return toDate != 0u && (other == 0u || toDate <= other + kSoonAfterS); }
+
 // macOS blanks a lit screen for two reasons. After its display timeout the driver keeps the picture and wakes the display again (`fb autowake`), and
 // every 45 s it tells macOS that somebody is there (`kbd keepalive`), so that the timeout never comes. On the way to a sleep either of them would
 // end the sleep, so both are held back from the announcement on. sinceMs: how long ago that was, ~0 = there was none. An announced sleep that has
@@ -82,14 +100,14 @@ constexpr bool onItsWay(uint64_t sinceMs) { return sinceMs < kOnItsWayMs; }
 constexpr bool wakesBlankScreen(bool wanted, bool screenOff, uint64_t sinceMs) { return wanted && !screenOff && !onItsWay(sinceMs); }
 
 // kTouch: the touch controller's line fell. Whether that was a double tap is known when the touch thread has asked it; that lights the screen then.
-enum class Reason : uint32_t { kNone, kKey, kTimerTest, kTimerLongest, kAgain, kAlarm, kTouch };
+enum class Reason : uint32_t { kNone, kKey, kTimerTest, kTimerLongest, kAgain, kAlarm, kTouch, kSchedule };
 struct Wake {
     bool active;   // ask macOS for a full wake; otherwise the screen stays dark and the system goes back to sleep by itself
     bool screen;   // switch the panel on
 };
 constexpr Wake wakeOf(bool slept, bool wanted, Reason r) {
     const bool nobody = !slept || r == Reason::kTimerLongest || r == Reason::kAgain || r == Reason::kTouch;
-    return {wanted || !nobody, wanted || (slept && r == Reason::kKey)};
+    return {wanted || !nobody, wanted || (slept && (r == Reason::kKey || r == Reason::kSchedule))};
 }
 constexpr uint32_t nextRow(uint32_t row, uint32_t cut, Reason r) { return r == Reason::kAgain && cut >= kDisplayRestless ? row + 1u : 0u; }
 
