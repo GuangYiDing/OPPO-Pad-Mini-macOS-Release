@@ -1833,6 +1833,20 @@ def gate_c_host_unit_test(
             )
         )
 
+    usb_idle_test = ROOT / "tests/test_usb_idle_waits.py"
+    if run_portable and usb_idle_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_usb_idle_waits",
+                usb_idle_test,
+                [
+                    ROOT / "board/opd2515/package/Opd2515UsbNet.cpp",
+                    ROOT / "board/opd2515/patches/xnu/series",
+                    *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch")),
+                ],
+            )
+        )
+
     wpss_wiring_test = ROOT / "tests/test_wpss_vote_wiring.py"
     if run_portable and wpss_wiring_test.is_file():
         jobs.append(

@@ -34,6 +34,8 @@ static_assert(sizeof(IOEthernetController) == OPD2515_ETHERNET_CONTROLLER_SIZE,
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" int opd2515_lpm_is_sleeping(void);
+extern "C" int opd2515_usb_idle;            // XNU patch 0110: kern.opd2515_usb_idle, 0 = the short steps for ever
+extern "C" uint64_t opd2515_usbnet_rounds;  // XNU patch 0110: kern.opd2515_usbnet_rounds
 extern "C" {
 void opd2515_usbnet_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515UsbNet.cpp");
 volatile int opd2515_usbnet_state = 0;
@@ -83,8 +85,10 @@ class Opd2515UsbNet : public IOEthernetController {
     void rxLoop() {
         uint32_t empty = 0; // rounds in a row without a frame: a running transfer is never slowed down
         while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+            const bool idle = __atomic_load_n(&opd2515_usb_idle, __ATOMIC_RELAXED) != 0;
+            opd2515_usbnet_rounds = opd2515_usbnet_rounds + 1u;
             if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fInterface || !fRxBuf || !sm8845_usbnet_active()) {
-                IOSleep(opd2515_lpm_is_sleeping() ? 250u : 20u);
+                IOSleep(idle || opd2515_lpm_is_sleeping() ? 250u : 20u); // no host has the interface open
                 continue;
             }
             uint32_t batch = 0;
@@ -106,7 +110,9 @@ class Opd2515UsbNet : public IOEthernetController {
             }
             empty = batch > 0u ? 0u : empty < 1000u ? empty + 1u : empty;
             const uint32_t quietMs = (empty >= 250u) ? opd2515_quiet_delay_ms(2u) : 0u;
-            IOSleep(batch > 0 ? 1u : opd2515_lpm_is_sleeping() ? 200u : quietMs != 0u ? quietMs : 4u);
+            // Nothing for two seconds: 16 ms. The console thread puts at most one frame a millisecond into the ring of 32.
+            const uint32_t emptyMs = idle && empty >= 500u ? 16u : 4u;
+            IOSleep(batch > 0 ? 1u : opd2515_lpm_is_sleeping() ? 200u : quietMs != 0u ? quietMs : emptyMs);
         }
     }
 

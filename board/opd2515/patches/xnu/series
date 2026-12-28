@@ -73,3 +73,4 @@
 0086-opd2515-ufs-ah8-serialized.patch
 0087-opd2515-cs-lazy-fetch-skip-pagein-throttle.patch
 0088-opd2515-timebase-user-fixup-page-tail.patch
+0110-opd2515-usb-idle-waits.patch

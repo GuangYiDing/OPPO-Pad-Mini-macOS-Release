@@ -42,6 +42,7 @@ python3 scripts/usb_console.py --send 'sys id'          # 打印运行中内核 
 sysctl kern.opd2515.build_info                 # 查询运行中内核版本号 / git SHA / 构建时间
 sysctl kern.opd2515.switch_status              # 只读查询 efisp 尾槽、LUN0 EF00 冲突与 BDS.efi 能力位
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
+sysctl kern.opd2515_usbcon_rounds kern.opd2515_usbnet_rounds   # USB 串口 / USB 网卡线程醒来的次数；sudo sysctl -w kern.opd2515_usb_idle=0 恢复固定的短间隔
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
 sysctl -w kern.opd2515_reboot_gbl=2            # 通用 0 按键切回原厂 Android (efisp 尾槽校验更新 + 0x3e，全版本 BDS 通用)
 sysctl -w kern.opd2515_reboot_gbl=3            # 普通 PSCI 复位至当前 BDS 默认项
