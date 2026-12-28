@@ -45,6 +45,8 @@ extern "C" int opd2515_buttons_is_sleep_paced(void);
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" int opd2515_dispcold_save(void);      // Opd2515DispCold.cpp
 extern "C" int opd2515_dispcold_restore(void);
+extern "C" void opd2515_dispcold_hold_pads(uint32_t on);
+extern "C" int opd2515_dispcold_alone(int on);
 
 extern "C" {
 boolean_t ml_set_interrupts_enabled(boolean_t enable);
@@ -76,6 +78,7 @@ uint32_t opd2515_dpu_rest_state(void);
 uint32_t opd2515_dpu_aod_map(const uint64_t *pages, uint32_t count);
 int      opd2515_dpu_aod_show(uint32_t address, uint32_t level, uint64_t epoch);
 int      opd2515_dpu_aod_renew(uint32_t address);
+int      opd2515_dpu_aod_alone(uint32_t address);
 int      opd2515_dpu_aod_dark(void);
 uint32_t opd2515_dpu_aod_shown(void);
 void     opd2515_aod_init(void);                 // Opd2515Aod.cpp
@@ -253,12 +256,18 @@ static inline uint64_t *ptPage(uint32_t idx) {
     return reinterpret_cast<uint64_t *>(gDir.tablesVa + static_cast<size_t>(idx) * 4096u);
 }
 
-void cbTlbAll() {
+static void spinUs(uint32_t us) {   // by the 19.2 MHz counter alone, also with interrupts masked
+    uint64_t t0 = 0, t = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
+    do { __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t)); } while ((t - t0) * 10u < us * 192ull);
+}
+
+void cbTlbAll(bool alone = false) {
     mmioWr32(gDir.smmu, gDir.cbOff + 0x618u, 0u); // TLBIALL
     mmioWr32(gDir.smmu, gDir.cbOff + 0x7f0u, 0u); // TLBSYNC
     for (uint32_t i = 0; i < 1000u; ++i) {
         if ((mmioRd32(gDir.smmu, gDir.cbOff + 0x7f4u) & 1u) == 0u) break;
-        IODelay(10);
+        if (alone) spinUs(10); else IODelay(10);
     }
 }
 
@@ -2108,7 +2117,7 @@ int opd2515_dpu_power_save(void) {
 
 // The translation setup of the display's own bank. A sleep that switched it off would send the next picture's fetch to untranslated addresses,
 // which belong to the firmware: the tablet restarts at once. Returns the number of words that had to be written again.
-static uint32_t bankBack(void) {
+static uint32_t bankBack(bool alone = false) {   // alone: one core, interrupts masked
     if (!gDir.live || !gDir.smmu || !gDir.cbOff) return 0u;
     const uint32_t want[6][2] = {{0x10u, kTcr2_40Bit}, {0x20u, static_cast<uint32_t>(gDir.tablesPa)},
                                  {0x24u, static_cast<uint32_t>(gDir.tablesPa >> 32) | (kDispAsid << 16)},
@@ -2120,7 +2129,7 @@ static uint32_t bankBack(void) {
         mmioWr32(gDir.smmu, gDir.cbOff + want[i][0], want[i][1]);
         ++n;
     }
-    cbTlbAll();
+    cbTlbAll(alone);
     if ((mmioRd32(gDir.smmu, gDir.cbOff + 0x00u) & kSctlrCheck) != (kSctlrOn & kSctlrCheck)) {
         mmioWr32(gDir.smmu, gDir.cbOff + 0x00u, kSctlrOn);
         ++n;
@@ -2170,6 +2179,7 @@ static_assert(kAodIova >= kDpoIova + (kDpoL3Count << 21), "the external display'
 static volatile uint8_t *gAodLink = nullptr;                  // the DSI host and its PHY
 
 struct AodIo {
+    bool alone = false;   // one core, interrupts masked
     static uint32_t rd(uint32_t off) { return off >= opd2515_aod::kDsi ? mmioRd32(gAodLink, off - opd2515_aod::kDsi) : mmioRd32(gDir.mdss, off); }
     static void wr(uint32_t off, uint32_t v) {
         if (off >= opd2515_aod::kDsi) mmioWr32(gAodLink, off - opd2515_aod::kDsi, v); else mmioWr32(gDir.mdss, off, v);
@@ -2179,8 +2189,8 @@ struct AodIo {
         __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
         return t * 10u / 192u;
     }
-    static void us(uint32_t n) { IODelay(n); }
-    static void nap() { IOSleep(1); }
+    void us(uint32_t n) const { if (alone) spinUs(n); else IODelay(n); }
+    void nap() const { if (alone) us(100u); else IOSleep(1); }
 };
 static bool aodSend(volatile uint8_t *dsi, volatile uint8_t *pkt, const opd2515_aod::Batch &b, const char *label) {
     bool ok = !b.bad;
@@ -2250,6 +2260,7 @@ static int aodShowLocked(volatile uint8_t *dsi, volatile uint8_t *pkt, uint32_t 
     aodGive(ours);
     if (rc == 0) {
         gAodShown = level;
+        opd2515_dispcold_hold_pads(1u);   // should the display be switched off for a sleep under this picture
     } else {   // as it was, for the usual way to switch the panel off
         io.wr(kRepeat, every);
         arefHold(false);
@@ -2308,6 +2319,7 @@ int opd2515_dpu_aod_show(uint32_t address, uint32_t level, uint64_t epoch) {
 static void aodGoneLocked(void) {   // our picture is not shown any more
     gAodShown = 0u;
     gAodEnding = false;
+    opd2515_dispcold_hold_pads(0u);
 }
 // The way out of the low power mode, dark, before any frame. The panel sleeps no longer after this, its lanes are awake.
 static bool aodLinkUpLocked(volatile uint8_t *dsi, volatile uint8_t *pkt) {
@@ -2365,6 +2377,27 @@ int opd2515_dpu_aod_renew(uint32_t address) {
     }
     IOLockUnlock(gDsiLock);
     return rc;
+}
+
+// The next picture in the middle of a sleep: the boot core alone, interrupts masked. Nobody else can be at the display, and nobody could give back a
+// lock. The display comes up from what was stored, sends one frame and goes off again. 0 = shown; else the sleep has to end.
+int opd2515_dpu_aod_alone(uint32_t address) {
+    using namespace opd2515_aod;
+    if (gAodShown == 0u || gAodEnding || !gAodLink || !gDir.live || !gPanelAsleep || gUlpsActive != kLanes) return -2;
+    const bool gone = opd2515_dispgate::isClosed(gMdss);
+    if (gone) {
+        (void)bankBack(true);
+        if (opd2515_dispcold_alone(1) != 0) return -3;
+    }
+    AodIo io;
+    io.alone = true;
+    const Picture theirs = {io.rd(kPipe[0] + kPipeAddress), io.rd(kPipe[0] + kPipeStride)};
+    const Renewed r = renew(io, Picture{address, kPanelStride}, theirs, __atomic_load_n(&gSavedPhyClkLn, __ATOMIC_ACQUIRE), kFrameLimitUs);
+    const bool fault = aodFault();
+    __atomic_store_n(&gUlpsActive, restAfter(gone, r.rest), __ATOMIC_RELEASE);
+    if (r.rest != kLanes) return -4;   // it stays on: its power must not go now
+    if (gone && opd2515_dispcold_alone(0) != 0) return -5;
+    return !r.sent ? -6 : fault ? -7 : 0;
 }
 
 // Our picture goes, the panel sleeps for real. 0 = dark, 1 = it is still lit.

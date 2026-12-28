@@ -106,7 +106,42 @@ constexpr Why whyNot(const Facts &f) {
     return f.rests ? Why::kHours : Why::kShown;
 }
 
-// ---- 3. The link ----
+// ---- 3. The minutes of a sleep ----
+// The boot core is alone then and counts by itself: the time when the sleep began, and the 19.2 MHz counter, which goes on.
+constexpr uint64_t kTicksPerMs = 19200u, kNever = ~0ULL;
+constexpr int64_t kMinuteMs = 60000, kEarlyMs = 300;   // the core looks at the key every ten seconds: a look just before the minute does both
+struct Minutes {
+    int64_t utcMs;    // the time at `ticks`
+    uint64_t ticks;
+    uint64_t next;    // when the next minute begins, kNever = no clock in this sleep
+
+    int64_t at(uint64_t now) const { return utcMs + static_cast<int64_t>((now - ticks) / kTicksPerMs); }
+    void follow(uint64_t now) { next = now + static_cast<uint64_t>(kMinuteMs - at(now) % kMinuteMs) * kTicksPerMs; }
+    void begin(int64_t utc, uint64_t now) {
+        utcMs = utc;
+        ticks = now;
+        follow(now);
+    }
+    bool due(uint64_t now) const { return next != kNever && now + static_cast<uint64_t>(kEarlyMs) * kTicksPerMs >= next; }
+    // The minute to draw now, in UTC seconds, and on to the one after it.
+    int64_t take(uint64_t now) {
+        const uint64_t then = now + static_cast<uint64_t>(kEarlyMs) * kTicksPerMs;
+        follow(then);
+        return (at(then) - at(then) % kMinuteMs) / 1000;
+    }
+};
+
+// Asked by the boot core before every wait. shown: our picture is on the panel; wanted: somebody waits for the screen, the sleep ends anyway; drawn:
+// this sleep has been prepared for it; usable: the display can be brought up. A clock that would stand still ends the sleep instead, so that the panel
+// can be switched off.
+enum class Night : uint32_t { kNothing, kDraw, kEnd };
+constexpr Night nightOf(bool shown, bool wanted, bool drawn, bool usable) {
+    if (!shown || wanted) return Night::kNothing;
+    return drawn && usable ? Night::kDraw : Night::kEnd;
+}
+constexpr uint32_t kEndsMost = 3u;   // so often in a row: a panel that cannot be switched off must not keep the tablet awake for good
+
+// ---- 4. The link ----
 // Offsets in the display's register window at 0x09800000. Io has rd(off), wr(off, v), us(n) (short, exact), nap() (a poll's pause) and
 // now() (microseconds).
 constexpr uint32_t kDsi = 0x2c0000u, kPhy = 0x2c1000u;   // kPhy = opd2515_disp::kDsiPhy0Phys - 0x09800000
@@ -183,6 +218,10 @@ template <class Io> uint32_t lanesWake(Io &io, uint32_t clockLane) {
     io.us(150u);
     return opd2515_disp::dsiPhyLanesInUlps(io.rd(kPhy + opd2515_disp::kDsiPhyUlpsStatOff));
 }
+
+// What the lanes do after a picture in the middle of a sleep. rebuilt: the wake writes the display's stored registers back, and in those they rest,
+// whatever happened to this picture.
+constexpr uint32_t restAfter(bool rebuilt, uint32_t rest) { return rebuilt ? kLanes : rest; }
 
 struct Renewed {
     bool sent;       // the panel has the new picture

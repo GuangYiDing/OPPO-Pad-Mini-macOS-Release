@@ -2639,6 +2639,7 @@ extern "C" void opd2515_sensor_hid_print(void);
 extern "C" void opd2515_aod_set(uint32_t setting);     // Opd2515Aod.cpp
 extern "C" void opd2515_aod_from(uint32_t minute);
 extern "C" void opd2515_aod_to(uint32_t minute);
+extern "C" void opd2515_aod_in_sleep(uint32_t on);
 static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; void (*then)(uint32_t); } kTunes[] = {
     { "cpu.max0",   600u,  3801u,  nullptr,       tuneCpuMax0 },   // MHz, the six middle cores
     { "cpu.max1",   600u,  3801u,  nullptr,       tuneCpuMax1 },   // MHz, the two prime cores
@@ -2671,6 +2672,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "screen.aod", 1u,    3u,     nullptr,       opd2515_aod_set },   // a clock on the dark screen: 1 dim, 2 bright, 3 by the light
     { "screen.aodfrom", 1u, 1439u, nullptr,       opd2515_aod_from },  // that clock only from this minute of the day
     { "screen.aodto", 1u,  1439u,  nullptr,       opd2515_aod_to },    // to this one, both the same = all day
+    { "screen.aodsleep", 1u, 1u,   nullptr,       opd2515_aod_in_sleep },   // and it goes on while the tablet sleeps
 };
 static bool tuneCmd(const char *p) {
     for (const auto &t : kTunes) {

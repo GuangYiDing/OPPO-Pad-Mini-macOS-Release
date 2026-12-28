@@ -6,6 +6,7 @@
 // order on the link are in Opd2515AodProto.h.
 //   s6 tune screen.aod <0..3>                    0 off, 1 dim (10 nit), 2 bright (50 nit), 3 by the light at the moment the screen goes off
 //   s6 tune screen.aodfrom, screen.aodto <min>   only between these minutes of the day, both the same = all day
+//   s6 tune screen.aodsleep <0|1>                 1 = the clock goes on while the tablet sleeps, 0 = it goes dark then
 //   dpu aod                                      what it does and why
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -24,11 +25,13 @@ void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 int  opd2515_dp_has_active_display(void);
 int  opd2515_sensors_get_telemetry(int32_t accel[3], int8_t *orient, uint8_t *alsOn, int32_t *lux, uint8_t *hallOn, uint8_t *hallClosed);
 int  opd2515_sleep_on_its_way(void);
+int  opd2515_cover_closed(int mayMap);             // Opd2515PmicIrq.cpp
 extern volatile uint32_t opd2515_touch_rotation;   // Opd2515TouchProbe.cpp: what CGDisplayRotation says, in quarters
 // Opd2515DpuProbe.cpp
 uint32_t opd2515_dpu_aod_map(const uint64_t *pages, uint32_t count);
 int      opd2515_dpu_aod_show(uint32_t address, uint32_t level, uint64_t epoch);
 int      opd2515_dpu_aod_renew(uint32_t address);
+int      opd2515_dpu_aod_alone(uint32_t address);
 int      opd2515_dpu_aod_dark(void);
 uint32_t opd2515_dpu_aod_shown(void);
 // for others
@@ -36,10 +39,15 @@ void opd2515_aod_init(void);
 void opd2515_aod_set(uint32_t setting);
 void opd2515_aod_from(uint32_t minute);
 void opd2515_aod_to(uint32_t minute);
+void opd2515_aod_in_sleep(uint32_t on);
 int  opd2515_aod_sheet(void *data, uint32_t size);
 bool opd2515_aod_begin(uint64_t epoch);
 void opd2515_aod_before_sleep(void);
 void opd2515_aod_after_sleep(void);
+uint64_t opd2515_aod_next(void);
+void opd2515_aod_minute(void);
+void opd2515_aod_stands(void);
+int  opd2515_aod_sleep_over(void);
 void opd2515_aod_status(void);
 }
 
@@ -64,6 +72,15 @@ Why gWhy = Why::kSetOff;       // what the last look said
 uint32_t gShows, gRefused, gRenews, gFails, gDarks;
 uint32_t gRow;                 // what failed one after the other, a renewal or the way to a dark panel
 int gLastRc;
+
+volatile uint32_t gInSleep;    // screen.aodsleep
+Minutes gMinutes = {0, 0u, kNever};
+int32_t gPercent;              // of the battery and whether it charges, as the sleep began: nobody asks the gauge until it ends
+bool gCharging, gBlack;        // gBlack: nothing is lit, the cover is closed or the hours are over
+volatile bool gBroken;         // the panel or the display did not do what it should in a sleep: the sleep ends, the panel is switched off
+uint32_t gLost;                // sleeps that ended because the clock stood, one after the other
+uint32_t gSleepShown, gSleepFailed, gStepUs, gStepMostUs;
+int gSleepRc;
 
 void clean(const void *from, size_t bytes) {
     uintptr_t p = reinterpret_cast<uintptr_t>(from) & ~static_cast<uintptr_t>(63u);
@@ -98,15 +115,21 @@ bool memory(void) {
     return gAddress != 0u;
 }
 
-// The picture of one moment, in the memory the display reads. Only what was lit and what is lit now is touched.
+// The picture of one moment, in the memory the display reads; before 1970 = black. Only what was lit and what is lit now is touched.
 void paint(int64_t utc, int32_t percent, bool charging) {
     Box all = gCanvas.dirty;
     wipe(gCanvas);
     gCanvas.turned = __atomic_load_n(&opd2515_touch_rotation, __ATOMIC_ACQUIRE) & 3u;
-    if (gSheet) draw(gCanvas, *gSheet, utc, percent, charging);
+    if (gSheet && utc >= 0) draw(gCanvas, *gSheet, utc, percent, charging);
     const Box now = gCanvas.dirty;
     if (now.x1 > now.x0) grow(all, now.x0, now.y0, now.x1, now.y1);
     for (int32_t y = all.y0; y < all.y1; ++y) clean(gCanvas.pixels + static_cast<size_t>(y) * gCanvas.stride + all.x0, static_cast<size_t>(all.x1 - all.x0) * 4u);
+}
+
+uint64_t ticks(void) {
+    uint64_t t = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
+    return t;
 }
 
 int64_t utcMs(void) {
@@ -143,7 +166,7 @@ void atNextMinute(void) { later(static_cast<uint32_t>(60000 - utcMs() % 60000) +
 void atOnce(void) { if (gCall && opd2515_dpu_aod_shown() != 0u) thread_call_enter(gCall); }
 
 void goDark(void) {
-    if (opd2515_dpu_aod_dark() == 0) { ++gDarks; gRow = 0u; } else ++gRow;   // still lit: tend() tries again
+    if (opd2515_dpu_aod_dark() == 0) { ++gDarks; gRow = 0u; gLost = 0u; } else ++gRow;   // still lit: tend() tries again
 }
 
 // Once a minute while the picture is shown, and at once after a change of the settings.
@@ -151,7 +174,7 @@ void tend(thread_call_param_t, thread_call_param_t) {
     IOLockLock(gLock);
     if (opd2515_dpu_aod_shown() != 0u && !gAway) {   // else the screen is on again, or opd2515_aod_after_sleep() calls later
         const Seen s = look();
-        gWhy = s.why;
+        gWhy = gBroken ? Why::kPanelRefused : s.why;
         if (gWhy == Why::kShown) {
             paint(utcMs() / 1000, s.percent, s.charging);
             gLastRc = opd2515_dpu_aod_renew(gAddress);
@@ -174,6 +197,7 @@ extern "C" void opd2515_aod_init(void) {
 extern "C" void opd2515_aod_set(uint32_t setting) { gSetting = setting < kSettings ? setting : kOff; atOnce(); }
 extern "C" void opd2515_aod_from(uint32_t minute) { gFrom = minute; atOnce(); }
 extern "C" void opd2515_aod_to(uint32_t minute) { gTo = minute; atOnce(); }
+extern "C" void opd2515_aod_in_sleep(uint32_t on) { gInSleep = on; }
 
 // A sheet from outside, already copied: `data` is from IOMallocData(size) and belongs to this file if the answer is 0.
 extern "C" int opd2515_aod_sheet(void *data, uint32_t size) {
@@ -202,8 +226,10 @@ extern "C" bool opd2515_aod_begin(uint64_t epoch) {
     const Seen s = look();
     bool up = false;
     gRow = 0u;
+    gBroken = false;
+    gLost = 0u;
     gWhy = s.why;
-    if (gWhy == Why::kShown && (gAway || opd2515_sleep_on_its_way() != 0)) gWhy = Why::kSleeps;
+    if (gWhy == Why::kShown && (gAway || (gInSleep == 0u && opd2515_sleep_on_its_way() != 0))) gWhy = Why::kSleeps;
     if (gWhy == Why::kShown && !memory()) gWhy = Why::kNoMemory;
     if (gWhy == Why::kShown) {
         gLevel = levelOf(gSetting, s.lux, gLevel);
@@ -217,26 +243,70 @@ extern "C" bool opd2515_aod_begin(uint64_t epoch) {
     return up;
 }
 
-// Opd2515Sleep.cpp, before the display is stored and switched off. Nobody draws the next minute from here on, and a clock that stands still is
-// worse than none: the panel goes dark.
+// ---- Opd2515Sleep.cpp ----
+// Before the display is stored and switched off. A clock that stands still is worse than none: unless the boot core draws the minutes of this sleep,
+// the panel goes dark.
 extern "C" void opd2515_aod_before_sleep(void) {
     if (!gLock) return;
     IOLockLock(gLock);
     gAway = true;
+    gMinutes.next = kNever;
     if (opd2515_dpu_aod_shown() != 0u) {
-        gWhy = Why::kSleeps;
-        goDark();
+        const Seen s = look();
+        if (gInSleep != 0u && !gBroken && gRow == 0u && s.why == Why::kShown) {   // gRow: the last picture did not arrive, the display may not come to rest
+            gPercent = s.percent;
+            gCharging = s.charging;
+            gBlack = false;
+            (void)opd2515_cover_closed(1);
+            gMinutes.begin(utcMs(), ticks());
+        } else {
+            gWhy = s.why == Why::kShown ? Why::kSleeps : s.why;
+            goDark();
+        }
     }
+    gBroken = false;   // that was another sleep: kept, it would end every one from now on
     IOLockUnlock(gLock);
 }
 
-// The display has its power again.
+// From here to opd2515_aod_after_sleep(): the boot core alone, interrupts masked, the other cores off. No locks, no output.
+extern "C" uint64_t opd2515_aod_next(void) { return gMinutes.next; }   // the counter's value at the next minute, ~0 = none
+
+// Before every wait: draws when the next minute has come. The memory, the buses and the display's rail are up. With the cover closed, or outside the
+// hours, one black picture, and the next one when that is over.
+extern "C" void opd2515_aod_minute(void) {
+    const uint64_t t0 = ticks();
+    if (!gMinutes.due(t0)) return;
+    const int64_t utc = gMinutes.take(t0);
+    const bool black = restsAt(utc) || opd2515_cover_closed(0) != 0;
+    if (black && gBlack) return;
+    paint(black ? -1 : utc, gPercent, gCharging);
+    gSleepRc = opd2515_dpu_aod_alone(gAddress);
+    gStepUs = static_cast<uint32_t>((ticks() - t0) * 10u / 192u);
+    if (gStepUs > gStepMostUs) gStepMostUs = gStepUs;
+    if (gSleepRc == 0) { ++gSleepShown; gBlack = black; return; }
+    ++gSleepFailed;
+    gBroken = true;
+    gMinutes.next = kNever;
+}
+
+// Shown, and nobody draws the next minute in this sleep.
+extern "C" void opd2515_aod_stands(void) {
+    if (gBroken || gLost >= kEndsMost) return;
+    ++gLost;
+    gBroken = true;
+}
+
+// 1 = the display is in no state to lose its power, or the clock stands: no deep wait any more, and awake as soon as possible.
+extern "C" int opd2515_aod_sleep_over(void) { return gBroken ? 1 : 0; }
+
+// The display has its power again. The screen may come on now, and must not wait for a picture; if it stays off, the clock goes on or the panel goes dark.
 extern "C" void opd2515_aod_after_sleep(void) {
     if (!gLock) return;
     IOLockLock(gLock);
     gAway = false;
+    gMinutes.next = kNever;
     IOLockUnlock(gLock);
-    atOnce();
+    if (gCall && opd2515_dpu_aod_shown() != 0u) later(1000u);
 }
 
 extern "C" void opd2515_aod_status(void) {
@@ -250,5 +320,7 @@ extern "C" void opd2515_aod_status(void) {
                          gSheet ? gSheet->size : 0u, gSheetsTaken, gSheetsRefused, gSheetFault, gSheet ? gSheet->firstDay + static_cast<int32_t>(gSheet->days) - static_cast<int32_t>(dayOf(local)) : 0,
                          gSheet ? gSheet->offset : 0, gSheet ? gSheet->after : 0, gSheet ? gSheet->h24 : 0u, minute / 60, minute % 60, gCanvas.turned, gCanvas.dirty.x0,
                          gCanvas.dirty.x1, gCanvas.dirty.y0, gCanvas.dirty.y1);
+    sm8845_usbcon_printf("[aod] in a sleep: %s, shown=%u failed=%u rc=%d, one picture %u us, longest %u us\r\n", gInSleep != 0u ? "goes on" : "dark", gSleepShown, gSleepFailed,
+                         gSleepRc, gStepUs, gStepMostUs);
     IOLockUnlock(gLock);
 }

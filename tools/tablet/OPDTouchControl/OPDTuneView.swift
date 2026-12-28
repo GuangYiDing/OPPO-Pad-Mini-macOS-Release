@@ -509,14 +509,20 @@ struct OPDTuneSettingsView: View {
             Section(OPDL10n.s(en: "Clock on the Dark Screen", zh: "息屏时钟")) {
                 choice(OPDL10n.s(en: "Always-on display", zh: "息屏显示"), .screenAod, zero: OPDL10n.s(en: "Off", zh: "关闭"), [1, 2, 3], clockLight)
                 note(OPDL10n.s(
-                    en: "Shows the time and date after the screen turns off; uses more power. Not shown with the cover closed, with an external display connected, or below 10% battery without a charger. It goes dark once the tablet is asleep. \"By ambient light\" picks dim or bright when the screen turns off and needs automatic brightness.",
-                    zh: "熄屏后显示时间和日期，会多耗电。合上皮套、接着外接屏，或电量低于 10 % 又没接电源时不显示。平板睡着后就熄灭。「随环境光」在熄屏的那一刻选暗或亮，需要打开自动亮度。"
+                    en: "Shows the time and date after the screen turns off; uses more power. Not shown with the cover closed, with an external display connected, or below 10% battery without a charger. \"By ambient light\" picks dim or bright when the screen turns off and needs automatic brightness.",
+                    zh: "熄屏后显示时间和日期，会多耗电。合上皮套、接着外接屏，或电量低于 10 % 又没接电源时不显示。「随环境光」在熄屏的那一刻选暗或亮，需要打开自动亮度。"
                 ))
                 Group {
                     Picker(OPDL10n.s(en: "Clock style", zh: "时钟样式"), selection: Binding(get: { tune[.screenAodStyle] == 2 ? 2 : 0 }, set: { tune.set(.screenAodStyle, $0) })) {
                         Text(OPDL10n.s(en: "One large line (like iPad)", zh: "一行大字（类似 iPad）")).tag(0)
                         Text(OPDL10n.s(en: "Hours above minutes (like Android)", zh: "时、分上下两行（类似安卓）")).tag(2)
                     }
+                    Toggle(OPDL10n.s(en: "Keep showing during sleep (experimental)", zh: "睡眠时也显示（试验）"), isOn: Binding(
+                        get: { tune[.screenAodSleep] == 1 }, set: { tune.set(.screenAodSleep, $0 ? 1 : 0) }))
+                    note(OPDL10n.s(
+                        en: "Off: the clock goes dark when the tablet falls asleep; on battery that is soon after the screen turns off. On: it stays until you wake the tablet and drains the battery noticeably faster.",
+                        zh: "关：平板睡着后时钟就熄灭；用电池时，熄屏后不久就会睡着。开：一直显示到唤醒为止，耗电明显变快。"
+                    ))
                     Toggle(OPDL10n.s(en: "Only at certain hours", zh: "只在部分时间显示"), isOn: Binding(
                         get: { tune[.screenAodFrom] != tune[.screenAodTo] },
                         set: { tune.set([.screenAodFrom: $0 ? 420 : 0, .screenAodTo: $0 ? 1380 : 0]) }))

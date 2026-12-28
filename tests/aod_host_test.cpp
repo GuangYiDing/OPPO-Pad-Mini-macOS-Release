@@ -290,13 +290,73 @@ static void testLeaving() {
     CHECK(!isDark(true, 1u) && !isDark(true, 0u) && !isDark(false, 7u), "still lit: only the brightness arrived, nothing did, or the lanes never woke");
 }
 
+// Trouble in the middle of a sleep.
+static void testTrouble() {
+    for (uint32_t bits = 0; bits < 16u; ++bits) {
+        const bool shown = (bits & 1u) != 0u, wanted = (bits & 2u) != 0u, drawn = (bits & 4u) != 0u, usable = (bits & 8u) != 0u;
+        const Night n = nightOf(shown, wanted, drawn, usable);
+        CHECK((n == Night::kNothing) == (!shown || wanted) && (n == Night::kDraw) == (shown && !wanted && drawn && usable), "%u", bits);
+    }
+    CHECK(nightOf(true, false, true, false) == Night::kEnd && nightOf(true, false, false, true) == Night::kEnd, "a clock that would stand ends the sleep");
+    // A frame that never ends: the lanes are left awake. The wake puts the stored registers back, in which they rest; without that they stay awake.
+    Machine m;
+    machineRests(m);
+    m.frameUs = 1e9;
+    const Renewed r = renewOn(m);
+    CHECK(!r.sent && r.rest == 0u, "the frame hangs");
+    CHECK(restAfter(true, r.rest) == kLanes && restAfter(false, r.rest) == 0u && restAfter(false, 0x0fu) == 0x0fu, "what the lanes do then");
+}
+
+// A night: the processor looks up every ten seconds and when its timer says so. Every minute has to be drawn once, at its beginning.
+static void testNight() {
+    constexpr uint64_t kSecond = 19200000u;
+    const int64_t start = 1798239570250LL;   // 2026-12-25 22:59:30.250 UTC
+    Minutes m = {0, 0u, kNever};
+    CHECK(!m.due(~0ULL >> 1) && !m.due(~0ULL), "nothing was begun");
+    const uint64_t boot = 123456789u;
+    m.begin(start, boot);
+    CHECK(m.next == boot + 571200000u, "%llu", static_cast<unsigned long long>(m.next - boot));   // 29.75 s
+    CHECK(!m.due(boot + 29 * kSecond) && m.due(m.next), "due");
+    CHECK(m.due(m.next - kSecond / 4u) && !m.due(m.next - kSecond / 2u), "a quarter of a second early serves, half a second does not");
+    for (const uint64_t poll : {10 * kSecond, 100 * kSecond / 1000u, 7 * kSecond + 12345u, 3600 * kSecond}) {
+        Minutes n = {0, 0u, kNever};
+        n.begin(start, boot);
+        int64_t want = 1798239600;   // 23:00:00
+        uint64_t now = boot, look = boot + poll;
+        uint32_t drawn = 0u, waits = 0u;
+        while (drawn < 600u) {
+            now = n.next < look ? n.next : look;   // the wait ends at the earlier of the two
+            ++waits;
+            if (now == look) look = now + poll;
+            if (n.due(now)) {
+                const double exact = static_cast<double>(start) + static_cast<double>(now - boot) / 19200.0;   // ms
+                const int64_t have = n.take(now);
+                CHECK(have == want, "minute %u: %lld", drawn, static_cast<long long>(have - want));
+                CHECK(exact >= static_cast<double>(want) * 1000 - 300.001 && exact < static_cast<double>(want) * 1000 + 1.001, "minute %u at %f", drawn, exact - static_cast<double>(want) * 1000);
+                CHECK(!n.due(now), "minute %u twice", drawn);
+                want += 60;
+                ++drawn;
+            }
+            now += kSecond / 20u;   // what one picture takes
+        }
+        CHECK(waits <= drawn + (now - boot) / poll + 1u, "%u waits", waits);
+        if (gFail) return;
+    }
+    Minutes late = {0, 0u, kNever};   // kept from it for three minutes and a half: the minute that is, not the one that was
+    late.begin(start, boot);
+    CHECK(late.take(boot + 240 * kSecond) == 1798239780, "late");   // 23:03:30.25
+    CHECK(late.next == boot + 240 * kSecond + 571200000u, "after it");
+}
+
 int main() {
     testCommands();
     testRules();
     testRenew();
     testFirstPicture();
     testLeaving();
+    testTrouble();
+    testNight();
     if (gFail) { std::fprintf(stderr, "aod_host_test: %d failure(s)\n", gFail); return 1; }
-    std::printf("aod_host_test: ALL PASSED (commands of the device tree, rules, 60 renewals at 15 to 144 Hz, five kinds of trouble, first picture, a lost way out)\n");
+    std::printf("aod_host_test: ALL PASSED (commands of the device tree, rules, 60 renewals at 15 to 144 Hz, five kinds of trouble, first picture, a lost way out, four nights of 600 minutes)\n");
     return 0;
 }
