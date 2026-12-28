@@ -13,14 +13,14 @@ struct QcomIrisBuffer {
     IOMemoryDescriptor *memory;    /* retained and prepared while mapped */
     uint32_t iova;                 /* the device address of offset */
     uint64_t offset, bytes;        /* the mapped part of memory, page aligned */
-    void *cpu;                     /* the kernel's mapping, for buffers QcomIrisDeviceAllocate made */
+    void *cpu;                     /* the kernel's mapping, if the board made one: not of QcomIrisDeviceAllocate's */
     IOMemoryMap *map;
 };
 /* True once the platform is set up (the SMMU domain, the queues, the interrupt and the threads). */
 bool QcomIrisDeviceReady(void);
 IOLock *QcomIrisDeviceLock(void);
 struct qcom_iris_core *QcomIrisDeviceCore(void);
-/* Wired memory, zeroed, mapped for the VPU and the kernel. */
+/* Wired memory, zeroed, mapped for the VPU alone. */
 int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *);
 /* An existing buffer (an IOSurface's memory): prepared and mapped for the VPU from the page holding offset to the one holding its
  * last byte; iova then addresses that first page, so the buffer starts at iova + (offset & 4095). */

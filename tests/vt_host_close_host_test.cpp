@@ -9,6 +9,7 @@ void closesWithPicturesInside() {
     for (const bool coming : {false, true}) {
         gHolds = !coming;
         Guest g;
+        g.layers = 1;
         assert(!g.start(1, 7680, 4320));
         for (int64_t n = 0; n < 12; ++n) g.give(1, n, n, !n);
         assert(g.answered(g.send(1, cc("dinv"), {}), 0));

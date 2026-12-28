@@ -271,6 +271,111 @@ unsigned at(uint32_t type, uint32_t port, unsigned from) {
     return ~0u;
 }
 
+// A session up to the size of its stream, and the buffer it asks for a compressed picture.
+struct Sized : Decoder {
+    Sized() { assert(!iris_media_open(IrisMediaDecoder, &id)); }
+    ~Sized() { iris_media_close(IrisMediaDecoder, id); }
+    void again() { iris_media_close(IrisMediaDecoder, id); assert(!iris_media_open(IrisMediaDecoder, &id)); }   // as at a seek
+    int format(uint32_t fourcc, uint32_t width, uint32_t height) {
+        uint32_t f[52] = {StreamonOutput, 0, width, height, fourcc};
+        return call(SFmt, f, sizeof f);
+    }
+    uint32_t inputBytes() {
+        uint32_t count = 4;
+        Buffer b = {};
+        b.type = StreamonOutput;
+        assert(!request(StreamonOutput, count) && !call(Querybuf, &b, sizeof b));
+        return b.length;
+    }
+};
+constexpr uint32_t H264 = 0x34363248, Hevc = 0x43564548, Vp9 = 0x30395056, Av1 = 0x31305641;
+enum : int { Enomem = 12, Ebusy = 16, Einval = 22 };
+
+// Up to 4096x2304 half of such a picture, uncompressed; above, a quarter of the largest picture, 139264 blocks of 16x16 (OPPO's driver for this
+// tablet: msm_vidc_buffer.c, msm_vidc_decoder_input_size; msm_vidc_alor.c, MBPF). It was no byte at all above, and no such film could start.
+void inputBuffers() {
+    constexpr uint32_t UpTo4k = 36864 * 256 * 3 / 2 / 2, Above = 139264 * 256 * 3 / 2 / 4;
+    const struct { uint32_t width, height, bytes; } sizes[] = {{1920, 1080, UpTo4k}, {4096, 2304, UpTo4k}, {4096, 2320, Above}, {5120, 2880, Above},
+                                                               {7680, 4320, Above}, {8192, 4352, Above}};
+    for (const auto &s : sizes)
+        for (const uint32_t codec : {H264, Hevc, Av1}) {
+            Sized d;
+            assert(!d.format(codec, s.width, s.height));
+            const uint32_t bytes = d.inputBytes(), expected = codec == Av1 && s.bytes == UpTo4k ? 2 * UpTo4k : s.bytes;
+            if (bytes != expected) fprintf(stderr, "%ux%u: input buffer %u bytes, not %u\n", s.width, s.height, bytes, expected);
+            assert(bytes == expected);
+        }
+    // VP9 goes no further than 4K (msm_vidc_alor.c), nothing further than 8192x4352. The session can still be used.
+    Sized d;
+    assert(d.format(Vp9, 5120, 2880) == Einval && d.format(Hevc, 8208, 4320) == Einval && d.format(Hevc, 7680, 4368) == Einval);
+    assert(!d.format(Vp9, 4096, 2304) && d.inputBytes() == 2 * UpTo4k);
+    // The driver has no limit of its own for what the firmware needs besides (190 MiB at once for the largest part): it starts.
+    Decoder largest;
+    largest.open(Hevc, 7680, 4320);
+    largest.close();
+}
+
+// An encoder, started as VtHost.cpp does it. What the start of its coded side, which has its buffers made, says.
+struct Coder {
+    uint32_t id = 0;
+    Coder() { assert(!iris_media_open(IrisMediaEncoder, &id)); }
+    ~Coder() { iris_media_close(IrisMediaEncoder, id); }
+    int call(uint32_t code, void *payload, uint32_t size) { return iris_media_ioctl(IrisMediaEncoder, id, code, payload, size, size); }
+    int start(uint32_t fourcc, uint32_t width, uint32_t height, bool tenBit) {
+        uint32_t coded[52] = {StreamonCapture, 0, width, height, fourcc}, raw[52] = {StreamonOutput, 0, width, height, tenBit ? 0x30313050u : 0x3231564eu};   // P010, NV12
+        uint32_t type = StreamonOutput;
+        assert(!call(SFmt, coded, sizeof coded) && !call(SFmt, raw, sizeof raw) && !call(Streamon, &type, 4));
+        type = StreamonCapture;
+        return call(Streamon, &type, 4);
+    }
+};
+
+// Large ones stay within one largest picture together (MAX_MBPF). Smaller films and encoders are not counted: beside them a large one starts, and
+// starts again at each seek. A smaller picture always starts, as before.
+void largeTogether() {
+    Sized small, playing, refused;
+    assert(!small.format(H264, 1920, 1080) && !playing.format(Hevc, 7680, 4320) && refused.format(H264, 7680, 4320) == Ebusy);
+    {
+        Sized second, third;
+        assert(second.format(Hevc, 7680, 4320) == Ebusy && second.format(Av1, 5120, 2880) == Ebusy);
+        assert(!second.format(Vp9, 3840, 2160) && !third.format(H264, 4096, 2304));
+        Coder coder;
+        assert(!coder.start(Hevc, 5120, 2880, false));
+        playing.again();
+        assert(!playing.format(Hevc, 7680, 4320) && refused.format(H264, 7680, 4320) == Ebusy);
+    }
+    iris_media_close(IrisMediaDecoder, playing.id);   // one that was refused takes no room
+    Sized first, second, third;
+    assert(!first.format(Hevc, 5120, 2880) && !second.format(H264, 5120, 2880) && third.format(H264, 5120, 2880) == Ebusy);   // 57600 blocks each
+}
+
+// A film that has become large inside its stream has the room as well.
+void growsLarge() {
+    Decoder d;
+    d.open(Vp9, 1920, 1080);
+    settings(7680, 4320);
+    expectEvent(SourceChange);
+    Sized other;
+    assert(other.format(Hevc, 7680, 4320) == Ebusy && !other.format(Hevc, 3840, 2160));
+    d.close();
+    other.again();
+    assert(!other.format(Hevc, 7680, 4320));
+}
+
+// What the encoder takes stays what it was while the kernel mapped its buffers, 96 MiB at most (XNU, kIOPageableMaxAllocSize): the reference
+// pictures of 7680x4320 are 191 MiB, of 5120x2880 85 in 8 bits and 115 in 10 (OPPO's HFI_BUFFER_DPB_ENC).
+void encoderSizes() {
+    const struct { uint32_t fourcc, width, height; bool tenBit; int error; } sizes[] = {
+        {H264, 3840, 2160, false, 0}, {Hevc, 3840, 2160, true, 0}, {H264, 5120, 2880, false, 0}, {Hevc, 5120, 2880, false, 0},
+        {Hevc, 5120, 2880, true, Enomem}, {H264, 7680, 4320, false, Enomem}, {Hevc, 7680, 4320, false, Enomem}, {Hevc, 7680, 4320, true, Enomem}};
+    for (const auto &s : sizes) {
+        Coder c;
+        const int error = c.start(s.fourcc, s.width, s.height, s.tenBit);
+        if (error != s.error) fprintf(stderr, "encoder %ux%u, %u bits: %d, not %d\n", s.width, s.height, s.tenBit ? 10u : 8u, error, s.error);
+        assert(error == s.error);
+    }
+}
+
 // Pictures of one size, a change to another inside the stream, pictures of that one.
 void change(uint32_t fourcc, uint32_t w, uint32_t h, uint32_t stride, uint32_t rows, uint32_t w2, uint32_t h2, uint32_t coded2, uint32_t stride2,
             uint32_t rows2) {
@@ -742,6 +847,10 @@ int main() {
     change(0x30395056 /* VP90 */, 1920, 1080, 1920, 1088, 854, 480, 856, 896, 480);
     change(0x30395056, 854, 480, 896, 480, 1920, 1080, 1920, 1920, 1088);
     change(0x31305641 /* AV01 */, 1920, 1080, 1920, 1088, 854, 480, 856, 896, 480);
+    inputBuffers();
+    largeTogether();
+    growsLarge();
+    encoderSizes();
     drainAcross();
     drainAndGoOn();
     encoderDrainsAndGoesOn();

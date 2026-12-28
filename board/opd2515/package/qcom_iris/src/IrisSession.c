@@ -407,7 +407,7 @@ static struct qcom_iris_buffer_query query(const struct qcom_iris_session *s)
     q.output_min_count = s->output_min_count;
     q.num_vpp_pipe = s->num_vpp_pipe;
     q.ten_bit = ten_bit(s);
-    q.max_mbpf = (8192 * 4352) / 256;
+    q.max_mbpf = QcomIrisMaxBlocks;
     q.stage = cap_value(s, QcomIrisCapStage);
     q.b_frames = cap_value(s, QcomIrisCapBFrame);
     q.ltr_count = cap_value(s, QcomIrisCapLtrCount);
@@ -497,11 +497,16 @@ static int queue_buffer(struct qcom_iris_session *s, uint32_t type, uint32_t ind
                    buffer_port(s, type), HFI_PAYLOAD_STRUCTURE, &b, sizeof b);
 }
 
+/* An encoder of 7680x4320, or of 5120x2880 in 10 bits, needs a buffer above 96 MiB. It could not have one while the kernel had to map it (XNU,
+ * kIOPageableMaxAllocSize). What this encoder makes of such pictures has to be seen on the tablet first: refused as before. */
+enum {EncoderBufferMost = 96 << 20};
+
 static int create_internal(struct qcom_iris_session *s, uint32_t type)
 {
     const struct qcom_iris_buffer_query q = query(s);
     const uint32_t size = qcom_iris_buffer_size(&q, (enum qcom_iris_buffer)type), count = qcom_iris_buffer_count(&q, (enum qcom_iris_buffer)type);
     if (!size) return 0;
+    if (s->encoder && size > EncoderBufferMost) return -ENOMEM;
     for (uint32_t i = 0; i < count; ++i) {
         struct qcom_iris_internal *b = NULL;
         for (unsigned k = 0; k < QcomIrisInternalMax && !b; ++k) if (!s->internal[k].type) b = &s->internal[k];
