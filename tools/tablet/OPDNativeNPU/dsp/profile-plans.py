@@ -26,14 +26,18 @@ def replay(fn, source, references):
     if (magic, version) != (0x58314752, 1) or len(data) != 32 + nt*32 + no*68 or not 0 < no <= 2048:
         raise ValueError(f'{source.name}: invalid graph')
     spans = [tuple(map(int, s.split())) for s in source.with_suffix('.spans').read_text().splitlines()]
-    if len(spans) > 15 or any(use not in (1, 2, 4, 8) or offset < 0 or size < 1 or
+    if not spans or len(spans) > 15 or any(use not in (1, 2, 4, 8) or offset < 0 or size < 1 or
                               offset + size > 64 << 20 for use, offset, size in spans):
         raise ValueError(f'{source.name}: invalid span')
     region = ct.create_string_buffer(max(at+size for _, at, size in spans))
+    tensors = list(struct.iter_unpack('<HH7I', data[32:32+nt*32]))
+    used = {ext for loc, _, ext, *_ in tensors if not loc}
+    if not used.issubset(range(1, len(spans) + 1)):
+        raise ValueError(f'{source.name}: invalid tensor reference')
     inputs, outputs, index = [], [], {}
     for writable in (False, True):
         for number, (use, offset, size) in enumerate(spans, 1):
-            if (use in (2, 8)) != writable:
+            if (use in (2, 8)) != writable or (use == 8 and number not in used):
                 continue
             view = (ct.c_uint8 * size).from_buffer(region, offset)
             if not writable:
@@ -43,7 +47,6 @@ def replay(fn, source, references):
                         raise ValueError(f'{path.name}: span length mismatch')
             (outputs if writable else inputs).append(view)
             index[number] = len(inputs) + len(outputs)
-    tensors = list(struct.iter_unpack('<HH7I', data[32:32+nt*32]))
     for i, (loc, _, ext, *_) in enumerate(tensors):
         if not loc:
             struct.pack_into('<I', data, 32+i*32+4, index[ext])
@@ -52,11 +55,6 @@ def replay(fn, source, references):
     invoke(fn, 11, [ct.c_uint32(1)], [])
     invoke(fn, 10, [(ct.c_uint8 * len(data)).from_buffer(data)] + inputs, outputs)
     invoke(fn, 11, [ct.c_uint32(3)], [detail])
-    if references:
-        for number, (use, offset, size) in enumerate(spans, 1):
-            if use == 2:
-                path = references / f'{source.stem}.{number}.ref'
-                path.write_bytes(region[offset:offset+size])
     if detail[0] != no or sum(detail[4::3]) != detail[1]:
         raise ValueError(f'{source.name}: inconsistent profile')
     result = []
@@ -65,6 +63,16 @@ def replay(fn, source, references):
         if opcode != op[0] or backend != 3:
             raise ValueError(f'{source.name} op {i}: bad host profile')
         result.append((us, op, tensors))
+    if references:
+        for number, (use, offset, size) in enumerate(spans, 1):
+            if use != 2:
+                continue
+            path = references / f'{source.stem}.{number}.ref'
+            try:
+                with path.open('xb') as output:
+                    output.write(region[offset:offset+size])
+            except FileExistsError:
+                continue  # independent references are never simulator output
     return result
 
 
@@ -219,6 +227,8 @@ def estimate(op, ts, window, arena):
         if name == 'pool':
             vectors = ceildiv(src[4],128)
         single = name in ('concat','copy') and out[4] < 65536
+        if name not in packets:
+            return None
         cycles = ceildiv(vectors,1 if single else 6)*packets[name]
         if name == 'resize':
             if op[1] or p[0] or p[7] or scale not in (2, 4) or p[6] != scale*p[4]:
@@ -262,7 +272,11 @@ def main():
             time[name] += us
             work[name] += mac
             counts[name] += 1
-            v, cyc, hv, products, hm = estimate(op, ts, windows.get(i), arena)
+            cost = estimate(op, ts, windows.get(i), arena)
+            if cost is None:
+                print(f'  {i:2} {name:10} {us:8}  estimate unavailable')
+                continue
+            v, cyc, hv, products, hm = cost
             if windows.get(i) != matrix_windows.get(i):
                 _, _, _, products, hm = estimate(op, ts, matrix_windows.get(i), arena)
             issued[name] += cyc
@@ -270,6 +284,9 @@ def main():
             print(f'  {i:2} {name:10} {us:8} {mac:12} {v:12} {v/cyc:9.3f} {cyc:11} '
                   f'{hv[0]:13} {hv[1]:13} {products:10} {hm[0]:12} {hm[1]:12}')
     for name, us in time.most_common():
+        if name not in issued:
+            print(f'TOTAL {name:10} ops={counts[name]} host_us={us} estimate unavailable')
+            continue
         print(f'TOTAL {name:10} ops={counts[name]} host_us={us} MAC={work[name]} '
               f'HVX_issue_cycles={issued[name]} HMX_tiles={tiles[name]}')
 

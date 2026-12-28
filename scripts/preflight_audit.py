@@ -1882,9 +1882,11 @@ def gate_c_host_unit_test(
     all_probe_suites = sorted((ROOT / "scripts/probes/suites").glob("*.suite"))
 
     for py_label, test_rel, watched_rels in (
-        ("test_cdsp_memory", "tests/test_cdsp_memory.py", ["board/opd2515/board.toml", "scripts/npu_payload.py", "scripts/pack_bootimg.py"]),
+        ("test_cdsp_memory", "tests/test_cdsp_memory.py", ["tests/test_firmware_memory.py", "board/opd2515/board.toml", "scripts/npu_payload.py", "scripts/pack_bootimg.py"]),
         ("test_npu_package", "tests/test_npu_package.py", [
             "scripts/build_native_npu.py", "scripts/device_lease.py", "tools/tablet/OPDNativeNPU/ane/service-profile.sh",
+            "tools/tablet/OPDNativeNPU/dsp/profile-plans.py", "tools/tablet/OPDNativeNPU/dsp/plan_bench.h",
+            "tools/tablet/OPDNativeNPU/dsp/build-host.sh",
         ]),
         ("test_nativemetal", "tests/test_nativemetal.py", [
             "scripts/nativemetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",

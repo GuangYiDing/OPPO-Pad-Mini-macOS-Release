@@ -163,9 +163,12 @@ int main() {
     assert(!p.begin() && !p.resume()); // link loss is terminal for this boot
 
     Power cold{};
+    const auto queued = cold.load();
+    assert(cold.admitsCommand(queued));
     assert(cold.begin());
     assert(!cold.drain([] {}, [] {}, [] { return 0u; }));
     assert(cold.checked(cold.resume(), true) && cold.accepts()); // no cold start on wake
+    assert(!cold.admitsCommand(queued) && cold.admitsCommand(cold.load()));
     int old = 1, fresh = 2;
     int *slot = &fresh;
     assert(!detachIfCurrent(slot, &old) && slot == &fresh);

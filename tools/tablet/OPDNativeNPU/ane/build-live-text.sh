@@ -9,4 +9,4 @@ codesign --force --sign - "$out/opd-live-text"
 codesign --verify --strict "$out/opd-live-text"
 [[ ${2:-} != --probe-only ]] || exit 0
 bash "$src/build-count.sh" "$out"
-cp "$src/trial.sh" "$src/service-profile.sh" "$out/"
+cp "$src/trial.sh" "$src/native-receipt.awk" "$src/service-profile.sh" "$out/"

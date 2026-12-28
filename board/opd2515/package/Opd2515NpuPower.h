@@ -10,6 +10,7 @@ struct Power {
     uint32_t state;
 
     uint32_t load() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE); }
+    bool admitsCommand(uint32_t queued) const { return (queued & Mask) == Awake && queued == load(); }
     bool accepts() const { return (load() & Mask) == Awake; }
     bool lost() const { return (load() & Mask) == Lost; }
     bool permits(bool release) const {

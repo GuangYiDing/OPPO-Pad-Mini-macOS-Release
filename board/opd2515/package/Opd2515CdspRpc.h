@@ -12,6 +12,14 @@ constexpr uint32_t kStream = 0x0c01, kActlr = 0x303;
 constexpr uint32_t kIova = 0x10000000, kPage = 4096;
 constexpr uint64_t kDspAddr = (1ULL << 56) | kIova; // session ID 1, not the SMMU stream ID
 
+// A retained stream match alone is not enough after a power transition.
+template<class Read>
+bool rootContext(uint64_t root, uint32_t bank, Read read) {
+    return read(4) == kActlr && (read(0x10) & 0x38007u) == (2u | (7u << 15)) &&
+           read(0x20) == static_cast<uint32_t>(root) && read(0x24) == ((root >> 32) | (bank << 16)) &&
+           read(0x30) == 0x803520u && read(0x38) == 0xf404ff44u && read(0x3c) == 0;
+}
+
 inline bool matchesStream(uint32_t smr) {
     return (smr >> 31) && !((smr ^ kStream) & ~(smr >> 16) & 0x7fffu);
 }

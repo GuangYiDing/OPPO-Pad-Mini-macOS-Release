@@ -229,6 +229,12 @@ inline uint64_t capacity(uint64_t offset, uint64_t size, uint64_t storage) {
     return size < storage - offset ? size : storage - offset;
 }
 
+// Metadata copyout and async notification happen on the submitting task.
+// Do not count either as delivered until that task reports success.
+inline bool needsDelivery(const X1ECdspAneResp &r, bool metadata) {
+    return !r.kr && (metadata || r.sendAsync);
+}
+
 inline bool validResponse(const X1ECdspAneResp &r, const X1ECdspAneReq &req, uint32_t scalars) {
     return r.structOutSz <= req.structOutCap && r.structOutSz <= X1E_ANE_MAX_STRUCT &&
            r.scalarOutCnt <= scalars && r.scalarOutCnt <= 16 &&

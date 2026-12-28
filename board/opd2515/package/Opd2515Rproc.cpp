@@ -335,7 +335,8 @@ constexpr uint32_t kCmdRingCap   = 16u;
 IOSimpleLock *gCmdLock           = nullptr;
 IOLock   *gCmdApiLock            = nullptr;
 IOLock   *gRpmhLock              = nullptr;
-uint32_t gCmdRing[kCmdRingCap]   = {};
+struct PendingCommand { uint32_t code, epoch; };
+PendingCommand gCmdRing[kCmdRingCap] = {};
 uint32_t gCmdHead                = 0u;
 uint32_t gCmdCount               = 0u;
 volatile uint32_t gCmdDropCount  = 0u;
@@ -353,7 +354,7 @@ bool enqueueCmd(uint32_t cmd, uint32_t *ticket = nullptr) {
     bool ok = false;
     IOSimpleLockLock(gCmdLock);
     if (gCmdCount < kCmdRingCap) {
-        gCmdRing[(gCmdHead + gCmdCount) % kCmdRingCap] = cmd;
+        gCmdRing[(gCmdHead + gCmdCount) % kCmdRingCap] = {cmd, opd_npu_epoch()};
         if (cmd == kCmdWpss || cmd == kCmdWpssRestart) {
             const uint32_t next = gWpssTickets.issue();
             if (ticket) *ticket = next;
@@ -370,7 +371,7 @@ bool enqueueCmd(uint32_t cmd, uint32_t *ticket = nullptr) {
     return ok;
 }
 
-bool dequeueCmd(uint32_t *outCmd) {
+bool dequeueCmd(PendingCommand *outCmd) {
     if (!gCmdLock || !outCmd) return false;
     bool ok = false;
     IOSimpleLockLock(gCmdLock);
@@ -1226,7 +1227,7 @@ void serviceEdgeGlink(EdgeState &e) {
 void serviceCdsp(uint32_t bits);
 
 void serviceEvents(uint32_t bits) {
-    if (bits & (kEvCdspSend | kEvCdspSmp2p | kEvCdspGlink)) serviceCdsp(bits);
+    if (gNpuEnabled && (bits & (kEvCdspSend | kEvCdspSmp2p | kEvCdspGlink | kEvSend))) serviceCdsp(bits);
     if (bits & kEvAop) qcom_qmp_step(&gQmp);
     if (bits & (kEvSoccpSmp2p | kEvSoccpGlink)) serviceEdgeSmp2p(gEdges[OPD_EDGE_SOCCP]);
     if (bits & (kEvSoccpGlink | kEvSend)) {
@@ -4960,12 +4961,12 @@ void rprocThread(void *, wait_result_t) {
 
     for (;;) {
         if (gNpuEnabled && __atomic_load_n(&gCdspWakeTicket, __ATOMIC_ACQUIRE)) cdspWakeCheck();
-        uint32_t cmd = kCmdNone;
-        if (!dequeueCmd(&cmd)) cmd = kCmdNone;
+        PendingCommand queued{};
+        const uint32_t cmd = dequeueCmd(&queued) ? queued.code : kCmdNone;
         switch (cmd) {
         case kCmdSurvey:      runSurveyReadOnly(); break;
         case kCmdCdspSurvey: case kCmdCdspStart: case kCmdCdspStatus:
-        case kCmdCdspCaps: case kCmdCdspDemand: cdspCommand(cmd); break;
+        case kCmdCdspCaps: case kCmdCdspDemand: cdspCommand(cmd, queued.epoch); break;
         case kCmdSoccp:       runSoccpAttach(false); break;
         case kCmdSoccpWake:   runSoccpAttach(true); break;
         case kCmdAdsp:        runAdspBringup(); break;

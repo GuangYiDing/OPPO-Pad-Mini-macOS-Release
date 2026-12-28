@@ -444,6 +444,13 @@ int main() {
     r.sendAsync = 1;
     r.asyncRefCnt = 13;
     assert(validResponse(r, req, 0));
+    assert(needsDelivery(r, false));
+    r.sendAsync = 0;
+    assert(!needsDelivery(r, false) && needsDelivery(r, true));
+    r.sendAsync = 1;
+    r.kr = -1;
+    assert(!needsDelivery(r, false));
+    r.kr = 0;
     r.asyncRefCnt = 17;
     assert(!validResponse(r, req, 0));
     r.asyncRefCnt = 13;

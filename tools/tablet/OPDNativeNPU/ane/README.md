@@ -103,7 +103,7 @@ cp "$a/test-reopen.sh" "$a/README.md" "$kit/"
 "$kit/opd-live-text" "$kit/fixtures" generate
 ```
 
-将套件目录传给平板的图形登录用户。使用 [NPU 测试镜像和守护进程](../../../../docs/CDSP_NPU.md)，亮屏、开机满 90 秒后，在平板套件目录执行：
+将套件目录传给平板的图形登录用户。独立应用的检测器直接调用 NPU，但裁剪后的识别仍依赖 VisionKit。此处使用只开启 `--npu` 的[对照镜像和守护进程](../../../../docs/CDSP_NPU.md)，不要在开启 `--ane` 却未注册 provider 的环境中验证，后者可能返回空文本。亮屏、开机满 90 秒后，在平板套件目录执行：
 
 ```bash
 ./opd-ane-count

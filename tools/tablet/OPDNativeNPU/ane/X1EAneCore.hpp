@@ -40,12 +40,11 @@
 namespace x1e_ane {
 
 static bool ane_log_enabled() {
-    static int val = -1;
-    if (val < 0) {
+    static const bool enabled = [] {
         const char *e = getenv("X1E_ANE_LOG");
-        val = (e && atoi(e) > 0) ? 1 : 0;
-    }
-    return val == 1;
+        return e && atoi(e) > 0;
+    }();
+    return enabled;
 }
 
 

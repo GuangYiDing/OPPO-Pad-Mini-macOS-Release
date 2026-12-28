@@ -39,6 +39,7 @@ OpdGlinkHandle *gCdspRpc = nullptr;
 opd2515_cdsp::ColdStart gCdspStart{};
 struct CdspRpcState {
     Window smmu;
+    uint64_t root;
     IOBufferMemoryDescriptor *allocation;
     uint8_t *page;
     uint32_t seq;
@@ -226,7 +227,10 @@ bool cdspConnected() {
 void serviceCdsp(uint32_t bits) {
     auto &edge = gEdges[OPD_EDGE_CDSP];
     if (bits & (kEvCdspSmp2p | kEvCdspGlink)) serviceEdgeSmp2p(edge);
-    if (bits & kEvCdspGlink) serviceEdgeGlink(edge);
+    if (bits & (kEvCdspGlink | kEvSend)) {
+        applyEdgeClients(edge);
+        serviceEdgeGlink(edge);
+    }
     if (gCdspRpc) {
         opd_npu_pump(gEdges[OPD_EDGE_CDSP].glink, gCdspRpc->glink, cdspConnected());
     }
@@ -384,10 +388,19 @@ bool cdspRouteFree(volatile uint8_t *base) {
     return true;
 }
 
+bool cdspContextLive(volatile uint8_t *base, uint64_t root) {
+    const uint32_t cbar = opd2515_cdsp::kPage + 4 * kCdspBank;
+    const uint32_t high = mmioRd32(base, cbar + 0x800);
+    return mmioRd32(base, cbar) == kAudioCbar && high != UINT32_MAX && (high & 1u) &&
+           opd2515_cdsp::rootContext(root, kCdspBank, [&](uint32_t off) {
+               return mmioRd32(base, kCdspCbOff + off);
+           });
+}
+
 bool cdspRouteLive() {
     const auto &rpc = gCdspCall;
     auto *base = rpc.smmu.va;
-    if (!rpc.page || !base) return false;
+    if (!rpc.page || !base || !cdspContextLive(base, rpc.root)) return false;
     return mmioRd32(base, kCdspSmrOff) == (0x80000000u | opd2515_cdsp::kStream) &&
            (mmioRd32(base, kCdspRouteOff) & 0x300ffu) == kCdspBank &&
            (mmioRd32(base, kCdspCbOff) & 1u) &&
@@ -430,6 +443,7 @@ bool cdspMapControl() {
         return false;
     }
     rpc.allocation = mem;
+    rpc.root = pa;
     rpc.page = va + 3 * kPage;
     bzero(rpc.page, kPage);
     cleanToPoc(va, bytes);
@@ -454,7 +468,7 @@ bool cdspMapControl() {
     mmioWr32(cb, 0x610, kCdspBank);
     mmioWr32(cb, 0x7f0, 0);
     for (unsigned i = 0; i < 1000 && (mmioRd32(cb, 0x7f4) & 1); ++i) IODelay(10);
-    if ((mmioRd32(cb, 0x7f4) & 1) || !cdspRouteFree(base)) {
+    if ((mmioRd32(cb, 0x7f4) & 1) || !cdspRouteFree(base) || !cdspContextLive(base, pa)) {
         sm8845_usbcon_printf("[cdsp] TLB sync or route check failed\r\n");
         return false;
     }
@@ -537,8 +551,12 @@ void runCdspCaps() {
 
 
 // Keep the CDSP paths out of the shared rproc worker stack frame.
-__attribute__((noinline)) void cdspCommand(uint32_t cmd) {
+__attribute__((noinline)) void cdspCommand(uint32_t cmd, uint32_t epoch) {
     IOLockLock(gCdspGate);
+    if (cmd != kCmdCdspStatus && !opd_npu_command_current(epoch)) {
+        IOLockUnlock(gCdspGate);
+        return;
+    }
     if (cmd == kCmdCdspStatus) cdspStatus();
     else if (cmd == kCmdCdspSurvey && opd_npu_accepting()) runCdsp(false);
     else if (cmd == kCmdCdspCaps && opd_npu_accepting()) runCdspCaps();

@@ -68,6 +68,24 @@ struct Plan {
             spans.push_back({0, uint32_t(offset), uint32_t(bytes), uint32_t(use)});
         }
         if (!desc.eof() || spans.empty()) return false;
+        std::ifstream plan(path + ".plan", std::ios::binary);
+        Header h{};
+        if (!plan.read(reinterpret_cast<char *>(&h), sizeof(h)) || h.magic != X1E_NPU_GRAPH_MAGIC ||
+            h.version != 1 || !h.n_tensors || h.n_tensors > 2048 || !h.n_ops || h.n_ops > maxOps || h.flags)
+            return false;
+        if (hvx) h.flags = OPD_NPU_GRAPH_FORCE_HVX;
+        tensors.resize(h.n_tensors);
+        ops.resize(h.n_ops);
+        const size_t tbytes = tensors.size() * sizeof(Tensor), obytes = ops.size() * sizeof(Op);
+        if (!plan.read(reinterpret_cast<char *>(tensors.data()), tbytes) ||
+            !plan.read(reinterpret_cast<char *>(ops.data()), obytes) || plan.peek() != EOF)
+            return false;
+        bool referenced[OPD_NPU_MAX_ARGS]{};
+        for (const auto &t : tensors) {
+            if (t.loc == X1E_NPU_TLOC_VTCM_ARENA) continue;
+            if (t.loc != X1E_NPU_TLOC_EXT_BUF || !t.ext_idx || t.ext_idx > spans.size()) return false;
+            referenced[t.ext_idx] = true;
+        }
         opd_npu_span ordered[OPD_NPU_MAX_ARGS - 1]{};
         unsigned mapped[OPD_NPU_MAX_ARGS]{}, next = 1, nin = 0;
         // Keep original span numbers for filenames. The sealed invocation
@@ -76,7 +94,7 @@ struct Plan {
             for (unsigned i = 0; i < spans.size(); ++i) {
                 const auto &s = spans[i];
                 unsigned kind = s.use == OPD_NPU_SPAN_OUT ? 2 : s.use == OPD_NPU_SPAN_SCRATCH ? 1 : 0;
-                if (pass != kind) continue;
+                if (pass != kind || (s.use == OPD_NPU_SPAN_SCRATCH && !referenced[i + 1])) continue;
                 mapped[i + 1] = next;
                 ordered[next - 1] = s;
                 req.args[next] = {region + s.offset, s.bytes};
@@ -102,22 +120,9 @@ struct Plan {
             if (!pass) nin = next;
         }
         if (outputs.empty() || nin <= 1) return false;
-        std::ifstream plan(path + ".plan", std::ios::binary);
-        Header h{};
-        if (!plan.read(reinterpret_cast<char *>(&h), sizeof(h)) || h.magic != X1E_NPU_GRAPH_MAGIC ||
-            h.version != 1 || !h.n_tensors || h.n_tensors > 2048 || !h.n_ops || h.n_ops > maxOps || h.flags)
-            return false;
-        if (hvx) h.flags = OPD_NPU_GRAPH_FORCE_HVX;
-        tensors.resize(h.n_tensors);
-        ops.resize(h.n_ops);
-        const size_t tbytes = tensors.size() * sizeof(Tensor), obytes = ops.size() * sizeof(Op);
-        if (!plan.read(reinterpret_cast<char *>(tensors.data()), tbytes) ||
-            !plan.read(reinterpret_cast<char *>(ops.data()), obytes) || plan.peek() != EOF)
-            return false;
         uint32_t found = 0;
         for (auto &t : tensors) {
             if (t.loc == X1E_NPU_TLOC_VTCM_ARENA) continue;
-            if (t.loc != X1E_NPU_TLOC_EXT_BUF || !t.ext_idx || t.ext_idx > spans.size()) return false;
             t.ext_idx = mapped[t.ext_idx];
             const auto bytes = req.args[t.ext_idx].bytes;
             if (!t.byte_size || t.byte_offset >= bytes || t.byte_size > bytes - t.byte_offset) return false;

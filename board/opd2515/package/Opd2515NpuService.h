@@ -13,6 +13,8 @@ bool opd_npu_request_start();
 void opd_npu_start_finished(bool failed);
 void opd_npu_status();
 bool opd_npu_accepting();
+uint32_t opd_npu_epoch();
+bool opd_npu_command_current(uint32_t queued);
 bool opd_npu_checking(uint32_t ticket);
 void opd_npu_checked(uint32_t ticket, bool up);
 void opd_npu_check_link(uint32_t ticket);

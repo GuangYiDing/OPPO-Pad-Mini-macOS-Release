@@ -103,6 +103,7 @@ restore() {
         exit 3
     fi
     rm -f "$target/$label.plist" "$target/opd-aned" "$log"
+    remove_slices "$target" || rc=3
     rmdir "$target" || rc=3
     if [[ $profile == provider ]]; then
         for ((i=0; i<50; ++i)); do
@@ -124,10 +125,10 @@ trap restore EXIT
 trap 'exit 1' HUP TERM INT
 install -o root -g wheel -m 755 opd-aned "$target/"
 install -o root -g wheel -m 644 "$label.plist" "$target/"
+prepare_slices "$target" "$label"
 codesign --verify --strict "$target/opd-aned"
 plutil -replace StandardErrorPath -string "$log" "$target/$label.plist"
 if [[ $mode == measure ]]; then
-    plutil -insert EnvironmentVariables -dictionary "$target/$label.plist"
     plutil -insert EnvironmentVariables.OPD_ANE_TEST_CARDS -string "$base" "$target/$label.plist"
 fi
 if [[ $profile == provider ]]; then

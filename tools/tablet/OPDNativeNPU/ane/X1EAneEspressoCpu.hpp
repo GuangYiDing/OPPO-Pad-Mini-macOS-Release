@@ -598,7 +598,8 @@ static inline NSString *maybe_materialize_espresso_subnetwork(NSString *origNetP
 
     // One private directory per live plan. Never share a pathname
     // derived from model input or mutate another plan's files.
-    NSString *tmpl = [NSTemporaryDirectory() stringByAppendingPathComponent:@"opd-ane.XXXXXX"];
+    NSString *root = NSProcessInfo.processInfo.environment[@"OPD_ANE_SLICE_DIR"] ?: NSTemporaryDirectory();
+    NSString *tmpl = [root stringByAppendingPathComponent:@"opd-ane.XXXXXX"];
     std::string path(tmpl.fileSystemRepresentation);
     if (!mkdtemp(path.data())) return nil;
     subDir = [NSString stringWithUTF8String:path.c_str()];

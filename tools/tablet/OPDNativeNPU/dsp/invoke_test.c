@@ -272,6 +272,49 @@ static void tiledGemmGrid(void) {
     }
 }
 
+// NC packs 32x32 tiles in row pairs. An external tensor has no producer
+// to supply the pitch. The second spatial row here starts in tile 2.
+static void externalNC(void) {
+    for (unsigned job = 0; job < 2; ++job) {
+        struct {
+            Header h;
+            Tensor t[3];
+            Op op;
+            OpdNpuJobTail tail;
+        } wire = {
+            .h = {X1E_NPU_GRAPH_MAGIC, 1, 3, 1, 0, 0, {0}},
+            .t = {{0, 0, 1, 0, 2, {1, 1, 1, 1}},
+                  {0, X1E_NPU_DTYPE_HMX_TILE_NC, 2, 0, 4096, {1, 1, 2, 2}},
+                  {0, 0, 3, 0, 8, {1, 1, 1, 4}}},
+            .op = {.opcode = X1E_NPU_GOP_GEMM_F16, .n_inputs = 2, .in = {0, 1}, .out = 2, .p = {1, 4, 1}}};
+        __fp16 a[4] = {1, 2, 3, 4}, b[2048] = {0}, out[2048] = {0};
+        b[0] = 1; b[2] = 2; b[1024] = 3; b[1026] = 4;
+        OpdNpuStats stats = {0};
+        Arg args[] = {ARG(wire), ARG(a), ARG(b), ARG(out), ARG(stats)};
+        args[0].buf.bytes = sizeof(wire) - (job ? 0 : sizeof(wire.tail));
+        unsigned method = job ? OPD_NPU_METHOD_GRAPH_JOB : X1E_NPU_SKEL_METHOD_EXEC_GRAPH;
+        assert(!CALL(method, 3, 1 + job, args));
+        assert(out[0] == 1 && out[1] == 2 && out[2] == 3 && out[3] == 4);
+        wire.t[1].dims[0] = 2; wire.t[1].dims[2] = 1;
+        assert(CALL(method, 3, 1 + job, args) == BAD_SHAPE);
+
+        wire.t[0] = (Tensor){0, X1E_NPU_DTYPE_HMX_TILE_NC, 1, 0, 4096, {2, 2, 1, 1}};
+        wire.t[1] = (Tensor){0, 0, 2, 0, 4, {1, 2, 1, 1}};
+        wire.t[2] = wire.t[0];
+        wire.t[2].ext_idx = 3;
+        wire.op = (Op){.opcode = X1E_NPU_GOP_BINARY_EW, .n_inputs = 2, .in = {0, 1},
+                       .out = 2, .p = {X1E_NPU_BIN_ADD, 2, 2, 1}};
+        b[1] = 7; b[1025] = 9;
+        args[1].buf = (Buffer){b, sizeof(b)};
+        args[2].buf = (Buffer){a, sizeof(a)};
+        assert(!CALL(method, 3, 1 + job, args));
+        assert(out[0] == 2 && out[1] == 9 && out[1024] == 4 && out[1025] == 11);
+        wire.op.p[2] = wire.t[1].dims[1] = 4;
+        wire.t[1].byte_size = 8;
+        assert(CALL(method, 3, 1 + job, args) == BAD_SHAPE);
+    }
+}
+
 static void matrixModes(void) {
     struct {
         Header h;
@@ -489,6 +532,7 @@ int main(void) {
     aliasCascade(true);
     aliasCascade(false);
     ratesAndTiling();
+    externalNC();
     matrixModes();
     auxiliary();
     randomGraphs();

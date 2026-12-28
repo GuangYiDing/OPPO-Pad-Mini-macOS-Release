@@ -177,6 +177,9 @@ void syncArgs(const OpdNpuDma &dma, const OpdNpuInvokeIn &in, const OpdNpuArg *t
 }
 } // namespace
 
+uint32_t opd_npu_epoch() { return bus.power.load(); }
+bool opd_npu_command_current(uint32_t queued) { return bus.lock && bus.power.admitsCommand(queued); }
+
 bool opd_npu_accepting() {
     return bus.lock && bus.power.accepts();
 }
@@ -546,6 +549,7 @@ void opd_npu_platform_sleep(bool sleeping) {
         IOLockUnlock(bus.lock);
         if (ticket) opd_npu_check_link(ticket);
     } else if (bus.power.begin()) {
+        bus.info.starting = 0; // a queued demand belongs to the old wake epoch
         Opd2515NpuUserClient *owner = bus.owner;
         if (owner) owner->retain();
         const uint32_t votes = bus.power.drain([&] {

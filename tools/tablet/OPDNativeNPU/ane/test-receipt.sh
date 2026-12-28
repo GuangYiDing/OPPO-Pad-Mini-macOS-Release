@@ -31,4 +31,9 @@ last="${last/errors=0/errors=1}" reject "$job" "$answer" "$ack"
 last="${last/started=4/started=5}" reject "$job" "$answer" "$ack"
 last="$first" reject "$job" "$answer" "$ack"
 first="" reject "$job" "$answer" "$ack"
+trial() {
+    printf '%s\n' "$@" | awk -v profile=isolated -v app=VisionKit -v first="$first" -v last="$last" -f native-receipt.awk >/dev/null
+}
+if trial "$job" "$answer"; then echo "trial accepted a missing callback" >&2; exit 1; fi
+trial "$job" "$answer" "${ack/hwx/xpc}"
 echo "Native receipt parser: PASS (constructed controls)"

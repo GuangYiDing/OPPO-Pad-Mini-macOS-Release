@@ -3,6 +3,7 @@
 // fastrpc_shared.h}: get_info_from_dsp, get_args, getpd_msgidx, invoke_send.
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 #include <cstring>
 #include "Opd2515CdspRpc.h"
 
@@ -15,6 +16,16 @@ int main() {
     assert(!matchesStream(0x80000c02));
 
     // Three 4 KiB tables: only the fourth page is accessible to the DSP.
+    uint32_t cb[16] = {};
+    cb[1] = 0x303; cb[4] = 0x38002; cb[8] = 0x80000000; cb[9] = 0xb0009;
+    cb[12] = 0x803520; cb[14] = 0xf404ff44;
+    auto live = [&] { return rootContext(0x980000000ULL, 11, [&](unsigned off) { return cb[off / 4]; }); };
+    assert(live());
+    for (auto i : {1,4,8,9,12,14,15}) {
+        cb[i] ^= 1;
+        assert(!live());
+        cb[i] ^= 1;
+    }
     uint64_t tables[1536] = {};
     assert(!mapRpcPage(tables, 1) && !mapRpcPage(tables, 1ULL << 40));
     assert(mapRpcPage(tables, 0x980000000ULL));

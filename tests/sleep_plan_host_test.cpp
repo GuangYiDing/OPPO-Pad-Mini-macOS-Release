@@ -92,6 +92,17 @@ static void testAnnouncement() {
         EXPECT_EQ(a.finish(false), false);   // previously dequeued timer runs before the new notice is visible
     };
     EXPECT_EQ(kAnnouncementMs, 45000u);
+    Announcement screen{};
+    bool owed = false;
+    EXPECT_EQ(screen.begin(41, false, []{}), true);
+    EXPECT_EQ(screen.holdBlank(41), true);
+    EXPECT_EQ(screen.finish(false, &owed), true);
+    EXPECT_EQ(owed, true);
+    EXPECT_EQ(screen.holdBlank(41), false); // cancellation won before a late display callback
+    EXPECT_EQ(screen.begin(43, false, []{}), true);
+    EXPECT_EQ(screen.holdBlank(41), false); // old callback cannot charge a new notice
+    EXPECT_EQ(screen.finish(false, &owed), true);
+    EXPECT_EQ(owed, false);
     EXPECT_EQ(a.begin(100, false, join), true);
     EXPECT_EQ(a.begin(200, false, join), false);    // duplicate: do not extend the deadline
     EXPECT_EQ(a.time(), 100u);

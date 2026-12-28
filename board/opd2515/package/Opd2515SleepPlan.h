@@ -51,18 +51,30 @@ constexpr uint32_t secondsOf(uint32_t planned, uint32_t longest, bool charger) {
 // separate timer for a real sleep starts after the devices are quiesced.
 constexpr uint32_t kAnnouncementMs = 45000u;
 struct Announcement {
+    // A display callback can race cancellation. Publish the timestamp and
+    // its outstanding blank notification as one atomic word.
+    static constexpr uint64_t Held = 1ULL << 63;
     uint64_t at;
-    uint64_t time() const { return __atomic_load_n(&at, __ATOMIC_ACQUIRE); }
+    uint64_t time() const { return __atomic_load_n(&at, __ATOMIC_ACQUIRE) & ~Held; }
+    bool holdBlank(uint64_t observed) {
+        if (!observed) return false;
+        const uint64_t held = observed | Held;
+        return __atomic_compare_exchange_n(&at, &observed, held, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+            || observed == held;
+    }
     template<class Join> bool begin(uint64_t now, bool down, Join join) {
         if (down || time()) return false;   // the first announcement owns the deadline
         join();   // an old timer may have been dequeued before cancellation; do not give it a new timestamp
         __atomic_store_n(&at, now, __ATOMIC_RELEASE);
         return true;
     }
-    bool finish(bool down) {
-        return !down && __atomic_exchange_n(&at, 0ULL, __ATOMIC_ACQ_REL) != 0;
+    bool finish(bool down, bool *owed = nullptr) {
+        if (down) return false;
+        const uint64_t old = __atomic_exchange_n(&at, 0ULL, __ATOMIC_ACQ_REL);
+        if (owed) *owed = (old & Held) != 0;
+        return old != 0;
     }
-    void clear() { __atomic_store_n(&at, 0ULL, __ATOMIC_RELEASE); }
+    bool clear() { return (__atomic_exchange_n(&at, 0ULL, __ATOMIC_ACQ_REL) & Held) != 0; }
 };
 constexpr bool graphicsWake(bool hadCpu, bool hasCpu, bool hadGraphics, bool hasGraphics) {
     return hadCpu && hasCpu && !hadGraphics && hasGraphics;

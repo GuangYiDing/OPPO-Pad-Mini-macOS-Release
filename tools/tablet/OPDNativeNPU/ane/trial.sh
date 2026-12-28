@@ -52,6 +52,7 @@ restore() {
     done
     if [[ $rc != 2 ]]; then echo "Original ANE job registrations restored"; fi
     rm -f "$target/$label.plist" "$target/opd-aned"
+    remove_slices "$target" || rc=3
     rmdir "$target"
     exit "$rc"
 }
@@ -60,6 +61,7 @@ trap restore EXIT
 trap 'exit 1' HUP TERM INT
 install -o root -g wheel -m 755 opd-aned "$target/"
 install -o root -g wheel -m 644 "$label.plist" "$target/"
+prepare_slices "$target" "$label"
 offset=0
 if [[ -f $log ]]; then offset=$(stat -f %z "$log"); fi
 report() { tail -c "+$((offset + 1))" "$log"; }
@@ -97,23 +99,5 @@ report
 [[ "$workers" == "$(pgrep -x 'mediaanalysisd|opd-aned|opd-npud' | sort)" ]] || fail "worker restart"
 # Require a completed, non-simulated graph and the matching served answer in
 # this window. A probe-only run also increments finished but serves the CPU.
-tail -c "+$((measured + 1))" "$log" | awk -v first="$first" -v last="$last" '
-    function value(line, key, a, n, i) {
-        n = split(line, a, " ")
-        for (i = 1; i <= n; i++) if (index(a[i], key "=") == 1) return substr(a[i], length(key)+2)
-        return ""
-    }
-    /^OPD_ANE done / && / sim=0 / && / dsp_us=[1-9]/ {
-        jobs[value($0, "request"), value($0, "model")] = 1
-    }
-    /\[opd-aned\] eval / && / model=(cr_td|cj_v3|cr_tr) / && / served=NPU ok=1/ {
-        if (jobs[value($0, "request"), value($0, "model")]) served++
-    }
-    /\[opd-aned\] complete .*error=/ { bad = 1 }
-    END {
-        delta = value(last, "finished") - value(first, "finished")
-        errors = value(last, "errors") - value(first, "errors")
-        printf "Live Text: NPU answers=%d completed=%d errors=%d\n", served, delta, errors
-        exit !(!bad && !errors && served > 0 && delta >= served)
-    }
-' || fail "no verified NPU-served OCR result during measurement"
+tail -c "+$((measured + 1))" "$log" | awk -v first="$first" -v last="$last" \
+    -v profile=isolated -v app=VisionKit -f native-receipt.awk || fail "no verified NPU-served OCR result during measurement"

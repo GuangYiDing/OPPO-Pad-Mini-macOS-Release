@@ -48,3 +48,23 @@ check_provider_plists() {
            $(/usr/libexec/PlistBuddy -c "Print $prefix:IOPropertyMatch:$job" "$path") == true ]] || return 1
     done
 }
+
+prepare_slices() {
+    local target=$1 label=$2
+    mkdir -m 700 "$target/slices"
+    plutil -insert EnvironmentVariables -dictionary "$target/$label.plist"
+    plutil -insert EnvironmentVariables.OPD_ANE_SLICE_DIR -string "$target/slices" "$target/$label.plist"
+}
+
+remove_slices() {
+    local target=$1 dir
+    # launchd terminates the worker without running C++ plan destructors.
+    # All slice files belong to the new, root-only session directory.
+    if [[ -d $target/slices ]]; then
+        rm -f "$target"/slices/opd-ane.*/sub.espresso.{net,shape} "$target"/slices/opd-ane.*/*.weights
+        for dir in "$target"/slices/opd-ane.*; do
+            [[ ! -d $dir ]] || rmdir "$dir" || return 1
+        done
+        rmdir "$target/slices" || return 1
+    fi
+}

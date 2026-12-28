@@ -1667,11 +1667,13 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
                 }
             }
             if (bflt) {
-                if (Nb == 1u) {
-                    BNNSFilterApply(bflt, x->f32.data(), out.f32.data());
-                } else {
-                    BNNSFilterApplyBatch(bflt, Nb, x->f32.data(), (size_t)Ci * Hi * Wi,
-                                         out.f32.data(), (size_t)Co * Ho * Wo);
+                int status = Nb == 1u
+                    ? BNNSFilterApply(bflt, x->f32.data(), out.f32.data())
+                    : BNNSFilterApplyBatch(bflt, Nb, x->f32.data(), (size_t)Ci * Hi * Wi,
+                                           out.f32.data(), (size_t)Co * Ho * Wo);
+                if (status != 0) {
+                    if (err_out) *err_out = "cpu ref: BNNS convolution failed";
+                    return false;
                 }
                 if (fuse_relu) {
                     const std::string &relu_out = proc.calls[ci + 1u].out_name;

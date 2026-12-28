@@ -49,6 +49,11 @@ int main() {
     std::memcpy(callback, out.structOut, sizeof(callback));
     assert(callback[4] == 0xfffffff9 && !callback[5]);
 
+    put(0x2c, 97); // two different output symbols share one IOSurface
+    assert(opd_ane::Request{}.decode(wire));
+    put(0x2c, 12); // output would overwrite the input before CPU verification
+    assert(opd_ane::Request{}.decode(wire));
+    put(0x2c, 35);
     put(0x428, 1); // duplicate output index
     assert(opd_ane::Request{}.decode(wire));
     put(0x428, 5);

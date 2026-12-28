@@ -166,7 +166,6 @@ constexpr uint32_t kStates[4] = {0u, 0x00000004u, 0x01000054u, 0x0200b354u};   /
 constexpr uint32_t kDepthMax = 3u;
 volatile uint32_t gDepth = kDepthMax;
 opd2515_sleep::Announcement gAnnouncement;   // also read by screen and keyboard callbacks
-volatile uint32_t gBlankHeld;          // meanwhile the screen was blanked, and nobody has woken it
 volatile uint32_t gCharging;           // a fast charging session did not end before this sleep
 volatile uint32_t gDepthNow;           // what goDown() took of it: the plan of a sleep is made and carried out for the same depth
 volatile uint32_t gDeepWaits, gDeepRefused;
@@ -506,15 +505,12 @@ bool wakingTake(uint32_t ms) {   // one at a time: the messages come from the ro
 }
 void wakingGive(void) { __atomic_store_n(&gWaking, 0u, __ATOMIC_SEQ_CST); }
 
-void repayBlank(void) {
-    if (__atomic_exchange_n(&gBlankHeld, 0u, __ATOMIC_ACQ_REL) != 0u) opd2515_fb_notify_blank_suppressed();
-}
-
 void calledOff(const char *why) {
-    if (!gAnnouncement.finish(__atomic_load_n(&gDown, __ATOMIC_ACQUIRE) != 0u)) return;
+    bool owed = false;
+    if (!gAnnouncement.finish(__atomic_load_n(&gDown, __ATOMIC_ACQUIRE) != 0u, &owed)) return;
     (void)thread_call_cancel(gAnnouncementCall);
     opd_npu_platform_sleep(false);
-    repayBlank();
+    if (owed) opd2515_fb_notify_blank_suppressed();
     IOLog("opd2515 sleep: announcement cancelled (%s)\n", why);
 }
 
@@ -591,7 +587,7 @@ void displayLost(void *, wait_result_t) {
     (void)reboot_kernel(0, why);
     thread_terminate(current_thread());
 }
-void comeUp(const char *how) {
+void comeUp(const char *how, bool cancelled = false) {
     if (!wakingTake(20000u)) return;
     if (gDepthNow == 3u) opd2515_wall_apply();   // the deepest sleep clears the limiter
     IOPMrootDomain *root = IOService::getPMRootDomain();
@@ -606,7 +602,7 @@ void comeUp(const char *how) {
         wakingGive();
         return;
     }
-    gAnnouncement.clear();
+    const bool repay = gAnnouncement.clear() && cancelled;
     guardPing();   // it watches over the display's return as well
     if (gLateCall) (void)thread_call_cancel(gLateCall);
     __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
@@ -643,6 +639,7 @@ void comeUp(const char *how) {
     (void)opd2515_bt_sleep(0);
     (void)opd2515_audio_sleep(0);
     opd2515_wifi_net_sleep(0);
+    if (repay) opd2515_fb_notify_blank_suppressed();
     opd_npu_platform_sleep(false);
     IOLog("opd2515 sleep: woke by %s after %llu ms (slept=%d, %s)\n", wokeBy(reason), counterMs(armcpu_sleep_stats.asleep_ticks), slept, how);
     sm8845_usbcon_printf("\r\n[slp] woke by %s after %llu ms (slept=%d, %s, charger watched %d seen %d)\r\n", wokeBy(reason),
@@ -656,7 +653,6 @@ IOReturn announced(void *, void *, natural_t message, IOService *, void *, vm_si
         if (!gAnnouncement.begin(mach_absolute_time() | 1u, gDown != 0u, joinAnnouncement)) return kIOReturnSuccess;
         uint64_t when;
         clock_interval_to_deadline(opd2515_sleep::kAnnouncementMs, kMillisecondScale, &when);
-        __atomic_store_n(&gBlankHeld, 0u, __ATOMIC_RELEASE);
         opd_npu_platform_sleep(true);
         thread_call_enter_delayed(gAnnouncementCall, when);
     } else if (message == kIOMessageSystemWillNotSleep) {
@@ -689,8 +685,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *arg, vm
         break;
     }
     case kIOMessageSystemWillNotSleep:
-        comeUp("sleep cancelled");
-        repayBlank();
+        comeUp("sleep cancelled", true);
         break;
     case kIOMessageSystemHasPoweredOn:
         comeUp("powered on");
@@ -933,8 +928,8 @@ extern "C" void opd2515_sleep_init(void) {
     else gStage = -1;
 }
 
-static uint64_t sinceAnnouncedMs(void) {
-    const uint64_t at = gAnnouncement.time(), now = mach_absolute_time();
+static uint64_t sinceAnnouncedMs(uint64_t at) {
+    const uint64_t now = mach_absolute_time();
     uint64_t ns = 0;
     if (at != 0u && now > at) absolutetime_to_nanoseconds(now - at, &ns);
     return at == 0u ? ~0ULL : ns / 1000000ULL;
@@ -944,14 +939,17 @@ static uint64_t sinceAnnouncedMs(void) {
 extern "C" int opd2515_sleep_has_watchdog(void) { return gGuardArmed != 0u ? 1 : 0; }
 
 // macOS is going to sleep: nothing but a person may tell it now that somebody is there.
-extern "C" int opd2515_sleep_on_its_way(void) { return opd2515_sleep::onItsWay(sinceAnnouncedMs()) ? 1 : 0; }
+extern "C" int opd2515_sleep_on_its_way(void) { return opd2515_sleep::onItsWay(sinceAnnouncedMs(gAnnouncement.time())) ? 1 : 0; }
 
 // The display's driver keeps the picture against a blanking: may it wake the screen for that?
 extern "C" int opd2515_sleep_wakes_blank_screen(int wanted) {
-    const uint64_t ms = sinceAnnouncedMs();
-    const bool wakes = opd2515_sleep::wakesBlankScreen(wanted != 0, opd2515_buttons_is_screen_off() != 0, ms);
-    if (!wakes && opd2515_sleep::onItsWay(ms)) __atomic_store_n(&gBlankHeld, 1u, __ATOMIC_RELEASE);
-    return wakes ? 1 : 0;
+    for (;;) {
+        const auto at = gAnnouncement.time();
+        const auto ms = sinceAnnouncedMs(at);
+        if (!opd2515_sleep::onItsWay(ms))
+            return opd2515_sleep::wakesBlankScreen(wanted != 0, opd2515_buttons_is_screen_off() != 0, ms);
+        if (gAnnouncement.holdBlank(at)) return 0;
+    }
 }
 
 extern "C" int opd2515_sleep_wake_after(int set, uint32_t seconds) {

@@ -417,7 +417,7 @@ class Opd2515AneWorker : public IOUserClient {
         const bool valid = validResponse(in, p.req, p.scalarCap) && p.native.accepts(in) &&
                            mach_absolute_time() < p.until;
         Queue::Delivery ack{};
-        const bool needsAck = valid && !in.kr && p.native.output;
+        const bool needsAck = valid && needsDelivery(in, p.native.output);
         const auto until = p.until;
         auto &entry = b.queue.entries[i];
         if (valid) {
@@ -430,8 +430,7 @@ class Opd2515AneWorker : public IOUserClient {
             b.queue.abort(i);
         }
         IOLockWakeup(b.lock, &p, false);
-        // Only the submitting task can copy out ProgramCreate metadata. The
-        // provider must roll back the binding if that final write fails.
+        // A successful worker reply is not proof of client delivery.
         if (needsAck) {
             while (!ack.done && mach_absolute_time() < until) {
                 if (IOLockSleepDeadline(b.lock, &ack, until, THREAD_INTERRUPTIBLE) == THREAD_INTERRUPTED)
@@ -693,11 +692,13 @@ public:
             IOLockUnlock(b.lock);
             if (!rc) {
                 rc = deliver(*a, p, target);
-                if (p.native.output && !p.resp.kr) {
+                if (needsDelivery(p.resp, p.native.output)) {
                     IOLockLock(b.lock);
                     auto *ack = b.queue.acknowledge(i, !rc);
                     if (ack) IOLockWakeup(b.lock, ack, false);
-                    else if (!rc) rc = kIOReturnAborted;
+                    // Once the async wake right has been consumed a late ACK
+                    // must not hand it back to MIG by returning an error.
+                    else if (!rc && !p.resp.sendAsync) rc = kIOReturnAborted;
                     IOLockUnlock(b.lock);
                 }
             } else reject(rc == kIOReturnAborted ? Cancelled : Expired, rc);

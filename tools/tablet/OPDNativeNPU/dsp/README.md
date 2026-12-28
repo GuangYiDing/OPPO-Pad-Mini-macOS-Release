@@ -237,7 +237,7 @@ W 取 15、16、17、31、32、33，逐一检查行分块和展平分块、级�
 将编译器导出的 `.plan`、同名 `.spans`（十进制 `use offset bytes`）和输入或常量
 `名称.序号.bin` 放在套件的 `metal-plans/`，序号为原始跨度表中的行号，从 1 开始。
 每个可见输出各有一个同样编号的 `名称.序号.ref`，内容为连续 FP16。
-已有 GPU 参考时直接在套件目录重放；只有缺少参考的内置计划才使用主机脚本生成，以免覆盖参考：
+主机脚本只在重放和计数核验成功后生成缺少的参考，不覆盖已有 GPU 参考。未建模的算子仍报告实测耗时，估算列显示 `unavailable`：
 
 ```bash
 nice python3 "$dsp/profile-plans.py" out/npu/dsp/libopd_npu_host.dylib KIT/metal-plans KIT/metal-plans

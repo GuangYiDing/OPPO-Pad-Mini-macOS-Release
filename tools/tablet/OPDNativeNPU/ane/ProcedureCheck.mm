@@ -4,7 +4,14 @@
 #if !OPD_NPU_SIMULATOR
 #error The procedure regression test is host-only.
 #endif
+#include <Accelerate/Accelerate.h>
+// Force an inference error after the filter and reusable output exist.
+static bool failApply, hitFailure;
+#define BNNSFilterApply(...) (failApply ? (hitFailure = true, -1) : BNNSFilterApply(__VA_ARGS__))
+#define BNNSFilterApplyBatch(...) (failApply ? (hitFailure = true, -1) : BNNSFilterApplyBatch(__VA_ARGS__))
 #include "OpdAneXPC.hpp"
+#undef BNNSFilterApply
+#undef BNNSFilterApplyBatch
 #include "OpdAneNative.hpp"
 #include "DetectorFixture.hpp"
 
@@ -64,6 +71,12 @@ bool check(Program &program, NSURL *url, unsigned id, unsigned width, unsigned o
                                              input.size() * 2)) return false;
         std::vector<uint8_t> poison(size_t(rows) * rowBytes, 0xff);
         if (!ane::dsp_write_iosurface_bytes(r.outputs[0], poison.data(), poison.size())) return false;
+        if (program.cpu_plan && i == 2 && !hitFailure) {
+            failApply = true;
+            bool served = evaluate(program, r, 0, &used, map);
+            failApply = false;
+            if (served || !hitFailure || used) return false;
+        }
         if (!evaluate(program, r, i, &used, map) || used != (i > Gate::required)) return false;
         auto it = program.gates.find(id);
         if (it == program.gates.end() || it->second.demoted ||

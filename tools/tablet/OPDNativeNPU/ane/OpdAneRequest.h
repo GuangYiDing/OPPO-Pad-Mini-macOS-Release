@@ -51,6 +51,12 @@ struct Request {
         }
         if (!order(r, inputs, 0, nin, global ? nin * proc : 0)) return "input-symbols";
         if (!order(r, outputs, nin, nout, global ? proc : 0)) return "output-symbols";
+        for (uint32_t i = 0; i < nout; ++i) {
+            for (uint32_t j = 0; j < nin; ++j)
+                if (outputs[i] == inputs[j]) return "surface-alias";
+            for (uint32_t j = 0; j < i; ++j)
+                if (outputs[i] == outputs[j]) return "surface-alias";
+        }
         return nullptr;
     }
     void reply(const X1ECdspAneReq &r, X1ECdspAneResp &out, bool ok, int32_t error) const {

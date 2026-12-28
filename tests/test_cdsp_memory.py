@@ -9,7 +9,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from npu_payload import verify_reservations, route
+sys.path.insert(0, str(ROOT / "tests"))
+from npu_payload import verify_reservations, route, REGIONS
 from pack_bootimg import clone_or_copy
 
 
@@ -29,6 +30,10 @@ class CdspMemoryTest(unittest.TestCase):
 
         original = prop(kept)
         verify_reservations(original + b"tail")
+        # Android 16.0.8.310 no-map ranges and the 17.0.0.104 vendor_boot layout agree.
+        from test_firmware_memory import FIRMWARE
+        stock = [FIRMWARE[name] for name in ("cdsp_region", "q6_cdsp_dtb_region")]
+        self.assertEqual(tuple((a, b - a) for a, b in stock), REGIONS)
         verify_reservations(prop([(0x9D700000, 0x01900000), (0x9F000000, 0x80000)]))
         for unsafe in [original[:-1], original * 2, prop([(0x9D000000, 0x0207FFFF)]),
                        prop([(0x9D700001, 0x01980000)]), prop([(0x9D000000, (1 << 64) - 1)])]:

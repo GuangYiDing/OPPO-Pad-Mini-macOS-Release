@@ -515,6 +515,10 @@ static void testCdspLayout(void) {
     assert(!opd_cdsp_is_kept(kept + 4, 32, kCdspMain));
     assert(!opd_cdsp_is_kept(kept, sizeof(kept) - 1, kCdspMain));
     assert(!opd_cdsp_is_kept(NULL, 16, kCdspMain));
+    // Stock 16.0.8.310(CN01) /reserved-memory, also recorded by test_firmware_memory.py.
+    // 17.0.0.104(CN01) AlorP keeps the same two regions (placement checks below).
+    assert(kCdspMain.base == 0x9d700000 && kCdspMain.base + kCdspMain.size == 0x9f000000);
+    assert(kCdspDtb.base == 0x9f000000 && kCdspDtb.base + kCdspDtb.size == 0x9f080000);
     // The board's CVP + CDSP + DTB no-map reservation (firmware memory map, #315).
     const uint64_t grouped[] = {0x9d000000, 0x02080000};
     const uint64_t shortEnd[] = {0x9d000000, 0x0207ffff};

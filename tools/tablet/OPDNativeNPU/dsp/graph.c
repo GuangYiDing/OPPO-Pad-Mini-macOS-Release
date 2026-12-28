@@ -89,10 +89,16 @@ static int graphGemm(const Op *op, const View *const src[4], View *dst, uint32_t
     if (!batched) {
         // GEMM consumes the logical K×N matrix, even when its producer
         // tiled each spatial row separately. The result is newly packed.
-        if (src[1]->tilePitch && (src[1]->dims[0] != 1 || src[1]->dims[1] != k)) return BAD_SHAPE;
+        const View *b = src[1];
+        uint32_t pitch = 0;
+        if (b->type == X1E_NPU_DTYPE_HMX_TILE_NC) {
+            if (b->dims[0] != 1 || b->dims[1] != k) return BAD_SHAPE;
+            pitch = ncPitch(b->buf, 1, k, b->dims[2], b->dims[3], b->tilePitch, false);
+            if (!pitch) return BAD_SHAPE;
+        }
         if (dst->type) dst->tilePitch = dst->dims[3]; // resolvePlan checked the compact grid
         return graphMatrix(m, n, k, flags, src[0]->buf, src[1]->buf, src[2] ? src[2]->buf : (Buffer){0},
-                           rowBias, dst->buf, src[1]->dims[3], src[1]->tilePitch, backend);
+                           rowBias, dst->buf, b->dims[3], pitch, backend);
     }
     if (flags & (X1E_NPU_CONV_FLAG_A_PREPACKED | X1E_NPU_GEMM_FLAG_B_PREPACKED |
                  X1E_NPU_CONV_FLAG_IN_TILE_NC | X1E_NPU_CONV_FLAG_OUT_TILE_NC))
@@ -195,7 +201,8 @@ static int graphEW(const Op *op, const View *const src[4], const View *dst) {
         if (binary && mode == 2) {
             uint32_t ct = tiles(channels);
             unsigned groupBytes = product(2048, ct, 1, 1);
-            if (src[1]->type || src[1]->count != channels || product(channels, hw, 1, 1) != count ||
+            if (src[1]->type || src[1]->count != channels || channels != dst->dims[1] ||
+                hw != product(dst->dims[2], dst->dims[3], 1, 1) ||
                 !groupBytes || dst->buf.bytes % groupBytes)
                 return BAD_SHAPE;
             for (uint32_t i = 0; i < dst->buf.bytes / 2; i += 64) {
