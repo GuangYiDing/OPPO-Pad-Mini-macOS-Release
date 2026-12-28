@@ -10,6 +10,7 @@
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515WifiRate.h"
 #include "Opd2515WifiScan.h"
+#include "Opd2515WifiAddress.h"
 #include "Opd2515Wpa2.h"
 
 #include <IOKit/IOLib.h>
@@ -858,7 +859,8 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             sm8845_usbcon_printf("[wifi-net] airportd JOIN hasBssid=%u cipher=%u\r\n",
                                  hasJoinBssid(ap->bssid) ? 1u : 0u, ap->key_cipher);
             rc = opd2515_wifi_req_connect_ex(ap->ssid, static_cast<uint8_t>(ap->ssid_length),
-                                             ap->bssid, passLen ? pass : nullptr, passLen, isRawPmk);
+                                             ap->bssid, passLen ? pass : nullptr, passLen, isRawPmk,
+                                             opd2515_address::readWish(outp->raw, rq.req_len));
             if (rc == 0) {
                 gNet.recovery.cancelled = false;
                 gNet.expectedJoinGen = opd2515_wifi_get_queued_join_gen();
@@ -1260,6 +1262,8 @@ extern "C" void opd2515_wifi_net_sleep(int sleeping) {
     }
     IOLockUnlock(gNet.ioctlLock);
 }
+
+extern "C" void opd2515_wifi_net_address_changed(const uint8_t mac[6]) { postEvent(kEvMacAddressChanged, mac, 6u); }
 
 extern "C" void opd2515_wifi_net_dump_stats(void) {
     if (!gNet.ifp) gNet.ifp = static_cast<ifnet_t>(opd2515_ethernet_ifnet());

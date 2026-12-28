@@ -679,6 +679,14 @@ public:
         return setHardwareAddress(&ea);
     }
 
+    // Only for the Wi-Fi driver, between two connections. `ifconfig en0 ether` still gets "not supported".
+    bool setStationAddress(const uint8_t mac[6]) {
+        ifnet_t ifp = fIsAwdl ? nullptr : bsdIfnet();
+        if (!ifp || ifnet_set_lladdr(ifp, mac, 6u) != 0) return false;
+        memcpy(fAddress, mac, 6u);
+        return true;
+    }
+
     void syncAwdlAddress(const uint8_t mac[6]) {
         if (!fIsAwdl || !mac || (mac[0] & 1u) != 0u) return;
         memcpy(fAddress, mac, 6u);
@@ -903,6 +911,11 @@ extern "C" bool opd2515_ethernet_get_mac(uint8_t out[6]) {
     if (!c || !out) return false;
     c->copyAddress(out);
     return true;
+}
+
+extern "C" bool opd2515_ethernet_set_mac(const uint8_t mac[6]) {
+    Opd2515Ethernet *c = __atomic_load_n(&gEthController, __ATOMIC_ACQUIRE);
+    return c && c->setStationAddress(mac);
 }
 
 extern "C" bool opd2515_ethernet_wifi_attach(int (*output)(void *mbuf),
