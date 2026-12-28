@@ -1092,10 +1092,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         didSet {
             guard oldValue != presentationMode else { return }
             // Lock screen only supports split and floating. A docked preference
-            // (persisted or requested remotely) falls back to split.
+            // (persisted or requested remotely) falls back to split. Assigning
+            // `presentationMode` here would NOT re-run this didSet (Swift does
+            // not re-enter a property observer from within itself), so the sync
+            // below must run for the fallback mode in this same pass.
             if nativeLockSpaceActive && presentationMode == .docked {
                 presentationMode = .split
-                return
             }
             finishTransition()
             dismissPopover()
@@ -1943,13 +1945,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     /// Moves the already-rendered OPD keyboard view into the private window space
     /// that macOS exposes above the native Aqua LockScreen. Password verification
     /// continues to receive the same HID reports from the existing key handlers.
-    func enterNativeLockScreen() {
+    /// - Returns: `true` when the keyboard is (now) hosted in the lock space,
+    ///   either by this call or by an earlier one. Only a `true` result may
+    ///   latch the caller's "in lock space" flag.
+    @discardableResult
+    func enterNativeLockScreen() -> Bool {
         leaveStaleNativeLockHostIfUnlocked()
         guard !nativeLockSpaceActive else {
             // Repeated lock notifications must not collapse a keyboard the user
             // already expanded; only make sure the toggle entry exists.
             if lockToggleWindow == nil { showLockToggle() }
-            return
+            return true
         }
         // The private space controller is created on demand so ordinary desktop
         // sessions never touch the private framework.
@@ -1960,8 +1966,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
               let lockWindow = lockSpace.makeWindow(withContentRect: panel.frame),
               let content = panel.contentView else {
             opdKbdPerfLog("[kbd-lock-space] unavailable, keeping the Aqua panel path")
-            return
+            return false
         }
+        // A first attach during a root login-window session can race a keyboard
+        // the user already summoned: remember its visibility and restore it
+        // once the content sits in the lock-space window.
+        let wasVisible = isVisible
         if isVisible { hide(animated: false, manual: false) }
         // Lock screen keeps the user's split/floating choice; docked (the default)
         // falls back to split because the full-width keyboard hides the password field.
@@ -1992,10 +2002,19 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         nativeLockSpaceActive = true
         lockKeyboardAttached = false
         isVisible = false
+        // The flag flip changes the capsule gate: re-evaluate so the desktop
+        // capsule is orderOut'd (it cannot render above the lock screen).
+        updateEdgeCapsuleVisibility()
         showLockToggle()
+        if wasVisible {
+            // The user had the keyboard up when the attach raced it: bring it
+            // back instead of leaving it silently folded.
+            show(animated: false)
+        }
         opdKbdPerfLog(String(format: "[kbd-lock-space] attached hidden mode=%@ frame=(%.0f,%.0f,%.0f,%.0f)",
                              presentationMode == .floating ? "floating" : "split",
                              sourceFrame.minX, sourceFrame.minY, sourceFrame.width, sourceFrame.height))
+        return true
     }
 
     func leaveNativeLockScreen() {
@@ -2026,6 +2045,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             suppressPresentationModePersistence = false
         }
         syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
+        // The flag flip changes the capsule gate: re-evaluate so a capsule the
+        // user had enabled is visible again on the desktop after unlock.
+        updateEdgeCapsuleVisibility()
         opdKbdPerfLog("[kbd-lock-space] detached after Aqua unlock")
     }
 
@@ -2233,7 +2255,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             // Position & arm the fixed-frame callout overlay once per show() (zero per-tap window-move IPC)
             calloutOverlay.hide()
             syncCalloutPanelFrame(for: target)
-            if !calloutPanel.isVisible {
+            // The callout panel is a plain panel: it is invisible above the lock
+            // screen, so never order it front while hosted in the lock space.
+            if !nativeLockSpaceActive, !calloutPanel.isVisible {
                 calloutPanel.alphaValue = 1.0
                 calloutPanel.orderFrontRegardless()
             }
@@ -2517,8 +2541,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             targetFrame = panelFrame
         } else if nativeLockSpaceActive, let lt = lockToggleWindow {
             targetFrame = lt.frame
-        } else if showEdgeCapsule, let cp = edgeCapsulePanel, cp.isVisible {
-            // Keep the tiny 48x48 pt floating edge capsule directly tappable even in Trackpad Mode!
+        } else if !nativeLockSpaceActive, showEdgeCapsule, let cp = edgeCapsulePanel, cp.isVisible {
+            // Keep the tiny 48x48 pt floating edge capsule tappable even in Trackpad Mode!
+            // Never on the lock screen: the capsule panel does not exist there, so a
+            // stale rect would mark touches the lock screen can never receive.
             targetFrame = cp.frame
         } else {
             bridge?.clearDirectTouchRect()
@@ -3173,6 +3199,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, anchorRectInScreen: NSRect) {
+        // The variants bar is a plain panel, invisible above the lock screen:
+        // skip it entirely while hosted in the lock space.
+        guard !nativeLockSpaceActive else { return }
         let w = CGFloat(variants.count) * 38 + 20
         let h: CGFloat = 56
         if variantsPanel == nil {
@@ -3214,7 +3243,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func keyboardViewDidShowCallout(text: String, isFlick: Bool, anchorRectInScreen: NSRect) {
-        guard isVisible, !text.isEmpty else {
+        // The callout panel is a plain panel, invisible above the lock screen:
+        // never show the enlarged glyph while hosted in the lock space.
+        guard !nativeLockSpaceActive, isVisible, !text.isEmpty else {
             calloutOverlay.hide()
             return
         }
@@ -3371,7 +3402,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     // Auto-hides while the keyboard panel itself is visible so it never overlaps keys.
     // -------------------------------------------------------------------------
     private func updateEdgeCapsuleVisibility() {
-        if !showEdgeCapsule || isVisible {
+        // The capsule panel cannot render above the lock screen: order it out
+        // here and never create or re-front it while lock-hosted.
+        if !showEdgeCapsule || isVisible || nativeLockSpaceActive {
             edgeCapsulePanel?.orderOut(nil)
             syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
             return
@@ -3438,7 +3471,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     private func updateEdgeCapsuleAppearance() {
-        if !showEdgeCapsule || isVisible {
+        // The desktop edge capsule is a plain panel: invisible above the lock
+        // screen, and its tap would route through the desktop toggle. Never
+        // summon it while the keyboard is hosted in the lock space.
+        if !showEdgeCapsule || isVisible || nativeLockSpaceActive {
             edgeCapsulePanel?.orderOut(nil)
             return
         }
