@@ -129,9 +129,10 @@ inline RingSource invalidRingHead(uint32_t dma, uint32_t reg, uint32_t tail, uin
 // So the copy decides. Should it stand still for kRingRescueMs although the register has moved on, the register helps out.
 constexpr uint32_t kRingRescueMs = 20u;
 // The processor waits for the chip while it reads the register. A ring without anything new is asked that rarely, and every
-// millisecond once it was ahead, or while the last rescue is not long ago.
+// millisecond once it was ahead, while the last rescue is not long ago, or when a copy that is behind has moved.
 constexpr uint32_t kRingAskMs    = 50u;
 constexpr uint32_t kRingAlertMs  = 10000u;
+constexpr uint32_t kRingAgree    = 3u;
 
 struct RingLook {
     uint32_t   head;
@@ -140,9 +141,12 @@ struct RingLook {
 };
 
 struct RingHead {
-    bool     believed;     // the register was, and the copy has not caught up yet:
-    uint32_t from;         //   where the copy stands; from here to the tail it is an old one
-    uint32_t upTo;         //   how far the register was believed; the ring may be read in portions
+    // The register was believed, up to `upTo`, and the copy has not caught up yet: it stands at `from`, at most this many words behind,
+    // whole rings included. 0 = it has, and decides.
+    uint32_t ahead;
+    uint32_t from, upTo;   // the ring may be read in portions: the tail can be before `upTo`
+    bool     moved;        // the copy did, since the register was last read
+    uint32_t agreed;       // times that it was then where the register was, and never far from it in between
     uint64_t aheadMs;      // since when the register has been ahead of a copy that stands still; 0 = it is not
     uint32_t seen;         // what it said then: these entries have had kRingRescueMs to be written, later ones have not
     uint64_t askedMs, rescuedMs;     // 0 = never
@@ -154,27 +158,48 @@ struct RingHead {
             const uint32_t reg = readRegister();
             return {tail, invalidRingHead(dma, reg, tail, words, stride), dma, reg};
         }
-        const bool old = believed && (dma + words - from) % words < (tail + words - from) % words;
-        if (dma != tail && !old) {
-            believed = false;
+        if (ahead != 0u && dma != from) {   // it moves
+            // By this much at least; it may be whole rings more, which its place does not tell. Taken for less, `ahead` stays too large.
+            const uint32_t step = (dma + words - from) % words;
+            ahead = step < ahead ? ahead - step : 0u;
+            from = dma;
+            moved = ahead != 0u;
+            if (!moved) agreed = 0u;
+            aheadMs = 0u;
+        }
+        if (ahead != 0u) {
+            if (tail != upTo) return {upTo};
+        } else if (dma != tail) {
             aheadMs = 0u;
             return {dma};
         }
-        if (believed && dma != from) { from = dma; aheadMs = 0u; }   // it moves
-        if (dma == tail) believed = false;
-        else if (tail != upTo) return {upTo};
-        const bool alert = aheadMs != 0u || (rescuedMs != 0u && nowMs - rescuedMs < kRingAlertMs);
+        const bool alert = aheadMs != 0u || moved || (rescuedMs != 0u && nowMs - rescuedMs < kRingAlertMs);
         if (nowMs - askedMs < (alert ? 1u : kRingAskMs)) return {tail};
         askedMs = nowMs;
         const uint32_t reg = readRegister();
         if (!validRingOffset(reg, words, stride)) return {tail, RingBar, dma, reg};
+        // A copy that skipped a whole ring between two looks would seem to be behind for ever, and with entries coming all the time the
+        // register would help out only when the ring is full. So one that moves and is where the register is, several times and never far
+        // from it in between, is taken to have caught up. A register just ahead of it says nothing: entries come while it is read.
+        // That is a guess: a copy that is whole rings behind each time looks the same.
+        if (moved) {
+            moved = false;
+            if (dma == reg) agreed++;
+            else if ((reg + words - dma) % words > words / 8u) agreed = 0u;
+            if (agreed == kRingAgree) {
+                ahead = agreed = 0u;
+                aheadMs = 0u;
+                return {dma};
+            }
+        }
         if (reg == tail) { aheadMs = 0u; return {tail}; }
         if (aheadMs == 0u) { aheadMs = nowMs; seen = reg; late++; }
+        if ((seen + words - tail) % words > (reg + words - tail) % words) { aheadMs = nowMs; seen = reg; }   // it never goes back: one of the two was wrong, the nearer one is safe
         if (nowMs - aheadMs < kRingRescueMs) return {tail};
         rescues++;
         rescuedMs = nowMs;
         aheadMs = 0u;
-        believed = true;
+        if (ahead < 1u << 31) ahead += (seen + words - tail) % words;
         from = dma;
         upTo = seen;
         return {upTo};

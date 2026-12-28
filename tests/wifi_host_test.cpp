@@ -473,7 +473,7 @@ static void testRingHead() {
         c.comes(1u);
         c.copied = 9u;
         c.look(323u);
-        assert(c.allRight() && !c.head.believed);
+        assert(c.allRight() && c.head.ahead == 0u);
     }
     {   // A copy that never moves, an entry every other millisecond, written one millisecond after the register: none is read too early
         RingChip c;
@@ -497,7 +497,7 @@ static void testRingHead() {
         c.look(++t, 1u);
         c.copied = 60u;
         for (uint32_t n = 0u; n < 15u; ++n) c.look(++t, 1u);
-        assert(c.allRight() && !c.head.believed);
+        assert(c.allRight() && c.head.ahead == 0u);
     }
     {   // The copy follows a part of the way and stands again, for several laps
         RingChip c;
@@ -520,7 +520,7 @@ static void testRingHead() {
         c.comes(1u);
         for (; c.copied != 41u; ++c.copied) for (uint32_t k = 0u; k < 15u; ++k) c.look(++t);
         c.look(++t);
-        assert(c.allRight() && c.head.rescues == 1u && !c.head.believed);
+        assert(c.allRight() && c.head.rescues == 1u && c.head.ahead == 0u);
     }
     {   // Caught up once: a copy at an old place is a new lap. Also when the old stretch goes over the end of the ring
         RingChip c;
@@ -535,14 +535,182 @@ static void testRingHead() {
         c.look(++t);
         c.copied = 66u;
         c.look(++t);
-        assert(c.allRight() && c.head.believed);
+        assert(c.allRight() && c.head.ahead != 0u);
         c.copied = 70u;
         c.look(++t);
-        assert(c.allRight() && !c.head.believed);
+        assert(c.allRight() && c.head.ahead == 0u);
         c.comes(60u);
         c.copied = 128u;
         c.look(++t);
         assert(c.taken == 128u && c.wrong == 0u);
+    }
+    {   // The register was believed for more than a whole ring; the copy then follows to a place of the lap before
+        RingChip c;
+        uint64_t t = 1000u;
+        for (; c.taken < 72u; ++t) {
+            if (c.taken == c.counted) c.comes(c.taken < 64u ? 16u : 8u);
+            c.look(t);
+        }
+        for (uint32_t at : {56u, 60u, 63u, 64u, 71u}) {
+            c.copied = at;
+            for (uint32_t k = 0u; k < 60u; ++k) c.look(++t);
+            assert(c.allRight());
+        }
+        c.copied = 72u;
+        c.look(++t);
+        const uint32_t helped = c.head.rescues;
+        c.comes(5u);
+        c.copied = 77u;
+        c.look(++t);   // caught up: the copy decides again, at once
+        assert(c.allRight() && c.head.rescues == helped);
+    }
+    {   // The tail comes by the copy's place in the middle of a portion: the rest needs no other wait
+        RingChip c;
+        uint64_t t = 1000u;
+        c.comes(40u);
+        for (; c.taken != 40u; ++t) c.look(t);
+        c.comes(40u);
+        for (; c.taken == 40u; ++t) c.look(t, 8u);
+        const uint64_t began = t;
+        for (; c.taken != 80u; ++t) c.look(t, 8u);
+        assert(c.allRight() && t - began == 4u && c.head.rescues == 2u);
+    }
+    for (uint32_t lead = 1u; lead < 200u; ++lead) {   // it stands at 0, the tail goes any way ahead, and it follows in steps of 1 to 13
+        RingChip c;
+        uint64_t t = 1000u;
+        while (c.taken < lead) {
+            if (c.taken == c.counted) c.comes(lead - c.taken < 30u ? static_cast<uint32_t>(lead - c.taken) : 30u);
+            c.look(++t);
+        }
+        for (uint32_t at = 1u + lead % 7u; at < lead; at += 1u + (at * 5u + lead) % 13u) {
+            c.copied = at;
+            for (uint32_t k = 0u; k < 25u; ++k) c.look(++t);
+            assert(c.allRight());
+        }
+        c.copied = lead;
+        c.look(++t);
+        c.comes(3u);
+        c.copied += 3u;
+        c.look(++t);
+        assert(c.allRight() && t < 1000000u);
+    }
+    // The copy stood until the tail was more than a ring ahead, and is there again at once. Its step then looks like a short one
+    const auto stood = [](RingChip &c, uint64_t &t, uint32_t lead) {
+        while (c.taken < lead) {
+            if (c.taken == c.counted) c.comes(lead - c.taken < 30u ? static_cast<uint32_t>(lead - c.taken) : 30u);
+            c.look(++t);
+        }
+    };
+    for (uint32_t lead : {70u, 130u, 200u, 1000u}) for (uint32_t gap : {1u, 5u, 10u, 16u, 19u, 40u}) {   // an entry every `gap` ms, no pause
+        RingChip c;
+        uint64_t t = 1000u, slow = 0u, longest = 0u;
+        stood(c, t, lead);
+        c.copied = c.written;
+        c.look(++t);
+        for (uint32_t n = 0u; n < 500u; ++n) {
+            c.comes(1u);
+            c.copied = c.written;
+            uint64_t wait = 0u;
+            for (uint32_t k = 0u; k < gap; ++k) { c.look(++t); wait += c.taken != c.counted; }
+            assert(c.wrong == 0u);
+            slow += wait != 0u;
+            if (wait > longest) longest = wait;
+        }
+        assert(c.taken == c.counted && slow <= 1u && longest <= 20u);
+    }
+    for (uint32_t every : {2u, 3u}) {   // the same, and the copy goes on being 25 ms late now and then: no longer than that
+        RingChip c;
+        uint64_t t = 1000u;
+        uint32_t slow = 0u;
+        stood(c, t, 72u);
+        c.copied = c.written;
+        c.look(++t);
+        for (uint32_t n = 0u; n < 300u; ++n) {
+            c.comes(1u + n % 7u);
+            const uint32_t late = n % every == 0u ? 25u : 0u;
+            uint32_t wait = 0u;
+            for (uint32_t k = 0u; k < 100u; ++k) {
+                if (k >= late) c.copied = c.written;
+                c.look(++t);
+                if (c.taken != c.counted) wait = k + 1u;
+            }
+            assert(c.allRight());
+            slow += wait > late;
+        }
+        assert(slow == 0u);
+    }
+    {   // It follows a part of the way again and again while entries come, stands elsewhere than the register, and is more than a ring behind
+        RingChip c;
+        uint64_t t = 1000u;
+        stood(c, t, 100u);
+        for (uint32_t n = 1u; n <= 12u; ++n) {
+            c.copied += 2u;
+            c.comes(3u);
+            for (uint32_t k = 0u; k < 60u; ++k) c.look(++t);
+            assert(c.allRight());
+        }
+        // Whole rings behind once and twice: that is not enough to be taken for caught up
+        for (uint32_t n = 0u; n < 2u; ++n) {
+            c.comes(1u);
+            c.copied = c.counted - RingChip::kEntries;
+            for (uint32_t k = 0u; k < (n == 0u ? 60u : 2u); ++k) c.look(++t);
+            assert(c.wrong == 0u && c.head.ahead == RingChip::kWords - (n == 0u ? 0u : RingChip::kStride));
+        }
+        // It comes all the way in one step before the third time: the count begins anew with the next time it stands
+        c.comes(RingChip::kEntries - 2u);
+        c.copied += RingChip::kEntries - 1u;
+        c.look(++t);
+        c.copied = c.counted;
+        c.look(++t);
+        c.look(++t);
+        assert(c.allRight() && c.head.ahead == 0u);
+        stood(c, t, static_cast<uint32_t>(c.taken) + 70u);
+        c.comes(1u);
+        c.copied = c.counted - RingChip::kEntries;
+        for (uint32_t k = 0u; k < 60u; ++k) c.look(++t);
+        assert(c.allRight() && c.head.ahead == RingChip::kWords);
+        c.comes(RingChip::kEntries / 8u + 2u);
+        c.copied += 1u;
+        for (uint32_t k = 0u; k < 60u; ++k) c.look(++t);
+        assert(c.allRight() && c.head.agreed == 0u && c.head.ahead != 0u);
+    }
+    {   // Back at once, and then so much traffic that the register is often a few entries ahead while it is read
+        RingChip c;
+        uint64_t t = 1000u;
+        uint32_t wait = 0u, longest = 0u;
+        stood(c, t, 200u);
+        c.copied = c.written;
+        for (uint32_t n = 0u; n < 2000u; ++n) {
+            c.comes(4u);
+            c.copied = c.counted - n * 7u % 4u;
+            c.look(++t);
+            wait = c.taken < c.copied ? wait + 1u : 0u;
+            if (wait > longest) longest = wait;
+            assert(c.wrong == 0u);
+        }
+        assert(longest <= 12u && c.head.ahead == 0u);
+    }
+    {   // It stood, nothing came for eleven seconds, it is back: the third entry decides, five milliseconds after the second. The register is asked in time
+        RingChip c;
+        uint64_t t = 1000u;
+        uint32_t wait = 0u, longest = 0u;
+        stood(c, t, 200u);
+        for (uint32_t k = 0u; k < 11000u; ++k) c.look(++t);
+        c.copied = c.written;
+        for (uint32_t n = 0u; n < 200u; ++n) {
+            c.comes(1u);
+            c.copied = c.written;
+            for (uint32_t k = 0u; k < 5u; ++k) { c.look(++t); wait = c.taken != c.counted ? wait + 1u : 0u; if (wait > longest) longest = wait; }
+            assert(c.wrong == 0u);
+        }
+        assert(longest <= 11u && c.head.ahead == 0u);
+    }
+    {   // A wrong word of the register is not believed 20 ms later when it has said something nearer since
+        RingHead h = {};
+        uint32_t reads = 0u;
+        // The nearer one comes 19 ms after the wrong one, and has 20 ms of its own
+        for (uint32_t k = 0u; k < 39u; ++k) assert(h.look(80u, 80u, 512u, 8u, 1000u + k, [&reads] { return reads++ < 19u ? 72u : 88u; }).head == 80u);
+        assert(h.look(80u, 80u, 512u, 8u, 1039u, [] { return 88u; }).head == 88u);
     }
     {   // The register is not read while the copy brings something, and for a quiet ring every 50 ms
         RingChip c;
