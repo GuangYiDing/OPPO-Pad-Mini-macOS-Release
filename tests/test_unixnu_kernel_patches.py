@@ -352,6 +352,19 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, f"XnuPrelink unit tests failed:\n{res.stdout}\n{res.stderr}")
 
+    def test_ane_profile_keeps_photo_viewers_on_default_display_path(self) -> None:
+        # These are the request owners observed on 26C5035r. The foreground
+        # viewers consume VisionKit results and must retain the VM display path.
+        path, = XNU_DIR.glob("*-opd2515-ane-client-profile.patch")
+        patch = "\n".join(line[1:] for line in path.read_text().splitlines()
+                          if line.startswith("+") and not line.startswith("+++"))
+        profile = re.search(r'ane_profile && native_vmm_present_hidden_in_list\(\s*((?:"[^"]+"\s*)+),', patch)
+        self.assertIsNotNone(profile)
+        clients = set("".join(re.findall(r'"([^"]+)"', profile.group(1))).split(","))
+        self.assertIn("mediaanalysisd", clients)
+        self.assertIn("aned", clients)
+        self.assertFalse(clients & {"Photos", "Preview"}, clients)
+
     def test_apple_id_vmm_hide_and_identity_contracts(self) -> None:
         # 1. PE_builtin_boot_args in KeyStoreProbe.cpp: strong symbol, required Apple ID + Continuity daemons,
         #    and vmm-hide value strictly within 0041's 1023-byte buffer cap (with AMFI/WindowServer/watchdogd excluded).

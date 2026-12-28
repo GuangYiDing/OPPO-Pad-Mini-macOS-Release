@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: APSL-2.0
+# Keep the OPD ANE ABI opt-in and consistent across the separate compiler XPC service.
+diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -191,6 +191,7 @@
+ 	vmm_present = !!vmm_present;
+ 	if (vmm_present != 0 && req != NULL && req->p != NULL) {
+ 		static char vmm_hide[1024];
++		static bool ane_profile;
+ 		static int vmm_hide_state; /* 0 unread, 1 reading, 2 absent, 3 present */
+ 		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
+ 		const char *active_list = NULL;
+@@ -200,6 +201,9 @@
+ 			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+ 				bool has_arg = PE_parse_boot_arg_str("vmm-hide", vmm_hide, sizeof(vmm_hide));
+ 				vmm_hide[sizeof(vmm_hide) - 1] = '\0';
++				int ane = 0, npu = 0;
++				ane_profile = PE_parse_boot_argn("opd-ane", &ane, sizeof(ane)) && ane == 1 &&
++				    PE_parse_boot_argn("opd-npu", &npu, sizeof(npu)) && npu == 1;
+ 				state = has_arg ? 3 : 2;
+ 				__atomic_store_n(&vmm_hide_state, state, __ATOMIC_RELEASE);
+ 			} else {
+@@ -213,8 +217,13 @@
+ 		if (state == 3) {
+ 			active_list = vmm_hide;
+ 		}
+-		if (active_list != NULL &&
+-		    native_vmm_present_hidden_in_list(active_list, proc_best_name(req->p))) {
++		/* Only analysis, compiler and loader processes need the ANE ABI.
++		 * Keep GUI viewers on the default VM graphics path. */
++		const char *name = proc_best_name(req->p);
++		if ((active_list != NULL && native_vmm_present_hidden_in_list(active_list, name)) ||
++		    (ane_profile && native_vmm_present_hidden_in_list(
++		    "opd-ane-device-check,opd-live-text,mediaanalysisd,photoanalysisd,"
++		    "aned,aneuserd,ANECompilerService", name))) {
+ 			vmm_present = 0;
+ 			__atomic_fetch_add(&native_vmm_hide_hits, 1, __ATOMIC_RELAXED);
+ 		}

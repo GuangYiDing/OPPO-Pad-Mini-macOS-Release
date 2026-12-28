@@ -58,6 +58,8 @@ def run_mtools(cmd: list[str]) -> str:
 def clone_or_copy(src: Path, dst: Path) -> None:
     """Use APFS copy-on-write clonefile (`cp -c`) when available, else shutil.copyfile."""
     if dst.exists():
+        if src.samefile(dst):
+            raise ValueError("The private payload must not overwrite its source")
         dst.unlink()
     res = subprocess.run(["cp", "-c", str(src), str(dst)], capture_output=True)
     if res.returncode != 0:
@@ -100,6 +102,10 @@ def inject_darwinboot(payload_src: Path, payload_out: Path, darwinboot_efi: Path
 
 def pack_and_verify(kernel_path: Path, ramdisk_path: Path, output_path: Path,
                     base: int, kernel_offset: int, ramdisk_offset: int, tags_offset: int, cmdline: str) -> None:
+    # Recheck after materializing the private copy: formerly nonexistent
+    # paths can now refer to the same file on case-insensitive volumes.
+    if output_path.exists() and output_path.samefile(ramdisk_path):
+        raise ValueError("boot image output must not overwrite the ramdisk")
     kernel = kernel_path.read_bytes()
     verify_aarch64_pe(kernel, str(kernel_path))
     ramdisk_size = ramdisk_path.stat().st_size
@@ -189,6 +195,8 @@ def main() -> None:
     ap.add_argument("--payload", type=Path, required=True)
     ap.add_argument("--darwinboot-efi", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument("--ane", action="store_true", help="also publish the experimental ANE bridge (requires --npu)")
+    ap.add_argument("--npu", action="store_true", help="verify CDSP memory and opt into the NPU on this RAM image")
     ap.add_argument("--gpu-backend", choices=("turnip", "nativemetal"), default="turnip")
     ap.add_argument("--patched-payload", type=Path, default=None,
                     help="Keep patched payload at this path (default: use temporary clone on same volume)")
@@ -198,6 +206,16 @@ def main() -> None:
     ap.add_argument("--tags-offset", type=lambda s: int(s, 0), default=0x100)
     ap.add_argument("--cmdline", default="")
     args = ap.parse_args()
+    if args.ane and not args.npu:
+        ap.error("--ane requires --npu")
+    inputs = [args.payload, args.unixnu_efi, args.darwinboot_efi]
+    for dest in (args.patched_payload, args.output):
+        if dest is None:
+            continue
+        for src in inputs:
+            if dest.resolve() == src.resolve() or (dest.exists() and src.exists() and dest.samefile(src)):
+                ap.error(f"output {dest} must be distinct from {src}")
+        inputs.append(dest)
 
     verify_aarch64_pe(args.darwinboot_efi.read_bytes(), str(args.darwinboot_efi))
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -210,6 +228,9 @@ def main() -> None:
         if args.gpu_backend == "nativemetal":
             from nativemetal import inject
             inject(patched)
+        if args.npu:
+            from npu_payload import inject as inject_npu
+            inject_npu(patched, ane=args.ane)
         pack_and_verify(args.unixnu_efi, patched, args.output,
                         args.base, args.kernel_offset, args.ramdisk_offset, args.tags_offset, args.cmdline)
 

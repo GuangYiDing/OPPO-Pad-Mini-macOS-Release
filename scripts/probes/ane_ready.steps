@@ -1,0 +1,13 @@
+# RAM-only. No initialization request to the CDSP and no service switch.
+@fail-regex panic\(cpu|CORE SMMU FAULT|smmu_err=[1-9]|\[ane\] .*failed|\[cdsp\] survey=BLOCKED
+@summary-regex \[ane\]|\[opd-id\]|\[cdsp\] (status|survey)|\[sys\] (snap|health)|\[npu\] published
+
+wait:\[rproc\] WPSS GLINK: ver=1|\[ws\] WindowServer|loginwindow::60
+exec:sys id::\[opd-id\].*boot=ramdisk::10
+exec:rproc cdsp::\[cdsp\] survey=PASS::20
+exec:rproc cdsp status::\[ane\] worker=[01] sleep=0::10
+exec:sys health::\[sys\] health:.*fault_mask=0x0 smmu_err=0::10
+
+@on-fail
+exec?:rproc cdsp status::\[cdsp\] status::8
+exec?:sys health::\[sys\] health::8

@@ -26,7 +26,7 @@
 
 #include "../board/opd2515/package/Opd2515FwSlot.h"
 #include "../board/opd2515/package/Opd2515BtProto.h"
-#include "../board/opd2515/package/qcom/QcomMdt.h"
+#include "../board/opd2515/package/Opd2515CdspProto.h"
 
 /* Production symbols from Opd2515Firmware.c */
 extern void opd2515_fw_host_reset_state(void);
@@ -502,6 +502,73 @@ static void testSplitMdtReconstructionAndFaultInjection(void) {
     gHal.fail_read_countdown = 0;
 }
 
+static void testCdspLayout(void) {
+    // OPD2515 AlorP vendor_boot, qcom,msm-id 727: reserved-memory + SMP2P;
+    // OPPO alor_cdsp_resource: PAS identities (distinct from ADSP 36/1).
+    const uint64_t kept[] = {0x9c800000, 0x800000, 0x9d700000, 0x1900000,
+                             0x9f000000, 0x80000, 0x9f080000, 0x4b80000};
+    assert(kCdspDtb.pas == 37 && kCdspMain.pas == 18);
+    assert(kCdspPid == 5 && kCdspClient == 5 && kCdspIn == 94 && kCdspOut == 432);
+    assert(opd_cdsp_is_kept(kept, sizeof(kept), kCdspMain));
+    assert(opd_cdsp_is_kept(kept, sizeof(kept), kCdspDtb));
+    assert(!opd_cdsp_is_kept(kept, 32, kCdspDtb));
+    assert(!opd_cdsp_is_kept(kept + 4, 32, kCdspMain));
+    assert(!opd_cdsp_is_kept(kept, sizeof(kept) - 1, kCdspMain));
+    assert(!opd_cdsp_is_kept(NULL, 16, kCdspMain));
+    // The board's CVP + CDSP + DTB no-map reservation (firmware memory map, #315).
+    const uint64_t grouped[] = {0x9d000000, 0x02080000};
+    const uint64_t shortEnd[] = {0x9d000000, 0x0207ffff};
+    const uint64_t wrapped[] = {0x9d000000, UINT64_MAX};
+    assert(opd_cdsp_is_kept(grouped, sizeof(grouped), kCdspMain));
+    assert(opd_cdsp_is_kept(grouped, sizeof(grouped), kCdspDtb));
+    assert(!opd_cdsp_is_kept(shortEnd, sizeof(shortEnd), kCdspDtb));
+    assert(!opd_cdsp_is_kept(wrapped, sizeof(wrapped), kCdspMain));
+    assert(!opd_cdsp_overlaps(0x9d000000, 0x9d700000));
+    assert(!opd_cdsp_overlaps(0x9f080000, 0x9f100000));
+    assert(opd_cdsp_overlaps(0x9d6fc000, 0x9d704000));
+    assert(opd_cdsp_overlaps(0x9f07c000, 0x9f084000));
+    assert(opd_cdsp_overlaps(0x9ec00000, 0x9f000000));
+
+    // Exercise the real MDT placement code, including a DTB spilling into ADSP.
+    QcomMdtImage image = {0};
+    image.count = 3;
+    image.file_size = 0x4000;
+    image.header_size = 0x100;
+    image.hash = 1;
+    image.segment[1].file_offset = 0x100;
+    image.segment[1].file_size = 0x800;
+    QcomMdtSegment *s = &image.segment[2];
+    s->load = 1;
+    s->address = image.min_address = 0x9f000000;
+    s->memory_size = 0x80000;
+    s->file_offset = 0x1000;
+    s->file_size = 0x3000;
+    image.max_address = s->address + s->memory_size;
+    assert(opd_cdsp_check_image(&image, kCdspDtb) == QcomMdtOk);
+    assert(opd_cdsp_check_image(&image, kCdspMain) == QcomMdtOutside);
+    ++s->memory_size;
+    ++image.max_address;
+    assert(opd_cdsp_check_image(&image, kCdspDtb) == QcomMdtOutside);
+    image.relocatable = 1;
+    assert(opd_cdsp_check_image(&image, kCdspMain) == QcomMdtOk);
+    ++s->file_size;
+    assert(opd_cdsp_check_image(&image, kCdspMain) == QcomMdtOutside);
+    --s->file_size;
+    // OPD2515_17.0.0.104 _a survey: DTB is linked inside the ADSP window,
+    // but its signed MDT explicitly requests relocation. Never copy at p_paddr.
+    s->address = image.min_address = 0x9f700000;
+    s->memory_size = 0x7000;
+    image.max_address = s->address + s->memory_size;
+    image.file_size = 32568;
+    assert(opd_cdsp_check_image(&image, kCdspDtb) == QcomMdtOk);
+    uint64_t offset = UINT64_MAX;
+    assert(qcom_mdt_place(&image, 2, 0x9f000000, 0x80000, &offset) == 0 && offset == 0);
+    image.relocatable = 0;
+    assert(opd_cdsp_check_image(&image, kCdspDtb) == QcomMdtOutside);
+    image.segment[1].file_size = UINT64_MAX;
+    assert(opd_cdsp_check_image(&image, kCdspMain) == QcomMdtBadHeaders);
+}
+
 static int runRealPartitionMatrix(int argc, char **argv) {
     halReset();
     const char *slot_arg = "a";
@@ -594,10 +661,11 @@ int main(int argc, char **argv) {
     if (argc > 1) {
         return runRealPartitionMatrix(argc, argv);
     }
+    testCdspLayout();
     testSlotAutoDetectAndEarlyUfsRetry();
     testDualSlotBtRampatchFallbackAndPin();
     testSplitMdtReconstructionAndFaultInjection();
     halReset();
-    printf("PASS: fw_loader_replay_host_test (3/3 suites: A/B GPT slot, BT .310/.500 fallback+pin, split MDT + UFS fault injection + ASan/UBSan)\n");
+    printf("PASS: fw_loader_replay_host_test (4/4 suites: CDSP layout, A/B GPT slot, BT .310/.500 fallback+pin, split MDT + UFS fault injection + ASan/UBSan)\n");
     return 0;
 }

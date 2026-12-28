@@ -19,6 +19,18 @@ static constexpr uint32_t kSmp2pHandover = 1u << 2;
 static constexpr uint32_t kSmp2pStopAck  = 1u << 3;
 static constexpr uint32_t kSmp2pBootMask = kSmp2pFatal | kSmp2pReady | kSmp2pHandover;
 
+static inline bool cdspReady(uint32_t bits) {
+    return (bits & (kSmp2pFatal | kSmp2pReady | kSmp2pStopAck | (1u << 7))) == kSmp2pReady;
+}
+
+static inline bool cdspLinkUp(uint32_t bits, bool glink, bool fastRpc, bool released) {
+    return cdspReady(bits) && (bits & kSmp2pHandover) && glink && fastRpc && released;
+}
+
+static inline uint32_t cdspMxcVote(uint32_t other, uint32_t proxy) {
+    return other > proxy ? other : proxy;
+}
+
 // Skip waiting 1000 ms for `stop-ack` when WPSS is already in FATAL crash state or
 // has already acknowledged stop; prevents starving ADSP on the shared rprocThread.
 static inline bool shouldWaitWpssStopAck(uint32_t slaveBits) {

@@ -1,0 +1,18 @@
+# Live RAM session after cdsp_link. Require two fresh DSP capability replies.
+@fail-regex panic\(cpu|CORE SMMU FAULT|smmu_err=[1-9]|\[cdsp\] caps=(BLOCKED|FAILED|INVALID)|cdsp GLINK CORRUPT
+@summary-regex \[opd-id\]|\[npu\]|\[cdsp\] (CB|invoke|caps|rpc|status)|smmu UFS .*cdsp|\[sys\] (snap|health)|\[gpu\] up=
+
+exec:sys id::\[opd-id\]::8
+assert:\[opd-id\].*boot=ramdisk::1
+exec:rproc cdsp status::\[cdsp\] status .*link=UP::8
+assert:\[cdsp\] status .*link=UP::1
+exec:rproc cdsp caps::\[cdsp\] caps=PASS::12
+exec:rproc cdsp caps::\[cdsp\] caps=PASS::12
+exec:rproc cdsp status::\[cdsp\] rpc .*attached=1 poisoned=0 bad_size=0 stale=0 bad_version=0 .*bad_flags=0::8
+exec:gpu status::\[gpu\] up=1 .*lost=0::8
+exec:sys health::\[sys\] health:.*fault_mask=0x0 smmu_err=0::10
+
+@on-fail
+exec?:rproc cdsp status::\[cdsp\] status::8
+exec?:rproc smmu::valid SMRs=::10
+exec?:sys health::\[sys\] health::8

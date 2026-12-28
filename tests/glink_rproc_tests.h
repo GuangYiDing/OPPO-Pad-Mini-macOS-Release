@@ -289,6 +289,19 @@ static int run_all() {
     // ---- 4. Opd2515RprocProto SMP2P restart, handover & SMEM GLINK descriptor guards ----
     {
         using namespace opd2515_rproc;
+        // AlorP interrupts-extended: fatal=0, READY=1, handover=2, stop-ack=3.
+        check(!cdspReady(0x1u) && !cdspReady(0x7u), "CDSP fatal overrides READY");
+        check(!cdspReady(0x4u) && !cdspReady(0xeu), "handover or stop-ack is not READY");
+        check(cdspReady(0x2u) && cdspReady(0x6u), "CDSP can signal READY before handover");
+        check(!cdspLinkUp(6, true, false, true), "CDSP requires the FastRPC channel");
+        check(!cdspLinkUp(6, true, true, false), "CDSP must release its proxy votes");
+        check(!cdspLinkUp(2, true, true, true), "missing CDSP handover");
+        check(!cdspLinkUp(7, true, true, true), "stale channel after CDSP fatal");
+        check(cdspLinkUp(6, true, true, true), "CDSP signed boot and FastRPC link");
+        // AlorP cmd-db: mxc.lvl 384 = 9. A concurrent VPU/camera request must
+        // survive the handover without lowering the temporary CDSP vote early.
+        check(cdspMxcVote(6, 9) == 9 && cdspMxcVote(7, 0) == 7 && cdspMxcVote(10, 9) == 10,
+              "preserve non-CDSP MXC request");
         // Stop-ack wait skip on fatal (0x107) / already-acked (0x10e)
         check(!shouldWaitWpssStopAck(0x107u), "skip 1000ms stop-ack wait on fatal 0x107");
         check(!shouldWaitWpssStopAck(0x10eu), "skip stop-ack wait when stop-ack already set");

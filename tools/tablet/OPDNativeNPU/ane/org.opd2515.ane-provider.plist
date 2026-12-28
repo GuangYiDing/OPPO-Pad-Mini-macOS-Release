@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>org.opd2515.ane-provider</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/opd-ane/opd-aned</string>
+        <string>--provider</string>
+    </array>
+    <key>UserName</key><string>root</string>
+    <key>MachServices</key>
+    <dict><key>org.opd2515.ane-provider</key><true/></dict>
+    <key>RunAtLoad</key><true/>
+    <key>ProcessType</key><string>Interactive</string>
+    <key>StandardErrorPath</key><string>/usr/local/libexec/opd-ane/measurement.log</string>
+    <key>ExitTimeOut</key><integer>10</integer>
+</dict>
+</plist>

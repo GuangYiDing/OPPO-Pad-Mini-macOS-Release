@@ -11,6 +11,7 @@
 //   - Firmware:     vpu40_1v.mbn (PAS 9, carveout 0x9c800000 / 8 MiB) + 2x MP_VIDEO_VAR(cp=1,5)
 //   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status | video keep [0|1] | video anew [0|1]
 #include <IOKit/IOLib.h>
+#include "Opd2515NpuReserve.h"
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -925,6 +926,7 @@ static bool setupPlatform() {
 
     uint32_t bank = 0u;
     for (uint32_t b = 8u; b < gV.smmuNcb && b <= 77u; ++b) {
+        if (opd_npu::reservedBank(b)) continue;
         const uint64_t off = static_cast<uint64_t>(gV.smmuNpage + b) * gV.smmuPage;
         if (off + gV.smmuPage > kAppsSmmuSize) break;
         bool busy = false;
@@ -975,6 +977,7 @@ static bool setupPlatform() {
     uint32_t found = 0u;
     const uint32_t lim = gV.smmuNsmr < 128u ? gV.smmuNsmr : 128u;
     for (uint32_t at = 10u; at < lim && found < 4u; ++at) {
+        if (opd_npu::reservedSmr(at)) continue;
         const uint32_t fSmr = mmioRd32(gV.smmu.va, 0x800u + 4u * at);
         if (fSmr >> 31) continue;
         const uint32_t fS2cr = mmioRd32(gV.smmu.va, 0xc00u + 4u * at);

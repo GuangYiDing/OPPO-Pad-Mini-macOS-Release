@@ -23,6 +23,7 @@
 #include <string.h>
 #include <pexpert/pexpert.h>
 #include "Opd2515Sleep.h"
+#include "Opd2515NpuPower.h"
 #include "Opd2515SleepGuard.h"
 #include "Opd2515SleepPlan.h"
 #include "Opd2515PmicIrq.h"
@@ -164,7 +165,7 @@ uint32_t gCoverWake = 0u;              // slp cover, boot-arg opd-sleep-cover=1:
 constexpr uint32_t kStates[4] = {0u, 0x00000004u, 0x01000054u, 0x0200b354u};   // idle-states of the live device tree
 constexpr uint32_t kDepthMax = 3u;
 volatile uint32_t gDepth = kDepthMax;
-volatile uint64_t gAnnouncedAbs;       // macOS has told its programs that it is going to sleep, 0 = no
+opd2515_sleep::Announcement gAnnouncement;   // also read by screen and keyboard callbacks
 volatile uint32_t gBlankHeld;          // meanwhile the screen was blanked, and nobody has woken it
 volatile uint32_t gCharging;           // a fast charging session did not end before this sleep
 volatile uint32_t gDepthNow;           // what goDown() took of it: the plan of a sleep is made and carried out for the same depth
@@ -489,6 +490,9 @@ void fillVotes(void) {
 // ---- Before and after a sleep ----
 // The root domain tells its priority clients about every change of what the system can do. "CPU" goes away for a real sleep and comes
 // back with any wake, also with one that leaves the screen dark and sends no "has powered on"; the older messages miss those.
+// Standalone platform fix: an announcement need not lead to a CPU sleep.
+// Do not let its timeout invoke comeUp() or replace the real sleep's late check.
+thread_call_t gAnnouncementCall;
 thread_call_t gLateCall;
 constexpr uint32_t kLateMs = 60000u;   // writing the disk's cache alone may take 20 s
 
@@ -501,11 +505,33 @@ bool wakingTake(uint32_t ms) {   // one at a time: the messages come from the ro
     return true;
 }
 void wakingGive(void) { __atomic_store_n(&gWaking, 0u, __ATOMIC_SEQ_CST); }
+
+void repayBlank(void) {
+    if (__atomic_exchange_n(&gBlankHeld, 0u, __ATOMIC_ACQ_REL) != 0u) opd2515_fb_notify_blank_suppressed();
+}
+
+void calledOff(const char *why) {
+    if (!gAnnouncement.finish(__atomic_load_n(&gDown, __ATOMIC_ACQUIRE) != 0u)) return;
+    (void)thread_call_cancel(gAnnouncementCall);
+    opd_npu_platform_sleep(false);
+    repayBlank();
+    IOLog("opd2515 sleep: announcement cancelled (%s)\n", why);
+}
+
+void announcementExpired(thread_call_param_t, thread_call_param_t) { calledOff("timeout"); }
+void joinAnnouncement(void) {
+    if (gAnnouncementCall) (void)thread_call_cancel_wait(gAnnouncementCall);
+}
+
 void goDown(void) {
     if (wakingTake(10000u)) wakingGive();   // the end of a late check
     if (__atomic_load_n(&gDown, __ATOMIC_ACQUIRE) != 0u) return;
+    // Root-domain messages are serialized. Join an expiry that already won
+    // before taking ownership: its end must never follow the real begin.
+    joinAnnouncement();
     __atomic_store_n(&gScreenWanted, 0u, __ATOMIC_SEQ_CST);
     if (__atomic_exchange_n(&gDown, 1u, __ATOMIC_SEQ_CST) != 0u) return;
+    opd_npu_platform_sleep(true);
     __atomic_fetch_add(&gWillSleep, 1u, __ATOMIC_RELAXED);
     gCut = 0u;
     gDepthNow = gDepth;
@@ -566,11 +592,11 @@ void displayLost(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 void comeUp(const char *how) {
-    __atomic_store_n(&gAnnouncedAbs, 0ULL, __ATOMIC_RELEASE);
     if (!wakingTake(20000u)) return;
     if (gDepthNow == 3u) opd2515_wall_apply();   // the deepest sleep clears the limiter
     IOPMrootDomain *root = IOService::getPMRootDomain();
     if (__atomic_load_n(&gDown, __ATOMIC_ACQUIRE) == 0u) {   // the second message of a wake, or lateCheck() was here before the cores went off
+        calledOff(how);
         guardOff();
         const uint32_t entries = armcpu_sleep_stats.entries;
         const bool missed = entries != gEntriesSeen && wokeByPerson();
@@ -580,6 +606,7 @@ void comeUp(const char *how) {
         wakingGive();
         return;
     }
+    gAnnouncement.clear();
     guardPing();   // it watches over the display's return as well
     if (gLateCall) (void)thread_call_cancel(gLateCall);
     __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
@@ -616,23 +643,24 @@ void comeUp(const char *how) {
     (void)opd2515_bt_sleep(0);
     (void)opd2515_audio_sleep(0);
     opd2515_wifi_net_sleep(0);
+    opd_npu_platform_sleep(false);
     IOLog("opd2515 sleep: woke by %s after %llu ms (slept=%d, %s)\n", wokeBy(reason), counterMs(armcpu_sleep_stats.asleep_ticks), slept, how);
     sm8845_usbcon_printf("\r\n[slp] woke by %s after %llu ms (slept=%d, %s, charger watched %d seen %d)\r\n", wokeBy(reason),
                          counterMs(armcpu_sleep_stats.asleep_ticks), slept, how, gPlugRc[0], gPlugRc[1]);
     wakingGive();
 }
 
-void calledOff(void) {
-    __atomic_store_n(&gAnnouncedAbs, 0ULL, __ATOMIC_RELEASE);
-    if (__atomic_exchange_n(&gBlankHeld, 0u, __ATOMIC_ACQ_REL) != 0u) opd2515_fb_notify_blank_suppressed();   // now it is due
-}
 // With the programs, long before sleepWake() hears of it: WindowServer blanks the screen some 80 ms after this.
 IOReturn announced(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
     if (message == kIOMessageSystemWillSleep) {
+        if (!gAnnouncement.begin(mach_absolute_time() | 1u, gDown != 0u, joinAnnouncement)) return kIOReturnSuccess;
+        uint64_t when;
+        clock_interval_to_deadline(opd2515_sleep::kAnnouncementMs, kMillisecondScale, &when);
         __atomic_store_n(&gBlankHeld, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gAnnouncedAbs, mach_absolute_time() | 1u, __ATOMIC_RELEASE);
+        opd_npu_platform_sleep(true);
+        thread_call_enter_delayed(gAnnouncementCall, when);
     } else if (message == kIOMessageSystemWillNotSleep) {
-        calledOff();
+        calledOff("will not sleep");
     }
     return kIOReturnSuccess;
 }
@@ -654,14 +682,15 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *arg, vm
             if (had && !has) goDown();
             if (!had && has && root && armcpu_sleep_stats.entries != gEntriesBefore && wokeByPerson())
                 root->claimSystemWakeEvent(root, kWakeEventSource, personName());
-        } else if ((p->changeFlags & kIOPMSystemCapabilityDidChange) && !had && has) {
-            comeUp(stays ? "full wake" : "dark wake");
+        } else if (p->changeFlags & kIOPMSystemCapabilityDidChange) {
+            if (!had && has) comeUp(stays ? "full wake" : "dark wake");
+            else if (opd2515_sleep::graphicsWake(had, has, lit, stays)) calledOff("full wake");
         }
         break;
     }
     case kIOMessageSystemWillNotSleep:
         comeUp("sleep cancelled");
-        calledOff();
+        repayBlank();
         break;
     case kIOMessageSystemHasPoweredOn:
         comeUp("powered on");
@@ -688,13 +717,15 @@ void sleepThread(void *, wait_result_t) {
         thread_terminate(current_thread());
         return;
     }
+    gAnnouncementCall = thread_call_allocate(announcementExpired, nullptr);
     gLateCall = thread_call_allocate(lateCheck, nullptr);
     IONotifier *notifier = nullptr;
     for (unsigned tries = 0; tries <= 240u && !notifier; ++tries) {
         if (IOService::getPMRootDomain()) notifier = registerPrioritySleepWakeInterest(sleepWake, nullptr, nullptr);
         if (!notifier) IOSleep(250);
     }
-    if (notifier && !registerSleepWakeInterest(announced, nullptr, nullptr)) IOLog("opd2515 sleep: no early notice, a sleep with the screen on may be undone\n");
+    if (notifier && (!gAnnouncementCall || !registerSleepWakeInterest(announced, nullptr, nullptr)))
+        IOLog("opd2515 sleep: no early notice, a sleep with the screen on may be undone\n");
     gStage = notifier ? 2 : -3;
     if (notifier) opd2515_sleep_ready = 1u;
     IOLog("opd2515 sleep: %s\n", notifier ? "ready (power key, charger, timer)" : "no sleep/wake interest");
@@ -903,7 +934,7 @@ extern "C" void opd2515_sleep_init(void) {
 }
 
 static uint64_t sinceAnnouncedMs(void) {
-    const uint64_t at = __atomic_load_n(&gAnnouncedAbs, __ATOMIC_ACQUIRE), now = mach_absolute_time();
+    const uint64_t at = gAnnouncement.time(), now = mach_absolute_time();
     uint64_t ns = 0;
     if (at != 0u && now > at) absolutetime_to_nanoseconds(now - at, &ns);
     return at == 0u ? ~0ULL : ns / 1000000ULL;

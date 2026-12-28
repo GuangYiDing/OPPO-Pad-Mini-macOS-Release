@@ -21,11 +21,17 @@
 //     unless explicitly requested by boot-arg `rproc=2` or interactive serial command).
 //   - Gunyah EL2 ISV=1 safe: all MMIO uses explicit non-writeback inline asm ldr/str.
 #include <IOKit/IOLib.h>
+#include "Opd2515NpuReserve.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IORegistryEntry.h>
+#include <libkern/c++/OSData.h>
+#include "Opd2515CdspProto.h"
+#include "Opd2515CdspStart.h"
+#include "Opd2515NpuService.h"
+#include "Opd2515PowerProto.h"
 #include "Opd2515WpssProto.h"
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -61,6 +67,10 @@ int opd2515_fw_open(const char *path, void **handle, uint64_t *size);
 int opd2515_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void opd2515_fw_close(void *handle);
 void opd2515_fw_survey(void);
+const char *opd2515_fw_active_slot_name(void);
+bool arm_vm_outside_range(unsigned int index, uint64_t *base, uint64_t *end);
+int opd2515_buttons_is_screen_off(void);
+void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 int opd2515_vfs_fw_open(const char *path, void **handle, uint64_t *size);
 int opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void opd2515_vfs_fw_close(void *handle);
@@ -81,6 +91,7 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 #include "Opd2515SleepVotes.h"
 #include "Opd2515Rails.h"
 
+static int rpmhDirectTcs1Locked(const uint32_t *, const uint32_t *, unsigned, const char *);
 static int rpmhDirectTcs1(const uint32_t *addrs, const uint32_t *vals, unsigned count, const char *tag);
 
 static bool opd2515_rails_resolved();
@@ -154,6 +165,11 @@ constexpr uint32_t kEvSend         = 1u << 6;
 constexpr uint32_t kEvCmd          = 1u << 7;
 constexpr uint32_t kEvWpssSmp2p    = 1u << 8;
 constexpr uint32_t kEvWpssGlink    = 1u << 9;
+
+constexpr uint32_t kEvCdspSmp2p    = 1u << 11;
+constexpr uint32_t kEvCdspGlink    = 1u << 12;
+constexpr uint32_t kEvCdspSend     = 1u << 13;
+bool gNpuEnabled;
 
 constexpr unsigned kMaxClients     = 8u;
 constexpr unsigned kQueueDepth     = 48u;
@@ -246,10 +262,11 @@ struct EdgeState {
     uint32_t smp2pIrqs;
 };
 
-EdgeState gEdges[3] = {
+EdgeState gEdges[] = {
     { OPD_EDGE_SOCCP, "soccp", kPidSoccp, kClientSoccp, kSoccpSmp2pIn, kSoccpSmp2pOut, {}, false, {}, -1, -1, 0, false, false, true, false, {}, false, 0, 0 },
     { OPD_EDGE_ADSP,  "adsp",  kPidAdsp,  kClientAdsp,  kAdspSmp2pIn,  kAdspSmp2pOut,  {}, false, {}, -1, -1, 0, false, false, true, false, {}, false, 0, 0 },
     { OPD_EDGE_WPSS,  "wpss",  kPidWpss,  kClientWpss,  kWpssSmp2pIn,  kWpssSmp2pOut,  {}, false, {}, -1, -1, 0, false, false, true, false, {}, false, 0, 0 },
+    { OPD_EDGE_CDSP,  "cdsp",  kCdspPid,  kCdspClient,  kCdspIn,       kCdspOut,       {}, false, {}, -1, -1, 0, false, false, true, false, {}, false, 0, 0 },
 };
 
 OpdGlinkHandle gClients[kMaxClients];
@@ -308,6 +325,11 @@ enum CmdKind : uint32_t {
     kCmdTfaS2Rot      = 38,
     kCmdTfaS2CalKey   = 39,
     kCmdTfaS2Cmd      = 40,
+    kCmdCdspSurvey    = 41,
+    kCmdCdspStart     = 42,
+    kCmdCdspStatus    = 43,
+    kCmdCdspCaps      = 44,
+    kCmdCdspDemand    = 45,
 };
 constexpr uint32_t kCmdRingCap   = 16u;
 IOSimpleLock *gCmdLock           = nullptr;
@@ -439,6 +461,13 @@ void ipccIrqHandler(void *) {
         } else if (id == qcom_ipcc_id(kClientWpss, QCOM_IPCC_SIGNAL_GLINK_QMP)) {
             gEdges[OPD_EDGE_WPSS].rxIrqs++;
             bits |= kEvWpssGlink;
+        } else if (gNpuEnabled && id == qcom_ipcc_id(kCdspClient, QCOM_IPCC_SIGNAL_SMP2P)) {
+            gEdges[OPD_EDGE_CDSP].smp2pIrqs++;
+            bits |= kEvCdspSmp2p;
+        } else if (gNpuEnabled && id == qcom_ipcc_id(kCdspClient, QCOM_IPCC_SIGNAL_GLINK_QMP)) {
+            opd_npu_irq(mach_absolute_time());
+            gEdges[OPD_EDGE_CDSP].rxIrqs++;
+            bits |= kEvCdspGlink;
         } else {
             gIpccUnknownId = id;
         }
@@ -729,25 +758,22 @@ int rpmhVoteN(const uint32_t *addrs, const uint32_t *vals, unsigned count, const
     return rpmhDirectTcs1(addrs, vals, count, tag);
 }
 
+uint32_t bcmValue(bool up) {
+    return up ? (kBcmCommit | kBcmValid | kBcmVoteMax) : kBcmCommit;
+}
+
 int voteBcm(const char *name, uint32_t addr, bool up) {
     if (!addr) {
         sm8845_usbcon_printf("[rproc] RPMh BCM %s not in cmd-db, skipped\r\n", name);
         return -2;
     }
     if (name && strcmp(name, "CE0") == 0) {
-        bool sendHw = false;
         if (gRpmhLock) IOLockLock(gRpmhLock);
-        if (up) {
-            if (gCe0RefCount == 0u) sendHw = true;
-            gCe0RefCount++;
-        } else if (gCe0RefCount > 0u) {
-            gCe0RefCount--;
-            if (gCe0RefCount == 0u) sendHw = true;
-        }
+        const bool sendHw = opd2515_cdsp::ce0NeedsWrite(gCe0RefCount, up);
         if (gRpmhLock) IOLockUnlock(gRpmhLock);
         if (!sendHw) return 0;
     }
-    const uint32_t val = up ? (kBcmCommit | kBcmValid | kBcmVoteMax) : kBcmCommit;
+    const uint32_t val = bcmValue(up);
     char tag[48];
     snprintf(tag, sizeof(tag), "BCM %s@0x%x=%s(0x%x)", name, addr, up ? "MAX" : "REL", val);
     return rpmhVoteN(&addr, &val, 1u, tag);
@@ -779,9 +805,13 @@ void dropWpssVotes() {
 
 // ---- SCM PAS calls ----
 struct ScmResult { int64_t x0; uint64_t x1; };
-ScmResult callScmSvc(uint32_t service, uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
+using opd2515_cdsp::PasGate;
+ScmResult callScmSvc(uint32_t service, uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c,
+                     const PasGate *gate = nullptr) {
     ScmResult res = { -1, 0 };
     for (unsigned busy = 0; busy < 20; ++busy) {
+        // EBUSY starts a new request; interrupted SCM continuations must finish.
+        if (gate && !gate->admit()) return {-1, 0};
         uint64_t fn = qcom_scm_fn(service, command);
         uint64_t session = 0;
         unsigned resumes = 0;
@@ -803,13 +833,15 @@ ScmResult callScmSvc(uint32_t service, uint32_t command, uint32_t arginfo, uint6
             fn = QCOM_SCM_INTERRUPTED;
             session = x6;
         }
+        if (gate) gate->completed(res.x0);
         if (res.x0 != QCOM_SCM_V2_EBUSY) break;
         IOSleep(30);
     }
     return res;
 }
-ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
-    return callScmSvc(QCOM_SCM_SVC_PIL, command, arginfo, a, b, c);
+ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c,
+                  const PasGate *gate = nullptr) {
+    return callScmSvc(QCOM_SCM_SVC_PIL, command, arginfo, a, b, c, gate);
 }
 
 ScmResult callScmExt(uint32_t svc, uint32_t command, uint32_t arginfo,
@@ -923,7 +955,7 @@ int openFwImg(FwImg &img, const char *spec) {
     return rc ? (1000 - rc) : 0;
 }
 
-int authFwHeader(FwImg &img, uint32_t pasId, uint64_t base) {
+int authFwHeader(FwImg &img, uint32_t pasId, uint64_t base, const PasGate *gate = nullptr) {
     const uint64_t bytes = qcom_mdt_metadata_size(&img.mdt);
     img.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task,
@@ -934,7 +966,7 @@ int authFwHeader(FwImg &img, uint32_t pasId, uint64_t base) {
     if (qcom_mdt_metadata(&img.mdt, fwReadCb, img.file, va, bytes)) return -5;
     cleanToPoc(va, bytes);
     const uint64_t phys = img.meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-    ScmResult r = callScm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), pasId, phys, 0);
+    ScmResult r = callScm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), pasId, phys, 0, gate);
     if (r.x0 != 0 || r.x1 != 0) {
         sm8845_usbcon_printf("[rproc] PAS_INIT_IMAGE pas=%u failed x0=%lld x1=0x%llx\r\n",
                              pasId, (long long)r.x0, (unsigned long long)r.x1);
@@ -942,7 +974,7 @@ int authFwHeader(FwImg &img, uint32_t pasId, uint64_t base) {
     }
     if (img.mdt.relocatable) {
         const uint64_t span = qcom_mdt_span(&img.mdt);
-        r = callScm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), pasId, base, span);
+        r = callScm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), pasId, base, span, gate);
         if (r.x0 != 0 || r.x1 != 0) {
             sm8845_usbcon_printf("[rproc] PAS_MEM_SETUP pas=%u base=0x%llx span=0x%llx failed x0=%lld x1=0x%llx\r\n",
                                  pasId, (unsigned long long)base, (unsigned long long)span,
@@ -953,7 +985,7 @@ int authFwHeader(FwImg &img, uint32_t pasId, uint64_t base) {
     return 0;
 }
 
-int loadFwSegments(FwImg &img, uint64_t base, uint64_t size) {
+int loadFwSegments(FwImg &img, uint64_t base, uint64_t size, bool (*admit)() = nullptr) {
     Window region;
     if (!region.open(base, size, kIOMapWriteCombineCache)) return -12;
     constexpr size_t kChunk = 256u * 1024u;
@@ -968,6 +1000,7 @@ int loadFwSegments(FwImg &img, uint64_t base, uint64_t size) {
         for (uint64_t done = 0; !rc && done < s.file_size;) {
             const size_t n = (s.file_size - done < kChunk) ? static_cast<size_t>(s.file_size - done) : kChunk;
             if (opd2515_fw_read(img.file, s.file_offset + done, bounce, n)) { rc = -5; break; }
+            if (admit && !admit()) { rc = -1; break; }
             memcpy(to + done, bounce, n);
             done += n;
             // Keep ADSP audio + sensors GLINK serviced while loading multi-MiB WPSS firmware!
@@ -1083,7 +1116,8 @@ void resetEdgeGlinkSmem(EdgeState &e) {
 
 void dumpEdgeFatal(const EdgeState &e) {
     const uint16_t ci = (e.id == OPD_EDGE_ADSP) ? kAdspCrashItem :
-                        (e.id == OPD_EDGE_WPSS) ? kWpssCrashItem : kSoccpCrashItem;
+                        (e.id == OPD_EDGE_WPSS) ? kWpssCrashItem :
+                        (e.id == OPD_EDGE_CDSP) ? 601u : kSoccpCrashItem;
     dumpCrashReason(e.label, ci, e.partValid ? &e.part : nullptr);
     if (e.id == OPD_EDGE_WPSS && e.partValid) {
         dumpSmemPartitionScan("wpss-fatal", e.part);
@@ -1094,8 +1128,13 @@ void dumpEdgeFatal(const EdgeState &e) {
 void serviceEdgeSmp2p(EdgeState &e) {
     if (!e.partValid) return;
     if (!e.p2p.in) {
-        volatile uint8_t *in = findSmemItem(e.part, e.smp2pInId, nullptr);
+        uint32_t size = 0;
+        volatile uint8_t *in = findSmemItem(e.part, e.smp2pInId, &size);
         if (!in) return;
+        if (e.id == OPD_EDGE_CDSP && size < QCOM_SMP2P_ITEM_BYTES) {
+            sm8845_usbcon_printf("[cdsp] short SMP2P item: %u B\r\n", size);
+            return;
+        }
         e.p2p.in = reinterpret_cast<volatile uint32_t *>(in);
     }
     uint32_t val = 0, changed = 0;
@@ -1136,6 +1175,11 @@ void serviceEdgeSmp2p(EdgeState &e) {
                 sm8845_usbcon_printf("[rproc] wpss SMP2P in 'wlan_soc_wake'=0x%x (chg=0x%x)\r\n", swVal, swChg);
             }
         }
+    }
+    if (e.id == OPD_EDGE_CDSP && !e.handedOver && (val & opd2515_rproc::kSmp2pHandover) &&
+        !(val & kSmp2pFatal)) {
+        e.handedOver = true;
+        // The gated CDSP startup transaction releases its own proxy votes.
     }
     if (e.id == OPD_EDGE_ADSP &&
         opd2515_rproc::shouldReleaseHandover(val, e.handedOver, e.booting, e.sawResetClear)) {
@@ -1179,7 +1223,10 @@ void serviceEdgeGlink(EdgeState &e) {
     }
 }
 
+void serviceCdsp(uint32_t bits);
+
 void serviceEvents(uint32_t bits) {
+    if (bits & (kEvCdspSend | kEvCdspSmp2p | kEvCdspGlink)) serviceCdsp(bits);
     if (bits & kEvAop) qcom_qmp_step(&gQmp);
     if (bits & (kEvSoccpSmp2p | kEvSoccpGlink)) serviceEdgeSmp2p(gEdges[OPD_EDGE_SOCCP]);
     if (bits & (kEvSoccpGlink | kEvSend)) {
@@ -1199,12 +1246,12 @@ void serviceEvents(uint32_t bits) {
 }
 
 // ---- 100% READ-ONLY Survey (`rproc` / `rproc survey`) ----
-void inspectPartitionReadOnly(const char *label, uint16_t pid, uint16_t smpIn, uint16_t smpOut) {
+bool inspectPartitionReadOnly(const char *label, uint16_t pid, uint16_t smpIn, uint16_t smpOut) {
     QcomSmemPartition p = {};
     int rc = qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, pid, &p);
     if (rc != QcomSmemOk) {
         sm8845_usbcon_printf("[rproc] %-5s (pid=%2u): NO SMEM partition (rc=%d)\r\n", label, pid, rc);
-        return;
+        return false;
     }
     uint32_t szIn = 0, szOut = 0, szDesc = 0, szTx = 0, szRx = 0;
     volatile uint8_t *vIn   = findSmemItem(p, smpIn, &szIn);
@@ -1214,7 +1261,7 @@ void inspectPartitionReadOnly(const char *label, uint16_t pid, uint16_t smpIn, u
     (void)findSmemItem(p, kItemGlinkRx, &szRx);
 
     int32_t slaveVal = -1;
-    if (vIn) {
+    if (vIn && (pid != kCdspPid || szIn >= QCOM_SMP2P_ITEM_BYTES)) {
         QcomSmp2p view = {};
         view.in = reinterpret_cast<volatile uint32_t *>(vIn);
         view.local_pid = QCOM_SMEM_HOST_APPS;
@@ -1236,6 +1283,7 @@ void inspectPartitionReadOnly(const char *label, uint16_t pid, uint16_t smpIn, u
                              label, gd.txHead, gd.txTail, gd.txPending,
                              gd.rxHead, gd.rxTail, gd.rxPending);
     }
+    return true;
 }
 
 void runSurveyReadOnly() {
@@ -2275,6 +2323,8 @@ bool smmuBankIsFree(volatile uint8_t *base, uint32_t nsmr, uint32_t pgSz, uint32
     return ((sctlr & 1u) == 0u) && (cbar == 0u || cbar == kAudioCbar) && ((fsr & 0xc00001feu) == 0u);
 }
 
+#include "Opd2515Cdsp.inc"
+
 void audioSmmuTlbSync() {
     mmioWr32(gAud.smmu.va, gAud.cbOff + 0x610u, gAud.bank); // CB_S1_TLBIASID
     mmioWr32(gAud.smmu.va, gAud.cbOff + 0x7f0u, 0u);        // CB_TLBSYNC
@@ -2329,6 +2379,7 @@ bool audioSmmuUp() {
     for (uint32_t pass = 0; pass < 2u && !bank; ++pass) {
         uint32_t start = (pass == 0u) ? 7u : 1u;
         for (uint32_t b = start; b < gAud.smmuNcb; ++b) {
+            if (opd_npu::reservedBank(b)) continue;
             if (smmuBankIsFree(gAud.smmu.va, gAud.smmuNsmr, gAud.smmuPage, gAud.smmuNpage, b)) {
                 bank = b; break;
             }
@@ -2412,6 +2463,7 @@ bool audioSmmuUp() {
     bool paired = false;
     uint32_t tries = 0;
     for (uint32_t at = 1u; at + 1u < lim && tries < 12u; ++at) {
+        if (opd_npu::reservedSmr(at, 2)) continue;
         uint32_t f0 = mmioRd32(gAud.smmu.va, 0x800u + 4u * at);
         uint32_t f1 = mmioRd32(gAud.smmu.va, 0x800u + 4u * (at + 1u));
         if ((f0 >> 31) || (f1 >> 31)) continue;
@@ -4857,6 +4909,7 @@ void soundRestTick() {   // worker thread only, like every other change of the g
 
 void rprocThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "opd2515-rproc");
+    if (gNpuEnabled) opd_npu_publish({}); // no power-on at boot
     unsigned bootMode = 0;
     PE_parse_boot_argn("rproc", &bootMode, sizeof(bootMode));
     if (bootMode == 1) {
@@ -4906,10 +4959,13 @@ void rprocThread(void *, wait_result_t) {
     registerSmartPaSysctls();
 
     for (;;) {
+        if (gNpuEnabled && __atomic_load_n(&gCdspWakeTicket, __ATOMIC_ACQUIRE)) cdspWakeCheck();
         uint32_t cmd = kCmdNone;
         if (!dequeueCmd(&cmd)) cmd = kCmdNone;
         switch (cmd) {
         case kCmdSurvey:      runSurveyReadOnly(); break;
+        case kCmdCdspSurvey: case kCmdCdspStart: case kCmdCdspStatus:
+        case kCmdCdspCaps: case kCmdCdspDemand: cdspCommand(cmd); break;
         case kCmdSoccp:       runSoccpAttach(false); break;
         case kCmdSoccpWake:   runSoccpAttach(true); break;
         case kCmdAdsp:        runAdspBringup(); break;
@@ -5042,6 +5098,14 @@ int cmdRproc(const char *line) {
     uint32_t cmd = kCmdSurvey;
     if (!arg[0] || strcmp(arg, "survey") == 0) {
         cmd = kCmdSurvey;
+    } else if (gNpuEnabled && opd_npu_accepting() && strcmp(arg, "cdsp") == 0) {
+        cmd = kCmdCdspSurvey;
+    } else if (gNpuEnabled && opd_npu_accepting() && strcmp(arg, "cdsp start") == 0) {
+        cmd = kCmdCdspStart;
+    } else if (gNpuEnabled && strcmp(arg, "cdsp status") == 0) {
+        cmd = kCmdCdspStatus;
+    } else if (gNpuEnabled && opd_npu_accepting() && strcmp(arg, "cdsp caps") == 0) {
+        cmd = kCmdCdspCaps;
     } else if (strcmp(arg, "soccp") == 0) {
         cmd = kCmdSoccp;
     } else if (strcmp(arg, "soccp wake") == 0) {
@@ -5222,6 +5286,7 @@ int cmdRproc(const char *line) {
     } else if (strcmp(arg, "tzlog") == 0) {
         cmd = kCmdTzLog;
     } else {
+        if (gNpuEnabled) sm8845_usbcon_printf("\r\n[rproc] rproc cdsp [status|start|caps] (no argument: survey)\r\n");
         sm8845_usbcon_printf(
             "\r\n[rproc] usage: rproc [survey|soccp|adsp|wpss|gpr|smmu|bat|tzlog]\r\n"
             "  audio [status|probe|start|stop|beep [ms]|sd <1..3>|func <1..6>]\r\n"
@@ -5234,12 +5299,36 @@ int cmdRproc(const char *line) {
 
 } // namespace
 
+bool opd_npu_request_start() {
+    if (!opd_npu_accepting() || !cdspMayStart() || !enqueueCmd(kCmdCdspDemand)) return false;
+    wakeWorker(kEvCmd);
+    return true;
+}
+
+void opd_npu_wake() {
+    __atomic_fetch_or(&gPending, kEvCdspSend, __ATOMIC_RELEASE);
+    thread_wakeup_one((event_t)&gPending); // only the rproc owner waits here
+}
+
+void opd_npu_check_link(uint32_t ticket) {
+    __atomic_store_n(&gCdspWakeTicket, ticket, __ATOMIC_RELEASE);
+    wakeWorker(kEvCmd); // independent of the bounded serial command ring
+}
+
+uint32_t opd_npu_wait_proxy() {
+    // Only the worker may operate QMP. Join its bounded cleanup after RELEASE.
+    IOLockLock(gCdspGate);
+    const uint32_t pending = gCdspStart.pending;
+    IOLockUnlock(gCdspGate);
+    return pending;
+}
+
 extern "C" OpdGlinkHandle *opd2515_glink_register(OpdGlinkEdgeId edge, const char *name,
                                                   uint32_t intent_size, uint32_t intent_count,
                                                   int initiator, const OpdGlinkClient *client, void *context) {
     if (!gClientLock || !name || !client || !intent_size || !intent_count ||
         intent_count > QCOM_GLINK_MAX_LOCAL_INTENTS ||
-        (edge != OPD_EDGE_SOCCP && edge != OPD_EDGE_ADSP && edge != OPD_EDGE_WPSS)) {
+        (edge != OPD_EDGE_SOCCP && edge != OPD_EDGE_ADSP && edge != OPD_EDGE_WPSS && (!gNpuEnabled || edge != OPD_EDGE_CDSP))) {
         return nullptr;
     }
     uint8_t *storage = static_cast<uint8_t *>(IOMallocData(static_cast<vm_size_t>(intent_size) * intent_count));
@@ -5569,9 +5658,11 @@ extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uin
     IOFreeData(db, kCmdDbSize);
     if (rc != 0 || !addr) return -2;
     if (out_addr) *out_addr = addr;
-    if (out_idx)  *out_idx  = idx;
-
     IOLockLock(gRpmhLock);
+    const bool mxc = gNpuEnabled && strcmp(name, "mxc.lvl") == 0;
+    const uint32_t requested = idx;
+    if (mxc) idx = opd2515_rproc::cdspMxcVote(requested, gCdspMxcFloor);
+    if (out_idx) *out_idx = idx;
     constexpr unsigned kTcs = 1u;
     const uint32_t bit = 1u << kTcs;
     __atomic_fetch_and(&gRscDone, ~bit, __ATOMIC_ACQ_REL);
@@ -5593,6 +5684,7 @@ extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uin
     const unsigned m = qcom_rpmh_finish(&gRscLayout, kTcs, writes, 24);
     for (unsigned i = 0; i < m; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
     __atomic_fetch_and(&gRscDone, ~bit, __ATOMIC_ACQ_REL);
+    if (mxc && done) gMxcRequested = requested;
     IOLockUnlock(gRpmhLock);
     return done ? 0 : -60;
 }
@@ -6168,6 +6260,10 @@ extern "C" void opd2515_rproc_init(void) {
     gCmdLock = IOSimpleLockAlloc();
     gCmdApiLock = IOLockAlloc();
     if (!gClientLock || !gRpmhLock || !gRailLock || !gCmdLock || !gCmdApiLock) return;
+    if (opd_npu_boot_enabled()) {
+        gCdspGate = IOLockAlloc();
+        gNpuEnabled = gCdspGate != nullptr;
+    }
     sm8845_usbcon_register_cmd(cmdRproc);
     opd2515_battery_init();
     opd2515_stage6_init();

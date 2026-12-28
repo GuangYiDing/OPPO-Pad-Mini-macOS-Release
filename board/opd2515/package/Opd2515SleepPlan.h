@@ -46,6 +46,28 @@ constexpr uint32_t secondsOf(uint32_t planned, uint32_t longest, bool charger) {
     return charger && (s == 0u || s > kChargerS) ? kChargerS : s;
 }
 
+// A will-sleep message can be followed by a dark wake with the CPU still
+// present. Programs get 30 s to respond. Bound only this early phase; the
+// separate timer for a real sleep starts after the devices are quiesced.
+constexpr uint32_t kAnnouncementMs = 45000u;
+struct Announcement {
+    uint64_t at;
+    uint64_t time() const { return __atomic_load_n(&at, __ATOMIC_ACQUIRE); }
+    template<class Join> bool begin(uint64_t now, bool down, Join join) {
+        if (down || time()) return false;   // the first announcement owns the deadline
+        join();   // an old timer may have been dequeued before cancellation; do not give it a new timestamp
+        __atomic_store_n(&at, now, __ATOMIC_RELEASE);
+        return true;
+    }
+    bool finish(bool down) {
+        return !down && __atomic_exchange_n(&at, 0ULL, __ATOMIC_ACQ_REL) != 0;
+    }
+    void clear() { __atomic_store_n(&at, 0ULL, __ATOMIC_RELEASE); }
+};
+constexpr bool graphicsWake(bool hadCpu, bool hasCpu, bool hadGraphics, bool hasGraphics) {
+    return hadCpu && hasCpu && !hadGraphics && hasGraphics;
+}
+
 // macOS blanks a lit screen for two reasons. After its display timeout the driver keeps the picture and wakes the display again (`fb autowake`), and
 // every 45 s it tells macOS that somebody is there (`kbd keepalive`), so that the timeout never comes. On the way to a sleep either of them would
 // end the sleep, so both are held back from the announcement on. sinceMs: how long ago that was, ~0 = there was none. An announced sleep that has

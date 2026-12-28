@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>org.opd2515.npud</string>
+    <key>ProgramArguments</key>
+    <array><string>/usr/local/libexec/opd-npu/opd-npud</string></array>
+    <key>UserName</key><string>root</string>
+    <key>MachServices</key><dict><key>org.opd2515.npud</key><true/></dict>
+    <key>StandardErrorPath</key><string>/var/log/opd-npud.log</string>
+    <key>ProcessType</key><string>Interactive</string>
+    <key>ExitTimeOut</key><integer>20</integer>
+</dict>
+</plist>

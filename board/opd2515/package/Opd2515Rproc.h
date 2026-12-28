@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// OPPO Pad Mini (OPD2515): Remoteproc (SOCCP / ADSP / WPSS) + GLINK interface.
+// OPPO Pad Mini (OPD2515): Remoteproc (SOCCP / ADSP / WPSS / CDSP) + GLINK interface.
 #ifndef OPD2515_RPROC_H
 #define OPD2515_RPROC_H
 
@@ -16,6 +16,7 @@ typedef enum {
     OPD_EDGE_SOCCP = 0, // remote-pid 19 (0x13), IPCC client 13, PMIC_RTR_SOCCP_APPS
     OPD_EDGE_ADSP  = 1, // remote-pid 2,         IPCC client 3,  adsp_apps (AudioReach GPR)
     OPD_EDGE_WPSS  = 2, // remote-pid 13 (0x0d), IPCC client 17, IPCRTR (WCN7750 WPSS QRTR)
+    OPD_EDGE_CDSP  = 3, // remote-pid 5, IPCC client 5, Hexagon compute (explicit start only)
 } OpdGlinkEdgeId;
 
 typedef struct OpdGlinkHandle OpdGlinkHandle;
@@ -25,7 +26,7 @@ typedef struct {
     void (*receive)(void *context, const uint8_t *data, uint32_t length);
 } OpdGlinkClient;
 
-// Registers a GLINK channel on the specified remote processor edge (SOCCP or ADSP).
+// Registers a GLINK channel on the specified remote processor edge.
 // initiator: 1 if APPS initiates OPEN, 0 if waiting for remote OPEN.
 OpdGlinkHandle *opd2515_glink_register(OpdGlinkEdgeId edge, const char *name,
                                        uint32_t intent_size, uint32_t intent_count,
