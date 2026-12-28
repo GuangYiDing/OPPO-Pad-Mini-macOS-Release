@@ -637,9 +637,10 @@ struct Session {
     FrameRateMeter encMeter;         // the rate of the frames given (the worker's)
     uint32_t encGopFrames = 0;       // MaxKeyFrameInterval (frames; 0 = unset)
     uint32_t encGopDurationMs = 0;   // MaxKeyFrameIntervalDuration (ms; 0 = unset)
-    uint32_t encProfile = 0;         // V4L2 H.264/HEVC profile enum (valid when encProfileSet)
-    int32_t encLevel = -1;           // V4L2 H.264/HEVC level enum (-1 = AutoLevel)
-    const char *encProfileLevelName = nullptr;
+    ProfileLevelSpec encAsked = {};  // ProfileLevel (valid when encProfileSet)
+    EncoderSettings encSettings;     // what this start's device session was told
+    bool encStartFailed = false;     // the last start failed: tried again before the next frame
+    uint32_t encPixels[3] = {};      // width, height, ten bits: what the last Epba said
     uint8_t encColour[3] = {};       // ColorPrimaries, TransferFunction, YCbCrMatrix as H.273 code points (0 = unset)
     bool encFullRange = false;       // what the encoder was told last: the range of the frames given
     bool encTenBit = false;          // this start's: P010 frames, a Main 10 stream (HEVC_Main10_*)
@@ -2367,20 +2368,25 @@ uint32_t effectiveEncoderBitrate(const Session *s) {
 
 void applyEncoderBitrate(Session *s) {
     if (!s || !s->open) return;
-    const uint32_t target = s->encBitrate ? s->encBitrate : s->encDataRateBps;
+    const uint32_t most = s->encSettings.mostBits ? s->encSettings.mostBits : ~0u;   // the level's
+    uint32_t target = s->encBitrate ? s->encBitrate : s->encDataRateBps;
+    if (effectiveEncoderBitrate(s) > most) target = most;
     if (target) (void)setEncControl(s, CidBitrate, target);
-    if (s->encPeakBitrate) (void)setEncControl(s, CidBitratePeak, s->encPeakBitrate);
+    if (s->encPeakBitrate) (void)setEncControl(s, CidBitratePeak, s->encPeakBitrate < most ? s->encPeakBitrate : most);
 }
 
-void applyEncoderProfileLevel(Session *s) {
-    if (!s || !s->open || s->outputStreaming) return;
+// The app's settings that the firmware takes only before its first buffer.
+EncoderSettings wantedSettings(const Session *s, bool tenBit) {
+    return encoderSettings(hevcSession(s), s->width, s->height, s->encExpectedRate ? s->encFps : 0, s->encProfileSet ? &s->encAsked : nullptr, tenBit, s->encEntropyMode,
+                           s->encBitrateMode == 1);
+}
+void applyEncoderSettings(Session *s) {
+    const EncoderSettings &e = s->encSettings;
     const bool hevc = hevcSession(s);
-    if (s->encProfileSet) (void)setEncControl(s, hevc ? CidHevcProfile : CidH264Profile, encoderProfile(hevc, s->encProfile, s->encTenBit));
-    const uint32_t level = s->encLevel >= 0 ? uint32_t(s->encLevel)
-                                            : (hevc ? autoHevcLevel(s->width, s->height, s->encFps)
-                                                    : autoH264Level(s->width, s->height, s->encFps));
-    (void)setEncControl(s, hevc ? CidHevcLevel : CidH264Level, level);
-    if (!hevc && s->encEntropyMode >= 0) (void)setEncControl(s, CidH264Entropy, uint32_t(s->encEntropyMode));
+    (void)setEncControl(s, hevc ? CidHevcProfile : CidH264Profile, e.profile);
+    (void)setEncControl(s, hevc ? CidHevcLevel : CidH264Level, e.level);
+    if (!hevc) (void)setEncControl(s, CidH264Entropy, e.cabac);
+    (void)setEncControl(s, CidBitrateMode, e.constantRate);
 }
 
 // The GOP the device opens with (IrisSession.c, QcomIrisCapGopSize): what a session with no key frame interval of its own
@@ -2425,7 +2431,7 @@ void applyEncoderColours(Session *s) {
 
 void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uint64_t valIdx) {
     if (!s || !key) return;
-    constexpr int64_t kMinBps = 100000, kMaxBps = 160000000;
+    constexpr int64_t kMinBps = 100000, kMaxBps = EncoderMostBits;
     if (!strcmp(key, "AverageBitRate")) {
         int64_t v = 0;
         if (bp.readInt64(valIdx, v) && v > 0) {
@@ -2442,7 +2448,6 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
             if (v > kMaxBps) v = kMaxBps;
             s->encBitrate = uint32_t(v);
             s->encBitrateMode = 1;
-            if (s->open) (void)setEncControl(s, CidBitrateMode, 1);
             applyEncoderBitrate(s);
         }
     } else if (!strcmp(key, "DataRateLimits")) {
@@ -2484,24 +2489,20 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
             if (v < kMinBps) v = kMinBps;
             if (v > kMaxBps) v = kMaxBps;
             s->encPeakBitrate = uint32_t(v);
-            if (s->open) (void)setEncControl(s, CidBitratePeak, s->encPeakBitrate);
+            applyEncoderBitrate(s);
         }
     } else if (!strcmp(key, "ProfileLevel")) {
         char val[64] = "";
         ProfileLevelSpec spec = {};
         if (bp.readString(valIdx, val, sizeof val) && parseProfileLevel(val, hevcSession(s), spec)) {
-            s->encProfile = spec.profile;
-            s->encLevel = spec.level;
+            s->encAsked = spec;
             s->encProfileSet = true;
-            s->encProfileLevelName = spec.canonical;
-            applyEncoderProfileLevel(s);
         }
     } else if (!strcmp(key, "H264EntropyMode")) {
         char val[16] = "";
         if (!hevcSession(s) && bp.readString(valIdx, val, sizeof val)) {
             if (!strcmp(val, "CAVLC")) s->encEntropyMode = 0;
             else if (!strcmp(val, "CABAC")) s->encEntropyMode = 1;
-            applyEncoderProfileLevel(s);
         }
     } else if (!strcmp(key, "MasteringDisplayColorVolume")) {
         if (hevcSession(s) && bp.readData(valIdx, s->encDisplay, sizeof s->encDisplay)) s->encDisplaySet = true;
@@ -2943,10 +2944,10 @@ __attribute__((noinline)) void encoderPixelBufferAttributes(Session *s) {
 }
 
 // The encoder's iris media session, both queues streaming, with the properties known so far.
-int openEncoder(Session *s, uint32_t width, uint32_t height, bool tenBit) {
-    teardown(s);
+int startEncoderDevice(Session *s, uint32_t width, uint32_t height, bool tenBit) {
     s->width = width;
     s->height = height;
+    s->encSettings = wantedSettings(s, tenBit);
     s->encTenBit = tenBit;
     s->encStride = ((width + 127u) & ~127u) << (s->encTenBit ? 1 : 0);
     s->encScanline = (height + 31u) & ~31u;
@@ -2989,11 +2990,9 @@ int openEncoder(Session *s, uint32_t width, uint32_t height, bool tenBit) {
     r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
     if (r) { failed(92, r); return -12911; }
     if (f.planes[0].bytesperline >= s->encStride) s->encStride = f.planes[0].bytesperline;
-    // Apply profile/level/entropy, rate control, GOP & B-frame controls configured via eset/emul before STREAMON.
-    applyEncoderProfileLevel(s);
+    applyEncoderSettings(s);
     applyEncoderColours(s);
     (void)setEncControl(s, CidBFrames, 0);
-    (void)setEncControl(s, CidBitrateMode, s->encBitrateMode);
     applyEncoderBitrate(s);
     applyEncoderFrameRate(s);
     applyEncoderGop(s);
@@ -3022,17 +3021,30 @@ int openEncoder(Session *s, uint32_t width, uint32_t height, bool tenBit) {
     s->workerRunning = true;
     if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return -12904; }
     thread_deallocate(s->worker);
-    encoderPixelBufferAttributes(s);
+    const uint32_t pixels[3] = {width, height, tenBit};
+    if (memcmp(pixels, s->encPixels, sizeof pixels)) {   // VideoToolbox makes a new pool of pixel buffers at each one
+        memcpy(s->encPixels, pixels, sizeof pixels);
+        encoderPixelBufferAttributes(s);
+    }
     trace("encoder session %u %ux%u %c%c%c%c bps=%u gop=%u prof=%s", s->v4l2, width, height, s->codec >> 24, s->codec >> 16,
           s->codec >> 8, s->codec, effectiveEncoderBitrate(s), s->encGopFrames,
-          s->encProfileLevelName ? s->encProfileLevelName : "default");
+          s->encProfileSet ? s->encAsked.canonical : "default");
     return 0;
+}
+
+// A start that fails half way leaves nothing open: frames would be queued for a device that does not run.
+int openEncoder(Session *s, uint32_t width, uint32_t height, bool tenBit) {
+    teardown(s);
+    const int r = startEncoderDevice(s, width, height, tenBit);
+    if (r) teardown(s);
+    s->encStartFailed = r != 0;
+    return r;
 }
 
 // The same at the depth the app's profile asks for, or with eight bits where the driver cannot start with ten (openAtDepth).
 int openEncoderAtDepth(Session *s, uint32_t width, uint32_t height) {
     const bool before = s->encTenRefused;
-    const int r = openAtDepth(hevcSession(s), s->encProfileSet ? s->encProfile : 0, s->encTenRefused,
+    const int r = openAtDepth(hevcSession(s), s->encAsked.profile, s->encTenRefused,
                               [s, width, height](bool tenBit) { return openEncoder(s, width, height, tenBit); });
     if (s->encTenRefused != before)
         IOLog("vt: encoder %ux%u: no start with 10 bits (stage %u: %d), encodes 8\n", width, height, vt_host_error_stage, vt_host_error_value);
@@ -3050,11 +3062,15 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     return openEncoderAtDepth(s, width, height);
 }
 
-// Before the first frame (epfr, which VideoToolbox sends ahead of it, or the frame itself): the session started again if the app
-// asked for another depth since the esta (encoderDepthMoved). Its Epba tells the guest the frames it takes now.
+// Before the first frame (epfr, which VideoToolbox sends ahead of it, or the frame itself): the session started again if the app's
+// settings since the esta make another stream (encoderMoved). Its Epba tells the guest the frames it takes now.
 int settleEncoder(Session *s) {
-    const bool wanted = encoderWantsTenBit(hevcSession(s), s->encProfileSet ? s->encProfile : 0, s->encTenRefused);
-    return encoderDepthMoved(s->outputStreaming, s->frameHead, s->encTenBit, wanted) ? openEncoderAtDepth(s, s->width, s->height) : 0;
+    const EncoderSettings wanted = wantedSettings(s, encoderWantsTenBit(hevcSession(s), s->encAsked.profile, s->encTenRefused));
+    if (!s->encStartFailed && !encoderMoved(s->outputStreaming, s->frameHead, s->encSettings, wanted)) return 0;
+    IOLockLock(s->lock);
+    answerEncodeFinish(s);   // the worker may not have come to it yet, and it goes with this start
+    IOLockUnlock(s->lock);
+    return openEncoderAtDepth(s, s->width, s->height);
 }
 
 // efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker. EncodeDeferred: the answer is held. Never a
@@ -4306,7 +4322,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             } else {
                 const bool hevc = s && hevcSession(s);
                 if (!strcmp(name, "UsingHardwareAcceleratedVideoEncoder")) top = p->boolean(true);
-                else if (!strcmp(name, "ProfileLevel")) top = p->string(s && s->encProfileLevelName && !s->encTenRefused ? s->encProfileLevelName : (hevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel"));
+                else if (!strcmp(name, "ProfileLevel")) top = p->string(s && s->encProfileSet && !s->encTenRefused ? s->encAsked.canonical : (hevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel"));
                 else if (!strcmp(name, "H264EntropyMode") && !hevc) top = p->string(s && s->encEntropyMode == 0 ? "CAVLC" : "CABAC");
                 else if (!strcmp(name, "AverageBitRate")) top = p->integer(effectiveEncoderBitrate(s));
                 else if (!strcmp(name, "ConstantBitRate") && s && s->encBitrateMode == 1) top = p->integer(effectiveEncoderBitrate(s));

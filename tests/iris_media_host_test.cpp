@@ -32,6 +32,7 @@ uint64_t gClock;                             // mach_absolute_time
 qcom_iris_core gCore;
 qcom_iris_session *gSession;
 std::vector<Command> gCommands;              // commands, no buffers and no properties
+std::vector<Command> gBitRates;              // the encoder's rate and peak, in the order they were sent
 std::deque<qcom_iris_hfi_buffer> gPictures;  // the buffers for pictures the firmware holds: raw ones, an encoder's coded ones
 std::deque<qcom_iris_hfi_buffer> gInputs;    // the bitstream buffers it holds (decoder input)
 bool gStopRaw;                               // a STOP of the picture side to answer
@@ -100,6 +101,7 @@ int QcomIrisDeviceAllocateInternal(uint32_t, uint64_t *address, void **handle) {
 void QcomIrisDeviceReleaseInternal(void *handle) { delete static_cast<char *>(handle); }
 int QcomIrisDeviceSend(const void *message, uint32_t) {
     for (const qcom_iris_hfi_packet *p = qcom_iris_hfi_next(message, nullptr); p; p = qcom_iris_hfi_next(message, p)) {
+        if (p->type == HFI_PROP_TOTAL_BITRATE || p->type == HFI_PROP_TOTAL_PEAK_BITRATE) gBitRates.push_back({p->type, p->port, p->payload[0]});
         if (p->type <= HFI_CMD_BEGIN || p->type >= HFI_CMD_END) continue;
         if (p->type == HFI_CMD_BUFFER) {
             qcom_iris_hfi_buffer b;
@@ -603,6 +605,33 @@ void longerThanTheBuffer() {
     gPictures.clear();
 }
 
+// A constant rate that moves while the encoder runs takes its peak with it, up and down; one the client has set is kept while it is above the rate.
+void constantRatePeak() {
+    enum : uint32_t { SCtrl = 28, BitrateMode = 0x9909ce, Bitrate = 0x9909cf, BitratePeak = 0x9909d0 };
+    for (const uint32_t own : {0u, 6000000u}) {
+        uint32_t id = 0;
+        assert(!iris_media_open(IrisMediaEncoder, &id));
+        const auto call = [&id](uint32_t code, void *payload, uint32_t size) { return iris_media_ioctl(IrisMediaEncoder, id, code, payload, size, size); };
+        const auto set = [&call](uint32_t control, uint32_t value) { uint32_t c[2] = {control, value}; assert(!call(SCtrl, c, sizeof c)); };
+        uint32_t coded[52] = {StreamonCapture, 0, 1280, 720, 0x34363248 /* H264 */}, raw[52] = {StreamonOutput, 0, 1280, 720, 0x3231564e /* NV12 */};
+        assert(!call(SFmt, coded, sizeof coded) && !call(SFmt, raw, sizeof raw));
+        set(BitrateMode, 1);
+        set(Bitrate, 4000000);
+        if (own) set(BitratePeak, own);
+        for (const uint32_t type : {StreamonOutput, StreamonCapture}) {
+            uint32_t r[5] = {4, type, 2, 0, 0}, t = type;
+            assert(!call(Reqbufs, r, sizeof r) && !call(Streamon, &t, 4));
+        }
+        for (const uint32_t rate : {8000000u, 2000000u}) {
+            gBitRates.clear();
+            set(Bitrate, rate);
+            assert(gBitRates.size() == 2 && gBitRates[0].type == HFI_PROP_TOTAL_BITRATE && gBitRates[0].value == rate);
+            assert(gBitRates[1].type == HFI_PROP_TOTAL_PEAK_BITRATE && gBitRates[1].value == (own > rate ? own : rate));
+        }
+        assert(!iris_media_close(IrisMediaEncoder, id));
+    }
+}
+
 // A full ring drops notes and fails the session; the client still hears of the failure once there is room.
 void ringFull() {
     Decoder d;
@@ -632,6 +661,7 @@ int main() {
     stopWithoutAnswer();
     closePowered();
     longerThanTheBuffer();
+    constantRatePeak();
     ringFull();
     puts("iris_media_host_test: PASS");
 }
