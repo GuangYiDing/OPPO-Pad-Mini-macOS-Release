@@ -110,18 +110,15 @@ public enum OPDLockScreenKeyboardGeometry {
 
 /// Pure decision for what a lock-screen notification does when the lock screen is
 /// already active. A repeated notification must never collapse a keyboard the user
-/// already expanded.
+/// already expanded. (Unlock routing is not modelled here: production leaves the
+/// lock space through `OPDLockScreenHostReconcile.shouldLeave`, which the host
+/// reconcile suite covers.)
 public enum OPDLockScreenNotificationAction: Equatable, Sendable {
     case enter
     case alreadyActive
-    case leave
 
     public static func onLocked(alreadyActive: Bool) -> OPDLockScreenNotificationAction {
         alreadyActive ? .alreadyActive : .enter
-    }
-
-    public static func onUnlocked(alreadyActive: Bool) -> OPDLockScreenNotificationAction {
-        alreadyActive ? .leave : .alreadyActive
     }
 }
 
@@ -132,25 +129,109 @@ public enum OPDLockScreenKeyboardEntryPolicy {
     /// - `true`: host the keyboard in the native lock space.
     /// - `false`: OPDUnlock is on, so the lock switches to its login window and our
     ///   keyboard must stay out of the native lock space.
-    /// - `nil`: the AuthDB state is unknown (cache not warmed). The caller resolves it
-    ///   with a daemon lookup first; an unreachable daemon counts as "off".
+    /// - `nil`: the AuthDB state is unknown (cache not warmed). The caller resolves
+    ///   it with a daemon lookup first; an unresolved answer never hosts.
     public static func shouldEnterNativeLockSpace(preferNativeAqua: Bool, authdbEnabled: Bool?) -> Bool? {
         if preferNativeAqua { return true }
         guard let enabled = authdbEnabled else { return nil }
         return !enabled
     }
+}
 
-    /// Root (login-window) session: the boot login window is itself a lock screen, so
-    /// the keyboard is hosted in the native lock space unless OPDUnlock AuthDB is
-    /// active. With AuthDB on, `OPDUnlockPlugin` draws its own keyboard over it and
-    /// our capsule + direct-touch region must not be layered on top.
-    /// Unknown (`nil`) is treated as off: an unreachable daemon means no OPDUnlock
-    /// plugin is running to cover the login window keyboard.
-    public static func shouldHostInLoginWindowSession(authdbEnabled: Bool?) -> Bool {
-        !(authdbEnabled ?? false)
+/// What the desktop does with the keyboard when the session locks.
+public enum OPDLockKeyboardPlacement: Equatable, Sendable {
+    /// Host our keyboard in the native lock space.
+    case hostInNativeLockSpace
+    /// OPDUnlock is on: our keyboard stays out, and the legacy switch hands the
+    /// lock over to the OPDUnlock login window.
+    case switchToLoginWindow
+    /// The keyboard is already hosted in the lock space; a repeated lock
+    /// notification must not collapse it.
+    case alreadyHosted
+    /// The AuthDB state is unresolved (daemon installed but no reply yet):
+    /// do nothing — never host, never switch. A later cycle re-routes.
+    case blocked
+}
+
+/// Pure routing for one lock notification. The OPDUnlock switch is reachable
+/// only through here, so a policy change can never silently drop it.
+public enum OPDLockKeyboardRoutingPolicy {
+    /// - Parameter authdbEnabled: `nil` when the AuthDB answer is not in yet
+    ///   (cache cold and the daemon lookup still running or failed). An
+    ///   unresolved answer must never host the keyboard: with OPDUnlock
+    ///   installed that would layer it under/over the OPDUnlock plugin.
+    public static func onSessionLocked(
+        preferNativeAqua: Bool,
+        authdbEnabled: Bool?,
+        alreadyHosted: Bool
+    ) -> OPDLockKeyboardPlacement {
+        if preferNativeAqua {
+            return OPDLockScreenNotificationAction.onLocked(alreadyActive: alreadyHosted) == .enter
+                ? .hostInNativeLockSpace : .alreadyHosted
+        }
+        // An unresolved answer (nil) must never host the keyboard: with
+        // OPDUnlock installed that would layer it under/over the plugin.
+        guard let enabled = authdbEnabled else {
+            return alreadyHosted ? .alreadyHosted : .blocked
+        }
+        if enabled {
+            // Confirmed on with our keyboard wrongly hosted (stale host):
+            // report the switch target; the caller hides before switching.
+            return .switchToLoginWindow
+        }
+        return OPDLockScreenNotificationAction.onLocked(alreadyActive: alreadyHosted) == .enter
+            ? .hostInNativeLockSpace : .alreadyHosted
     }
 }
 
+/// Daemon answer for the root login-window session, where a wrong "off" would
+/// layer our capsule over `OPDUnlockPlugin`.
+public enum OPDLoginWindowAuthDBState: Equatable, Sendable {
+    /// Not asked yet.
+    case unresolved
+    /// The daemon is installed but did not answer.
+    case queryFailed
+    /// The daemon answered off, or is not installed at all.
+    case confirmedOff
+    /// The daemon answered on.
+    case confirmedOn
+
+    /// True only with a confirmed answer that nothing else draws the login
+    /// window keyboard.
+    public var hostsKeyboard: Bool { self == .confirmedOff }
+
+    /// State after a `status` reply. A daemon that is not installed is a
+    /// confirmed "off": nothing else draws the login-window keyboard.
+    public static func afterReply(replied: Bool, daemonInstalled: Bool, authdbEnabled: Bool) -> OPDLoginWindowAuthDBState {
+        guard replied else { return daemonInstalled ? .queryFailed : .confirmedOff }
+        return authdbEnabled ? .confirmedOn : .confirmedOff
+    }
+}
+
+/// What the keyboard does after a display wake.
+public enum OPDWakeLockAction: Equatable, Sendable {
+    /// Do nothing: the session lock state is unreadable.
+    case none
+    /// The session is verifiably locked: route the keyboard as for a lock.
+    case routeAsLocked
+    /// The session is verifiably unlocked: tear a stale lock-space host down.
+    case leaveLockSpace
+}
+
+/// Pure policy for the display-wake handler.
+public enum OPDWakeLockPolicy {
+    public static func action(for snapshot: OPDSessionLockSnapshot) -> OPDWakeLockAction {
+        switch snapshot {
+        case .valid(let onConsole, let screenIsLocked):
+            // Off-console snapshots describe another session's lock state and
+            // are not ours to act on.
+            guard onConsole else { return .none }
+            return screenIsLocked ? .routeAsLocked : .leaveLockSpace
+        case .unknown:
+            return .none
+        }
+    }
+}
 /// Pure guard deciding whether the keyboard view may publish/show state after the
 /// lock-screen window failed to attach. Showing a keyboard that is not on screen
 /// would publish touch rects the user cannot see.
