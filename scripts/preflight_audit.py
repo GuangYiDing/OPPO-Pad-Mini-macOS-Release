@@ -51,6 +51,7 @@ WIFI_KEYS_HOST_TEST_CPP = ROOT / "tests/wifi_keys_host_test.cpp"
 WIFI_AP_HOST_TEST_CPP = ROOT / "tests/wifi_ap_host_test.cpp"
 HOTSPOT_HOST_TEST_CPP = ROOT / "tests/hotspot_host_test.cpp"
 BT_HOST_TEST_CPP = ROOT / "tests/bt_host_test.cpp"
+BT_IRQ_HOST_TEST_CPP = ROOT / "tests/bt_irq_host_test.cpp"
 FBSNAP_HOST_TEST_CPP = ROOT / "tests/fbsnap_host_test.cpp"
 POWER_HOST_TEST_CPP = ROOT / "tests/power_host_test.cpp"
 VIDEO_HOST_TEST_CPP = ROOT / "tests/video_host_test.cpp"
@@ -889,6 +890,7 @@ def gate_c_host_unit_test(
         ("wifi_ap_host_test", WIFI_AP_HOST_TEST_CPP),
         ("hotspot_host_test", HOTSPOT_HOST_TEST_CPP),
         ("bt_host_test", BT_HOST_TEST_CPP),
+        ("bt_irq_host_test", BT_IRQ_HOST_TEST_CPP),
         ("fbsnap_host_test", FBSNAP_HOST_TEST_CPP),
         ("power_host_test", POWER_HOST_TEST_CPP),
         ("video_host_test", VIDEO_HOST_TEST_CPP),
@@ -1899,6 +1901,9 @@ def gate_c_host_unit_test(
             "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
         ]),
         ("test_sensor_listener_waits", "tests/test_sensor_listener_waits.py", ["board/opd2515/package/Opd2515Sensors.cpp"]),
+        ("test_bt_irq_wiring", "tests/test_bt_irq_wiring.py", [
+            "board/opd2515/package/Opd2515Bluetooth.c", "board/opd2515/scripts/build-opd2515-drivers.py",
+        ]),
         ("test_codesign_identity", "tests/test_codesign_identity.py", [
             "scripts/codesign_identity.sh",
             "tools/tablet/OPDTouchControl/build_and_install.sh",

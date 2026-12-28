@@ -3448,6 +3448,7 @@ sources = [
     bt_svc_src,
     bt_c_src,
     KITS / 'Opd2515BtProto.h',
+    KITS / 'Opd2515BtIrq.h',
     battery_src,
     thermal_power_src,
     hwmon_src,
