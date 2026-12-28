@@ -15,6 +15,7 @@
 #include "Opd2515WifiDpProto.h"
 #include "Opd2515WifiScan.h"
 #include "Opd2515Wpa2.h"
+#include "Opd2515WifiRate.h"
 #include "Opd2515WifiTxPower.h"
 #include "Opd2515WifiAp.h"
 #include "Opd2515AwdlProto.h"
@@ -32,6 +33,7 @@
 #include <stdint.h>
 
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
+extern "C" int  opd2515_buttons_is_screen_off(void);
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...);
 extern "C" int  opd2515_wpss_smp2p_soc_wake(int wake);
 extern "C" int  opd2515_wpss_restart(void);
@@ -345,6 +347,7 @@ struct WifiCtrlState {
     opd2515_awdl::AwdlTclPeerFailCand    awdlRcCandScratch[opd2515_awdl::AwdlTclPeerFailTracker::kMaxTracked] = {};
     uint32_t txNextSlot = 0u;
     opd2515_txpower::State power;                // `s6 wifi sar`
+    opd2515_rate::Radio radio;                   // what macOS's Wi-Fi details show (`s6 wifi rate`)
     uint64_t dpTxOk = 0u;
     uint64_t dpTxComp = 0u;
     uint64_t dpTxDrop = 0u;
@@ -2041,6 +2044,8 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
     gWifi.mgmtRxCount++;
     if (apTakesMgmt(frm, frmAvail, freqMhz)) return;
 
+    gWifi.radio.noise.take(tlvs, len0, frm, frmAvail, gWifi.connBssid, freqMhz == gWifi.connFreqMhz);
+
     uint8_t subtype = frm[0] & 0xfcu;
 
     // Auth Response (0xb0) during AUTH phase (Open System or WPA3-SAE Dragonfly)
@@ -2608,7 +2613,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
     } else if (evtId == opd2515_txpower::kEvtSarResult || evtId == opd2515_txpower::kEvtSarNow) {
         wifiSarEvent(evtId, tlvs, tlvLen);
     } else if (evtId == kWmiEvtUpdateStats) {
-        wifiDumpUpdateStats(tlvs, tlvLen);
+        if (!gWifi.radio.power.take(tlvs, tlvLen, wifiNowMs())) wifiDumpUpdateStats(tlvs, tlvLen);
     } else if (evtId == kWmiEvtRegChanListCc || evtId == kWmiEvtRegChanListCcExt) {
         const bool isExt = (evtId == kWmiEvtRegChanListCcExt);
         gWifi.lastRegCc = parseRegChanListCcEvent(tlvs, tlvLen, isExt);
@@ -3274,6 +3279,7 @@ void dpReapTxCompLocked() {
         if (ci.swCookie >= 1u && ci.swCookie <= kDpTxCount) {
             uint32_t idx = ci.swCookie - 1u;
             if (ci.releaseReason == 0) __atomic_store_n(&gLastTxMs, wifiNowMs(), __ATOMIC_RELAXED);
+            gWifi.radio.rate.take(desc, gWifi.txSlotBusy[idx] && !gWifi.txSlotIsAwdl[idx] && gWifi.txSlotAp[idx] == 0u);
             if (gWifi.txSlotBusy[idx] && gWifi.txSlotIsAwdl[idx]) {
                 gWifi.awdlTclRelHist[ci.releaseReason & 0xfu]++;
                 if (ci.releaseReason == 0u) {
@@ -6515,6 +6521,12 @@ void wifiDoConnect(const PendingConnectReq &req) {
 
     uint64_t ageMs = 0;
     auto findMatchingAp = [&]() -> int {
+        // The frames of the network before have to be out of the ring when radio.join() forgets their rate. 256 at a time.
+        if (gWifi.dpReady && gWifi.txLock) {
+            IOLockLock(gWifi.txLock);
+            for (uint32_t n = 0u; n < kDpTxCount; n += 256u) dpReapTxCompLocked();
+            IOLockUnlock(gWifi.txLock);
+        }
         if (gWifi.lock) IOLockLock(gWifi.lock);
         if (!gWifi.aps) {
             if (gWifi.lock) IOLockUnlock(gWifi.lock);
@@ -6536,6 +6548,7 @@ void wifiDoConnect(const PendingConnectReq &req) {
             gWifi.connCaps    = ap.caps ? ap.caps : 0x0431u;
             gWifi.connBeaconInt = ap.beaconInt ? ap.beaconInt : 100u;
             auto sec = opd2515_wpa2::parseApSecurity(ap.ie, ap.ieLen);
+            gWifi.radio.join(sec.oldKind);
             const bool enterpriseEap = sec.hasAkmEap && req.passLen == 0u;
             gWifi.connEnterprise = enterpriseEap;
             gWifi.enterpriseMskPending = false;
@@ -7068,6 +7081,40 @@ bool wifiSocTick() {
     return false;
 }
 
+// The question for the transmit power is one command of 24 bytes, and the firmware answers with one event. Never while the radio or the screen sleeps.
+bool wifiMayAskPower() {
+    return gWifi.radio.on && gWifi.staState == OPD_STA_UP && !recovering() && !socAsleep() && opd2515_buttons_is_screen_off() == 0;
+}
+
+__attribute__((noinline))
+bool wifiAskPower() {
+    uint8_t cmd[0x18u];
+    return wmiSendCmd(kWmiCmdRequestStats, cmd, buildWmiRequestStatsCmd(cmd, 0x04u, 0u, gWifi.vdevPdevId));
+}
+
+// `s6 wifi rate`
+__attribute__((noinline))
+void wifiPrintRate() {
+    static const char *const kKind[] = { "none yet", "802.11b", "802.11a/g", "802.11n", "802.11ac", "802.11ax" };
+    const auto &g = gWifi.radio;
+    const auto &l = g.rate;
+    const auto &n = g.noise;
+    const auto &p = g.power;
+    const uint32_t word = l.word, half = p.value(wifiNowMs());
+    opd2515_rate::Rate r;
+    (void)opd2515_rate::decode(word, &r);
+    sm8845_usbcon_printf("[wifi] numbers for macOS: %s. Last data frame: %s mcs=%u nss=%u %u MHz gi=%u ns = %u.%u Mbit/s (0x%08x; frames %u; left out: basic rate %u, no rate %u, not understood %u, not from the queue manager %u)\r\n",
+                         g.on ? "from the chip" : "fixed", kKind[r.kind], r.mcs, r.nss, r.mhz, r.giNs, r.k100 / 10u, r.k100 % 10u, word,
+                         l.good, l.slow, l.empty, l.odd, l.other);
+    sm8845_usbcon_printf("[wifi] noise %d dBm = rssi %d - snr %d, 0 = not known (this connection: frames %u; all networks: frames %u, from %d to %d dBm; left out: impossible %u, other channel %u)\r\n",
+                         n.dbm, n.rssi, n.snr, n.good, n.all, n.low, n.high, n.odd, n.elsewhere);
+    sm8845_usbcon_printf("[wifi] transmit power %u half dBm = %u mW, 0 = not known (asked %u, answered %u, impossible %u; questions dropped: too late %u, not sent %u)\r\n",
+                         half, half != 0u ? opd2515_rate::milliwatt(half) : 0u, p.asked, p.answered, p.odd, p.late, p.unsent);
+    sm8845_usbcon_printf("[wifi] macOS got a number / none: power %u/%u rate %u/%u noise %u/%u mcs %u/%u mcs+width %u/%u streams %u/%u (usage: s6 wifi rate 0|1)\r\n",
+                         g.given[0], g.unknown[0], g.given[1], g.unknown[1], g.given[2], g.unknown[2],
+                         g.given[3], g.unknown[3], g.given[4], g.unknown[4], g.given[5], g.unknown[5]);
+}
+
 // ---- Main Wi-Fi background worker thread ----
 void wifiWorkerLoop(void *, wait_result_t) {
     wifiEnsureLocks();
@@ -7210,6 +7257,7 @@ static void runQueueStep() {
         if (__atomic_exchange_n(&gWifi.pendDbglogOff, false, __ATOMIC_ACQ_REL)) {
             (void)wifiSetDbglogEnable(false);
         }
+        gWifi.radio.power.tick(wifiNowMs(), wifiMayAskPower, wifiAskPower);
         // Other rules since the firmware got its list of channels: that one has the power for the country before. A link that is up keeps its power
         // until it joins again.
         if (gWifi.chanListSent && __atomic_exchange_n(&gWifi.pendChanList, false, __ATOMIC_ACQ_REL)) (void)wifiSendChanList();
@@ -7374,6 +7422,21 @@ extern "C" bool opd2515_wifi_get_country(char out[3]) {
         return true;
     }
     return false;
+}
+
+// macOS wants to know the transmit power: the firmware is asked, unless it answered a moment ago.
+extern "C" void opd2515_wifi_ask_power(void) {
+    if (!wifiMayAskPower()) return;
+    auto &p = gWifi.radio.power;
+    wifiEnsureLocks();
+    IOLockLock(gWifi.lock);
+    const bool coming = p.want(wifiNowMs());
+    IOLockUnlock(gWifi.lock);
+    for (uint32_t ms = 0u; coming && !p.idle() && ms < opd2515_rate::kWaitMs; ms += 2u) IOSleep(2);
+}
+
+extern "C" int opd2515_wifi_tell(int32_t type, bool up, uint32_t *w, uint32_t *count) {
+    return gWifi.radio.tell(type, up, wifiNowMs(), w, count);
 }
 
 extern "C" int opd2515_wifi_bss_count(void) {
@@ -7967,6 +8030,11 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         sm8845_usbcon_printf("[wifi] 802.11ax HE=%u (active he=%u he160=%u vht80=%u bw=%u MHz)\r\n",
                              gWifi.heEnabled ? 1u : 0u, gWifi.connHe ? 1u : 0u, gWifi.connHe160 ? 1u : 0u,
                              gWifi.connVht80 ? 1u : 0u, gWifi.connBwMhz);
+        return true;
+    }
+    if (strcmp(subcmd, "rate") == 0 || strncmp(subcmd, "rate ", 5) == 0) {
+        if (strcmp(subcmd, "rate 0") == 0 || strcmp(subcmd, "rate 1") == 0) gWifi.radio.on = subcmd[5] == '1';
+        wifiPrintRate();
         return true;
     }
     if (strcmp(subcmd, "regcc") == 0) {
