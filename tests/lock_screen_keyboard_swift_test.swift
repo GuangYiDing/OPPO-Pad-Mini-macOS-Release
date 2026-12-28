@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host-side real-source Swift unit tests for OPDLockScreenKeyboardCore.swift:
+// Host-side real-source Swift unit tests for OPDLockScreenPolicyCore.swift +
+// OPDLockScreenKeyboardCore.swift (both compiled into this binary):
 //   1. Lock-screen mode mapping (docked preference falls back to split, floating is kept)
 //   2. Lock-screen toggle geometry (above the split band, inside the screen, rotation-safe)
 //   3. Direct-touch rects: split keeps the central password channel clear and
@@ -7,11 +8,19 @@
 //   4. Floating mode publishes keyboard + toggle as primary/secondary
 //   5. Hidden state publishes only the toggle
 //   6. Repeated lock notification never collapses an expanded keyboard
-//   7. Failed lock-space attach never publishes visible state
-//   8. Lock entry policy: OPDUnlock off / native-Aqua opt-in hosts the keyboard in the
+//   7. Host reconcile: a wake without a lock never keeps the keyboard hosted;
+//      failed lock-space attach never publishes visible state
+//   8. Login-window auto-popup policy: root sessions never auto-summon, only
+//      the toggle expands the keyboard
+//   9. Lock entry policy: OPDUnlock off / native-Aqua opt-in hosts the keyboard in the
 //      native lock space; OPDUnlock on keeps it out
-//   9. Root login-window session only enters the lock space when OPDUnlock is off
-//  10. A popover that touches neither split wing joins the nearer wing, so the
+//  10. Lock routing: OPDUnlock on switches to the login window; an unresolved
+//      AuthDB answer blocks hosting (fail closed); an already-hosted keyboard survives
+//  11. Login-window AuthDB state: only a confirmed-off daemon lets the root
+//      session host; unresolved/queryFailed never host (fail closed)
+//  12. Wake lock policy: an unreadable or off-console lock state never routes
+//      into the lock space
+//  13. A popover that touches neither split wing joins the nearer wing, so the
 //      central password channel is never covered
 
 import CoreGraphics
@@ -50,14 +59,16 @@ struct LockScreenKeyboardSwiftTest {
         testHostReconcile()
         testLoginWindowAutoPopupPolicy()
         testLockEntryPolicy()
-        testLoginWindowHostPolicy()
+        testLockRouting()
+        testLoginWindowAuthDBState()
+        testWakeLockPolicy()
         testPopoverMerge()
 
         if failures > 0 {
             fputs("FAILED: lock_screen_keyboard_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: lock_screen_keyboard_swift_test (12/12 suites: mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility + loginwindow-auto-popup + lock-entry-policy + loginwindow-host-policy + popover-merge)")
+        print("PASS: lock_screen_keyboard_swift_test (14/14 suites: mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility + loginwindow-auto-popup + lock-entry-policy + lock-routing + loginwindow-authdb-state + wake-lock-policy + popover-merge)")
     }
 
     private static func testModeMapping() {
@@ -131,10 +142,6 @@ struct LockScreenKeyboardSwiftTest {
               "first lock notification enters the lock space")
         check(OPDLockScreenNotificationAction.onLocked(alreadyActive: true) == .alreadyActive,
               "repeated lock notification must not collapse the expanded keyboard")
-        check(OPDLockScreenNotificationAction.onUnlocked(alreadyActive: true) == .leave,
-              "unlock leaves the lock space")
-        check(OPDLockScreenNotificationAction.onUnlocked(alreadyActive: false) == .alreadyActive,
-              "unlock without an active lock space is a no-op")
     }
 
     private static func testHostReconcile() {
@@ -193,15 +200,70 @@ struct LockScreenKeyboardSwiftTest {
               "native-Aqua opt-in needs no AuthDB answer")
     }
 
-    private static func testLoginWindowHostPolicy() {
-        // Review finding 2 (root half): the boot login window hosts our keyboard only
-        // while OPDUnlock is off; with AuthDB on its plugin renders the only keyboard.
-        check(OPDLockScreenKeyboardEntryPolicy.shouldHostInLoginWindowSession(authdbEnabled: false) == true,
-              "root login-window session without OPDUnlock must host the lock-screen keyboard")
-        check(OPDLockScreenKeyboardEntryPolicy.shouldHostInLoginWindowSession(authdbEnabled: true) == false,
-              "root login-window session with OPDUnlock must not cover OPDUnlockPlugin")
-        check(OPDLockScreenKeyboardEntryPolicy.shouldHostInLoginWindowSession(authdbEnabled: nil) == true,
-              "unreachable daemon in the root session means no OPDUnlock plugin to cover")
+    // Second review, P0-1: with OPDUnlock on (and no opt-in) a lock must reach
+    // the OPDUnlock login window.
+    private static func testLockRouting() {
+        let switched = OPDLockKeyboardRoutingPolicy.onSessionLocked(
+            preferNativeAqua: false, authdbEnabled: true, alreadyHosted: false)
+        check(switched == .switchToLoginWindow,
+              "OPDUnlock on: the lock must be handed to the OPDUnlock login window")
+        check(OPDLockKeyboardRoutingPolicy.onSessionLocked(
+            preferNativeAqua: false, authdbEnabled: true, alreadyHosted: true) == .switchToLoginWindow,
+              "OPDUnlock on: a repeated lock notification is still handed over")
+        check(OPDLockKeyboardRoutingPolicy.onSessionLocked(
+            preferNativeAqua: false, authdbEnabled: false, alreadyHosted: false) == .hostInNativeLockSpace,
+              "OPDUnlock off: host the keyboard in the native lock space")
+        check(OPDLockKeyboardRoutingPolicy.onSessionLocked(
+            preferNativeAqua: false, authdbEnabled: nil, alreadyHosted: false) == .blocked,
+              "unknown AuthDB state: fail closed, never host the keyboard")
+        check(OPDLockKeyboardRoutingPolicy.onSessionLocked(
+            preferNativeAqua: false, authdbEnabled: false, alreadyHosted: true) == .alreadyHosted,
+              "a repeated lock notification must not collapse an expanded keyboard")
+        check(OPDLockKeyboardRoutingPolicy.onSessionLocked(
+            preferNativeAqua: true, authdbEnabled: true, alreadyHosted: true) == .alreadyHosted,
+              "native-Aqua opt-in with the keyboard already hosted is a no-op")
+        check(OPDLockKeyboardRoutingPolicy.onSessionLocked(
+            preferNativeAqua: false, authdbEnabled: nil, alreadyHosted: true) == .alreadyHosted,
+              "unknown AuthDB state never collapses a keyboard that is already hosted")
+        check(OPDLockKeyboardRoutingPolicy.onSessionLocked(
+            preferNativeAqua: true, authdbEnabled: true, alreadyHosted: false) == .hostInNativeLockSpace,
+              "native-Aqua opt-in hosts the keyboard even with OPDUnlock on")
+    }
+
+    // Second review, P0-2: the root session may host the keyboard only once the
+    // daemon state is a confirmed "off".
+    private static func testLoginWindowAuthDBState() {
+        check(!OPDLoginWindowAuthDBState.unresolved.hostsKeyboard,
+              "the root session must not host the keyboard before the daemon answered")
+        check(!OPDLoginWindowAuthDBState.queryFailed.hostsKeyboard,
+              "the root session must not host the keyboard when the installed daemon did not answer")
+        check(OPDLoginWindowAuthDBState.confirmedOff.hostsKeyboard,
+              "a confirmed-off daemon lets the root session host the keyboard")
+        check(!OPDLoginWindowAuthDBState.confirmedOn.hostsKeyboard,
+              "a confirmed-on daemon keeps the root session out of the lock space")
+        check(OPDLoginWindowAuthDBState.afterReply(replied: false, daemonInstalled: false, authdbEnabled: false) == .confirmedOff,
+              "a daemon that is not installed counts as confirmed off")
+        check(OPDLoginWindowAuthDBState.afterReply(replied: false, daemonInstalled: true, authdbEnabled: false) == .queryFailed,
+              "an installed daemon that did not answer is a failed query, not off")
+        check(OPDLoginWindowAuthDBState.afterReply(replied: true, daemonInstalled: true, authdbEnabled: true) == .confirmedOn,
+              "a reply with AuthDB on is confirmed on")
+        check(OPDLoginWindowAuthDBState.afterReply(replied: true, daemonInstalled: true, authdbEnabled: false) == .confirmedOff,
+              "a reply with AuthDB off is confirmed off")
+    }
+
+    // Second review, P1: an unreadable lock state after a display wake must not
+    // put the keyboard into the lock space.
+    private static func testWakeLockPolicy() {
+        check(OPDWakeLockPolicy.action(for: .unknown) == .none,
+              "unreadable lock state after wake must not route the keyboard")
+        check(OPDWakeLockPolicy.action(for: .valid(onConsole: true, screenIsLocked: true)) == .routeAsLocked,
+              "a verifiably locked session after wake routes the keyboard as for a lock")
+        check(OPDWakeLockPolicy.action(for: .valid(onConsole: true, screenIsLocked: false)) == .leaveLockSpace,
+              "a verifiably unlocked session after wake tears the stale host down")
+        check(OPDWakeLockPolicy.action(for: .valid(onConsole: false, screenIsLocked: true)) == .none,
+              "an off-console lock snapshot is not ours to act on")
+        check(OPDWakeLockPolicy.action(for: .valid(onConsole: false, screenIsLocked: false)) == .none,
+              "an off-console unlock snapshot is not ours to act on")
     }
 
     private static func testPopoverMerge() {

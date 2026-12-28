@@ -1469,7 +1469,7 @@ def gate_c_host_unit_test(
         jobs.append(
             lambda: _run_swift(
                 "lock_screen_keyboard_swift_test",
-                [swift_lock_kbd, swift_lock_kbd_test],
+                [swift_lock_policy, swift_lock_kbd, swift_lock_kbd_test],
                 frameworks=["CoreGraphics", "Foundation"],
             )
         )
