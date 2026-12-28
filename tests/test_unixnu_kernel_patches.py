@@ -251,6 +251,21 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "cs_timebase_find_hits(source, length, (uint64_t)offset, tb_hits);",
                 "cs_timebase_find_hits(source, length, base_offset, tb_hits);",
             ],
+            "0089-opd2515-shared-auth-cache.patch": [
+                # Only where the whole boot has one set of keys, and with a way back.
+                "+#if HAS_NATIVE_PAC\n",
+                '+static TUNABLE(bool, shared_region_common_auth, "shared-auth", true);',
+                "+static const bool shared_region_common_auth = false;",
+                # The way back: with shared-auth=0 a signed section is only recorded, as before.
+                "+\t\tif (!shared_region_common_auth) {\n+\t\t\tkr = KERN_SUCCESS;\n+\t\t\tgoto done;\n+\t\t}\n",
+                "+\t\tos_atomic_inc(&shared_region_auth_remaps, relaxed);",
+                # arm64 programs do not authenticate: they keep their private, unsigned mapping.
+                "+\tif (shared_region_common_auth && use_ptr_auth) {\n+\t\tgoto done;",
+                # The pager of the shared mapping signs, and holds no reference to the region that holds it.
+                "+\t\t*si = *recorded;\n+\t\tsi->si_slide_info_entry = slide_info_entry;\n+\t\tsi->si_shared_region = NULL;\n"
+                "+\t\tvm_object_reference(si->si_slide_object);\n+\t\tjop_key = ml_default_jop_pid();",
+                "VME_OFFSET(tmp_entry), si, jop_key);",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")
