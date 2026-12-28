@@ -46,9 +46,13 @@ void opd2515_battery_scan(void);
 void opd2515_stage6_init(void);
 void opd2515_stage6_autostart_mic(void);
 int  opd2515_mic_state(void);   // 0 off, 1 starting or stopping, 2 records
+int  opd2515_mic_flows(void);   // it has delivered since its start
+uint32_t opd2515_mic_fails(void);   // starts that did not come as far as recording
 void opd2515_mic_want(int on);
 void opd2515_mic_clocks_off(void);
-int  opd2515_audio_sleep(int sleeping);   // 1: stops the microphone and the playback graphs, 0 = the DSP may rest; 0: starts what ran before
+int  opd2515_audio_sleep(int sleeping);   // 1: stops the microphone and the playback graphs, 0 = the DSP may rest; 0: starts what is needed again
+int  opd2515_audio_use(uint32_t who);     // opd2515_rproc::SoundUse: who is about to play or record; waits until the sound chain is up. Thread context
+void opd2515_audio_leave(uint32_t who);
 void opd2515_wifi_autostart(void);
 void opd2515_bt_init(void);
 void opd2515_video_init(void);

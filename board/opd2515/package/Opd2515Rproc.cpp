@@ -2006,6 +2006,7 @@ void opd2515DpAudioSink(const int16_t *frames, uint32_t count) {
 
 void gprStateCb(void *, int up) {
     gGprUp = (up != 0);
+    if (!up) gAud.mapHandle = 0;   // it does not know the buffer any more when it comes back: the next start maps it again
 }
 
 typedef void (*ArReadDoneCb)(uint64_t addr, uint32_t bytes, uint32_t status);
@@ -2711,7 +2712,9 @@ bool runAudioStart() {
 
 fail:
     sm8845_usbcon_printf("[rproc] AudioReach playback start FAILED; rolling back cleanly...\r\n");
-    runAudioStop();
+    // The buffer and its address space stay, as in a rest: another graph may use them, the program that waited may have an open stream by now, and
+    // a graph whose end the DSP did not answer still writes there (L-19). The next start goes on with them.
+    audioGraphsDown(true);
     return false;
 }
 
@@ -4817,42 +4820,85 @@ void serviceStartupDelay(uint32_t ms) {
     waitUntil(ms, [] { return false; });
 }
 
-// ---- The sound chain rests while the system sleeps (Opd2515RprocProto.h, SoundRest) ----
-// The audio DSP can only sleep without a running graph, and it hung for good when the bus votes went away while it still worked.
+// ---- The sound chain rests while nobody uses it and while the system sleeps (Opd2515RprocProto.h, SoundRest) ----
+// The audio DSP can only sleep without a running graph, and it hung for good when the bus votes went away while it still worked. A rest takes
+// down the graphs, the bit clock and the amplifiers. The DSP keeps the buffer and its address space, so a stream that meets a rest is harmless.
 opd2515_rproc::SoundRest gSoundRest;
-volatile uint32_t gSoundSleep = 0, gSoundReady = 0;   // the system sleeps; the chain was up once
+volatile uint32_t gSoundRestOn = 1u;                                   // s6 tune sound.rest
+volatile uint32_t gSoundSleep = 0, gSoundReady = 0, gSoundQuiet = 0;   // the system sleeps; the chain was up once; all is down for this sleep
 uint64_t gSoundRetryMs = 0, gMicRetryMs = 0;
+uint32_t gSoundRests = 0, gSoundStarts = 0, gSoundFails = 0, gSoundUpMs = 0;
+volatile uint32_t gSoundWaits[2] = {}, gSoundWaitMs[2] = {}, gSoundWaitMax[2] = {}, gSoundLate[2] = {};   // programs that met a rest: playing, recording
 
-void soundRestTick() {   // worker thread only, like every other change of the graphs
+// From a rest to a path that plays: first the graphs, with silence, then the amplifiers.
+bool soundPathUp() {
+    if (!runAudioStart()) return false;
+    if (gAmpsFromCnt) runTfaInit();   // a sleep ends the closed loop
+    runTfaPower(true);
+    return true;
+}
+
+// `rproc audio start` and the test tone: a rest has switched the amplifiers off as well.
+bool audioStartByHand() { return gSoundRest.play ? soundPathUp() : runAudioStart(); }
+
+__attribute__((noinline))
+void soundRestStep(bool sleeping) {
     using opd2515_rproc::SoundStep;
-    if (!gSoundReady || !gEdges[OPD_EDGE_ADSP].glinkStarted || !gGprUp) return;
-    const bool sleeping = __atomic_load_n(&gSoundSleep, __ATOMIC_ACQUIRE) != 0u;
-    const bool running = __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u;
-    switch (gSoundRest.step(sleeping, static_cast<uint32_t>(opd2515_mic_state()), running)) {
+    opd2515_rproc::SoundNow now = {};
+    now.ms = rprocNowMs();
+    now.sleeping = sleeping;
+    now.rest = __atomic_load_n(&gSoundRestOn, __ATOMIC_ACQUIRE) != 0u;
+    now.busy = gAud.smartPaActive || __atomic_load_n(&gAud.beepFramesLeft, __ATOMIC_ACQUIRE) != 0u;
+    now.running = __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u;
+    now.micState = static_cast<uint32_t>(opd2515_mic_state());
+    now.micFlows = opd2515_mic_flows() != 0;
+    now.users = __atomic_load_n(&gSoundRest.users, __ATOMIC_SEQ_CST);
+    switch (gSoundRest.step(now)) {
     case SoundStep::StopMic:
         gMicRetryMs = 0;
         opd2515_mic_want(0);
         break;
     case SoundStep::StartMic:
-        if (rprocNowMs() < gMicRetryMs) break;
-        gMicRetryMs = rprocNowMs() + 10000u;
+        if (now.ms < gMicRetryMs) break;
+        gMicRetryMs = now.ms + 10000u;
         opd2515_mic_want(1);
         break;
     case SoundStep::StopPlay:
         runTfaPower(false);
         audioGraphsDown(true);
+        gSoundRests++;
+        gSoundRetryMs = gMicRetryMs = 0;
+        sm8845_usbcon_printf("[rproc] sound rests (%s)\r\n", sleeping ? "system sleep" : "nobody plays or records");
         break;
     case SoundStep::StartPlay:
-        if (rprocNowMs() < gSoundRetryMs) break;
-        if (runAudioStart()) {
-            if (gAmpsFromCnt) runTfaInit();   // a sleep ends the closed loop
-            runTfaPower(true);
+        if (now.ms < gSoundRetryMs) break;
+        if (soundPathUp()) {
+            gSoundStarts++;
+            gSoundUpMs = static_cast<uint32_t>(rprocNowMs() - now.ms);
         } else {
+            gSoundFails++;
             gSoundRetryMs = rprocNowMs() + 5000u;
         }
         break;
     case SoundStep::None: break;
     }
+}
+
+void soundRestTick() {   // worker thread only, like every other change of the graphs
+    gSoundRest.hear();
+    const bool sleeping = __atomic_load_n(&gSoundSleep, __ATOMIC_ACQUIRE) != 0u;
+    if (gSoundReady && gEdges[OPD_EDGE_ADSP].glinkStarted && gGprUp) soundRestStep(sleeping);
+    if (sleeping && opd2515_rproc::SoundRest::quiet(static_cast<uint32_t>(opd2515_mic_state()), __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u)) {
+        __atomic_store_n(&gSoundQuiet, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+__attribute__((noinline))
+void soundRestStatus() {
+    sm8845_usbcon_printf("[rproc] audio: rest on=%u down=0x%x users=0x%x mic=%d rests=%u starts=%u fails=%u micfails=%u up=%ums; "
+                         "waited play=%u last=%ums max=%ums late=%u, mic=%u last=%ums max=%ums late=%u\r\n",
+                         gSoundRestOn, gSoundRest.down, gSoundRest.users, opd2515_mic_state(), gSoundRests, gSoundStarts, gSoundFails, opd2515_mic_fails(), gSoundUpMs,
+                         gSoundWaits[0], gSoundWaitMs[0], gSoundWaitMax[0], gSoundLate[0], gSoundWaits[1], gSoundWaitMs[1], gSoundWaitMax[1], gSoundLate[1]);
 }
 
 void rprocThread(void *, wait_result_t) {
@@ -4933,9 +4979,9 @@ void rprocThread(void *, wait_result_t) {
         case kCmdTfaDown:     runTfaPower(false); break;
         case kCmdTfaRst:      runTfaResetOp(); break;
         case kCmdAudioProbe:  runAudioGraphProbe(); break;
-        case kCmdAudioStart:  (void)runAudioStart(); break;
-        case kCmdAudioStop:   runAudioStop(); break;
-        case kCmdAudioStatus: runAudioStatus(); break;
+        case kCmdAudioStart:  (void)audioStartByHand(); break;
+        case kCmdAudioStop:   gSoundRest.play = false; runAudioStop(); break;   // stays off
+        case kCmdAudioStatus: runAudioStatus(); soundRestStatus(); break;
         case kCmdSpeakerUp:
             if (!gEdges[OPD_EDGE_ADSP].glinkStarted) runAdspBringup();
             waitUntil(4000, [] { return gGprUp; });
@@ -4949,7 +4995,7 @@ void rprocThread(void *, wait_result_t) {
             if (ms < 100u) ms = 100u;
             if (ms > 5000u) ms = 5000u;
             if (!__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) {
-                if (!runAudioStart()) break;
+                if (!audioStartByHand()) break;
             }
             uint32_t fr = ms * 48u;
             gAud.beepTotalFrames = fr;
@@ -4989,9 +5035,10 @@ void rprocThread(void *, wait_result_t) {
         for (unsigned i = 0; i < gClientCount; ++i) pending |= (gClients[i].count != 0);
         const bool dpFast = (__atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE) == 2u) ||
                             (__atomic_load_n(&gDpAud.allowed, __ATOMIC_ACQUIRE) && opd2515_audio_dp_is_running());
-        uint32_t waitMs = hasQueuedCmd ? 0u
+        const uint32_t soundMs = gSoundRest.waitMs(gSoundRestOn != 0u);
+        uint32_t waitMs = (hasQueuedCmd || soundMs == 0u) ? 0u
                         : ((__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) || dpFast) ? 5u
-                        : (pending ? 200u : (gSoundRest.play || gSoundRest.mic ? 1000u : 5000u)));
+                        : (pending ? 200u : soundMs));
         uint32_t bits = waitEvents(waitMs);
         if (pending) bits |= kEvSend;
         if (bits) serviceEvents(bits);
@@ -5741,15 +5788,49 @@ extern "C" int opd2515_smem_peek(uint16_t remote, uint16_t item, uint32_t *words
     return static_cast<int>(size);
 }
 
-// The system goes to sleep (1): stop the graphs now, also under a client that did not stop. It is back (0): start them again.
+// A program is about to play or record (SoundUse). Waits until the chain is up if it rests, so the program's own clock starts after that.
+// Not up in time (the worker restarts another processor, the DSP does not answer): it starts all the same and is heard as soon as the chain is up.
+// Without the audio part of the DSP there is nothing to wait for.
+extern "C" int opd2515_audio_use(uint32_t who) {
+    if (gSoundRest.use(who)) return 0;
+    const uint32_t mic = (who & opd2515_rproc::kSoundMic) != 0u ? 1u : 0u, limit = mic ? 3000u : 1500u;
+    const uint64_t start = rprocNowMs();
+    uint32_t ms = 0;
+    wakeWorker(kEvCmd);
+    while (!gSoundRest.up(who) && ms < limit && gGprUp && __atomic_load_n(&gSoundSleep, __ATOMIC_ACQUIRE) == 0u) {
+        IOSleep(2);
+        ms = static_cast<uint32_t>(rprocNowMs() - start);
+    }
+    const bool late = ms >= limit;
+    gSoundWaits[mic] = gSoundWaits[mic] + 1u;
+    gSoundWaitMs[mic] = ms;
+    if (ms > gSoundWaitMax[mic]) gSoundWaitMax[mic] = ms;
+    if (!late) return 0;
+    gSoundLate[mic] = gSoundLate[mic] + 1u;
+    sm8845_usbcon_printf("[rproc] sound: not up after %u ms, the program starts anyway (users=0x%x)\r\n", ms, gSoundRest.users);
+    return -60;
+}
+
+extern "C" void opd2515_audio_leave(uint32_t who) { gSoundRest.leave(who); }
+
+extern "C" void opd2515_audio_tune_rest(uint32_t on) {
+    __atomic_store_n(&gSoundRestOn, on, __ATOMIC_RELEASE);
+    gSoundRest.call();
+    wakeWorker(kEvCmd);
+}
+
+// The system goes to sleep (1): stop the graphs now, also under a client that did not stop. It is back (0): start them again for who needs them.
+// Only the worker can say that all is down: while it opens the chain, nothing seems to run either.
 extern "C" int opd2515_audio_sleep(int sleeping) {
+    if (sleeping) __atomic_store_n(&gSoundQuiet, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSoundSleep, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
     if (!gSoundReady) return 0;
     if (sleeping) opd2515_mic_clocks_off();
+    gSoundRest.call();
     wakeWorker(kEvCmd);
     if (!sleeping) return 0;
     for (uint32_t ms = 0; ms < 4000u; ms += 10u) {
-        if (opd2515_rproc::SoundRest::quiet(static_cast<uint32_t>(opd2515_mic_state()), __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u)) return 0;
+        if (__atomic_load_n(&gSoundQuiet, __ATOMIC_ACQUIRE) != 0u) return 0;
         IOSleep(10);
     }
     return -60;
@@ -6033,7 +6114,8 @@ extern "C" int opd2515_adsp_send_gpr_raw(const uint8_t *pkt, uint32_t len) {
 }
 
 extern "C" int opd2515_adsp_get_audio_dma(uint8_t **out_dma_va, uint64_t *out_dsp_addr, uint32_t *out_map_handle) {
-    if (!gAud.dmaVa || !gAud.mapHandle) return -19;
+    // The buffer outlives the playback chain, but the microphone needs that chain's bit clock too.
+    if (!gAud.dmaVa || !gAud.mapHandle || __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) == 0u) return -19;
     if (out_dma_va)     *out_dma_va = gAud.dmaVa;
     if (out_dsp_addr)   *out_dsp_addr = kAudioDspAddr;
     if (out_map_handle) *out_map_handle = gAud.mapHandle;

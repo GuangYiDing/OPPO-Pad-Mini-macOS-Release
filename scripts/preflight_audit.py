@@ -1818,6 +1818,19 @@ def gate_c_host_unit_test(
             )
         )
 
+    sound_wiring_test = ROOT / "tests/test_sound_rest_wiring.py"
+    if run_portable and sound_wiring_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_sound_rest_wiring",
+                sound_wiring_test,
+                [
+                    ROOT / "board/opd2515/package/Opd2515Rproc.cpp",
+                    ROOT / "board/opd2515/package/Opd2515Stage6.cpp",
+                ],
+            )
+        )
+
     lic_test = ROOT / "tests/test_license_compliance.py"
     if run_portable and lic_test.is_file():
         lic_watched = [

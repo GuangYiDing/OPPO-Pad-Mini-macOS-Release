@@ -34,6 +34,7 @@
 #include "Opd2515AudioVolume.h"
 #include "Opd2515MicGain.h"
 #include "Opd2515MicSource.h"
+#include "Opd2515RprocProto.h"
 
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" {
@@ -47,6 +48,8 @@ void opd2515_audio_dp_set_present(int present, const char *name);
 int  opd2515_audio_dp_is_running(void);
 void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
 void opd2515_audio_set_mic_block(uint32_t samples);
+int  opd2515_audio_use(uint32_t who);     // Opd2515Rproc.cpp
+void opd2515_audio_leave(uint32_t who);
 }
 
 extern kmod_info_t g_kernel_kmod_info;
@@ -291,6 +294,7 @@ public:
     bool volMute = false;
 
     uint32_t channels() const { return isInput ? kMicChannels : kChannels; }
+    uint32_t use() const { return isDp ? opd2515_rproc::kSoundDp : isInput ? opd2515_rproc::kSoundMic : opd2515_rproc::kSoundPlay; }
     bool initDevice(bool input, bool dp = false);
     void free() override;
     bool start(IOService *provider) override;
@@ -485,11 +489,10 @@ void Opd2515AudioDevice::forceStop() {
 }
 
 IOReturn Opd2515AudioDevice::startIO() {
+    if (gone) return kIOReturnNotAttached;   // changes under ownLock only, which is held here
+    // The sound chain may rest: startTime comes after its start, so the first samples are later by that time and none of them is lost.
+    (void)opd2515_audio_use(use());
     IOLockLock(lock);
-    if (gone) {
-        IOLockUnlock(lock);
-        return kIOReturnNotAttached;
-    }
     if (!running) {
         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
         bzero(ring->getBytesNoCopy(), ring->getLength());
@@ -529,6 +532,7 @@ IOReturn Opd2515AudioDevice::startIO() {
     }
     const bool ok = running;
     IOLockUnlock(lock);
+    if (!ok) opd2515_audio_leave(use());
     return ok ? kIOReturnSuccess : kIOReturnNoResources;
 }
 
@@ -548,6 +552,7 @@ IOReturn Opd2515AudioDevice::stopIO() {
         } else {
             gRunning = 0u;
         }
+        opd2515_audio_leave(use());
     }
     IOLockUnlock(lock);
     return kIOReturnSuccess;
