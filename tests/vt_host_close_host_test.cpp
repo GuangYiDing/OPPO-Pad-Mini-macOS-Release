@@ -153,6 +153,27 @@ void finishesTwice() {
         assert(g.soon(g.send(1, cc("dfin"), {}), 0));
     }
 }
+
+// A dfin of a film the device has no buffers for its pictures for: it refuses the drain. Asked again without a pause, the worker kept a core
+// busy till the two seconds of the dfin were over (the tablet, 2026-12-28: 290063 times after a few such films).
+void finishesBeforeTheSizeIsKnown() {
+    gSizeUnknown = true;
+    Guest g;
+    assert(!g.start(1, 3840, 2160));
+    for (int64_t n = 0; n < 4; ++n) g.give(1, n, n, !n);
+    const unsigned before = stops();
+    const uint64_t r = g.send(1, cc("dfin"), {});
+    ahead(200);   // FinishDrainMs
+    usleep(300000);
+    assert(!g.answered(r, 0));
+    const unsigned asked = stops() - before;
+    if (!asked || asked > 10) fprintf(stderr, "asked for the drain %u times in half a second\n", asked);
+    assert(asked && asked <= 10);
+    ahead(2000);
+    assert(g.soon(r, 0) && g.handed(0, 4, 0));   // and the two seconds end it as before
+    g.end(1);
+    gSizeUnknown = false;
+}
 }
 
 int main() {
@@ -164,5 +185,6 @@ int main() {
     closesTwice();
     closesAgainAfterTwoSeconds();
     finishesTwice();
+    finishesBeforeTheSizeIsKnown();
     printf("PASS: vt_host_close_host_test (a close with pictures inside, before they are taken, during a synchronous frame, twice; two finishes in a row)\n");
 }

@@ -49,6 +49,7 @@ bool gDisplayOrder;                       // it has no display delay control
 bool gStopHangs;                          // a drain it begins and never ends
 bool gStopWaits;                          // one it begins ends with endStops
 unsigned gStops;                          // drains asked for
+bool gSizeUnknown;                        // it never says how large the pictures are, gives none and refuses a drain (IrisMedia.cpp: no CAPTURE)
 unsigned gCutShort;                       // sessions closed during one
 unsigned gBackTakes;                      // microseconds to take a buffer for a picture back
 bool gKeepsInputs;                        // the buffers of the compressed pictures are not given back (sendInputs)
@@ -150,6 +151,9 @@ int iris_media_ioctl(unsigned, uint32_t session, uint32_t code, void *payload, u
         static_cast<Buffer *>(payload)->length = InputBytes;
     } else if (code == SCtrl && gDisplayOrder) {
         return Einval;
+    } else if (code == DecoderCmd && w[0] == 1 && gSizeUnknown) {
+        ++gStops;
+        return Einval;
     } else if (code == DecoderCmd && w[0] == 1 && ++gStops && gStopHangs) {
         s.draining = true;
     } else if (code == DecoderCmd && gKeepsBack) {
@@ -170,6 +174,7 @@ static int queued(uint32_t session, void *buffer, IOMemoryDescriptor *memory) {
     if (b.type != Output) return 0;
     const uint8_t *bytes = static_cast<const uint8_t *>(static_cast<IOBufferMemoryDescriptor *>(memory)->getBytesNoCopy());
     gFed.push_back({b.sec, (bytes[5] & 7u) - 1u});   // the NAL unit's header, after its start code
+    if (gSizeUnknown) return tell(1, session, &b, sizeof b), 0;
     if (!s.read) { const uint32_t change = 5; tell(2, session, &change, 4); s.read = true; }
     if (gKeepsInputs) s.inputs.push_back(b);
     else tell(1, session, &b, sizeof b);

@@ -572,7 +572,7 @@ struct Session {
     uint32_t statIn = 0, statOut = 0, statDropped = 0;
     bool begun = false;             // a frame came since the dsta: AV1's first is a sync sample, whatever it looks like (syncSample)
     uint64_t lastOutAt = 0;
-    uint64_t backAt = 0;            // when the device last gave a picture back, decoded or not (the worker's)
+    uint64_t backAt = 0;            // when the device last gave a picture back, decoded or not, or refused a drain (the worker's)
     uint8_t shed = 0;          // temporal layers given up below keptLayer's own choice because the session fell behind
     uint64_t shedAfter = 0;    // the next shedding not before this (mach_absolute_time)
     unsigned failures = 0;      // device sessions the device failed since it last gave a frame back (MaxFailures)
@@ -1832,7 +1832,11 @@ __attribute__((noinline)) void answerFinish(Session *s) {
         IOLockUnlock(s->lock);
         const int r = decoderCommand(s, DecCmdStop);
         IOLockLock(s->lock);
-        if (r) { failed(55, r); s->draining = false; }
+        if (r) {   // no buffers for the pictures yet (IrisMedia.cpp): asked again after FinishDrainMs, not at once
+            failed(55, r);
+            s->draining = false;
+            s->backAt = mach_absolute_time();
+        }
         return;
     }
     if (s->pendingFrames && mach_absolute_time() < s->finishDeadline) return;
