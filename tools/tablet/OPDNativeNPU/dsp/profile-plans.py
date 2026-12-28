@@ -103,6 +103,8 @@ def cascades(rows, hmx):
             continue
         pre = op[9] & 1
         end = i+pre+1
+        if end >= len(rows):
+            continue
         x, out = ts[op[4]], ts[rows[end][1][8]]
         dw = rows[i+pre][1][10:]
         if x[2:4] != out[2:4] or dw[3:5] != (1, 1) or x[-2:] != out[-2:]:
@@ -231,8 +233,9 @@ def estimate(op, ts, window, arena):
             return None
         cycles = ceildiv(vectors,1 if single else 6)*packets[name]
         if name == 'resize':
-            if op[1] or p[0] or p[7] or scale not in (2, 4) or p[6] != scale*p[4]:
-                raise ValueError('cost model expects NCHW half-pixel 2x or 4x resize')
+            if (op[1] or p[0] or p[7] or scale not in (2, 4) or
+                    p[6] != scale*p[4] or p[5] != scale*p[3]):
+                return None
             cycles += ceildiv(p[1]*p[2]*p[5],6)*31
         for tid in op[4:4+op[3]]:
             t = ts[tid]
@@ -256,6 +259,7 @@ def main():
         sys.exit('No .plan files')
     time, work, counts = Counter(), Counter(), Counter()
     issued, tiles = Counter(), Counter()
+    unavailable = set()
     print('Host: measured method 11, exported inputs and constants. V81: estimated issues and operand bytes.')
     print('V = 64-lane MAC vectors for matrix ops; 128-byte streams otherwise. Forced HMX: tiles * measured pcycles/tile + staging. Auto selects HVX for DW3.')
     print('  id opcode     host_us          MAC            V   V/cycle  HVX_cycles     HVX_DDR_B    HVX_VTCM_B  HMX_tiles    HMX_DDR_B   HMX_VTCM_B')
@@ -274,6 +278,7 @@ def main():
             counts[name] += 1
             cost = estimate(op, ts, windows.get(i), arena)
             if cost is None:
+                unavailable.add(name)
                 print(f'  {i:2} {name:10} {us:8}  estimate unavailable')
                 continue
             v, cyc, hv, products, hm = cost
@@ -284,7 +289,7 @@ def main():
             print(f'  {i:2} {name:10} {us:8} {mac:12} {v:12} {v/cyc:9.3f} {cyc:11} '
                   f'{hv[0]:13} {hv[1]:13} {products:10} {hm[0]:12} {hm[1]:12}')
     for name, us in time.most_common():
-        if name not in issued:
+        if name in unavailable:
             print(f'TOTAL {name:10} ops={counts[name]} host_us={us} estimate unavailable')
             continue
         print(f'TOTAL {name:10} ops={counts[name]} host_us={us} MAC={work[name]} '

@@ -99,6 +99,22 @@ int main(int, char **argv) {
 }
 """, text=True, check=True)
             subprocess.run([loader, tmp / "missing"], check=True)
+            for i, (scale, nearest, align, hint) in enumerate([
+                    (2, 0, 0, 0), (2, 1, 0, 0), (3, 0, 0, 0xc002), (2, 0, 1, 0xc003)]):
+                name = f"resize{i}"
+                size = 4 * scale * scale
+                output = struct.pack("<HH7I", 0, 0, 2, 0, size, 1, 1, scale, 2 * scale)
+                resize = struct.pack("<10H12I", 10, 0, 0, 1, 0, 0, 0, 0, 1, hint,
+                                     nearest, 1, 1, 1, 2, scale, 2 * scale, align, 0, 0, 0, 0)
+                (tmp / (name + ".plan")).write_bytes(hdr + tensors[:32] + output + resize)
+                (tmp / (name + ".spans")).write_text(f"1 0 4\n2 128 {size}\n")
+                (tmp / (name + ".1.bin")).write_bytes(struct.pack("<ee", -2, 3))
+            result = subprocess.run(replay, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertRegex(result.stdout, r"TOTAL resize +ops=4 .*estimate unavailable")
+            measured = [line.split() for line in result.stdout.splitlines() if line.split()[:2] == ["0", "resize"]]
+            self.assertEqual(len(measured), 4)
+            self.assertEqual(sum(row[-1] == "unavailable" for row in measured), 3)
             (tmp / "invalid.plan").write_bytes(hdr + tensors + bytes(len(op)))
             (tmp / "invalid.spans").write_bytes((tmp / "gold.spans").read_bytes())
             (tmp / "invalid.1.bin").write_bytes((tmp / "gold.1.bin").read_bytes())

@@ -69,3 +69,18 @@ CDSP 启动时通过共享电源管理器请求 MXC；交接后仍保留相机�
 原厂 Android 上可见 `26300000.remoteproc-cdsp`、`/dev/fastrpc-cdsp`、`/vendor/lib64/libcdsprpc.so` 和 `/odm/lib64/libQnnHtpV81Stub.so`。V81 是原厂用户态提供的 HTP 目标，驱动原样报告架构字段，不丢弃高位。
 
 原厂实现：[OPPO Alor PAS 配置](https://github.com/oppo-source/android_kernel_oppo_sm8845/blob/oppo/sm8845_b_16.0_pad_mini/drivers/remoteproc/qcom_q6v5_pas.c#L3131-L3146)、[总线关系](https://github.com/oppo-source/android_kernel_oppo_sm8845/blob/oppo/sm8845_b_16.0_pad_mini/drivers/interconnect/qcom/alor.c#L2805-L2811)、[XO 时钟](https://github.com/oppo-source/android_kernel_oppo_sm8845/blob/oppo/sm8845_b_16.0_pad_mini/drivers/clk/qcom/clk-rpmh.c#L955-L959)。[X Elite 的实现](https://github.com/sqlsec/Snapdragon-Hackintosh/tree/eaa3489/tools/stage1-kc/native-cdsp)可参考协议分层，但它使用不同的内存范围、IPCC client 与固件。
+
+### 复核其他版本的原厂布局
+
+`tests/test_firmware_memory.py` 记录了 16.0.8.310(CN01) 的保留区。该版的两段地址与 17.0.0.104(CN01) 相同；这只能验证内存布局，不能证明两版的 MDT 段表或真机行为相同。已在 17.0.0.104(CN01) 的 `_a` 槽上通过启动探针核对两个镜像的放置。
+
+在本机有对应版本的原始 modem 分区时，可直接回放真实 MDT。以下命令只读本地镜像，使用同一套固件解析及 CDSP 放置校验。不要将分区镜像提交到仓库。
+
+```bash
+mkdir -p out
+cc -std=c11 -DOPD_HOST_TEST=1 -Itests/host_shims -Iboard/opd2515/package \
+  tests/fw_loader_replay_host_test.c board/opd2515/package/Opd2515Firmware.c \
+  board/opd2515/package/qcom/{FatVolume,QcomMdt}.c -o out/fw-replay
+out/fw-replay --slot a --real-part modem_a=capture/modem_a.img \
+  --open modem:cdsp --open modem:cdsp_dtb
+```

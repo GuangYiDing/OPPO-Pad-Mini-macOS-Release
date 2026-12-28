@@ -558,6 +558,17 @@ static void testCdspLayout(void) {
     ++s->file_size;
     assert(opd_cdsp_check_image(&image, kCdspMain) == QcomMdtOutside);
     --s->file_size;
+    // OPD2515_17.0.0.104 _a survey: the main image spans the entire carveout.
+    // This is an extent replay, not a reconstruction of the 17 program headers.
+    s->address = image.min_address = 0x9d700000;
+    s->memory_size = 0x1900000;
+    image.max_address = s->address + s->memory_size;
+    image.file_size = 4764120;
+    assert(opd_cdsp_check_image(&image, kCdspMain) == QcomMdtOk);
+    ++s->memory_size;
+    ++image.max_address;
+    assert(opd_cdsp_check_image(&image, kCdspMain) == QcomMdtOutside);
+
     // OPD2515_17.0.0.104 _a survey: DTB is linked inside the ADSP window,
     // but its signed MDT explicitly requests relocation. Never copy at p_paddr.
     s->address = image.min_address = 0x9f700000;
@@ -626,6 +637,13 @@ static int runRealPartitionMatrix(int argc, char **argv) {
         opd2515_fw_close(h);
         if (mrc != QcomMdtOk) {
             fprintf(stderr, "FAIL: qcom_mdt_parse(%s) rc=%d\n", probe_specs[i], mrc);
+            halReset();
+            return 4;
+        }
+        const OpdCdspImage *region = !strcmp(probe_specs[i], kCdspMain.spec) ? &kCdspMain :
+                                     !strcmp(probe_specs[i], kCdspDtb.spec) ? &kCdspDtb : NULL;
+        if (region && opd_cdsp_check_image(&mdt, *region) != QcomMdtOk) {
+            fprintf(stderr, "FAIL: CDSP placement rejected %s\n", probe_specs[i]);
             halReset();
             return 4;
         }
