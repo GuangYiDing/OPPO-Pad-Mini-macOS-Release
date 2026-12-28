@@ -1,61 +1,8 @@
 # OPD2515：在「预览」和「照片」中验证原生实况文本
 
-[主线 RAM 内核 `3df22e31-clean` 的实测](../../../../docs/CDSP_NPU.md#主线移植验证2026-12-28)覆盖 VisionKit 和四类模型。下表是移植前在「预览」和「照片」中的选字复制验收。
+在 26C5035r 的 RAM 测试镜像中，先用 `native-session.sh check` 核对环境，再按目的选一次会话：`vision` 只测中英文合成图，`measure` 会先运行同样的整图测试，再分别验证「预览」和「照片」选字复制。请勿在同一次开机中反复切换 provider，系统进程可能仍保留上一轮的模型句柄。
 
-**「预览」和「照片」均能显示大图、拖选并复制实况文本。** 两张验收图的文字检测结果均由 Hexagon 交付。2026-12-28，OPD2515，macOS 27.3（26C5035r）、ColorOS 17.0.0.104(CN01) 固件 `_a`，SIP 开启。RAM 内核 `0e1617b5-6f2bf6cc`，NativeMetal leap11 加下述 Core Image 修复。此组合用于单次开发会话。
-
-| 应用 | 原生复制结果 | 匹配的 HVX 检测请求 | 该图测量窗口内的 NPU 累计完成数 |
-|---|---|---|---|
-| 预览 | `River 7373` | 403、425 | 166 → 190 |
-| 照片 | `Forest 7377` | 527 | 228 → 241 |
-
-每组第 4 张单独打开后，核对大图编号、可见选区、前台应用和新复制的文字。三个请求均来自 `mediaanalysisd`（PID 872），检测输入的图案编号与复制内容一致，且有 `sim=0`、`served=NPU` 和 `source=system binding=hwx` 回包。累计完成数还包括其他模型和精度校验。
-
-### 为什么原先只有选区，没有底图
-
-- **预览：** 同版 Mac 的 Core Image 运行时着色器内嵌了声明，通过 `-D_BUILDING_CORE_IMAGE_LIB_` 和 `-D__BUILDING_RUNTIME_COMPILE_HEADER__` 控制编译。NativeMetal 请求 13 漏传了宏。只加公开头文件路径仍会找不到 `CIKernelMetalLibPrivate.h`。保留这两个宏并纳入缓存键后，平板上 128×128 反色测试从无输出变为 16,384 个像素全部正确，预览恢复显示。
-- **照片：** 单改编译参数后大图仍空白，进程级关闭全 HDR 也无效。在相同内核 `0e1617b5-e13e4280` 和相同修复版驱动上，只去掉 `opd-ane=1`，同一张 `Forest 4347` 恢复显示。实际提交模型的是后台分析服务。因此在 [0101 补丁](../../../../board/opd2515/patches/xnu/0101-opd2515-ane-client-profile.patch)里把两个前台应用移出 ANE 专用配置，保留它们的默认显示路径。重新启用 ANE 后两款应用均通过上表验收。
-
-### VisionKit 整图识别和服务生命周期
-
-同一注册会话内，先交替分析 `meeting` 和 `travel` 各 4 次，再测试两款应用，最后启动全新的 VisionKit 客户端再测两图。**首次 8/8、换进程后 2/2 转录逐字匹配**（忽略空白）。首次第 2–4 轮 6 次端到端耗时中位数为 3,527.13 ms。下表统计首次客户端窗口内的 82 次 DSP 完成，63 次交付 NPU 结果，19 次交付 CPU 精度对照。后台服务可同时处理其他请求，不能把窗口总数折算为每张图的固定调用数。
-
-| 系统模型 | DSP 计算 | 交付 NPU 结果 | 交付 CPU 对照 | 单次 DSP 中位数 |
-|---|---:|---:|---:|---:|
-| 文字检测 `cr_td` | 57 | 54 | 3 | 290.8 ms |
-| 方向校正 `cr_orientation` | 8 | 2 | 6 | 441.1 ms |
-| Latin/Cyrillic `cr_tr` | 9 | 2 | 7 | 390.9 ms |
-| 中日文卷积段 `cj_v3` | 8 | 5 | 3 | 29.6 ms |
-
-新客户端（PID 1332 → 1628）使用同一后台服务。两个样图分别耗时 3,482.89 和 3,080.15 ms；该窗口 20 次计算均采用 NPU 结果（检测 14、方向 2、Latin 2、中日文卷积 2）。方向的 `backend=3` 为 Hexagon 标量执行。数字不涵盖完整 OCR 的所有处理，也不能直接和其他设备比较提速。
-
-整场 NPU 完成 261 次，计算错误 0；ANE 桥接 592/592，`range=10`、`offline=2`，无超时、异步回调错误、GPU 丢失或 SMMU 错误。桌面服务 PID 未变。开机后新增 1 份 CacheDeleteExtension 报告（11:37:30，早于 11:38 的测量会话）。退出后核实 IOResources、Apple 任务注册及原图库已恢复。
-
-**测试完必须切回不带 `--ane` 的镜像。** 撤回临时 provider 后，原 `mediaanalysisd` 仍在运行，新客户端两张图均返回空文本。先前在同次开机中重新注册也因旧句柄出现 `native-map-owner`，8/8 空文本。不要跨注册继承旧句柄。使用同一修复版 NativeMetal、仅带 `--npu` 的对照镜像，Core ML 枚举 CPU 和 GPU，中英文识字 2/2 通过。
-
-[sqlsec 的方案](https://github.com/sqlsec/Snapdragon-Hackintosh/blob/eaa3489/docs/zh-CN/npu.md#4-实况文本对照)切换系统 ANE 任务，在 XPC 层读取模型源和子网描述；[其测试程序](https://github.com/sqlsec/Snapdragon-Hackintosh/blob/eaa3489/tools/cdsp-npu/tests/live-text.swift)使用 VisionKit 检查转录。这里保留原生 Apple 任务，在 IOKit 层核对编译后的 HWX。因此需要分别实现检测、方向校正、Latin/Cyrillic 和中日文卷积段的加载与映射。VisionKit 识字通过不代替两个应用的选字复制验收。
-
-## 历史对照：仅支持检测器的版本（2026-12-27）
-
-OPD2515，ColorOS 17.0.0.104(CN01) 固件 `_a`，macOS 27.3（26C5035r），SIP 开启，NativeMetal leap11，RAM 内核 `0e1617b5-932f438b`。
-
-| 检查 | 结果 |
-|---|---|
-| Apple `aned` → `mediaanalysisd` → `cr_td` | 两张合成图各 7 次 HVX 计算，`opd-npud` 完成数 135 → 149，错误 0。每张图前 3 次用 CPU 对照并交付 CPU 结果，后 4 次交付 NPU 结果。8 个请求均匹配 `sim=0`、`served=NPU` 和 `source=system binding=hwx`。14 次 DSP 耗时中位数 292.8 ms，不含整图识字。 |
-| VisionKit 整图识字 | `meeting`、`travel` 均返回空文本。每次卸载检测器后，下一份 7,733,248 字节的 HWX 均被拒绝（`native-identity`），紧接着出现 `ANEProgramCreate ret=0x18` 和 TextRecognition 的 E5RT 错误 13。仅凭长度不能确定是哪一份模型。 |
-| 恢复基线 | 切回同为 leap11 的 RAM 内核 `0e1617b5-9cabcedc`，不注册 provider。相同 VisionKit 程序重新生成相同两组中英文样图，识字 2/2 正确；Core ML 只列出 CPU 和 GPU。 |
-| 原生应用 | 「预览」9773 和「照片」9777 的整图标记均在 DSP 输入中出现，但对应请求仍在 CPU 对照阶段。后续请求的第 6 个输出 `table_score` 未达到精度要求，转回 CPU。两张图均未取得带相同编号的 NPU 交付回包，也未复制出目标文本。照片缩略图正常，两个应用的大图均为空白。 |
-| 退出与健康 | 5 次注册、5 次撤销；IOResources 和 Apple 任务恢复，原图库已复原。ANE 传输、回调、超时错误均为 0，GPU lost 和 SMMU 错误均为 0。启动后另有 1 份 CacheDeleteExtension 崩溃报告；累计 `range=8`、`offline=4`，底层 NPU 的 `cancelled` 和 `unsolicited` 各为 10，不计作推理成功。 |
-
-普通 Core ML 直接加载方向和 Latin/Cyrillic 资源时，两者均提示缺少 MIL 输入 `pe_pe_to_fp16`，未取得可比的程序身份。后续四模型版用系统分段编译和固定子网对照完成了身份核实。独立数值对照、系统回包、完整识字和原生复制分别判定。
-
-## 早期硬件与系统对照
-
-在 OPD2515、26C5035r、ColorOS 17.0.0.104(CN01) 固件 `_a`、RAM 内核 `0e1617b5-b0a655bd` 上，用平板系统编译器将本机 `cr_td` 编译成 h13 HWX。两阶段加载和匿名 XPC 各做四次计算，`opd-npud` 完成数 0 → 8，错误 0。每组前三次与 CPU 对照，第四次交付 HVX 结果，七个输出最低余弦相似度 0.9997334、最差相对 L2 0.0242429。单次 DSP 时间 292.3–293.0 ms，不含模型加载和识字。这里的跨进程测试用专用传输代替 Apple 调度和内核票据；计算由真实 DSP 完成。
-
-SIP 开启时，`org.opd2515.ane-provider` 已能临时注册、触发原生服务并在退出时恢复 IOResources。它不替换 Apple 的 XPC 服务。对照内核 `0e1617b5-373f8fd7` 上，单独发布 IOKit 节点不够：设备树还要提供四字节 `ane-type=0x20`，参与进程要使用同一套直接设备配置。`opd-ane-device-check` 报告 h13、1 个设备、16 个兼容核心及 `MLNeuralEngineComputeDevice`；默认 VM 配置只列 CPU 和 GPU。兼容核心数不代表 Qualcomm 物理核心数。该版系统编译器仍报告 MIL 需要 H13+。
-
-在保留原版 NativeMetal leap11 的 RAM 内核 `0e1617b5-dc0a8362` 上，Apple 的 `aned` 已完成两阶段创建和准备，`mediaanalysisd` 映射了缓冲区，随后通过 type 1、异步方法 2 发出 3152 字节的检测请求。该次请求在检查输出 IOSurface 容量时失败，DSP 完成数为 0。在修正版中，实测 7 个输出共享一块内存。例如，一个视图的偏移为 491,520 字节，分配大小为 1,177,600 字节，描述符长度为 1,179,648 字节。可用上限应为分配大小和剩余 688,128 字节中较小者；比较时只读这个张量实际写入的 122,880 字节（240 行 × 512 字节）。
+[准备内核与计算套件](../../../../docs/CDSP_NPU.md) · [构建系统套件](#构建系统套件) · [应用验收](#两个原生应用分别验收)
 
 ## 在平板上独立复测 HWX 与 XPC
 
@@ -139,31 +86,6 @@ sudo bash native-session.sh register
 
 **判据：** 每个应用各自需要原生选区、复制正确、当前样图的硬件计算和系统回包。检测器的实际 480×480 输入必须匹配本轮图上两排黑白标记；同一请求必须依次出现 `done sim=0`（HVX 或 HMX，DSP 时间为正）、`eval served=NPU ok=1` 和 `accepted served=NPU source=system binding=hwx`。旧隔离配置只接受 `binding=xpc`，不能作为 HWX 验收。另查计数起止平衡、完成数增加、错误数不变。首次三次按模型过程分别与 CPU 对照，仍交付 CPU 结果；下一次才允许交付 NPU 结果。错误、缓存命中未重新推理或标记不匹配，均不能计作硬件通过。该判据证明文字检测阶段使用 NPU，不能推断识别全图、所有语种或每个阶段都使用 NPU。
 
-## 历史对照：独立应用与 IOKit
-
-以下数据来自旧镜像，用于定位问题，不计入上述两个系统应用的验收。
-
-**平板上使用：**在装有 OPDNativeNPU 的 OPD2515（macOS 27.3，26C5035r）上，亮屏并等开机满 90 秒。双击 `OPDLiveText.app`，点击“打开图片…”，然后拖选图中文字或点击“复制全文”。也可用“打开方式”交给这个应用。只需 `--npu` 镜像和 [匹配的守护进程](../README.md)，不需要切换 Apple 服务。
-
-应用直接将系统的 `cr_td` 检测网络送到 Hexagon，按 NPU 输出的文字热图截取一个包围全部检测区域的矩形。VisionKit 对这块图像执行原生识别和选取。检测分数用 CPU 对照，未找到文字或 NPU 不可用时会提示，不会悄悄改用整图。小字、旋转文字和很长的图可能被漏检；应用内显示的是裁剪后的区域。检测和 CPU 对照都计入实际开销。
-
-### OPD2515 实测（2026-12-27）
-
-macOS 27.3（26C5035r），RAM 内核 `0e1617b5-222155fa`，ColorOS 17.0.0.104(CN01) 的 `_a` 固件，计算模块 ABI `0x0001001d`，SIP 开启。对照只使用两张合成样图，不能据此推断其他照片的识别率或提速比例。
-
-| 路径 | 实测结果 |
-|---|---|
-| VisionKit 直接识别整图 | 中英文 2/2 正确；NPU 完成数 4 → 4，Core ML 列出 CPU 和 Adreno GPU |
-| 应用先调用 NPU 做文字定位，再调用 VisionKit | 两张图各两次，4/4 正确；NPU 完成数 4 → 8，错误 0。原图为 1300×630，检测区分别为 689×536 和 418×536 |
-| 独立 IOKit 客户端 | 4 次异步回调均匹配。前三次校验，第四次由 NPU 提供 `cr_td` 的 7 个输出，最低余弦相似度 0.9999478，最大相对 L2 0.0129916 |
-| IOKit 与 GPU 健康检查 | 4 次请求均完成，49 次读、49 次写；拒绝、超时、过期回包、GPU lost、SMMU 错误均为 0 |
-
-另外在原 NPU RAM 内核 `0e1617b5-a21d9aa4` 上单独对照了 `cr_td` 和 `cj_v3` 卷积段。三个图都由平板上的 DSP 完成，耗时分别为 291.844、48.071、95.672 ms；不含完整的识字流程。检测图采用逐输出阈值，包括高动态范围热图的相对误差检查，详见 [X1EAneCompare.hpp](X1EAneCompare.hpp)。
-
-### 重新打开应用
-
-在带原 NPU 服务的另一份 RAM 内核 `0e1617b5-03845f47` 上，用三个独立进程各识别两张图。修复前，已导出的 DMA 页尚未回收时，申请工作区会得到 `EAGAIN`，导致第二个测试进程退出。修复后，第三个进程遇到同一情况，等服务就绪后重新申请 23,482,240 字节成功。6 次识别均通过，完成数 1179 → 1185，错误数保持为 0。随后用应用打开会议样图，完成数变为 1186，实际拖选了“广州图书馆”。该版只依赖 NPU 服务，未经过 ANE 系统后台任务。
-
 ## 分开验证文字识别、计算图和系统调用
 
 在 Mac 上从项目根目录构建。保留同一套 PNG 贯穿测试；预期文本来自绘图时的字符串，不依赖首次 OCR 输出。
@@ -209,16 +131,6 @@ bash scripts/boot_and_probe.sh out/opd2515-ane.img out/ane-boot.log --probe ane_
 ```
 
 `ane_ready` 只读取设备状态。开机满 90 秒、亮屏后，在套件目录运行 `./opd-ane-count` 确认 NPU 就绪，再用 `sudo ./opd-ane-io-check` 独立验证新驱动。该程序只使用自己的图、图像和 IOSurface；通过真实 IOKit 异步请求验证七个乱序输出、回调和 CPU 精度门控，不向系统注册 Apple 的服务名。它与原生 VisionKit 测试是两个独立的证据。
-
-## 旧版 VisionKit 回归实验（不属于系统套件）
-
-`trial.sh` 仅适用于已有相应服务管理权限的隔离测试机。SIP 开启或状态未知时直接停止。本机实测系统拒绝了服务切换（launchctl 150），原有服务保留。不要为此改变系统安全设置。在允许实验的环境，脚本要求桌面已登录、保持亮屏且没有其他图像分析任务。它会在本次测试窗口中临时卸载 macOS 的两个 ANE 任务，运行仅接受系统媒体分析服务的兼容程序。其他应用在此期间不能使用原 ANE 服务。脚本不写 launchd 禁用配置、不安装自启任务；退出时卸载测试任务并恢复原先加载的 Apple 任务。如果异常中断且未看到恢复确认，重启回原启动项并核查 `launchctl print system/com.apple.aned` 和 `launchctl print system/com.apple.aneuserd`。
-
-首次执行的计算结果不直接交给系统。每个模型过程分别做三次 CPU 对照，通过后才允许后续请求使用 NPU 输出。数值不一致的过程继续使用 CPU。独立测量窗口要求：
-
-1. 换一个进程重新调用 VisionKit，两张图片的识别结果正确。
-2. 同一请求和模型对应真实的 `OPD_ANE done ... sim=0` 与 `served=NPU ok=1`。CPU 校验阶段产生的 DSP 计数不算交付。
-3. `npud` 完成数增加，没有新增计算错误，关键服务没有重启。串口 `rproc cdsp status` 提供 ANE 排队、完成、读写及拒绝计数；最后用 `scripts/probes/npu_health.steps` 检查 GPU、CDSP 和 SMMU。
 
 ## 实现边界
 

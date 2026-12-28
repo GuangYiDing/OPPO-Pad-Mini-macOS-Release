@@ -118,6 +118,10 @@ licensed under the **MIT License**:
   - `Copyright (c) 2026 AdrenoPM4 contributors`
 - **AirNir** (`https://github.com/UniXNU/AirNir`)
   - `Copyright (c) 2026 AirNir contributors`
+- **Snapdragon-Hackintosh** ([sqlsec, eaa3489](https://github.com/sqlsec/Snapdragon-Hackintosh/tree/eaa3489/tools/cdsp-npu))
+  - OPDNativeNPU DSP and ANE adaptations. See `tools/tablet/OPDNativeNPU/LICENSE.sqlsec`.
+- **ggml** ([llama.cpp, 358311e](https://github.com/ggml-org/llama.cpp/tree/358311e))
+  - Hexagon conversion and masked stores. See `tools/tablet/OPDNativeNPU/dsp/LICENSE.ggml`.
 
 ### Full Text of MIT License
 
@@ -129,6 +133,8 @@ Copyright (c) 2026 NativeAdreno contributors
 Copyright (c) 2026 ArmSmmu4K contributors
 Copyright (c) 2026 AdrenoPM4 contributors
 Copyright (c) 2026 AirNir contributors
+Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors
+Copyright (c) 2023-2026 The ggml authors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
