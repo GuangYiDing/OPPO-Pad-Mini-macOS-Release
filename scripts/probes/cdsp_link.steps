@@ -1,0 +1,18 @@
+# Run on a stable RAM session (after USB re-enumeration), not during boot.
+@fail-regex panic\(cpu|CORE SMMU FAULT|smmu_err=[1-9]|\[cdsp\] (survey=BLOCKED|start=FAILED|start refused)|cdsp GLINK CORRUPT
+@summary-regex \[opd-id\]|\[cdsp\]|\[rproc\].*(CDSP|cdsp)|\[sys\] (snap|health)|\[fw\] mounted|\[gpu\] up=
+
+exec:sys id::\[opd-id\]::8
+assert:\[opd-id\].*boot=ramdisk::1
+exec:sys snap::\[sys\] snap:.*smmu_err=0::10
+exec:rproc cdsp::\[cdsp\] survey=PASS::20
+assert:\[cdsp\] survey=PASS::1
+exec:rproc cdsp start::\[cdsp\] start=LINK_UP::25
+sleep:5
+exec:rproc cdsp status::\[cdsp\] status .*broken=0 drops=0 .*link=UP::8
+exec:gpu status::\[gpu\] up=1 .*lost=0::8
+exec:sys snap::\[sys\] snap:.*smmu_err=0::10
+
+@on-fail
+exec?:rproc cdsp status::\[cdsp\] status::8
+exec?:sys health::\[sys\] health::10

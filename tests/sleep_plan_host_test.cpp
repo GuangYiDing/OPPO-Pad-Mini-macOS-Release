@@ -82,6 +82,52 @@ static void testBlankingOnTheWay() {
     EXPECT_EQ(wakesBlankScreen(false, false, ~0ull), false);    // `fb autowake 0`
 }
 
+// The root domain serializes notifications. The early timer can win before
+// goDown takes ownership, or lose to it, never end that sleep afterwards.
+static void testAnnouncement() {
+    Announcement a{};
+    unsigned joins = 0;
+    auto join = [&] {
+        ++joins;
+        EXPECT_EQ(a.finish(false), false);   // previously dequeued timer runs before the new notice is visible
+    };
+    EXPECT_EQ(kAnnouncementMs, 45000u);
+    Announcement screen{};
+    bool owed = false;
+    EXPECT_EQ(screen.begin(41, false, []{}), true);
+    EXPECT_EQ(screen.holdBlank(41), true);
+    EXPECT_EQ(screen.finish(false, &owed), true);
+    EXPECT_EQ(owed, true);
+    EXPECT_EQ(screen.holdBlank(41), false); // cancellation won before a late display callback
+    EXPECT_EQ(screen.begin(43, false, []{}), true);
+    EXPECT_EQ(screen.holdBlank(41), false); // old callback cannot charge a new notice
+    EXPECT_EQ(screen.finish(false, &owed), true);
+    EXPECT_EQ(owed, false);
+    EXPECT_EQ(a.begin(100, false, join), true);
+    EXPECT_EQ(a.begin(200, false, join), false);    // duplicate: do not extend the deadline
+    EXPECT_EQ(a.time(), 100u);
+    EXPECT_EQ(joins, 1u);
+    EXPECT_EQ(a.finish(true), false);         // a real sleep owns the end
+    EXPECT_EQ(a.begin(300, true, join), false);
+    EXPECT_EQ(a.time(), 100u);                // keep suppressing a screen wake
+    a.clear();                                // real wake
+    EXPECT_EQ(a.finish(false), false);        // stale timer
+    EXPECT_EQ(a.begin(400, false, join), true);
+    EXPECT_EQ(a.finish(false), true);         // WillNotSleep
+    EXPECT_EQ(a.finish(false), false);        // second notifier or timer
+    EXPECT_EQ(a.begin(500, false, join), true);
+    EXPECT_EQ(graphicsWake(true, true, true, false), false);   // CPU stays up, goes dark
+    EXPECT_EQ(a.time(), 500u);
+    EXPECT_EQ(graphicsWake(true, true, false, true), true);    // 0x09 -> 0x0f, DidChange
+    EXPECT_EQ(a.finish(false), true);
+    EXPECT_EQ(a.finish(false), false);
+    EXPECT_EQ(graphicsWake(false, true, false, true), false);  // already handled by CPU wake
+    EXPECT_EQ(a.begin(600, false, join), true);
+    EXPECT_EQ(a.finish(false), true);         // timer finished before the real sleep
+    EXPECT_EQ(a.finish(true), false);         // goDown begins its own interval
+    EXPECT_EQ(a.time(), 0u);
+}
+
 static void testSomebodyWaits() {
     EXPECT_EQ(cutOf(true, true, kPanelRests | kDisplayOff, 0, false), kSomebodyWaits);
     EXPECT_EQ(cutOf(false, true, 0u, 0, false), kSomebodyWaits);
@@ -200,10 +246,11 @@ int main() {
     testPlanIsLookedAtAgain();
     testChargingDoesNotEnd();
     testBlankingOnTheWay();
+    testAnnouncement();
     testSomebodyWaits();
     testShallowSleepsGetRarer();
     testWhoWakesIt();
     if (gFail) { std::fprintf(stderr, "sleep_plan_host_test: %d failure(s)\n", gFail); return 1; }
-    std::printf("sleep_plan_host_test: ALL PASSED (plan looked at again, somebody waits, shallow sleeps, who wakes it, how long)\n");
+    std::printf("sleep_plan_host_test: ALL PASSED (announcement cancellation, dark/full wake, plan looked at again, somebody waits, shallow sleeps, who wakes it, how long)\n");
     return 0;
 }

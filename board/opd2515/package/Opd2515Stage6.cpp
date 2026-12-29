@@ -11,6 +11,7 @@
 //   - Gunyah EL2 ISV=1 compliant: explicit noinline ldr/str single-instruction MMIO primitives.
 //   - Never reads WCN7750 radio BAR outside mission mode; never touches UFS CB0 / DPU CB3 / Touch CB79.
 #include <IOKit/IOLib.h>
+#include "Opd2515NpuReserve.h"
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
@@ -680,6 +681,7 @@ bool ensureWifiSmmu() {
 
     uint32_t bank = 0;
     for (int b = static_cast<int>(gWifiSmmu.ncb) - 2; b >= 8; --b) {
+        if (opd_npu::reservedBank(static_cast<uint32_t>(b))) continue;
         if (wifiSmmuBankFree(gWifiSmmu.smmu.va, gWifiSmmu.nsmr, gWifiSmmu.page, gWifiSmmu.npage, static_cast<uint32_t>(b))) {
             bank = static_cast<uint32_t>(b);
             break;
@@ -762,6 +764,7 @@ bool ensureWifiSmmu() {
     auto bindSmr = [&](uint32_t wantSmr, uint32_t *outIdx) -> bool {
         uint32_t lim = gWifiSmmu.nsmr < 128u ? gWifiSmmu.nsmr : 128u;
         for (uint32_t at = 1u; at < lim; ++at) {
+            if (opd_npu::reservedSmr(at)) continue;
             uint32_t f0 = mmioRd32(gWifiSmmu.smmu.va, 0x800u + 4u * at);
             if (f0 >> 31) continue;
             uint32_t s0 = mmioRd32(gWifiSmmu.smmu.va, 0xc00u + 4u * at);

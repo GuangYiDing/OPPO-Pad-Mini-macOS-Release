@@ -1,0 +1,10 @@
+# AlorP CDSP: query only. This does not power up or start the DSP.
+@fail-regex panic\(cpu|CORE SMMU FAULT|smmu_err=[1-9]|\[cdsp\] survey=BLOCKED
+@summary-regex \[cdsp\]|\[rproc\] CDSP|\[sys\] (snap|health)|memory outside the span|\[fw\] mounted
+
+wait:\[rproc\] WPSS GLINK: ver=1|\[ws\] WindowServer|loginwindow::60
+exec:rproc cdsp::\[cdsp\] survey=PASS::20
+exec:sys snap::\[sys\] snap:.*smmu_err=0::10
+
+@on-fail
+exec?:sys health::\[sys\] health::10

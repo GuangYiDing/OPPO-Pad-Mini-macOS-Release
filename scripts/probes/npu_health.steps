@@ -1,0 +1,15 @@
+# Run before and after a user compute session. Does not submit any work.
+@fail-regex panic\(cpu|CORE SMMU FAULT|smmu_err=[1-9]|\[npu\] (DMA quarantined|RELEASE unconfirmed|sleep drain incomplete)|cdsp GLINK CORRUPT
+@summary-regex \[opd-id\]|\[npu\]|\[cdsp\] (status|rpc)|\[sys\] health|\[gpu\] up=
+
+exec:sys id::\[opd-id\]::8
+assert:\[opd-id\].*boot=ramdisk::1
+exec:rproc cdsp status::\[npu\] published=1 online=1 quarantine=0 fenced=0 .*stale=0 .*size=0 version=0 flags=0 timeout=0 ::8
+assert:\[cdsp\] status .*broken=0 drops=0 .*link=UP::1
+exec:gpu status::\[gpu\] up=1 .*lost=0::8
+exec:sys health::\[sys\] health:.*fault_mask=0x0 smmu_err=0::10
+
+@on-fail
+exec?:rproc cdsp status::\[cdsp\] status::8
+exec?:rproc smmu::valid SMRs=::10
+exec?:sys health::\[sys\] health::8
