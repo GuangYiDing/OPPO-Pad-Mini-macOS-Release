@@ -994,7 +994,7 @@ struct SvoocKeep {
 enum SvoocKeepEvent : uint8_t { kKeepNone = 0, kKeepLost, kKeepBack, kKeepUnplugged, kKeepPlugged };
 
 // The adapter also begins anew when the tablet ends a session in good order: before a sleep or switched off, paused, full (seen: VBUS goes less than
-// 0.2 s later, for 0.4 to 1.0 s). Such a return says nothing about the adapter or the cable and does not count: each would cost charging current and
+// 0.2 s later, for 0.3 to 1.0 s). Such a return says nothing about the adapter or the cable and does not count: each would cost charging current and
 // fourteen of them fast charging itself. A hot plug still counts, the lower current is the right answer to it.
 constexpr uint32_t kSvoocOrderedMs = 2000u;
 static inline bool svoocOrderedEnd(const char *reason) {
@@ -1033,6 +1033,10 @@ static inline SvoocKeepEvent svoocKeepStep(SvoocKeep &k, bool online, int contac
     if (online) k.lostMs = 0ULL;
     return kKeepUnplugged;
 }
+
+// Asleep the pump's line tells of a charger that is plugged in, and that ends the sleep. Only while there is none: the end of the session before
+// a sleep makes the adapter take VBUS away for a moment, and its return is no plug.
+static inline bool svoocPlugMayCome(const SvoocKeep &k) { return k.lostMs != 0ULL && !k.kept; }
 
 static inline uint8_t svoocKeepLimit(uint32_t returns, uint8_t level) {
     const uint8_t cap = (returns < kSvoocKeepOff) ? kSvoocKeepLevel[returns] : kSvoocKeepLevel[kSvoocKeepOff - 1u];

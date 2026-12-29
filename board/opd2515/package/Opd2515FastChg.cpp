@@ -463,6 +463,7 @@ struct FastChgState {
     // Since the plug was put in. Written by the worker, taken back when the plug is pulled (opd2515_fastchg_note_vbus).
     SvoocKeep keep = {};                   // battery driver's work loop only
     volatile uint32_t returns = 0u;        // keep.returns for the worker
+    volatile uint32_t plugOut = 0u;        // svoocPlugMayCome(keep) for the way to a sleep
     volatile uint64_t orderedEndMs = 0ULL; // when the driver last ended a session in good order
     volatile uint32_t dealtWith = 0u;      // a session was begun or a voltage may have been agreed: VBUS going away can be our own doing
     volatile uint32_t usbBad = 0u;         // it says the cable is bad: ordinary charging until VBUS goes away
@@ -2945,6 +2946,9 @@ extern "C" int opd2515_fastchg_set_mode(uint32_t mode) {
     return 0;
 }
 
+// 1 = there is no charger, and not only VBUS away for the moment.
+extern "C" int opd2515_fastchg_plug_out(void) { return __atomic_load_n(&gFc.plugOut, __ATOMIC_ACQUIRE) != 0u ? 1 : 0; }
+
 extern "C" uint32_t opd2515_fastchg_note_vbus(int online, int contact) {
     const uint64_t now = nowMs();
     const uint64_t lostMs = gFc.keep.lostMs;
@@ -2952,6 +2956,7 @@ extern "C" uint32_t opd2515_fastchg_note_vbus(int online, int contact) {
                                             svoocOrdered(__atomic_load_n(&gFc.orderedEndMs, __ATOMIC_ACQUIRE), now));
     __atomic_store_n(&gFc.contact, contact, __ATOMIC_RELEASE);
     __atomic_store_n(&gFc.returns, gFc.keep.returns, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFc.plugOut, svoocPlugMayCome(gFc.keep) ? 1u : 0u, __ATOMIC_RELEASE);
     if (ev == kKeepLost || ev == kKeepUnplugged) __atomic_store_n(&gFc.usbBad, 0u, __ATOMIC_RELEASE);
     if (ev == kKeepLost) {
         traceAppendLine("VBUS away, plug contact %d", contact);
@@ -3065,7 +3070,7 @@ extern "C" int opd2515_fastchg_plug_watch(int on) {
         if (watching) return 1;
         Opd2515BatteryTelemetry t = {};
         opd2515_battery_get_telemetry(&t);
-        if (!t.up || t.usbOnline != 0u || __atomic_load_n(&gFc.workerRunning, __ATOMIC_ACQUIRE) != 0u) return 0;   // a charger is there already
+        if (!t.up || t.usbOnline != 0u || opd2515_fastchg_plug_out() == 0 || __atomic_load_n(&gFc.workerRunning, __ATOMIC_ACQUIRE) != 0u) return 0;   // a charger is there already
     }
     BbI2cBus bus;
     uint8_t flags = 0u, mask = 0u;
