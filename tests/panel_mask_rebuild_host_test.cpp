@@ -313,6 +313,31 @@ void test_colour_change_keeps_mask() {
     CHECK(colourShown() && unitsOn());
 }
 
+// The setting changes while the display has no power: the wake shows the new white. `lost`: the blocks came back at their reset values.
+void colourInTheDark(uint32_t before, uint32_t after, bool lost) {
+    boot(1u, before);
+    gSaveLosesPower = lost;
+    CHECK(opd2515_dpu_power_save() == 0);
+    CHECK(colourSet(after));
+    gRestoreRc = lost ? 1 : 0;
+    uint32_t bank = 0;
+    CHECK(powerBackLocked(&bank) == gRestoreRc);
+    wake();
+    const opd2515_colour::Gains g = opd2515_colour::fromKelvin(after);
+    for (uint32_t base : kPccUnit) {
+        CHECK(gModel.active[base] == (after != 0u ? 1u : 0u));
+        CHECK(after == 0u || (gModel.active[base + kPccGreen] == g.g && gModel.active[base + kPccBlue] == g.b));
+    }
+    CHECK(gColourKelvin == after && unitsOn());
+}
+void test_setting_while_dark() {
+    for (bool lost : {false, true}) {
+        colourInTheDark(5000u, 4000u, lost);
+        colourInTheDark(0u, 4000u, lost);
+        colourInTheDark(5000u, 0u, lost);
+    }
+}
+
 // Direct scan-out ends while the mask is written after a rebuild: its configuration goes back, the corners stay unmasked.
 static void undoMidWrite(uint32_t n) {
     if (n != 100u) return;
@@ -399,6 +424,7 @@ int main() {
     test_rebuilt_at_once_then_serial_colour();
     test_serial_colour_during_mask_flush();
     test_colour_change_keeps_mask();
+    test_setting_while_dark();
     test_direct_scanout_ends_during_write();
     test_nothing_lost_nothing_written();
     test_rebuild_failed();

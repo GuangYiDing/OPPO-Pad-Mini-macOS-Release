@@ -457,7 +457,7 @@ static opd2515_disp::DsiCmdBatch gFpsBatch;
 static opd2515_disp::DpuVblankState gVblank;
 static volatile uint32_t gVblankOptIn = 0u; // Hot-Toggle First: default OFF unless dpu-hw-vblank=1
 
-// ---- Colour temperature (`dpu colour`), default off ----
+// ---- Colour temperature (`dpu colour`, screen.kelvin), default off ----
 // One PCC block per half of the picture, behind each of the two mixers. Registers: Linux drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.c (PCC v4 and up).
 constexpr uint32_t kPcc0Off          = 0x107700u;
 constexpr uint32_t kPccStep          = 0x8000u;
@@ -479,12 +479,23 @@ static bool colourWrite(uint32_t kelvin) {
             mmioWr32(gDir.mdss, pcc + o, o == kPccRed ? g.r : o == kPccGreen ? g.g : o == kPccBlue ? g.b : 0u);
         mmioWr32(gDir.mdss, pcc, on);
     }
-    // Serial `dpu colour` comes here without gDsiLock. Set before the flush, so a mask flush written meanwhile names PCC as well.
+    // Under gDsiLock, but the end of direct scan-out takes no lock. Set before the flush, so a mask flush written meanwhile names PCC as well.
     gColourKelvin = on ? kelvin : 0u;
     for (uint32_t d = 0u; d < 2u; ++d) mmioWr32(gDir.mdss, kCtl0DsppFlushOff + 4u * d, kDsppFlushPcc | (gRcOwned ? kDsppFlushRc : 0u));
     __asm__ volatile("dsb sy" ::: "memory");
     mmioWr32(gDir.mdss, kCtl0FlushOff, kFlushDspp);
     return true;
+}
+
+// The user's setting, 0 = the panel's own white. While the display has no power it is only noted, and powerBackLocked() writes it: the
+// panel's own white as well, because a sleep that lost nothing brings the old colour back.
+bool colourSet(uint32_t kelvin) {
+    if (gDsiLock) IOLockLock(gDsiLock);
+    const bool dark = opd2515_dispgate::isClosed(gMdss);
+    if (dark) gColourKelvin = kelvin != 0u ? kelvin : opd2515_colour::kNeutralK;
+    const bool ok = dark || colourWrite(kelvin);
+    if (gDsiLock) IOLockUnlock(gDsiLock);
+    return ok;
 }
 
 uint32_t vblankRdMdss(void *, uint32_t off) {
@@ -1574,8 +1585,8 @@ int opd2515DpuUsbconCmd(const char *line) {
                 sm8845_usbcon_printf("\r\n[dpu] usage: dpu colour <2610..6940>|off\r\n");
                 return 1;
             }
-            if (!colourWrite(k)) {
-                sm8845_usbcon_printf("\r\n[dpu] colour: direct scanout is not running, or the display is off\r\n");
+            if (!colourSet(k)) {
+                sm8845_usbcon_printf("\r\n[dpu] colour: direct scanout is not running\r\n");
                 return 1;
             }
         }
@@ -2056,6 +2067,8 @@ int opd2515_dpu_get_backlight_pct(void) {
     if (pct > 100) pct = 100;
     return pct;
 }
+
+void opd2515_dpu_colour(uint32_t kelvin) { (void)colourSet(kelvin); }   // screen.kelvin
 
 void opd2515_dpu_panel_result(OpdPanelResult *out) {
     *out = {};

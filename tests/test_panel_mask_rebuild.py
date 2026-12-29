@@ -35,6 +35,7 @@ class PanelMaskRebuildTests(unittest.TestCase):
             function("static void flipsBack("),
             function("int opd2515_dpu_power_save(void) {"),
             function("static int powerBackLocked(uint32_t *bankWords) {"),
+            function("bool colourSet(uint32_t kelvin) {"),
         ]
         # The driver's barrier is an arm64 instruction; on the host a compiler barrier keeps the order of the model's accesses.
         source = "\n".join(parts).replace('__asm__ volatile("dsb sy" ::: "memory");', '__asm__ volatile("" ::: "memory");')

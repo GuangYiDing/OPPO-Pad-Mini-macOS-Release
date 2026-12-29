@@ -319,6 +319,15 @@ struct OPDTuneSettingsView: View {
                 if minute != tune[other] { tune.set(key, minute) }
             })
     }
+    private func warmth(_ v: Int) -> String {
+        switch v {
+        case 5500: return OPDL10n.s(en: "Slightly warm (5500 K)", zh: "微暖（5500 K）")
+        case 4700: return OPDL10n.s(en: "Mildly warm (4700 K)", zh: "偏暖（4700 K）")
+        case 4000: return OPDL10n.s(en: "Warm (4000 K)", zh: "暖（4000 K）")
+        case 3300: return OPDL10n.s(en: "Very warm (3300 K)", zh: "很暖（3300 K）")
+        default: return OPDL10n.s(en: "Warmest (\(v) K)", zh: "最暖（\(v) K）")
+        }
+    }
     private func note(_ text: String) -> some View {
         Text(text).font(.caption).foregroundStyle(.secondary)
     }
@@ -484,6 +493,15 @@ struct OPDTuneSettingsView: View {
             .disabled(!tune.serviceInstalled)
 
             OPDHotspotSection()
+            Section(OPDL10n.s(en: "Screen Color", zh: "屏幕颜色")) {
+                choice(OPDL10n.s(en: "Color temperature", zh: "屏幕色温"), .screenKelvin, zero: OPDL10n.s(en: "Default", zh: "默认"), [5500, 4700, 4000, 3300, 2700], warmth)
+                note(OPDL10n.s(
+                    en: "Makes white warmer, for reading in the evening. The panel gives less blue and green light for it, so the picture also gets a little darker. An external display does not change.",
+                    zh: "让白色偏暖，适合晚上阅读。屏幕会少发一些蓝光和绿光，所以画面也会稍暗。外接屏不受影响。"
+                ))
+            }
+            .disabled(!tune.serviceInstalled)
+
             Section(OPDL10n.s(en: "Monitoring Apps", zh: "监测软件")) {
                 Toggle(OPDL10n.s(en: "Let apps read temperature, current and voltage", zh: "让软件读到温度、电流和电压"), isOn: Binding(get: { tune[.sensorsSystem] == 1 }, set: { tune.set(.sensorsSystem, $0 ? 1 : 0) }))
                 note(OPDL10n.s(

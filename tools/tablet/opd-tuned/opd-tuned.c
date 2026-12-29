@@ -52,6 +52,7 @@ static const OpdKnob knobs[] = {
     { "cpu.dark",        0, 1, 1,    "s6 tune cpu.dark %ld" },       // 1 = Android's screen-off clocks for work in the dark
     { "memory.high",     0, 1, 0,    "s6 tune mem.high %ld" },
     { "memory.auto",     0, 1, 1,    "kern.opd2515.ddr_auto=%ld" },
+    { "screen.kelvin",   0, 6940, 0, "s6 tune screen.kelvin %ld" },  // K, a warmer white from 2610 up, 0 = the panel's own
     { "sensors.macos",   0, 1, 1,    "s6 tune sensors.macos %ld" },  // programs can read temperatures, currents and voltages
     { "touch.wake",      0, 2, 1,    "s6 tune touch.wake %ld" },     // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen
     { "disp.promotion",  0, 4, 4,    "kern.opd2515.disp_promotion=%ld" }, // 0=off, 1=balanced, 2=saver, 3=reading, 4=kernel boot default (<= System Settings Hz)

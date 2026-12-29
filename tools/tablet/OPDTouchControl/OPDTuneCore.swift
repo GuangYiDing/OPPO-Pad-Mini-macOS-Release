@@ -16,6 +16,7 @@ enum OPDTuneKey: String, CaseIterable {
     /// The clock on the dark screen. The last two say how the user reads the time; the page keeps them in step with the system.
     case screenAod = "screen.aod", screenAodStyle = "screen.aodstyle", screenAodFrom = "screen.aodfrom", screenAodTo = "screen.aodto", screenAodSleep = "screen.aodsleep"
     case clock12 = "clock.h12", clockChinese = "clock.zh"
+    case screenKelvin = "screen.kelvin"
 
     var stock: Int {
         switch self {
@@ -29,6 +30,7 @@ enum OPDTuneKey: String, CaseIterable {
         switch self {
         case .cpuMaxMiddle, .cpuMaxPrime: return 0...3801
         case .cpuMin: return 0...2400
+        case .screenKelvin: return 0...6940
         case .cpuHold: return 0...3300
         case .cpuHoldMs: return 0...600_000
         case .cpuWall: return 0...OPDTunePolicy.wallMaxC
