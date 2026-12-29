@@ -155,7 +155,7 @@ struct Power {
     // A question that never went out has cost nothing: the next program may ask at once. The time goes last: a program that asks between the two then
     // does not wait, but its question cannot be wiped out with its time still standing, which would keep everybody from asking for ten seconds.
     void forget() { go(kIdle); __atomic_store_n(&askedMs, 0u, __ATOMIC_RELEASE); }
-    void start() { halfDbm = 0u; answeredMs = 0u; forget(); }
+    void start() { __atomic_store_n(&answeredMs, 0u, __ATOMIC_RELEASE); forget(); }
     // A program wants to know. True: the answer is on its way.
     bool want(uint64_t now) {
         const uint64_t last = __atomic_load_n(&askedMs, __ATOMIC_ACQUIRE);
@@ -173,7 +173,11 @@ struct Power {
         go(kSent);
     }
     // The last answer, for twenty seconds
-    uint32_t value(uint64_t now) const { return answeredMs != 0u && age(answeredMs, now) < 2u * kAskEveryMs ? halfDbm : 0u; }
+    // The time is written last and read first: whoever sees it sees the number that belongs to it, or a newer one.
+    uint32_t value(uint64_t now) const {
+        const uint64_t when = __atomic_load_n(&answeredMs, __ATOMIC_ACQUIRE);
+        return when != 0u && age(when, now) < 2u * kAskEveryMs ? __atomic_load_n(&halfDbm, __ATOMIC_RELAXED) : 0u;
+    }
     // WMI_UPDATE_STATS_EVENTID: how many entries of each kind, then all entries as one array of bytes, that of the radio first. True: this is the answer
     // that somebody waits for. The firmware also sends one without entries by itself when a connection ends.
     bool take(const uint8_t *tlvs, uint32_t len, uint64_t now) {
@@ -185,8 +189,8 @@ struct Power {
         const uint32_t half = opd2515_wmi::rdLe32(tlvs + list + 4u + 24u);   // the seventh word of wmi_pdev_stats
         const bool possible = half != 0u && half <= 60u;                     // 30 dBm: nobody allows such a device more
         if (!possible) ++odd;
-        halfDbm = possible ? half : 0u;
-        answeredMs = now;
+        __atomic_store_n(&halfDbm, possible ? half : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&answeredMs, now, __ATOMIC_RELEASE);
         ++answered;
         go(kIdle);
         return true;
