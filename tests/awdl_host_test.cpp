@@ -284,15 +284,18 @@ void test_dense_office_distant_peer_anti_thrash() {
         assert(receive(16u + i, -80 - i, 1100u + i) == nullptr);
         assert(!wasNew && !evicted);
     }
-    assert(st.activePeerCount() == 16u && st.drops.peerTableEvict == 0u);
+    assert(st.activePeerCount() == 16u && st.drops.peerTableEvict == 0u &&
+           st.drops.peerTableWeakDrop == 9u);
     for (uint8_t i = 0u; i < 16u; ++i) {
         assert(find(i) && find(i)->lastRssi == -45 - i);
     }
 
     // The oldest nearby peer is fresh at 3999 ms and stale at exactly 4000 ms.
-    assert(receive(25u, -80, 4999u) == nullptr && !wasNew && !evicted);
+    assert(receive(25u, -80, 4999u) == nullptr && !wasNew && !evicted &&
+           st.drops.peerTableWeakDrop == 10u);
     assert(receive(25u, -80, 5000u) && wasNew && evicted && evictedMac[5] == 0u);
-    assert(!find(0u) && find(1u) && find(25u) && st.drops.peerTableEvict == 1u);
+    assert(!find(0u) && find(1u) && find(25u) && st.drops.peerTableEvict == 1u &&
+           st.drops.peerTableWeakDrop == 10u);
 
     st.init(selfMac, "CN", 60u);
     for (uint8_t i = 0u; i < 15u; ++i) {
@@ -300,11 +303,205 @@ void test_dense_office_distant_peer_anti_thrash() {
     }
     assert(receive(15u, -82, 1100u) && wasNew && !evicted);
     assert(receive(16u, -50, 1101u) && wasNew && evicted && evictedMac[5] == 15u);
-    assert(find(0u) && !find(15u) && find(16u) && st.drops.peerTableEvict == 1u);
+    assert(find(0u) && !find(15u) && find(16u) && st.drops.peerTableEvict == 1u &&
+           st.drops.peerTableWeakDrop == 1u);
 
     st.init(selfMac, "CN", 60u);
     assert(receive(0u, -80, 1000u) && wasNew && !evicted);
-    assert(st.activePeerCount() == 1u && st.drops.peerTableEvict == 0u);
+    assert(st.activePeerCount() == 1u && st.drops.peerTableEvict == 0u &&
+           st.drops.peerTableWeakDrop == 0u);
+
+    // Weak incoming peer stronger than the weakest fresh peer evicts that weak slot.
+    st.init(selfMac, "CN", 60u);
+    for (uint8_t i = 0u; i < 16u; ++i) {
+        assert(receive(i, -80 - i, 1000u + i) && wasNew && !evicted);
+    }
+    assert(receive(16u, -75, 1016u) && wasNew && evicted && evictedMac[5] == 15u);
+    assert(find(0u) && !find(15u) && find(16u) && st.drops.peerTableEvict == 1u &&
+           st.drops.peerTableWeakDrop == 1u);
+}
+
+void test_awdl_master_change_detection() {
+    const uint8_t selfMac[6] = { 0xd6, 0xa4, 0xaf, 0xa5, 0x18, 0xf2 };
+    const uint8_t masterA[6] = { 0xfa, 0x14, 0x48, 0x05, 0xc1, 0x0a };
+    const uint8_t masterB[6] = { 0xfa, 0x14, 0x48, 0x05, 0xc1, 0x0b };
+    assert(!awdlMasterChanged(true, selfMac, true, selfMac));
+    assert(awdlMasterChanged(true, selfMac, false, masterA));
+    assert(awdlMasterChanged(false, masterA, false, masterB));
+    assert(!awdlMasterChanged(false, masterA, false, masterA));
+}
+
+void test_awdl_peer_replacement_policy() {
+    const uint64_t now = 10000u;
+    AwdlPeerEntry peers[kAwdlMaxPeers] = {};
+
+    // Lowest-index free slot is chosen without evicting any active peer.
+    peers[0].inUse = true;
+    peers[0].lastSeenMs = now;
+    peers[0].lastRssi = -50;
+    auto d = AwdlEngineState::decidePeerAdmission(peers, kAwdlMaxPeers, -80, now);
+    assert(d.action == AwdlEngineState::PeerAdmitAction::UseFree && d.slot == 1u);
+
+    // Fill all slots with fresh peers: peer 3 is oldest, peer 7 is weakest but still nearby.
+    for (uint32_t i = 0u; i < kAwdlMaxPeers; ++i) {
+        peers[i].inUse = true;
+        peers[i].mac[5] = static_cast<uint8_t>(i);
+        peers[i].lastSeenMs = now - 100u;
+        peers[i].lastRssi = -50;
+    }
+    peers[3].lastSeenMs = now - 500u;
+    peers[7].lastRssi = -65;
+    peers[15].lastRssi = -40;
+    // All fresh peers are nearby -> evict oldest fresh (peer 3), not weakest RSSI (peer 7).
+    d = AwdlEngineState::decidePeerAdmission(peers, kAwdlMaxPeers, -50, now);
+    assert(d.action == AwdlEngineState::PeerAdmitAction::EvictOldestFresh && d.slot == 3u);
+    // Weak incoming peer is rejected while all fresh peers are at least as strong.
+    d = AwdlEngineState::decidePeerAdmission(peers, kAwdlMaxPeers, -80, now);
+    assert(d.action == AwdlEngineState::PeerAdmitAction::RejectWeak);
+    // Equal RSSI to the weakest fresh peer is rejected rather than evicting it.
+    for (uint32_t i = 0u; i < kAwdlMaxPeers; ++i) peers[i].lastRssi = -80;
+    d = AwdlEngineState::decidePeerAdmission(peers, kAwdlMaxPeers, -80, now);
+    assert(d.action == AwdlEngineState::PeerAdmitAction::RejectWeak);
+    // Weak incoming peer stronger than the weakest fresh peer evicts that weak slot.
+    peers[9].lastRssi = -85;
+    d = AwdlEngineState::decidePeerAdmission(peers, kAwdlMaxPeers, -80, now);
+    assert(d.action == AwdlEngineState::PeerAdmitAction::EvictWeak && d.slot == 9u);
+    // Nearby incoming peer evicts the weakest fresh peer when that slot is distant.
+    d = AwdlEngineState::decidePeerAdmission(peers, kAwdlMaxPeers, -50, now);
+    assert(d.action == AwdlEngineState::PeerAdmitAction::EvictWeak && d.slot == 9u);
+    // Stale slot wins over fresh weak/oldest candidates, even for a weak incoming peer.
+    peers[5].lastSeenMs = now - AwdlEngineState::kAwdlFreshPeerMs;
+    d = AwdlEngineState::decidePeerAdmission(peers, kAwdlMaxPeers, -90, now);
+    assert(d.action == AwdlEngineState::PeerAdmitAction::EvictStale && d.slot == 5u);
+    peers[11].lastSeenMs = now - AwdlEngineState::kAwdlFreshPeerMs - 50u;
+    d = AwdlEngineState::decidePeerAdmission(peers, kAwdlMaxPeers, -90, now);
+    assert(d.action == AwdlEngineState::PeerAdmitAction::EvictStale && d.slot == 11u);
+    // Weakest-fresh tie-break: equal RSSI prefers the older lastSeenMs.
+    for (uint32_t i = 0u; i < kAwdlMaxPeers; ++i) {
+        peers[i].lastSeenMs = now - 100u;
+        peers[i].lastRssi = -80;
+    }
+    peers[2].lastSeenMs = now - 300u;
+    peers[12].lastSeenMs = now - 200u;
+    d = AwdlEngineState::decidePeerAdmission(peers, kAwdlMaxPeers, -79, now);
+    assert(d.action == AwdlEngineState::PeerAdmitAction::EvictWeak && d.slot == 2u);
+    // Empty/null input safely rejects.
+    assert(AwdlEngineState::decidePeerAdmission(nullptr, kAwdlMaxPeers, -50, now).action ==
+           AwdlEngineState::PeerAdmitAction::RejectWeak);
+    assert(AwdlEngineState::decidePeerAdmission(peers, 0u, -50, now).action ==
+           AwdlEngineState::PeerAdmitAction::RejectWeak);
+}
+
+void test_awdl_recovery_candidate_selection() {
+    AwdlPeerEntry peers[kAwdlMaxPeers] = {};
+    for (uint32_t i = 0u; i < kAwdlMaxPeers; ++i) {
+        peers[i].inUse = true;
+        peers[i].mac[0] = 0xfa;
+        peers[i].mac[5] = static_cast<uint8_t>(i);
+        peers[i].lastSeenMs = 1000u + i;
+        peers[i].lastRssi = -80 - static_cast<int32_t>(i);
+        peers[i].lastUnicastRxMs = 0u;
+    }
+    // Weak/idle slots 0..7 must not crowd out active peers 8..15.
+    for (uint32_t i = 8u; i < kAwdlMaxPeers; ++i) {
+        peers[i].lastUnicastRxMs = 5000u + i;
+        peers[i].lastSeenMs = 5000u + i;
+        peers[i].lastRssi = -90;
+    }
+    uint8_t out[8][6] = {};
+    uint32_t n = selectAwdlRecoveryCandidates(peers, kAwdlMaxPeers, 8u, out);
+    assert(n == 8u);
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        assert(out[k][5] == static_cast<uint8_t>(15u - k));
+    }
+
+    // Secondary key: most recent lastSeenMs when lastUnicastRxMs ties (including all zero).
+    for (uint32_t i = 0u; i < kAwdlMaxPeers; ++i) {
+        peers[i].lastUnicastRxMs = 0u;
+        peers[i].lastSeenMs = 2000u + i * 10u;
+        peers[i].lastRssi = -80;
+    }
+    n = selectAwdlRecoveryCandidates(peers, kAwdlMaxPeers, 8u, out);
+    assert(n == 8u);
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        assert(out[k][5] == static_cast<uint8_t>(15u - k));
+    }
+
+    // Tertiary key: strongest RSSI when lastUnicastRxMs and lastSeenMs tie.
+    for (uint32_t i = 0u; i < kAwdlMaxPeers; ++i) {
+        peers[i].lastUnicastRxMs = 0u;
+        peers[i].lastSeenMs = 3000u;
+        peers[i].lastRssi = -90 + static_cast<int32_t>(i);
+    }
+    n = selectAwdlRecoveryCandidates(peers, kAwdlMaxPeers, 8u, out);
+    assert(n == 8u);
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        assert(out[k][5] == static_cast<uint8_t>(15u - k));
+    }
+
+    // Inactive slots are ignored, exact ties preserve table order, and fewer than 8 returns all.
+    memset(peers, 0, sizeof(peers));
+    peers[2].inUse = true;
+    peers[2].mac[0] = 0xfa;
+    peers[2].mac[5] = 2u;
+    peers[2].lastSeenMs = 4000u;
+    peers[2].lastRssi = -60;
+    peers[9].inUse = true;
+    peers[9].mac[0] = 0xfa;
+    peers[9].mac[5] = 9u;
+    peers[9].lastSeenMs = 4000u;
+    peers[9].lastRssi = -60;
+    n = selectAwdlRecoveryCandidates(peers, kAwdlMaxPeers, 8u, out);
+    assert(n == 2u && out[0][5] == 2u && out[1][5] == 9u);
+    n = selectAwdlRecoveryCandidates(peers, kAwdlMaxPeers, 1u, out);
+    assert(n == 1u && out[0][5] == 2u);
+    assert(selectAwdlRecoveryCandidates(nullptr, kAwdlMaxPeers, 8u, out) == 0u);
+    assert(selectAwdlRecoveryCandidates(peers, kAwdlMaxPeers, 0u, out) == 0u);
+    assert(selectAwdlRecoveryCandidates(peers, kAwdlMaxPeers, 8u, nullptr) == 0u);
+}
+
+void test_awdl_pending_peer_req_policy() {
+    AwdlPendingPeerReq reqs[4] = {};
+    const uint8_t macA[6] = { 0xfa, 0x14, 0x48, 0x05, 0xc1, 0x01 };
+    const uint8_t macB[6] = { 0xfa, 0x14, 0x48, 0x05, 0xc1, 0x02 };
+    const uint8_t macC[6] = { 0xfa, 0x14, 0x48, 0x05, 0xc1, 0x03 };
+
+    auto d = decideAwdlPendingPeerReq(reqs, 4u, macA, false, true, 0u, 8u);
+    assert(d.action == AwdlPendingPeerReqAction::Drop); // HW peer already exists
+    d = decideAwdlPendingPeerReq(reqs, 4u, macA, false, false, 8u, 8u);
+    assert(d.action == AwdlPendingPeerReqAction::Drop); // passive request, HW table full
+    d = decideAwdlPendingPeerReq(reqs, 4u, macA, false, false, 7u, 8u);
+    assert(d.action == AwdlPendingPeerReqAction::Enqueue && d.slot == 0u);
+    d = decideAwdlPendingPeerReq(reqs, 4u, macA, true, false, 8u, 8u);
+    assert(d.action == AwdlPendingPeerReqAction::Enqueue && d.slot == 0u);
+
+    // Existing passive request for the same MAC is upgraded, never downgraded.
+    reqs[1].used = true;
+    memcpy(reqs[1].mac, macA, 6u);
+    reqs[1].allowEvict = false;
+    d = decideAwdlPendingPeerReq(reqs, 4u, macA, true, false, 8u, 8u);
+    assert(d.action == AwdlPendingPeerReqAction::Upgrade && d.slot == 1u);
+    reqs[1].allowEvict = true;
+    d = decideAwdlPendingPeerReq(reqs, 4u, macA, false, false, 0u, 8u);
+    assert(d.action == AwdlPendingPeerReqAction::Drop);
+
+    // Full queue: active request replaces a passive pending request; passive request drops.
+    AwdlPendingPeerReq full[2] = {};
+    full[0].used = true;
+    memcpy(full[0].mac, macB, 6u);
+    full[0].allowEvict = true;
+    full[1].used = true;
+    memcpy(full[1].mac, macC, 6u);
+    full[1].allowEvict = false;
+    d = decideAwdlPendingPeerReq(full, 2u, macA, false, false, 0u, 8u);
+    assert(d.action == AwdlPendingPeerReqAction::Drop);
+    d = decideAwdlPendingPeerReq(full, 2u, macA, true, false, 0u, 8u);
+    assert(d.action == AwdlPendingPeerReqAction::Enqueue && d.slot == 1u);
+    // Null/empty queue safety.
+    assert(decideAwdlPendingPeerReq(nullptr, 4u, macA, true, false, 0u, 8u).action ==
+           AwdlPendingPeerReqAction::Drop);
+    assert(decideAwdlPendingPeerReq(reqs, 0u, macA, true, false, 0u, 8u).action ==
+           AwdlPendingPeerReqAction::Drop);
 }
 
 void test_iouc_ring_and_core_ioctls() {
@@ -1139,6 +1336,10 @@ int main() {
     test_tsf_clock_and_wrap();
     test_election_and_lru_peer_table();
     test_dense_office_distant_peer_anti_thrash();
+    test_awdl_master_change_detection();
+    test_awdl_peer_replacement_policy();
+    test_awdl_recovery_candidate_selection();
+    test_awdl_pending_peer_req_policy();
     test_iouc_ring_and_core_ioctls();
     test_sui_preservation_and_sync_phase_and_rssi_guard();
     test_continuity_service_allowlist_and_priority();
@@ -1146,6 +1347,6 @@ int main() {
     test_per_peer_cross_cluster_sync_phase();
     test_sparse_cold_peer_wake_and_non_sticky_recovery();
     test_finding5a_slot_guard_and_rc_reset_policy();
-    std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + per-peer cross-cluster phase + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority + MCC VHT80 guard + Finding 5A slot-end guard & RC reset policy ASan+UBSan) 100%% OK!\n");
+    std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + per-peer cross-cluster phase + RSSI guard + RAW802.11<->Eth + TSF + LRU + weak-peer replacement/recovery policy + IOUC ring + Core IOCTL + Continuity priority + MCC VHT80 guard + Finding 5A slot-end guard & RC reset policy ASan+UBSan) 100%% OK!\n");
     return 0;
 }
