@@ -51,37 +51,31 @@ public:
         uint32_t outCnt = 4;
         (void)IOConnectCallScalarMethod(conn_, kCamUcGetCaps, nullptr, 0, out, &outCnt);
 
-        mach_vm_address_t addr = 0;
-        mach_vm_size_t    size = 0;
-        kr = IOConnectMapMemory64(conn_, 0, mach_task_self(), &addr, &size, kIOMapAnywhere);
-        if (kr != KERN_SUCCESS || addr == 0 || size < kCamShmMinTotalBytes) {
-            if (kr == KERN_SUCCESS && addr != 0) {
-                (void)IOConnectUnmapMemory64(conn_, 0, mach_task_self(), addr);
-            }
+        if (!useRing(0u)) {
             IOServiceClose(conn_);
             conn_ = IO_OBJECT_NULL;
             return false;
         }
-        shmBase_ = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(addr));
-        shmSize_ = static_cast<size_t>(size);
         return true;
     }
 
     void close() {
         if (conn_ != IO_OBJECT_NULL) {
-            if (shmBase_) {
-                (void)IOConnectUnmapMemory64(conn_, 0, mach_task_self(),
-                                             static_cast<mach_vm_address_t>(reinterpret_cast<uintptr_t>(shmBase_)));
-                shmBase_ = nullptr;
-                shmSize_ = 0;
+            for (uint32_t r = 0u; r < 2u; ++r) {
+                if (!rings_[r]) continue;
+                (void)IOConnectUnmapMemory64(conn_, r, mach_task_self(),
+                                             static_cast<mach_vm_address_t>(reinterpret_cast<uintptr_t>(rings_[r])));
+                rings_[r] = nullptr;
+                ringSize_[r] = 0u;
             }
+            ring_ = 0u;
             IOServiceClose(conn_);
             conn_ = IO_OBJECT_NULL;
         }
     }
 
-    bool isOpen() const { return conn_ != IO_OBJECT_NULL && shmBase_ != nullptr; }
-    bool supportsFullRes() const { return isOpen() && shmSize_ >= kCamShmTotalBytes; }
+    bool isOpen() const { return conn_ != IO_OBJECT_NULL && rings_[0] != nullptr; }
+    bool supportsFullRes() const { return isOpen() && ringSize_[0] >= kCamShmTotalBytes; }
 
     bool getCaps(uint64_t out[4]) {
         if (!open()) return false;
@@ -89,13 +83,18 @@ public:
         return IOConnectCallScalarMethod(conn_, kCamUcGetCaps, nullptr, 0, out, &outCnt) == KERN_SUCCESS;
     }
 
-    bool startStream(CamId cam, CamStreamInfo *info, uint32_t mode = kCamModeBinned) {
+    // `beside`: the other camera, which another connection uses, goes on. Only for a driver that says kCamCapBoth.
+    bool startStream(CamId cam, CamStreamInfo *info, uint32_t mode = kCamModeBinned, bool beside = false) {
         if (!open()) return false;
-        const uint64_t in[2] = { static_cast<uint64_t>(cam), static_cast<uint64_t>(mode) };
+        const uint64_t in[2] = { static_cast<uint64_t>(cam), static_cast<uint64_t>(mode | (beside ? kCamStartBeside : 0u)) };
         uint64_t out[4] = {};
         uint32_t outCnt = 4;
         const kern_return_t kr = IOConnectCallScalarMethod(conn_, kCamUcStart, in, 2, out, &outCnt);
         if (kr != KERN_SUCCESS) return false;
+        if (!useRing(static_cast<uint32_t>(out[3] >> 32))) {
+            stopStream(cam);
+            return false;
+        }
         if (info) {
             info->width     = static_cast<uint32_t>(out[0]);
             info->height    = static_cast<uint32_t>(out[1]);
@@ -135,40 +134,61 @@ public:
         return IOConnectCallScalarMethod(conn_, kCamUcGetStats, nullptr, 0, out, &outCnt) == KERN_SUCCESS;
     }
 
+    // Of the ring the last start was given.
     const Opd2515CamShmHeader *header() const {
-        return shmBase_ ? reinterpret_cast<const Opd2515CamShmHeader *>(shmBase_) : nullptr;
+        return reinterpret_cast<const Opd2515CamShmHeader *>(rings_[ring_]);
     }
 
     // The lens shading in a camera module, opd2515_cam_otp::kBlockBytes. Null until that camera was started once, when its EEPROM did not
-    // give a right table, and in kernels that do not read it.
+    // give a right table, and in kernels that do not read it. Always in the first ring.
     const uint8_t *lensShading(CamId cam) const {
         namespace otp = opd2515_cam_otp;
-        if (!shmBase_ || cam >= kCamCount) return nullptr;
-        const otp::ShareBlock *b = reinterpret_cast<const otp::ShareBlock *>(shmBase_ + otp::kShareOffset + static_cast<size_t>(cam) * otp::kShareStride);
+        if (!rings_[0] || cam >= kCamCount) return nullptr;
+        const otp::ShareBlock *b = reinterpret_cast<const otp::ShareBlock *>(rings_[0] + otp::kShareOffset + static_cast<size_t>(cam) * otp::kShareStride);
         return __atomic_load_n(&b->magic, __ATOMIC_ACQUIRE) == otp::kShareMagic ? b->block : nullptr;
     }
 
     const uint8_t *slotData(uint32_t slotIdx, uint32_t expectedSlotBytes = 0u) const {
-        if (!shmBase_ || slotIdx >= kCamRingSlots) return nullptr;
+        if (!rings_[ring_] || slotIdx >= kCamRingSlots) return nullptr;
         const Opd2515CamShmHeader *h = header();
         uint32_t hdrSlotBytes = 0u;
         if (h && __atomic_load_n(&h->magic, __ATOMIC_ACQUIRE) == kCamShmMagic) {
             hdrSlotBytes = __atomic_load_n(&h->slotBytes, __ATOMIC_ACQUIRE);
         }
-        const uint32_t resolved = resolveClientSlotBytes(hdrSlotBytes, shmSize_);
+        const uint32_t resolved = resolveClientSlotBytes(hdrSlotBytes, ringSize_[ring_]);
         if (expectedSlotBytes != 0u && resolved != expectedSlotBytes) {
             return nullptr;
         }
         const size_t slotBytes = static_cast<size_t>(resolved);
         const size_t off = kCamShmHeaderBytes + static_cast<size_t>(slotIdx) * slotBytes;
-        if (off + slotBytes > shmSize_) return nullptr;
-        return shmBase_ + off;
+        if (off + slotBytes > ringSize_[ring_]) return nullptr;
+        return rings_[ring_] + off;
     }
 
 private:
-    io_connect_t   conn_    = IO_OBJECT_NULL;
-    const uint8_t *shmBase_ = nullptr;
-    size_t         shmSize_ = 0;
+    // Mapped when it is first needed, and until close().
+    bool useRing(uint32_t ring) {
+        if (ring >= 2u) return false;
+        if (!rings_[ring]) {
+            mach_vm_address_t addr = 0;
+            mach_vm_size_t    size = 0;
+            const kern_return_t kr = IOConnectMapMemory64(conn_, ring, mach_task_self(), &addr, &size, kIOMapAnywhere);
+            if (kr != KERN_SUCCESS || addr == 0) return false;
+            if (size < kCamShmMinTotalBytes) {
+                (void)IOConnectUnmapMemory64(conn_, ring, mach_task_self(), addr);
+                return false;
+            }
+            ringSize_[ring] = size;
+            rings_[ring] = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(addr));
+        }
+        ring_ = ring;
+        return true;
+    }
+
+    io_connect_t   conn_        = IO_OBJECT_NULL;
+    const uint8_t *rings_[2]    = {};
+    uint64_t       ringSize_[2] = {};
+    uint32_t       ring_        = 0u;
 };
 
 } // namespace opd2515_cam_client

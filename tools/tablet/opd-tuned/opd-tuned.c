@@ -64,6 +64,7 @@ static const OpdKnob knobs[] = {
     { "thermal.macos",   0, 1, 0,    "s6 tune thermal.macos %ld" },  // macOS and its programs learn how hot the tablet is (default OFF per Hot-Toggle First)
     { "torch.dark",      0, 1, 0,    "s6 tune torch.dark %ld" },     // 1 = the torch stays on when the screen goes dark (default OFF per Hot-Toggle First)
     { "camera.picture",  0, 103, 39, "s6 tune camera.picture %ld" }, // sum: 1 less noise, 2 no false colour, 4 sharper, 32 no single bright pixels, 64 even corners
+    { "camera.both",     0, 1, 1,    "s6 tune camera.both %ld" },    // front and rear camera at the same time
 };
 enum { kKnobs = sizeof(knobs) / sizeof(knobs[0]) };
 static OpdKept kept[kKnobs];

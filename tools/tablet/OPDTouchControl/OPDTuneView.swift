@@ -576,6 +576,11 @@ struct OPDTuneSettingsView: View {
                     en: "For 1280×720 and 1920×1080. The processor does it, which takes a little more power while the camera is on. Applies at once, also in an app that is showing the camera.",
                     zh: "对 1280×720 和 1920×1080 有效。由处理器计算，用相机时会多耗一点电。马上生效，正在用相机的应用也一样。"
                 ))
+                Toggle(OPDL10n.s(en: "Front and rear camera at the same time", zh: "前后摄像头可同时使用"), isOn: Binding(get: { tune[.cameraBoth] == 1 }, set: { tune.set(.cameraBoth, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "When off, opening one camera stops the other. Both together use more power and make more heat. Applies the next time the camera service starts, after a new login at the latest.",
+                    zh: "关闭时，打开一个摄像头会让另一个停下。两个一起用更耗电、更热。相机服务下次启动时生效，最晚重新登录后生效。"
+                ))
             }
             .disabled(!tune.serviceInstalled)
 

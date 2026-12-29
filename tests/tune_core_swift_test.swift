@@ -126,7 +126,7 @@ struct TuneCoreSwiftTest {
         check(OPDTunePolicy.parseSettings("battery.empty 2\n").isEmpty, "battery.empty is 0 or 1")
         let interiorSpaces = OPDTunePolicy.parseSettings("cpu.temp  90\n")
         check(interiorSpaces[.cpuTemp] == 90, "accepts interior spaces after separator (matches strtol)")
-        let stockOmitted = OPDTunePolicy.parseSettings("memory.auto 1\ncpu.ahead 1\ncpu.dark 1\nsensors.macos 1\nthermal.macos 0\ntouch.wake 1\ntorch.dark 0\ncamera.picture 39\n")
+        let stockOmitted = OPDTunePolicy.parseSettings("memory.auto 1\ncpu.ahead 1\ncpu.dark 1\nsensors.macos 1\nthermal.macos 0\ntouch.wake 1\ntorch.dark 0\ncamera.picture 39\ncamera.both 1\n")
         check(stockOmitted.isEmpty, "stock defaults omitted on parse")
         let touchWakeOff = OPDTunePolicy.parseSettings("touch.wake 0\n")
         check(touchWakeOff[.touchWake] == 0, "touch.wake=0 preserved as non-stock override")
@@ -135,6 +135,8 @@ struct TuneCoreSwiftTest {
         let cameraPicture = OPDTunePolicy.parseSettings("camera.picture 0\n")
         check(cameraPicture[.cameraPicture] == 0, "camera.picture=0 preserved as non-stock override")
         check(OPDTunePolicy.parseSettings("camera.picture 104\n").isEmpty, "camera.picture beyond its range rejected")
+        let cameraBoth = OPDTunePolicy.parseSettings("camera.both 0\n")
+        check(cameraBoth[.cameraBoth] == 0, "camera.both=0 preserved as non-stock override")
 
         // Byte-level parity edge cases: CRLF, combining mark after space, C isspace (\v/\f/\r), NUL truncation
         let crlfPrev = OPDTunePolicy.parseSettings("gpu.max 900\r\ncpu.wall 105\ncpu.temp 101\n")
