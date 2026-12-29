@@ -55,12 +55,17 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDSettingsViews.swift" \
   "$SCRIPT_DIR/OPDTuneCore.swift" \
   "$SCRIPT_DIR/OPDTuneView.swift" \
+  "$SCRIPT_DIR/OPDHotspotView.swift" \
   "$SCRIPT_DIR/OPDAudioSettingsCore.swift" \
   "$SCRIPT_DIR/OPDAudioSettingsView.swift" \
   "$SCRIPT_DIR/OPDLogSanitizer.swift" \
   "$SCRIPT_DIR/OPDDiagCore.swift" \
   "$SCRIPT_DIR/OPDLogRecorder.swift" \
   "$SCRIPT_DIR/OPDLockScreenPolicyCore.swift" \
+  "$SCRIPT_DIR/OPDFaceEnrollCore.swift" \
+  "$SCRIPT_DIR/OPDFaceEnrollView.swift" \
+  "$SCRIPT_DIR/OPDCurtainCore.swift" \
+  "$SCRIPT_DIR/OPDCurtainLockController.swift" \
   "$SCRIPT_DIR/OPDUnlockSettingsView.swift" \
   "$REPO_ROOT/tools/tablet/OPDUpdater/OPDUpdaterCore.swift" \
   "$SCRIPT_DIR/OPDUpdateStateCore.swift" \
@@ -87,7 +92,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$OUT_DIR/OPDTelemetryBridge.o" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \
   -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon \
-  -framework ApplicationServices -framework AVFoundation -framework CoreAudio -framework CryptoKit -framework UniformTypeIdentifiers \
+  -framework ApplicationServices -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework CoreVideo -framework CryptoKit -framework UniformTypeIdentifiers \
   -Xlinker -lc++ \
   -o "$APP/Contents/MacOS/OPDTouchControl"
 
@@ -122,6 +127,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>26.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>OPPO Pad 控制中心需要使用前置摄像头进行本地面容解锁录入（仅提取并加密保存面部特征向量，绝不保存或上传照片）。</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
@@ -264,7 +271,7 @@ cp "$UPDATER_STAGE/org.unixnu.opd-updaterd.plist" "$APP/Contents/Library/LaunchD
 echo "==> [4.6/5] Building & bundling opd-tuned daemon + LaunchDaemon plist + install.sh..."
 clang -arch "$ARCH" -mmacosx-version-min=26.0 -isysroot "$SDK" -O2 -Wall -Wextra \
   "$REPO_ROOT/tools/tablet/opd-tuned/opd-tuned.c" \
-  -framework CoreFoundation -framework IOKit \
+  -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework IOKit \
   -o "$APP/Contents/Helpers/opd-tuned"
 mkdir -p "$APP/Contents/Resources/opd-tuned"
 cp "$REPO_ROOT/tools/tablet/opd-tuned/org.unixnu.opd-tuned.plist" "$APP/Contents/Resources/opd-tuned/org.unixnu.opd-tuned.plist"

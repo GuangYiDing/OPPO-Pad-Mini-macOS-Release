@@ -2323,6 +2323,7 @@ if not (ionet_include / 'network').exists():
 
 eth_src = KITS / 'Opd2515Ethernet.cpp'
 usbnet_src = KITS / 'Opd2515UsbNet.cpp'
+apnet_src = KITS / 'Opd2515WifiApNet.cpp'
 eth_flags = (
     '-I', str(ETH_OUT / 'include'),
     '-I', str(KITS),
@@ -2333,18 +2334,21 @@ eth_flags = (
 run_parallel([
     (compile_cpp, eth_src, ETH_OUT / 'Opd2515Ethernet.o', eth_flags, True),
     (compile_cpp, usbnet_src, ETH_OUT / 'Opd2515UsbNet.o', eth_flags + ('-mgeneral-regs-only',), True),
+    (compile_cpp, apnet_src, ETH_OUT / 'Opd2515WifiApNet.o', eth_flags + ('-mgeneral-regs-only',), True),
 ])
 eth_raw = (ETH_OUT / 'Opd2515Ethernet.o').read_bytes()
 eth_found = object_symbols(eth_raw)
 usbnet_raw = (ETH_OUT / 'Opd2515UsbNet.o').read_bytes()
 usbnet_found = object_symbols(usbnet_raw)
+apnet_raw = (ETH_OUT / 'Opd2515WifiApNet.o').read_bytes()
+apnet_found = object_symbols(apnet_raw)
 eth_pure = int(eth_abi['pure_target'], 16)
 eth_bindings = {n: int(v, 16) + slide for n, v in eth_abi['bindings'].items()}
 eth_family = tuple(f'{len(c)}{c}' for c in (
     'IONetworkController', 'IOEthernetController', 'IONetworkMedium',
     'IONetworkInterface', 'IOEthernetInterface', 'IOOutputQueue'))
 eth_used = ({n for n, _, k in eth_found if k == 1 and any(c in n for c in eth_family)} |
-            {n for n, _, k in usbnet_found if k == 1 and any(c in n for c in eth_family)})
+            {n for n, _, k in usbnet_found + apnet_found if k == 1 and any(c in n for c in eth_family)})
 
 def eth_family_vtable(raw_obj, found_syms, cls, base, vt_slots):
     vt = f'__ZTV{len(cls)}{cls}'
@@ -2377,6 +2381,7 @@ eth_if_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['interface_slots']]
 eth_vt = eth_family_vtable(eth_raw, eth_found, 'Opd2515Ethernet', 'IOEthernetController', eth_slots)
 eth_if_vt = eth_family_vtable(eth_raw, eth_found, 'Opd2515WifiInterface', 'IOEthernetInterface', eth_if_slots)
 usbnet_vt = eth_family_vtable(usbnet_raw, usbnet_found, 'Opd2515UsbNet', 'IOEthernetController', eth_slots)
+apnet_vt = eth_family_vtable(apnet_raw, apnet_found, 'Opd2515WifiApNet', 'IOEthernetController', eth_slots)
 require(not (eth_used - set(eth_bindings)), f'Ethernet imports bound: {sorted(eth_used - set(eth_bindings))}')
 eth_text, eth_addresses = '.text\n.p2align 2\n', ''
 for name in sorted(eth_used):
@@ -2392,13 +2397,16 @@ for stem in ('eth-bindings', 'eth-addresses'):
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ETH_OUT / f'{stem}.S', '-o', ETH_OUT / f'{stem}.o'])
 eth_late = ETH_OUT / 'Opd2515Ethernet.late.o'
 usbnet_late = ETH_OUT / 'Opd2515UsbNet.late.o'
+apnet_late = ETH_OUT / 'Opd2515WifiApNet.late.o'
 run_parallel([
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515Ethernet.cpp', ETH_OUT / 'Opd2515Ethernet.o', eth_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515UsbNet.cpp', ETH_OUT / 'Opd2515UsbNet.o', usbnet_late]),
+    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+           '--globalize-symbol=__GLOBAL__sub_I_Opd2515WifiApNet.cpp', ETH_OUT / 'Opd2515WifiApNet.o', apnet_late]),
 ])
-print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} + {usbnet_vt} ({len(eth_slots)}) + {eth_if_vt} ({len(eth_if_slots)}) diversities matched')
+print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} + {usbnet_vt} + {apnet_vt} ({len(eth_slots)}) + {eth_if_vt} ({len(eth_if_slots)}) diversities matched')
 
 # 4c. Stage 4.1..4.4 Adreno 829 (gen80900) GPU/GMU Bring-up & AGXAccelerator + SHA-Pinned Firmware Object
 gpu_probe_src = KITS / 'Opd2515GpuProbe.cpp'
@@ -2423,6 +2431,7 @@ armcpu_cpp = ROOT / 'drivers/ArmCpu/ArmCpu.cpp'
 sleep_flags = ('-DOPD_ARMCPU_SLEEP_POLL=1',) if armcpu_cpp.is_file() and 'armcpu_sleep_register_poll' in armcpu_cpp.read_text() else ()
 pcie_idle_src = KITS / 'Opd2515PcieIdle.cpp'
 disp_cold_src = KITS / 'Opd2515DispCold.cpp'
+aod_src = KITS / 'Opd2515Aod.cpp'
 ufs_park_src = KITS / 'Opd2515UfsPark.cpp'
 pmic_irq_src = KITS / 'Opd2515PmicIrq.cpp'
 flash_src = KITS / 'Opd2515Flash.cpp'
@@ -2458,6 +2467,7 @@ board_tasks = [
     (compile_cpp, sleep_src, BOARD_OUT / 'Opd2515Sleep.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only') + sleep_flags, True),
     (compile_cpp, pcie_idle_src, BOARD_OUT / 'Opd2515PcieIdle.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, disp_cold_src, BOARD_OUT / 'Opd2515DispCold.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, aod_src, BOARD_OUT / 'Opd2515Aod.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, ufs_park_src, BOARD_OUT / 'Opd2515UfsPark.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, pmic_irq_src, BOARD_OUT / 'Opd2515PmicIrq.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -2945,7 +2955,11 @@ if gpu_fw_pins.is_file():
             gpu_fw_pinned[fname] = {'bytes': len(blob), 'sha256': got_sha}
             total_fw_bytes += len(blob)
             fw_c_lines.append(f'/* {fname}: {len(blob)} bytes */')
-            fw_c_lines.append('__attribute__((section("__DATA_CONST,__const"), used, visibility("hidden")))')
+            # ColorOS 17 gen80900_gmu.bin + gen80900_sqe.fw are +5,041 B larger than ColorOS 16,
+            # pushing native __DATA_CONST past 0x1c8000 during XnuPrelink; place the read-only
+            # 12 KiB ZAP shader blob in __TEXT,__const to preserve __DATA_CONST headroom.
+            fw_sec = '__TEXT,__const' if fname == 'gen80900_zap.mbn' else '__DATA_CONST,__const'
+            fw_c_lines.append(f'__attribute__((section("{fw_sec}"), used, visibility("hidden")))')
             fw_c_lines.append(f'const uint8_t {sym}_image[] = {{')
             for off in range(0, len(blob), 16):
                 fw_c_lines.append('    ' + ', '.join(f'0x{b:02x}' for b in blob[off:off + 16]) + ',')
@@ -3264,6 +3278,7 @@ objects = [
     AES_OUT / 'SoftwareAesProbe.o',
     eth_late,
     usbnet_late,
+    apnet_late,
     ETH_OUT / 'eth-bindings.o',
     ETH_OUT / 'eth-addresses.o',
     BOARD_OUT / 'Opd2515GpuProbe.o',
@@ -3283,6 +3298,7 @@ objects = [
     BOARD_OUT / 'Opd2515Sleep.o',
     BOARD_OUT / 'Opd2515PcieIdle.o',
     BOARD_OUT / 'Opd2515DispCold.o',
+    BOARD_OUT / 'Opd2515Aod.o',
     BOARD_OUT / 'Opd2515UfsPark.o',
     BOARD_OUT / 'Opd2515PmicIrq.o',
     BOARD_OUT / 'Opd2515Flash.o',
@@ -3392,6 +3408,7 @@ sources = [
     aes_probe,
     eth_src,
     usbnet_src,
+    apnet_src,
     gpu_probe_src,
     agx_accel_src,
     crash_dump_src,
@@ -3422,6 +3439,8 @@ sources = [
     KITS / 'Opd2515WifiDiagProto.h',
     KITS / 'Opd2515WifiScan.h',
     KITS / 'Opd2515Wpa2.h',
+    KITS / 'Opd2515WifiAp.h',
+    KITS / 'Opd2515HotspotProto.h',
     KITS / 'Opd2515AwdlProto.h',
     KITS / 'Opd2515WifiAwdlBridge.h',
     KITS / 'Opd2515WifiAwdlCore.h',

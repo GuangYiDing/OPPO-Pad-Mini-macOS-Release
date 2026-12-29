@@ -12,6 +12,10 @@
 
 namespace opd2515_wmi {
 
+// What the log shows of a line typed at the console. Every program can read the log, and people send it with their reports:
+// `join <network> <passphrase>` stays out of it.
+inline const char *loggedConsoleLine(const char *line) { return strncmp(line, "join ", 5u) == 0 ? "join <not logged>" : line; }
+
 inline uint16_t rdLe16(const uint8_t *p) {
     return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
 }
@@ -226,6 +230,7 @@ constexpr uint16_t kTlvPeerMultiReoEntry      = 0x04c6u;
 // ---- WMI VDEV/PEER parameter IDs & key constants ----
 constexpr uint32_t kVdevParamRtsThres         = 0x01u;
 constexpr uint32_t kVdevParamFragThres        = 0x02u;
+constexpr uint32_t kVdevParamListenInterval   = 0x04u; // power save: one beacon in this many
 constexpr uint32_t kVdevParamEnableRtsCts     = 0x2cu;
 constexpr uint32_t kVdevParamDropUnencry      = 0x2fu;
 constexpr uint32_t kVdevParamNss              = 0x22u;
@@ -1234,6 +1239,44 @@ inline RegChanListCcSummary parseRegChanListCcEvent(const uint8_t *tlvs, uint32_
     return s;
 }
 
+// The rules of that event for 2.4 and 5 GHz: where this country lets a device send, how wide, and with which conditions. Each entry has its own
+// header (wmi_regulatory_rule_struct of wmi_unified.h; 0x3a003 has four bytes more): +0x04 first MHz, +0x06 last MHz, +0x08 widest channel,
+// +0x0c conditions. 2.4 GHz comes first, then 5 GHz, then 6 GHz, which is left out. The conditions are the REGULATORY_CHAN_* bits of the stock
+// driver, which reads them the same way: 0x1 disabled, 0x2 only answer, 0x8 radar, 0x200 indoors. (WMI_REGULATORY_FLAGS of wmi_unified.h has
+// other numbers; the tablet's firmware sends 0x8 for the radar channels.)
+struct RegRules {
+    static constexpr uint32_t kMost = 16u;
+    struct Rule { uint16_t firstMhz, lastMhz, widestMhz, conditions; };
+    Rule    rule[kMost];
+    uint8_t count;       // 0: not known
+
+    // May a device send here before it has heard an access point? Only where no condition is named. `mhz`: the middle of the channel.
+    bool mayBegin(uint32_t mhz, uint32_t widthMhz) const {
+        for (uint32_t i = 0u; i < count; ++i) {
+            const Rule &r = rule[i];
+            if (r.conditions == 0u && r.widestMhz >= widthMhz && r.firstMhz + widthMhz / 2u <= mhz && mhz + widthMhz / 2u <= r.lastMhz) return true;
+        }
+        return false;
+    }
+};
+
+inline RegRules parseRegRules(const uint8_t *tlvs, uint32_t tlvLen, const RegChanListCcSummary &s) {
+    RegRules r = {};
+    if (!s.valid || s.statusCode != 0u) return r;
+    uint32_t at = 4u + (((rdLe32(tlvs) & 0xffffu) + 3u) & ~3u);
+    if (at > tlvLen || tlvLen - at < 4u || (rdLe32(tlvs + at) >> 16) != kTlvArrayStruc) return r;
+    const uint32_t len = rdLe32(tlvs + at) & 0xffffu;
+    at += 4u;
+    const uint32_t end = len < tlvLen - at ? at + len : tlvLen;
+    for (uint64_t left = static_cast<uint64_t>(s.num2gRules) + s.num5gRules; left != 0u && r.count < RegRules::kMost; --left) {
+        const uint32_t size = end - at >= 16u ? rdLe32(tlvs + at) & 0xffffu : 0u;
+        if (size < 12u || size > end - at - 4u) { r.count = 0u; break; }   // cut off: then none of it counts
+        r.rule[r.count++] = { rdLe16(tlvs + at + 4u), rdLe16(tlvs + at + 6u), rdLe16(tlvs + at + 8u), rdLe16(tlvs + at + 12u) };
+        at += 4u + size;
+    }
+    return r;
+}
+
 // WMI_DIAG_DATA_CONTAINER_EVENTID (0x1d011, fw_diag_data_event_handler @ 0x45ddc4)
 // Payload: TLV 0x0011xxxx (ARRAY_BYTE), containing packed entries:
 //   hdr[0]: type = w0 & 0xff, payloadLen = w0 >> 16
@@ -1302,6 +1345,25 @@ inline uint32_t buildWmiStaPsModeCmd(uint8_t out[12], uint32_t vdevId, uint32_t 
     wrLe32(out + 0x04u, vdevId);
     wrLe32(out + 0x08u, mode); // 1=enable, 0=disable
     return 12u;
+}
+
+// Power save on the connection. The radio sleeps and looks at one beacon in <listen interval>, so that is how long a packet from outside waits at
+// the router. The join tells the firmware and the router 10 (buildWmiPeerAssocCmd, the association request); ColorOS says 1 to the firmware once power
+// save is on (CFG_LISTEN_INTERVAL).
+constexpr uint32_t kListenEvery = 1u, kListenMost = 10u;
+
+// Power save goes on, in the order of the stock driver (wma_power.c: wma_set_force_sleep). ps(id, value) and vdev(id, value) send one parameter
+// each, mode() switches it on; false = not sent. Without a listen interval it goes on all the same, with the number of the join.
+template <typename Ps, typename Mode, typename Vdev>
+bool tellStaPowersave(uint32_t listen, Ps ps, Mode mode, Vdev vdev) {
+    constexpr struct { uint32_t id, val; } kPsParams[] = {
+        { 4u, 0u }, { 6u, 0u }, { 3u, 0xc8u }, { 0xdu, 1u },
+        { 0xcu, 0u }, { 0u, 0u }, { 1u, 1u }, { 2u, 0u },
+    };
+    for (const auto &p : kPsParams) if (!ps(p.id, p.val)) return false;
+    if (!mode()) return false;
+    (void)vdev(kVdevParamListenInterval, listen);
+    return true;
 }
 
 // ---- WMI_STA_KEEPALIVE_CMD (0x1c005, 40 B, send_set_sta_keep_alive_cmd_tlv @ 0x5dc8f4) ----

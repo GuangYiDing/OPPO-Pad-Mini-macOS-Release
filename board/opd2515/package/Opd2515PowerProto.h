@@ -944,7 +944,17 @@ struct DiskFloor {
         return ((mhz != 0u ? mhz : kDiskFloorMhz) + (run < 4u ? 0u : run < 12u ? 500u : 1000u)) * 1000u;
     }
 };
-// For how many ms from now no core goes into the deep idle state; khz: what DiskFloor said. Longer than two looks of the governor (12 ms).
+// Video decoded or coded as fast as it goes (WorkPace in qcom_iris/kernel/VtWire.h says when): for every picture several programs and the driver wait
+// for each other, so that every core looks idle and gets a low clock.
+constexpr uint32_t kVideoFloorMhz = 2016u, kVideoFloorOff = 1u;
+// mhz: `s6 tune cpu.video`, 0 = the default, kVideoFloorOff = none. The lowest clock in kHz, 0 = any.
+inline uint32_t videoFloorKhz(bool fast, uint32_t mhz) {
+    const uint32_t least = mhz == 0u ? kVideoFloorMhz : mhz;
+    if (!fast || least <= kVideoFloorOff) return 0u;
+    return (least < 600u ? 600u : least) * 1000u;
+}
+
+// For how many ms from now no core goes into the deep idle state; khz: what DiskFloor or videoFloorKhz said. Longer than two looks of the governor (12 ms).
 inline uint32_t diskAwakeMs(uint32_t khz, bool dark, uint8_t pressure, bool lowest) { return khz != 0u && !dark && pressure < 2u && !lowest ? 30u : 0u; }
 
 // The stock kernel's cpufreq_bouncing with this tablet's parameters: a clock at or above the limit for 50 ms brings the ceiling down one step
@@ -1410,6 +1420,15 @@ inline bool gpuDcvsSyncProfileGen(GpuDcvsState &st, uint32_t &lastGen, uint32_t 
 // The thermal cap below is looked at in every sixth round. The rounds may only be further apart than 16 ms while the GPU is cooler
 // than the point where that cap lets go again, and only with a reading.
 inline bool gpuMayPause(int32_t gpuDeciC, int32_t gpuCoolDeciC) { return gpuDeciC > kTsensInvalidDeciC && gpuDeciC < gpuCoolDeciC; }
+
+// The vote for the least bandwidth of a GPU without work. Two rounds of the same thread decide about it, one after the other: the clock's
+// (gpuDcvsTick) and the supply's (gpuIfpcTick). Whoever gave it, the first one only takes it back for work, a touch or another clock;
+// otherwise the second one gives it again at once, two votes in every round for as long as the GPU has nothing to do.
+constexpr uint64_t kGpuRestMs = 80ULL;
+inline bool gpuLeastBwStays(bool wanted, bool given, bool sameClock, uint64_t idleMs, bool fenceMoved, bool uiActive) {
+    return (wanted || given) && sameClock && idleMs >= kGpuRestMs && !fenceMoved && !uiActive;
+}
+inline bool gpuLeastBwGoesIn(bool given, uint64_t idleNs) { return !given && idleNs >= kGpuRestMs * 1000000ULL; }
 
 inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint64_t busyNs, uint64_t spanNs, bool fenceMoved,
@@ -2899,5 +2918,14 @@ struct BatteryTimeEstimator {
         return { m, m, kBatteryTimeUnknown, warn };
     }
 };
+
+// The waits of the policy that starts by itself (opd-stage7): the governor with the CPU and case limits first, the rest when the desktop has
+// settled. Without the governor the cores stay at the clock the firmware left them at, through the whole start of the system. `asked`: the
+// boot argument opd-gov-early in ms; 0, or longer than the rest waits, = together with the rest.
+struct PolicyStart { uint32_t governorMs, thenMs; };
+constexpr uint32_t kPolicyRestMs = 75000u, kPolicyGovernorMs = 6000u;
+static constexpr PolicyStart policyStart(uint32_t asked) {
+    return asked == 0u || asked > kPolicyRestMs ? PolicyStart{ kPolicyRestMs, 0u } : PolicyStart{ asked, kPolicyRestMs - asked };
+}
 
 } // namespace opd2515_power

@@ -12,11 +12,15 @@ enum OPDTuneKey: String, CaseIterable {
     case cpuMaxMiddle = "cpu.max0", cpuMaxPrime = "cpu.max1", cpuMin = "cpu.min", cpuHold = "cpu.hold", cpuHoldMs = "cpu.holdms"
     case cpuWall = "cpu.wall", cpuTemp = "cpu.temp", cpuOff = "cpu.off", cpuAhead = "cpu.ahead", caseMore = "case.more", cpuRamp = "cpu.ramp", cpuBackground = "cpu.bg", cpuBusyMiddle = "cpu.busymid", cpuDark = "cpu.dark"
     case gpuMax = "gpu.max", gpuMin = "gpu.min", gpuTemp = "gpu.temp", gpuMemory = "gpu.mem", memoryAuto = "memory.auto", memoryHigh = "memory.high"
-    case sensorsSystem = "sensors.macos", touchWake = "touch.wake"
+    case sensorsSystem = "sensors.macos", touchWake = "touch.wake", dispPromotion = "disp.promotion"
+    /// The clock on the dark screen. The last two say how the user reads the time; the page keeps them in step with the system.
+    case screenAod = "screen.aod", screenAodStyle = "screen.aodstyle", screenAodFrom = "screen.aodfrom", screenAodTo = "screen.aodto", screenAodSleep = "screen.aodsleep"
+    case clock12 = "clock.h12", clockChinese = "clock.zh"
 
     var stock: Int {
         switch self {
         case .memoryAuto, .cpuAhead, .cpuDark, .sensorsSystem, .touchWake: return 1
+        case .dispPromotion: return 4 // 4 = restore kernel boot default (respects opd-dispidle=0/1)
         default: return 0
         }
     }
@@ -31,12 +35,15 @@ enum OPDTuneKey: String, CaseIterable {
         case .cpuTemp: return 0...101
         case .cpuOff: return 0...125
         case .caseMore: return 0...5
-        case .cpuAhead, .cpuBusyMiddle, .cpuDark, .memoryAuto, .memoryHigh, .sensorsSystem, .touchWake: return 0...1
+        case .cpuAhead, .cpuBusyMiddle, .cpuDark, .memoryAuto, .memoryHigh, .sensorsSystem, .clock12, .clockChinese, .screenAodSleep: return 0...1
+        case .dispPromotion: return 0...4
         case .cpuRamp: return 0...160
         case .cpuBackground: return 0...3322
         case .gpuMax, .gpuMin: return 0...1225
         case .gpuTemp: return 0...98
-        case .gpuMemory: return 0...2
+        case .gpuMemory, .touchWake, .screenAodStyle: return 0...2
+        case .screenAod: return 0...3
+        case .screenAodFrom, .screenAodTo: return 0...1439
         }
     }
 }
@@ -207,5 +214,24 @@ enum OPDTunePolicy {
         OPDTuneKey.allCases.compactMap { key in
             values[key].map { "\(key.rawValue) \($0)\n" }
         }.joined()
+    }
+
+    /// Formats `kern.opd2515.disp_promotion_status` key=value telemetry into a concise UI status string.
+    static func formatProMotionStatus(_ raw: String, zh: Bool) -> String {
+        var kv: [String: String] = [:]
+        for part in raw.split(separator: " ") {
+            let pair = part.split(separator: "=", maxSplits: 1)
+            if pair.count == 2 { kv[String(pair[0])] = String(pair[1]) }
+        }
+        guard let userHz = kv["user_hz"], let panelHz = kv["panel_hz"] else { return "" }
+        let refresh = kv["idle_refresh"] ?? "0"
+        let pace = kv["idle_pace"] ?? "0"
+        let slow = kv["slow"] == "1" ? "●" : "○"
+        let cntLow = kv["cnt_low"] ?? "0"
+        let paceText = (pace == "0") ? (zh ? "原生" : "native") : "\(pace) fps"
+        if zh {
+            return "系统上限 \(userHz) Hz · 面板当前 \(panelHz) Hz · 静止传输 \(refresh) Hz(\(slow)) · 空闲步调 \(paceText) · 已降频 \(cntLow) 次"
+        }
+        return "Ceiling \(userHz) Hz · Panel \(panelHz) Hz · Still \(refresh) Hz(\(slow)) · Idle pace \(paceText) · Drops \(cntLow)"
     }
 }

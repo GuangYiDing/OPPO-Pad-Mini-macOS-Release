@@ -114,7 +114,8 @@ final class TouchControlStore: ObservableObject {
     @Published var autoRotateEnable: Bool = true
     @Published var rotationLocked: Bool = false
     @Published var dynamicVolumeKeys: Bool = true
-    @Published var rotationAnimation: Bool = true
+    @Published var rotationAnimation: Bool = false
+    @Published var rotationHUD: Bool = false
     @Published var autoResizeWindowOnRotation: Bool = {
         let ud = UserDefaults.standard
         if ud.object(forKey: "AutoResizeWindowOnRotation") != nil {
@@ -230,6 +231,7 @@ final class TouchControlStore: ObservableObject {
         rotationLocked = bridge.rotationLocked
         dynamicVolumeKeys = bridge.dynamicVolumeKeys
         rotationAnimation = bridge.rotationAnimation
+        rotationHUD = bridge.rotationHUD
         onStatusBarUpdate?(mode)
         onBridgeStateSynced?()
     }
@@ -732,6 +734,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         OPDUnlockDaemonClient.primeCacheAsync()
+        OPDCurtainLockController.shared.attachTouchBridge(store.bridge)
         installStandardEditMenuIfNeeded()
         // Only the interactive Aqua session owns overlays. Reuse the keyboard's
         // secure-input/session watcher instead of scheduling another poll.
@@ -739,9 +742,16 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         store.selectionBar.keyboard = kbd
         enhancements.register(store.selectionBar)
         focus.onInputProtectionChecked = { [weak enhancements] protected in
+            if OPDCurtainLockController.shared.isLocked {
+                enhancements?.updateProtection(true)
+                return
+            }
             enhancements?.updateProtection(protected)
         }
         focus.onScreenLockedDetected = { [weak self] in
+            if OPDCurtainLockController.shared.isLocked {
+                OPDCurtainLockController.shared.forceTeardownOnExternalHardLock()
+            }
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
         }
         focus.onScreenUnlockedDetected = { [weak self] in
@@ -790,13 +800,15 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         store.onAutoResizeWindowChanged = { [weak adapter] enabled in
             adapter?.isEnabled = enabled
         }
-        store.bridge.onBeforeDisplayRotation = { [weak adapter] _ in
+        store.bridge.onBeforeDisplayRotation = { [weak self, weak adapter] _ in
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
+                    self?.panelController?.hide()
                     adapter?.capturePreRotationSnapshot()
                 }
             } else {
-                Task { @MainActor [weak adapter] in
+                Task { @MainActor [weak self, weak adapter] in
+                    self?.panelController?.hide()
                     adapter?.capturePreRotationSnapshot()
                 }
             }
@@ -825,11 +837,17 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         store.onOrientationHUD = { [weak self] deg, locked, lockOnly in
             guard let self else { return }
+            guard lockOnly || self.store.rotationHUD else { return }
             self.hudController?.showOrientation(deg: deg, locked: locked, lockToggleOnly: lockOnly)
         }
         store.onRotationWillChange = { [weak self] _, commit in
-            guard let self, let tc = self.transitionController else { commit(); return }
+            guard let self else { commit(); return }
             self.panelController?.hide()
+            if OPDCurtainLockController.shared.isLocked {
+                OPDCurtainLockController.shared.performLockedRotation(commit: commit)
+                return
+            }
+            guard let tc = self.transitionController else { commit(); return }
             tc.performTransition(commit: commit)
         }
         store.onStatusBarUpdate = { [weak self] mode in
@@ -839,8 +857,14 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             self?.syncControlWidgets()
             enhancements.syncMode()
         }
-        store.onTogglePanel = { [weak self] _ in self?.togglePanel() }
-        store.onToggleKeyboard = { [weak self] in self?.kbdController?.toggle() }
+        store.onTogglePanel = { [weak self] _ in
+            if OPDCurtainLockController.shared.isLocked { return }
+            self?.togglePanel()
+        }
+        store.onToggleKeyboard = { [weak self] in
+            if OPDCurtainLockController.shared.isLocked { return }
+            self?.kbdController?.toggle()
+        }
         store.onLockScreen = { [weak self] in
             self?.store.enhancements.updateProtection(true)
             self?.panelController?.hide()
@@ -1030,6 +1054,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleScreenIsLockedNotification(_ note: Notification) {
         Task { @MainActor [weak self] in
+            if OPDCurtainLockController.shared.isLocked {
+                OPDCurtainLockController.shared.forceTeardownOnExternalHardLock()
+            }
             self?.store.enhancements.updateProtection(true)
             self?.redirectNativeLockToOPDUnlock(source: "dist_screenIsLocked")
         }

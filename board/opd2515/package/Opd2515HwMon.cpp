@@ -27,6 +27,7 @@ extern "C" {
 
 #include "Opd2515HwMon.h"
 #include "Opd2515IdleDisplay.h"
+#include "Opd2515AodFace.h"
 #include "Opd2515Flash.h"
 #include "Opd2515PowerProto.h"
 #include "Opd2515Rproc.h"
@@ -94,6 +95,9 @@ int      opd2515_sensors_set_hall_enable(int enable);
 uint32_t opd2515_wifi_get_cb_fsr(void);
 uint32_t opd2515_apps_smmu_read_cb_fsr(uint32_t bank);
 void     opd2515_wifi_get_err_stats(uint64_t *outTxDrop, uint64_t *outRxErr);
+uint32_t opd2515_dpu_get_promotion_mode(void);
+bool     opd2515_dpu_set_promotion_mode(uint32_t mode);
+void     opd2515_dpu_format_promotion_status(char *buf, uint32_t size);
 
 void     opd2515_bt_get_hwmon(uint8_t *outUp, uint8_t *outOpen, uint8_t *outFailed,
                               uint8_t *outIbsOn, uint32_t *outIbsSleepPct,
@@ -175,6 +179,9 @@ static struct sysctl_oid       gOidSleepGuard = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidWifiFault = {};
+static struct sysctl_oid       gOidHotspot = {};
+static struct sysctl_oid       gOidDispPromotion = {};
+static struct sysctl_oid       gOidDispPromotionStatus = {};
 static struct sysctl_oid       gOidUsbOtg = {};
 static struct sysctl_oid       gOidUsbIdleTimeout = {};
 static struct sysctl_oid       gOidUsbVbusMa = {};
@@ -198,6 +205,7 @@ static struct sysctl_oid       gOidTorchStatus = {};
 static struct sysctl_oid       gOidDpEnable = {};
 static struct sysctl_oid       gOidDpStatus = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
+static struct sysctl_oid       gOidAodFace = {};
 static IOLock                 *gIdleStatusLock = nullptr;
 
 static uint64_t hwmonNowMs() {
@@ -864,6 +872,20 @@ static int sysctlWifiFault(struct sysctl_oid *, void *, int, struct sysctl_req *
     return err;
 }
 
+static int sysctlDispPromotion(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_dpu_get_promotion_mode());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 4) return EINVAL;
+        if (!opd2515_dpu_set_promotion_mode(static_cast<uint32_t>(val))) return EINVAL;
+    }
+    return err;
+}
+
+static int sysctlDispPromotionStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 256u, opd2515_dpu_format_promotion_status);
+}
+
 static int sysctlUsbOtg(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_usb_get_otg_mode());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1052,6 +1074,24 @@ static int sysctlDiskZero(struct sysctl_oid *, void *, int, struct sysctl_req *r
     return 0;
 }
 
+// The hotspot (Opd2515HotspotProto.h): everybody reads its state, root switches it. Name and passphrase are never printed.
+static int sysctlHotspot(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    OpdHotspotState now;
+    opd2515_wifi_ap_state(&now);
+    now.radio = opd2515_wifi_net_radio_on() ? 1u : 0u;
+    opd2515_wifi_ap_net_name(now.ifname);
+    int err = SYSCTL_OUT(req, &now, sizeof(now));
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    OpdHotspotSet set = {};
+    if (req->newlen != sizeof(set)) return EINVAL;
+    err = SYSCTL_IN(req, &set, sizeof(set));
+    if (err == 0 && !opdHotspotSetOk(&set)) err = EINVAL;
+    if (err == 0 && set.on != 0u) err = opd2515_wifi_ap_start(set.name, set.nameLen, set.pass, set.passLen, set.mhz);
+    else if (err == 0) opd2515_wifi_ap_stop();
+    memset_s(&set, sizeof(set), 0, sizeof(set));
+    return err;
+}
+
 static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     uint32_t rem = 0u;
     int rw = 0;
@@ -1080,6 +1120,19 @@ static int sysctlCmd(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     const char *arg = opd2515_power::consoleWordAllowed(line);
     const int done = arg ? opd2515_stage7_handle_s6_cmd(arg) : 0;
     return done > 0 ? 0 : done < 0 ? EINVAL : ENOENT;
+}
+
+extern "C" int opd2515_aod_sheet(void *data, uint32_t size);   // Opd2515Aod.cpp
+// The pieces of the always-on clock, drawn by root's opd-tuned (Opd2515AodFace.h). Copied first, then checked: nobody can change it in between.
+static int sysctlAodFace(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr == USER_ADDR_NULL || req->newlen < sizeof(opd2515_aod::Sheet) || req->newlen > opd2515_aod::kSheetMost) return EINVAL;
+    const uint32_t size = static_cast<uint32_t>(req->newlen);
+    void *data = IOMallocData(size);
+    if (!data) return ENOMEM;
+    int err = SYSCTL_IN(req, data, size);
+    if (err == 0) err = opd2515_aod_sheet(data, size);
+    if (err != 0) IOFreeData(data, size);
+    return err;
 }
 
 static void formatSwitchStatus(char *buf, size_t cap) {
@@ -1229,6 +1282,7 @@ static void registerSysctls() {
     const int kWoStructRoot = static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2);
     regChild(&gOidIdleEnable, "idle_display_enable", kRwIntRoot, sysctlIdleEnable, "I", "Idle display policy (0=off 1=observe 2=enforce)");
     regChild(&gOidIdleRequest, "idle_display_request", kWoStructRoot, sysctlIdleRequest, "S,OpdIdleRequestV1", "Enqueue confirmed idle sleep only");
+    regChild(&gOidAodFace, "aod_face", kWoStructRoot, sysctlAodFace, "S,OpdSheet", "Digits, date lines and time zone of the always-on clock");
     regChild(&gOidIdleStatus, "idle_display_status", kRoString, sysctlIdleStatus, "A", "Idle guards and cached panel transition results");
     regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
@@ -1244,11 +1298,15 @@ static void registerSysctls() {
     regChild(&gOidSleepWakeAfter, "sleep_wake_after", kRwIntRoot, sysctlSleepWakeAfter, "I", "Seconds after which a system sleep ends by itself (0=off, for tests)");
     regChild(&gOidSleepDepth, "sleep_depth", kRwIntRoot, sysctlSleepDepth, "I", "Platform sleep depth of the boot core: 0 WFI, 1 C4, 2 CL5, 3 SS3");
     regChild(&gOidSleepGuard, "sleep_guard", kRwIntRoot, sysctlSleepGuard, "I", "Watchdog around a platform sleep: 0 off, 1 hypervisor, 2 SoC");
-    regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
+    regChild(&gOidThermalProfile, "thermal_profile", kRwIntRoot, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidPowerMode,   "power_mode",   kRwIntRoot, sysctlPowerMode,   "I", "Processor: 0 = as the stock system, 1 = saver, 2 = free (protections only), 3 = not chosen");
-    regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
+    regChild(&gOidDdrAuto,     "ddr_auto",     kRwIntRoot, sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
+    regChild(&gOidHotspot, "hotspot", static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlHotspot, "S,OpdHotspotState",
+             "Hotspot: its state; root writes OpdHotspotSet");
+    regChild(&gOidDispPromotion, "disp_promotion", kRwInt, sysctlDispPromotion, "I", "Adaptive ProMotion refresh preset (0=off, 1=balanced, 2=saver, 3=reading, 4=boot-default; bounded by System Settings Hz)");
+    regChild(&gOidDispPromotionStatus, "disp_promotion_status", kRoString, sysctlDispPromotionStatus, "A", "Live adaptive ProMotion state (mode, user_hz, panel_hz, idle_rate, idle_refresh, idle_pace)");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
     regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
     regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");

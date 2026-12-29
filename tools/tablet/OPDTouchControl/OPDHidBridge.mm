@@ -448,6 +448,7 @@ static NSString *const kNotifToggleRotLock  = @"org.unixnu.opdtouch.ToggleRotati
 static NSString *const kNotifSetAutoRotate  = @"org.unixnu.opdtouch.SetAutoRotate";
 static NSString *const kNotifSetDynVol      = @"org.unixnu.opdtouch.SetDynamicVolume";
 static NSString *const kNotifSetRotAnim     = @"org.unixnu.opdtouch.SetRotationAnimation";
+static NSString *const kNotifSetRotHUD      = @"org.unixnu.opdtouch.SetRotationHUD";
 static NSString *const kNotifOrientDidChg   = @"org.unixnu.opdtouch.OrientationDidChange";
 static NSString *const kStateFilePath       = @"/tmp/opd2515_touch_mode.txt";
 static NSString *const kControlStatePath    = @"/tmp/opd2515_control_state.json";
@@ -480,6 +481,7 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     dispatch_queue_t _displaySyncQueue;
     dispatch_queue_t _hidIoQueue;
     BOOL     _rotationAnimation;
+    BOOL     _rotationHUD;
     BOOL     _rotationInFlight;
     BOOL     _hidConnected;
     // Last ID-7 direct-touch Feature reports, replayed once the HID control device
@@ -490,6 +492,7 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     uint8_t  _directRectPrimary[opd2515_kbd::kKbdInjectReportLen];
     BOOL     _hasDirectRectSecondary;
     uint8_t  _directRectSecondary[opd2515_kbd::kKbdInjectReportLen];
+    BOOL     _curtainLockActive;
     BOOL     _hasExternalHardwareKeyboard;
     BOOL     _suppressPrefLoop;
     opd2515_touch::GestureConfig _cfg;
@@ -570,7 +573,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         _displaySyncQueue = dispatch_queue_create("org.unixnu.opdtouch.displaysync", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_attr_t hiAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         _hidIoQueue = dispatch_queue_create("org.unixnu.opdtouch.hidio", hiAttr);
-        _rotationAnimation = YES;
+        _rotationAnimation = NO;
+        _rotationHUD = NO;
         _rotationInFlight = NO;
         _cfg = opd2515_touch::defaultGestureConfig();
         _extKbdSet = [NSMutableSet set];
@@ -597,6 +601,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self pushConfigToKernelWithMode:0];
     [self clearAllKeys];
     [self clearDirectTouchRect];
+    [self setCurtainLockActive:NO];
     [self writeSharedModeState];
     [self writeSharedRotationState];
     [self reconcileDisplayStateFromUnlockDaemon];
@@ -619,6 +624,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)stop {
     [self clearAllKeys];
     [self clearDirectTouchRect];
+    [self setCurtainLockActive:NO];
     [_pollTimer invalidate];
     _pollTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -679,6 +685,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (BOOL)rotationLocked            { return _cfg.rotationLocked; }
 - (BOOL)dynamicVolumeKeys         { return _cfg.dynamicVolumeKeys; }
 - (BOOL)rotationAnimation         { return _rotationAnimation; }
+- (BOOL)rotationHUD               { return _rotationHUD; }
 - (int32_t)imuOrient              { return _imuOrient; }
 - (uint32_t)imuOrientSeq          { return _imuOrientSeq; }
 
@@ -750,7 +757,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     uint8_t keepRot = _cfg.displayRotation;
     _cfg = opd2515_touch::defaultGestureConfig();
     _cfg.displayRotation = keepRot;
-    _rotationAnimation = YES;
+    _rotationAnimation = NO;
+    _rotationHUD = NO;
     [self commitConfigChange];
 }
 
@@ -863,6 +871,12 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 
 - (void)setRotationAnimationValue:(BOOL)v {
     _rotationAnimation = v;
+    [self saveCfgToMacOSTrackpadPreferences];
+    [self notifyStateChanged];
+}
+
+- (void)setRotationHUDValue:(BOOL)v {
+    _rotationHUD = v;
     [self saveCfgToMacOSTrackpadPreferences];
     [self notifyStateChanged];
 }
@@ -1056,12 +1070,14 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 - (void)handleRawTouchReport:(const uint8_t *)report length:(size_t)length {
     (void)length;
     auto frame = self.onDirectTouchFrame;
+    auto curtainFrame = self.onCurtainTouchFrame;
+    const BOOL needContacts = (frame != nil || curtainFrame != nil);
     OPDTouchContact contacts[opd2515_touch::kMaxContacts];
     NSUInteger count = 0;
     bool cancelled = false;
     const uint8_t rotation = static_cast<uint8_t>((_displayRotDeg / 90) & 3);
     int32_t maxX = 0, maxY = 0;
-    if (frame) opd2515_touch::logicalBoundsForRotation(rotation, maxX, maxY);
+    if (needContacts) opd2515_touch::logicalBoundsForRotation(rotation, maxX, maxY);
     uint32_t mask = 0u;
     int32_t firstX = 0, firstY = 0;
     BOOL haveFirst = NO;
@@ -1080,7 +1096,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
                 firstY = y;
                 haveFirst = YES;
             }
-            if (frame) {
+            if (needContacts) {
                 int32_t lx = 0, ly = 0;
                 opd2515_touch::physToLogicalPx(x, y, rotation, lx, ly);
                 contacts[count++] = {slot[1], double(lx) / maxX, double(ly) / maxY};
@@ -1089,6 +1105,9 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     }
     const uint32_t prev = _prevTouchMask;
     _prevTouchMask = mask;
+    if (curtainFrame && (mask || prev)) {
+        curtainFrame(contacts, count, cancelled);
+    }
     if (frame && _mode == opd2515_touch::kModeTouch && (mask || prev)) {
         frame(contacts, count, cancelled);
     }
@@ -1155,6 +1174,11 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         [self pushConfigToKernelWithMode:0];
         if (_hasDirectRectPrimary) [self sendKbdInjectPacket:_directRectPrimary];
         if (_hasDirectRectSecondary) [self sendKbdInjectPacket:_directRectSecondary];
+        {
+            uint8_t cpkt[opd2515_kbd::kKbdInjectReportLen] = {0};
+            opd2515_kbd::encodeKbdSetCurtainLock(_curtainLockActive ? true : false, cpkt);
+            [self sendKbdInjectPacket:cpkt];
+        }
         [self notifyStateChanged];
     }
 }
@@ -1489,6 +1513,13 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     return primaryOk && secondaryOk;
 }
 
+- (BOOL)setCurtainLockActive:(BOOL)locked {
+    _curtainLockActive = locked ? YES : NO;
+    uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
+    opd2515_kbd::encodeKbdSetCurtainLock(locked ? true : false, pkt);
+    return [self sendKbdInjectPacket:pkt];
+}
+
 // -----------------------------------------------------------------------------
 // External Physical Keyboard Monitor (excludes self 0x0627:0x0001, zero polling)
 // -----------------------------------------------------------------------------
@@ -1631,10 +1662,15 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     next.autoRotateEnable          = readCFBoolPref(CFSTR("AutoRotateEnable"), app, YES);
     next.rotationLocked            = readCFBoolPref(CFSTR("RotationLocked"), app, NO);
     next.dynamicVolumeKeys         = readCFBoolPref(CFSTR("DynamicVolumeKeys"), app, YES);
-    _rotationAnimation             = readCFBoolPref(CFSTR("RotationAnimation"), app, YES);
+    BOOL prevRotAnim               = _rotationAnimation;
+    BOOL prevRotHUD                = _rotationHUD;
+    _rotationAnimation             = readCFBoolPref(CFSTR("RotationAnimation"), app, NO);
+    _rotationHUD                   = readCFBoolPref(CFSTR("RotationHUD"), app, NO);
     next.enableThreeFinger         = (next.enableThreeFingerVert || next.enableThreeFingerHoriz);
 
-    BOOL changed = (memcmp(&next, &_cfg, sizeof(next)) != 0);
+    BOOL changed = (memcmp(&next, &_cfg, sizeof(next)) != 0) ||
+                   (_rotationAnimation != prevRotAnim) ||
+                   (_rotationHUD != prevRotHUD);
     _cfg = next;
     return changed;
 }
@@ -1706,6 +1742,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
                           app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("RotationAnimation"), _rotationAnimation ? kCFBooleanTrue : kCFBooleanFalse,
                           app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFPreferencesSetValue(CFSTR("RotationHUD"), _rotationHUD ? kCFBooleanTrue : kCFBooleanFalse,
+                          app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSynchronize(app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
 
     NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
@@ -1751,6 +1789,7 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     [dnc addObserver:self selector:@selector(onExternalSetAutoRotate:) name:kNotifSetAutoRotate object:nil];
     [dnc addObserver:self selector:@selector(onExternalSetDynVol:) name:kNotifSetDynVol object:nil];
     [dnc addObserver:self selector:@selector(onExternalSetRotAnim:) name:kNotifSetRotAnim object:nil];
+    [dnc addObserver:self selector:@selector(onExternalSetRotHUD:) name:kNotifSetRotHUD object:nil];
     [dnc addObserver:self selector:@selector(onExternalControlAction:) name:kNotifControlAction object:nil];
 }
 
@@ -1812,6 +1851,12 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     NSString *obj = [note.object isKindOfClass:[NSString class]] ? (NSString *)note.object : nil;
     if (!obj) return;
     [self setRotationAnimationValue:[obj isEqualToString:@"1"]];
+}
+
+- (void)onExternalSetRotHUD:(NSNotification *)note {
+    NSString *obj = [note.object isKindOfClass:[NSString class]] ? (NSString *)note.object : nil;
+    if (!obj) return;
+    [self setRotationHUDValue:[obj isEqualToString:@"1"]];
 }
 
 - (void)onExternalControlAction:(NSNotification *)note {

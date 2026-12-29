@@ -1192,6 +1192,11 @@ static void testDiskFloor() {
     assert(over.step(4u, 12u, 0u) == 1700000u);
 }
 
+static void testVideoFloor() {
+    assert(videoFloorKhz(false, 2016u) == 0u && videoFloorKhz(true, 2016u) == 2016000u);
+    assert(videoFloorKhz(true, kVideoFloorOff) == 0u && videoFloorKhz(true, 100u) == 600000u && videoFloorKhz(true, 0u) == 2016000u);
+}
+
 static void testPowerModes() {
     // Until somebody chooses nothing is different: the default profile, and busy threads stay where patch 0033 puts them.
     assert(kPowerAtStart == kPowerNone && powerModeBusyToPrime(kPowerNone) && !powerModeBusyToPrime(kPowerSaver) && powerModeBusyToPrime(kPowerStock));
@@ -2752,6 +2757,49 @@ static void testPhase2M2WakeBurstAndMultiTierDdr() {
     }
 }
 
+// The two rounds of the GPU's thread, as runGpuProbe() has them: first the clock, then the supply. 16 ms apart.
+struct GpuRest {
+    GpuDcvsState g{};
+    uint32_t mhz[18] = {}, opp = 0u, votes = 0u;
+    uint64_t ms = 0u, idleSinceMs = 0u;
+    bool least = false, given = true;   // given = false: the clock's round only knows its own switch, as before the repair
+    void vote(uint32_t o, bool leastBw) { opp = o; least = leastBw; ++votes; }
+    void round(bool work, bool touch, bool wanted) {
+        ms += 16u;
+        const uint32_t prev = g.curOpp, next = gpuDcvsStep(mhz, g, work ? 8000000ULL : 0ULL, 16000000ULL, work, touch, 450, false, 0u, ms);
+        const bool stays = gpuLeastBwStays(wanted, given && least, next == prev, g.idleMs, work, touch);
+        if (next != prev || stays != least) vote(next, stays);
+        if (work || touch) idleSinceMs = ms;
+        else if (gpuLeastBwGoesIn(least, (ms - idleSinceMs) * 1000000ULL)) vote(1u, true);
+    }
+};
+
+void testGpuRestVote() {
+    static const uint32_t kMhz[18] = { 0u, 195u, 301u, 382u, 490u, 589u, 640u, 700u, 760u, 820u, 880u, 940u, 1000u, 1050u, 1100u, 1150u, 1190u, 1225u };
+    for (const bool wanted : { false, true }) for (const bool touch : { false, true }) {
+        GpuRest r; r.g.init(5u); for (unsigned i = 0u; i < 18u; ++i) r.mhz[i] = kMhz[i];
+        for (unsigned i = 0u; i < 30u; ++i) r.round(true, touch, wanted);
+        assert(!r.least);
+        for (unsigned i = 0u; i < 20u; ++i) r.round(false, false, wanted);
+        assert(r.least && r.opp == 1u);
+        const uint32_t before = r.votes;
+        for (unsigned i = 0u; i < 6250u; ++i) r.round(false, false, wanted);   // 100 s without work
+        assert(r.votes == before && r.least && r.opp == 1u);
+        r.round(true, false, wanted);                                          // the next job has its bandwidth in the same round
+        assert(!r.least && r.votes == before + 1u);
+        for (unsigned i = 0u; i < 20u; ++i) r.round(false, false, wanted);
+        assert(r.least);
+        r.round(false, true, wanted);                                          // and so has a touch
+        assert(!r.least);
+    }
+    GpuRest old; old.given = false; old.g.init(1u); for (unsigned i = 0u; i < 18u; ++i) old.mhz[i] = kMhz[i];
+    for (unsigned i = 0u; i < 6250u; ++i) old.round(false, false, false);
+    assert(old.votes > 12000u);   // what it was: two votes in each of the 6250 rounds
+    assert(!gpuLeastBwStays(true, true, false, 1000u, false, false) && !gpuLeastBwStays(false, false, true, 1000u, false, false));
+    assert(!gpuLeastBwStays(false, true, true, 79u, false, false) && gpuLeastBwStays(false, true, true, 80u, false, false));
+    assert(!gpuLeastBwGoesIn(false, 79999999ULL) && gpuLeastBwGoesIn(false, 80000000ULL) && !gpuLeastBwGoesIn(true, 80000000ULL));
+}
+
 int main() {
     battery_test::testPoll();
     battery_test::testPlug();
@@ -2772,6 +2820,7 @@ int main() {
     testTsensV2();
     testScmiPerf();
     testDiskFloor();
+    testVideoFloor();
     testPowerModes();
     testConsoleWords();
     testTunes();
@@ -2784,6 +2833,7 @@ int main() {
     testNoHigherClocksWithoutTemp();
     testGov12msTickTimingContracts();
     testGpuDcvs();
+    testGpuRestVote();
     testDdrBcmVoting();
     testChgSuspendGuardrails();
     testAdrenoPhase4HfiAndAbq();

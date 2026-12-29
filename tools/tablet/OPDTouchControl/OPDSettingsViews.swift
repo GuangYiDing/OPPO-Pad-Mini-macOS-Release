@@ -168,7 +168,10 @@ struct OPDKeyboardSettingsView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Picker(OPDL10n.s(en: "Keyboard Layout", zh: "键盘形态"), selection: $kbd.presentationMode) {
+                Picker(OPDL10n.s(en: "Default Keyboard Layout", zh: "默认键盘形态"), selection: Binding(
+                    get: { kbd.defaultMode },
+                    set: { kbd.setDefaultMode($0) }
+                )) {
                     ForEach(OPDKeyboardPresentationMode.allCases, id: \.rawValue) { pm in
                         Label(pm.label, systemImage: pm.symbol).tag(pm)
                     }
@@ -230,8 +233,117 @@ struct OPDKeyboardSettingsView: View {
                     }
                 }
             }
+
+            Section(OPDL10n.s(en: "Shortcut Bar", zh: "悬浮快捷条")) {
+                Picker(OPDL10n.s(en: "Dock Edge", zh: "停靠位置"), selection: $kbd.barEdge) {
+                    ForEach(OPDBarEdge.allCases, id: \.rawValue) { edge in
+                        Label(edge.label, systemImage: edge.symbol).tag(edge)
+                    }
+                }
+                Picker(OPDL10n.s(en: "Special Orb Key", zh: "特殊圆钮按键"), selection: $kbd.barSpecialKey) {
+                    ForEach(OPDBarSpecialKey.allCases, id: \.rawValue) { key in
+                        Label(key.label, systemImage: key.sfSymbol).tag(key)
+                    }
+                }
+                Toggle(OPDL10n.s(en: "Swap Keyboard & Special Orbs", zh: "交换键盘圆钮与特殊圆钮位置"), isOn: $kbd.barSwapOrbs)
+                Toggle(OPDL10n.s(en: "Collapsing the keyboard returns to the shortcut bar", zh: "收起键盘时回到快捷条"), isOn: $kbd.collapseToBar)
+
+                DisclosureGroup(OPDL10n.s(en: "Single-Key Zone (\(kbd.barSingleKeyIDs.count))", zh: "单键区（\(kbd.barSingleKeyIDs.count) 项）")) {
+                    barZoneEditor(
+                        selectedIDs: $kbd.barSingleKeyIDs,
+                        whitelist: OPDBarKeyPreset.singleWhitelist,
+                        minCount: 1
+                    )
+                }
+
+                DisclosureGroup(OPDL10n.s(en: "Combo-Key Zone (\(kbd.barComboKeyIDs.count))", zh: "组合键区（\(kbd.barComboKeyIDs.count) 项）")) {
+                    barZoneEditor(
+                        selectedIDs: $kbd.barComboKeyIDs,
+                        whitelist: OPDBarKeyPreset.comboWhitelist,
+                        minCount: 0
+                    )
+                }
+
+                Button(OPDL10n.s(en: "Restore Shortcut Bar Defaults", zh: "恢复快捷条默认设置")) {
+                    kbd.resetShortcutBarDefaults()
+                }
+            }
         }
         .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private func barZoneEditor(selectedIDs: Binding<[String]>, whitelist: [OPDBarKeyPreset], minCount: Int) -> some View {
+        let map = Dictionary(uniqueKeysWithValues: whitelist.map { ($0.id, $0) })
+        let active = selectedIDs.wrappedValue.compactMap { map[$0] }
+        let available = whitelist.filter { !selectedIDs.wrappedValue.contains($0.id) }
+
+        ForEach(Array(active.enumerated()), id: \.element.id) { idx, preset in
+            HStack(spacing: 8) {
+                if let sym = preset.sfSymbol {
+                    Image(systemName: sym).frame(width: 18)
+                } else {
+                    Text(preset.display)
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .frame(width: 24)
+                }
+                Text(preset.title)
+                Spacer()
+                Button {
+                    guard idx > 0 else { return }
+                    var next = selectedIDs.wrappedValue
+                    next.swapAt(idx, idx - 1)
+                    selectedIDs.wrappedValue = next
+                } label: {
+                    Image(systemName: "chevron.up")
+                }
+                .buttonStyle(.borderless)
+                .disabled(idx == 0)
+
+                Button {
+                    guard idx + 1 < active.count else { return }
+                    var next = selectedIDs.wrappedValue
+                    next.swapAt(idx, idx + 1)
+                    selectedIDs.wrappedValue = next
+                } label: {
+                    Image(systemName: "chevron.down")
+                }
+                .buttonStyle(.borderless)
+                .disabled(idx + 1 >= active.count)
+
+                Button {
+                    guard selectedIDs.wrappedValue.count > minCount else { return }
+                    selectedIDs.wrappedValue.removeAll { $0 == preset.id }
+                } label: {
+                    Image(systemName: "minus.circle")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .disabled(selectedIDs.wrappedValue.count <= minCount)
+            }
+        }
+
+        if !available.isEmpty {
+            Menu {
+                ForEach(available) { preset in
+                    Button {
+                        if let dpIdx = selectedIDs.wrappedValue.lastIndex(of: "dpad"), dpIdx == selectedIDs.wrappedValue.count - 1 {
+                            selectedIDs.wrappedValue.insert(preset.id, at: dpIdx)
+                        } else {
+                            selectedIDs.wrappedValue.append(preset.id)
+                        }
+                    } label: {
+                        if let sym = preset.sfSymbol {
+                            Label(preset.title, systemImage: sym)
+                        } else {
+                            Text("\(preset.display)  \(preset.title)")
+                        }
+                    }
+                }
+            } label: {
+                Label(OPDL10n.s(en: "Add Key…", zh: "添加按键…"), systemImage: "plus.circle")
+            }
+        }
     }
 }
 
@@ -464,6 +576,153 @@ private struct OPDAutoSleepSection: View {
 }
 
 @available(macOS 26.0, *)
+private struct OPDProMotionSection: View {
+    @ObservedObject private var tune = OPDTuneStore.shared
+    @State private var selectedMode: Int = 1
+    @State private var kernelSupported: Bool = false
+    @State private var statusLine: String = ""
+    @State private var persistenceNote: String? = nil
+
+    var body: some View {
+        Section(OPDL10n.s(en: "ProMotion Adaptive Refresh", zh: "自适应刷新率（ProMotion）")) {
+            Picker(OPDL10n.s(en: "Adaptive policy", zh: "智能调频模式"), selection: Binding(
+                get: { selectedMode },
+                set: { applyMode($0) }
+            )) {
+                Text(OPDL10n.s(en: "Off", zh: "关闭")).tag(0)
+                Text(OPDL10n.s(en: "Balanced", zh: "智能均衡")).tag(1)
+                Text(OPDL10n.s(en: "Power Saver", zh: "省电优先")).tag(2)
+                Text(OPDL10n.s(en: "Reading", zh: "阅读极致")).tag(3)
+            }
+            .pickerStyle(.segmented)
+
+            Text(modeDescription(selectedMode))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            HStack {
+                Text(statusLine.isEmpty
+                     ? OPDL10n.s(en: "Strictly bounded by System Settings refresh rate; zero-flicker kernel switching.", zh: "严格以「系统设置 → 显示器」刷新率为上限，内核透明切频、零闪屏。")
+                     : statusLine)
+                    .font(.caption)
+                    .foregroundStyle(kernelSupported ? Color.secondary : Color.orange)
+                Spacer()
+                Button(OPDL10n.s(en: "Refresh", zh: "刷新状态")) {
+                    refreshFromKernel()
+                }
+                .controlSize(.small)
+            }
+
+            if let persistenceNote {
+                Text(persistenceNote)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .onAppear {
+            tune.refresh()
+            refreshFromKernel()
+        }
+        .task {
+            // Auto-refresh live panel Hz every 1 s while this tab is visible (cancelled automatically on leave)
+            // so hands-off 120 Hz -> 60 Hz drops can be observed without touching the screen.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { break }
+                refreshFromKernel()
+            }
+        }
+    }
+
+    private func modeDescription(_ mode: Int) -> String {
+        switch mode {
+        case 0:
+            return OPDL10n.s(
+                en: "Fixed at System Settings refresh rate with no idle transfer reduction.",
+                zh: "固定按系统设置刷新率持续传输，关闭静止降频与低速传输。"
+            )
+        case 1:
+            return OPDL10n.s(
+                en: "Default: drops panel to 60 Hz (when ceiling > 60 Hz) after 1.5 s idle and slows GRAM transfer to 10 Hz after 250 ms. Instant wake on touch/input.",
+                zh: "默认推荐：静止 250 ms 将画面传输降至 10 Hz，1.5 秒无动画将面板降至 60 Hz（系统上限 > 60 Hz 时）；触控或键鼠输入 0 延迟恢复上限。"
+            )
+        case 2:
+            return OPDL10n.s(
+                en: "Battery Saver: 60 Hz idle panel (when ceiling > 60 Hz) + 5 Hz still GRAM transfer + 30 fps idle compositor pacing (instant ceiling wake on touch/input; 60 fps floor during HW-decoded video).",
+                zh: "省电优先：静止 1.5 秒面板降至 60 Hz（上限 > 60 Hz 时）+ 5 Hz 静止传输 + 800 ms 无输入降至 30 fps 合成步调（触控/键鼠 0 延迟恢复上限，硬件解码视频自动保底 60 fps），60 Hz 上限下也能显著省电。"
+            )
+        default:
+            return OPDL10n.s(
+                en: "Reading Ultra Saver: 60 Hz idle panel (when ceiling > 60 Hz) + 2 Hz still GRAM transfer + 24 fps idle pacing for static documents/code reading (instant wake on input; 60 fps floor during HW-decoded video).",
+                zh: "阅读极致：静止面板降至 60 Hz（上限 > 60 Hz 时）+ 2 Hz 静止传输 + 24 fps 空闲步调，适合静态看文档/代码阅读（触控/键鼠瞬间恢复上限，硬件解码视频自动保底 60 fps）。"
+            )
+        }
+    }
+
+    private func applyMode(_ mode: Int) {
+        selectedMode = mode
+        persistenceNote = nil
+        if tune.serviceInstalled {
+            // Single-writer path: persist via opd-tuned, which writes kern.opd2515.disp_promotion immediately.
+            tune.set(.dispPromotion, mode)
+        } else {
+            var v = Int32(mode)
+            let rc = sysctlbyname("kern.opd2515.disp_promotion", nil, nil, &v, MemoryLayout<Int32>.size)
+            if rc == 0 {
+                kernelSupported = true
+                persistenceNote = OPDL10n.s(
+                    en: "Applied for this boot only (install opd-tuned in Performance & Hardware to persist across reboots).",
+                    zh: "仅本次开机生效（在「性能与硬件」启用 opd-tuned 后可开机持久保存）。"
+                )
+            } else {
+                let err = errno
+                kernelSupported = false
+                persistenceNote = OPDL10n.s(
+                    en: "Failed to apply (errno=\(err)) and opd-tuned is not installed.",
+                    zh: "应用失败（errno=\(err)），且未安装 opd-tuned 服务，未能保存偏好。"
+                )
+            }
+        }
+        Task {
+            try? await Task.sleep(for: .milliseconds(80))
+            refreshFromKernel()
+        }
+    }
+
+    private func refreshFromKernel() {
+        var cur: Int32 = 1
+        var sz = MemoryLayout<Int32>.size
+        if sysctlbyname("kern.opd2515.disp_promotion", &cur, &sz, nil, 0) == 0 {
+            kernelSupported = true
+            selectedMode = max(0, min(3, Int(cur)))
+            var buf = [CChar](repeating: 0, count: 256)
+            var bsz = buf.count
+            if sysctlbyname("kern.opd2515.disp_promotion_status", &buf, &bsz, nil, 0) == 0 {
+                let raw = String(cString: buf)
+                statusLine = OPDTunePolicy.formatProMotionStatus(raw, zh: OPDL10n.isChinese)
+            } else {
+                statusLine = ""
+            }
+        } else {
+            kernelSupported = false
+            let saved = tune.values[.dispPromotion]
+            selectedMode = (saved != nil && (0...3).contains(saved!)) ? saved! : 1
+            if tune.serviceInstalled {
+                statusLine = OPDL10n.s(
+                    en: "Current kernel lacks ProMotion sysctl; preference will take effect after rebooting into a ProMotion kernel.",
+                    zh: "当前内核尚未加载 ProMotion 接口，偏好已提交至 opd-tuned，重启进入新版内核后自动生效。"
+                )
+            } else {
+                statusLine = OPDL10n.s(
+                    en: "Current kernel lacks ProMotion sysctl and opd-tuned is not installed (cannot persist preference).",
+                    zh: "当前内核尚未加载 ProMotion 接口，且未安装 opd-tuned 服务（无法保存偏好）。"
+                )
+            }
+        }
+    }
+}
+
+@available(macOS 26.0, *)
 struct OPDDisplaySensorsSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var telemetry: OPDTelemetryStore
@@ -487,6 +746,7 @@ struct OPDDisplaySensorsSettingsView: View {
                 Toggle(OPDL10n.s(en: "Orientation lock", zh: "方向锁定"), isOn: Binding(get: { store.rotationLocked }, set: { store.bridge.setRotationLockedValue($0) }))
                 Toggle(OPDL10n.s(en: "Dynamic volume keys (follow orientation)", zh: "动态音量键（随方向自动对齐）"), isOn: Binding(get: { store.dynamicVolumeKeys }, set: { store.bridge.setDynamicVolumeKeysValue($0) }))
                 Toggle(OPDL10n.s(en: "Rotation fade animation", zh: "旋转过渡动画（淡入淡出）"), isOn: Binding(get: { store.rotationAnimation }, set: { store.bridge.setRotationAnimationValue($0) }))
+                Toggle(OPDL10n.s(en: "Show rotation HUD banner", zh: "旋转时显示方向提示弹窗"), isOn: Binding(get: { store.rotationHUD }, set: { store.bridge.setRotationHUDValue($0) }))
                 Toggle(OPDL10n.s(en: "Fit window to orientation after rotation", zh: "旋转后自动适应窗口大小"), isOn: $store.autoResizeWindowOnRotation)
 
                 if store.hasExternalDisplay {
@@ -520,6 +780,8 @@ struct OPDDisplaySensorsSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+
+            OPDProMotionSection()
 
             Section(OPDL10n.s(en: "Ambient Light and Hall Sensors", zh: "环境光与霍尔传感器")) {
                 Toggle(OPDL10n.s(en: "TCS3720 auto-brightness", zh: "tcs3720 自动亮度"), isOn: Binding(
@@ -598,6 +860,53 @@ struct OPDDisplaySensorsSettingsView: View {
     }
 }
 
+// MARK: - 3b. Face & Touch Unlock
+
+@available(macOS 26.0, *)
+struct OPDUnlockMainSettingsView: View {
+    @ObservedObject var store: TouchControlStore
+    @ObservedObject var kbd: OPDKeyboardController
+    @State private var unlockExpanded = true
+
+    var body: some View {
+        Form {
+            Section(OPDL10n.s(en: "Face Unlock, 120Hz Curtain & Touch Passcode", zh: "面容解锁、120Hz 锁屏帷幕与触控密码")) {
+                OPDUnlockControlCard(
+                    unlockStore: store.unlockStore,
+                    expanded: $unlockExpanded,
+                    onDismissPanel: {},
+                    onRequestKeyboard: { explicit in
+                        if explicit {
+                            kbd.toggle()
+                        } else if !kbd.isVisible && !(kbd.silenceOnExternalKeyboard && store.hasExternalHardwareKeyboard) {
+                            kbd.show(animated: true)
+                        }
+                    }
+                )
+                .background(Color.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .environment(\.colorScheme, .dark)
+                .padding(.vertical, 4)
+            }
+
+            Section(OPDL10n.s(en: "Cold-Boot Auto-Login", zh: "冷开机自动登录")) {
+                HStack {
+                    Text(OPDL10n.s(en: "Cold-boot auto-login (opd-unlockd)", zh: "冷开机自动登录（opd-unlockd）"))
+                    Spacer()
+                    Text(store.unlockStore.autoLoginEnabled ? OPDL10n.s(en: "Enabled", zh: "已开启") : OPDL10n.s(en: "Disabled", zh: "未开启"))
+                        .foregroundStyle(store.unlockStore.autoLoginEnabled ? .green : .secondary)
+                }
+                Text(OPDL10n.s(en: "To modify cold start automatic login, please execute `sudo opd-unlock-ctl autologin on|off` in the terminal.", zh: "修改冷启自动登录请在终端执行 `sudo opd-unlock-ctl autologin on|off`。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            store.unlockStore.refresh()
+        }
+    }
+}
+
 // MARK: - 4. Power & System
 
 @available(macOS 26.0, *)
@@ -605,7 +914,6 @@ struct OPDPowerSystemSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var kbd: OPDKeyboardController
     @ObservedObject var telemetry: OPDTelemetryStore
-    @State private var unlockExpanded = true
     @State private var switchStatus = OPDSwitchStatus()
 
     var body: some View {
@@ -720,32 +1028,14 @@ struct OPDPowerSystemSettingsView: View {
                 }
             }
 
-            Section(OPDL10n.s(en: "Touch Unlock & Cold-Boot Auto-Login", zh: "触控锁屏与冷启自动登录")) {
+            Section(OPDL10n.s(en: "Face & Touch Unlock", zh: "面容与触控解锁")) {
                 HStack {
-                    Text(OPDL10n.s(en: "Cold-boot auto-login (opd-unlockd)", zh: "冷开机自动登录（opd-unlockd）"))
+                    Label(OPDL10n.s(en: "Face Unlock, 120Hz Curtain & PIN/Pattern", zh: "面容解锁、120Hz 锁屏帷幕与 PIN / 手势"), systemImage: "faceid")
                     Spacer()
-                    Text(store.unlockStore.autoLoginEnabled ? OPDL10n.s(en: "Enabled", zh: "已开启") : OPDL10n.s(en: "Disabled", zh: "未开启"))
-                        .foregroundStyle(store.unlockStore.autoLoginEnabled ? .green : .secondary)
-                }
-                Text(OPDL10n.s(en: "To modify cold start automatic login, please execute `sudo opd-unlock-ctl autologin on|off` in the terminal.", zh: "修改冷启自动登录请在终端执行 `sudo opd-unlock-ctl autologin on|off`。"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                OPDUnlockControlCard(
-                    unlockStore: store.unlockStore,
-                    expanded: $unlockExpanded,
-                    onDismissPanel: {},
-                    onRequestKeyboard: { explicit in
-                        if explicit {
-                            kbd.toggle()
-                        } else if !kbd.isVisible && !(kbd.silenceOnExternalKeyboard && store.hasExternalHardwareKeyboard) {
-                            kbd.show(animated: true)
-                        }
+                    Button(OPDL10n.s(en: "Open Settings…", zh: "前往设置…")) {
+                        OPDTouchBridge.postRemoteCommand("org.unixnu.opdtouch.OpenWindow", object: "unlock")
                     }
-                )
-                .background(Color.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .environment(\.colorScheme, .dark)
-                .padding(.vertical, 4)
+                }
             }
 
             Section(OPDL10n.s(en: "Setup Guide", zh: "初次使用引导")) {
