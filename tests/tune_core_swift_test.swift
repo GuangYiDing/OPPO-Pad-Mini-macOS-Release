@@ -129,7 +129,8 @@ struct TuneCoreSwiftTest {
         let touchWakeOff = OPDTunePolicy.parseSettings("touch.wake 0\n")
         check(touchWakeOff[.touchWake] == 0, "touch.wake=0 preserved as non-stock override")
 
-        check(OPDTuneKey.screenKelvin.stock == 0, "the panel's own white by default")
+        check(OPDTuneKey.screenKelvin.stock == 0 && OPDTuneKey.screenTone.stock == 0, "the panel's own white by default")
+        check(OPDTunePolicy.parseSettings("screen.tone 1\n")[.screenTone] == 1, "screen.tone=1 is read")
         check(OPDTunePolicy.parseSettings("screen.kelvin 4000\n")[.screenKelvin] == 4000 && OPDTunePolicy.parseSettings("screen.kelvin 7000\n").isEmpty, "screen.kelvin up to 6940")
 
         // Byte-level parity edge cases: CRLF, combining mark after space, C isspace (\v/\f/\r), NUL truncation

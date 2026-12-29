@@ -9,6 +9,7 @@
 #include "Opd2515RprocProto.h"
 #include "Opd2515OrientProto.h"
 #include "Opd2515AuxProto.h"
+#include "Opd2515Tone.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -31,6 +32,7 @@ extern "C" void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv);
 extern "C" void opd2515_dpu_als_backlight_cancel(void);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
 extern "C" uint32_t opd2515_dpu_get_backlight_dbv(void);
+extern "C" void opd2515_dpu_tone(uint32_t kelvin);
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int  opd2515_buttons_is_screen_off(void);
 
@@ -294,6 +296,13 @@ struct SensorState {
     opd2515_aux::AutoBrightnessState alsState;
     int32_t activeAlsKind; // -1 if none found, else kKindLight / kKindPadWiseRgb / kKindWiseRgb
 
+    // True Tone: the colour of the light, from wise_rgb
+    IOLock *toneLock;
+    opd2515_tone::Tone tone;
+    bool toneBusy;                     // the thread that moves the white is alive
+    bool toneFake;                     // `s6 sns tone fake`: the sensor's readings do not count
+    int32_t toneKelvin, toneMilliLux;  // the sensor's last reading
+
     // A2.4 Hall magnetic cover (bu52053nvx msgId=770)
     opd2515_aux::HallCoverState hallState;
     uint32_t hallRawLogs;
@@ -362,6 +371,84 @@ static void processAlsReading(int32_t rawMilliLux, uint64_t tMs, const char *src
         sm8845_usbcon_printf("[sns] ALS(%s): raw=%d comp=%d mlux -> ramp dbv=%u->%u (target=%u%%)\r\n",
                              srcTag, rawMilliLux, compMlux, liveDbv, targetDbv, targetPct);
     }
+}
+
+// ---- True Tone: Opd2515Tone.h ----
+static volatile uint32_t gToneOn = 0u;   // screen.tone; the setting may come before the sensors
+
+// Moves the white to where the light says, in steps too small to see. Lives only while there is a way to go and the screen is lit.
+static void toneWorker(void *, wait_result_t) {
+    for (;;) {
+        IOLockLock(gSns->toneLock);
+        const bool go = gSns->tone.moving() && opd2515_buttons_is_screen_off() == 0;
+        if (go) gSns->tone.step(); else gSns->toneBusy = false;
+        const uint32_t kelvin = gSns->tone.kelvin();
+        IOLockUnlock(gSns->toneLock);
+        if (!go) break;
+        opd2515_dpu_tone(kelvin);        // may wait for the panel, so without the lock; there is only one such thread
+        IOSleep(opd2515_tone::kStepMs);
+    }
+    thread_terminate(current_thread());
+}
+
+// The sensor speaks only when the light changes, so its silence means nothing. Lost = its stream is off or the link to it is closed.
+enum class ToneNews { Setting, Woke, Reading, Lost };
+__attribute__((noinline))
+static void toneUpdate(ToneNews news, int32_t kelvin = 0, int32_t milliLux = 0) {
+    if (!gSns || !gSns->toneLock) return;
+    IOLockLock(gSns->toneLock);
+    gSns->tone.set(__atomic_load_n(&gToneOn, __ATOMIC_ACQUIRE) != 0u);
+    if (news == ToneNews::Woke) gSns->tone.woke();
+    if (news == ToneNews::Lost) gSns->tone.lost();
+    if (kelvin != 0) gSns->tone.reading(kelvin, milliLux, opd2515_dpu_get_backlight_dbv());
+    const bool start = gSns->tone.moving() && !gSns->toneBusy && opd2515_buttons_is_screen_off() == 0;
+    if (start) gSns->toneBusy = true;
+    IOLockUnlock(gSns->toneLock);
+    if (!start) return;
+    thread_t th = nullptr;
+    if (kernel_thread_start(toneWorker, nullptr, &th) == KERN_SUCCESS) {
+        thread_deallocate(th);
+        return;
+    }
+    IOLockLock(gSns->toneLock);
+    gSns->toneBusy = false;              // the next reading tries again
+    IOLockUnlock(gSns->toneLock);
+}
+
+static void toneReading(int32_t kelvin, int32_t milliLux) {
+    if (!gSns->toneLock || opd2515_buttons_is_screen_off()) return;
+    IOLockLock(gSns->toneLock);
+    gSns->toneKelvin = kelvin;
+    gSns->toneMilliLux = milliLux;
+    const bool fake = gSns->toneFake;
+    IOLockUnlock(gSns->toneLock);
+    if (!fake) toneUpdate(ToneNews::Reading, kelvin, milliLux);
+}
+
+// "fake <K>": a light of that temperature and 500 lux instead of the sensor's; "fake off": the sensor again, first with its last reading.
+__attribute__((noinline))
+static void toneCmd(const char *arg) {
+    if (!gSns->toneLock) return;
+    if (strncmp(arg, "fake ", 5) == 0) {
+        int32_t k = 0, milliLux = 500000;
+        for (const char *p = arg + 5; *p >= '0' && *p <= '9' && k < 100000; ++p) k = k * 10 + (*p - '0');
+        IOLockLock(gSns->toneLock);
+        gSns->toneFake = k != 0;
+        if (k == 0) {
+            k = gSns->toneKelvin;
+            milliLux = gSns->toneMilliLux;
+        }
+        IOLockUnlock(gSns->toneLock);
+        toneUpdate(ToneNews::Woke, k, milliLux);
+    }
+    IOLockLock(gSns->toneLock);
+    const opd2515_tone::Tone t = gSns->tone;
+    const bool fake = gSns->toneFake;
+    const int32_t k = gSns->toneKelvin, milliLux = gSns->toneMilliLux;
+    IOLockUnlock(gSns->toneLock);
+    sm8845_usbcon_printf("\r\n[sns] tone: on=%u light=%u K goal=%u K shown=%u K moving=%u | sensor=%d K %d mlux%s | used=%u small=%u range=%u dark=%u own light=%u\r\n",
+                         t.on ? 1u : 0u, opd2515_tone::kelvinOf(t.ambient), opd2515_tone::kelvinOf(t.goal()), opd2515_tone::kelvinOf(t.shown), t.moving() ? 1u : 0u,
+                         k, milliLux, fake ? " (does not count now)" : "", t.used, t.small, t.range, t.dark, t.ownLight);
 }
 
 __attribute__((noinline))
@@ -571,8 +658,11 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
         }
 
         if (match == kKindWiseRgb) {
-            int32_t milliLux = 0;
-            if (wiseRgbMilliLux(ev.meas, &milliLux)) processAlsReading(milliLux, tMs, kKindNames[match]);
+            int32_t milliLux = 0, kelvin = 0;
+            if (wiseRgbMilliLux(ev.meas, &milliLux)) {
+                processAlsReading(milliLux, tMs, kKindNames[match]);
+                if (wiseRgbKelvin(ev.meas, &kelvin)) toneReading(kelvin, milliLux);
+            }
             continue;
         }
         if ((match == kKindLight || match == kKindPadWiseRgb) && sl.lastValCount >= 1u) {
@@ -622,6 +712,7 @@ static void adspIpcrtrStateCb(void *, int up) {
     if (!gSns) return;
     __atomic_store_n(&gSns->ipcrtrUp, up ? 1u : 0u, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("[sns] ADSP IPCRTR state=%s\r\n", up ? "UP" : "DOWN");
+    if (!up) toneUpdate(ToneNews::Lost);
     if (up && !gSns->helloSent) {
         gSns->helloSent = 1u;
         adspQrtrSendHelloAndServloc(5u); // ADSP node is 5 on SM8845P
@@ -2038,6 +2129,7 @@ static void snsStopAll() {
     for (uint32_t k = 0u; k < kKindCount; ++k) {
         if (gSns->slots[k].active) (void)snsSetStream(k, false, 0u);
     }
+    toneUpdate(ToneNews::Lost);
     sm8845_usbcon_printf("[sns] stopped all active sensor streams\r\n");
 }
 
@@ -2159,6 +2251,8 @@ extern "C" void opd2515_sensors_init(void) {
     orientFilterInit(gSns->orientFilter);
     opd2515_aux::autoBrightnessInit(gSns->alsState, 55u);
     opd2515_aux::hallCoverInit(gSns->hallState, true);
+    gSns->tone = opd2515_tone::Tone{};
+    gSns->toneLock = IOLockAlloc();
     gSns->activeAlsKind = -1;
     gSns->hallPendingOff = -1;
     uint32_t bootAls = 0u;
@@ -2268,6 +2362,8 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
             gSns->activeAlsKind >= 0 ? kKindNames[gSns->activeAlsKind] : "none",
             gSns->alsState.lastRawMilliLux, gSns->alsState.compMilliLux,
             gSns->alsState.currentPct, gSns->alsState.targetPct, gSns->alsState.updates);
+    } else if (strcmp(sub, "tone") == 0 || strncmp(sub, "tone ", 5) == 0) {
+        toneCmd(sub[4] == ' ' ? sub + 5 : "");
     } else if (strcmp(sub, "hall") == 0 || strncmp(sub, "hall ", 5) == 0) {
         const char *m = (sub[4] == ' ') ? (sub + 5) : "status";
         while (*m == ' ') ++m;
@@ -2290,9 +2386,14 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
             opd2515_buttons_is_screen_off());
     } else {
         sm8845_usbcon_printf(
-            "\r\n[sns] commands: s6 sns <status|list|attach|detach|probe|start [hz]|stop|read|orient [...]|fake <...>|als <on|off|status|fake <lux>>|hall <on|off|status|fake_close|fake_open>>\r\n");
+            "\r\n[sns] commands: s6 sns <status|list|attach|detach|probe|start [hz]|stop|read|orient [...]|fake <...>|als <on|off|status|fake <lux>>|tone [fake <K>|fake off]|hall <on|off|status|fake_close|fake_open>>\r\n");
     }
     return 1;
+}
+
+extern "C" void opd2515_sensors_set_tone(uint32_t on) {
+    __atomic_store_n(&gToneOn, on, __ATOMIC_RELEASE);
+    toneUpdate(ToneNews::Setting);
 }
 
 extern "C" void opd2515_sensors_set_orient_cb(void (*cb)(int32_t orient, uint32_t seq)) {
@@ -2325,6 +2426,7 @@ extern "C" void opd2515_sensors_set_sleep(int sleeping) {
                                  gSns->wasLightActiveBeforeSleep ? 1u : 0u);
         }
     } else {
+        toneUpdate(ToneNews::Woke);   // before the sensor speaks again: its first word counts
         if (__atomic_exchange_n(&gSns->sleeping, 0u, __ATOMIC_ACQ_REL) == 1u) {
             if (gSns->wasDoActiveBeforeSleep)    (void)snsSetStream(kKindDevOrient, true, 0u);
             if (gSns->wasAccelActiveBeforeSleep) (void)snsSetStream(kKindAccel, true, gSns->snsAccelHz);
@@ -2336,6 +2438,7 @@ extern "C" void opd2515_sensors_set_sleep(int sleeping) {
                                  gSns->wasDoActiveBeforeSleep ? 1u : 0u,
                                  gSns->wasLightActiveBeforeSleep ? 1u : 0u);
         }
+        if (!gSns->slots[kKindWiseRgb].active) toneUpdate(ToneNews::Lost);
     }
 }
 

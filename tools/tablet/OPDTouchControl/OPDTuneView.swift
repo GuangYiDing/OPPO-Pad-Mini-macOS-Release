@@ -499,6 +499,11 @@ struct OPDTuneSettingsView: View {
                     en: "Makes white warmer, for reading in the evening. The panel gives less blue and green light for it, so the picture also gets a little darker. An external display does not change.",
                     zh: "让白色偏暖，适合晚上阅读。屏幕会少发一些蓝光和绿光，所以画面也会稍暗。外接屏不受影响。"
                 ))
+                Toggle(OPDL10n.s(en: "White follows the ambient light (True Tone)", zh: "原彩显示（白色随环境光变化）"), isOn: Binding(get: { tune[.screenTone] == 1 }, set: { tune.set(.screenTone, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "Under yellowish light the screen slowly gets a little warmer, within about 20 seconds. It does not change while the room is too dark to tell the color of the light. If a color temperature is set above as well, the warmer one is used.",
+                    zh: "灯光偏黄时，屏幕会在约 20 秒内慢慢变暖一点。环境太暗、看不出灯光颜色时保持不变。如果上面也设了屏幕色温，取更暖的一个。"
+                ))
             }
             .disabled(!tune.serviceInstalled)
 

@@ -16,6 +16,7 @@
 #include <vector>
 #include "Opd2515DispGate.h"
 #include "Opd2515Colour.h"
+#include "Opd2515Tone.h"
 
 #define CHECK(x) do { if (!(x)) { std::printf("panel_mask_rebuild_host_test: line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 
@@ -316,9 +317,11 @@ void test_colour_change_keeps_mask() {
 // The setting changes while the display has no power: the wake shows the new white. `lost`: the blocks came back at their reset values.
 void colourInTheDark(uint32_t before, uint32_t after, bool lost) {
     boot(1u, before);
+    gColourUser = before;
+    gColourTone = 0u;
     gSaveLosesPower = lost;
     CHECK(opd2515_dpu_power_save() == 0);
-    CHECK(colourSet(after));
+    CHECK(colourSet(&gColourUser, after));
     gRestoreRc = lost ? 1 : 0;
     uint32_t bank = 0;
     CHECK(powerBackLocked(&bank) == gRestoreRc);
@@ -336,6 +339,41 @@ void test_setting_while_dark() {
         colourInTheDark(0u, 4000u, lost);
         colourInTheDark(5000u, 0u, lost);
     }
+}
+
+// The setting and True Tone share the panel's white: the warmer one shows, and either of them can leave.
+void test_two_wishes() {
+    boot();
+    gColourUser = gColourTone = 0u;
+    wake();
+    const auto shows = [](uint32_t kelvin) {
+        gModel.frame();
+        return gColourKelvin == kelvin && gModel.active[kPccUnit[1]] == (kelvin != 0u ? 1u : 0u) &&
+               (kelvin == 0u || gModel.active[kPccUnit[1] + kPccBlue] == opd2515_colour::fromKelvin(kelvin).b);
+    };
+    CHECK(colourSet(&gColourTone, 5500u) && shows(5500u));
+    CHECK(colourSet(&gColourUser, 4000u) && shows(4000u));
+    CHECK(colourSet(&gColourTone, 5000u) && shows(4000u));
+    CHECK(colourSet(&gColourUser, 0u) && shows(5000u));
+    CHECK(colourSet(&gColourTone, 0u) && shows(0u) && unitsOn());
+}
+
+// A colour that is asked for before direct scan-out runs: nothing is written then, and it is there with the first frame afterwards.
+void test_setting_before_direct() {
+    boot();
+    wake();
+    gColourUser = gColourTone = 0u;
+    colourStart();
+    gModel.frame();
+    CHECK(gColourKelvin == 0u && !colourShown() && unitsOn());   // nobody asked
+    gDir.live = false;
+    CHECK(!colourSet(&gColourUser, 4000u));
+    gModel.frame();
+    CHECK(!colourShown());
+    gDir.live = true;
+    colourStart();
+    gModel.frame();
+    CHECK(colourShown() && unitsOn() && gColourKelvin == 4000u && gModel.active[kPccUnit[0] + kPccBlue] == opd2515_colour::fromKelvin(4000u).b);
 }
 
 // Direct scan-out ends while the mask is written after a rebuild: its configuration goes back, the corners stay unmasked.
@@ -425,6 +463,8 @@ int main() {
     test_serial_colour_during_mask_flush();
     test_colour_change_keeps_mask();
     test_setting_while_dark();
+    test_two_wishes();
+    test_setting_before_direct();
     test_direct_scanout_ends_during_write();
     test_nothing_lost_nothing_written();
     test_rebuild_failed();

@@ -13,6 +13,7 @@ void opd2515_sensors_init(void);
 int  opd2515_sensors_handle_s6_cmd(const char *arg);
 
 // Orientation & telemetry hooks for TouchHid (Phase R2) and Stage 7D sleep (Phase R3.3)
+void     opd2515_sensors_set_tone(uint32_t on);   // screen.tone: the white follows the light of the room
 void     opd2515_sensors_set_orient_cb(void (*cb)(int32_t orient, uint32_t seq));
 int32_t  opd2515_sensors_get_orient(uint32_t *out_seq);
 void     opd2515_sensors_set_sleep(int sleeping);

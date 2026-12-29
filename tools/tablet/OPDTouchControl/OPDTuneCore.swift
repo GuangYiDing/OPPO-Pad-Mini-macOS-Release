@@ -17,6 +17,7 @@ enum OPDTuneKey: String, CaseIterable {
     case screenAod = "screen.aod", screenAodStyle = "screen.aodstyle", screenAodFrom = "screen.aodfrom", screenAodTo = "screen.aodto", screenAodSleep = "screen.aodsleep"
     case clock12 = "clock.h12", clockChinese = "clock.zh"
     case screenKelvin = "screen.kelvin"
+    case screenTone = "screen.tone"
 
     var stock: Int {
         switch self {
@@ -31,6 +32,7 @@ enum OPDTuneKey: String, CaseIterable {
         case .cpuMaxMiddle, .cpuMaxPrime: return 0...3801
         case .cpuMin: return 0...2400
         case .screenKelvin: return 0...6940
+        case .screenTone: return 0...1
         case .cpuHold: return 0...3300
         case .cpuHoldMs: return 0...600_000
         case .cpuWall: return 0...OPDTunePolicy.wallMaxC
