@@ -18,6 +18,7 @@
 #include "Opd2515CameraSensorTables.h"
 #include "Opd2515CameraStop.h"
 #include "Opd2515CameraAf.h"
+#include "Opd2515CameraExposure.h"
 #include "Opd2515HwMon.h"
 #include "Opd2515IrqSleep.h"
 #include "Opd2515Rproc.h"
@@ -48,6 +49,7 @@ using namespace opd2515_cam_csid;
 
 namespace {
 
+namespace ae = opd2515_cam_ae;
 namespace af = opd2515_cam_af;
 namespace irqs = opd2515_irq_sleep;
 namespace slots = opd2515_cam_ring;
@@ -362,10 +364,13 @@ struct StreamState {
     uint32_t  stride;
     uint32_t  slotBytes;
     uint32_t  vts;
+    uint32_t  baseVts;         // vts of the mode; vts itself is a little longer while lamps are looked at (Opd2515CameraExposure.h)
     uint32_t  blackLevel;
     uint32_t  expLines;
     uint32_t  gainQ10;
     uint32_t  lastGreenMean8;
+    SmartSensExpRegs sent;     // exposure and gain the sensor has now, if sentAll
+    bool      sentAll;
 
     // Teardown tracking flags
     bool      csiLdoOn;
@@ -425,6 +430,14 @@ struct StreamState {
     uint32_t  waitToken;
 };
 
+// The automatic exposure with the setting camera.auto. On the heap: the static data of the drivers is full.
+struct AutoExposure {
+    ae::Control control;
+    ae::Stats   stats;         // of the last frame; only the thread of the stream writes it
+    bool        begun;         // `control` belongs to the stream that runs
+    uint32_t    errors;        // the sensor did not take an exposure
+};
+
 struct CamState {
     IOLock   *lock;
     bool      inited;
@@ -460,6 +473,10 @@ struct CamState {
     int32_t   vtsOverride;     // -1 = default (kFrontBinVts30 / kRearBinVts30), else override value
     bool      pattern;         // "cam pattern on", for the next start
     uint32_t  irqWant;         // the setting camera.irq, for the next start
+    volatile uint32_t autoWant; // the setting camera.auto, at once
+    volatile uint32_t mains;   // the setting camera.hz: 50, 60, 0 = find out
+    uint8_t   foundHz;         // lamps of the last stream
+    AutoExposure *autoEx;      // there once camera.auto was on
 
     IOBufferMemoryDescriptor *shmDesc;
     uint8_t                  *shmBase;
@@ -1306,21 +1323,35 @@ bool applySensorExpGainLocked(CamId cam, uint32_t lines, uint32_t gainQ10, bool 
     BitBangI2c i2c = { isFront ? &gC.fSda : &gC.rSda, isFront ? &gC.fScl : &gC.rScl };
     const uint8_t addr7 = isFront ? kFrontI2cAddr7 : kRearI2cAddr7;
     const SmartSensExpRegs r = encodeSmartSensExposure(cam, lines, gC.st.vts, gainQ10);
+    // A quarter of a millisecond each. camera.auto may write with every frame, so what the sensor has already is left out.
+    const SmartSensExpRegs had = gC.st.sent;
+    const bool all = !gC.st.sentAll;
     bool ok = true;
+    const auto put = [&](uint16_t reg, uint8_t val) { ok = i2c.writeReg8(addr7, reg, val) && ok; };
+    const bool vts  = writeVts || all;
+    const bool time = all || r.expHi != had.expHi || r.expMid != had.expMid || r.expLo != had.expLo;
+    const bool gain = all || r.coarseGain != had.coarseGain || r.fineGain != had.fineGain;
+    if (!vts && !time && !gain) return true;
     // SmartSens atomic Group Hold (0x3812=0x00 begin, 0x3812=0x30 commit at next frame VSYNC):
     // prevents split exposure/gain register updates from tearing across the narrow 1.25 ms 13MP blanking window.
-    ok &= i2c.writeReg8(addr7, 0x3812u, 0x00u);
-    if (writeVts) {
-        ok &= i2c.writeReg8(addr7, 0x320eu, r.vtsHi);
-        ok &= i2c.writeReg8(addr7, 0x320fu, r.vtsLo);
+    put(0x3812u, 0x00u);
+    if (vts) {
+        put(0x320eu, r.vtsHi);
+        put(0x320fu, r.vtsLo);
     }
-    ok &= i2c.writeReg8(addr7, 0x3e00u, r.expHi);
-    ok &= i2c.writeReg8(addr7, 0x3e01u, r.expMid);
-    ok &= i2c.writeReg8(addr7, 0x3e02u, r.expLo);
-    ok &= i2c.writeReg8(addr7, 0x3e06u, 0x00u);
-    ok &= i2c.writeReg8(addr7, r.coarseGainAddr, r.coarseGain);
-    ok &= i2c.writeReg8(addr7, r.fineGainAddr,   r.fineGain);
-    ok &= i2c.writeReg8(addr7, 0x3812u, 0x30u);
+    if (time) {
+        put(0x3e00u, r.expHi);
+        put(0x3e01u, r.expMid);
+        put(0x3e02u, r.expLo);
+    }
+    if (all) put(0x3e06u, 0x00u);
+    if (gain) {
+        put(r.coarseGainAddr, r.coarseGain);
+        put(r.fineGainAddr,   r.fineGain);
+    }
+    put(0x3812u, 0x30u);
+    gC.st.sent    = r;
+    gC.st.sentAll = ok;
     return ok;
 }
 
@@ -1569,6 +1600,56 @@ void afOnFrame(const uint8_t *frame, uint32_t w, uint32_t h, uint32_t stride, ui
     IOLockUnlock(gC.lock);
 }
 
+// The setting camera.auto, for every frame. The measurement runs without the lock; it takes about 0.1 ms. `hold`: the focus is
+// being searched.
+__attribute__((noinline))
+void autoOnFrame(CamId cam, const uint8_t *frame, uint32_t w, uint32_t h, uint32_t stride, uint32_t black, uint64_t seq, bool hold) {
+    AutoExposure &a = *gC.autoEx;
+    ae::measure(frame, w, h, stride, black, &a.stats);
+
+    IOLockLock(gC.lock);
+    if (gC.st.active && !gC.st.stopReq && gC.st.cam == cam) {
+        const ae::Sensor sensor = { cam == kCamFront ? kFrontLinePs : kRearLinePs, gC.st.baseVts };
+        ae::Control &c = a.control;
+        ae::Spot spot = {};
+        if (__atomic_load_n(&gRoiActive, __ATOMIC_RELAXED) != 0u) {
+            const uint32_t packed = __atomic_load_n(&gAfRoiPacked, __ATOMIC_RELAXED);
+            spot.on = true;
+            mapUprightPctToSensorPct(cam, currentDisplayRotDeg(), (packed >> 8) & 0xffu, packed & 0xffu, false, &spot.xPct, &spot.yPct);
+        }
+        if (!a.begun) ae::begin(&c, sensor, gC.st.expLines, gC.st.gainQ10, gC.foundHz);
+        a.begun = true;
+        const uint8_t hz = c.hz;
+        const ae::Step step = ae::onFrame(&c, static_cast<uint8_t>(gC.mains), sensor, a.stats, seq, hold, spot);
+        gC.foundHz = c.hz;
+        if (c.hz != hz) {
+            sm8845_usbcon_printf("[cam] lamps on %u Hz mains (bands %u of 1000)\r\n", c.hz, c.lamps.permille[c.hz == 50u ? 0 : 1]);
+        }
+        if (step.write || step.writeVts) {
+            gC.st.vts = step.vts;
+            if (applySensorExpGainLocked(cam, step.ask.lines, step.ask.gain, step.writeVts)) {
+                gC.st.expLines = step.ask.lines;
+                gC.st.gainQ10  = step.ask.gain;
+            } else {        // nobody knows what the sensor has now: all of it again, and a fresh beginning with the next frame
+                a.errors++;
+                gC.st.vts = gC.st.baseVts;
+                (void)applySensorExpGainLocked(cam, gC.st.expLines, gC.st.gainQ10);
+                a.begun = false;
+            }
+        }
+    }
+    IOLockUnlock(gC.lock);
+}
+
+// Back to the frame length of the mode when the setting is switched off while frames were longer.
+__attribute__((noinline))
+void autoEndLocked() {
+    gC.autoEx->begun = false;
+    if (gC.st.vts == gC.st.baseVts) return;
+    gC.st.vts = gC.st.baseVts;
+    (void)applySensorExpGainLocked(gC.st.cam, gC.st.expLines, gC.st.gainQ10);
+}
+
 // What irqs::sleepForWork() asks. Only the thread of the stream uses it, and every stop waits for that thread, so the clocks are on.
 struct LinePort {
     bool kicked() const { return __atomic_load_n(&gLine.kick, __ATOMIC_ACQUIRE) != 0u; }
@@ -1684,13 +1765,24 @@ void streamWorkerThread(void *, wait_result_t) {
             IOLockUnlock(gC.lock);
             continue;
         }
+        const bool     aeHeld = cam == kCamRear && af::focusRuns(gC.af) && af::holdsExposure(gC.af.search);
         const af::FrameWork work = af::frameWork(&gC.af, cam == kCamRear, doAe, &aeRests);
+        const uint64_t seq = gC.st.frameSeq;
+        const bool automatic = gC.autoWant != 0u && gC.autoEx != nullptr;
+        if (!automatic && gC.autoEx && gC.autoEx->begun) {
+            autoEndLocked();
+            aeRests = false;
+        }
         IOLockUnlock(gC.lock);
 
         // Run ultra-fast subsampled flicker-free damped AE (<0.05 ms) AFTER userspace is already debayering!
         // Uses 75% tap ROI + 25% full-frame weighted metering when user tapped screen (both Front & Rear).
         bool aeMoved = false;
-        if (work.exposure) {
+        if (automatic) {
+            if (doAe && burst > 0u) __atomic_sub_fetch(&gAeBurstFrames, 1u, __ATOMIC_RELAXED);   // else only the focus looks at it
+            autoOnFrame(cam, slotPtr, w, h, strd, bl, seq, aeHeld);
+            aeRests = ae::steadyEnough(gC.autoEx->control);
+        } else if (work.exposure) {
             uint32_t gMean8 = 0u;
             if (__atomic_load_n(&gRoiActive, __ATOMIC_RELAXED) != 0u) {
                 const uint32_t packed = __atomic_load_n(&gAfRoiPacked, __ATOMIC_RELAXED);
@@ -1717,7 +1809,7 @@ void streamWorkerThread(void *, wait_result_t) {
             }
             IOLockUnlock(gC.lock);
         }
-        // One turn writes to the sensor or to the motor, never to both.
+        // The exposure moves in larger steps without the setting: the lens is not looked after in the same turn.
         if (work.lens && !aeMoved) afOnFrame(slotPtr, w, h, strd, bl, aeRests);
     }
 }
@@ -1788,6 +1880,7 @@ bool startStreamLocked(CamId cam, bool fullRes = false) {
         ? (fullRes ? kFrontDefaultVts : kFrontBinVts30)
         : (fullRes ? kRearDefaultVts  : kRearBinVts30);
     gC.st.vts         = (gC.vtsOverride > 0) ? static_cast<uint32_t>(gC.vtsOverride) : defaultVts;
+    gC.st.baseVts     = gC.st.vts;
     gC.st.blackLevel  = isFront ? 65u : 64u;
     __atomic_store_n(&gAfRoiPacked, (50u << 8) | 50u, __ATOMIC_RELAXED);
     __atomic_store_n(&gRoiActive, 0u, __ATOMIC_RELAXED);
@@ -1795,6 +1888,7 @@ bool startStreamLocked(CamId cam, bool fullRes = false) {
     // Start on exact 50 Hz (10 ms) multiples: Rear 1920/1280 lines (30/20 ms), Front 1500/1000 lines (30/20 ms)
     gC.st.expLines    = isFront ? (fullRes ? 1500u : 1000u) : (fullRes ? 1920u : 1280u);
     gC.st.gainQ10     = 0x1000u; // 4x initial analog gain
+    if (gC.autoEx) gC.autoEx->begun = false;
 
     // Fill active frame extent (+64 KiB guard) with 0xa5 sentinel
     const uint32_t frameBytes = gC.st.stride * gC.st.height;
@@ -2193,6 +2287,21 @@ void cmdCamAf(const char *arg) {
     }
 }
 
+// What the setting camera.auto does now. Numbers of the exposure only, nothing of the picture.
+__attribute__((noinline))
+void printAutoLocked() {
+    sm8845_usbcon_printf("[cam] auto=%u hz=%u\r\n", gC.autoWant, gC.mains);
+    const AutoExposure *a = gC.autoEx;
+    if (!gC.st.active || !a || !a->begun) return;
+    const ae::Control &c = a->control;
+    const uint64_t us = static_cast<uint64_t>(gC.st.expLines) * (gC.st.cam == kCamFront ? kFrontLinePs : kRearLinePs) / 1000000ULL;
+    sm8845_usbcon_printf("[cam] %s: lines=%u (%llu us, %u flashes) gain=%u/1024 mean=%u off by %d/256 EV %s\r\n",
+                         gC.st.cam == kCamFront ? "front" : "rear", gC.st.expLines, static_cast<unsigned long long>(us), c.flashes,
+                         gC.st.gainQ10, a->stats.mean / 16u, c.error, c.steady ? "steady" : "moving");
+    sm8845_usbcon_printf("[cam] lamps: %u Hz, bands 100/s=%u 120/s=%u of 1000, looks=%u changes=%u; vts=%u/%u errors=%u\r\n",
+                         c.hz, c.lamps.permille[0], c.lamps.permille[1], c.looks, c.changes, gC.st.vts, gC.st.baseVts, a->errors);
+}
+
 __attribute__((noinline))
 int cmdCam(const char *line) {
     if (!line || strncmp(line, "cam", 3) != 0) return 0;
@@ -2269,6 +2378,8 @@ int cmdCam(const char *line) {
                              gC.st.unreportedCnt, gC.st.waitCnt, gC.st.silentCnt, kCsid0IntId, gC.st.irq ? 1u : 0u,
                              static_cast<unsigned long long>(__atomic_load_n(&gLine.taken, __ATOMIC_ACQUIRE)), gLine.watch.lost,
                              gLine.watch.inARow, gC.st.book.queued, fifo);
+    } else if (strcmp(arg, "auto") == 0) {
+        printAutoLocked();
     } else if (strcmp(arg, "cc") == 0) {
         surveyCamCcLocked();
     } else if (strcmp(arg, "probe front") == 0) {
@@ -2320,7 +2431,7 @@ int cmdCam(const char *line) {
         }
         sm8845_usbcon_printf("[cam] vtsOverride=%d\r\n", gC.vtsOverride);
     } else {
-        sm8845_usbcon_printf("[cam] usage: cam status|cc|probe front|probe rear|grab front [n]|grab rear [n]|stream start|stop|af [on|off|once|pos <n>]|pattern on|off|phyexit <n>|physel <n>|vts <n>|off\r\n");
+        sm8845_usbcon_printf("[cam] usage: cam status|auto|cc|probe front|probe rear|grab front [n]|grab rear [n]|stream start|stop|af [on|off|once|pos <n>]|pattern on|off|phyexit <n>|physel <n>|vts <n>|off\r\n");
     }
     IOLockUnlock(gC.lock);
     return 1;
@@ -2442,6 +2553,15 @@ extern "C" void *opd2515_camera_uc_get_shm_desc(void) {
     return d;
 }
 
+extern "C" void opd2515_camera_set_auto(uint32_t on) {
+    if (on != 0u && !gC.autoEx) {
+        AutoExposure *a = IONewZero(AutoExposure, 1);
+        if (!a) return;       // the exposure goes on as without the setting
+        __atomic_store_n(&gC.autoEx, a, __ATOMIC_RELEASE);
+    }
+    gC.autoWant = on;
+}
+
 extern "C" void opd2515_camera_init(void) {
     if (gC.inited) return;
     gC.inited = true;
@@ -2495,6 +2615,7 @@ extern "C" uint32_t opd2515_camera_get_af_roi(void) {
 }
 
 extern "C" void opd2515_camera_set_irq(uint32_t on) { gC.irqWant = on; }
+extern "C" void opd2515_camera_set_hz(uint32_t hz) { gC.mains = (hz == 50u || hz == 60u) ? hz : 0u; }
 
 extern "C" void opd2515_camera_set_screen_off(int off) {
     if (!gC.lock || off == 0) return;
