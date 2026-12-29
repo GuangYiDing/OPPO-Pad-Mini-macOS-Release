@@ -121,6 +121,17 @@ static inline void audiox_reset_warm_stream(PersonalEq *eq, uint64_t *rd_pos,
     peq_reset(eq);
 }
 
+// Initialize the stopped AudioUnit's stream cursor and discard stale FIFO
+// data. Both profiles start with the same target prefill; only warm clears EQ.
+static inline void audiox_prepare_stream_start(AudioxTuning profile, PersonalEq *eq,
+        uint64_t *rd_pos, uint32_t *in_frames, uint32_t *out_rd, uint32_t *out_wr,
+        uint64_t write_pos, uint32_t prefill_frames) {
+    *rd_pos = write_pos > prefill_frames ? write_pos - prefill_frames : 0;
+    *in_frames = *out_rd = *out_wr = 0;
+    if (profile == AUDIOX_TUNING_WARM)
+        audiox_reset_warm_stream(eq, rd_pos, in_frames, out_rd, out_wr, *rd_pos);
+}
+
 // Return 1 when the selected route processed the block. The stock path is
 // handled by the original DSP engine; bypass must be an exact copy.
 static inline int audiox_process_tuning(PersonalEq *eq, AudioxRenderMode mode,

@@ -599,10 +599,9 @@ int main(int argc, char **argv) {
         uint32_t gen = atomic_load_explicit(&ctx.shm->io_gen, memory_order_acquire);
         if (running && !ctx.au_started) {
             uint64_t wr = atomic_load_explicit(&ctx.shm->write_frames, memory_order_acquire);
-            ctx.rd_pos = (wr > TARGET_PREFILL_FRAMES) ? (wr - TARGET_PREFILL_FRAMES) : 0;
-            ctx.in_accum_frames = 0;
-            ctx.out_rd = ctx.out_wr = 0;
-            if(ctx.tuning==AUDIOX_TUNING_WARM) reset_warm_stream(&ctx,wr,gen);
+            audiox_prepare_stream_start(ctx.tuning, &ctx.user_eq, &ctx.rd_pos,
+                &ctx.in_accum_frames, &ctx.out_rd, &ctx.out_wr, wr, TARGET_PREFILL_FRAMES);
+            if (ctx.tuning == AUDIOX_TUNING_WARM) ctx.render_io_gen = gen;
             ctx.previous_render_mode=-1;
             ctx.last_io_gen = gen;
             mirror_hw_volume(ctx.hw_dev, hw_scalar, ctx.cur_muted);
