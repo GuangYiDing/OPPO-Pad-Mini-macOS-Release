@@ -38,6 +38,7 @@
 #include "Opd2515Dp.h"
 #include "Opd2515DpWide.h"
 #include "Opd2515DpProto.h"
+#include "Opd2515PanelWatch.h"
 
 extern "C" void opd2515_backlight_publish(int pct);
 extern "C" int opd2515_buttons_is_screen_off(void);
@@ -453,6 +454,12 @@ static IOSimpleLock *gVblankSpinLock = nullptr;
 // Preserve the attempted entry mask even if recovery immediately exits ULPS.
 static OpdPanelResult gPanelResult = {0, 0, 0, 0, 0, false, false, "none", 0};
 static bool gPanelAsleep = false; // guarded by gDsiLock
+// The panel is looked at every few seconds while it is lit (Opd2515PanelWatch.h).
+static volatile uint32_t gPanelWatchOn = 1u;         // `dpu watch 0|1`, opd-panelwatch=0
+static volatile uint32_t gPanelWatchTest = 0u;       // `dpu watch test <n>`: so many answers count as wrong
+static opd2515_panelwatch::Watch gPanelWatch = {};   // only the watching thread writes it
+static uint32_t gPanelWatchWord = 0u;                // the last answer
+static volatile uint32_t gPanelWatchOver = 0u;       // its thread has ended together with direct scan-out
 static opd2515_disp::DsiCmdBatch gFpsBatch;
 static opd2515_disp::DpuVblankState gVblank;
 static volatile uint32_t gVblankOptIn = 0u; // Hot-Toggle First: default OFF unless dpu-hw-vblank=1
@@ -1061,7 +1068,9 @@ void runDsiUlpsTest() {
     if (gDsiLock) IOLockUnlock(gDsiLock);
 }
 
-void runDsiDcsRead() {
+// `word`: for the answer, and nothing is printed then.
+bool runDsiDcsRead(uint32_t *word = nullptr) {
+    bool ok = false;
     volatile uint8_t *dsi = nullptr, *pkt = nullptr;
     IOMemoryMap *dsiMap = mapMmio(kDsi0Phys, kDsi0Size, &dsi);
     IOMemoryMap *pktMap = mapMmio(kDsiPktPhys, 0x1000u, &pkt);
@@ -1069,25 +1078,28 @@ void runDsiDcsRead() {
         sm8845_usbcon_printf("[dpu] dcs_read: map failed\r\n");
         if (dsiMap) dsiMap->release();
         if (pktMap) pktMap->release();
-        return;
+        return false;
     }
     // 1. SET_MAXIMUM_RETURN_PACKET_SIZE = 1 (dt=0x37, p0=1, p1=0, flags=0x80)
     uint32_t mrps[1] = { 0x80370001u };
     // Clear readback counter
     mmioWr32(dsi, kDsiRdbkCtl, 1u);
     mmioWr32(dsi, kDsiRdbkCtl, 0u);
-    if (dsi0SendDma(dsi, pkt, mrps, 1u, 4u, "MRPS(1)")) {
+    if (dsi0SendDma(dsi, pkt, mrps, 1u, 4u, "MRPS(1)", word != nullptr)) {
         // 2. DCS_READ reg 0x0a (get_power_mode, expect 0x9c): dt=0x06, p0=0x0a, p1=0, flags=0xa0 (last|BTA)
         uint32_t rd0a[1] = { 0xa006000au };
-        if (dsi0SendDma(dsi, pkt, rd0a, 1u, 4u, "DCS_RD(0x0a)")) {
+        if (dsi0SendDma(dsi, pkt, rd0a, 1u, 4u, "DCS_RD(0x0a)", word != nullptr)) {
             IODelay(200);
             uint32_t r0 = mmioRd32(dsi, kDsiRdbk0);
             uint32_t r1 = mmioRd32(dsi, kDsiRdbk0 + 4u);
-            sm8845_usbcon_printf("[dpu] dcs_read 0x0a: RDBK0=0x%08x RDBK1=0x%08x (expect dt=0x21 val=0x9c)\r\n", r0, r1);
+            ok = true;
+            if (word) *word = r0;
+            else sm8845_usbcon_printf("[dpu] dcs_read 0x0a: RDBK0=0x%08x RDBK1=0x%08x (expect dt=0x21 val=0x9c)\r\n", r0, r1);
         }
     }
     pktMap->release();
     dsiMap->release();
+    return ok;
 }
 
 void runDsiBacklight(uint32_t level, bool allowHbm = false) {
@@ -1373,7 +1385,7 @@ void runProbeMask(uint32_t mask) {
     }
     if (mask & kMaskDcsRead) {
         if (gDsiLock) IOLockLock(gDsiLock);
-        if (!gPanelAsleep) runDsiDcsRead();
+        if (!gPanelAsleep) (void)runDsiDcsRead();
         if (gDsiLock) IOLockUnlock(gDsiLock);
     }
     if (mask & kMaskBlSet) {
@@ -1467,7 +1479,8 @@ int opd2515DpuUsbconCmd(const char *line) {
             "  dpu dcs_read      - read BOE XN254 panel power mode (DCS 0x0a, expect 0x9c)\r\n"
             "  dpu bl <1..3515|N%%> - set BOE XN254 OLED brightness via DSI0 DCS 0x51\r\n");
         sm8845_usbcon_printf(
-            "  dpu colour [2610..6940|off] - colour temperature of the panel in kelvin\r\n");
+            "  dpu colour [2610..6940|off] - colour temperature of the panel in kelvin\r\n"
+            "  dpu watch [0|1|test <0..20>] - ask the lit panel every 5 s if it is still on, and restart it if not\r\n");
         sm8845_usbcon_printf(
             "  dpu hbm <3516..4094> - set BOE XN254 HBM brightness (0xdbe..0xffe)\r\n"
             "  dpu fps [60|90|120|144] - query or switch BOE XN254 hardware refresh rate\r\n"
@@ -1483,6 +1496,22 @@ int opd2515DpuUsbconCmd(const char *line) {
     if (strcmp(arg, "dsi") == 0)      { launchWorker(kMaskDsi);     return 1; }
     if (strcmp(arg, "smmu") == 0)     { launchWorker(kMaskSmmu);    return 1; }
     if (strcmp(arg, "dcs_read") == 0) { launchWorker(kMaskDcsRead); return 1; }
+    if (strcmp(arg, "watch") == 0 || strncmp(arg, "watch ", 6) == 0) {
+        uint32_t v = 0u;
+        if (strncmp(arg, "watch test ", 11) == 0 && parseU32DecOrHex(arg + 11, v) && v <= 20u) {
+            __atomic_store_n(&gPanelWatchTest, v, __ATOMIC_RELEASE);
+        } else if (arg[5] == ' ' && parseU32DecOrHex(arg + 6, v) && v <= 1u) {
+            __atomic_store_n(&gPanelWatchOn, v, __ATOMIC_RELEASE);
+        } else if (arg[5] == ' ') {
+            sm8845_usbcon_printf("\r\n[dpu] usage: dpu watch [0|1|test <0..20>]\r\n");
+            return 1;
+        }
+        const opd2515_panelwatch::Watch w = gPanelWatch;
+        sm8845_usbcon_printf("\r\n[dpu] watch=%u looks=%u odd=%u silent=%u restarted=%u helped=%u left alone=%u last answer=0x%08x%s\r\n",
+                             gPanelWatchOn, w.looks, w.odd, w.silent, w.restarted, w.helped, w.alone ? 1u : 0u, gPanelWatchWord,
+                             __atomic_load_n(&gPanelWatchOver, __ATOMIC_ACQUIRE) != 0u ? " OVER until the next start" : "");
+        return 1;
+    }
     if (strcmp(arg, "direct") == 0) {
         uint32_t fsr = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
         const MdssUse use;
@@ -2540,6 +2569,73 @@ static void idleGuard(void) {
     if (launch) launchWorker(kMaskFpsIdle);
 }
 
+// Asleep and awake again, with the commands and the waits of the power key. Under gDsiLock, the panel lit.
+static bool panelRestartLocked(void) {
+    volatile uint8_t *dsi = nullptr, *pkt = nullptr;
+    IOMemoryMap *dsiMap = mapMmio(kDsi0Phys, kDsi0Size, &dsi);
+    IOMemoryMap *pktMap = mapMmio(kDsiPktPhys, 0x1000u, &pkt);
+    bool ok = false;
+    if (dsiMap && pktMap) {
+        (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);   // no tearing signal comes from a sleeping panel
+        const uint32_t level = opd2515_dpu_get_backlight_dbv();
+        const uint32_t dark[2] = {0xc0390003u, 0x00000051u};
+        const uint32_t bl[2] = {0xc0390003u, 0x51u | (((level >> 8) & 0xffu) << 8) | ((level & 0xffu) << 16)};
+        const uint32_t off = 0x80050028u, in = 0x80050010u, out = 0x80050011u, on = 0x80050029u;
+        (void)dsi0SendDma(dsi, pkt, dark, 2u, 8u, "DCS_BL(0)");
+        IOSleep(16);
+        (void)dsi0SendDma(dsi, pkt, &off, 1u, 4u, "DCS_DISPOFF(0x28)");
+        IOSleep(20);
+        (void)dsi0SendDma(dsi, pkt, &in, 1u, 4u, "DCS_SLPIN(0x10)");
+        IOSleep(120);
+        ok = dsi0SendDma(dsi, pkt, &out, 1u, 4u, "DCS_SLPOUT(0x11)");
+        IOSleep(120);
+        ok = aodLeaveLateLocked(dsi, pkt) && ok;   // the clock's low power mode, if the panel had not taken the way out
+        ok = dsi0SendDma(dsi, pkt, &on, 1u, 4u, "DCS_DISPON(0x29)") && ok;
+        IOSleep(20);
+        ok = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(restore)") && ok;
+        opd2515_disp::vblankResume(&gVblank);
+    }
+    if (dsiMap) dsiMap->release();
+    if (pktMap) pktMap->release();
+    return ok;
+}
+
+// The DisplayPort watcher calls this about every 100 ms.
+static void panelWatch(void) {
+    using namespace opd2515_panelwatch;
+    if (!gDsiLock || !IOLockTryLock(gDsiLock)) return;   // somebody is talking to the panel: at the next round
+    const auto nowMs = [] {
+        uint64_t ns = 0ULL;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        return static_cast<uint32_t>(ns / NSEC_PER_MSEC);
+    };
+    const bool lit = __atomic_load_n(&gPanelWatchOn, __ATOMIC_ACQUIRE) != 0u && !gPanelAsleep && !opd2515_dispgate::isClosed(gMdss) &&
+                     opd2515_buttons_is_screen_off() == 0 && __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) == 0u;
+    const Do what = step(gPanelWatch, nowMs(), lit);
+    uint32_t word = 0u, mode = 0u;
+    bool ok = false;
+    if (what == Do::Read) {
+        const bool said = runDsiDcsRead(&word) && answer(word, mode);
+        gPanelWatchWord = word;
+        const uint32_t test = __atomic_load_n(&gPanelWatchTest, __ATOMIC_ACQUIRE);
+        if (test != 0u) {
+            __atomic_store_n(&gPanelWatchTest, test - 1u, __ATOMIC_RELEASE);
+            mode = 0u;
+        }
+        heard(gPanelWatch, nowMs(), said, mode);
+        ok = said && mode == kModeOn;
+    } else if (what == Do::Restart) {
+        ok = panelRestartLocked();
+        restarted(gPanelWatch, nowMs());
+    }
+    IOLockUnlock(gDsiLock);
+    if (what == Do::Read && !ok) {
+        sm8845_usbcon_printf("\r\n[dpu] panel answer 0x%08x is not right%s\r\n", word, gPanelWatch.alone ? ", left alone until the screen was off" : "");
+    } else if (what == Do::Restart) {
+        sm8845_usbcon_printf("\r\n[dpu] the panel does not say that it is on: started again, %s\r\n", ok ? "all sent" : "not all sent");
+    }
+}
+
 void opd2515_dpu_probe_init(void) {
     if (!gDsiLock) gDsiLock = IOLockAlloc();
     if (!gCb3Lock) gCb3Lock = IOLockAlloc();
@@ -2551,6 +2647,8 @@ void opd2515_dpu_probe_init(void) {
         __atomic_store_n(&gFpsCur, bootHz, __ATOMIC_RELEASE);
         __atomic_store_n(&gFpsUser, bootHz, __ATOMIC_RELEASE);
     }
+    unsigned watch = 1u;
+    if (PE_parse_boot_argn("opd-panelwatch", &watch, sizeof(watch)) && watch == 0u) __atomic_store_n(&gPanelWatchOn, 0u, __ATOMIC_RELEASE);
     unsigned dispIdle = 0u;   // opd-dispidle=1, as in KeyStoreProbe.cpp: panel at 60 Hz and 10 transfers a second for a still picture
     const bool bootDispIdle = (PE_parse_boot_argn("opd-dispidle", &dispIdle, sizeof(dispIdle)) && dispIdle == 1u);
     if (gProMotionLock) IOLockLock(gProMotionLock);
@@ -2860,6 +2958,7 @@ void dpoWatchThread(void *, wait_result_t) {
         const uint32_t quietMs = opd2515_quiet_delay_ms(16u);
         IOSleep(quietMs != 0u ? quietMs : 100u);
         idleGuard();
+        panelWatch();
         const bool haveLink = opd2515_dp_get_link(&gDpo.newLink);
         const uint32_t want = __atomic_load_n(&gDpo.wantMode, __ATOMIC_ACQUIRE);
         const bool linkValid = haveLink && gDpo.newLink.up && gDpo.newLink.nModes > 0u &&
@@ -2874,6 +2973,8 @@ void dpoWatchThread(void *, wait_result_t) {
             if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, -1); }
             dpoFreeTestBuf();
             IOLockUnlock(gDpo.lock);
+            __atomic_store_n(&gPanelWatchOver, 1u, __ATOMIC_RELEASE);
+            sm8845_usbcon_printf("\r\n[dpu] direct scan-out has ended: the panel is not watched any more until the next start\r\n");
             thread_terminate(current_thread());
             return;
         }
