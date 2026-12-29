@@ -238,33 +238,6 @@ enum OPDKeyboardThemeMode: Int, CaseIterable {
     }
 }
 
-enum OPDKeyboardPresentationMode: Int, CaseIterable {
-    case docked = 0
-    case floating = 1
-    case split = 2
-    /// Orca-style shortcut bar: one row of real keycaps (plus the D-pad rows when expanded),
-    /// pinned where the Dock used to sit.
-    case bar = 3
-
-    var label: String {
-        switch self {
-        case .docked:   return OPDL10n.s(en: "Docked", zh: "停靠")
-        case .floating: return OPDL10n.s(en: "Floating", zh: "悬浮")
-        case .split:    return OPDL10n.s(en: "Split", zh: "分裂")
-        case .bar:      return OPDL10n.s(en: "Shortcut Bar", zh: "快捷条")
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .docked:   return "rectangle.bottomhalf.inset.filled"
-        case .floating: return "macwindow.on.rectangle"
-        case .split:    return "rectangle.split.2x1"
-        case .bar:      return "capsule"
-        }
-    }
-}
-
 // -----------------------------------------------------------------------------
 // Strictly Non-Activating Transparent Floating Panel (NEVER steals key focus!)
 // -----------------------------------------------------------------------------
@@ -1187,8 +1160,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             // `presentationMode` here would NOT re-run this didSet (Swift does
             // not re-enter a property observer from within itself), so the sync
             // below must run for the fallback mode in this same pass.
-            if nativeLockSpaceActive && (presentationMode == .docked || presentationMode == .bar) {
-                presentationMode = .split
+            let sanitized = OPDKeyboardModeState.sanitized(presentationMode, isLockScreen: nativeLockSpaceActive)
+            if sanitized != presentationMode {
+                presentationMode = sanitized
+            }
+            if !isSyncingModeState && !suppressPresentationModePersistence && !nativeLockSpaceActive {
+                if isPinchMorphing {
+                    modeState.applyPinchMorph(presentationMode, isLockScreen: false)
+                } else {
+                    modeState.selectTransient(presentationMode, isLockScreen: false)
+                }
             }
             finishTransition()
             dismissPopover()
@@ -1204,7 +1185,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 isBarMiniOrb = false
                 setCandidateGridExpanded(false)
             } else {
-                lastFullKeyboardMode = presentationMode
                 isBarMiniOrb = false
             }
             if isVisible, morph == nil, candidateGridView.isHidden, !nativeLockSpaceActive,
@@ -1359,12 +1339,23 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     /// The form every fresh popup starts in (defaults to .docked for full compatibility with existing users).
     @Published var defaultMode: OPDKeyboardPresentationMode = .docked {
         didSet {
-            UserDefaults.standard.set(defaultMode.rawValue, forKey: Self.prefKeyDefaultMode)
-            if presentationMode != defaultMode { presentationMode = defaultMode }
+            if !suppressPresentationModePersistence && !nativeLockSpaceActive && !Self.isLoginWindowSession {
+                UserDefaults.standard.set(defaultMode.rawValue, forKey: Self.prefKeyDefaultMode)
+            }
+            if !isSyncingModeState {
+                modeState.selectDefault(defaultMode, isLockScreen: nativeLockSpaceActive)
+                if presentationMode != modeState.presentationMode {
+                    isSyncingModeState = true
+                    presentationMode = modeState.presentationMode
+                    isSyncingModeState = false
+                }
+            }
         }
     }
-    /// Remembers the last full-keyboard form (docked / floating / split) so expanding from the bar restores it.
-    private var lastFullKeyboardMode: OPDKeyboardPresentationMode = .docked
+    /// Single-source-of-truth state machine for presentation mode / shortcut-bar expansion transitions.
+    private var modeState = OPDKeyboardModeState()
+    private var isSyncingModeState: Bool = false
+    private var isPinchMorphing: Bool = false
 
     /// Edge of the screen where the shortcut bar docks (bottom / left / top / right).
     @Published var barEdge: OPDBarEdge = .bottom {
@@ -1380,12 +1371,22 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     /// Explicit form choice from Settings or the form menu: always applies immediately even if defaultMode already matched.
     /// On the lock screen, layout changes are temporary and do not overwrite the desktop default.
     func setDefaultMode(_ mode: OPDKeyboardPresentationMode) {
-        if nativeLockSpaceActive {
-            presentationMode = mode
-            return
+        modeState.selectDefault(mode, isLockScreen: nativeLockSpaceActive)
+        isSyncingModeState = true
+        if !nativeLockSpaceActive {
+            defaultMode = modeState.defaultMode
         }
-        defaultMode = mode
-        if presentationMode != mode { presentationMode = mode }
+        presentationMode = modeState.presentationMode
+        isSyncingModeState = false
+    }
+
+    /// Explicit mode selection from CLI remote commands (`"docked"`, `"floating"`, `"split"`, `"bar"`):
+    /// preserves the caller's chosen mode on a subsequent `show()` from hidden without overwriting `defaultMode`.
+    private func selectTransientMode(_ mode: OPDKeyboardPresentationMode) {
+        modeState.selectTransient(mode, isLockScreen: nativeLockSpaceActive)
+        isSyncingModeState = true
+        presentationMode = modeState.presentationMode
+        isSyncingModeState = false
     }
 
     let inputSources = OPDInputSourceManager()
@@ -1968,9 +1969,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         if ud.object(forKey: Self.prefKeyDefaultMode) != nil,
            let mode = OPDKeyboardPresentationMode(rawValue: ud.integer(forKey: Self.prefKeyDefaultMode)) {
-            defaultMode = mode
+            suppressPresentationModePersistence = true
+            setDefaultMode(mode)
+            suppressPresentationModePersistence = false
         } else {
-            defaultMode = presentationMode
+            suppressPresentationModePersistence = true
+            setDefaultMode(presentationMode)
+            suppressPresentationModePersistence = false
         }
     }
 
@@ -1979,10 +1984,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "show":        show(animated: true)
         case "hide":        hide(animated: true, manual: true)
         case "toggle":      toggle()
-        case "docked":      presentationMode = .docked
-        case "floating":    presentationMode = .floating
-        case "split":       presentationMode = .split
-        case "bar":         presentationMode = .bar
+        case "docked":      selectTransientMode(.docked)
+        case "floating":    selectTransientMode(.floating)
+        case "split":       selectTransientMode(.split)
+        case "bar":         selectTransientMode(.bar)
         case "landscape:comfort": landscapeLayoutStyle = .comfort
         case "landscape:pro":     landscapeLayoutStyle = .pro
         case "theme:auto":  themeMode = .system
@@ -2412,10 +2417,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         leaveStaleNativeLockHostIfUnlocked()
         if pinch != nil { relayoutPanel(animated: false) }
         finishTransition()
-        // Fresh popup on desktop: start in the user's configured default form (defaults to .docked).
-        // On the lock screen, preserve the active lock-screen layout (.split / .floating) for password entry.
-        if !isVisible, !nativeLockSpaceActive, presentationMode != defaultMode {
-            presentationMode = defaultMode
+        // Fresh popup on desktop: return to `.bar` only when the previous session was a
+        // temporary full-keyboard expansion from the shortcut bar; explicit mode selections
+        // (such as CLI `"floating"` / `"split"` while hidden) are preserved.
+        if !isVisible {
+            let target = modeState.modeForFreshShow(isLockScreen: nativeLockSpaceActive)
+            if presentationMode != target {
+                isSyncingModeState = true
+                presentationMode = target
+                isSyncingModeState = false
+            }
         }
         let tShowStart = CACurrentMediaTime()
         visibilityGeneration &+= 1
@@ -2959,8 +2970,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     // OPDKeyboardViewDelegate
     // -------------------------------------------------------------------------
     func keyboardViewDidRequestDismiss() {
-        if !nativeLockSpaceActive, collapseToBar, defaultMode == .bar, presentationMode != .bar {
+        if modeState.shouldCollapseToBarOnDismiss(collapseToBar: collapseToBar, isLockScreen: nativeLockSpaceActive) {
+            isSyncingModeState = true
             presentationMode = .bar
+            isSyncingModeState = false
             return
         }
         hide(animated: true, manual: true)
@@ -2981,7 +2994,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     func keyboardViewDidRequestExpandKeyboard() {
         dismissPopover()
         isBarMiniOrb = false
-        presentationMode = (lastFullKeyboardMode == .bar) ? .docked : lastFullKeyboardMode
+        let target = modeState.expandFromBar(isLockScreen: nativeLockSpaceActive)
+        isSyncingModeState = true
+        presentationMode = target
+        isSyncingModeState = false
     }
 
     func keyboardViewDidToggleBarPin() {
@@ -3303,6 +3319,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func keyboardViewDidRequestPinchMorph(shrink: Bool) {
+        isPinchMorphing = true
+        defer { isPinchMorphing = false }
         if nativeLockSpaceActive {
             // Docked is not offered on the lock screen; expanding maps to split.
             presentationMode = shrink ? .floating : .split
