@@ -248,6 +248,65 @@ void test_election_and_lru_peer_table() {
     assert(st.isMaster && memcmp(st.topMaster, selfMac, 6u) == 0);
 }
 
+void test_dense_office_distant_peer_anti_thrash() {
+    const uint8_t selfMac[6] = { 0xd6, 0xa4, 0xaf, 0xa5, 0x18, 0xf2 };
+    uint8_t peerMac[6] = { 0xfa, 0x14, 0x48, 0x05, 0xc1, 0x00 };
+    AwdlEngineState st{};
+    AwdlBuildActionParams params{};
+    params.srcMac = peerMac;
+    fillCountryChanSeq("CN", params.chanSeq, nullptr, nullptr);
+
+    bool wasNew = false;
+    bool evicted = false;
+    uint8_t evictedMac[6] = {};
+    const auto receive = [&](uint8_t id, int32_t rssi, uint64_t nowMs) {
+        peerMac[5] = id;
+        memcpy(params.topMaster, peerMac, sizeof(peerMac));
+        uint8_t frame[512] = {};
+        const uint32_t len = buildAwdlActionFrame80211(frame, sizeof(frame), params);
+        assert(len > kAwdl80211MgmtHdr);
+        return st.onRxActionBody(frame + kAwdl80211MgmtHdr, len - kAwdl80211MgmtHdr,
+                                 peerMac, kAwdlBssid, rssi, 5745u, 0u, nowMs,
+                                 nullptr, &wasNew, evictedMac, &evicted);
+    };
+    const auto find = [&](uint8_t id) {
+        peerMac[5] = id;
+        return st.findPeer(peerMac);
+    };
+
+    st.init(selfMac, "CN", 60u);
+    for (uint8_t i = 0u; i < 16u; ++i) {
+        assert(receive(i, -45 - i, 1000u + i) && wasNew && !evicted);
+    }
+    for (uint8_t i = 0u; i < 9u; ++i) {
+        wasNew = true;
+        evicted = true;
+        assert(receive(16u + i, -80 - i, 1100u + i) == nullptr);
+        assert(!wasNew && !evicted);
+    }
+    assert(st.activePeerCount() == 16u && st.drops.peerTableEvict == 0u);
+    for (uint8_t i = 0u; i < 16u; ++i) {
+        assert(find(i) && find(i)->lastRssi == -45 - i);
+    }
+
+    // The oldest nearby peer is fresh at 3999 ms and stale at exactly 4000 ms.
+    assert(receive(25u, -80, 4999u) == nullptr && !wasNew && !evicted);
+    assert(receive(25u, -80, 5000u) && wasNew && evicted && evictedMac[5] == 0u);
+    assert(!find(0u) && find(1u) && find(25u) && st.drops.peerTableEvict == 1u);
+
+    st.init(selfMac, "CN", 60u);
+    for (uint8_t i = 0u; i < 15u; ++i) {
+        assert(receive(i, -45 - i, 1000u + i) && wasNew && !evicted);
+    }
+    assert(receive(15u, -82, 1100u) && wasNew && !evicted);
+    assert(receive(16u, -50, 1101u) && wasNew && evicted && evictedMac[5] == 15u);
+    assert(find(0u) && !find(15u) && find(16u) && st.drops.peerTableEvict == 1u);
+
+    st.init(selfMac, "CN", 60u);
+    assert(receive(0u, -80, 1000u) && wasNew && !evicted);
+    assert(st.activePeerCount() == 1u && st.drops.peerTableEvict == 0u);
+}
+
 void test_iouc_ring_and_core_ioctls() {
     // 1. Verify 64 KiB IOUC event pipe ring writer (48B meta, wrap padding, bad read_offset guard)
     static uint8_t ring[OPD_AWDL_IOUC_RING_BYTES];
@@ -1079,6 +1138,7 @@ int main() {
     test_raw80211_ethernet_roundtrip();
     test_tsf_clock_and_wrap();
     test_election_and_lru_peer_table();
+    test_dense_office_distant_peer_anti_thrash();
     test_iouc_ring_and_core_ioctls();
     test_sui_preservation_and_sync_phase_and_rssi_guard();
     test_continuity_service_allowlist_and_priority();

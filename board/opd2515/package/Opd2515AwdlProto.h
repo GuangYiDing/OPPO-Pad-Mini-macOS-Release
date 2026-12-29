@@ -1439,6 +1439,7 @@ struct AwdlEngineState {
     }
 
     static constexpr int32_t kAwdlMinElectionRssi = -72;
+    static constexpr uint32_t kAwdlFreshPeerMs = 4000u;
 
     void recomputeElection() {
         const bool oldIsMaster = isMaster;
@@ -1522,21 +1523,40 @@ struct AwdlEngineState {
 
         AwdlPeerEntry *slot = findPeer(srcMac);
         if (!slot) {
-            // Find free slot or evict oldest (LRU)
-            uint32_t victim = 0u;
-            uint64_t oldest = ~0ULL;
+            AwdlPeerEntry *oldestStale = nullptr;
+            AwdlPeerEntry *weakestFresh = nullptr;
+            AwdlPeerEntry *oldestFresh = nullptr;
             for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
-                if (!peers[i].inUse) {
-                    slot = &peers[i];
+                auto &candidate = peers[i];
+                if (!candidate.inUse) {
+                    slot = &candidate;
                     break;
                 }
-                if (peers[i].lastSeenMs < oldest) {
-                    oldest = peers[i].lastSeenMs;
-                    victim = i;
+                if (nowMs >= candidate.lastSeenMs && nowMs - candidate.lastSeenMs >= kAwdlFreshPeerMs) {
+                    if (!oldestStale || candidate.lastSeenMs < oldestStale->lastSeenMs) {
+                        oldestStale = &candidate;
+                    }
+                    continue;
+                }
+                if (!weakestFresh || candidate.lastRssi < weakestFresh->lastRssi ||
+                    (candidate.lastRssi == weakestFresh->lastRssi &&
+                     candidate.lastSeenMs < weakestFresh->lastSeenMs)) {
+                    weakestFresh = &candidate;
+                }
+                if (!oldestFresh || candidate.lastSeenMs < oldestFresh->lastSeenMs) {
+                    oldestFresh = &candidate;
                 }
             }
             if (!slot) {
-                slot = &peers[victim];
+                if (oldestStale) {
+                    slot = oldestStale;
+                } else if (rssiDbm < kAwdlMinElectionRssi) {
+                    if (weakestFresh->lastRssi >= rssiDbm) return nullptr;
+                    slot = weakestFresh;
+                } else {
+                    // If any fresh peer is distant, the weakest fresh peer is distant.
+                    slot = weakestFresh->lastRssi < kAwdlMinElectionRssi ? weakestFresh : oldestFresh;
+                }
                 drops.peerTableEvict++;
                 if (evictedMac) memcpy(evictedMac, slot->mac, 6u);
                 if (outEvicted) *outEvicted = true;
