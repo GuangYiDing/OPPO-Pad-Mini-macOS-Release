@@ -566,6 +566,15 @@ struct OPDTuneSettingsView: View {
             }
             .disabled(!tune.serviceInstalled)
 
+            Section(OPDL10n.s(en: "Sleep", zh: "睡眠")) {
+                Toggle(OPDL10n.s(en: "Scheduled wakes end a sleep", zh: "到了定好的时间叫醒睡着的平板"), isOn: Binding(get: { tune[.sleepAlarms] == 1 }, set: { tune.set(.sleepAlarms, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "A time set with `pmset schedule wake` turns the screen on. If nobody touches the tablet for two minutes, it goes back to sleep. Mail and other background work do not count. Needs automatic deep sleep (opd-sleepd).",
+                    zh: "`pmset schedule wake` 定的时间到了会点亮屏幕。两分钟没人碰，平板就接着睡。收邮件之类的后台工作不算。需要开启自动深睡（opd-sleepd）。"
+                ))
+            }
+            .disabled(!tune.serviceInstalled)
+
             Section {
                 Button(OPDL10n.s(en: "Reset All to Stock Defaults", zh: "全部恢复原厂默认")) { tune.resetAll() }
                     .disabled(!tune.serviceInstalled)

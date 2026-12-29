@@ -115,6 +115,7 @@ zstd -d releases/companion/OPDTouchControl.app.tar.zst -c | tar -xf - -C /tmp/
 - 如需「点击输入框自动弹出虚拟键盘」，请在 **系统设置 → 隐私与安全性 → 辅助功能** 中勾选 `OPDTouchControl`。
 - 可在 **系统设置 → 通用 → 登录项** 中将 `OPDTouchControl` 设为开机自启。
 - **自动深睡（`opd-sleepd` 替换 `caffeinate`）**：`OPDTouchControl.app` 已内置 `opd-sleepd`；在执行 `sudo opd-updater install-daemon` 或通过 OTA 升级套件时会自动启用 `org.unixnu.opd-sleepd` 并停用 `org.unixnu.desktop-awake`（`caffeinate`），也可在控制中心 **设置 → 显示与传感器 → 自动深睡（opd-sleepd）** 一键开启或恢复常亮。
+  - 睡着时，`pmset schedule wake` 定的时间到了会点亮屏幕；两分钟没人碰，平板接着睡。可在控制中心 **性能与硬件 → 睡眠** 关闭。
 
 ### 2. 安装 `OPDUnlock`（8.8 寸大按钮 Liquid Glass PIN & 九宫格手势锁屏解锁）
 
