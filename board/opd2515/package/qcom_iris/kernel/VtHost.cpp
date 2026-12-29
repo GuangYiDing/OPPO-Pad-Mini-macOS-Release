@@ -572,7 +572,7 @@ struct Session {
     uint32_t statIn = 0, statOut = 0, statDropped = 0;
     bool begun = false;             // a frame came since the dsta: AV1's first is a sync sample, whatever it looks like (syncSample)
     uint64_t lastOutAt = 0;
-    uint64_t backAt = 0;            // when the device last gave a picture back, decoded or not, or refused a drain (the worker's)
+    uint64_t backAt = 0;            // when the device last gave a picture back, decoded or not, or refused a drain, or began to take buffers for them (the worker's)
     uint8_t shed = 0;          // temporal layers given up below keptLayer's own choice because the session fell behind
     uint64_t shedAfter = 0;    // the next shedding not before this (mach_absolute_time)
     unsigned failures = 0;      // device sessions the device failed since it last gave a frame back (MaxFailures)
@@ -1269,6 +1269,7 @@ __attribute__((noinline)) bool setUpCapture(Session *s, bool change = false) {
     r = ioctl(s, IocStreamon, &type, 4, 0);
     if (r) { failed(53, r); return false; }
     s->captureStreaming = true;
+    s->backAt = mach_absolute_time();   // no picture could come before this: finishDrainAt counts from here
     IOLog("vt: capture %ux%u stride %u, %u buffers%s\n", s->captureWidth, s->captureHeight, s->captureStride, s->captureCount,
           s->captureP010 ? ", P010" : "");
     return true;

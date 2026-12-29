@@ -5,7 +5,7 @@
 #include "VtRoom.h"
 
 namespace {
-enum : uint32_t { Streamon = 18, Streamoff = 19 };
+enum : uint32_t { Streamoff = 19 };
 enum : int { Ebusy = 16 };
 // kVTAllocationFailedErr: what a start of such a size has always been answered with on this tablet, and VideoToolbox took its own decoder.
 constexpr int32_t AsBefore = -12904, Malfunction = -12911;   // kVTVideoDecoderMalfunctionErr

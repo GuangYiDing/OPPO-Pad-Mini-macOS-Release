@@ -174,6 +174,29 @@ void finishesBeforeTheSizeIsKnown() {
     g.end(1);
     gSizeUnknown = false;
 }
+
+// A dfin of a film whose pictures' queue takes long to start (8K on the tablet: about a second to the first picture). No picture could come so far, so it is
+// not drained at once: the film goes on without a key picture afterwards, and what a drain takes from the decoder is missing from then on.
+void finishesWhileTheQueueStarts() {
+    gHolds = true;
+    gQueueTakes = 900;
+    Guest g;
+    assert(!g.start(1, 3840, 2160));
+    for (int64_t n = 0; n < 3; ++n) g.give(1, n, n, !n);
+    const unsigned before = stops();
+    const uint64_t r = g.send(1, cc("dfin"), {});
+    usleep(100000);
+    if (stops() != before) fprintf(stderr, "drained before a picture could come\n");
+    assert(stops() == before && !g.answered(r, 0));
+    ahead(200);   // FinishDrainMs: nothing came by itself, now it is asked for
+    usleep(100000);
+    assert(stops() == before + 1);
+    ahead(2000);
+    assert(g.soon(r, 0));
+    g.end(1);
+    gQueueTakes = 0;
+    gHolds = false;
+}
 }
 
 int main() {
@@ -186,5 +209,6 @@ int main() {
     closesAgainAfterTwoSeconds();
     finishesTwice();
     finishesBeforeTheSizeIsKnown();
+    finishesWhileTheQueueStarts();
     printf("PASS: vt_host_close_host_test (a close with pictures inside, before they are taken, during a synchronous frame, twice; two finishes in a row)\n");
 }

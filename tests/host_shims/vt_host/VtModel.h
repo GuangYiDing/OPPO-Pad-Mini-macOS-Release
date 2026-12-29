@@ -32,7 +32,7 @@ kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t) { return KERN_
 // It reads the header out of a stream's first buffer, then asks for the CAPTURE queue. Every picture comes back flagged as not decoded: the
 // guest's surfaces are not part of these tests.
 namespace {
-enum : uint32_t { GFmt = 4, SFmt = 5, Querybuf = 9, SCtrl = 28, EnumFramesizes = 74, DecoderCmd = 96, Capture = 9, Output = 10 };
+enum : uint32_t { GFmt = 4, SFmt = 5, Querybuf = 9, SCtrl = 28, EnumFramesizes = 74, Streamon = 18, DecoderCmd = 96, Capture = 9, Output = 10 };
 enum : int { Eio = 5, Enomem = 12, Einval = 22 };
 struct Buffer { uint32_t index, type, bytesused, flags, field, pad; int64_t sec; uint32_t more[14], used, length, rest[14]; };
 static_assert(sizeof(Buffer) == 88 + 64);
@@ -49,6 +49,7 @@ bool gDisplayOrder;                       // it has no display delay control
 bool gStopHangs;                          // a drain it begins and never ends
 bool gStopWaits;                          // one it begins ends with endStops
 unsigned gStops;                          // drains asked for
+unsigned gQueueTakes;                     // ms until the pictures' queue has started: the buffers are wired and mapped first, 300 MB for 8K
 bool gSizeUnknown;                        // it never says how large the pictures are, gives none and refuses a drain (IrisMedia.cpp: no CAPTURE)
 unsigned gCutShort;                       // sessions closed during one
 unsigned gBackTakes;                      // microseconds to take a buffer for a picture back
@@ -147,6 +148,8 @@ int iris_media_ioctl(unsigned, uint32_t session, uint32_t code, void *payload, u
     } else if (code == GFmt) {
         if (!s.read) return Einval;   // IrisMedia.cpp: not before the firmware has told the pictures' size
         w[2] = s.width; w[3] = s.height; w[4] = cc("010P");
+    } else if (code == Streamon && w[0] == Capture) {
+        opdHostClockAhead += gQueueTakes * UINT64_C(1000000);
     } else if (code == Querybuf) {
         static_cast<Buffer *>(payload)->length = InputBytes;
     } else if (code == SCtrl && gDisplayOrder) {
