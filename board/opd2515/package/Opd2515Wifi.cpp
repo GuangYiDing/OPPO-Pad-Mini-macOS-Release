@@ -18,6 +18,7 @@
 #include "Opd2515WifiRate.h"
 #include "Opd2515WifiTxPower.h"
 #include "Opd2515WifiAp.h"
+#include "Opd2515WifiWatch.h"
 #include "Opd2515AwdlProto.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
@@ -930,6 +931,13 @@ IOSimpleLock *gFaultLock;
 OpdWifiRecorder gFault;
 uint64_t gLastRxMs, gLastTxMs;
 
+// Does anything come back on this connection? Rules in Opd2515WifiWatch.h; `s6 wifi watch` shows it.
+struct {
+    opd2515_watch::Watch w = {};
+    uint16_t baTids = 0u;             // receiving in block-ack sessions
+    volatile uint32_t test = 0u;      // `s6 wifi watch test`
+} gWatch;
+
 OpdFaultMark faultMark(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
     return {wifiNowMs(), __atomic_load_n(&gWifi.awdlLastDataMs, __ATOMIC_RELAXED), 0, a, b, c, d, gWifi.connFreqMhz,
             gWifi.awdlFreqMhz, gWifi.awdlVdevUp, __atomic_load_n(&gWifi.staPsEnabled, __ATOMIC_RELAXED)};
@@ -1667,6 +1675,7 @@ void wifiHandleBlockAckAction(const uint8_t *frm, uint32_t frmAvail) {
         uint64_t qIova = 0u;
         bool reoOk = win && wifiUpdatePeerReoBaWindow(vdevId, sa, req.tid, win, req.ssn, &wmiOk, &qIova);
         const bool decline = !reoOk || !wmiOk;
+        if (!decline && vdevId == 0u) gWatch.baTids = static_cast<uint16_t>(gWatch.baTids | (1u << req.tid));
         const bool pmfProt = (vdevId == 0u && gWifi.connPmf && gWifi.wpa2.hasPtk);
         uint8_t resp[56];
         // Advertise amsdu=0 (matching stock seq 1766) so RX MPDUs stay <= 1600B (< kDpBufStride=2048B)
@@ -1691,6 +1700,7 @@ void wifiHandleBlockAckAction(const uint8_t *frm, uint32_t frmAvail) {
         auto del = opd2515_wpa2::parseDelbaFrame(frm, frmAvail);
         if (!del.valid || !del.initiator) return;
         gWifi.rxDelbaCount++;
+        if (vdevId == 0u) gWatch.baTids = static_cast<uint16_t>(gWatch.baTids & ~(1u << del.tid));
         bool wmiOk = false;
         bool reoOk = wifiUpdatePeerReoBaWindow(vdevId, sa, del.tid, 1u, 0xffffu, &wmiOk);
         if (gWifi.rxAddbaLogged < 64u) {
@@ -3308,6 +3318,7 @@ void dpReapTxCompLocked() {
                 }
             }
             gWifi.txRelHist[ci.releaseReason & 0xfu]++;
+            if (gWatch.w.busy() && gWifi.txSlotBusy[idx] && !gWifi.txSlotIsAwdl[idx] && gWifi.txSlotAp[idx] == 0u) gWatch.w.ended(ci.releaseReason == 0u);
             if (gWifi.txSlotBusy[idx] && gWifi.txSlotAp[idx]) apTxEnded(gWifi.txSlotAp[idx], ci.bufSource, ci.releaseReason);
             gWifi.txSlotAp[idx] = 0u;
             gWifi.txSlotBusy[idx] = false;
@@ -3728,6 +3739,7 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
         } else if (eth[12] == 0x88u && eth[13] == 0x8eu) {
             wifiHandleEapolRx(eth, ethLen);
         } else if (gWifi.staState == OPD_STA_UP && gWifi.cb.onRxEth) {
+            if (gWatch.w.on()) gWatch.w.heard(eth, ethLen, wifiNowMs());
             gWifi.en0LastDataMs = wifiNowMs();
             __atomic_store_n(&gLastRxMs, wifiNowMs(), __ATOMIC_RELAXED);
             gWifi.cb.onRxEth(eth, ethLen);
@@ -3995,6 +4007,7 @@ bool wifiSetStaKeepalive(uint32_t intervalSec) {
 __attribute__((noinline))
 void wifiApplyPostConnectParams() {
     gFollow.linkUp(gWifi.connBwMhz);
+    gWatch.w.linkUp();
     uint8_t wmmBuf[124];
     uint32_t wmmLen = buildWmiVdevSetWmmParamsCmd(wmmBuf, 0u);
     bool wmmOk = wmiSendCmd(kWmiCmdVdevSetWmmParams, wmmBuf, wmmLen);
@@ -4350,6 +4363,7 @@ void wifiSetupPeerReoQueues() {
     // WCN7750 REO never reuses a stale cached queue descriptor across joins.
     if (gWifi.staReoPool.capacity == 0u) gWifi.staReoPool.init(kFreshReoBase, kFreshReoStride, kFreshReoCount);
     gWifi.staReoPool.releaseAll();
+    gWatch.baTids = 0u;
 
     // 1. TID 16 (non-QoS, 128 B in 512 B slot)
     const uint32_t tid16Off = gWifi.staReoPool.allocForTid(16u);
@@ -7266,6 +7280,99 @@ void wifiPrintRate() {
                          g.given[3], g.unknown[3], g.given[4], g.unknown[4], g.given[5], g.unknown[5]);
 }
 
+// ---- The watch over the connection (Opd2515WifiWatch.h). Worker thread only, except for the command. ----
+__attribute__((noinline))
+void wifiWatchAsk() {
+    uint8_t arp[42];
+    for (const opd2515_watch::Neighbour &n : gWatch.w.who) {
+        if (n.heardMs == 0u) continue;
+        opd2515_watch::buildArpRequest(arp, gWifi.macAddr, gWatch.w.ownIp, n.mac, n.ip);
+        (void)wifiTxEthFrame(arp, sizeof(arp), false);
+    }
+}
+
+__attribute__((noinline))
+void wifiWatchNewBlockAck() {
+    uint8_t frame[46];
+    const bool prot = gWifi.connPmf && gWifi.wpa2.hasPtk;
+    for (uint8_t tid = 0u; tid < 16u; ++tid) {
+        if ((gWatch.baTids & (1u << tid)) == 0u) continue;
+        const uint32_t len = opd2515_watch::buildDelba(frame, sizeof(frame), gWifi.connBssid, gWifi.macAddr, gWifi.mgmtSeqNum++, tid, prot);
+        const bool sent = wifiSendMgmtFrameOnVdev(0u, frame, len, 0u, false);
+        const bool ring = wifiUpdatePeerReoBaWindow(0u, gWifi.connBssid, tid, 1u, 0xffffu);
+        sm8845_usbcon_printf("[wifi] block-ack session of tid %u ended: told=%u queue=%u\r\n", tid, sent ? 1u : 0u, ring ? 1u : 0u);
+    }
+    gWatch.baTids = 0u;
+}
+
+// macOS hears of it and joins again by itself, as after every loss. Reason 4 (inactivity) is what the stock driver gives when nothing is heard.
+__attribute__((noinline))
+void wifiWatchLetGo() {
+    opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_NO_ANSWER, static_cast<uint16_t>(gWatch.w.n.steps[opd2515_watch::kJoinAgain]),
+                       gWifi.connFreqMhz, gWifi.connAkm,
+                       static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
+                       gWifi.connSsid, gWifi.connSsidLen);
+    wifiInvalidateBss(OPD_STA_UP);
+    wifiQueueLinkLoss(4u);
+}
+
+// `s6 wifi watch test`: a pairwise key that the access point does not have. Everything looks fine from then on, and nothing comes back.
+__attribute__((noinline))
+void wifiWatchTest(uint64_t nowMs) {
+    const auto &k = gWifi.wpa2;
+    uint8_t key[32];
+    if (!k.hasPtk) {
+        sm8845_usbcon_printf("[wifi] watch test: this connection has no key\r\n");
+        return;
+    }
+    opd2515_sae::hmacSha256(k.ptk, sizeof(k.ptk), reinterpret_cast<const uint8_t *>(&nowMs), sizeof(nowMs), nullptr, 0u, key);
+    const bool ok = wifiInstallWpa2Key(0u, kWmiKeyPairwise, kWmiCipherAesCcm, key, 16u, nullptr);
+    sm8845_usbcon_printf("[wifi] watch test: wrong pairwise key installed=%u\r\n", ok ? 1u : 0u);
+}
+
+__attribute__((noinline))
+void wifiWatchTick(uint64_t nowMs) {
+    using namespace opd2515_watch;
+    auto &w = gWatch.w;
+    const bool up = gWifi.staState == OPD_STA_UP && !__atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE);
+    const bool saves = __atomic_load_n(&gWifi.staPsAutoEnable, __ATOMIC_ACQUIRE);
+    if (__atomic_exchange_n(&gWatch.test, 0u, __ATOMIC_ACQ_REL) != 0u && up) wifiWatchTest(nowMs);
+    if (!up || !w.on()) {
+        if (w.stop() && up && saves) (void)wifiSetStaPowersave(true);
+        return;
+    }
+    // An AirDrop transfer holds the radio on its own channel; no scan starts then either
+    const uint64_t awdlMs = __atomic_load_n(&gWifi.awdlLastDataMs, __ATOMIC_RELAXED);
+    const bool airDrop = gWifi.awdlEnabled && awdlMs != 0u && nowMs < awdlMs + 3000u;
+    const uint32_t known = w.n.dead;
+    const Step s = w.tick(nowMs, gWifi.scanActive || airDrop);
+    if (w.n.dead != known) {
+        sm8845_usbcon_printf("[wifi] watch: nobody answers; since the suspicion acknowledged=%u not=%u, for everybody=%u\r\n", w.n.acked, w.n.notAcked, w.n.group);
+    }
+    if (s == kNothing) return;
+    if (s != kAsk) sm8845_usbcon_printf("[wifi] watch: %s\r\n", stepName(s));
+    if (s == kWakeUp) (void)wifiSetStaPowersave(false);
+    else if (s == kBlockAck) wifiWatchNewBlockAck();
+    else if (s == kJoinAgain) wifiWatchLetGo();
+    else if (s == kBackToNormal && saves) (void)wifiSetStaPowersave(true);
+    if (s == kAsk || s == kWakeUp || s == kBlockAck) wifiWatchAsk();
+}
+
+// `s6 wifi watch [0|1|look|clear|test]`
+__attribute__((noinline))
+void wifiWatchCommand(const char *arg) {
+    using namespace opd2515_watch;
+    static const char *const kModes[] = { "0", "1", "look" };   // Mode
+    auto &w = gWatch.w;
+    for (uint8_t i = 0u; i < 3u; ++i) if (strcmp(arg, kModes[i]) == 0) w.mode = static_cast<Mode>(i);
+    if (strcmp(arg, "clear") == 0) w.forget();
+    if (strcmp(arg, "test") == 0) __atomic_store_n(&gWatch.test, 1u, __ATOMIC_RELEASE);
+    const Counters &n = w.n;
+    sm8845_usbcon_printf("[wifi] watch: %s (s6 tune wifi.watch) state=%u now=%s | suspicions=%u blind=%u answered=%u dead=%u held=%u | done/helped: wake=%u/%u blockack=%u/%u join=%u/%u\r\n",
+                         kModes[w.mode], static_cast<uint32_t>(gWifi.staState), stepName(w.at), n.suspicions, n.blind, n.answered, n.dead, n.held,
+                         n.steps[kWakeUp], n.helped[kWakeUp], n.steps[kBlockAck], n.helped[kBlockAck], n.steps[kJoinAgain], n.helped[kJoinAgain]);
+}
+
 // ---- Main Wi-Fi background worker thread ----
 void wifiWorkerLoop(void *, wait_result_t) {
     wifiEnsureLocks();
@@ -7426,6 +7533,7 @@ static void runQueueStep() {
         uint64_t nowMs = wifiNowMs();
         wifiAwdlTickWorker(nowMs);
         apTick(nowMs);
+        wifiWatchTick(nowMs);
         if (gWifi.scanActive && nowMs >= gWifi.scanDeadlineMs) {
             opd_wifi_fault_note(WF_TIMEOUT, gWifi.activeRequestSeq, gWifi.activeScanId);
             wifiStopActiveScan(200u);
@@ -7564,6 +7672,8 @@ extern "C" void opd2515_wifi_get_status(struct Opd2515WifiStatus *out) {
     out->phyMode   = gWifi.connHe ? 3u : (gWifi.connVht80 ? 2u : (gWifi.connHt ? 1u : 0u));
     out->bwMhz     = gWifi.connBwMhz;
 }
+
+extern "C" void opd2515_wifi_tune_watch(uint32_t on) { gWatch.w.mode = on != 0u ? opd2515_watch::kRepair : opd2515_watch::kOff; }
 
 extern "C" bool opd2515_wifi_get_country(char out[3]) {
     if (!out) return false;
@@ -7763,6 +7873,7 @@ extern "C" int opd2515_wifi_soc_sleep(int asleep) {
 }
 
 extern "C" int opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len) {
+    if (gWatch.w.on() && frame && len >= 14u) gWatch.w.sent(frame, len, wifiNowMs());
     return wifiTxEthFrame(frame, len, false);
 }
 
@@ -8323,6 +8434,10 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
             sm8845_usbcon_printf("[wifi] WMI REQUEST_STATS(0x%x) sent=%u (no 0x1d004 reply within 400ms)\r\n",
                                  mask, ok ? 1u : 0u);
         }
+        return true;
+    }
+    if (strcmp(subcmd, "watch") == 0 || strncmp(subcmd, "watch ", 6) == 0) {
+        wifiWatchCommand(subcmd[5] == ' ' ? subcmd + 6 : "");
         return true;
     }
     if (strcmp(subcmd, "recover") == 0) {

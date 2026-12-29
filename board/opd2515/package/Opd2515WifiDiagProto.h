@@ -143,6 +143,7 @@ enum OpdWifiJoinStage {
     OPD_JSTG_KEY_INSTALL = 15,
     OPD_JSTG_KICKOUT     = 16,
     OPD_JSTG_DEAUTH      = 17,
+    OPD_JSTG_NO_ANSWER   = 18,   // the watch (Opd2515WifiWatch.h) let go of the connection; status: how often so far
 };
 
 #define OPD_WIFI_DIAG_HIST_CAP 8u
@@ -184,6 +185,7 @@ static inline const char *opd_wifi_diag_stage_name(uint8_t stage) {
     case OPD_JSTG_KEY_INSTALL: return "KEY_INST";
     case OPD_JSTG_KICKOUT:     return "KICKOUT";
     case OPD_JSTG_DEAUTH:      return "DEAUTH";
+    case OPD_JSTG_NO_ANSWER:   return "NO_ANSWER";
     default:                   return "UNK";
     }
 }

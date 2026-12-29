@@ -3714,6 +3714,7 @@ sources = [
     KITS / 'Opd2515AwdlProto.h',
     KITS / 'Opd2515WifiAwdlBridge.h',
     KITS / 'Opd2515WifiAwdlCore.h',
+    KITS / 'Opd2515WifiWatch.h',
     KITS / 'Opd2515WifiAwdlIoucRing.h',
     bt_svc_src,
     bt_c_src,

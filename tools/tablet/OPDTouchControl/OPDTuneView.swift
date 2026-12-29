@@ -566,6 +566,15 @@ struct OPDTuneSettingsView: View {
             }
             .disabled(!tune.serviceInstalled)
 
+            Section(OPDL10n.s(en: "Wi-Fi", zh: "Wi-Fi")) {
+                Toggle(OPDL10n.s(en: "Repair a connection that no longer answers", zh: "已连接但没有回应时自动修复"), isOn: Binding(get: { tune[.wifiWatch] == 1 }, set: { tune.set(.wifiWatch, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "When macOS gets no answer for about 8 seconds, the driver asks the router. If the router does not answer either, the driver first tries to repair the connection and then connects again.",
+                    zh: "macOS 约 8 秒收不到任何回应时，驱动会问一下路由器。路由器也不答，才先尝试修复，再重新连接。"
+                ))
+            }
+            .disabled(!tune.serviceInstalled)
+
             Section {
                 Button(OPDL10n.s(en: "Reset All to Stock Defaults", zh: "全部恢复原厂默认")) { tune.resetAll() }
                     .disabled(!tune.serviceInstalled)
