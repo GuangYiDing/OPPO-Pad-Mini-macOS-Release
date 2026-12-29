@@ -2609,6 +2609,7 @@ extern "C" int opd2515_power_mode_set(uint32_t mode) {
 }
 
 extern "C" volatile uint32_t opd2515_touch_tap_wake, opd2515_touch_dark_sleep;  // Opd2515TouchProbe.cpp
+extern "C" void opd2515_flash_torch_dark(uint32_t on);  // Opd2515Flash.cpp
 extern "C" void opd2515_gpu_tune_max(uint32_t mhz);   // Opd2515GpuProbe.cpp
 extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
 extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
@@ -2673,6 +2674,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "screen.aodfrom", 1u, 1439u, nullptr,       opd2515_aod_from },  // that clock only from this minute of the day
     { "screen.aodto", 1u,  1439u,  nullptr,       opd2515_aod_to },    // to this one, both the same = all day
     { "screen.aodsleep", 1u, 1u,   nullptr,       opd2515_aod_in_sleep },   // and it goes on while the tablet sleeps
+    { "torch.dark", 1u,    1u,     nullptr,       opd2515_flash_torch_dark },   // 1 (default) = the torch stays on when the screen goes dark
 };
 static bool tuneCmd(const char *p) {
     for (const auto &t : kTunes) {

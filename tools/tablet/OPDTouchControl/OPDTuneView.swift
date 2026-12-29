@@ -539,6 +539,15 @@ struct OPDTuneSettingsView: View {
             }
             .disabled(!tune.serviceInstalled)
 
+            Section(OPDL10n.s(en: "Flashlight", zh: "手电筒")) {
+                Toggle(OPDL10n.s(en: "Keep the flashlight on when the screen turns off", zh: "熄屏后手电筒继续亮"), isOn: Binding(get: { tune[.torchDark] == 1 }, set: { tune.set(.torchDark, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "It turns itself off after 3 minutes, as with the screen on. The tablet does not start automatic deep sleep before that.",
+                    zh: "和亮屏时一样，开灯 3 分钟后自己关。灯亮着时，平板不会自动深睡。"
+                ))
+            }
+            .disabled(!tune.serviceInstalled)
+
             Section {
                 Button(OPDL10n.s(en: "Reset All to Stock Defaults", zh: "全部恢复原厂默认")) { tune.resetAll() }
                     .disabled(!tune.serviceInstalled)

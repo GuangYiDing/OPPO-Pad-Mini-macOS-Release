@@ -26,6 +26,7 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern "C" int  opd2515_vfs_fw_open(const char *path, void **handle, uint64_t *size);
 extern "C" int  opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 extern "C" void opd2515_vfs_fw_close(void *handle);
+extern "C" void opd2515_flash_put_out(const char *why);   // Opd2515Flash.cpp
 extern "C" void opd2515_dpu_als_backlight_pct(int pct);
 extern "C" void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv);
 extern "C" void opd2515_dpu_als_backlight_cancel(void);
@@ -311,6 +312,7 @@ static void hallActionWorker(void *, wait_result_t) {
     for (;;) {
         int32_t req = __atomic_exchange_n(&gSns->hallPendingOff, -1, __ATOMIC_ACQ_REL);
         if (req >= 0) {
+            if (req) opd2515_flash_put_out("cover");   // the light may lie against cloth now, also behind a screen that was dark before
             opd2515_buttons_set_screen_off(req ? 1 : 0, "hall");
             continue;
         }

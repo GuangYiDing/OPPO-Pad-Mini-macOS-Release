@@ -237,6 +237,14 @@ static inline bool isWatchdogExpired(uint64_t nowMs, uint64_t startMs, uint32_t 
     return (nowMs - startMs) >= static_cast<uint64_t>(timeoutSec) * 1000ULL;
 }
 
+// The screen and a burning torch: with `keepOn` (torch.dark) it burns on behind a dark screen, where the watchdog looks at its time and heat as
+// before. It must go out for a deep sleep, where the watchdog stands still, and when the cover closes on it.
+struct TorchDark {
+    bool keepOn = true;
+    bool screenOff = false;
+    bool goesOut(bool must) const { return must || (screenOff && !keepOn); }
+};
+
 static inline bool verifyOffReadback(uint8_t moduleEnVal, uint8_t strobeCtrlVal) {
     return (moduleEnVal & 0x80u) == 0u && (strobeCtrlVal & kLed0ChMask) == 0u;
 }
