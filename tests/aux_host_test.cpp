@@ -110,6 +110,62 @@ void testChargeLimit() {
     assert(chargeLimitEval(st, true, true, 60u, false) == kChgActionResume);
 }
 
+// The user's own limit and the one of System Settings: the lower one is in force, and neither undoes the other.
+void testChargeLimitWishes() {
+    const auto inForce = [](uint8_t own, uint8_t macos) {
+        ChargeLimitState st = {};
+        chargeLimitInit(st, false, 80u);
+        chargeLimitApply(st, { own, macos });
+        return st.enabled ? static_cast<int>(st.limitPct) : 0;
+    };
+    assert(inForce(0u, 0u) == 0 && inForce(0u, 100u) == 0 && inForce(100u, 0u) == 0);
+    assert(inForce(85u, 0u) == 85 && inForce(0u, 85u) == 85 && inForce(85u, 100u) == 85);
+    assert(inForce(95u, 80u) == 80 && inForce(60u, 80u) == 60);
+
+    ChargeLimitState st = {};
+    chargeLimitInit(st, false, 80u);
+    st.gapPct = 10u;
+    chargeLimitApply(st, { 70u, 80u });
+    assert(chargeLimitEval(st, true, true, 75u, false) == kChgActionPause);
+    // the user takes the own limit away: macOS's is still there and lets it charge up to 80 only
+    chargeLimitApply(st, { 0u, 80u });
+    assert(st.enabled && st.gapPct == 10u && st.paused);   // the distance and the state stay
+    assert(chargeLimitEval(st, true, true, 70u, false) == kChgActionResume);
+    assert(chargeLimitEval(st, true, true, 80u, false) == kChgActionPause);
+    // macOS clears its limit ("charge to full now"): the user's own one is still there
+    chargeLimitApply(st, { 70u, 0u });
+    assert(st.enabled && st.limitPct == 70u && chargeLimitEval(st, true, true, 80u, false) == kChgActionNone && st.paused);
+    // both gone: it charges
+    chargeLimitApply(st, { 0u, 0u });
+    assert(chargeLimitEval(st, true, true, 80u, false) == kChgActionResume);
+    // A limit that goes up is charged to at once: the distance is for the hold at one limit (the tablet stood at 76 %, "not charging", with 80 set)
+    st.gapPct = 0u;
+    chargeLimitApply(st, { 70u, 80u });
+    assert(chargeLimitEval(st, true, true, 76u, false) == kChgActionPause);
+    chargeLimitApply(st, { 0u, 80u });
+    assert(chargeLimitEval(st, true, true, 76u, false) == kChgActionResume);
+    assert(chargeLimitEval(st, true, true, 80u, false) == kChgActionPause && chargeLimitEval(st, true, true, 76u, false) == kChgActionNone && st.paused);
+    // the same limit once more, or a lower one: nothing changes
+    chargeLimitApply(st, { 0u, 80u });
+    assert(chargeLimitEval(st, true, true, 78u, false) == kChgActionNone && st.paused);
+    // up, but not above the charge there is
+    chargeLimitApply(st, { 0u, 85u });
+    assert(chargeLimitEval(st, true, true, 90u, false) == kChgActionNone && chargeLimitEval(st, true, true, 84u, false) == kChgActionNone && st.paused);
+    assert(chargeLimitEval(st, true, true, 80u, false) == kChgActionResume);
+    // The lowest limit macOS may set, with the largest distance: an empty battery is charged all the same
+    st.gapPct = 30u;
+    // The reason macOS is told: the limit, not bypass, and not when there is nothing to charge from.
+    ChargeLimitState why = {};
+    chargeLimitInit(why, true, 80u);
+    assert(!chargeLimitHolds(why, true) && chargeLimitEval(why, true, true, 80u, false) == kChgActionPause && chargeLimitHolds(why, true) && !chargeLimitHolds(why, false));
+    chargeLimitInit(why, false, 80u);
+    why.bypass = true;
+    assert(chargeLimitEval(why, true, true, 60u, false) == kChgActionPause && !chargeLimitHolds(why, true));
+    chargeLimitApply(st, { 0u, 50u });
+    assert(chargeLimitEval(st, true, true, 50u, false) == kChgActionPause && chargeLimitEval(st, true, true, 21u, false) == kChgActionNone);
+    assert(chargeLimitEval(st, true, true, 20u, false) == kChgActionResume);
+}
+
 void testAutoBrightness() {
     AutoBrightnessState st = {};
     autoBrightnessInit(st, 55u);
@@ -148,6 +204,51 @@ void testAutoBrightness() {
     assert(out == 61u);
 }
 
+void testSmoothAutoBrightness() {
+    // 12-bit continuous DBV leakage compensation & curve
+    assert(oledLeakMilliLuxDbv(0u) == 0);
+    assert(oledLeakMilliLuxDbv(kAlsMaxDbv) == 129000);
+    assert(luxToBrightnessDbv(0) == 281u);
+    assert(luxToBrightnessDbv(200000) == 1617u);
+    assert(luxToBrightnessDbv(5000000) == kAlsMaxDbv);
+
+    // Weber-Fechner 60Hz perceptual ramp: dark room 10% (351) -> office 50% (1757)
+    uint32_t cur = 351u;
+    uint32_t firstUp = smoothBacklightStep(cur, 1757u);
+    assert(firstUp > cur && (firstUp - cur) <= 7u); // <= 0.2% per frame at low brightness!
+    unsigned upFrames = 0u;
+    while (cur < 1757u && upFrames < 300u) {
+        uint32_t next = smoothBacklightStep(cur, 1757u);
+        assert(next > cur && next <= 1757u);
+        cur = next;
+        ++upFrames;
+    }
+    assert(cur == 1757u && upFrames >= 60u && upFrames <= 180u); // ~1.0s..2.8s smooth glide
+
+    // Dimming 50% (1757) -> dark room 10% (351): slower than brightening, zero undershoot
+    unsigned downFrames = 0u;
+    while (cur > 351u && downFrames < 400u) {
+        uint32_t next = smoothBacklightStep(cur, 351u);
+        assert(next < cur && next >= 351u);
+        cur = next;
+        ++downFrames;
+    }
+    assert(cur == 351u && downFrames > upFrames && downFrames <= 300u);
+
+    // Continuous target controller: single on-change jump produces exact DBV target, small noise ignored
+    AutoBrightnessState st = {};
+    autoBrightnessInit(st, 55u);
+    st.enabled = true;
+    uint32_t tgt = 0u;
+    assert(autoBrightnessSmoothTarget(st, 200000 + oledLeakMilliLuxDbv(1933u), 1933u, 1000u, &tgt));
+    assert(tgt >= 1600u && tgt <= 1635u);
+    // Small 5% lux jitter inside hysteresis deadband -> no new target
+    assert(!autoBrightnessSmoothTarget(st, 205000 + oledLeakMilliLuxDbv(1617u), 1617u, 1200u, &tgt));
+    // Large drop to dark room -> immediate new smooth DBV target
+    assert(autoBrightnessSmoothTarget(st, 5000 + oledLeakMilliLuxDbv(1617u), 1617u, 1500u, &tgt));
+    assert(tgt < 500u);
+}
+
 void testHallCover() {
     HallCoverState st = {};
     hallCoverInit(st, true);
@@ -173,8 +274,10 @@ int main() {
     testRtcLogic();
     testRtcBuildDateFloor();
     testChargeLimit();
+    testChargeLimitWishes();
     testAutoBrightness();
+    testSmoothAutoBrightness();
     testHallCover();
-    std::printf("PASS: aux_host_test (5/5 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
+    std::printf("PASS: aux_host_test (7/7 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, macOS charge limit, A2.3 auto-brightness + smooth DBV ramp, A2.4 hall cover + ASan/UBSan)\n");
     return 0;
 }

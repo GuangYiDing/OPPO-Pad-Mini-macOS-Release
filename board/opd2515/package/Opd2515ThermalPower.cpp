@@ -71,6 +71,8 @@ void sm8845_ufs_run_bench(void);
 uint64_t sm8845_ufs_get_io_ops(void);
 uint32_t sm8845_ufs_get_inflight(void);
 void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
+int  sm8845_ufs_ah8_status(uint32_t out[9]);
+int  sm8845_ufs_ah8_set(uint32_t req_ms, uint32_t out[9]);
 int  opd2515_battery_chg_suspend(uint32_t sec);
 void opd2515_battery_chg_resume(void);
 void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
@@ -169,6 +171,12 @@ struct TsensState {
 
 static TsensState gTsens = {};
 
+// When the die, the case, the main board and the display were measured last, 0 = never: for programs that only look (opd2515_thermal_seen). This clock
+// runs on in sleep, so that a value from before is an old one afterwards.
+enum Seen : uint8_t { kSeenDie = 0u, kSeenCase, kSeenBoard, kSeenDisplay, kSeenCount };
+static volatile uint64_t gSeenAt[kSeenCount] = {};
+static void seenNow(Seen what) { __atomic_store_n(&gSeenAt[what], mach_continuous_time(), __ATOMIC_RELEASE); }
+
 static bool tsensEnsureMapped() {
     if (gTsens.mapped) return true;
     uint32_t ok = 0;
@@ -208,6 +216,7 @@ static void tsensReadAll() {
     }
     tsensSummarize(gTsens.grid, &gTsens.last);
     gTsens.lastReadMs = nowMs();
+    seenNow(kSeenDie);
     __atomic_store_n(&gTsens.cachedGpuDeciC, groupTempDeciC(gTsens.last.gpuMaxDeciC, gTsens.last.overallMaxDeciC), __ATOMIC_RELEASE);
     __atomic_store_n(&gTsens.cachedOverallDeciC, gTsens.last.overallMaxDeciC, __ATOMIC_RELEASE);
 }
@@ -1161,8 +1170,8 @@ static void govTickOnce() {
                     (void)opd2515_spmi_adc5_read_shell_ntc(&bDeci, &oDeci, &ntcMask);
                     if (ntcMask != 0u) {
                         __atomic_store_n(&gGov.ntcConsecErrs, 0u, __ATOMIC_RELEASE);
-                        if (ntcMask & 1u) __atomic_store_n(&gGov.lastBoardNtcDeciC, bDeci, __ATOMIC_RELEASE);
-                        if (ntcMask & 2u) __atomic_store_n(&gGov.lastOledNtcDeciC,  oDeci, __ATOMIC_RELEASE);
+                        if (ntcMask & 1u) { __atomic_store_n(&gGov.lastBoardNtcDeciC, bDeci, __ATOMIC_RELEASE); seenNow(kSeenBoard); }
+                        if (ntcMask & 2u) { __atomic_store_n(&gGov.lastOledNtcDeciC,  oDeci, __ATOMIC_RELEASE); seenNow(kSeenDisplay); }
                     } else if (consecErrs < 3u) {
                         __atomic_store_n(&gGov.ntcConsecErrs, consecErrs + 1u, __ATOMIC_RELEASE);
                     }
@@ -1175,8 +1184,10 @@ static void govTickOnce() {
                     ntcWanted, (ntcMask & 1u) != 0u, bDeci, (ntcMask & 2u) != 0u, oDeci,
                     batOk, bt.batCentiC);
                 if (shellDeci > kTsensInvalidDeciC) {
+                    if (!usedNtc) __atomic_store_n(&gSeenAt[kSeenCase], 0ULL, __ATOMIC_SEQ_CST);   // battery + 2 C is a guess, nobody has measured the case
                     gGov.lastShellDeciC = shellDeci;
                     __atomic_store_n(&gGov.lastShellUsedNtc, usedNtc ? 1u : 0u, __ATOMIC_RELEASE);
+                    if (usedNtc) seenNow(kSeenCase);
                     const int32_t effShellDeci = shellDeci + caseOffsetDeciC(pol, gTuneCaseC);
                     const int8_t sg = static_cast<int8_t>(shellGearStep(gGov.shellGear, effShellDeci));
                     gGov.shellGear = sg;
@@ -1846,6 +1857,8 @@ enum Stage7Cmd : uint32_t {
     kCmdThermalNtcLive = 36,
     kCmdSysId          = 37,
     kCmdWhy            = 38,
+    kCmdUfsAh8Status   = 39,
+    kCmdUfsAh8Set      = 40,
 };
 
 static volatile uint32_t gPendingCmd = kCmdNone;
@@ -1872,6 +1885,38 @@ static uint32_t parseU32(const char *&p) {
         p++;
     }
     return v;
+}
+
+__attribute__((noinline))
+static void runUfsAh8(bool doSet, uint32_t reqMs) {
+    uint32_t d[9] = {};
+    if (doSet) {
+        const int rc = sm8845_ufs_ah8_set(reqMs, d);
+        if (rc == 0) {
+            sm8845_usbcon_printf(
+                "\r\n[ufs-ah8] SET ms=%u: AHIT=0x%04x->0x%04x(scale=%u,itv=%u) IS=0x%04x(uhes=%u,uhxs=%u) HCS=0x%03x HCLKDIV=0x%x SYS1CLK=0x%x\r\n",
+                reqMs, d[1], d[2], (d[2] >> 10) & 7u, d[2] & 0x3ffu,
+                d[3], (d[3] >> 6) & 1u, (d[3] >> 5) & 1u, d[4], d[7], d[6]);
+        } else if (rc == -3) {
+            sm8845_usbcon_printf(
+                "\r\n[ufs-ah8] BUSY ms=%u: drain timed out (DBR=0x%x HCS=0x%03x inflight=0x%x)\r\n",
+                reqMs, d[5], d[4], sm8845_ufs_get_inflight());
+        } else {
+            sm8845_usbcon_printf(
+                "\r\n[ufs-ah8] REFUSED rc=%d cap=0x%08x hclkdiv=0x%08x req_ms=%u\r\n",
+                rc, d[0], d[7], reqMs);
+        }
+        return;
+    }
+    if (sm8845_ufs_ah8_status(d) != 0) {
+        sm8845_usbcon_printf("\r\n[ufs-ah8] UFS host controller not ready\r\n");
+        return;
+    }
+    const uint32_t hasAutoh8 = (d[0] != 0xffffffffu && (d[0] & (1u << 23)) != 0u) ? 1u : 0u;
+    sm8845_usbcon_printf(
+        "\r\n[ufs-ah8] CAP=0x%08x(autoh8=%u) VER=0x%x AHIT=0x%04x(scale=%u,itv=%u) IS=0x%04x(uhes=%u,uhxs=%u) IE=0x%x HCS=0x%03x DBR=0x%x HCLKDIV=0x%x SYS1CLK=0x%x\r\n",
+        d[0], hasAutoh8, d[1], d[2], (d[2] >> 10) & 7u, d[2] & 0x3ffu,
+        d[3], (d[3] >> 6) & 1u, (d[3] >> 5) & 1u, d[4], d[5], d[6], d[8], d[7]);
 }
 
 static void stage7Worker(void *, wait_result_t) {
@@ -1970,6 +2015,12 @@ static void stage7Worker(void *, wait_result_t) {
         break;
     case kCmdUfsBench:
         sm8845_ufs_run_bench();
+        break;
+    case kCmdUfsAh8Status:
+        runUfsAh8(false, 0u);
+        break;
+    case kCmdUfsAh8Set:
+        runUfsAh8(true, a0);
         break;
     case kCmdRtcDump:
         opd2515_rtc_dump();
@@ -2199,6 +2250,26 @@ static int parseStage7Cmd(const char *line) {
     }
     if (strcmp(line, "ufs bench") == 0) {
         dispatchStage7(kCmdUfsBench);
+        return 1;
+    }
+    if (strcmp(line, "ufs ah8") == 0 || strcmp(line, "ufs ah8 status") == 0) {
+        dispatchStage7(kCmdUfsAh8Status);
+        return 1;
+    }
+    if (strncmp(line, "ufs ah8 ", 8) == 0) {
+        const char *p = line + 8;
+        while (*p == ' ') p++;
+        if (*p < '0' || *p > '9') {
+            sm8845_usbcon_printf("\r\n[ufs-ah8] usage: ufs ah8 [status|<1..1023>|0]\r\n");
+            return 1;
+        }
+        const uint64_t val = parseU64(p);
+        while (*p == ' ') p++;
+        if (*p != '\0' || val > 1023ULL) {
+            sm8845_usbcon_printf("\r\n[ufs-ah8] usage: ufs ah8 [status|<1..1023>|0]\r\n");
+            return 1;
+        }
+        dispatchStage7(kCmdUfsAh8Set, static_cast<uint32_t>(val));
         return 1;
     }
     if (strcmp(line, "isa") == 0 || strcmp(line, "isa status") == 0) {
@@ -2537,6 +2608,7 @@ extern "C" volatile uint32_t opd2515_touch_tap_wake;  // Opd2515TouchProbe.cpp
 extern "C" void opd2515_gpu_tune_max(uint32_t mhz);   // Opd2515GpuProbe.cpp
 extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
 extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
+extern "C" void opd2515_camera_set_af(uint32_t on);   // Opd2515Camera.cpp
 static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
 static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
 static void tunePolicy(uint32_t) { applyThermalProfile(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE), false); }
@@ -2555,6 +2627,10 @@ static void tuneBg(uint32_t v) {   // 1 = no limit for background work
     __atomic_store_n(&gGov.bgCapOn, v == 1u ? 0u : 1u, __ATOMIC_RELEASE);
 }
 static void tuneUiGuard(uint32_t v) { __atomic_store_n(&opd2515_prime_ui_guard, v <= 2u ? v : 1u, __ATOMIC_RELEASE); }
+extern "C" void opd2515_dp_set_wide(uint32_t level);   // Opd2515Dp.cpp
+extern "C" void opd2515_sensor_hid_init(void);         // Opd2515SensorHid.cpp
+extern "C" void opd2515_sensor_hid_set(uint32_t on);
+extern "C" void opd2515_sensor_hid_print(void);
 static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; void (*then)(uint32_t); } kTunes[] = {
     { "cpu.max0",   600u,  3801u,  nullptr,       tuneCpuMax0 },   // MHz, the six middle cores
     { "cpu.max1",   600u,  3801u,  nullptr,       tuneCpuMax1 },   // MHz, the two prime cores
@@ -2577,6 +2653,9 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "gpu.temp",   60u,   98u,    &gTuneGpuC,    tunePolicy },    // C
     { "gpu.mem",    1u,    2u,     nullptr,       opd2515_gpu_tune_mem },   // memory clock with the GPU: 1 less, 2 stock also in the saver mode
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
+    { "display.wide", 1u,  1u,     nullptr,       opd2515_dp_set_wide },   // an external screen may be wider than 2560, up to 4K at 60 Hz (Opd2515DpWide.h)
+    { "camera.af",  1u,    1u,     nullptr,       opd2515_camera_set_af },   // the rear camera focuses by itself (it does without the setting), 0 = no autofocus
+    { "sensors.macos", 1u, 1u,     nullptr,       opd2515_sensor_hid_set },    // 1 = programs can read temperatures, currents and voltages as on a Mac
     { "touch.wake", 1u,    1u,     &opd2515_touch_tap_wake, nullptr },   // a double tap lights the dark screen and ends a sleep
 };
 static bool tuneCmd(const char *p) {
@@ -2660,6 +2739,24 @@ extern "C" uint32_t opd2515_thermal_get_tsens_flat(int16_t out[49], uint32_t max
     return valid;
 }
 
+// Reads memory only: the function above may read the sensors itself, and the governor could then find its summary half written.
+extern "C" void opd2515_thermal_seen(Opd2515ThermalSeen *out) {
+    uint32_t *const age[kSeenCount] = { &out->dieAgeMs, &out->caseAgeMs, &out->boardAgeMs, &out->displayAgeMs };
+    for (unsigned i = 0u; i < kSeenCount; ++i) {   // before the values: these may be younger than their age says, never older
+        const uint64_t at = __atomic_load_n(&gSeenAt[i], __ATOMIC_ACQUIRE), now = mach_continuous_time();
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(now > at ? now - at : 0ULL, &ns);
+        *age[i] = at == 0ULL || ns / 1000000ULL > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(ns / 1000000ULL);
+    }
+    static_assert(sizeof(out->dieDeciC) / sizeof(out->dieDeciC[0]) == kTsensTotalSensors);
+    uint32_t n = 0u;
+    for (uint32_t c = 0u; c < kTsensCtrlCount; ++c)
+        for (uint32_t i = 0u; i < kTsensCtrls[c].numSensors && n < kTsensTotalSensors; ++i) out->dieDeciC[n++] = static_cast<int16_t>(__atomic_load_n(&gTsens.grid[c][i], __ATOMIC_RELAXED));
+    out->caseDeciC    = __atomic_load_n(&gGov.lastShellDeciC, __ATOMIC_ACQUIRE);
+    out->boardDeciC   = __atomic_load_n(&gGov.lastBoardNtcDeciC, __ATOMIC_ACQUIRE);
+    out->displayDeciC = __atomic_load_n(&gGov.lastOledNtcDeciC, __ATOMIC_ACQUIRE);
+}
+
 extern "C" void opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz,
                                               uint32_t *outPrimeMhz,
                                               uint8_t *outGovOn,
@@ -2681,6 +2778,10 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
     if (!arg) return 0;
     if (strcmp(arg, "pm status") == 0 || strcmp(arg, "pm") == 0) {
         dispatchStage7(kCmdSysSnap);
+        return 1;
+    }
+    if (strcmp(arg, "pm sensors") == 0) {   // what programs get with sensors.macos
+        opd2515_sensor_hid_print();
         return 1;
     }
     if (strncmp(arg, "pm chg_suspend", 14) == 0 && (arg[14] == '\0' || arg[14] == ' ')) {
@@ -2736,6 +2837,7 @@ extern "C" void opd2515_thermal_power_init(void) {
     sInit = true;
     gScmi.lock = IOLockAlloc();
     gDdr.voteLock = IOLockAlloc();
+    opd2515_sensor_hid_init();
     gGov.turboOn = 1u; // Ready when user hot-toggles `freq gov on` (governor itself defaults OFF at boot!)
     gGov.burstOn = 1u; // Phase 2 M2-A (E3 ABBA verified): dual-loop 3.1-3.8GHz burst + G0 render floor (hot-toggle `freq burst off`)
     gDdr.multiTierOn = 1u; // Phase 2 M2-B (E3 ABBA verified): 4-tier 4.8/9.6/12.8/16.5G DDR (hot-toggle `ddr multitier off`)

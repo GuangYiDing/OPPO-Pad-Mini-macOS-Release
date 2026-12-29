@@ -457,6 +457,15 @@ struct OPDTuneSettingsView: View {
             }
             .disabled(!tune.serviceInstalled)
 
+            Section(OPDL10n.s(en: "Monitoring Apps", zh: "监测软件")) {
+                Toggle(OPDL10n.s(en: "Let apps read temperature, current and voltage", zh: "让软件读到温度、电流和电压"), isOn: Binding(get: { tune[.sensorsSystem] == 1 }, set: { tune.set(.sensorsSystem, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "Apps such as Stats see the CPU, GPU, battery and chassis sensors, as on a Mac. In Stats, turn on HID sensors and restart it. Nothing is measured for it: an app gets what the drivers know, at most once per second.",
+                    zh: "Stats 等软件会看到处理器、GPU、电池和机身的传感器，和在 Mac 上一样。在 Stats 里要先打开 HID 传感器，再重启它。不会为此多测一次：软件来读时，给它驱动已有的数值，最多每秒更新一次。"
+                ))
+            }
+            .disabled(!tune.serviceInstalled)
+
             Section(OPDL10n.s(en: "Touch", zh: "触控")) {
                 Toggle(OPDL10n.s(en: "Double-tap screen to wake", zh: "双击屏幕唤醒"), isOn: Binding(get: { tune[.touchWake] == 1 }, set: { tune.set(.touchWake, $0 ? 1 : 0) }))
                 note(OPDL10n.s(

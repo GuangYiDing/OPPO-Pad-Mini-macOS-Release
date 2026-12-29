@@ -97,6 +97,7 @@ struct PollSnapshot {
     uint32_t rxNotif, notifThrottled, lastNotifCode;
 };
 static PollSnapshot gPollSnapshot = {};
+static volatile uint32_t gMacLimit = 0;   // the charge limit of System Settings as macOS wrote it last: percent, flags << 8
 static uint32_t timerAddErr = 0, rxDrop = 0;
 
 struct PmicGlinkOwnerSlot {
@@ -259,7 +260,6 @@ class Opd2515Battery : public IOPMPowerSource {
     bool soccpSaidOnce[kSaidProps] = {};
     volatile uint32_t lastSoccpProp = 0xffffffffu;
     volatile int32_t  lastSoccpVal = 0, lastSoccpRes = -1;
-    volatile uint32_t fcVbusMv = 0, fcIbusMa = 0;
     opd2515_aux::ChargeLimitState chgLimit = {};
     opd2515_guard::Guard guard = {};               // work loop only
     volatile uint32_t inputHeld = 0, guardReq = 0, byHand = 0;
@@ -271,6 +271,7 @@ struct Opd2515Battery : BatteryPollFixture {
     volatile uint32_t chanUp = 0, chanChanged = 0;
     volatile uint32_t scanReq = 0;
     volatile uint32_t chgSuspActive = 0, fcActive = 0;   // both change how often the battery is read
+    volatile uint32_t fcVbusMv = 0, fcIbusMa = 0;
     volatile uint32_t fcWatch = 0;    // the charging thread wants fresh values: a wall charger is there
     volatile uint32_t hotWatch = 0;   // the battery is near the temperature at which the tablet goes off, the socket is hot, or a session runs
     bool waitVbus = false;            // the charger was told to go back to 5 V (guardSend)
@@ -589,6 +590,10 @@ struct Opd2515Battery : BatteryPollFixture {
         return k != nullptr;
     }
 
+    void takeChargeLimits() {
+        opd2515_aux::chargeLimitApply(chgLimit, { static_cast<uint8_t>(ownLimit()), static_cast<uint8_t>(__atomic_load_n(&gMacLimit, __ATOMIC_SEQ_CST)) });
+    }
+
     // The switch itself: guardCharger.
     void evalChargeLimitLocked(bool ext, uint32_t socPct) {
         const bool known = sampleAge(kIdxSoc) <= kSocKeepsMs;   // one lost answer is no reason to charge on
@@ -834,6 +839,11 @@ public:
         if (has(11)) out->vbusMv    = vals[11] / 1000;
         out->vbusAtMs = goodAt[11];
         if (has(12)) out->ibusMa    = vals[12] / 1000;
+        const uint32_t vbusAge = sampleAge(11), ibusAge = sampleAge(12);
+        out->usbAgeMs = !has(11) || !has(12) ? opd2515_watch::kNever : vbusAge > ibusAge ? vbusAge : ibusAge;
+        out->pumps  = __atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u ? 1u : 0u;
+        out->pumpMv = __atomic_load_n(&fcVbusMv, __ATOMIC_ACQUIRE);
+        out->pumpMa = __atomic_load_n(&fcIbusMa, __ATOMIC_ACQUIRE);
         if (has(13)) out->usbType   = static_cast<uint8_t>(vals[13] & 0xff);
         out->chgSusp = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
     }
@@ -1103,17 +1113,14 @@ public:
             suspendCharger(false, "cmd-resume");
         }
         if (__atomic_exchange_n(&chgLimitSetReq, 0u, __ATOMIC_ACQ_REL)) {
-            const bool en = __atomic_load_n(&chgLimitReqEn, __ATOMIC_ACQUIRE) != 0u;
-            uint32_t pct = __atomic_load_n(&chgLimitReqPct, __ATOMIC_ACQUIRE);
-            if (pct < opd2515_aux::kChgLimitMinPct) pct = opd2515_aux::kChgLimitMinPct;
-            if (pct > opd2515_aux::kChgLimitMaxPct) pct = opd2515_aux::kChgLimitMaxPct;
-            chgLimit.enabled = en;
-            chgLimit.limitPct = static_cast<uint8_t>(pct);
+            takeChargeLimits();
+            const uint32_t mac = __atomic_load_n(&gMacLimit, __ATOMIC_ACQUIRE);
             Opd2515BatteryTelemetry t = {};
             getTelemetry(&t);
-            evalChargeLimitLocked(t.watch.plug, t.socPct);
-            sm8845_usbcon_printf("\r\n[bat] limit set: en=%u cap=%u%% paused=%u soc=%u%% usb=%u\r\n",
-                                 chgLimit.enabled ? 1u : 0u, chgLimit.limitPct,
+            // The same limit written again just after waking, before the first reading: no reason to give up the hold. The next reading decides.
+            if (!(chgLimit.enabled || chgLimit.bypass) || sampleAge(kIdxSoc) <= kSocKeepsMs) evalChargeLimitLocked(t.watch.plug, t.socPct);
+            sm8845_usbcon_printf("\r\n[bat] limit set: en=%u cap=%u%% (own %u, macOS %u flags 0x%x) paused=%u soc=%u%% usb=%u\r\n",
+                                 chgLimit.enabled ? 1u : 0u, chgLimit.limitPct, ownLimit(), mac & 0xffu, mac >> 8,
                                  chgLimit.paused ? 1u : 0u, t.socPct, t.usbOnline);
         }
         if (const uint32_t sec = __atomic_exchange_n(&chgSuspReqSec, 0u, __ATOMIC_ACQ_REL)) {
@@ -1314,13 +1321,18 @@ public:
         }
     };
 
-    void publishPack(const opd2515_battery::PackReading &r) {
+    void publishPack(const opd2515_battery::PackReading &r, bool held) {
         OSDictionary *d = OSDictionary::withCapacity(20);
         if (!d) return;
         opd2515_battery::describePack(r, IntoDictionary{d});
         if (const OSSymbol *k = OSSymbol::withCString("BatteryData")) {
             setPSProperty(k, d);
             k->release();
+        }
+        if (OSDictionary *c = OSDictionary::withCapacity(1)) {
+            IntoDictionary{c}("NotChargingReason", static_cast<int64_t>(held ? 1LL << 24 : 0));   // bit 24: held by the charge limit
+            if (const OSSymbol *k = OSSymbol::withCString("ChargerData")) { setPSProperty(k, c); k->release(); }
+            c->release();
         }
         const bool fresh = !pack;
         if (fresh) {
@@ -1449,9 +1461,10 @@ public:
             adapter->release();
         }
 
+        evalChargeLimitLocked(ext, static_cast<uint32_t>(pct));   // first: the pack tells macOS why it does not charge
         constexpr uint32_t kPackProps = 0x3fcu; // kPollList[2]..[9]: a value not read yet must not count as 0 mAh
         if ((validMask & kPackProps) == kPackProps && vals[6] > 0 && vals[7] >= 0 && vals[8] > 0 && vals[9] > 0) {
-            publishPack({pct, mv, ma, temp, vals[6] / 1000, vals[9] / 1000, vals[8] / 1000, vals[7], full});
+            publishPack({pct, mv, ma, temp, vals[6] / 1000, vals[9] / 1000, vals[8] / 1000, vals[7], full}, opd2515_aux::chargeLimitHolds(chgLimit, ext));
         }
 
         if (!published && validMask != 0) {
@@ -1469,7 +1482,6 @@ public:
                                  has(kIdxOnline) ? vals[kIdxOnline] : -1, has(kIdxUsbIn) ? vals[kIdxUsbIn] : -1, wasStatus);
             plugNewsAt = 0ULL;
         }
-        evalChargeLimitLocked(ext, static_cast<uint32_t>(pct));
         guardCharger();
         if (!ext) {
             __atomic_store_n(&pdoValid, 0u, __ATOMIC_RELEASE);
@@ -1495,10 +1507,11 @@ public:
         uint32_t bootLim = 0u;
         (void)PE_parse_boot_argn("opd-chglimit", &bootLim, sizeof(bootLim));
         if (bootLim >= opd2515_aux::kChgLimitMinPct && bootLim < 100u) {
-            opd2515_aux::chargeLimitInit(chgLimit, true, static_cast<uint8_t>(bootLim));
-        } else {
-            opd2515_aux::chargeLimitInit(chgLimit, false, 80u);
+            chgLimitReqPct = bootLim;
+            chgLimitReqEn = 1u;
         }
+        opd2515_aux::chargeLimitInit(chgLimit, false, 80u);
+        takeChargeLimits();   // macOS may have asked before there was a battery
         ringLock = IOSimpleLockAlloc();
         wl = IOWorkLoop::workLoop();
         if (!ringLock || !wl) return false;
@@ -1589,21 +1602,22 @@ public:
 
     void requestChargeLimit(bool enable, uint32_t limitPct) {
         __atomic_store_n(&chgLimitReqEn, enable ? 1u : 0u, __ATOMIC_RELEASE);
-        if (limitPct > 0u) __atomic_store_n(&chgLimitReqPct, limitPct, __ATOMIC_RELEASE);
+        if (limitPct > 0u) __atomic_store_n(&chgLimitReqPct, limitPct < opd2515_aux::kChgLimitMinPct ? opd2515_aux::kChgLimitMinPct :
+                                                             limitPct > opd2515_aux::kChgLimitMaxPct ? opd2515_aux::kChgLimitMaxPct : limitPct, __ATOMIC_RELEASE);
+        limitsChanged();
+    }
+
+    void limitsChanged() {
         __atomic_store_n(&chgLimitSetReq, 1u, __ATOMIC_RELEASE);
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
     }
 
+    uint32_t ownLimit() const { return __atomic_load_n(&chgLimitReqEn, __ATOMIC_ACQUIRE) ? __atomic_load_n(&chgLimitReqPct, __ATOMIC_ACQUIRE) : 0u; }
+
+    // The user's own limit, not macOS's: whoever shows this as a switch must not write macOS's limit back as the user's. outPaused is the truth for both.
     void getChargeLimitState(uint8_t *outOn, uint8_t *outPct, uint8_t *outPaused) const {
-        const uint32_t pending = __atomic_load_n(&chgLimitSetReq, __ATOMIC_ACQUIRE);
-        if (pending) {
-            if (outOn) *outOn = __atomic_load_n(&chgLimitReqEn, __ATOMIC_ACQUIRE) ? 1u : 0u;
-            uint32_t rp = __atomic_load_n(&chgLimitReqPct, __ATOMIC_ACQUIRE);
-            if (outPct) *outPct = static_cast<uint8_t>(rp ? rp : chgLimit.limitPct);
-        } else {
-            if (outOn) *outOn = chgLimit.enabled ? 1u : 0u;
-            if (outPct) *outPct = chgLimit.limitPct;
-        }
+        if (outOn) *outOn = __atomic_load_n(&chgLimitReqEn, __ATOMIC_ACQUIRE) ? 1u : 0u;
+        if (outPct) *outPct = static_cast<uint8_t>(__atomic_load_n(&chgLimitReqPct, __ATOMIC_ACQUIRE));
         if (outPaused) *outPaused = __atomic_load_n(&chgLimitPaused, __ATOMIC_ACQUIRE) ? 1u : 0u;
     }
 
@@ -1611,8 +1625,9 @@ public:
         Opd2515BatteryTelemetry t = {};
         getTelemetry(&t);
         sm8845_usbcon_printf(
-            "\r\n[bat] limit: en=%u bypass=%u cap=%u%% hyst=%u%% paused=%u pauses=%u resumes=%u | soc=%u%% usb=%u bat_ma=%d\r\n",
-            chgLimit.enabled ? 1u : 0u, chgLimit.bypass ? 1u : 0u, chgLimit.limitPct, chargeGap(),
+            "\r\n[bat] limit: en=%u bypass=%u cap=%u%% (own %u, macOS %u) hyst=%u%% paused=%u pauses=%u resumes=%u | soc=%u%% usb=%u bat_ma=%d\r\n",
+            chgLimit.enabled ? 1u : 0u, chgLimit.bypass ? 1u : 0u, chgLimit.limitPct, ownLimit(), __atomic_load_n(&gMacLimit, __ATOMIC_ACQUIRE) & 0xffu,
+            chargeGap(),
             __atomic_load_n(&chgLimitPaused, __ATOMIC_ACQUIRE),
             chgLimit.pauseCount, chgLimit.resumeCount,
             t.socPct, t.usbOnline, t.ibatMa);
@@ -1818,10 +1833,12 @@ extern "C" void opd2515_battery_init(void) {
 }
 
 extern "C" void opd2515_smc_publish(void);
+extern "C" void opd2515_sensor_hid_start(void);   // Opd2515SensorHid.cpp
 
 extern "C" void opd2515_battery_start_live(void) {
     if (gBattery) return;
     opd2515_smc_publish();
+    opd2515_sensor_hid_start();
     if (!gClassRegistered) {
         void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
         if (!handle) {
@@ -1842,7 +1859,8 @@ extern "C" void opd2515_battery_start_live(void) {
         return;
     }
     // The sysctl and panel wake path can run before the inbox is ready.
-    __atomic_store_n(&gBattery, battery, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBattery, battery, __ATOMIC_SEQ_CST);
+    battery->limitsChanged();   // macOS may have written its limit since startBattery read it
     if (!gResetHookRegistered) {
         sm8845_usbcon_register_reset_hook(batteryResetHook);
         gResetHookRegistered = true;
@@ -1934,6 +1952,16 @@ extern "C" void opd2515_battery_set_charge_limit(int enable, uint32_t limitPct) 
     }
     gBattery->requestChargeLimit(enable != 0, limitPct);
 }
+
+// From powerd through the SMC (Opd2515Smc.cpp), also before the battery has come up: opd2515_battery_start_live looks at it again. Each side stores
+// first and looks at the other's word then, in one order for all cores, so one of the two sees the other.
+extern "C" void opd2515_battery_set_macos_limit(uint32_t percent, uint32_t flags) {
+    __atomic_store_n(&gMacLimit, (percent & 0xffu) | (flags & 0xffu) << 8, __ATOMIC_SEQ_CST);
+    if (auto *battery = __atomic_load_n(&gBattery, __ATOMIC_SEQ_CST)) battery->limitsChanged();
+}
+
+// Percent in the low byte, 0 = none; flags in the next one.
+extern "C" uint32_t opd2515_battery_get_macos_limit(void) { return __atomic_load_n(&gMacLimit, __ATOMIC_ACQUIRE); }
 
 extern "C" void opd2515_battery_set_bypass(uint32_t on) {
     if (gBattery) gBattery->requestBypass(on != 0u);
