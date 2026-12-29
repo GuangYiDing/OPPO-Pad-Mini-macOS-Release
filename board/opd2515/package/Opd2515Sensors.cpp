@@ -339,15 +339,27 @@ __attribute__((noinline))
 static void processAlsReading(int32_t rawMilliLux, uint64_t tMs, const char *srcTag) {
     if (!gSns) return;
     if (opd2515_buttons_is_screen_off()) {
+        if (gSnsLock) IOLockLock(gSnsLock);
         gSns->alsState.lastRawMilliLux = rawMilliLux;
+        if (gSnsLock) IOLockUnlock(gSnsLock);
         return;
     }
     const uint32_t liveDbv = opd2515_dpu_get_backlight_dbv();
     uint32_t targetDbv = 0u;
-    if (opd2515_aux::autoBrightnessSmoothTarget(gSns->alsState, rawMilliLux, liveDbv, tMs, &targetDbv)) {
+    int32_t compMlux = 0;
+    uint32_t targetPct = 0u;
+    bool changed = false;
+    if (gSnsLock) IOLockLock(gSnsLock);
+    changed = opd2515_aux::autoBrightnessSmoothTarget(gSns->alsState, rawMilliLux, liveDbv, tMs, &targetDbv);
+    if (changed) {
+        compMlux = gSns->alsState.compMilliLux;
+        targetPct = gSns->alsState.targetPct;
+    }
+    if (gSnsLock) IOLockUnlock(gSnsLock);
+    if (changed) {
         opd2515_dpu_als_backlight_dbv(targetDbv);
         sm8845_usbcon_printf("[sns] ALS(%s): raw=%d comp=%d mlux -> ramp dbv=%u->%u (target=%u%%)\r\n",
-                             srcTag, rawMilliLux, gSns->alsState.compMilliLux, liveDbv, targetDbv, gSns->alsState.targetPct);
+                             srcTag, rawMilliLux, compMlux, liveDbv, targetDbv, targetPct);
     }
 }
 

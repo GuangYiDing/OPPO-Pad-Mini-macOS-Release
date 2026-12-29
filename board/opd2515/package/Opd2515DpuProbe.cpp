@@ -1182,17 +1182,17 @@ static void alsBlRampWorker(void *, wait_result_t) {
             IOSleep(16);
         }
 
-        __atomic_store_n(&gAlsRampBusy, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gAlsRampBusy, 0u, __ATOMIC_SEQ_CST);
         if (opd2515_buttons_is_screen_off() ||
             myGen != __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE) ||
             mach_absolute_time() < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE)) {
             break;
         }
         if (__atomic_load_n(&gBlAppliedDbv, __ATOMIC_ACQUIRE) ==
-            __atomic_load_n(&gBlAlsTargetDbv, __ATOMIC_ACQUIRE)) {
+            __atomic_load_n(&gBlAlsTargetDbv, __ATOMIC_SEQ_CST)) {
             break;
         }
-        if (__atomic_exchange_n(&gAlsRampBusy, 1u, __ATOMIC_ACQ_REL) != 0u) break;
+        if (__atomic_exchange_n(&gAlsRampBusy, 1u, __ATOMIC_SEQ_CST) != 0u) break;
     }
 
     pktMap->release();
@@ -1921,9 +1921,9 @@ void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv) {
     const uint32_t minDbv = opd2515_bl::dbv(opd2515_bl::kMinPct);
     if (targetDbv < minDbv) targetDbv = minDbv;
     if (targetDbv > opd2515_bl::kMaxDbv) targetDbv = opd2515_bl::kMaxDbv;
-    __atomic_store_n(&gBlAlsTargetDbv, targetDbv, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBlAlsTargetDbv, targetDbv, __ATOMIC_SEQ_CST);
     if (targetDbv == __atomic_load_n(&gBlAppliedDbv, __ATOMIC_ACQUIRE)) return;
-    if (__atomic_exchange_n(&gAlsRampBusy, 1u, __ATOMIC_ACQ_REL) == 0u) {
+    if (__atomic_exchange_n(&gAlsRampBusy, 1u, __ATOMIC_SEQ_CST) == 0u) {
         thread_t th = nullptr;
         if (kernel_thread_start(alsBlRampWorker, nullptr, &th) == KERN_SUCCESS) {
             thread_deallocate(th);
