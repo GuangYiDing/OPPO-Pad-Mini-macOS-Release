@@ -71,6 +71,8 @@ void sm8845_ufs_run_bench(void);
 uint64_t sm8845_ufs_get_io_ops(void);
 uint32_t sm8845_ufs_get_inflight(void);
 void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
+int  sm8845_ufs_ah8_status(uint32_t out[9]);
+int  sm8845_ufs_ah8_set(uint32_t req_ms, uint32_t out[9]);
 int  opd2515_battery_chg_suspend(uint32_t sec);
 void opd2515_battery_chg_resume(void);
 void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
@@ -1855,6 +1857,8 @@ enum Stage7Cmd : uint32_t {
     kCmdThermalNtcLive = 36,
     kCmdSysId          = 37,
     kCmdWhy            = 38,
+    kCmdUfsAh8Status   = 39,
+    kCmdUfsAh8Set      = 40,
 };
 
 static volatile uint32_t gPendingCmd = kCmdNone;
@@ -1881,6 +1885,38 @@ static uint32_t parseU32(const char *&p) {
         p++;
     }
     return v;
+}
+
+__attribute__((noinline))
+static void runUfsAh8(bool doSet, uint32_t reqMs) {
+    uint32_t d[9] = {};
+    if (doSet) {
+        const int rc = sm8845_ufs_ah8_set(reqMs, d);
+        if (rc == 0) {
+            sm8845_usbcon_printf(
+                "\r\n[ufs-ah8] SET ms=%u: AHIT=0x%04x->0x%04x(scale=%u,itv=%u) IS=0x%04x(uhes=%u,uhxs=%u) HCS=0x%03x HCLKDIV=0x%x SYS1CLK=0x%x\r\n",
+                reqMs, d[1], d[2], (d[2] >> 10) & 7u, d[2] & 0x3ffu,
+                d[3], (d[3] >> 6) & 1u, (d[3] >> 5) & 1u, d[4], d[7], d[6]);
+        } else if (rc == -3) {
+            sm8845_usbcon_printf(
+                "\r\n[ufs-ah8] BUSY ms=%u: drain timed out (DBR=0x%x HCS=0x%03x inflight=0x%x)\r\n",
+                reqMs, d[5], d[4], sm8845_ufs_get_inflight());
+        } else {
+            sm8845_usbcon_printf(
+                "\r\n[ufs-ah8] REFUSED rc=%d cap=0x%08x hclkdiv=0x%08x req_ms=%u\r\n",
+                rc, d[0], d[7], reqMs);
+        }
+        return;
+    }
+    if (sm8845_ufs_ah8_status(d) != 0) {
+        sm8845_usbcon_printf("\r\n[ufs-ah8] UFS host controller not ready\r\n");
+        return;
+    }
+    const uint32_t hasAutoh8 = (d[0] != 0xffffffffu && (d[0] & (1u << 23)) != 0u) ? 1u : 0u;
+    sm8845_usbcon_printf(
+        "\r\n[ufs-ah8] CAP=0x%08x(autoh8=%u) VER=0x%x AHIT=0x%04x(scale=%u,itv=%u) IS=0x%04x(uhes=%u,uhxs=%u) IE=0x%x HCS=0x%03x DBR=0x%x HCLKDIV=0x%x SYS1CLK=0x%x\r\n",
+        d[0], hasAutoh8, d[1], d[2], (d[2] >> 10) & 7u, d[2] & 0x3ffu,
+        d[3], (d[3] >> 6) & 1u, (d[3] >> 5) & 1u, d[4], d[5], d[6], d[8], d[7]);
 }
 
 static void stage7Worker(void *, wait_result_t) {
@@ -1979,6 +2015,12 @@ static void stage7Worker(void *, wait_result_t) {
         break;
     case kCmdUfsBench:
         sm8845_ufs_run_bench();
+        break;
+    case kCmdUfsAh8Status:
+        runUfsAh8(false, 0u);
+        break;
+    case kCmdUfsAh8Set:
+        runUfsAh8(true, a0);
         break;
     case kCmdRtcDump:
         opd2515_rtc_dump();
@@ -2208,6 +2250,26 @@ static int parseStage7Cmd(const char *line) {
     }
     if (strcmp(line, "ufs bench") == 0) {
         dispatchStage7(kCmdUfsBench);
+        return 1;
+    }
+    if (strcmp(line, "ufs ah8") == 0 || strcmp(line, "ufs ah8 status") == 0) {
+        dispatchStage7(kCmdUfsAh8Status);
+        return 1;
+    }
+    if (strncmp(line, "ufs ah8 ", 8) == 0) {
+        const char *p = line + 8;
+        while (*p == ' ') p++;
+        if (*p < '0' || *p > '9') {
+            sm8845_usbcon_printf("\r\n[ufs-ah8] usage: ufs ah8 [status|<1..1023>|0]\r\n");
+            return 1;
+        }
+        const uint64_t val = parseU64(p);
+        while (*p == ' ') p++;
+        if (*p != '\0' || val > 1023ULL) {
+            sm8845_usbcon_printf("\r\n[ufs-ah8] usage: ufs ah8 [status|<1..1023>|0]\r\n");
+            return 1;
+        }
+        dispatchStage7(kCmdUfsAh8Set, static_cast<uint32_t>(val));
         return 1;
     }
     if (strcmp(line, "isa") == 0 || strcmp(line, "isa status") == 0) {
@@ -2545,6 +2607,7 @@ extern "C" int opd2515_power_mode_set(uint32_t mode) {
 extern "C" void opd2515_gpu_tune_max(uint32_t mhz);   // Opd2515GpuProbe.cpp
 extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
 extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
+extern "C" void opd2515_camera_set_af(uint32_t on);   // Opd2515Camera.cpp
 static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
 static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
 static void tunePolicy(uint32_t) { applyThermalProfile(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE), false); }
@@ -2563,7 +2626,8 @@ static void tuneBg(uint32_t v) {   // 1 = no limit for background work
     __atomic_store_n(&gGov.bgCapOn, v == 1u ? 0u : 1u, __ATOMIC_RELEASE);
 }
 static void tuneUiGuard(uint32_t v) { __atomic_store_n(&opd2515_prime_ui_guard, v <= 2u ? v : 1u, __ATOMIC_RELEASE); }
-extern "C" void opd2515_sensor_hid_init(void);   // Opd2515SensorHid.cpp
+extern "C" void opd2515_dp_set_wide(uint32_t level);   // Opd2515Dp.cpp
+extern "C" void opd2515_sensor_hid_init(void);         // Opd2515SensorHid.cpp
 extern "C" void opd2515_sensor_hid_set(uint32_t on);
 extern "C" void opd2515_sensor_hid_print(void);
 static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; void (*then)(uint32_t); } kTunes[] = {
@@ -2588,6 +2652,8 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "gpu.temp",   60u,   98u,    &gTuneGpuC,    tunePolicy },    // C
     { "gpu.mem",    1u,    2u,     nullptr,       opd2515_gpu_tune_mem },   // memory clock with the GPU: 1 less, 2 stock also in the saver mode
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
+    { "display.wide", 1u,  1u,     nullptr,       opd2515_dp_set_wide },   // an external screen may be wider than 2560, up to 4K at 60 Hz (Opd2515DpWide.h)
+    { "camera.af",  1u,    1u,     nullptr,       opd2515_camera_set_af },   // the rear camera focuses by itself (it does without the setting), 0 = no autofocus
     { "sensors.macos", 1u, 1u,     nullptr,       opd2515_sensor_hid_set },    // 1 = programs can read temperatures, currents and voltages as on a Mac
 };
 static bool tuneCmd(const char *p) {
