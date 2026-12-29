@@ -187,6 +187,21 @@ static void testLostAnswers() {
 }
 
 static void testCdspHandover() {
+    for (bool taken : {false, true}) {
+        Rpmh shared;
+        shared.video();
+        shared.rail(kCdsp, 0, kTurbo, 0);
+        shared.cameraOn();
+        shared.lost = kMmcx;
+        shared.taken = taken;
+        shared.cameraOff();
+        check(shared.rail(kCdsp, 0, 0, 0) == -60, "unconfirmed MMCX blocks CDSP handover");
+        check(shared.level[kMxc] == kTurbo, "keep memory high until logic confirms");
+        shared.lost = -1;
+        check(shared.rail(kCdsp, 0, 0, 0) == 0 && shared.is(kNom, kNom, 0), "retry releases to video");
+        check(!shared.memoryBelowLogic, "retry lowers logic before memory");
+    }
+
     Rpmh p;
     p.video();
     check(p.rail(kCdsp, 0, kTurbo, 0) == 0 && p.level[kMxc] == 384, "CDSP raises MXC");
