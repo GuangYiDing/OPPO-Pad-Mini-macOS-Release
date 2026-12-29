@@ -58,6 +58,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDHotspotView.swift" \
   "$SCRIPT_DIR/OPDAudioSettingsCore.swift" \
   "$SCRIPT_DIR/OPDAudioSettingsView.swift" \
+  "$SCRIPT_DIR/OPDAirplaneView.swift" \
   "$SCRIPT_DIR/OPDLogSanitizer.swift" \
   "$SCRIPT_DIR/OPDDiagCore.swift" \
   "$SCRIPT_DIR/OPDLogRecorder.swift" \
@@ -96,6 +97,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \
   -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon \
   -framework ApplicationServices -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework CoreVideo -framework CryptoKit -framework UniformTypeIdentifiers \
+  -framework CoreWLAN -framework CoreBluetooth \
   -Xlinker -lc++ \
   -o "$APP/Contents/MacOS/OPDTouchControl"
 
@@ -134,6 +136,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>OPPO Pad 控制中心需要使用前置摄像头进行本地面容解锁录入（仅提取并加密保存面部特征向量，绝不保存或上传照片）。</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>飞行模式要关闭并恢复蓝牙。 Airplane mode turns Bluetooth off and back on.</string>
 </dict>
 </plist>
 PLIST

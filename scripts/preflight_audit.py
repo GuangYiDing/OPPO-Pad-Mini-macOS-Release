@@ -131,6 +131,7 @@ MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM = ROOT / "tests/music_bridge_fairplay_host_te
 AUDIO_HOST_TEST_CPP = ROOT / "tests/audio_host_test.cpp"
 MIC_GAIN_HOST_TEST_CPP = ROOT / "tests/mic_gain_host_test.cpp"
 MIC_SOURCE_HOST_TEST_CPP = ROOT / "tests/mic_source_host_test.cpp"
+AIRPLANE_HOST_TEST_CPP = ROOT / "tests/airplane_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 POWER_REPORT_HOST_TEST_CPP = ROOT / "tests/power_report_host_test.cpp"
@@ -997,6 +998,7 @@ def gate_c_host_unit_test(
         ("audio_host_test", AUDIO_HOST_TEST_CPP),
         ("mic_gain_host_test", MIC_GAIN_HOST_TEST_CPP),
         ("mic_source_host_test", MIC_SOURCE_HOST_TEST_CPP),
+        ("airplane_host_test", AIRPLANE_HOST_TEST_CPP),
         ("power_thermal_sim_host_test", POWER_THERMAL_SIM_HOST_TEST_CPP),
         ("power_report_host_test", POWER_REPORT_HOST_TEST_CPP),
     ]
