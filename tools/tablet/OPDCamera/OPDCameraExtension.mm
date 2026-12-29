@@ -32,6 +32,7 @@
 #include "../OPDUnlock/OPDCurtainPolicy.h"
 #include "../OPDUnlock/OPDIdleDisplayStatus.h"
 #include "OPDRawHdIsp.h"
+#include "OPDLensShading.h"
 #include "OPDPicture.h"
 
 #include <atomic>
@@ -168,6 +169,10 @@ public:
 
     const Opd2515CamShmHeader *header() {
         return client_.header();
+    }
+
+    const uint8_t *lensShading(CamId cam) {
+        return client_.lensShading(cam);
     }
 
     bool isOwner(OPDCameraStreamSource *owner) {
@@ -387,6 +392,7 @@ private:
     uint64_t lastSeq = 0ULL;
     opd2515_isp::hd::initHdIspState(&_isp);
     std::unique_ptr<HdPipeline> rows; // OPDRawHdIsp.h, made when the first picture of 1920x1080 or 1280x720 is wanted
+    std::unique_ptr<Shading> shading; // the same
     std::unique_ptr<opd2515_picture::Picture> fine; // the setting camera.picture, made when it is first on
     uint32_t partsBefore = ~0u;
 
@@ -464,6 +470,13 @@ private:
             bool sharp = false; // the picture has been sharpened already, with its noise left out
             if (isHdFormat(outW, outH)) {
                 if (!rows) rows.reset(new (std::nothrow) HdPipeline());
+                if (!shading) {
+                    shading.reset(new (std::nothrow) Shading());
+                    if (shading) {
+                        os_log(gLog, "cam=%u lens shading: table of the module %{public}s", static_cast<unsigned>(_camId),
+                               shadingResultName(shading->load(HardwareCoordinator::shared().lensShading(_camId))));
+                    }
+                }
                 if (rows && rows->prepare(hwW, hwH, hwStride, blackLevel, rotCw, mirrorX, outW, outH)) pipe = rows.get();
             }
             if (pipe) {
@@ -476,8 +489,10 @@ private:
                     partsBefore = parts;
                     os_log(gLog, "cam=%u picture: parts %u", static_cast<unsigned>(_camId), parts);
                 }
+                const uint32_t gainQ10 = info ? info->gainQ10 : 1024u;
+                if (shading && (parts & kCamPictureShading) != 0u) frame.shading = shading->follow(gainQ10);
                 if (parts != 0u && !fine) fine.reset(new (std::nothrow) opd2515_picture::Picture());
-                opd2515_picture::Picture *finer = (fine && fine->begin(pipe->plan, parts, info ? info->gainQ10 : 1024u, &frame)) ? fine.get() : nullptr;
+                opd2515_picture::Picture *finer = (fine && fine->begin(pipe->plan, parts, gainQ10, &frame)) ? fine.get() : nullptr;
                 sharp = finer && (parts & kCamPictureSharp) != 0u;
                 const HdFrame *framePtr = &frame;
                 fillHdBars(pipe->plan, dstY, yStride, dstUV, uvStride);

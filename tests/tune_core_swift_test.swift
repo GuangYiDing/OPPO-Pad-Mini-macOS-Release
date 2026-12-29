@@ -134,7 +134,7 @@ struct TuneCoreSwiftTest {
         check(heatOn[.thermalSystem] == 1, "thermal.macos=1 preserved as non-stock override")
         let cameraPicture = OPDTunePolicy.parseSettings("camera.picture 0\n")
         check(cameraPicture[.cameraPicture] == 0, "camera.picture=0 preserved as non-stock override")
-        check(OPDTunePolicy.parseSettings("camera.picture 40\n").isEmpty, "camera.picture beyond its range rejected")
+        check(OPDTunePolicy.parseSettings("camera.picture 104\n").isEmpty, "camera.picture beyond its range rejected")
 
         // Byte-level parity edge cases: CRLF, combining mark after space, C isspace (\v/\f/\r), NUL truncation
         let crlfPrev = OPDTunePolicy.parseSettings("gpu.max 900\r\ncpu.wall 105\ncpu.temp 101\n")

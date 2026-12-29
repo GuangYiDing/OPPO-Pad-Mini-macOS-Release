@@ -51,7 +51,7 @@ enum OPDTuneKey: String, CaseIterable {
         case .gpuMemory, .touchWake, .screenAodStyle: return 0...2
         case .screenAod: return 0...3
         case .screenAodFrom, .screenAodTo: return 0...1439
-        case .cameraPicture: return 0...39
+        case .cameraPicture: return 0...103
         }
     }
 }

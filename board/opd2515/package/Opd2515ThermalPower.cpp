@@ -2750,7 +2750,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "camera.irq", 1u,    1u,     nullptr,       opd2515_camera_set_irq },  // 1 (default) = its thread sleeps until a picture is finished, 0 = it looks every millisecond; from the next start of a camera on
     { "camera.auto", 1u,   1u,     nullptr,       opd2515_camera_set_auto }, // 1 = the exposure looks at every picture, moves in small steps and finds out whether lamps are on 50 or 60 Hz, 0 (default) = without that
     { "camera.hz",  50u,   60u,    nullptr,       opd2515_camera_set_hz },   // with camera.auto 1: the mains the lamps are on, 0 (default) = it finds out
-    { "camera.picture", 1u, 39u,   nullptr,       opd2515_camera_set_picture }, // sum of 1 less noise, 2 no false colour, 4 sharper without raising noise, 32 no single bright pixels; 39 is the default, 0 = as before
+    { "camera.picture", 1u, 103u,  nullptr,       opd2515_camera_set_picture }, // sum of 1 less noise, 2 no false colour, 4 sharper without raising noise, 32 no single bright pixels, 64 even corners; 39 is the default, 0 = as before
     { "sensors.macos", 1u, 1u,     nullptr,       opd2515_sensor_hid_set },    // 1 = programs can read temperatures, currents and voltages as on a Mac
     { "touch.wake", 1u,    2u,     &opd2515_touch_tap_wake, nullptr },   // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen and ends a sleep
     { "touch.sleep", 1u,   1u,     &opd2515_touch_dark_sleep, nullptr }, // the touch controller sleeps while the screen is dark

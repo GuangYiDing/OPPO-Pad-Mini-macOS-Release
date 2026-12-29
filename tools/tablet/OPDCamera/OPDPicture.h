@@ -11,8 +11,8 @@
 //     -> sharp:   what is finer than 5x5 is raised, noise is not, and no edge gets a bright or dark line beside it
 //     -> 8 bit
 //
-// Every limit is a multiple of the noise that is expected at that brightness: shot and read noise of the sensor, its gain and the
-// curve. How noisy the sensor really is, is measured: the quietest tenth of a picture shows nothing but noise from frame to frame.
+// Every limit is a multiple of the noise that is expected at that brightness: shot and read noise of the sensor, its gain, that of the
+// lens shading and the curve. How noisy the sensor really is, is measured: the quietest tenth of a picture shows nothing but noise from frame to frame.
 //
 // The stages work on lines in the order of the sensor, before the picture is turned, and on rings of a few lines, like the file
 // they build on. Slices share no line they write: each makes the three pairs of lines above and below its own again for itself.
@@ -110,6 +110,8 @@ struct Frame {
     uint32_t   parts;                      // CamPicture
     uint16_t   curve[kCurveSize];
     NoiseTable noise;
+    bool       shaded;                     // the corners are raised, `corners` says how much more noise that makes
+    uint16_t   corners[kMeshH][kMeshW];    // factor, Q8. Columns run along the finished line, rows from line to line
     bool       fresh;                      // there is no last picture
     int32_t    least;                      // smallest weight of a new picture, of 256
     uint16_t   rest[256];                  // noise that is left after averaging with that weight, Q8
@@ -119,6 +121,18 @@ static inline void buildRest(uint16_t rest[256]) {
     for (uint32_t i = 0u; i < 256u; ++i) {
         const double w = i / 255.0;        // between 1/n of n pictures and the steady state w / (2 - w)
         rest[i] = static_cast<uint16_t>(std::lround(256.0 * std::sqrt(w * (0.65 + 0.35 * w))));
+    }
+}
+
+// One row of that grid at line `l` of `lines`, `n` values.
+static inline void cornerRow(const uint16_t f[kMeshH][kMeshW], uint32_t l, uint32_t lines, uint32_t n, uint16_t *__restrict out) {
+    const uint32_t t = l * (kMeshH - 1u) * 256u / (lines - 1u), j = std::min(t >> 8, kMeshH - 2u), part = t - (j << 8);
+    int32_t node[kMeshW];
+    for (uint32_t i = 0u; i < kMeshW; ++i) node[i] = static_cast<int32_t>(f[j][i] * (256u - part) + f[j + 1u][i] * part);
+    for (uint32_t i = 0u; i + 1u < kMeshW; ++i) {
+        const uint32_t from = n * i / (kMeshW - 1u), to = n * (i + 1u) / (kMeshW - 1u);
+        const int32_t step = (node[i + 1u] - node[i]) / static_cast<int32_t>(to - from), first = node[i] + 128;
+        for (uint32_t k = 0u; k < to - from; ++k) out[from + k] = static_cast<uint16_t>((first + step * static_cast<int32_t>(k)) >> 8);
     }
 }
 
@@ -156,6 +170,7 @@ struct Scratch {
     alignas(64) int16_t  left[8][kPairLen];                            // noise that is left after time, per 2x2, 12-bit steps Q3
     alignas(64) int16_t  sy[4][2][kRowLen];                            // luma after the neighbours
     alignas(64) uint16_t inverse[kPairLen];                            // of the expected noise, per 2x2
+    alignas(64) uint16_t corner[kPairLen];                             // a row of Frame::corners
     alignas(64) int16_t  sum[3][kPairLen];
     alignas(64) int16_t  rowA[kRowLen], rowB[kRowLen];
     alignas(64) int16_t  measured[kPairLen];
@@ -306,13 +321,21 @@ private:
     }
 
     // Noise expected in a pair of lines: `sigma`, and its inverse in s_->inverse. Once for 4x2 pixels.
-    void expectNoise(uint32_t slotY, int16_t *__restrict sigma) {
+    void expectNoise(int32_t k, uint32_t slotY, int16_t *__restrict sigma) {
         const int16_t *__restrict y0 = s_->y[slotY][0] + kPadC, *__restrict y1 = s_->y[slotY][1] + kPadC;
         uint16_t *__restrict inv = s_->inverse;
         for (uint32_t i = 0u; i < half_; i += 2u) {
             const uint32_t bin = static_cast<uint32_t>(y0[2u * i] + y0[2u * i + 2u] + y1[2u * i + 1u] + y1[2u * i + 3u]) >> 8;
             sigma[i] = sigma[i + 1u] = static_cast<int16_t>(f_.noise.of[bin][0]);
             inv[i] = inv[i + 1u] = f_.noise.of[bin][1];
+        }
+        if (!f_.shaded) return;
+        const uint16_t *__restrict more = s_->corner;
+        cornerRow(f_.corners, static_cast<uint32_t>(k), static_cast<uint32_t>(pairs_), half_, s_->corner);
+        for (uint32_t i = 0u; i < half_; ++i) {
+            const uint32_t v = (static_cast<uint32_t>(sigma[i]) * more[i]) >> 8;
+            sigma[i] = static_cast<int16_t>(v < 8000u ? v : 8000u);
+            inv[i]   = static_cast<uint16_t>(static_cast<float>(inv[i]) * 256.0f / static_cast<float>(more[i]));
         }
     }
 
@@ -323,7 +346,7 @@ private:
         s_->timeTag[slot] = k;
         const uint32_t now = make(k);
         int16_t *left = s_->left[slot] + kPadC;
-        expectNoise(now, left);
+        expectNoise(k, now, left);
         const bool own = k >= first_ && k < end_;
         if (!(f_.parts & kCamPictureTime) || f_.fresh) {
             for (uint32_t i = 0u; i < 2u; ++i) {
@@ -577,7 +600,7 @@ public:
         buildBackwards(&back_);
     }
 
-    // Once for every frame, before its slices; `hd` is as for renderHdSlice(). True: the slices come from render(). False: from
+    // Once for every frame, before its slices; `hd` is as for renderHdSlice(), with the lens shading. True: the slices come from render(). False: from
     // renderHdSlice() with what is now in `hd`, because nothing else is wanted or there is no memory.
     bool begin(const HdPlan &plan, uint32_t parts, uint32_t sensorGainQ10, HdFrame *hd) {
         if (parts & kCamPicturePixels) hd->oddPixel = kOddPixel;
@@ -595,6 +618,8 @@ public:
         // The dimmer, the longer: 3 pictures in bright light, 12 in a dark room.
         frame_.least = static_cast<int32_t>(std::lround(256.0 / std::min(12.0, 3.0 + 2.2 * std::log2(gain))));
         buildNoise(&frame_.noise, back_, gain, scale_);
+        frame_.shaded = hd->shading != nullptr;
+        if (frame_.shaded) spreadNoise(plan, *hd->shading);
         return true;
     }
 
@@ -629,6 +654,21 @@ private:
         }
         size_ = luma;
         return true;
+    }
+
+    // Where the lens shading raises the picture it raises the noise too: with the root of the gain what comes from the light, with all of
+    // it what comes from the sensor.
+    void spreadNoise(const HdPlan &p, const ShadingMesh &mesh) {
+        for (uint32_t j = 0u; j < kMeshH; ++j) for (uint32_t i = 0u; i < kMeshW; ++i) {
+            // Place in the RAW frame, 0..1
+            const uint32_t l = j * (p.lineCount - 1u) / (kMeshH - 1u), x = i * (p.lineLen - 1u) / (kMeshW - 1u);
+            const double scale = p.quads ? 2.0 : 1.0;
+            const double u = (p.oneToOne ? p.cropX + (p.flipLine ? p.lineLen - 1u - x : x) : (p.smpPos[x] + 1.5) * scale) / p.rawW;
+            const double v = (p.oneToOne ? p.cropY + l : (p.linePos[l] + 1.5) * scale) / p.rawH;
+            const uint16_t gain = mesh.gainQ12[1][std::min(kMeshH - 1u, static_cast<uint32_t>(v * (kMeshH - 1u) + 0.5))]
+                                                 [std::min(kMeshW - 1u, static_cast<uint32_t>(u * (kMeshW - 1u) + 0.5))];
+            frame_.corners[j][i] = static_cast<uint16_t>(std::lround(256.0 * std::pow(std::max(1.0, gain / 4096.0), 0.6)));
+        }
     }
 
     // The quietest tenth of the picture shows nothing but noise, unless everything moves. So the measured noise falls at once and

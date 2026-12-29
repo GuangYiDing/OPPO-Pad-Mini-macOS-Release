@@ -3,6 +3,7 @@
 #ifndef OPD2515_CAMERA_CLIENT_H
 #define OPD2515_CAMERA_CLIENT_H
 
+#include "../../../board/opd2515/package/Opd2515CameraOtp.h"
 #include "../../../board/opd2515/package/Opd2515CameraProto.h"
 
 #include <IOKit/IOKitLib.h>
@@ -136,6 +137,15 @@ public:
 
     const Opd2515CamShmHeader *header() const {
         return shmBase_ ? reinterpret_cast<const Opd2515CamShmHeader *>(shmBase_) : nullptr;
+    }
+
+    // The lens shading in a camera module, opd2515_cam_otp::kBlockBytes. Null until that camera was started once, when its EEPROM did not
+    // give a right table, and in kernels that do not read it.
+    const uint8_t *lensShading(CamId cam) const {
+        namespace otp = opd2515_cam_otp;
+        if (!shmBase_ || cam >= kCamCount) return nullptr;
+        const otp::ShareBlock *b = reinterpret_cast<const otp::ShareBlock *>(shmBase_ + otp::kShareOffset + static_cast<size_t>(cam) * otp::kShareStride);
+        return __atomic_load_n(&b->magic, __ATOMIC_ACQUIRE) == otp::kShareMagic ? b->block : nullptr;
     }
 
     const uint8_t *slotData(uint32_t slotIdx, uint32_t expectedSlotBytes = 0u) const {

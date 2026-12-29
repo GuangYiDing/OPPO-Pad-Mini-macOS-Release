@@ -76,7 +76,6 @@ constexpr uint16_t kSc820csChipId       = 0xd154u; // Front 8MP
 constexpr uint16_t kSc1320csChipId      = 0xc658u; // Rear 13MP
 constexpr uint8_t  kFrontI2cAddr7       = 0x10u;   // 8-bit 0x20
 constexpr uint8_t  kRearI2cAddr7        = 0x36u;   // 8-bit 0x6c
-constexpr uint8_t  kFrontEepromAddr7    = 0x50u;
 
 // TLMM pins (verified from live.dts + gpio_pinctrl diff).
 constexpr uint32_t kFrontSdaGpio        = 0u;   // eGPIO
@@ -528,7 +527,8 @@ enum CamPicture : uint32_t {
     kCamPictureColours = 1u << 1,   // no spots of false colour in dim light
     kCamPictureSharp   = 1u << 2,   // sharpens without raising the noise; without it the finished picture is sharpened as with 0
     kCamPicturePixels  = 1u << 5,   // single pixels that are always bright or dark
-    kCamPictureAll     = kCamPictureTime | kCamPictureColours | kCamPictureSharp | kCamPicturePixels,
+    kCamPictureShading = 1u << 6,   // corners as bright and as white as the middle, from the table in the camera module
+    kCamPictureAll     = kCamPictureTime | kCamPictureColours | kCamPictureSharp | kCamPicturePixels | kCamPictureShading,
 };
 
 // ARMv8 stage-1 4 KiB L3 page descriptor for apps-smmu@0x15000000 camera DMA:

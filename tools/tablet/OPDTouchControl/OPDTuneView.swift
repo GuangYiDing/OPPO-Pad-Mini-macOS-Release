@@ -567,8 +567,10 @@ struct OPDTuneSettingsView: View {
             .disabled(!tune.serviceInstalled)
 
             Section(OPDL10n.s(en: "Camera", zh: "相机")) {
-                choice(OPDL10n.s(en: "HD video processing", zh: "高清画面处理"), .cameraPicture, zero: OPDL10n.s(en: "Off", zh: "关"), [35, 39]) {
-                    $0 == 35 ? OPDL10n.s(en: "Less noise", zh: "少噪点") : OPDL10n.s(en: "Less noise, clean edges (default)", zh: "少噪点、边缘干净（默认）")
+                choice(OPDL10n.s(en: "HD video processing", zh: "高清画面处理"), .cameraPicture, zero: OPDL10n.s(en: "Off", zh: "关"), [35, 39, 103]) {
+                    $0 == 35 ? OPDL10n.s(en: "Less noise", zh: "少噪点")
+                        : $0 == 39 ? OPDL10n.s(en: "Less noise, clean edges (default)", zh: "少噪点、边缘干净（默认）")
+                        : OPDL10n.s(en: "The same, and even corners", zh: "同上，并且四角不发暗")
                 }
                 note(OPDL10n.s(
                     en: "For 1280×720 and 1920×1080. The processor does it, which takes a little more power while the camera is on. Applies at once, also in an app that is showing the camera.",
