@@ -59,6 +59,7 @@ static const OpdKnob knobs[] = {
     { "screen.aodto",    0, 1439, 0, "s6 tune screen.aodto %ld" },   // to this one, both the same = all day
     { "screen.aodsleep", 0, 1, 0,    "s6 tune screen.aodsleep %ld" },// and it goes on while the tablet sleeps
     { "screen.aod",      0, 3, 0,    "s6 tune screen.aod %ld" },     // a clock on the dark screen: 1 dim, 2 bright, 3 by the light
+    { "thermal.macos",   0, 1, 1,    "s6 tune thermal.macos %ld" },  // macOS and its programs learn how hot the tablet is
 };
 enum { kKnobs = sizeof(knobs) / sizeof(knobs[0]) };
 static OpdKept kept[kKnobs];

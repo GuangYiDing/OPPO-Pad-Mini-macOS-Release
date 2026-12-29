@@ -490,6 +490,11 @@ struct OPDTuneSettingsView: View {
                     en: "Apps such as Stats see the CPU, GPU, battery and chassis sensors, as on a Mac. In Stats, turn on HID sensors and restart it. Nothing is measured for it: an app gets what the drivers know, at most once per second.",
                     zh: "Stats 等软件会看到处理器、GPU、电池和机身的传感器，和在 Mac 上一样。在 Stats 里要先打开 HID 传感器，再重启它。不会为此多测一次：软件来读时，给它驱动已有的数值，最多每秒更新一次。"
                 ))
+                Toggle(OPDL10n.s(en: "Tell macOS and apps how hot the tablet is", zh: "告诉 macOS 和软件现在有多热"), isOn: Binding(get: { tune[.thermalSystem] == 1 }, set: { tune.set(.thermalSystem, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "When it is hot, apps that support this reduce background work and effects on their own. Does not change the CPU and GPU clock rules.",
+                    zh: "发热时，支持的软件会自己减少后台工作和特效。不改变处理器和 GPU 的频率规则。"
+                ))
             }
             .disabled(!tune.serviceInstalled)
 

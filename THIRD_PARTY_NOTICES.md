@@ -39,6 +39,8 @@ The following upstream components and derived works are licensed under
 - **UniXNU-iceland** (`https://github.com/mzakamin-hub/UniXNU-iceland`)
   - `Copyright (c) 2026, UniXNU-iceland contributors. All rights reserved.`
   - Portions adapted in: `board/opd2515/package/{Opd2515AgxAccelerator.cpp,Opd2515AudioDevice.cpp,Opd2515AudioVolume.h,OriginalUsbXhciABI.h}`.
+  - Also adapted: `board/opd2515/package/{Opd2515ThermalMac.cpp,Opd2515ThermalLevel.h}`, from `package/power/IcelandThermalLevel.cpp` of
+    `https://github.com/zhangxucheng018/UniXNU-iceland`.
 - **onepluspad-2pro-macos** (`https://github.com/yzddmr6/onepluspad-2pro-macos`)
   - `Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.`
   - `drivers/soc/power/PowerSource.cpp` there is adapted from UniXNU-xiaomipad8pro `Sm8750Battery.cpp`: `Copyright (c) 2026 Leo Zhang.`
