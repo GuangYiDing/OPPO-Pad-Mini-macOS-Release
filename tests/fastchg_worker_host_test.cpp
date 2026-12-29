@@ -842,6 +842,20 @@ static void testCharges() {
     assert(fcc == 2200000);
 }
 
+// The end before a sleep is the same as switching fast charging off: twenty of them, and the next session still gets everything. A silent adapter is counted.
+static void testOrderedEndsAreNotCounted() {
+    begin(kVooc);
+    W.awayAfterSession = 1000u;
+    for (int i = 0; i < 20; ++i) run(30);
+    same("sessions, each ended by the tablet", W.sessions, 20u);
+    same("times VBUS went away for it", W.falls, 20u);
+    same("of them counted as faults", gFc.returns, 0u);
+    at(20000u, [] { W.silent = true; });
+    at(24000u, [] { W.silent = false; });
+    run(60);
+    same("a silent adapter counted", gFc.returns, 1u);
+}
+
 // A fault is repeated only so often, also when the adapter takes VBUS away for a second after each session (seen on the tablet; the stock
 // driver's state_keep.c counts these returns for that reason): that is no unplugging.
 static void testFaultsAreCounted() {
@@ -1504,6 +1518,7 @@ int main(int argc, char **) {
     gSay = argc > 1;
     setvbuf(stdout, nullptr, _IONBF, 0u);
     testCharges();
+    testOrderedEndsAreNotCounted();
     testFaultsAreCounted();
     testUnplugging();
     testLateAnswers();
