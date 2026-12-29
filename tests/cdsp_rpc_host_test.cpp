@@ -6,10 +6,15 @@
 #include <initializer_list>
 #include <cstring>
 #include "Opd2515CdspRpc.h"
+#include "Opd2515NpuReserve.h"
 
 using namespace opd2515_cdsp;
 
 int main() {
+    // AlorP census. ID0 bit 8 moves VALID from SMR to S2CR.
+    assert(opd_npu::standardStreams(0x4c017e80, 0x60000050));
+    assert(!opd_npu::standardStreams(0x4c017f80, 0x60000050));
+    assert(!opd_npu::standardStreams(0x4c017e80, 0x6000004f));
     assert(kStream == 0x0c01 && kActlr == 0x303);
     assert(!matchesStream(0xc01) && !matchesStream(0x80801003));
     assert(matchesStream(0x80000c01) && matchesStream(0x80200c21));

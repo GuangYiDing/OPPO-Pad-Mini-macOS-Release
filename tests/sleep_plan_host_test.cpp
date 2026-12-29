@@ -85,6 +85,22 @@ static void testBlankingOnTheWay() {
 // The root domain serializes notifications. The early timer can win before
 // goDown takes ownership, or lose to it, never end that sleep afterwards.
 static void testAnnouncement() {
+    // Both old callbacks have dequeued. Neither may run after publication,
+    // even if the last normal wake already cancelled the late timer.
+    Announcement next{};
+    unsigned drained = 0;
+    EXPECT_EQ(next.begin(11, false, [&] {
+        drainSleepTimers(1u, 2u, [&](unsigned timer) {
+            drained |= timer;
+            EXPECT_EQ(next.finish(false), false);
+        });
+    }), true);
+    EXPECT_EQ(drained, 3u);
+    EXPECT_EQ(next.time(), 11u);
+    drained = 0;
+    drainSleepTimers(0u, 2u, [&](unsigned timer) { drained |= timer; });
+    EXPECT_EQ(drained, 2u);
+
     Announcement a{};
     unsigned joins = 0;
     auto join = [&] {

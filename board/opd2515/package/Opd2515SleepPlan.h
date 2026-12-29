@@ -77,6 +77,12 @@ constexpr uint32_t secondsOf(uint32_t planned, uint32_t longest, bool charger) {
 // present. Programs get 30 s to respond. Bound only this early phase; the
 // separate timer for a real sleep starts after the devices are quiesced.
 constexpr uint32_t kAnnouncementMs = 45000u;
+template<class Timer, class Join>
+inline void drainSleepTimers(Timer early, Timer late, Join join) {
+    if (early) join(early);
+    if (late) join(late);
+}
+
 struct Announcement {
     // A display callback can race cancellation. Publish the timestamp and
     // its outstanding blank notification as one atomic word.

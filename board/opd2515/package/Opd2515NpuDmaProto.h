@@ -207,7 +207,7 @@ template <typename Io>
 Status preflight(Io &io, Bank &bank) {
     bank = snapshot(io);
     // This part uses SMR.VALID, not the extended-ID S2CR.EXIDVALID format.
-    if ((io.read(0x20) & 0x1ff) != 128 || (io.read(0x24) & 0xf00000ff) != 0x60000050)
+    if (!opd_npu::standardStreams(io.read(0x20), io.read(0x24)))
         return Status::Geometry;
     if ((bank.smr >> 31) || !exclusive(io)) return Status::Conflict;
     // Like CB11, do not infer ownership from reset TTBR/TCR/MAIR/CBA2R.

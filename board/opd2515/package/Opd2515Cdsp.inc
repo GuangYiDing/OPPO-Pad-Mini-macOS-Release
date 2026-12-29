@@ -379,7 +379,7 @@ constexpr uint32_t kCdspRouteOff = 0xc00u + 4u * kCdspSmr;
 
 bool cdspRouteFree(volatile uint8_t *base) {
     const uint32_t id0 = mmioRd32(base, 0x20), id1 = mmioRd32(base, 0x24);
-    if ((id0 & 0xff) != 128 || (id1 & 0xf00000ff) != 0x60000050) return false;
+    if (!opd_npu::standardStreams(id0, id1)) return false;
     if ((mmioRd32(base, kCdspSmrOff) >> 31) ||
         !smmuBankIsFree(base, 128, 4096, 128, kCdspBank)) return false;
     for (uint32_t i = 0; i < 128; ++i) {
@@ -400,7 +400,8 @@ bool cdspContextLive(volatile uint8_t *base, uint64_t root) {
 bool cdspRouteLive() {
     const auto &rpc = gCdspCall;
     auto *base = rpc.smmu.va;
-    if (!rpc.page || !base || !cdspContextLive(base, rpc.root)) return false;
+    if (!rpc.page || !base || !opd_npu::standardStreams(mmioRd32(base, 0x20), mmioRd32(base, 0x24)) ||
+        !cdspContextLive(base, rpc.root)) return false;
     return mmioRd32(base, kCdspSmrOff) == (0x80000000u | opd2515_cdsp::kStream) &&
            (mmioRd32(base, kCdspRouteOff) & 0x300ffu) == kCdspBank &&
            (mmioRd32(base, kCdspCbOff) & 1u) &&

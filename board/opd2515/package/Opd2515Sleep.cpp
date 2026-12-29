@@ -544,7 +544,10 @@ void calledOff(const char *why) {
 
 void announcementExpired(thread_call_param_t, thread_call_param_t) { calledOff("timeout"); }
 void joinAnnouncement(void) {
-    if (gAnnouncementCall) (void)thread_call_cancel_wait(gAnnouncementCall);
+    // Outside gWaking: a previously dequeued lateCheck can be waiting
+    // for that lock. Drain it before publishing either kind of new sleep.
+    opd2515_sleep::drainSleepTimers(gAnnouncementCall, gLateCall,
+        [](thread_call_t timer) { (void)thread_call_cancel_wait(timer); });
 }
 
 void goDown(void) {

@@ -12,7 +12,7 @@ bash scripts/build_and_audit.sh --npu --output out/hexagon/npu.img
 bash scripts/boot_and_probe.sh --probe cdsp_survey out/hexagon/npu.img out/hexagon/npu.log
 ```
 
-先核对 `cdsp`、`cdsp_dtb` 各自的 `placement=0` 与 `survey=PASS`。这只能证明布局与资源可用。进入桌面后依次运行 `scripts/probes/cdsp_link.steps` 和 `scripts/probes/cdsp_caps.steps` 核对链路和能力。
+先核对 `cdsp`、`cdsp_dtb` 各自的 `placement=0` 与 `survey=PASS`。这只能证明布局与资源可用。进入桌面后保持亮屏，确认开机已满 90 秒，再依次运行 `scripts/probes/cdsp_link.steps` 和 `scripts/probes/cdsp_caps.steps` 核对链路和能力。
 
 ## 平台休眠与唤醒
 
