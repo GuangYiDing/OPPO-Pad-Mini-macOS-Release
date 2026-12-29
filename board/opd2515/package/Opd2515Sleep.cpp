@@ -521,6 +521,7 @@ void fillVotes(void) {
 // Do not let its timeout invoke comeUp() or replace the real sleep's late check.
 thread_call_t gAnnouncementCall;
 thread_call_t gLateCall;
+opd2515_sleep::LateCheck gLateCheck;
 constexpr uint32_t kLateMs = 60000u;   // writing the disk's cache alone may take 20 s
 
 bool wakingTake(uint32_t ms) {   // one at a time: the messages come from the root domain's thread, the late check from another
@@ -544,9 +545,8 @@ void calledOff(const char *why) {
 
 void announcementExpired(thread_call_param_t, thread_call_param_t) { calledOff("timeout"); }
 void joinAnnouncement(void) {
-    // Outside gWaking: a previously dequeued lateCheck can be waiting
-    // for that lock. Drain it before publishing either kind of new sleep.
-    opd2515_sleep::drainSleepTimers(gAnnouncementCall, gLateCall,
+    // Only the early expiry must finish its NPU resume before a new begin.
+    opd2515_sleep::drainAnnouncement(gAnnouncementCall,
         [](thread_call_t timer) { (void)thread_call_cancel_wait(timer); });
 }
 
@@ -597,7 +597,7 @@ void goDown(void) {
     if (gLateCall) {
         uint64_t when = 0;
         clock_interval_to_deadline(kLateMs, kMillisecondScale, &when);
-        thread_call_enter_delayed(gLateCall, when);
+        thread_call_enter1_delayed(gLateCall, reinterpret_cast<thread_call_param_t>(gLateCheck.arm()), when);
     }
 }
 
@@ -619,8 +619,13 @@ void displayLost(void *, wait_result_t) {
     (void)reboot_kernel(0, why);
     thread_terminate(current_thread());
 }
-void comeUp(const char *how, bool cancelled = false) {
+void comeUp(const char *how, bool cancelled = false, uintptr_t lateTicket = 0) {
     if (!wakingTake(20000u)) return;
+    // A cancelled callback may already have dequeued, even before another sleep.
+    if (lateTicket && !gLateCheck.current(lateTicket)) {
+        wakingGive();
+        return;
+    }
     if (gDepthNow == 3u) opd2515_wall_apply();   // the deepest sleep clears the limiter
     IOPMrootDomain *root = IOService::getPMRootDomain();
     if (__atomic_load_n(&gDown, __ATOMIC_ACQUIRE) == 0u) {   // the second message of a wake, or lateCheck() was here before the cores went off
@@ -636,7 +641,10 @@ void comeUp(const char *how, bool cancelled = false) {
     }
     const bool repay = gAnnouncement.clear() && cancelled;
     guardPing();   // it watches over the display's return as well
-    if (gLateCall) (void)thread_call_cancel(gLateCall);
+    if (gLateCall) {
+        gLateCheck.retire();
+        (void)thread_call_cancel(gLateCall);
+    }
     __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gPoweredOn, 1u, __ATOMIC_RELAXED);
     gPlugRc[1] = opd2515_plug_wake_set(0);
@@ -654,6 +662,8 @@ void comeUp(const char *how, bool cancelled = false) {
         thread_t t;
         if (kernel_thread_start(displayLost, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
     }
+    // Finish the old resume before a new announcement can observe gDown == 0.
+    opd_npu_platform_sleep(false);
     // From here on a request for the screen is carried out at once again; one that came meanwhile follows below.
     __atomic_store_n(&gDown, 0u, __ATOMIC_SEQ_CST);
     gEntriesSeen = armcpu_sleep_stats.entries;
@@ -674,7 +684,6 @@ void comeUp(const char *how, bool cancelled = false) {
     (void)opd2515_audio_sleep(0);
     opd2515_wifi_net_sleep(0);
     if (repay) opd2515_fb_notify_blank_suppressed();
-    opd_npu_platform_sleep(false);
     IOLog("opd2515 sleep: woke by %s after %llu ms (slept=%d, %s)\n", wokeBy(reason), counterMs(armcpu_sleep_stats.asleep_ticks), slept, how);
     sm8845_usbcon_printf("\r\n[slp] woke by %s after %llu ms (slept=%d, %s, charger watched %d seen %d)\r\n", wokeBy(reason),
                          counterMs(armcpu_sleep_stats.asleep_ticks), slept, how, gPlugRc[0], gPlugRc[1]);
@@ -696,7 +705,7 @@ IOReturn announced(void *, void *, natural_t message, IOService *, void *, vm_si
 }
 
 // The sleep did not happen, or its end was not announced. Should the system still be on its way down, prepare() sees that the parts are awake.
-void lateCheck(thread_call_param_t, thread_call_param_t) { comeUp("late"); }
+void lateCheck(thread_call_param_t, thread_call_param_t ticket) { comeUp("late", false, reinterpret_cast<uintptr_t>(ticket)); }
 
 IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *arg, vm_size_t) {
     IOPMrootDomain *root = IOService::getPMRootDomain();

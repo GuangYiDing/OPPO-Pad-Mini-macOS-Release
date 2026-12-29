@@ -77,10 +77,21 @@ constexpr uint32_t secondsOf(uint32_t planned, uint32_t longest, bool charger) {
 // present. Programs get 30 s to respond. Bound only this early phase; the
 // separate timer for a real sleep starts after the devices are quiesced.
 constexpr uint32_t kAnnouncementMs = 45000u;
+// The late callback can re-enter the PM root domain. Never join it from a
+// root-domain notification. Odd generations are armed, even ones retired.
+// Arm only after device preparation; validate and retire under gWaking.
+struct LateCheck {
+    uintptr_t generation;
+    uintptr_t arm() { return __atomic_add_fetch(&generation, 1u, __ATOMIC_RELEASE); }
+    bool current(uintptr_t ticket) const {
+        return (ticket & 1u) && ticket == __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+    }
+    void retire() { __atomic_fetch_add(&generation, 1u, __ATOMIC_RELEASE); }
+};
+
 template<class Timer, class Join>
-inline void drainSleepTimers(Timer early, Timer late, Join join) {
+inline void drainAnnouncement(Timer early, Join join) {
     if (early) join(early);
-    if (late) join(late);
 }
 
 struct Announcement {

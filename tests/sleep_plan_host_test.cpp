@@ -85,21 +85,31 @@ static void testBlankingOnTheWay() {
 // The root domain serializes notifications. The early timer can win before
 // goDown takes ownership, or lose to it, never end that sleep afterwards.
 static void testAnnouncement() {
-    // Both old callbacks have dequeued. Neither may run after publication,
-    // even if the last normal wake already cancelled the late timer.
+    // A dequeued late check can be blocked inside the root domain. A normal
+    // wake retires it without waiting. It must not consume the next wake.
+    LateCheck late{};
+    const auto old = late.arm();
+    EXPECT_EQ(late.current(old), true);
+    late.retire();
+    EXPECT_EQ(late.current(old), false);
     Announcement next{};
     unsigned drained = 0;
     EXPECT_EQ(next.begin(11, false, [&] {
-        drainSleepTimers(1u, 2u, [&](unsigned timer) {
+        drainAnnouncement(1u, [&](unsigned timer) {
             drained |= timer;
             EXPECT_EQ(next.finish(false), false);
         });
     }), true);
-    EXPECT_EQ(drained, 3u);
+    EXPECT_EQ(drained, 1u);
     EXPECT_EQ(next.time(), 11u);
     drained = 0;
-    drainSleepTimers(0u, 2u, [&](unsigned timer) { drained |= timer; });
-    EXPECT_EQ(drained, 2u);
+    drainAnnouncement(0u, [&](unsigned timer) { drained |= timer; });
+    EXPECT_EQ(drained, 0u);
+    const auto fresh = late.arm();
+    EXPECT_EQ(late.current(old), false);
+    EXPECT_EQ(late.current(fresh), true);
+    late.retire();
+    EXPECT_EQ(late.current(fresh), false);
 
     Announcement a{};
     unsigned joins = 0;
