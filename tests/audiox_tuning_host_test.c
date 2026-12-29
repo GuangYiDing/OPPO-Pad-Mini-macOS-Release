@@ -35,7 +35,34 @@ static void test_map(void) {
     assert(audiox_volume_map_scalar(&map,NAN)==0);
     assert(audiox_volume_map_scalar(&map,-1)==0 && audiox_volume_map_scalar(&map,2)==1);
 }
+static void test_start_prefill(void) {
+    // At 48 kHz, the daemon's 20 ms prefill is 960 frames. These expected
+    // cursor values are independent of the implementation under test.
+    static const struct { uint64_t write, expected; } cases[] = {
+        {0,0}, {479,0}, {959,0}, {960,0}, {961,1}, {1500,540},
+        {UINT64_MAX,UINT64_MAX-960}
+    };
+    for (int profile=AUDIOX_TUNING_STOCK; profile<=AUDIOX_TUNING_WARM; ++profile) {
+        for (size_t i=0;i<sizeof(cases)/sizeof(cases[0]);++i) {
+            PersonalEq eq;
+            assert(peq_init(&eq)==0);
+            (void)peq_sample(&eq,0,0.5);
+            (void)peq_sample(&eq,1,-0.25);
+            PersonalEq before=eq;
+            uint64_t rd=123;
+            uint32_t acc=60,out_rd=22,out_wr=400;
+            audiox_prepare_stream_start((AudioxTuning)profile,&eq,&rd,&acc,
+                &out_rd,&out_wr,cases[i].write,960);
+            assert(rd==cases[i].expected);
+            assert(acc==0 && out_rd==0 && out_wr==0);
+            if (profile==AUDIOX_TUNING_WARM) peq_reset(&before);
+            assert(memcmp(&eq,&before,sizeof(eq))==0);
+        }
+    }
+}
+
 int main(void) {
+    test_start_prefill();
     test_map();
     // Independent expected values: opt-in profile specification and the
     // measured, rounded dB values of the OPD2515 17-step prototype.
