@@ -85,8 +85,8 @@ volatile uint64_t opd2515_touch_capture_abs = 0;
 volatile uint32_t opd2515_touch_max_x = 1680;
 volatile uint32_t opd2515_touch_max_y = 2520;
 static volatile uint32_t gTouchSleeping = 0;
-// 1 = a double tap lights the dark screen (Opd2515TouchTap.h). 0, as delivered: the controller is only not read while the screen is dark.
-volatile uint32_t opd2515_touch_tap_wake = 0u;   // s6 tune touch.wake
+// 1 (default) = a double tap lights the dark screen (Opd2515TouchTap.h). 0 = the controller is only not read while the screen is dark.
+volatile uint32_t opd2515_touch_tap_wake = 1u;   // s6 tune touch.wake
 static volatile uint32_t gTapLine = 0u;          // how often its interrupt line has fallen meanwhile
 static volatile uint32_t gTapDone = 0u;          // so many of them the touch thread has dealt with
 static void tapLineFell(void) {                  // primary interrupt context

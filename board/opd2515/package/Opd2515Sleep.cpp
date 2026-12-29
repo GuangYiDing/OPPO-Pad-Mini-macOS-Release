@@ -8,7 +8,7 @@
 //     in OS-initiated mode, the states and numbers of the live device tree; all of them keep the core's context;
 //   - with depth 3 the sleep and wake votes for the power controller go out as well (Opd2515SleepVotes.h);
 //   - what ends a sleep: the power key, a charger, a time limit, the PMIC's clock alarm, with `slp cover 1` the cover, and with
-//     a double tap, with `s6 tune touch.wake 1`;
+//     a double tap (controlled by `s6 tune touch.wake`, default 1);
 //   - a guard (kern.opd2515.sleep_guard): a watchdog of 30 s, from prepare() until the parts are back in comeUp(), pinged on the way. A hang there
 //     ends in a restart, not in the memory dump, which is switched off at the start (Opd2515SleepGuard.h). 1 = the hypervisor's (Gunyah), 2 = the
 //     SoC's own. The hypervisor's does not count while the SoC is in its deepest states, and nothing watches over goDown();

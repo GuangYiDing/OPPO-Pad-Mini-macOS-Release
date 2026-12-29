@@ -16,7 +16,7 @@ enum OPDTuneKey: String, CaseIterable {
 
     var stock: Int {
         switch self {
-        case .memoryAuto, .cpuAhead, .cpuDark, .sensorsSystem: return 1
+        case .memoryAuto, .cpuAhead, .cpuDark, .sensorsSystem, .touchWake: return 1
         default: return 0
         }
     }
