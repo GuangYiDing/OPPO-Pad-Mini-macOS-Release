@@ -106,6 +106,7 @@ CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_AF_HOST_TEST_CPP = ROOT / "tests/camera_af_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 CAMERA_HD_HOST_TEST_CPP = ROOT / "tests/camera_hd_host_test.cpp"
+CAMERA_PICTURE_HOST_TEST_CPP = ROOT / "tests/camera_picture_host_test.cpp"
 CAMERA_USE_HOST_TEST_CPP = ROOT / "tests/camera_use_host_test.cpp"
 CAMERA_CSID_HOST_TEST_CPP = ROOT / "tests/camera_csid_host_test.cpp"
 CAMERA_EXPOSURE_HOST_TEST_CPP = ROOT / "tests/camera_exposure_host_test.cpp"
@@ -981,6 +982,7 @@ def gate_c_host_unit_test(
         ("camera_af_host_test", CAMERA_AF_HOST_TEST_CPP),
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
         ("camera_hd_host_test", CAMERA_HD_HOST_TEST_CPP),
+        ("camera_picture_host_test", CAMERA_PICTURE_HOST_TEST_CPP),
         ("camera_use_host_test", CAMERA_USE_HOST_TEST_CPP),
         ("camera_csid_host_test", CAMERA_CSID_HOST_TEST_CPP),
         ("camera_exposure_host_test", CAMERA_EXPOSURE_HOST_TEST_CPP),

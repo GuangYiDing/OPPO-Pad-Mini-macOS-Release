@@ -25,6 +25,9 @@ void opd2515_camera_set_irq(uint32_t on);
 // Opd2515CameraExposure.h at every picture. camera.hz, for that one: the mains the lamps are on, 50 or 60, 0 (default) = it finds out.
 void opd2515_camera_set_auto(uint32_t on);
 void opd2515_camera_set_hz(uint32_t hz);
+// The setting camera.picture, at once: a sum of CamPicture. The camera extension reads it with each picture, the driver does nothing
+// with it.
+void opd2515_camera_set_picture(uint32_t parts);
 
 // Bridge for Opd2515CameraService (IOUserClient -> kernel streaming engine)
 int  opd2515_camera_uc_get_caps(uint64_t out[4]);

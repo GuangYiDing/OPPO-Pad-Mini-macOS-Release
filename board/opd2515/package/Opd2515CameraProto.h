@@ -518,6 +518,17 @@ struct Opd2515CamShmHeader {
     uint32_t smmuFsr;       // last observed SMMU CB FSR
     uint32_t expLines;      // current exposure lines
     uint32_t gainQ10;       // current analog gain Q10
+    uint32_t picture;       // CamPicture; 0 in kernels without the setting camera.picture
+};
+
+// Setting camera.picture: what the camera extension does with HD pictures on the CPU. Each part alone or together with others,
+// 0 = the picture as it was. 8 and 16 are free for tone and white balance, which need numbers measured for these sensors.
+enum CamPicture : uint32_t {
+    kCamPictureTime    = 1u << 0,   // less noise: average with the last pictures where nothing moves
+    kCamPictureColours = 1u << 1,   // no spots of false colour in dim light
+    kCamPictureSharp   = 1u << 2,   // sharpens without raising the noise; without it the finished picture is sharpened as with 0
+    kCamPicturePixels  = 1u << 5,   // single pixels that are always bright or dark
+    kCamPictureAll     = kCamPictureTime | kCamPictureColours | kCamPictureSharp | kCamPicturePixels,
 };
 
 // ARMv8 stage-1 4 KiB L3 page descriptor for apps-smmu@0x15000000 camera DMA:

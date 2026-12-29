@@ -475,6 +475,7 @@ struct CamState {
     uint32_t  irqWant;         // the setting camera.irq, for the next start
     volatile uint32_t autoWant; // the setting camera.auto, at once
     volatile uint32_t mains;   // the setting camera.hz: 50, 60, 0 = find out
+    volatile uint32_t picture; // the setting camera.picture (CamPicture), for the camera extension
     uint8_t   foundHz;         // lamps of the last stream
     AutoExposure *autoEx;      // there once camera.auto was on
 
@@ -897,6 +898,7 @@ void updateShmHeaderLocked() {
     h->smmuFsr        = gC.st.smmuLastFsr;
     h->expLines       = gC.st.expLines;
     h->gainQ10        = gC.st.gainQ10;
+    h->picture        = gC.picture;
     __atomic_store_n(&h->magic, kCamShmMagic, __ATOMIC_RELEASE);
     __asm__ volatile("dmb ishst" ::: "memory");
 }
@@ -2569,6 +2571,7 @@ extern "C" void opd2515_camera_init(void) {
     gC.phySelOverride  = -1;
     gC.vtsOverride     = -1;
     gC.irqWant         = 1u;
+    gC.picture         = kCamPictureAll;
     gC.af.motor.range  = af::kDefaultRange;
     gC.lock = IOLockAlloc();
     if (!gC.lock) return;
@@ -2616,6 +2619,7 @@ extern "C" uint32_t opd2515_camera_get_af_roi(void) {
 
 extern "C" void opd2515_camera_set_irq(uint32_t on) { gC.irqWant = on; }
 extern "C" void opd2515_camera_set_hz(uint32_t hz) { gC.mains = (hz == 50u || hz == 60u) ? hz : 0u; }
+extern "C" void opd2515_camera_set_picture(uint32_t parts) { gC.picture = parts & kCamPictureAll; }
 
 extern "C" void opd2515_camera_set_screen_off(int off) {
     if (!gC.lock || off == 0) return;
