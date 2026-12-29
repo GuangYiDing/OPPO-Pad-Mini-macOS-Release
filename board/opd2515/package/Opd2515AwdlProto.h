@@ -237,7 +237,8 @@ struct AwdlDropCounters {
     uint32_t dataRxQosPad = 0u;
     uint32_t dataRxOuterSnap = 0u;
     uint32_t dataRxFcsTrim = 0u;
-    uint32_t peerTableEvict = 0u;
+    uint32_t peerTableEvict = 0u;    // existing slot replaced (stale, weak, or oldest fresh)
+    uint32_t peerTableWeakDrop = 0u; // weak peer rejected or weak fresh slot evicted
 };
 
 // ---- 1. AWDL Action Frame Parser & Builder ----
@@ -964,6 +965,104 @@ struct AwdlPeerEntry {
     uint64_t lastRcResetMs = 0u;
 };
 
+// True when either the elected master role or the topMaster MAC changed across an RX update.
+inline bool awdlMasterChanged(bool wasMaster, const uint8_t oldTopMaster[6],
+                              bool nowMaster, const uint8_t nowTopMaster[6]) {
+    return wasMaster != nowMaster || memcmp(oldTopMaster, nowTopMaster, 6u) != 0;
+}
+
+// Pending HW-peer creation requests (driver queue). Passive requests (allowEvict=false) are queued
+// only while a HW slot is free; active requests (allowEvict=true) may replace a passive pending
+// request when the queue is full and upgrade a passive request for the same MAC.
+struct AwdlPendingPeerReq {
+    bool    used = false;
+    bool    allowEvict = false;
+    uint8_t mac[6] = {};
+};
+
+enum class AwdlPendingPeerReqAction : uint8_t {
+    Drop = 0,
+    Enqueue = 1,
+    Upgrade = 2,
+};
+
+struct AwdlPendingPeerReqDecision {
+    AwdlPendingPeerReqAction action = AwdlPendingPeerReqAction::Drop;
+    uint32_t slot = 0u;
+};
+
+inline AwdlPendingPeerReqDecision decideAwdlPendingPeerReq(const AwdlPendingPeerReq *reqs,
+                                                           uint32_t reqCount,
+                                                           const uint8_t mac[6],
+                                                           bool allowEvict,
+                                                           bool hwPeerExists,
+                                                           uint32_t activeHwPeers,
+                                                           uint32_t maxHwPeers) {
+    AwdlPendingPeerReqDecision d{};
+    if (!reqs || !mac || reqCount == 0u || hwPeerExists) return d;
+    if (!allowEvict && activeHwPeers >= maxHwPeers) return d;
+    int32_t freeSlot = -1;
+    int32_t passiveSlot = -1;
+    for (uint32_t i = 0u; i < reqCount; ++i) {
+        if (!reqs[i].used) {
+            if (freeSlot < 0) freeSlot = static_cast<int32_t>(i);
+            continue;
+        }
+        if (memcmp(reqs[i].mac, mac, 6u) == 0) {
+            if (allowEvict && !reqs[i].allowEvict) {
+                d.action = AwdlPendingPeerReqAction::Upgrade;
+                d.slot = i;
+            }
+            return d;
+        }
+        if (passiveSlot < 0 && !reqs[i].allowEvict) {
+            passiveSlot = static_cast<int32_t>(i);
+        }
+    }
+    if (freeSlot >= 0) {
+        d.action = AwdlPendingPeerReqAction::Enqueue;
+        d.slot = static_cast<uint32_t>(freeSlot);
+    } else if (allowEvict && passiveSlot >= 0) {
+        d.action = AwdlPendingPeerReqAction::Enqueue;
+        d.slot = static_cast<uint32_t>(passiveSlot);
+    }
+    return d;
+}
+
+// Recovery priority after a vdev bounce: peers with recent unicast RX first (active transfers),
+// then most recent any-frame lastSeenMs, then strongest RSSI. Exact ties preserve table order.
+inline bool awdlRecoveryCandidateOutranks(const AwdlPeerEntry &a, const AwdlPeerEntry &b) {
+    if (a.lastUnicastRxMs != b.lastUnicastRxMs) return a.lastUnicastRxMs > b.lastUnicastRxMs;
+    if (a.lastSeenMs != b.lastSeenMs) return a.lastSeenMs > b.lastSeenMs;
+    return a.lastRssi > b.lastRssi;
+}
+
+inline uint32_t selectAwdlRecoveryCandidates(const AwdlPeerEntry *peers, uint32_t count,
+                                             uint32_t maxCandidates, uint8_t outMacs[][6]) {
+    if (!peers || !outMacs || maxCandidates == 0u) return 0u;
+    const uint32_t limit = (maxCandidates < kAwdlMaxPeers) ? maxCandidates : kAwdlMaxPeers;
+    const uint32_t scanCount = (count < kAwdlMaxPeers) ? count : kAwdlMaxPeers;
+    uint32_t selected[kAwdlMaxPeers] = {};
+    uint32_t selectedCount = 0u;
+    for (uint32_t i = 0u; i < scanCount; ++i) {
+        if (!peers[i].inUse) continue;
+        uint32_t pos = selectedCount;
+        while (pos > 0u && awdlRecoveryCandidateOutranks(peers[i], peers[selected[pos - 1u]])) {
+            --pos;
+        }
+        if (pos >= limit) continue;
+        if (selectedCount < limit) ++selectedCount;
+        for (uint32_t j = selectedCount - 1u; j > pos; --j) {
+            selected[j] = selected[j - 1u];
+        }
+        selected[pos] = i;
+    }
+    for (uint32_t i = 0u; i < selectedCount; ++i) {
+        memcpy(outMacs[i], peers[selected[i]].mac, 6u);
+    }
+    return selectedCount;
+}
+
 // Finding 5A: Slot-end guard before a peer hops off curChan (8 TU = 8.192 ms, preventing in-flight
 // TCL HW-queued MPDUs from spilling into peer's away slot and driving FW ratectrl to 0x300).
 static constexpr uint16_t kAwdlSlotEndGuardTu     = 8u;
@@ -1441,6 +1540,75 @@ struct AwdlEngineState {
     static constexpr int32_t kAwdlMinElectionRssi = -72;
     static constexpr uint32_t kAwdlFreshPeerMs = 4000u;
 
+    enum class PeerAdmitAction : uint8_t {
+        RejectWeak = 0,
+        UseFree = 1,
+        EvictStale = 2,
+        EvictWeak = 3,
+        EvictOldestFresh = 4,
+    };
+
+    struct PeerAdmitDecision {
+        PeerAdmitAction action = PeerAdmitAction::RejectWeak;
+        uint32_t slot = 0u;
+    };
+
+    // Pure peer-table replacement policy: choose a free slot, an eviction victim, or reject a weak
+    // incoming peer. Kept driver-state-free so tests/awdl_host_test.cpp can pin the policy down.
+    static PeerAdmitDecision decidePeerAdmission(const AwdlPeerEntry *entries, uint32_t count,
+                                                 int32_t rssiDbm, uint64_t nowMs) {
+        PeerAdmitDecision d{};
+        if (!entries || count == 0u) return d;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (!entries[i].inUse) {
+                d.action = PeerAdmitAction::UseFree;
+                d.slot = i;
+                return d;
+            }
+        }
+        int32_t oldestStale = -1;
+        int32_t weakestFresh = -1;
+        int32_t oldestFresh = -1;
+        for (uint32_t i = 0u; i < count; ++i) {
+            const AwdlPeerEntry &candidate = entries[i];
+            if (nowMs >= candidate.lastSeenMs && (nowMs - candidate.lastSeenMs) >= kAwdlFreshPeerMs) {
+                if (oldestStale < 0 || candidate.lastSeenMs < entries[oldestStale].lastSeenMs) {
+                    oldestStale = static_cast<int32_t>(i);
+                }
+                continue;
+            }
+            if (weakestFresh < 0 ||
+                candidate.lastRssi < entries[weakestFresh].lastRssi ||
+                (candidate.lastRssi == entries[weakestFresh].lastRssi &&
+                 candidate.lastSeenMs < entries[weakestFresh].lastSeenMs)) {
+                weakestFresh = static_cast<int32_t>(i);
+            }
+            if (oldestFresh < 0 || candidate.lastSeenMs < entries[oldestFresh].lastSeenMs) {
+                oldestFresh = static_cast<int32_t>(i);
+            }
+        }
+        if (oldestStale >= 0) {
+            d.action = PeerAdmitAction::EvictStale;
+            d.slot = static_cast<uint32_t>(oldestStale);
+            return d;
+        }
+        if (weakestFresh < 0 || oldestFresh < 0) return d;
+        if (rssiDbm < kAwdlMinElectionRssi) {
+            if (entries[weakestFresh].lastRssi >= rssiDbm) return d; // RejectWeak
+            d.action = PeerAdmitAction::EvictWeak;
+            d.slot = static_cast<uint32_t>(weakestFresh);
+            return d;
+        }
+        if (entries[weakestFresh].lastRssi < kAwdlMinElectionRssi) {
+            d.action = PeerAdmitAction::EvictWeak;
+            d.slot = static_cast<uint32_t>(weakestFresh);
+        } else {
+            d.action = PeerAdmitAction::EvictOldestFresh;
+            d.slot = static_cast<uint32_t>(oldestFresh);
+        }
+        return d;
+    }
+
     void recomputeElection() {
         const bool oldIsMaster = isMaster;
         uint8_t oldTopMaster[6];
@@ -1523,41 +1691,15 @@ struct AwdlEngineState {
 
         AwdlPeerEntry *slot = findPeer(srcMac);
         if (!slot) {
-            AwdlPeerEntry *oldestStale = nullptr;
-            AwdlPeerEntry *weakestFresh = nullptr;
-            AwdlPeerEntry *oldestFresh = nullptr;
-            for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
-                auto &candidate = peers[i];
-                if (!candidate.inUse) {
-                    slot = &candidate;
-                    break;
-                }
-                if (nowMs >= candidate.lastSeenMs && nowMs - candidate.lastSeenMs >= kAwdlFreshPeerMs) {
-                    if (!oldestStale || candidate.lastSeenMs < oldestStale->lastSeenMs) {
-                        oldestStale = &candidate;
-                    }
-                    continue;
-                }
-                if (!weakestFresh || candidate.lastRssi < weakestFresh->lastRssi ||
-                    (candidate.lastRssi == weakestFresh->lastRssi &&
-                     candidate.lastSeenMs < weakestFresh->lastSeenMs)) {
-                    weakestFresh = &candidate;
-                }
-                if (!oldestFresh || candidate.lastSeenMs < oldestFresh->lastSeenMs) {
-                    oldestFresh = &candidate;
-                }
+            const PeerAdmitDecision d = decidePeerAdmission(peers, kAwdlMaxPeers, rssiDbm, nowMs);
+            if (d.action == PeerAdmitAction::RejectWeak) {
+                drops.peerTableWeakDrop++;
+                return nullptr;
             }
-            if (!slot) {
-                if (oldestStale) {
-                    slot = oldestStale;
-                } else if (rssiDbm < kAwdlMinElectionRssi) {
-                    if (weakestFresh->lastRssi >= rssiDbm) return nullptr;
-                    slot = weakestFresh;
-                } else {
-                    // If any fresh peer is distant, the weakest fresh peer is distant.
-                    slot = weakestFresh->lastRssi < kAwdlMinElectionRssi ? weakestFresh : oldestFresh;
-                }
+            slot = &peers[d.slot];
+            if (d.action != PeerAdmitAction::UseFree) {
                 drops.peerTableEvict++;
+                if (d.action == PeerAdmitAction::EvictWeak) drops.peerTableWeakDrop++;
                 if (evictedMac) memcpy(evictedMac, slot->mac, 6u);
                 if (outEvicted) *outEvicted = true;
             }
