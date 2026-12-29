@@ -1081,6 +1081,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private static let prefKeyQuickType   = "KbdQuickTypeEnabled"
     private static let prefKeyQuickPath   = "KbdQuickPathEnabled"
     private static let prefKeyHitBias     = "KbdDynamicHitBiasEnabled"
+    private static let prefKeyAvoidance   = "KbdViewportAvoidanceEnabled"
     private static let prefKeyLongPress   = "TouchPrecisionLongPressRightClick"
 
     /// Login-window sessions run as root (`geteuid() < 500`). They host the keyboard in the
@@ -1121,9 +1122,21 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
             updateBackdrop()
             if isVisible {
+                if presentationMode != .docked {
+                    focusMonitor?.restoreDockedWindowAvoidance()
+                }
                 relayoutPanel(animated: !nativeLockSpaceActive)
                 sendIMEKeyboardState()
                 refreshSystemCandidates()
+                if viewportAvoidanceEnabled, presentationMode == .docked {
+                    let focusFrame = monitorAvoidanceFocusFrame
+                    if opdIsValidCaretOrFocusRect(focusFrame) {
+                        focusMonitor?.applyDockedWindowAvoidance(
+                            keyboardFrameAppKit: computeTargetFrame(),
+                            focusedFrameAppKit: focusFrame
+                        )
+                    }
+                }
             }
         }
     }
@@ -1192,6 +1205,27 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         didSet {
             UserDefaults.standard.set(dynamicHitBiasEnabled, forKey: Self.prefKeyHitBias)
             keyView.enableDynamicHitBias = dynamicHitBiasEnabled
+        }
+    }
+    private var monitorAvoidanceFocusFrame: NSRect {
+        let caret = focusMonitor?.lastCaretFrameInScreen ?? .zero
+        if opdIsValidCaretOrFocusRect(caret) { return caret }
+        let focus = focusMonitor?.lastFocusedFrameInScreen ?? .zero
+        return opdIsValidCaretOrFocusRect(focus) ? focus : .zero
+    }
+
+    @Published var viewportAvoidanceEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(viewportAvoidanceEnabled, forKey: Self.prefKeyAvoidance)
+            guard oldValue != viewportAvoidanceEnabled else { return }
+            if !viewportAvoidanceEnabled {
+                focusMonitor?.restoreDockedWindowAvoidance()
+            } else if isVisible, presentationMode == .docked {
+                let focusFrame = monitorAvoidanceFocusFrame
+                if opdIsValidCaretOrFocusRect(focusFrame) {
+                    focusMonitor?.applyDockedWindowAvoidance(keyboardFrameAppKit: panel.frame, focusedFrameAppKit: focusFrame)
+                }
+            }
         }
     }
     @Published var precisionLongPressRightClick: Bool = true {
@@ -1287,6 +1321,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var visibilityGeneration: UInt64 = 0
     private var observers: [NSObjectProtocol] = []
     private var dncObservers: [NSObjectProtocol] = []
+    private var screenAvoidanceWork: DispatchWorkItem?
 
     var isTypingRecently: Bool { keyView.isTypingRecently }
     var isComposing: Bool { topBarView.candidateState.isComposing }
@@ -1488,6 +1523,18 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             self.setCandidateGridExpanded(false)
             self.applyContextKind(ctxKind)
         }
+        focusMonitor?.onFocusFrameUpdated = { [weak self] in
+            guard let self,
+                  self.isVisible,
+                  self.viewportAvoidanceEnabled,
+                  self.presentationMode == .docked else { return }
+            let focusFrame = self.monitorAvoidanceFocusFrame
+            guard opdIsValidCaretOrFocusRect(focusFrame) else { return }
+            self.focusMonitor?.applyDockedWindowAvoidance(
+                keyboardFrameAppKit: self.currentPanelFrame,
+                focusedFrameAppKit: focusFrame
+            )
+        }
         precisionAssist.bridge = bridge
         precisionAssist.isEnabled = precisionLongPressRightClick
         precisionAssist.shouldIgnoreScreenPoint = { [weak self] pt in
@@ -1571,7 +1618,24 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 guard let self else { return }
                 self.floatingOrigin = nil
                 if self.isVisible {
+                    if self.viewportAvoidanceEnabled && self.presentationMode == .docked {
+                        // Stored frames are in the pre-rotation coordinate space. Discard
+                        // them; the rotation adapter owns the new window frame, then we
+                        // re-inspect focus and re-plan in the new coordinate space.
+                        self.focusMonitor?.discardAvoidanceRecords()
+                    }
                     self.relayoutPanel(animated: false)
+                    if self.viewportAvoidanceEnabled && self.presentationMode == .docked {
+                        let work = DispatchWorkItem { [weak self] in
+                            guard let self, self.isVisible,
+                                  self.viewportAvoidanceEnabled,
+                                  self.presentationMode == .docked else { return }
+                            self.focusMonitor?.refreshFocusFrameForAvoidance()
+                        }
+                        self.screenAvoidanceWork?.cancel()
+                        self.screenAvoidanceWork = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+                    }
                 }
                 if self.nativeLockSpaceActive {
                     self.repositionLockToggle()
@@ -1654,11 +1718,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             hide(animated: false, manual: false)
         }
         hideLockToggle()
+        focusMonitor?.flushAvoidanceQueue()
         imeIPC?.send(.keyboardState(visible: false, isDocked: false))
         imeIPC?.stop()
         imeIPC = nil
         undoHighlightWork?.cancel()
         undoHighlightWork = nil
+        screenAvoidanceWork?.cancel()
+        screenAvoidanceWork = nil
         quickType.clear()
         precisionAssist.stop()
         if let frontAppObserver { NSWorkspace.shared.notificationCenter.removeObserver(frontAppObserver) }
@@ -1714,6 +1781,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if ud.object(forKey: Self.prefKeyHitBias) != nil {
             dynamicHitBiasEnabled = ud.bool(forKey: Self.prefKeyHitBias)
         }
+        if ud.object(forKey: Self.prefKeyAvoidance) != nil {
+            viewportAvoidanceEnabled = ud.bool(forKey: Self.prefKeyAvoidance)
+        }
         if ud.object(forKey: Self.prefKeyLongPress) != nil {
             precisionLongPressRightClick = ud.bool(forKey: Self.prefKeyLongPress)
         }
@@ -1752,6 +1822,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "quickpath:off": quickPathEnabled = false
         case "hitbias:on":    dynamicHitBiasEnabled = true
         case "hitbias:off":   dynamicHitBiasEnabled = false
+        case "avoidance:on":  viewportAvoidanceEnabled = true
+        case "avoidance:off": viewportAvoidanceEnabled = false
         case "layer:letters": keyView.currentLayer = .letters
         case "layer:numbers": keyView.currentLayer = .numbers
         case "layer:symbols": keyView.currentLayer = .symbols
@@ -1827,6 +1899,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 "keyCount": keyView.cells.count,
                 "sources": inputSources.sources.map { $0.id },
                 "doubleTapEnabled": doubleTapToShowEnabled,
+                "avoidanceEnabled": viewportAvoidanceEnabled,
                 "hasExternalKeyboard": bridge?.hasExternalHardwareKeyboard ?? false,
                 "secureInput": inputSources.isSecureEventInputEnabled,
                 "shiftOneShot": keyView.isShiftOneShotActive,
@@ -2183,10 +2256,23 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.isPortrait = (sf.height >= sf.width)
 
         let ff = perfContext?.focusedFrameInScreen ?? focusMonitor?.lastFocusedFrameInScreen ?? .zero
+        let caretFrame = perfContext?.caretFrameInScreen ?? .zero
+        let monitorFocus = focusMonitor?.lastFocusedFrameInScreen ?? .zero
+        let monitorCaret = focusMonitor?.lastCaretFrameInScreen ?? .zero
+        let avoidanceFocusFrame: NSRect
+        if opdIsValidCaretOrFocusRect(caretFrame) {
+            avoidanceFocusFrame = caretFrame
+        } else if opdIsValidCaretOrFocusRect(monitorCaret) {
+            avoidanceFocusFrame = monitorCaret
+        } else if opdIsValidCaretOrFocusRect(ff) {
+            avoidanceFocusFrame = ff
+        } else {
+            avoidanceFocusFrame = monitorFocus
+        }
 
         // Floating mode: automatically place the floating keyboard in an unobstructed quadrant
         // without moving or resizing the active application window.
-        if presentationMode == .floating && !ff.isEmpty &&
+        if presentationMode == .floating && opdIsValidCaretOrFocusRect(ff) &&
             (floatingOrigin == nil || panel.frame.intersects(ff.insetBy(dx: -16, dy: -16))) {
             let floatSize = OPDKeyboardGeometry.floatingSize(in: vf)
             floatingOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(
@@ -2232,6 +2318,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             lockActive: nativeLockSpaceActive, attach: attachOutcome) else {
             panel.ignoresMouseEvents = true
             return
+        }
+
+        if viewportAvoidanceEnabled && presentationMode == .docked {
+            focusMonitor?.refreshFocusFrameForAvoidance()
+        }
+        if viewportAvoidanceEnabled && presentationMode == .docked && opdIsValidCaretOrFocusRect(avoidanceFocusFrame) {
+            focusMonitor?.applyDockedWindowAvoidance(
+                keyboardFrameAppKit: target,
+                focusedFrameAppKit: avoidanceFocusFrame
+            )
         }
 
         if !isVisible {
@@ -2300,6 +2396,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func hide(animated: Bool = true, manual: Bool = false) {
+        screenAvoidanceWork?.cancel()
+        screenAvoidanceWork = nil
         dismissPopover()
         keyboardViewDidHideCallout()
         calloutPanel.orderOut(nil)
@@ -2316,6 +2414,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if !inputSources.isSecureEventInputEnabled {
             applyContextKind(.normal)
         }
+        bridge?.clearDirectTouchRect()
+        focusMonitor?.restoreDockedWindowAvoidance()
 
         guard isVisible else {
             keyView.suspendAudio()

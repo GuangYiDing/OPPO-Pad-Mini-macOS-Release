@@ -51,6 +51,7 @@ struct OPDFocusPerfContext {
     let tAxFetchMs: Double
     let tEditableMs: Double
     var focusedFrameInScreen: NSRect = .zero
+    var caretFrameInScreen: NSRect = .zero
     var inputContextKind: OPDInputContextKind = .normal
 }
 
@@ -63,8 +64,20 @@ private struct OPDAXInspectionResult: @unchecked Sendable {
     let tAxMs: Double
     let tEditMs: Double
     let focusedFrameTopLeft: CGRect
+    let caretFrameTopLeft: CGRect
     let inputContextKind: OPDInputContextKind
     let element: AXUIElement?
+}
+
+struct OPDAvoidedWindowRecord: @unchecked Sendable {
+    let windowElement: AXUIElement
+    let pid: pid_t
+    let originalFrameAppKit: CGRect
+    var appliedFrameAppKit: CGRect
+}
+
+private final class OPDWindowAvoidanceState: @unchecked Sendable {
+    var records: [UInt: OPDAvoidedWindowRecord] = [:]
 }
 
 @available(macOS 26.0, *)
@@ -85,8 +98,10 @@ final class OPDFocusMonitor {
     private var lastFocusedPID: pid_t = 0
     private var lastTapScreenLoc: NSPoint?
     private(set) var lastFocusedFrameInScreen: NSRect = .zero
+    private(set) var lastCaretFrameInScreen: NSRect = .zero
     private(set) var lastInputContextKind: OPDInputContextKind = .normal
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
+    var onFocusFrameUpdated: (() -> Void)?
     var onScreenLockedDetected: (() -> Void)?
     var onScreenUnlockedDetected: (() -> Void)?
     var onInputProtectionChecked: ((Bool) -> Void)?
@@ -119,6 +134,7 @@ final class OPDFocusMonitor {
     private var currentFocusedHash: UInt = 0
     private var suppressedElementHash: UInt = 0
     private var isStarted: Bool = false
+    private let avoidanceState = OPDWindowAvoidanceState()
 
     // Zero-TCC Secure Event Input rising-edge detector (catches SecurityAgent password
     // sheets & NSSecureTextField dialogs automatically even without Accessibility!).
@@ -578,6 +594,8 @@ final class OPDFocusMonitor {
     }
 
     private func handleFrontAppChanged(pid: pid_t) {
+        // Window avoidance is independent of auto-popup, so restore before any early return.
+        restoreDockedWindowAvoidance()
         let myPID = ProcessInfo.processInfo.processIdentifier
         if pid == 0 || pid == myPID { return }
 
@@ -787,6 +805,7 @@ final class OPDFocusMonitor {
         suppressedElementHash = 0
         lastFocusedPID = ProcessInfo.processInfo.processIdentifier
         lastFocusedFrameInScreen = rectOnScreen
+        lastCaretFrameInScreen = rectOnScreen
         lastInputContextKind = .normal
         let now = CACurrentMediaTime()
         let ctx = OPDFocusPerfContext(
@@ -892,7 +911,7 @@ final class OPDFocusMonitor {
             var hitRoleForLog = ""
             let focusedMatchesPoint: Bool = {
                 guard res.editable else { return false }
-                let focusedAppKit: NSRect = (!res.focusedFrameTopLeft.isEmpty && primaryMaxY > 0)
+                let focusedAppKit: NSRect = (opdIsValidCaretOrFocusRect(res.focusedFrameTopLeft) && primaryMaxY > 0)
                     ? opdQuartzToAppKitRect(res.focusedFrameTopLeft, primaryScreenMaxY: primaryMaxY)
                     : .zero
                 return opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: focusedAppKit, tolerance: 40.0)
@@ -969,9 +988,12 @@ final class OPDFocusMonitor {
                     }
                     return
                 }
-                let focusedAppKit: NSRect = (!res.focusedFrameTopLeft.isEmpty && primaryMaxY > 0)
+                let focusedAppKit: NSRect = (opdIsValidCaretOrFocusRect(res.focusedFrameTopLeft) && primaryMaxY > 0)
                     ? opdQuartzToAppKitRect(res.focusedFrameTopLeft, primaryScreenMaxY: primaryMaxY)
                     : .zero
+                let caretAppKit: NSRect = (opdIsValidCaretOrFocusRect(res.caretFrameTopLeft) && primaryMaxY > 0)
+                    ? opdQuartzToAppKitRect(res.caretFrameTopLeft, primaryScreenMaxY: primaryMaxY)
+                    : focusedAppKit
                 let inRect = matchedByHitTest || opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: focusedAppKit, tolerance: 40.0)
                 guard inRect else {
                     // Do NOT clear pendingDoubleTapUpCheck on the initial mouseDown probe:
@@ -995,6 +1017,7 @@ final class OPDFocusMonitor {
                 self.lastFocusedElement = res.element
                 self.lastFocusedPID = res.pid
                 self.lastFocusedFrameInScreen = focusedAppKit
+                self.lastCaretFrameInScreen = caretAppKit
                 self.lastInputContextKind = res.inputContextKind
 
                 let ctx = OPDFocusPerfContext(
@@ -1174,7 +1197,9 @@ final class OPDFocusMonitor {
         tStart: CFTimeInterval,
         allowHide: Bool
     ) -> Bool {
-        guard let kbd = keyboard, kbd.autoPopupEnabled else { return false }
+        guard let kbd = keyboard else { return false }
+        let canUseAvoidanceFrames = kbd.viewportAvoidanceEnabled && kbd.isVisible
+        guard kbd.autoPopupEnabled || canUseAvoidanceFrames else { return false }
         if kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) {
             cancelPendingDebounces()
             return false
@@ -1189,12 +1214,19 @@ final class OPDFocusMonitor {
             lastFocusedElement = res.element
             lastFocusedPID = res.pid
             lastInputContextKind = res.inputContextKind
-            if !res.focusedFrameTopLeft.isEmpty, let scr = NSScreen.screens.first ?? NSScreen.main {
+            if opdIsValidCaretOrFocusRect(res.focusedFrameTopLeft), let scr = NSScreen.screens.first ?? NSScreen.main {
                 // Convert Quartz top-left AX coordinates -> AppKit bottom-left screen coordinates
                 lastFocusedFrameInScreen = opdQuartzToAppKitRect(res.focusedFrameTopLeft, primaryScreenMaxY: scr.frame.maxY)
+                if opdIsValidCaretOrFocusRect(res.caretFrameTopLeft) {
+                    lastCaretFrameInScreen = opdQuartzToAppKitRect(res.caretFrameTopLeft, primaryScreenMaxY: scr.frame.maxY)
+                } else {
+                    lastCaretFrameInScreen = lastFocusedFrameInScreen
+                }
             } else {
                 lastFocusedFrameInScreen = .zero
+                lastCaretFrameInScreen = .zero
             }
+            onFocusFrameUpdated?()
 
             if res.elemHash != currentFocusedHash {
                 if res.elemHash != suppressedElementHash {
@@ -1215,6 +1247,7 @@ final class OPDFocusMonitor {
                 tAxFetchMs: res.tAxMs,
                 tEditableMs: res.tEditMs,
                 focusedFrameInScreen: lastFocusedFrameInScreen,
+                caretFrameInScreen: lastCaretFrameInScreen,
                 inputContextKind: res.inputContextKind
             )
             triggerImmediateAutoShow(perfContext: ctx)
@@ -1223,6 +1256,7 @@ final class OPDFocusMonitor {
             lastFocusedElement = nil
             lastFocusedPID = 0
             lastFocusedFrameInScreen = .zero
+            lastCaretFrameInScreen = .zero
             lastInputContextKind = .normal
             if allowHide {
                 // Never auto-hide while Secure Event Input is active (Safari/WebKit password
@@ -1278,7 +1312,7 @@ final class OPDFocusMonitor {
     /// for standard AXTextField/AXTextArea instead of 4-6 fallback calls that caused 277ms stalls!).
     private nonisolated static func inspectElementOffMain(_ element: AXUIElement?, pid: pid_t, tAxMs: Double, timeout: Float = 0.025) -> OPDAXInspectionResult {
         guard let element else {
-            return OPDAXInspectionResult(editable: false, role: "", pid: pid, elemHash: 0, tAxMs: tAxMs, tEditMs: 0, focusedFrameTopLeft: .zero, inputContextKind: .normal, element: nil)
+            return OPDAXInspectionResult(editable: false, role: "", pid: pid, elemHash: 0, tAxMs: tAxMs, tEditMs: 0, focusedFrameTopLeft: .zero, caretFrameTopLeft: .zero, inputContextKind: .normal, element: nil)
         }
         let tEditStart = CACurrentMediaTime()
         AXUIElementSetMessagingTimeout(element, timeout)
@@ -1314,6 +1348,7 @@ final class OPDFocusMonitor {
         }
 
         var frameTopLeft = CGRect.zero
+        var caretFrameTopLeft = CGRect.zero
         var kind: OPDInputContextKind = .normal
         if isEditable {
             let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased() ?? ""
@@ -1361,6 +1396,7 @@ final class OPDFocusMonitor {
                     frameTopLeft = CGRect(origin: pt, size: sz)
                 }
             }
+            caretFrameTopLeft = copyCaretFrameTopLeft(element)
         }
 
         let tEditMs = (CACurrentMediaTime() - tEditStart) * 1000.0
@@ -1372,9 +1408,44 @@ final class OPDFocusMonitor {
             tAxMs: tAxMs,
             tEditMs: tEditMs,
             focusedFrameTopLeft: frameTopLeft,
+            caretFrameTopLeft: caretFrameTopLeft,
             inputContextKind: kind,
             element: isEditable ? element : nil
         )
+    }
+
+    private nonisolated static func copyCaretFrameTopLeft(_ element: AXUIElement) -> CGRect {
+        var rangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() else {
+            return .zero
+        }
+        var range = CFRange(location: NSNotFound, length: 0)
+        guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range),
+              range.location != NSNotFound, range.location >= 0, range.length >= 0,
+              let rangeValue = AXValueCreate(.cfRange, &range) else {
+            return .zero
+        }
+
+        var boundsRef: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(
+            element,
+            kAXBoundsForRangeParameterizedAttribute as CFString,
+            rangeValue,
+            &boundsRef
+        ) == .success, let boundsRef, CFGetTypeID(boundsRef) == AXValueGetTypeID() else {
+            return .zero
+        }
+        var rect = CGRect.zero
+        // A collapsed insertion point commonly has zero width but a valid line height.
+        // Do not use CGRect.isEmpty here: it treats zero width as empty.
+        guard AXValueGetValue(boundsRef as! AXValue, .cgRect, &rect),
+              !rect.isNull,
+              rect.height > 0,
+              rect.width >= 0 else {
+            return .zero
+        }
+        return rect
     }
 
     private nonisolated static func copyStringAttrStatic(_ el: AXUIElement, attr: String) -> String? {
@@ -1403,6 +1474,230 @@ final class OPDFocusMonitor {
         if kbd.isVisible { return }
         lastAutoShowTime = CACurrentMediaTime()
         kbd.show(animated: true, perfContext: perfContext)
+    }
+
+    /// Gently lifts the focused window through Accessibility when the docked keyboard
+    /// covers the text caret. The original frame is restored on hide unless the user moves
+    /// the window in the meantime.
+    func applyDockedWindowAvoidance(keyboardFrameAppKit: CGRect, focusedFrameAppKit: CGRect) {
+        guard AXIsProcessTrusted(),
+              let element = lastFocusedElement,
+              opdIsValidCaretOrFocusRect(focusedFrameAppKit),
+              !keyboardFrameAppKit.isEmpty,
+              let primaryScreen = NSScreen.screens.first ?? NSScreen.main else {
+            return
+        }
+        let pid = lastFocusedPID
+        guard pid != 0, pid != ProcessInfo.processInfo.processIdentifier else { return }
+        let screen = NSScreen.screens.first(where: { $0.frame.intersects(keyboardFrameAppKit) }) ?? primaryScreen
+        let primaryMaxY = primaryScreen.frame.maxY
+        let visibleFrame = screen.visibleFrame
+        let state = avoidanceState
+
+        axQueue.async {
+            var windowRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &windowRef) == .success,
+                  let windowRef, CFGetTypeID(windowRef) == AXUIElementGetTypeID() else {
+                return
+            }
+            let window = windowRef as! AXUIElement
+            AXUIElementSetMessagingTimeout(window, 0.05)
+            let windowKey = UInt(CFHash(window))
+
+            // Restore windows from a previous focus target before validating this one,
+            // so an un-settable/full-screen new window cannot leave the old one displaced.
+            let otherRecords = state.records.filter { $0.key != windowKey }
+            for (oldKey, oldRecord) in otherRecords {
+                Self.restoreRecordOffMain(oldRecord, primaryMaxY: primaryMaxY)
+                state.records.removeValue(forKey: oldKey)
+            }
+
+            let role = Self.copyStringAttrStatic(window, attr: kAXRoleAttribute as String) ?? ""
+            let subrole = Self.copyStringAttrStatic(window, attr: kAXSubroleAttribute as String) ?? ""
+            let minimized = Self.copyBoolAttrStatic(window, attr: kAXMinimizedAttribute as String) ?? false
+            let fullScreen = Self.copyBoolAttrStatic(window, attr: "AXFullScreen") ?? false
+            guard !minimized, !fullScreen,
+                  role.isEmpty || role == "AXWindow",
+                  subrole.isEmpty || subrole == "AXStandardWindow" else {
+                return
+            }
+
+            var positionSettable = DarwinBoolean(false)
+            guard AXUIElementIsAttributeSettable(window, kAXPositionAttribute as CFString, &positionSettable) == .success,
+                  positionSettable.boolValue else {
+                return
+            }
+            var sizeSettable = DarwinBoolean(false)
+            let sizeStatus = AXUIElementIsAttributeSettable(window, kAXSizeAttribute as CFString, &sizeSettable)
+            let canShrink = (sizeStatus == .success && sizeSettable.boolValue)
+            guard let currentQuartz = Self.copyRectAttrStatic(window) else {
+                return
+            }
+            let currentAppKit = opdQuartzToAppKitRect(currentQuartz, primaryScreenMaxY: primaryMaxY)
+
+            guard let plan = OPDViewportAvoidancePlanner.planDockedAvoidance(
+                windowFrame: currentAppKit,
+                focusedFrame: focusedFrameAppKit,
+                keyboardFrame: keyboardFrameAppKit,
+                visibleScreenFrame: visibleFrame,
+                allowShrink: canShrink
+            ) else {
+                return
+            }
+
+            let appElement = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appElement, 0.05)
+            let enhancedAttr = "AXEnhancedUserInterface" as CFString
+            var hadEnhancedInterface = false
+            var enhancedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appElement, enhancedAttr, &enhancedRef) == .success,
+               let enabled = enhancedRef as? NSNumber, enabled.boolValue {
+                hadEnhancedInterface = true
+                AXUIElementSetAttributeValue(appElement, enhancedAttr, kCFBooleanFalse)
+            }
+            defer {
+                if hadEnhancedInterface {
+                    AXUIElementSetAttributeValue(appElement, enhancedAttr, kCFBooleanTrue)
+                }
+            }
+
+            let targetQuartz = opdAppKitToQuartzRect(plan.newWindowFrame, primaryScreenMaxY: primaryMaxY)
+            // Shrink first: WindowServer can clamp a Y move while the old height still
+            // extends under the keyboard. Then move the top-left origin.
+            if plan.didShrink {
+                var size = targetQuartz.size
+                if let axSize = AXValueCreate(.cgSize, &size) {
+                    AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, axSize)
+                }
+            }
+            var point = targetQuartz.origin
+            if let axPoint = AXValueCreate(.cgPoint, &point) {
+                AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, axPoint)
+            }
+
+            let actualQuartz = Self.copyRectAttrStatic(window) ?? targetQuartz
+            let actualAppKit = opdQuartzToAppKitRect(actualQuartz, primaryScreenMaxY: primaryMaxY)
+            let originalFrame = state.records[windowKey]?.originalFrameAppKit ?? currentAppKit
+
+            opdKbdPerfLog(String(
+                format: "[kbd-avoid] pid=%d shift=%.0f shrink=%d before=(%.0f,%.0f,%.0f,%.0f) actual=(%.0f,%.0f,%.0f,%.0f)",
+                pid, plan.lift, plan.didShrink ? 1 : 0,
+                currentAppKit.minX, currentAppKit.minY, currentAppKit.width, currentAppKit.height,
+                actualAppKit.minX, actualAppKit.minY, actualAppKit.width, actualAppKit.height
+            ))
+
+            state.records[windowKey] = OPDAvoidedWindowRecord(
+                windowElement: window,
+                pid: pid,
+                originalFrameAppKit: originalFrame,
+                appliedFrameAppKit: actualAppKit
+            )
+        }
+    }
+
+    /// Restores every window moved while the keyboard was visible. The serial AX queue
+    /// preserves ordering with an apply block that is still in flight.
+    func restoreDockedWindowAvoidance() {
+        let state = avoidanceState
+        let primaryMaxY = NSScreen.screens.first?.frame.maxY
+            ?? NSScreen.main?.frame.maxY
+            ?? 0
+        axQueue.async {
+            let records = Array(state.records.values)
+            state.records.removeAll()
+            guard !records.isEmpty, primaryMaxY > 0 else { return }
+            for record in records {
+                Self.restoreRecordOffMain(record, primaryMaxY: primaryMaxY)
+            }
+        }
+    }
+
+    /// Drops cached records without writing frames. Used across display rotation where
+    /// AppKit coordinate spaces change and stored frames can no longer be restored safely.
+    func discardAvoidanceRecords() {
+        let state = avoidanceState
+        axQueue.async {
+            state.records.removeAll()
+        }
+    }
+
+    /// Re-reads the focused element in the current display coordinate space after rotation.
+    func refreshFocusFrameForAvoidance() {
+        guard isStarted, AXIsProcessTrusted() else { return }
+        evaluateSystemFocusedElementAsync(trigger: "screen_params", allowHide: false)
+    }
+
+    /// Blocks until all queued avoidance writes/restores have completed (used at teardown).
+    func flushAvoidanceQueue() {
+        axQueue.sync { }
+    }
+
+    private nonisolated static func restoreRecordOffMain(
+        _ record: OPDAvoidedWindowRecord,
+        primaryMaxY: CGFloat
+    ) {
+        let window = record.windowElement
+        AXUIElementSetMessagingTimeout(window, 0.05)
+        guard let currentQuartz = copyRectAttrStatic(window) else { return }
+        let currentAppKit = opdQuartzToAppKitRect(currentQuartz, primaryScreenMaxY: primaryMaxY)
+        guard let restoreAppKit = OPDViewportAvoidancePlanner.planDockedRestore(
+            originalFrame: record.originalFrameAppKit,
+            appliedFrame: record.appliedFrameAppKit,
+            currentFrame: currentAppKit
+        ) else {
+            opdKbdPerfLog("[kbd-avoid] skip restore: window moved by user")
+            return
+        }
+
+        let appElement = AXUIElementCreateApplication(record.pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.05)
+        let enhancedAttr = "AXEnhancedUserInterface" as CFString
+        var hadEnhancedInterface = false
+        var enhancedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, enhancedAttr, &enhancedRef) == .success,
+           let enabled = enhancedRef as? NSNumber, enabled.boolValue {
+            hadEnhancedInterface = true
+            AXUIElementSetAttributeValue(appElement, enhancedAttr, kCFBooleanFalse)
+        }
+        defer {
+            if hadEnhancedInterface {
+                AXUIElementSetAttributeValue(appElement, enhancedAttr, kCFBooleanTrue)
+            }
+        }
+
+        let restoreQuartz = opdAppKitToQuartzRect(restoreAppKit, primaryScreenMaxY: primaryMaxY)
+        var point = restoreQuartz.origin
+        if let axPoint = AXValueCreate(.cgPoint, &point) {
+            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, axPoint)
+        }
+        let sizeChanged = abs(restoreAppKit.width - currentAppKit.width) > 1.0
+            || abs(restoreAppKit.height - currentAppKit.height) > 1.0
+        if sizeChanged {
+            var size = restoreQuartz.size
+            if let axSize = AXValueCreate(.cgSize, &size) {
+                AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, axSize)
+            }
+        }
+        opdKbdPerfLog("[kbd-avoid] restored window frame")
+    }
+
+    private nonisolated static func copyRectAttrStatic(_ element: AXUIElement) -> CGRect? {
+        var positionRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionRef) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let positionRef, let sizeRef,
+              CFGetTypeID(positionRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
+            return nil
+        }
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(positionRef as! AXValue, .cgPoint, &point),
+              AXValueGetValue(sizeRef as! AXValue, .cgSize, &size) else {
+            return nil
+        }
+        return CGRect(origin: point, size: size)
     }
 
     private func scheduleAutoHide() {

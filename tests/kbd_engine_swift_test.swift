@@ -393,6 +393,86 @@ func testErgonomicsDoubleSpaceAutoCapAndWordBackspace(_ keys: [OPDEngineKeyRect]
           sm.typedBuffer == "one ", "Word repeat didn't resume on the next tick")
 }
 
+func testDockedKeyboardAvoidance() {
+    let screen = CGRect(x: 0, y: 0, width: 672, height: 980)
+    let keyboard = CGRect(x: 0, y: 0, width: 672, height: 330) // top edge = 330
+    let clearance: CGFloat = 12
+
+    // 1. Caret already above keyboard + clearance -> no movement.
+    let clearCaret = CGRect(x: 40, y: 400, width: 120, height: 24)
+    let window = CGRect(x: 20, y: 80, width: 632, height: 500)
+    check(
+        OPDViewportAvoidancePlanner.planDockedAvoidance(
+            windowFrame: window,
+            focusedFrame: clearCaret,
+            keyboardFrame: keyboard,
+            visibleScreenFrame: screen,
+            clearance: clearance
+        ) == nil,
+        "Clear caret must not move window"
+    )
+
+    // 2. Collapsed caret has zero width but valid height; CGRect.isEmpty must not reject it.
+    let zeroWidthCaret = CGRect(x: 40, y: 300, width: 0, height: 24)
+    let zeroWidthLift = OPDViewportAvoidancePlanner.planDockedAvoidance(
+        windowFrame: window,
+        focusedFrame: zeroWidthCaret,
+        keyboardFrame: keyboard,
+        visibleScreenFrame: screen,
+        clearance: clearance
+    )
+    check(zeroWidthLift != nil, "Zero-width collapsed caret must not be treated as empty")
+    check(abs((zeroWidthLift?.newWindowFrame.minY ?? 0) - 122) <= 1.0,
+          "Zero-width caret must lift by the same overlap as a field rect")
+
+    // 2. Covered caret -> exact upward lift while preserving size.
+    let coveredCaret = CGRect(x: 40, y: 300, width: 120, height: 24) // bottom=300, need 342
+    let lifted = OPDViewportAvoidancePlanner.planDockedAvoidance(
+        windowFrame: window,
+        focusedFrame: coveredCaret,
+        keyboardFrame: keyboard,
+        visibleScreenFrame: screen,
+        clearance: clearance
+    )
+    check(lifted != nil && lifted?.didShift == true && lifted?.didShrink == false, "Covered caret must lift window")
+    check(abs((lifted?.newWindowFrame.minY ?? 0) - 122) <= 1.0, "Lift must be 42pt (342-300), got \(String(describing: lifted?.newWindowFrame))")
+    check(abs((coveredCaret.minY + (lifted?.newWindowFrame.minY ?? 0) - window.minY) - 342) <= 1.0,
+          "Caret must clear keyboard by 12pt")
+    check(lifted?.newWindowFrame.width == window.width && lifted?.newWindowFrame.height == window.height,
+          "Pure lift must not resize window")
+
+    // 3. Tall window cannot lift past menu bar -> shrink into area above keyboard.
+    let tallWindow = CGRect(x: 20, y: 40, width: 632, height: 920)
+    let shrunk = OPDViewportAvoidancePlanner.planDockedAvoidance(
+        windowFrame: tallWindow,
+        focusedFrame: coveredCaret,
+        keyboardFrame: keyboard,
+        visibleScreenFrame: screen,
+        clearance: clearance
+    )
+    check(shrunk != nil && shrunk?.didShrink == true, "Tall window must shrink")
+    check(abs((shrunk?.newWindowFrame.maxY ?? 0) - 980) <= 1.0, "Shrunk window top must stay at visible top")
+    check(abs((shrunk?.newWindowFrame.minY ?? 0) - 342) <= 1.0, "Shrunk window bottom must sit above keyboard")
+    check((shrunk?.newWindowFrame.height ?? 0) <= 638 + 1.0, "Shrunk height must fit available area")
+
+    // 4. Restore unchanged applied frame; user drag suppresses restore.
+    let restored = OPDViewportAvoidancePlanner.planDockedRestore(
+        originalFrame: window,
+        appliedFrame: lifted!.newWindowFrame,
+        currentFrame: lifted!.newWindowFrame
+    )
+    check(restored == window, "Unchanged window must restore original frame")
+    let dragged = lifted!.newWindowFrame.offsetBy(dx: 0, dy: -40)
+    check(
+        OPDViewportAvoidancePlanner.planDockedRestore(
+            originalFrame: window,
+            appliedFrame: lifted!.newWindowFrame,
+            currentFrame: dragged
+        ) == nil,
+        "User-dragged window must not be restored"
+    )
+}
+
 func testFloatingKeyboardQuadrantAvoidance() {
     let screen = CGRect(x: 0, y: 0, width: 672, height: 980) // below 28pt menu bar
     let floatSize = CGSize(width: 340, height: 258)
@@ -457,9 +537,10 @@ struct KbdEngineSwiftTestMain {
         testChineseTerminalPasswordGuards(keys)
         testKeyFlickSwipeDeleteAndModifiers(keys)
         testErgonomicsDoubleSpaceAutoCapAndWordBackspace(keys)
+        testDockedKeyboardAvoidance()
         testFloatingKeyboardQuadrantAvoidance()
         testWCAGContrastAndThreeTiers()
         testVariantsAndQuickPath(keys)
-        print("PASS: kbd_engine_swift_test (10/10 suites: defaults + rollover/spacebar + Return release + HID composer + ZH/term/pw guards + flick/swipe-del/mods + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
+        print("PASS: kbd_engine_swift_test (11/11 suites: defaults + rollover/spacebar + Return release + HID composer + ZH/term/pw guards + flick/swipe-del/mods + ergonomics + docked avoidance + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
     }
 }

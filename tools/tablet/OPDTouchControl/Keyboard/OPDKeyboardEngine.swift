@@ -15,8 +15,8 @@
 //      + Chord Slide (hold Cmd/Opt/Ctrl and slide to target key, lift to emit combo)
 //   4. OPDHidStateComposer: separates held 6KRO state from transient quick-tap pulses so
 //      enqueueQuickTap NEVER overwrites held keys or causes ghost double-typing
-//   5. OPDViewportAvoidancePlanner: floating keyboard quadrant selection (never resizes or
-//      moves the active application window)
+//   5. OPDViewportAvoidancePlanner: caret-aware docked-window lift/shrink and
+//      floating keyboard quadrant selection
 //   6. OPDContrastMath & OPDKeyboardPalette: WCAG 2.1 contrast tokens (>= 4.5:1 guaranteed)
 //   7. OPDIPadOSVariants & OPDQuickPathDecoder (kept opt-in, default OFF)
 
@@ -761,9 +761,106 @@ public struct OPDModifierTracker: Sendable {
     }
 }
 
-// MARK: - 5. Floating Keyboard Quadrant Avoidance Planner (AppKit bottom-left coords)
+// MARK: - 5. Keyboard Avoidance Planner (AppKit bottom-left coords)
+
+public struct OPDWindowAvoidanceResult: Equatable, Sendable {
+    public let newWindowFrame: CGRect
+    public let didShift: Bool
+    public let didShrink: Bool
+    /// Vertical lift requested in points (positive upward).
+    public let lift: CGFloat
+
+    public init(newWindowFrame: CGRect, didShift: Bool, didShrink: Bool, lift: CGFloat) {
+        self.newWindowFrame = newWindowFrame
+        self.didShift = didShift
+        self.didShrink = didShrink
+        self.lift = lift
+    }
+}
+
+/// A text insertion caret may be a valid zero-width rect; do not use `CGRect.isEmpty`.
+public func opdIsValidCaretOrFocusRect(_ rect: CGRect) -> Bool {
+    return !rect.isNull && !rect.isInfinite && rect.height > 0 && rect.width >= 0
+}
 
 public enum OPDViewportAvoidancePlanner {
+    /// Docked keyboard avoidance: lift the focused window so the focused element's
+    /// bottom edge clears the keyboard. If the window is taller than the area above the
+    /// keyboard, shrink it to that area while preserving its width and top edge.
+    ///
+    /// The focused frame should be the text caret/selection bounds when available. The
+    /// planner is pure geometry and performs no Accessibility writes itself.
+    public static func planDockedAvoidance(
+        windowFrame: CGRect,
+        focusedFrame: CGRect,
+        keyboardFrame: CGRect,
+        visibleScreenFrame: CGRect,
+        clearance: CGFloat = 12.0,
+        minWindowHeight: CGFloat = 240.0,
+        allowShrink: Bool = true
+    ) -> OPDWindowAvoidanceResult? {
+        guard !windowFrame.isEmpty,
+              opdIsValidCaretOrFocusRect(focusedFrame),
+              !keyboardFrame.isEmpty,
+              visibleScreenFrame.width > 100, visibleScreenFrame.height > 100 else {
+            return nil
+        }
+
+        let requiredBottom = keyboardFrame.maxY + max(0, clearance)
+        let overlap = requiredBottom - focusedFrame.minY
+        guard overlap > 2.0 else { return nil }
+
+        let availableTop = visibleScreenFrame.maxY
+        let availableHeight = availableTop - requiredBottom
+        var target = windowFrame
+        var didShrink = false
+
+        let hardHeight = min(windowFrame.height, max(0.0, availableHeight))
+        let shrunkHeight = hardHeight
+        if allowShrink && windowFrame.height > availableHeight + 1.0 && hardHeight >= minWindowHeight {
+            target.size.height = shrunkHeight
+            target.origin.y = requiredBottom
+            didShrink = abs(shrunkHeight - windowFrame.height) > 1.0
+        } else {
+            // Move up by the exact overlap, but never let the title bar cross the menu bar.
+            let desiredY = windowFrame.minY + overlap
+            let clampedY = min(desiredY, availableTop - windowFrame.height)
+            target.origin.y = max(windowFrame.minY, clampedY)
+        }
+
+        let didMove = abs(target.minY - windowFrame.minY) > 1.0
+        let changed = didMove || didShrink
+        guard changed else { return nil }
+
+        return OPDWindowAvoidanceResult(
+            newWindowFrame: CGRect(
+                x: round(target.origin.x),
+                y: round(target.origin.y),
+                width: round(target.size.width),
+                height: round(target.size.height)
+            ),
+            didShift: didMove,
+            didShrink: didShrink,
+            lift: max(0, target.minY - windowFrame.minY)
+        )
+    }
+
+    /// Returns the original frame only while the window is still at the frame we applied.
+    /// A user drag/resize (or another window adapter) is treated as user intent.
+    public static func planDockedRestore(
+        originalFrame: CGRect,
+        appliedFrame: CGRect,
+        currentFrame: CGRect,
+        tolerance: CGFloat = 6.0
+    ) -> CGRect? {
+        guard !originalFrame.isEmpty, !appliedFrame.isEmpty, !currentFrame.isEmpty else { return nil }
+        let moved = abs(currentFrame.minX - appliedFrame.minX) > tolerance
+            || abs(currentFrame.minY - appliedFrame.minY) > tolerance
+            || abs(currentFrame.width - appliedFrame.width) > tolerance
+            || abs(currentFrame.height - appliedFrame.height) > tolerance
+        return moved ? nil : originalFrame
+    }
+
     /// Floating keyboard: pick the quadrant (preferring bottom-right, bottom-left, top-right, top-left)
     /// that minimizes overlap with `focusedFrame` expanded by `margin`.
     /// Never moves or resizes the active application window.
@@ -786,7 +883,7 @@ public enum OPDViewportAvoidancePlanner {
             CGPoint(x: minX, y: maxY), // top-left
         ]
 
-        guard !focusedFrame.isEmpty else {
+        guard opdIsValidCaretOrFocusRect(focusedFrame) else {
             return CGPoint(x: round(candidates[0].x), y: round(candidates[0].y))
         }
         let avoidRect = focusedFrame.insetBy(dx: -margin, dy: -margin)

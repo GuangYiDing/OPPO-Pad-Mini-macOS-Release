@@ -188,6 +188,7 @@ struct OPDKeyboardSettingsView: View {
                 Toggle(OPDL10n.s(en: "QuickType Candidate Prediction Column (English)", zh: "QuickType 候选预测栏（英文）"), isOn: $kbd.quickTypeEnabled)
                 Toggle(OPDL10n.s(en: "QuickPath glide input (experimental)", zh: "QuickPath 滑行输入（实验性）"), isOn: $kbd.quickPathEnabled)
                 Toggle(OPDL10n.s(en: "Dynamic adjacent hot zone offset (experimental)", zh: "动态相邻热区偏移（实验性）"), isOn: $kbd.dynamicHitBiasEnabled)
+                Toggle(OPDL10n.s(en: "Lift focused window when keyboard covers caret", zh: "键盘遮挡光标时上移窗口"), isOn: $kbd.viewportAvoidanceEnabled)
                 Toggle(OPDL10n.s(en: "Show edge capsule", zh: "屏幕边缘呼出胶囊"), isOn: $kbd.showEdgeCapsule)
                 Toggle(OPDL10n.s(en: "Auto-show keyboard on text focus (Accessibility)", zh: "输入框自动弹出（设备控制权限）"), isOn: $kbd.autoPopupEnabled)
                 Toggle(OPDL10n.s(en: "Double-click the focused input box to bring up the keyboard", zh: "双击已聚焦输入框呼出键盘"), isOn: $kbd.doubleTapToShowEnabled)
