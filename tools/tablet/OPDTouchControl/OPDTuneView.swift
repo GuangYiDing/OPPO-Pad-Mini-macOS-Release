@@ -508,6 +508,7 @@ struct OPDTuneSettingsView: View {
             .disabled(!tune.serviceInstalled)
 
             Section(OPDL10n.s(en: "Touch", zh: "触控")) {
+                OPDTapOffRow(isOn: Binding(get: { tune[.touchOff] == 1 }, set: { tune.set(.touchOff, $0 ? 1 : 0) }))
                 Picker(OPDL10n.s(en: "Tap screen to wake", zh: "息屏点击唤醒"), selection: Binding(get: { tune[.touchWake] }, set: { tune.set(.touchWake, $0) })) {
                     Text(OPDL10n.s(en: "Off", zh: "关闭")).tag(0)
                     Text(OPDL10n.s(en: "Double-tap (default)", zh: "双击唤醒（默认）")).tag(1)

@@ -35,6 +35,7 @@
 
 using namespace opd2515_power;
 extern "C" int opd2515_buttons_is_screen_off(void);
+extern "C" volatile uint32_t opd2515_touch_tap_off;   // Opd2515Buttons.cpp
 extern "C" int opd2515_buttons_is_sleep_paced(void);
 extern "C" void opd2515_power_report_set(uint32_t on);   // Opd2515PowerReport.cpp
 extern "C" void opd2515_power_report_cpu_look(uint64_t now, const uint64_t idle[8]);
@@ -2749,6 +2750,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "camera.irq", 1u,    1u,     nullptr,       opd2515_camera_set_irq },  // 1 (default) = its thread sleeps until a picture is finished, 0 = it looks every millisecond; from the next start of a camera on
     { "camera.auto", 1u,   1u,     nullptr,       opd2515_camera_set_auto }, // 1 = the exposure looks at every picture, moves in small steps and finds out whether lamps are on 50 or 60 Hz, 0 (default) = without that
     { "camera.hz",  50u,   60u,    nullptr,       opd2515_camera_set_hz },   // with camera.auto 1: the mains the lamps are on, 0 (default) = it finds out
+    { "touch.off",  1u,    1u,     &opd2515_touch_tap_off, nullptr },    // 0 (default) = off, 1 = a double tap on the menu bar turns the screen off (the control centre sees it)
     { "sensors.macos", 1u, 1u,     nullptr,       opd2515_sensor_hid_set },    // 1 = programs can read temperatures, currents and voltages as on a Mac
     { "touch.wake", 1u,    2u,     &opd2515_touch_tap_wake, nullptr },   // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen and ends a sleep
     { "touch.sleep", 1u,   1u,     &opd2515_touch_dark_sleep, nullptr }, // the touch controller sleeps while the screen is dark

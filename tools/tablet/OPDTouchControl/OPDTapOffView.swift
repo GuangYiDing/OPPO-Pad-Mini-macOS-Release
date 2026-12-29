@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// OPDTapOffView.swift: a double tap on an empty place of the menu bar turns the screen off, like the power key.
+//
+// The fingers come from OPDTouchBridge, which hears the touch screen anyway. What counts is decided in OPDTapOff.h. The driver turns the screen off
+// and looks at the setting itself (kern.opd2515.screen_off). While the switch is off, nothing is looked at.
+
+import AppKit
+import ApplicationServices
+import Darwin
+import SwiftUI
+
+/// Asks macOS what is at one place of the screen. Only on its own queue: an answer may take a moment.
+private final class OPDTapOffLook: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "org.unixnu.opd-tap-off", qos: .userInitiated)
+
+    private func menuBar(at point: CGPoint) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return false }
+        var all: [OpdTapWindow] = []
+        for one in list {
+            guard let level = one[kCGWindowLayer as String] as? Int,
+                  let bounds = one[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { continue }
+            all.append(OpdTapWindow(level: Int32(level), x: Double(frame.minX), y: Double(frame.minY), w: Double(frame.width), h: Double(frame.height)))
+        }
+        return opdTapOnMenuBar(all, Int32(all.count), CGWindowLevelForKey(.mainMenuWindow), CGWindowLevelForKey(.popUpMenuWindow), Double(point.x), Double(point.y)) != 0
+    }
+
+    private func role(at point: CGPoint) -> String {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.3)
+        var found: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &found) == .success, let hit = found else { return "" }
+        var role: CFTypeRef?
+        AXUIElementCopyAttributeValue(hit, kAXRoleAttribute as CFString, &role)
+        return (role as? String) ?? ""
+    }
+
+    /// A double tap was there. A moment later, so that whatever it has opened is there.
+    func doubleTap(at point: CGPoint) {
+        queue.asyncAfter(deadline: .now() + 0.15) {
+            guard self.menuBar(at: point) else { return }
+            let role = self.role(at: point)
+            guard opdTapElement(role) != 0 else {
+                opdKbdPerfLog("[tap-off] \(role): nothing")
+                return
+            }
+            var off: Int32 = 1
+            let done = sysctlbyname("kern.opd2515.screen_off", nil, nil, &off, MemoryLayout<Int32>.size) == 0
+            opdKbdPerfLog("[tap-off] screen off\(done ? "" : ": the driver refused")")
+        }
+    }
+}
+
+@MainActor
+final class OPDTapOffWatcher {
+    private let look = OPDTapOffLook()
+    private var taps = OpdTapOff()
+
+    /// Also a screen that shows the same picture: AppKit counts the two as one.
+    private var onlyOurScreen: Bool {
+        var count: UInt32 = 0
+        return CGGetOnlineDisplayList(0, nil, &count) == .success && count == 1
+    }
+
+    /// The first finger down, or the last one up. x, y: 0 to 1 from the top left. touchMode: the fingers point directly. With a second screen it is
+    /// not sure what lies at that place, so nothing happens then.
+    func finger(down: Bool, x: Double, y: Double, several: Bool, time: CFTimeInterval, touchMode: Bool) {
+        guard OPDTuneStore.shared[.touchOff] == 1, touchMode, let size = NSScreen.screens.first?.frame.size else {
+            taps = OpdTapOff()
+            return
+        }
+        let place = CGPoint(x: x * size.width, y: y * size.height)
+        if down {
+            opdTapDown(&taps, time, Double(place.x), Double(place.y))
+        } else if opdTapUp(&taps, time, Double(place.x), Double(place.y), several ? 1 : 0) != 0, onlyOurScreen, AXIsProcessTrusted() {
+            look.doubleTap(at: place)
+        }
+    }
+}
+
+struct OPDTapOffRow: View {
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Toggle(OPDL10n.s(en: "Double-tap the menu bar to turn the screen off", zh: "双击菜单栏空白处熄屏"), isOn: $isOn)
+        Text(OPDL10n.s(
+            en: "Double-tap an empty part of the menu bar with a finger, in touch mode. It does the same as the power key. Needs the Accessibility permission that the on-screen keyboard uses. Does nothing while an external display is connected, and in the first 15 seconds after the screen was lit. While this is on, any program can turn the screen off within a second of a touch.",
+            zh: "触控模式下，用手指双击菜单栏的空白处，效果和按电源键一样。需要屏幕键盘所用的「辅助功能」权限。接着外接屏时、屏幕点亮后的 15 秒内不起作用。打开以后，在你碰过屏幕后的一秒内，别的程序也能让屏幕熄灭。"
+        ))
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+}

@@ -10,6 +10,7 @@ import Foundation
 /// when resetting/lowering `cpu.temp`; keeping `cpuWall` before `cpuTemp` here keeps serialized files readable.)
 enum OPDTuneKey: String, CaseIterable {
     case cpuMaxMiddle = "cpu.max0", cpuMaxPrime = "cpu.max1", cpuMin = "cpu.min", cpuHold = "cpu.hold", cpuHoldMs = "cpu.holdms"
+    case touchOff = "touch.off"
     case cpuWall = "cpu.wall", cpuTemp = "cpu.temp", cpuOff = "cpu.off", cpuAhead = "cpu.ahead", caseMore = "case.more", cpuRamp = "cpu.ramp", cpuBackground = "cpu.bg", cpuBusyMiddle = "cpu.busymid", cpuDark = "cpu.dark"
     case batteryEmpty = "battery.empty"
     case gpuMax = "gpu.max", gpuMin = "gpu.min", gpuTemp = "gpu.temp", gpuMemory = "gpu.mem", memoryAuto = "memory.auto", memoryHigh = "memory.high"
@@ -32,6 +33,7 @@ enum OPDTuneKey: String, CaseIterable {
     var range: ClosedRange<Int> {
         switch self {
         case .cpuMaxMiddle, .cpuMaxPrime: return 0...3801
+        case .touchOff: return 0...1
         case .cpuMin: return 0...2400
         case .cpuHold: return 0...3300
         case .cpuHoldMs: return 0...600_000

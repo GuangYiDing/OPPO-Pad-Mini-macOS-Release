@@ -117,6 +117,26 @@ int main() {
         assert(dynamicVolumeKeySwap(7u, true) == 0u); // 7 & 3 = 3 (270°)
     }
 
-    std::puts("PASS: buttons_host_test (default-off, screenOff guard, atomic-snapshot long-press, combo cancel, bounds, 25ms poll, dynamic volume-key orientation 90°/180° ASan+UBSan)");
+    // 7. A program asks for the screen to go off by a double tap: only right after a finger, and not in the first 15 seconds after lighting
+    {
+        // A person's double tap, long after lighting; the control centre asks 0.15 to 0.7 s later.
+        for (uint64_t later = 150u; later <= 700u; later += 50u) assert(tapOffAsked(true, 100000u + later, 100000u, 20000u) == TapOff::kYes);
+        assert(tapOffAsked(false, 100150u, 100000u, 20000u) == TapOff::kNotWanted);
+        assert(tapOffAsked(true, 100150u, 0u, 20000u) == TapOff::kNoFinger);        // nobody has touched it since the start
+        assert(tapOffAsked(true, 100000u, 100001u, 20000u) == TapOff::kYes);        // the touch came between the two looks at the clock
+        // A program asks ten times a second. Nobody touches the screen: it stays lit for ever.
+        for (uint64_t now = 20000u; now < 200000u; now += 100u) assert(tapOffAsked(true, now, 19000u, 20000u) != TapOff::kYes);
+        // The person lights it again and again and does not take the finger off: each time 15 s are theirs.
+        uint64_t lit = 5000u;
+        for (int round = 0; round < 5; ++round) {
+            uint64_t now = lit;
+            while (tapOffAsked(true, now, now, lit) != TapOff::kYes) now += 100u;
+            assert(now - lit == 15000u);
+            lit = now + 3000u;
+        }
+        assert(tapOffAsked(true, 5000u, 5000u, 6000u) == TapOff::kJustLit);         // a clock that went back
+    }
+
+    std::puts("PASS: buttons_host_test (default-off, screenOff guard, atomic-snapshot long-press, combo cancel, bounds, 25ms poll, dynamic volume-key orientation 90°/180°, double tap off ASan+UBSan)");
     return 0;
 }

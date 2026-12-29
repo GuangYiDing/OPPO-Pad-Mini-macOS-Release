@@ -658,6 +658,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private let telemetry = OPDTelemetryStore()
     private var kbdController: OPDKeyboardController?
     private var focusMonitor: OPDFocusMonitor?
+    private let tapOff = OPDTapOffWatcher()
     private var statusItem: NSStatusItem?
     private var keyboardStatusItem: NSStatusItem?
     private var hudController: OPDGlassHUDController?
@@ -742,6 +743,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         OPDUnlockDaemonClient.primeCacheAsync()
         OPDCurtainLockController.shared.attachTouchBridge(store.bridge)
         installStandardEditMenuIfNeeded()
+        store.bridge.onTouchScreenTap = { [weak self] down, x, y, several in
+            let time = CACurrentMediaTime()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.tapOff.finger(down: down, x: x, y: y, several: several, time: time, touchMode: self.store.mode == 1)
+            }
+        }
         // Only the interactive Aqua session owns overlays. Reuse the keyboard's
         // secure-input/session watcher instead of scheduling another poll.
         let enhancements = store.enhancements
