@@ -78,6 +78,8 @@ void opd2515_bt_get_hwmon(uint8_t *up, uint8_t *open, uint8_t *failed, uint8_t *
 int opd2515_usb_console_sleep(int rest);
 void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 void opd2515_battery_refresh_now(void);
+void opd2515_battery_low_sleep(int sleeps);
+int opd2515_battery_asleep_look(uint32_t microvolts, uint32_t ms);
 int opd2515_fastchg_sleep(int on);
 void opd2515_dpu_set_panel_sleep(int sleep);
 int opd2515_dpu_power_save(void);
@@ -140,9 +142,10 @@ volatile int32_t  gStage;        // 0 off, 1 waiting for ArmCpu, 2 ready, negati
 volatile uint32_t gWillSleep, gPoweredOn;   // notifications seen
 volatile uint32_t gSleeping;     // between will-sleep and has-powered-on
 volatile uint32_t gEntriesBefore;
-volatile int32_t  gPollSays;     // what ended the wait: OpdPmic..., 2 = the key could not be read, kSaysAgain
+volatile int32_t  gPollSays;     // what ended the wait: OpdPmic..., 2 = the key could not be read, kSaysAgain, kSaysEmpty
 constexpr int32_t kSaysAgain = 6;      // nobody: this sleep saves little, the system goes down once more
 static_assert(kSaysAgain != OpdPmicTap, "both are answers in gPollSays");
+constexpr int32_t kSaysEmpty = 8;      // nobody either: the battery is empty, and awake the system can go off in order
 volatile uint32_t gDown;               // the parts are put to rest: from the system's message to its end
 volatile uint32_t gWaking;             // comeUp() is at work
 volatile uint32_t gScreenWanted;       // the power key, the cover, a charger or a double tap asked for the screen meanwhile
@@ -445,6 +448,7 @@ int poll(void) {
     if (says == 0 && gCut == opd2515_sleep::kSomebodyWaits) says = gScreenWanted != 0u ? OpdPmicPowerKey : OpdPmicTap;
     if (says == 0 && opd2515_aod_sleep_over() != 0) says = kSaysAgain;
     if (says == 0 && opd2515_sleep::again(gCut, gCutRow, gPollNo * gPollMs)) says = kSaysAgain;
+    if (says == 0 && gDrain.n != 0u && gDrain.rc == 0 && opd2515_battery_asleep_look(gDrain.uv, gPollNo * gPollMs) != 0) says = kSaysEmpty;
     if (says != 0) gPollSays = says;
     return says;
 }
@@ -465,10 +469,11 @@ const char *wokeBy(uint32_t reason) {
     case OpdPmicPlug: return "charger";
     case OpdPmicTap: return "touch controller";
     case kSaysAgain: return "itself, to try again";
+    case kSaysEmpty: return "an empty battery";
     default: return "key read errors";
     }
 }
-bool wokeByPerson(void) { return armcpu_sleep_stats.last_reason == kReasonSource && gPollSays != OpdPmicAlarm && gPollSays != kSaysAgain; }
+bool wokeByPerson(void) { return armcpu_sleep_stats.last_reason == kReasonSource && gPollSays != OpdPmicAlarm && gPollSays != kSaysAgain && gPollSays != kSaysEmpty; }
 const char *personName(void) {
     return gPollSays == OpdPmicPlug ? "opd2515 charger" : gPollSays == OpdPmicTap ? "opd2515 double tap" : "opd2515 power key";
 }
@@ -553,6 +558,7 @@ void goDown(void) {
     if (gCharging != 0u) IOLog("opd2515 sleep: a charging session did not end, a shallow sleep only\n");
     if (gVideoRest == 1u && gVideoRc < 0) gVideoRc = opd2515_video_sleep(1);   // the display and the charger took a while: it may be done by now
     fillVotes();
+    opd2515_battery_low_sleep(1);
     gPollMs = gPollFixed ? gPollFixed : (opd2515_pmic_irq_armed() ? kPollLazyMs : kPollMs);
     if (gScreenWanted != 0u) gPollMs = kPollMs;
     (void)armcpu_sleep_register_poll(poll, gPollMs);
@@ -617,6 +623,7 @@ void comeUp(const char *how) {
     (void)opd2515_cover_set(0);
     const bool ours = gLongestOurs != 0u;
     if (ours) { gLongestOurs = 0u; (void)armcpu_sleep_wake_after(1, gLongestWas); }
+    opd2515_battery_low_sleep(0);
     opd2515_battery_refresh_now();   // no charging by what was read before the sleep
     (void)opd2515_fastchg_sleep(0);
     gDispRc[1] = gDispRc[0] == 0 || gDispRc[0] == -4 ? opd2515_dpu_power_back() : 1;
@@ -636,7 +643,7 @@ void comeUp(const char *how) {
     const bool slept = armcpu_sleep_stats.entries != gEntriesBefore;
     using opd2515_sleep::Reason;
     const Reason who = reason == kReasonTimer ? (ours ? Reason::kTimerLongest : Reason::kTimerTest) : reason != kReasonSource ? Reason::kNone :
-                       gPollSays == OpdPmicAlarm ? Reason::kAlarm : gPollSays == kSaysAgain ? Reason::kAgain :
+                       gPollSays == OpdPmicAlarm ? Reason::kAlarm : gPollSays == kSaysAgain || gPollSays == kSaysEmpty ? Reason::kAgain :
                        gPollSays == OpdPmicTap ? Reason::kTouch : Reason::kKey;
     const opd2515_sleep::Wake wake = opd2515_sleep::wakeOf(slept, wanted, who);
     if (slept) gCutRow = opd2515_sleep::nextRow(gCutRow, gCut, who);

@@ -17,12 +17,14 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <mach/kmod.h>
 #include <sys/errno.h>
 #include <string.h>
@@ -33,8 +35,10 @@
 #include "Opd2515FastChgProto.h"
 #include "Opd2515BatteryPack.h"
 #include "Opd2515ChargeGuard.h"
+#include "Opd2515LowBattery.h"
 #include "Opd2515PlugTemp.h"
 #include "Opd2515FastChg.h"
+#include "Opd2515PmicIrq.h"
 
 extern "C" {
 #include "Opd2515Usb.h"
@@ -43,12 +47,19 @@ void sm8845_usbcon_printf(const char *fmt, ...);
 void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 int  opd2515_buttons_is_screen_off(void);
 uint32_t opd2515_spmi_adc5_read_plug(int32_t outDeciC[4]);
+int  reboot_kernel(int howto, char *message);
+int  sm8845_ufs_sync(void);
+void opd2515_power_off_now(void);   // Opd2515ThermalPower.cpp
 void opd2515_battery_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515Battery.cpp");
 }
 
 extern kmod_info_t g_kernel_kmod_info;
 
 static uint32_t gBatterySleepPollMs = 0u;
+// Opd2515LowBattery.h: s6 tune battery.empty, 0 or 1; and a trial, s6 pm lowbatt <mV>.
+extern "C" volatile uint32_t opd2515_battery_empty;
+volatile uint32_t opd2515_battery_empty = 0u;
+static uint64_t gLowTrial;
 
 extern "C" uint32_t opd2515_battery_get_sleep_poll_ms(void) {
     return __atomic_load_n(&gBatterySleepPollMs, __ATOMIC_ACQUIRE);
@@ -265,6 +276,17 @@ class Opd2515Battery : public IOPMPowerSource {
     volatile uint32_t inputHeld = 0, guardReq = 0, byHand = 0;
     uint64_t guardSaw[2] = {};                     // the newest temperature and current it has seen
     uint32_t oddSets = 0;
+    opd2515_lowbatt::Low low = {};                 // work loop only, down to lowRefuted
+    opd2515_lowbatt::Reading lowSeen = {};
+    opd2515_lowbatt::Confirm confirm = {};
+    uint64_t lowFor = 0;                           // the setting and the trial that low was counted in
+    uint32_t lowSleeps = 0, lowOffs = 0, lowWakes = 0, lowRefuted = 0;
+    opd2515_lowbatt::Refuted refuted = {};
+    opd2515_lowbatt::Asleep asleep = {};           // the last core's, between the two calls of lowSleep
+    volatile int32_t asleepMv = 0;                 // the sleep was ended for this voltage, 0 = it was not
+    volatile uint64_t lowWokeAt = 0;               // plugMs; the battery has to say so again since then, 0 = nothing to say
+    IOPMDriverAssertionID lowAwake = 0;            // meanwhile the system stays awake
+    volatile uint32_t offBegun = 0;
 #else
 struct Opd2515Battery : BatteryPollFixture {
 #endif
@@ -274,6 +296,7 @@ struct Opd2515Battery : BatteryPollFixture {
     volatile uint32_t fcVbusMv = 0, fcIbusMa = 0;
     volatile uint32_t fcWatch = 0;    // the charging thread wants fresh values: a wall charger is there
     volatile uint32_t hotWatch = 0;   // the battery is near the temperature at which the tablet goes off, the socket is hot, or a session runs
+    volatile uint32_t lowNear = 0;    // the battery is nearly empty
     bool waitVbus = false;            // the charger was told to go back to 5 V (guardSend)
     volatile uint32_t pumpsOn = 0;    // the charge pumps run, the thermistor reads less
     opd2515_guard::Supply supply = { 0u, -1 };
@@ -488,6 +511,122 @@ struct Opd2515Battery : BatteryPollFixture {
         (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
     }
 
+    // ---- The battery is empty: Opd2515LowBattery.h ----
+    // A charger feeds the tablet: not while its input is off on request (suspendCharger).
+    bool feeds() const { return (wasOnline || kept) && opd2515_usb_is_own_bus() == 0 && __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) == 0u; }
+    static opd2515_lowbatt::Rule lowRule() { return opd2515_lowbatt::ruleNow(opd2515_battery_empty, __atomic_load_n(&gLowTrial, __ATOMIC_ACQUIRE), plugMs()); }
+
+    __attribute__((noinline))
+    opd2515_lowbatt::Reading voltageNow(bool charger, int32_t limitMv) const {
+        opd2515_lowbatt::Reading r = {readAt[kIdxVolt], vals[kIdxVolt] / 1000, 0, -vals[kIdxCurr] / 1000, sampleAge(kIdxCurr) <= opd2515_guard::kTempAgeMs, charger,
+                                      opd2515_lowbatt::levelOf(sampleAge(kIdxSoc) <= 3u * kRefreshMs, vals[kIdxSoc])};
+        int32_t raw[3] = {};
+        uint32_t uv = 0u;
+        if (r.mv < limitMv + opd2515_lowbatt::kNearMv && opd2515_pmic_battery(raw, &uv) == 0) r.otherMv = static_cast<int32_t>(uv / 1000u);
+        return r;
+    }
+
+    __attribute__((noinline))
+    void lookAtVoltage() {
+        using namespace opd2515_lowbatt;
+        if (offBegun != 0u) return;   // no sleep any more on the way off
+        const Rule rule = lowRule();
+        if (rule.what != lowFor) {   // what a rehearsal has counted is no reason to go off
+            low = {};
+            refuted = {};
+            confirmDone();
+            lowFor = rule.what;
+        }
+        if (rule.mode == kModeOff) {
+            lowNear = 0u;
+            return;
+        }
+        const bool seen = low.last != 0u && readAt[kIdxVolt] <= low.last;   // this function is called more often than there is something new
+        if (seen && __atomic_load_n(&lowWokeAt, __ATOMIC_ACQUIRE) == 0u) return;
+        const bool charger = feeds();
+        const int32_t limit = emptyMv(charger, rule.testMv);
+        const Reading r = voltageNow(charger, limit);
+        lowSeen = r;
+        confirmLook(r, limit, rule.mode);
+        if (seen) return;
+        const Step was = low.said, step = lowStep(low, r, limit);
+        const uint32_t near = step != kFine ? 1u : 0u;
+        if (near > lowNear && refreshTimer) refreshTimer->setTimeoutMS(kRefreshMs);
+        lowNear = near;
+        if (step != was && (step >= kLow || was >= kLow))
+            sm8845_usbcon_printf("\r\n[bat] %d mV (%d), limit %d, %d mA, %u%%: %s%s\r\n", r.mv, r.otherMv, limit, r.ibatMa, r.pct, rule.mode == kModeDry ? "(rehearsal) " : "",
+                                 step == kOffNow ? "EMPTY, off" : step == kSleepNow ? "empty, asleep" : step == kLow ? "low" : "not low any more");
+        if (step == kSleepNow) {
+            if (step != was) lowSleeps++;
+            IOPMrootDomain *root = getPMRootDomain();
+            if (rule.mode == kModeOn && root) root->receivePowerNotification(kIOPMPowerEmergency);
+        }
+        if (step == kOffNow && step != was) powerOff("awake", r, rule.mode);
+    }
+
+    // As after a long press of the power key: the programs are told to end, the files are written, the volumes are unmounted. The hard way only when
+    // that has not come to its end after two minutes.
+    __attribute__((noinline))
+    void powerOff(const char *when, const opd2515_lowbatt::Reading &r, opd2515_lowbatt::Mode mode) {
+        lowOffs++;
+        const bool dry = mode != opd2515_lowbatt::kModeOn;
+        IOLog("opd2515 battery: empty, %d mV (%d) %s: %s\n", r.mv, r.otherMv, when, dry ? "the tablet would go off now (rehearsal)" : "the tablet goes off");
+        if (dry || __atomic_exchange_n(&offBegun, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+        lowStayAwake();   // for good
+        begin(offThread);
+        begin(hardOffThread);
+    }
+    static void begin(thread_continue_t what) {
+        thread_t th = nullptr;
+        if (kernel_thread_start(what, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+    }
+    static void offThread(void *, wait_result_t) {
+        const int rc = reboot_kernel(0x08 /* RB_HALT */, nullptr);
+        IOLog("opd2515 battery: the shutdown says %d\n", rc);
+        thread_terminate(current_thread());
+    }
+    static void hardOffThread(void *, wait_result_t) {
+        IOSleep(120000);
+        IOLog("opd2515 battery: the shutdown does not end, off\n");
+        (void)sm8845_ufs_sync();
+        opd2515_power_off_now();
+        thread_terminate(current_thread());
+    }
+
+    void lowStayAwake() {
+        IOPMrootDomain *root = getPMRootDomain();
+        if (root && lowAwake == 0) lowAwake = root->createPMAssertion(kIOPMDriverAssertionCPUBit, kIOPMDriverAssertionLevelOn, root, "opd2515 empty battery");
+    }
+
+    void confirmLook(const opd2515_lowbatt::Reading &r, int32_t limit, opd2515_lowbatt::Mode mode) {
+        using namespace opd2515_lowbatt;
+        const uint64_t woke = __atomic_load_n(&lowWokeAt, __ATOMIC_ACQUIRE);
+        if (woke == 0u) return;
+        const Verdict v = confirmStep(confirm, r, limit, woke);
+        if (v == kNotYet && plugMs() - woke < kConfirmMs) return;
+        lowWakes++;
+        if (v == kEmpty) powerOff("asleep", r, mode);
+        else {
+            lowRefuted++;
+            IOLog("opd2515 battery: %d mV asleep, but %d (%d) awake after %u readings: goes on\n", asleepMv, r.mv, r.otherMv, confirm.reads);
+        }
+        confirmOver();
+    }
+    // Nothing came of it, or it was a rehearsal: the next sleeps are not ended for the same voltage.
+    void confirmOver() {
+        if (__atomic_load_n(&lowWokeAt, __ATOMIC_ACQUIRE) != 0u && asleepMv != 0) refuted = {asleepMv, plugMs()};
+        confirmDone();
+    }
+    void confirmDone() {
+        if (__atomic_exchange_n(&lowWokeAt, 0u, __ATOMIC_ACQ_REL) == 0u) return;
+        confirm = {};
+        IOPMrootDomain *root = getPMRootDomain();
+        if (offBegun == 0u && root && lowAwake != 0) {
+            root->releasePMAssertion(lowAwake);
+            lowAwake = 0;
+        }
+    }
+
     // What the battery needs, whoever is awake: Opd2515ChargeGuard.h.
     __attribute__((noinline))
     void guardCharger() {
@@ -541,6 +680,7 @@ struct Opd2515Battery : BatteryPollFixture {
             oddSets++;
             sm8845_usbcon_printf("\r\n[bat] charged with %d mA against the settings: sent again (#%u)\r\n", l.s.ibatMa, oddSets);
         }
+        lookAtVoltage();
     }
 
     // The charging thread hangs with the charger's input off. Its pumps have stopped by themselves, a second after nobody looked at them any
@@ -683,7 +823,7 @@ struct Opd2515Battery : BatteryPollFixture {
         if (fastPace()) return kFastRefreshMs;
         if (nowMs() < plugWatchUntil) return kKeptRefreshMs;
 #ifndef OPD2515_BATTERY_POLL_HOST_TEST
-        const uint32_t ms = opd2515_battery_get_sleep_poll_ms();
+        const uint32_t ms = lowNear != 0u ? 0u : opd2515_battery_get_sleep_poll_ms();
         return opd2515_usb::effectiveBatteryRefreshMs(ms, !onBattery,
             ms > kRefreshMs && opd2515_buttons_is_screen_off(),
             __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u);
@@ -1073,7 +1213,10 @@ public:
     void processInbox() {
         const bool was = wasUp;
         processPollRequests();
-        if (wasUp != was) opd2515_guard::guardAnew(guard);
+        if (wasUp != was) {
+            opd2515_guard::guardAnew(guard);
+            confirmOver();   // no more voltages: the system may sleep on
+        }
         if (__atomic_exchange_n(&guardReq, 0u, __ATOMIC_ACQ_REL)) guardCharger();   // the input goes off before the pumps are told of
         pumpFastChgReqs();
         if (const uint32_t req = __atomic_exchange_n(&refreshReq, 0u, __ATOMIC_ACQ_REL)) {
@@ -1791,6 +1934,41 @@ public:
         if (__atomic_exchange_n(&fcActive, active, __ATOMIC_ACQ_REL) != active) requestRefresh();   // another pace
     }
 
+    // Before and after a sleep. In between the last core looks at the voltage by itself (asleepLook), unless there is a charger.
+    void lowSleep(bool sleeps) {
+        using namespace opd2515_lowbatt;
+        if (sleeps) {
+            Asleep a = {};
+            const Rule rule = lowRule();
+            if (rule.mode != kModeOff && !feeds() && offBegun == 0u) a.limitMv = asleepLimit(refuted, plugMs(), emptyMv(false, rule.testMv));
+            asleep = a;
+            asleepMv = 0;
+            return;
+        }
+        asleep.limitMv = 0;
+        if (!lookAgain(refuted, asleepMv, isChannelUp(), plugMs())) return;
+        lowStayAwake();   // or it is asleep again before the battery has been read three times
+        __atomic_store_n(&lowWokeAt, plugMs(), __ATOMIC_RELEASE);
+    }
+    // From the last core that is on, interrupts off. True: the sleep has to end.
+    bool asleepLook(int32_t mv, uint32_t ms) {
+        if (!opd2515_lowbatt::asleepStep(asleep, mv, ms)) return false;
+        asleepMv = mv;
+        return true;
+    }
+    __attribute__((noinline))
+    void showLow() const {
+        using namespace opd2515_lowbatt;
+        static const char *const kSteps[] = {"fine", "near", "low", "empty: asleep", "empty: off"};
+        const bool charger = feeds();
+        const Rule rule = lowRule();
+        const Reading r = lowSeen;
+        sm8845_usbcon_printf("\r\n[bat] empty battery: %s, limit %d mV%s, last %d mV (%d read directly), %d mA, %u%%, charger %u: %s, %u readings\r\n",
+                             rule.mode == kModeOn ? "on" : rule.mode == kModeDry ? "rehearsal" : "OFF", emptyMv(charger, rule.testMv), rule.testMv != 0 ? " (trial)" : "",
+                             r.mv, r.otherMv, r.ibatMa, r.pct, charger ? 1u : 0u, kSteps[low.said], low.reads);
+        sm8845_usbcon_printf("[bat] since the start: %u times asleep, %u times off, %u sleeps ended (%u for nothing), going off %u\r\n", lowSleeps, lowOffs, lowWakes, lowRefuted, offBegun);
+    }
+
     void setPumps(uint32_t on) { __atomic_store_n(&pumpsOn, on, __ATOMIC_RELEASE); }
 
     void setTrying() { __atomic_fetch_or(&fcWatch, kOpdWatchTrying, __ATOMIC_ACQ_REL); }
@@ -2043,6 +2221,21 @@ extern "C" uint32_t opd2515_battery_supply(void) { return gBattery ? gBattery->s
 
 extern "C" void opd2515_battery_set_pumps(uint32_t on) {
     if (gBattery) gBattery->setPumps(on != 0u ? 1u : 0u);
+}
+
+extern "C" void opd2515_battery_low_sleep(int sleeps) {
+    if (gBattery) gBattery->lowSleep(sleeps != 0);
+}
+extern "C" int opd2515_battery_asleep_look(uint32_t microvolts, uint32_t ms) { return gBattery && gBattery->asleepLook(static_cast<int32_t>(microvolts / 1000u), ms) ? 1 : 0; }
+// s6 pm lowbatt [[real] mV]: how it is; with a limit, a trial with a battery that is not empty, 3300 ends it. False: no such limit.
+extern "C" int opd2515_battery_low(uint32_t testMv, int real) {
+    if (testMv != 0u) {
+        uint64_t trial = 0u;
+        if (!opd2515_lowbatt::trialAsk(trial, testMv, real != 0, Opd2515Battery::plugMs())) return 0;
+        __atomic_store_n(&gLowTrial, trial, __ATOMIC_RELEASE);
+    }
+    if (gBattery) gBattery->showLow();
+    return 1;
 }
 
 extern "C" void opd2515_battery_hold_input(uint32_t on) {

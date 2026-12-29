@@ -56,6 +56,8 @@ void opd2515_battery_refresh_now(void);
 void opd2515_dpu_idle_tick(uint32_t nowMs, uint32_t inputAgoMs, int off);
 void opd2515_quiet_tick(uint32_t busiestPm, int uiBusy, int off);
 void opd2515_battery_dump(void);
+int  opd2515_battery_low(uint32_t testMv, int real);
+extern volatile uint32_t opd2515_battery_empty;
 void opd2515_battery_probe_susp_ro(void);
 void opd2515_battery_probe_out_susp_ro(void);
 void opd2515_battery_set_charge_limit(int enable, uint32_t limitPct);
@@ -145,6 +147,7 @@ static void psciSystemOff() {
     register uint64_t x3 __asm__("x3") = 0ULL;
     __asm__ volatile("smc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
 }
+extern "C" void opd2515_power_off_now(void) { psciSystemOff(); }   // without the way through the system
 
 static IOMemoryMap *mapDevicePage(uint64_t phys, volatile uint8_t **outVa) {
     IODeviceMemory *dm = IODeviceMemory::withRange(static_cast<IOPhysicalAddress>(phys), 0x1000u);
@@ -2652,6 +2655,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.wall",   kWallMinC, kWallMaxC, nullptr, tuneWall },     // C, the limiter in hardware (stock 95)
     { "cpu.off",    kDieOffMinC, kDieOffMaxC, nullptr, tuneOff },  // C, where the tablet switches itself off (120)
     { "case.more",  1u,    kCaseMoreMaxC, &gTuneCaseC, nullptr },  // C, how much hotter the case may get before it slows the tablet down
+    { "battery.empty", 1u, 1u,     &opd2515_battery_empty, nullptr },   // 0 (default) = nothing, 1 = off in order when the battery is empty (Opd2515LowBattery.h)
     { "cpu.ahead",  1u,    1u,     &gTuneAhead,   nullptr },       // 1 (default) = where the heat goes is judged from averages, 0 = from two single readings
     { "cpu.ramp",   105u,  160u,   &gTuneRamp,    tuneRamp },      // percent of the measured need
     { "cpu.bg",     1u,    3322u,  &gTuneBgMhz,   tuneBg },        // MHz for pure background work, 1 = no limit
@@ -2799,6 +2803,12 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
     if (strcmp(arg, "pm sensors") == 0) {   // what programs get with sensors.macos
         opd2515_sensor_hid_print();
         return 1;
+    }
+    if (strncmp(arg, "pm lowbatt", 10) == 0 && (arg[10] == '\0' || arg[10] == ' ')) {
+        const bool real = strncmp(arg + 10, " real ", 6) == 0;   // the tablet does go off
+        const char *p = arg + (real ? 15 : 10);
+        const uint32_t mv = parseU32(p);
+        return !(real && mv == 0u) && opd2515_battery_low(mv, real ? 1 : 0) != 0 ? 1 : -1;
     }
     if (strncmp(arg, "pm chg_suspend", 14) == 0 && (arg[14] == '\0' || arg[14] == ' ')) {
         const char *p = arg + 14;

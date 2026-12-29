@@ -464,6 +464,15 @@ struct OPDTuneSettingsView: View {
                 return Text(base)
             }
 
+            Section(OPDL10n.s(en: "Empty Battery", zh: "电池放空")) {
+                Toggle(OPDL10n.s(en: "Shut down in order when the battery is empty (experimental)", zh: "电池放空时有序关机（试验）"), isOn: Binding(get: { tune[.batteryEmpty] == 1 }, set: { tune.set(.batteryEmpty, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "Without a charger and below 3.3 V for 20 seconds, the tablet goes to sleep. If the battery is still empty then, programs are told to quit, files are written and the tablet switches off, instead of losing power at some point. Documents you have not saved are not saved for you.",
+                    zh: "没接充电器、电压低于 3.3 V 满 20 秒，平板先睡眠。如果电池还是空的，就让程序退出、写完文件再关机，而不是用到突然断电。没保存的文稿不会替你保存。"
+                ))
+            }
+            .disabled(!tune.serviceInstalled)
+
             Section(OPDL10n.s(en: "Graphics & Memory", zh: "图形与内存")) {
                 choice(OPDL10n.s(en: "GPU max clock", zh: "GPU 最高频率"), .gpuMax, zero: OPDL10n.s(en: "Unlimited (1225 MHz)", zh: "不限制（1225 MHz）"), [1150, 1075, 1025, 975, 925, 891, 826, 795, 732, 646, 500, 403], mhz)
                 choice(OPDL10n.s(en: "GPU active min clock", zh: "GPU 工作时最低频率"), .gpuMin, zero: OPDL10n.s(en: "Auto", zh: "自动"), [403, 500, 646, 826, 975, 1225], mhz)

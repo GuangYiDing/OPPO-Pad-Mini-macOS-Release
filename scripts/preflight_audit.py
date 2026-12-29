@@ -79,6 +79,7 @@ BATTERY_WATCH_HOST_TEST_CPP = ROOT / "tests/battery_watch_host_test.cpp"
 RAILS_HOST_TEST_CPP = ROOT / "tests/rails_host_test.cpp"
 VIDEO_SCALE_HOST_TEST_CPP = ROOT / "tests/video_scale_host_test.cpp"
 CHARGE_GUARD_HOST_TEST_CPP = ROOT / "tests/charge_guard_host_test.cpp"
+LOW_BATTERY_HOST_TEST_CPP = ROOT / "tests/low_battery_host_test.cpp"
 PLUG_TEMP_HOST_TEST_CPP = ROOT / "tests/plug_temp_host_test.cpp"
 PENCHG_HOST_TEST_CPP = ROOT / "tests/penchg_host_test.cpp"
 DISP_IDLE_HOST_TEST_CPP = ROOT / "tests/disp_idle_host_test.cpp"
@@ -929,6 +930,7 @@ def gate_c_host_unit_test(
         ("rails_host_test", RAILS_HOST_TEST_CPP),
         ("video_scale_host_test", VIDEO_SCALE_HOST_TEST_CPP),
         ("charge_guard_host_test", CHARGE_GUARD_HOST_TEST_CPP),
+        ("low_battery_host_test", LOW_BATTERY_HOST_TEST_CPP),
         ("plug_temp_host_test", PLUG_TEMP_HOST_TEST_CPP),
         ("penchg_host_test", PENCHG_HOST_TEST_CPP),
         ("disp_idle_host_test", DISP_IDLE_HOST_TEST_CPP),
