@@ -20,7 +20,7 @@ constexpr uint64_t device = static_cast<uint64_t>(-3);
 constexpr uint32_t capacity = 32768;
 constexpr opd2515_aks::ConfigErrors errors{
     int32_t(0xe00002c2), int32_t(0xe00002c7), int32_t(0xe00002db),
-    int32_t(0xe00002c8), int32_t(0xe00002bd)};
+    int32_t(0xe00002c8), int32_t(0xe00002bd), int32_t(0xe00002c1)};
 constexpr uint8_t guard = 0xa5;
 
 struct Descriptor {
@@ -73,8 +73,8 @@ struct Request {
         return opd2515_aks::getConfiguration(*this, state, errors);
     }
     template <typename Reader>
-    int32_t update(opd2515_aks::ConfigState &state, Reader &reader) {
-        return opd2515_aks::setConfiguration(*this, state, errors, reader);
+    int32_t update(opd2515_aks::ConfigState &state, Reader &reader, bool authorized = true) {
+        return opd2515_aks::setConfiguration(*this, state, errors, reader, authorized);
     }
 };
 
@@ -208,7 +208,8 @@ static std::vector<uint8_t> makeSet(const std::vector<std::vector<uint8_t>> &ent
 }
 
 static int32_t callSet(opd2515_aks::ConfigState &state, const std::vector<uint8_t> &der,
-                       uint64_t handle = device, MockUserReader *customReader = nullptr) {
+                       uint64_t handle = device, MockUserReader *customReader = nullptr,
+                       bool authorized = true) {
     MockUserReader local;
     MockUserReader &reader = customReader ? *customReader : local;
     reader.mappedBytes = der.empty() ? nullptr : der.data();
@@ -217,7 +218,7 @@ static int32_t callSet(opd2515_aks::ConfigState &state, const std::vector<uint8_
     Request req;
     req.scalarInput = scalars;
     req.scalarInputCount = 3;
-    const int32_t rc = req.update(state, reader);
+    const int32_t rc = req.update(state, reader, authorized);
     if (!customReader) {
         assert(reader.allocs == reader.frees);
         assert(reader.allFreedBuffersZeroed);
@@ -248,6 +249,27 @@ static void testDecoder() {
     bad[1] += 9;
     std::memcpy(bad + nZero, expectedZero + 11, 9);
     assert(!validConfigZero(bad, sizeof(bad))); // Duplicate gp
+}
+
+static void testPrivilegeGate() {
+    opd2515_aks::ConfigState state;
+    const auto turnOff = makeSet({makeEntry("gp", 0x02u, {0x7f, 0xff, 0xff, 0xff})});
+
+    // Authorization must short-circuit before validation, allocation, or copyin.
+    MockUserReader nonAdminReader;
+    assert(callSet(state, turnOff, device, &nonAdminReader, false) == errors.notPrivileged);
+    assert(nonAdminReader.allocs == 0 && nonAdminReader.copies == 0 && nonAdminReader.frees == 0);
+    assert(opd2515_aks::loadGracePeriod(state) == 0u);
+
+    Request malformed;
+    MockUserReader malformedReader;
+    malformed.scalarInputCount = 0;
+    assert(malformed.update(state, malformedReader, false) == errors.notPrivileged);
+    assert(malformedReader.allocs == 0 && malformedReader.copies == 0 && malformedReader.frees == 0);
+
+    // The same DER is accepted after the caller is authorized.
+    assert(callSet(state, turnOff) == 0);
+    assert(opd2515_aks::loadGracePeriod(state) == 0x7fffffffu);
 }
 
 static void testOutputs(const opd2515_aks::ConfigState &state, uint64_t handle, uint32_t size,
@@ -617,6 +639,7 @@ int main() {
     d.check(1, 1, nZero);
     checkOutput(d.bytes.data() + 1, original.structureOutputDescriptorSize, expectedZero, nZero, 0u);
     testDecoder();
+    testPrivilegeGate();
     testGetRejections(state);
     testGetFailures(state);
     for (uint64_t handle : std::array<uint64_t, 3>{device, 0xfffffffdULL, 0x12345678fffffffdULL}) {

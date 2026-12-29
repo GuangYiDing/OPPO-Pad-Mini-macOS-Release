@@ -2176,6 +2176,23 @@ compile_cpp(keystore_probe, OUT / 'KeyStoreProbe.o')
 # Drop this backport once the OPD2515 pin includes UniXNU/AppleKeyStoreState#4.
 keyevents_original = ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
 keyevents_text = keyevents_original.read_text()
+user_client_anchor = """class AppleKeyStoreUserClient final : public IOUserClient {
+    OSDeclareDefaultStructors(AppleKeyStoreUserClient)
+public:
+"""
+require(keyevents_text.count(user_client_anchor) == 1,
+        'AppleKeyStoreUserClient layout changed: recheck selector 30 privilege gate')
+user_client_with_admin = """class AppleKeyStoreUserClient final : public IOUserClient {
+    OSDeclareDefaultStructors(AppleKeyStoreUserClient)
+    bool fAdmin = false;
+public:
+    bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override {
+        if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
+        fAdmin = clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+        return true;
+    }
+"""
+keyevents_text = keyevents_text.replace(user_client_anchor, user_client_with_admin)
 state_check = '(int32_t)args->scalarInput[0] < -3'
 state_cases = keyevents_text.partition('case kSelExtendedDeviceState:')[2].partition('case kSelWrapKey:')[0]
 require(state_cases.count(state_check) == 1 and keyevents_text.count(state_check) == 1,
@@ -2203,14 +2220,25 @@ struct Opd2515KeyStoreUserReader {
 config_case = """        case 30: { // aks_set_configuration
             Opd2515KeyStoreUserReader reader;
             rc = opd2515_aks::setConfiguration(*args, gOpd2515KeyStoreConfig, {
-                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError, kIOReturnNoMemory}, reader);
+                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError,
+                kIOReturnNoMemory, kIOReturnNotPrivileged}, reader, fAdmin);
             break;
         }
         case 31: // aks_get_configuration
             rc = opd2515_aks::getConfiguration(*args, gOpd2515KeyStoreConfig, {
-                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError, kIOReturnNoMemory});
+                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError,
+                kIOReturnNoMemory, kIOReturnNotPrivileged});
             break;
 """
+gate_anchor = '        IOReturn rc = kAksUnsupported;\n        if (!args) rc = kAksError;\n        else switch (selector) {'
+require(keyevents_text.count(gate_anchor) == 1,
+        'AppleKeyStoreUserClient externalMethod layout changed: recheck selector 30 gate')
+keyevents_text = keyevents_text.replace(
+    gate_anchor,
+    '        IOReturn rc = kAksUnsupported;\n'
+    '        if (selector == 30 && !fAdmin) rc = kIOReturnNotPrivileged;\n'
+    '        else if (!args) rc = kAksError;\n'
+    '        else switch (selector) {')
 keyevents_src = BOARD_OUT / 'NativeKeyStoreEvents.cpp'
 keyevents_text = keyevents_text.replace(state_check, 'opd2515_aks::isPerUserStateHandle(args->scalarInput[0])')
 keyevents_text = keyevents_text.replace(state_labels, config_case + state_labels)

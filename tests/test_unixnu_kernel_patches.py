@@ -59,6 +59,21 @@ def _is_valid_unified_diff(path: Path) -> bool:
 
 
 class UniXnuKernelPatchTests(unittest.TestCase):
+    def test_keystore_selector_30_admin_gate_contract(self) -> None:
+        """The generated AppleKeyStore user client must gate writes before parsing user input."""
+        script = BUILD_DRIVERS_PY.read_text(encoding="utf-8")
+        self.assertIn("user_client_anchor =", script)
+        self.assertIn("require(keyevents_text.count(user_client_anchor) == 1", script)
+        self.assertIn("bool fAdmin = false;", script)
+        self.assertIn(
+            "fAdmin = clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;",
+            script,
+        )
+        self.assertIn("if (selector == 30 && !fAdmin) rc = kIOReturnNotPrivileged;", script)
+        self.assertIn("else if (!args) rc = kAksError;", script)
+        self.assertIn("}, reader, fAdmin);", script)
+        self.assertIn("kIOReturnNoMemory, kIOReturnNotPrivileged", script)
+
     def test_xnu_series_matches_disk_and_is_ordered(self) -> None:
         self.assertTrue(SERIES_FILE.is_file(), f"Missing {SERIES_FILE}")
         entries = _parse_series(SERIES_FILE)

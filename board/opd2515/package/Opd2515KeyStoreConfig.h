@@ -14,6 +14,7 @@ struct ConfigErrors {
     int32_t noSpace;
     int32_t vmError;
     int32_t noMemory;
+    int32_t notPrivileged;
 };
 
 // In-memory macOS device configuration state (no SEP NVRAM backing; resets to
@@ -246,8 +247,13 @@ static inline int32_t getConfiguration(Arguments &args, const ConfigState &state
 // scrubs the temporary copy before freeing it on every exit path.
 template <typename Arguments, typename Reader>
 static inline int32_t setConfiguration(Arguments &args, ConfigState &state,
-                                       const ConfigErrors &errors, Reader &reader) {
+                                       const ConfigErrors &errors, Reader &reader,
+                                       bool authorized = true) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // Authorization is checked before argument validation and before any user
+    // buffer allocation. The generated AppleKeyStore user client passes its
+    // cached administrator result here as a second defense for this helper.
+    if (!authorized) return errors.notPrivileged;
     if (args.scalarInputCount != 3 || !args.scalarInput || args.scalarOutputCount != 0 ||
         args.structureInputSize != 0 || args.structureInputDescriptor ||
         args.structureOutputSize != 0 || args.structureOutputDescriptor) {
@@ -282,6 +288,7 @@ static inline int32_t setConfiguration(Arguments &args, ConfigState &state,
     (void)args;
     (void)state;
     (void)reader;
+    (void)authorized;
     return errors.unsupported;
 #endif
 }
