@@ -18,6 +18,9 @@ void opd2515_camera_set_af(uint32_t on);
 // Tap-to-focus ROI: packed = (xPct << 8) | yPct in upright [1..99], 0 = reset to center (50,50).
 int      opd2515_camera_tap_focus(uint32_t packed);
 uint32_t opd2515_camera_get_af_roi(void);
+// The setting camera.irq, from the next start of a camera on: 1 (default) = its thread sleeps until the receiver reports a finished
+// picture, 0 = it looks every millisecond.
+void opd2515_camera_set_irq(uint32_t on);
 
 // Bridge for Opd2515CameraService (IOUserClient -> kernel streaming engine)
 int  opd2515_camera_uc_get_caps(uint64_t out[4]);

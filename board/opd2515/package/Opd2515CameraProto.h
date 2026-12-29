@@ -94,12 +94,14 @@ constexpr uint32_t kFrontBinH           = 1224u;
 constexpr uint32_t kFrontFullW          = 3264u;
 constexpr uint32_t kFrontFullH          = 2448u;
 constexpr uint32_t kFrontDefaultVts     = 2500u;
+constexpr uint32_t kFrontLinePs         = 20000000u; // time of one line, measured: 20.0 us
 constexpr uint32_t kFrontBinVts30       = 1666u; // 1666 * 20.0 us/line = 33.32 ms (30.0 fps, >1224+440 blanking)
 constexpr uint32_t kRearBinW            = 2104u;
 constexpr uint32_t kRearBinH            = 1560u;
 constexpr uint32_t kRearFullW           = 4160u;
 constexpr uint32_t kRearFullH           = 3120u;
 constexpr uint32_t kRearDefaultVts      = 3200u;
+constexpr uint32_t kRearLinePs          = 15625000u; // time of one line, measured: 15.625 us
 constexpr uint32_t kRearBinVts30        = 2132u; // 2132 * 15.625 us/line = 33.31 ms (30.0 fps, >1560+570 blanking)
 
 // Ring buffer geometry
@@ -421,27 +423,6 @@ static inline uint32_t pickNextRingSlot(uint32_t curArmed, uint32_t curPublished
         if (cand != curArmed && cand != curPublished) return cand;
     }
     return (curArmed + 1u) % numSlots;
-}
-
-// Sequence-protected ring slot picker (for CSID1080/TFE0 catch-up & 2-address re-arm):
-// Advances *ioQueued past `excludeSlot` (or numSlots for none) and any slot announced within the
-// last `keepRecent` sequences so active userspace readers never experience frame tearing.
-static inline uint32_t pickNextRingSlotProtected(uint32_t *ioQueued,
-                                                 uint32_t numSlots,
-                                                 const uint64_t *slotSeq,
-                                                 uint64_t curSeq,
-                                                 uint32_t excludeSlot,
-                                                 uint32_t keepRecent) {
-    if (!ioQueued || numSlots == 0u) return 0u;
-    uint32_t b = (*ioQueued) % numSlots;
-    for (uint32_t k = 0u; k + 1u < numSlots; ++k) {
-        const bool recent = (slotSeq != nullptr && slotSeq[b] != 0ULL &&
-                             curSeq >= slotSeq[b] && (curSeq - slotSeq[b]) < keepRecent);
-        if (b != excludeSlot && !recent) break;
-        b = (++(*ioQueued)) % numSlots;
-    }
-    ++(*ioQueued);
-    return b;
 }
 
 // Check whether TFE0 WM[23] DMA has written both the first 64 bytes and last 64 bytes of a frame slot

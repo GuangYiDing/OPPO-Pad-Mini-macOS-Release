@@ -2668,6 +2668,7 @@ extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
 extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
 extern "C" void opd2515_camera_set_af(uint32_t on);   // Opd2515Camera.cpp
 extern "C" void opd2515_video_tune_clock(uint32_t mhz);   // Opd2515VideoProbe.cpp
+extern "C" void opd2515_camera_set_irq(uint32_t on);
 static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
 static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
 static void tunePolicy(uint32_t) { applyThermalProfile(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE), false); }
@@ -2719,6 +2720,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
     { "display.wide", 1u,  1u,     nullptr,       opd2515_dp_set_wide },   // an external screen may be wider than 2560, up to 4K at 60 Hz (Opd2515DpWide.h)
     { "camera.af",  1u,    1u,     nullptr,       opd2515_camera_set_af },   // the rear camera focuses by itself (it does without the setting), 0 = no autofocus
+    { "camera.irq", 1u,    1u,     nullptr,       opd2515_camera_set_irq },  // 1 (default) = its thread sleeps until a picture is finished, 0 = it looks every millisecond; from the next start of a camera on
     { "sensors.macos", 1u, 1u,     nullptr,       opd2515_sensor_hid_set },    // 1 = programs can read temperatures, currents and voltages as on a Mac
     { "touch.wake", 1u,    2u,     &opd2515_touch_tap_wake, nullptr },   // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen and ends a sleep
     { "touch.sleep", 1u,   1u,     &opd2515_touch_dark_sleep, nullptr }, // the touch controller sleeps while the screen is dark
