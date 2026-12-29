@@ -566,6 +566,15 @@ struct OPDTuneSettingsView: View {
             }
             .disabled(!tune.serviceInstalled)
 
+            Section(OPDL10n.s(en: "Screen", zh: "屏幕")) {
+                Toggle(OPDL10n.s(en: "Turn on screen when picked up", zh: "拿起时亮屏"), isOn: Binding(get: { tune[.screenPickup] == 1 }, set: { tune.set(.screenPickup, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "Works while the screen is off and the tablet is still awake. With automatic deep sleep on, a tablet on battery falls asleep about 10 seconds after the screen went off. Goes dark again after 8 seconds if nobody uses it, or 30 seconds after the last touch while still locked. After 3 times in a row without use it pauses for 10 minutes. Stays dark under a closed cover if the cover function is on.",
+                    zh: "只在熄屏但没有睡眠时有效；开着自动深睡时，用电池熄屏约 10 秒就会睡着。8 秒没人用就再熄屏；用过但还没解锁，就在最后一次操作 30 秒后熄屏。连续 3 次没人用，就停 10 分钟。保护盖功能打开时，合着盖子不亮。"
+                ))
+            }
+            .disabled(!tune.serviceInstalled)
+
             Section {
                 Button(OPDL10n.s(en: "Reset All to Stock Defaults", zh: "全部恢复原厂默认")) { tune.resetAll() }
                     .disabled(!tune.serviceInstalled)

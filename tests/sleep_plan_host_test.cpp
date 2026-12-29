@@ -40,7 +40,11 @@ static int opd2515_gpu_sleep_vote() { return 0; }
 static int opd2515_pmic_alarm(uint32_t) { return 0; }
 static bool othersRest() { return true; }
 static void opd2515_buttons_sleep_begin() {}
-static int opd2515_buttons_sleep_pending() { return 0; }
+constexpr uint32_t kAskedFor = 1u, kLitAlready = 2u, kKeyFell = 3u;
+static int keyFell;
+static bool screenOff;
+static bool lightGone(uint32_t wanted) { return wanted == kLitAlready && screenOff; }
+static int opd2515_buttons_sleep_pending() { return keyFell; }
 static int opd2515_buttons_sleep_poll() { return button; }
 static void readModes(int) {}
 static int opd2515_plug_or_cover_pending() { return pin; }
@@ -75,6 +79,28 @@ static int32_t psci(uint32_t fn, uint64_t state) {
 #define OPD2515_SLEEP_PLAN_HOST_TEST
 #include "../board/opd2515/package/Opd2515Sleep.cpp"
 #undef OPD2515_SLEEP_PLAN_HOST_TEST
+
+// The last core: whoever asked for the screen gets it, only a light that is gone again is forgotten.
+static void testWhoWantsTheScreen() {
+    armed = cleanupPending = readPending = false;
+    tap = pin = button = keyFell = 0;
+    for (uint32_t asked : {0u, kAskedFor, kLitAlready}) {
+        for (bool dark : {false, true}) {
+            screenOff = dark;
+            gScreenWanted = asked;
+            prepare();
+            EXPECT_EQ(gScreenWanted, asked == kLitAlready && dark ? 0u : asked);
+        }
+    }
+    keyFell = 1;
+    gScreenWanted = 0u;
+    prepare();
+    EXPECT_EQ(gScreenWanted, kKeyFell);
+    keyFell = 0;
+    gScreenWanted = 0u;
+    prepare();
+    armed = true;
+}
 
 static void testCleanupBlocksSuspend() {
     votes = modeChanges = deadlines = suspends = 0;
@@ -447,6 +473,7 @@ void testEverySleepAsksForItsMode() {
 int main() {
     sleep_test::testCallbacks();
     sleep_test::testCoverRevalidation();
+    sleep_test::testWhoWantsTheScreen();
     sleep_test::testCleanupBlocksSuspend();
     sleep_test::testReadBlocksSuspend();
     testEverySleepAsksForItsMode();

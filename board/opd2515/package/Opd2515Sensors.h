@@ -16,6 +16,8 @@ int  opd2515_sensors_handle_s6_cmd(const char *arg);
 void     opd2515_sensors_set_orient_cb(void (*cb)(int32_t orient, uint32_t seq));
 int32_t  opd2515_sensors_get_orient(uint32_t *out_seq);
 void     opd2515_sensors_set_sleep(int sleeping);
+void     opd2515_sensors_set_pickup(uint32_t on);      // screen.pickup: lifting the tablet lights the dark screen
+void     opd2515_sensors_pickup_asleep(int asleep);    // the system goes to sleep, or is back
 uint32_t opd2515_sensors_get_cb_fsr(void);
 void     opd2515_sensors_get_health(uint8_t *out_ipcrtr_up, uint8_t *out_accel_active,
                                     uint8_t *out_sleeping, uint32_t *out_accel_samples,
