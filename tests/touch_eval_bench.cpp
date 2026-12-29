@@ -1001,6 +1001,230 @@ static void printCompareTable(const BenchMetrics &oldM, const BenchMetrics &newM
     printf("%-42s | %9d/100 | %9d/100 | 100/100\n\n", "TOTAL COMPOSITE SCORE", computeScore(oldM), computeScore(newM));
 }
 
+static void addHbpPalm(SimMatrix &sm, bool right) {
+    sm.addBlobPx(right ? 1320.0 : 320.0, 2100.0, 250.0, 32.0, 38.0);
+}
+
+static void seedTransientHbpPalm(NewPipeline &p, bool right, uint32_t t,
+                                 int32_t ox[5], int32_t oy[5], int32_t oid[5]) {
+    SimMatrix sm;
+    sm.clear();
+    addHbpPalm(sm, right);
+    assert(p.step(sm, t, ox, oy, oid) == 0u);
+    assert(p.hbp.stats.palmRejects == 1u);
+
+    sm.clear();
+    assert(p.step(sm, t + 8u, ox, oy, oid) == 0u);
+    // The palm is gone, but its history is still inside palmSatHoldMs. This is the
+    // historical-only evidence that used to permanently classify a new corner tip as a satellite.
+    assert(p.hbp.palms[0].valid);
+}
+
+static void testPalmHistoryCornerRecovery() {
+    const double cornerX[2] = { 32.0, 1646.0 };
+    const double cornerY = 2465.0;
+    const double palmX[2] = { 320.0, 1320.0 };
+    int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+
+    // A palm that was present in the previous scan must not permanently poison an
+    // independently observed, high-SNR compact fingertip in either bottom corner.
+    for (int side = 0; side < 2; ++side) {
+        NewPipeline p;
+        p.init(0u);
+        seedTransientHbpPalm(p, side == 1, 1000u, ox, oy, oid);
+        SimMatrix sm;
+        for (int f = 0; f < 5; ++f) {
+            sm.clear();
+            sm.addBlobPx(cornerX[side], cornerY, 255.0, 9.0, 9.0);
+            const uint32_t n = p.step(sm, 1016u + static_cast<uint32_t>(f * 8), ox, oy, oid);
+            assert(n == 1u);
+            assert(iabs32(ox[0] - static_cast<int32_t>(cornerX[side])) < 120);
+            assert(iabs32(oy[0] - static_cast<int32_t>(cornerY)) < 120);
+        }
+        sm.clear();
+        assert(p.step(sm, 1060u, ox, oy, oid) == 0u);
+        assert(p.obs.downs == 1u && p.obs.normalUps == 1u);
+        assert(p.obs.completedClicks == 1u && p.obs.cancelledTouches == 0u);
+        assert(p.hbp.stats.palmSatRejects == 0u);
+    }
+
+    // The exception is confidence-gated: a weak corner contact remains suppressed by
+    // historical palm evidence and is not an unconditional bottom-corner bypass.
+    {
+        NewPipeline p;
+        p.init(0u);
+        seedTransientHbpPalm(p, false, 1500u, ox, oy, oid);
+        SimMatrix sm;
+        sm.clear();
+        sm.addBlobPx(cornerX[0], cornerY, 170.0, 9.0, 9.0);
+        assert(p.step(sm, 1516u, ox, oy, oid) == 0u);
+        assert(p.hbp.blobCount == 1u);
+        assert(p.hbp.stats.palmSatRejects == 1u);
+        assert(p.hbp.stats.edgeCornerPasses == 0u);
+    }
+
+    // The same historical-only condition must preserve a deliberate diagonal swipe
+    // from both bottom corners, including the first frame's edge-corner exemption.
+    for (int side = 0; side < 2; ++side) {
+        NewPipeline p;
+        p.init(0u);
+        seedTransientHbpPalm(p, side == 1, 2000u, ox, oy, oid);
+        SimMatrix sm;
+        for (int f = 0; f < 5; ++f) {
+            sm.clear();
+            const double x = side ? (1646.0 - f * 35.0) : (32.0 + f * 35.0);
+            const double y = 2465.0 - f * 35.0;
+            sm.addBlobPx(x, y, 255.0, 9.0, 9.0);
+            const uint32_t n = p.step(sm, 2016u + static_cast<uint32_t>(f * 8), ox, oy, oid);
+            assert(n == 1u);
+            assert(iabs32(ox[0] - static_cast<int32_t>(x)) < 120);
+            assert(iabs32(oy[0] - static_cast<int32_t>(y)) < 120);
+        }
+        sm.clear();
+        assert(p.step(sm, 2060u, ox, oy, oid) == 0u);
+        assert(p.obs.downs == 1u && p.obs.normalUps == 1u);
+        assert(p.obs.cancelledTouches == 0u);
+        assert(p.hbp.stats.palmSatRejects == 0u);
+    }
+
+    // Regression: a confirmed palm can briefly dip below the per-blob palm footprint
+    // threshold while its matched track remains kRolePalm. That track is still an active
+    // nearby palm and must keep suppressing a new bottom-corner satellite.
+    {
+        NewPipeline p;
+        p.init(0u);
+        SimMatrix sm;
+        for (int f = 0; f < 2; ++f) {
+            sm.clear();
+            sm.addBlobPx(palmX[0], 2100.0, 250.0, 32.0, 38.0);
+            assert(p.step(sm, 6000u + static_cast<uint32_t>(f * 8), ox, oy, oid) == 0u);
+        }
+        sm.clear();
+        sm.addBlobPx(palmX[0], 2100.0, 250.0, 12.0, 12.0);
+        sm.addBlobPx(cornerX[0], cornerY, 255.0, 9.0, 9.0);
+        assert(p.step(sm, 6016u, ox, oy, oid) == 0u);
+        assert(p.hbp.palms[0].valid && !p.hbp.palms[0].active);
+        int palmSlot = -1;
+        int satSlot = -1;
+        for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
+            if (!p.hbp.slots[s].active) continue;
+            if (p.hbp.slots[s].role == kRolePalm) palmSlot = static_cast<int>(s);
+            if (p.hbp.slots[s].role == kRolePalmSatellite) satSlot = static_cast<int>(s);
+        }
+        assert(palmSlot >= 0 && satSlot >= 0);
+        const int8_t palmBlobIdx = p.hbp.slotToBlob[static_cast<uint32_t>(palmSlot)];
+        assert(palmBlobIdx >= 0 && !p.hbp.blobs[static_cast<uint32_t>(palmBlobIdx)].isPalm);
+        assert(p.hbp.slots[static_cast<uint32_t>(satSlot)].everPalm);
+        assert(p.hbp.stats.palmSatRejects >= 1u);
+        assert(p.lastOut.cancelMask == 0u);
+        assert(p.obs.downs == 0u);
+
+        sm.clear();
+        sm.addBlobPx(palmX[0], 2100.0, 250.0, 12.0, 12.0);
+        assert(p.step(sm, 6024u, ox, oy, oid) == 0u);
+        assert(p.obs.downs == 0u && p.obs.normalUps == 0u && p.obs.completedClicks == 0u);
+        assert(p.obs.cancelledTouches == 0u);
+    }
+
+    // Regression: an exact 12-taxel high-SNR compact bottom-corner tip with only stale
+    // palm history must remain reported on both scans and click normally on lift. The
+    // second scan must not be retroactively cancelled by that history alone.
+    {
+        NewPipeline p;
+        p.init(0u);
+        seedTransientHbpPalm(p, false, 7000u, ox, oy, oid);
+        SimMatrix sm;
+        for (int f = 0; f < 2; ++f) {
+            sm.clear();
+            sm.addBlobPx(cornerX[0], cornerY, 255.0, 19.25, 19.25);
+            assert(p.step(sm, 7016u + static_cast<uint32_t>(f * 8), ox, oy, oid) == 1u);
+            assert(p.hbp.blobCount == 1u);
+            const HbpBlob &bl = p.hbp.blobs[0];
+            assert(bl.areaTaxels == 12u);
+            assert(bl.aspectQ8 < 420);
+            assert(bl.peakVal >= (p.hbp.cfg.thresh * 3) / 2);
+            assert(bl.px < p.hbp.cfg.edgeMarginPx);
+            assert(bl.py > (kPanelMaxY - p.hbp.cfg.edgeCornerBotPx));
+            assert(!bl.isPalm);
+            assert(p.hbp.palms[0].valid && !p.hbp.palms[0].active);
+            assert(p.lastOut.cancelMask == 0u);
+            assert(p.hbp.stats.palmSatRejects == 0u);
+        }
+        assert(p.obs.downs == 1u && p.obs.cancelledTouches == 0u);
+        sm.clear();
+        assert(p.step(sm, 7040u, ox, oy, oid) == 0u);
+        assert(p.obs.normalUps == 1u && p.obs.completedClicks == 1u);
+        assert(p.obs.cancelledTouches == 0u);
+    }
+
+    // A genuine resting palm still suppresses a nearby bottom-corner satellite on
+    // both sides. This prevents a broad corner exemption from weakening palm safety.
+    for (int side = 0; side < 2; ++side) {
+        NewPipeline p;
+        p.init(0u);
+        for (int f = 0; f < 8; ++f) {
+            SimMatrix sm;
+            sm.clear();
+            sm.addBlobPx(palmX[side], 2100.0, 250.0, 32.0, 38.0);
+            sm.addBlobPx(cornerX[side], cornerY, 255.0, 9.0, 9.0);
+            assert(p.step(sm, 3000u + static_cast<uint32_t>(f * 8), ox, oy, oid) == 0u);
+            assert(p.lastOut.cancelMask == 0u);
+        }
+        SimMatrix cornerOnly;
+        cornerOnly.clear();
+        cornerOnly.addBlobPx(cornerX[side], cornerY, 255.0, 9.0, 9.0);
+        assert(p.step(cornerOnly, 3070u, ox, oy, oid) == 1u);
+        assert(p.obs.downs == 1u);
+        assert(p.hbp.stats.palmSatRejects >= 1u);
+        SimMatrix empty;
+        empty.clear();
+        assert(p.step(empty, 3078u, ox, oy, oid) == 0u);
+        assert(p.obs.completedClicks == 1u && p.obs.cancelledTouches == 0u);
+    }
+
+    // Historical palm evidence must not bypass the ordinary mid-edge grip guard.
+    {
+        NewPipeline p;
+        p.init(0u);
+        SimMatrix sm;
+        sm.clear();
+        sm.addBlobPx(320.0, 1260.0, 250.0, 32.0, 38.0);
+        assert(p.step(sm, 4000u, ox, oy, oid) == 0u);
+        sm.clear();
+        assert(p.step(sm, 4008u, ox, oy, oid) == 0u);
+        for (int f = 0; f < 4; ++f) {
+            sm.clear();
+            sm.addBlobPx(28.0, 1260.0, 255.0, 9.0, 9.0);
+            assert(p.step(sm, 4016u + static_cast<uint32_t>(f * 8), ox, oy, oid) == 0u);
+        }
+        assert(p.obs.downs == 0u);
+        assert(p.hbp.stats.palmSatRejects >= 1u);
+    }
+
+    // Retroactive cancellation remains terminal. A compact corner contact that was
+    // already reported before a palm appeared must not resurrect when that palm lifts.
+    for (int side = 0; side < 2; ++side) {
+        NewPipeline p;
+        p.init(0u);
+        SimMatrix sm;
+        sm.clear();
+        sm.addBlobPx(cornerX[side], cornerY, 255.0, 19.0, 19.0);
+        assert(p.step(sm, 5000u, ox, oy, oid) == 1u);
+        sm.clear();
+        sm.addBlobPx(cornerX[side], cornerY, 255.0, 19.0, 19.0);
+        sm.addBlobPx(palmX[side], 2100.0, 250.0, 32.0, 38.0);
+        assert(p.step(sm, 5008u, ox, oy, oid) == 0u);
+        assert(p.lastOut.cancelMask != 0u);
+        assert(p.obs.cancelledTouches == 1u);
+        sm.clear();
+        sm.addBlobPx(cornerX[side], cornerY, 255.0, 19.0, 19.0);
+        assert(p.step(sm, 5016u, ox, oy, oid) == 0u);
+        assert(p.obs.cancelledTouches == 1u && p.obs.normalUps == 0u);
+    }
+
+    printf("PASS: palm-history corner/satellite regressions (bilateral tap+swipe recovery, palm-dip suppression, exact-12 historical tip, edge grip guard, terminal retroactive cancel)\n");
+}
+
 static bool writeJsonReport(const char *path, const BenchMetrics &oldM, const BenchMetrics &newM) {
     FILE *fp = fopen(path, "w");
     if (!fp) return false;
@@ -1145,6 +1369,7 @@ int main(int argc, char **argv) {
     }
 
     BenchMetrics newM = runFullSuite<NewPipeline>(true);
+    testPalmHistoryCornerRecovery();
     if (doCompare || jsonPath) {
         BenchMetrics oldM = runFullSuite<LegacyPipeline>(false);
         if (doCompare) printCompareTable(oldM, newM);
@@ -1157,7 +1382,7 @@ int main(int argc, char **argv) {
     }
 
     assertStrictProductionGates(newM);
-    printf("PASS: touch_eval_bench (16/16 physics & A/B suites: score=%d/100, minSep=%.1fmm, 5F=%d%%, palmClicks=%d, cancels=%d, 4rotGrip=%d%%, corners=%d/4, edgeTap=%d, longGrip=%d, idSwaps=%d, rmse=%.2fpx, liftDrift=%dpx)\n",
+    printf("PASS: touch_eval_bench (16/16 physics & A/B suites + palm-history corner recovery: score=%d/100, minSep=%.1fmm, 5F=%d%%, palmClicks=%d, cancels=%d, 4rotGrip=%d%%, corners=%d/4, edgeTap=%d, longGrip=%d, idSwaps=%d, rmse=%.2fpx, liftDrift=%dpx)\n",
            computeScore(newM), newM.minSeparableMm, newM.multi5fRecallPct,
            newM.palmSpuriousClicks, newM.palmCancelCount, newM.grip4RotPassPct,
            newM.corner4TapClicks, newM.midEdgeQuickTapClicks, newM.midEdgeLongGripClicks,

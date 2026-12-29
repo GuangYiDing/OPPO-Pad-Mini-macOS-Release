@@ -124,7 +124,7 @@ struct HbpBlob {
 
 struct HbpTrackSlot {
     bool            active;
-    bool            everPalm;      // one-way ratchet: never revert Palm -> Finger until full lift
+    bool            everPalm;      // palm/satellite suppression lock, with bounded corner recovery for satellites
     bool            everCancelled; // once cancelled mid-touch, stay silent until full lift
     ContactRole     role;
     int8_t          hidSlot;       // 0..kMaxContacts-1 if currently emitted, else -1
@@ -152,6 +152,7 @@ struct HbpTrackSlot {
 
 struct HbpPalmHistory {
     bool     valid;
+    bool     active;   // palm blob observed in the current frame (cleared each frame before recording)
     int32_t  cx;
     int32_t  cy;
     uint32_t lastMs;
@@ -826,6 +827,7 @@ inline void hbpRecordPalm(HbpEngineState &st, int32_t cx, int32_t cy, uint32_t n
         int32_t dx = st.palms[i].cx - cx;
         int32_t dy = st.palms[i].cy - cy;
         if (dx * dx + dy * dy <= 250 * 250) {
+            st.palms[i].active = true;
             st.palms[i].cx = cx;
             st.palms[i].cy = cy;
             st.palms[i].lastMs = nowMs;
@@ -835,6 +837,7 @@ inline void hbpRecordPalm(HbpEngineState &st, int32_t cx, int32_t cy, uint32_t n
     uint32_t idx = st.palmHistCursor % kHbpPalmHistCap;
     st.palmHistCursor++;
     st.palms[idx].valid = true;
+    st.palms[idx].active = true;
     st.palms[idx].cx = cx;
     st.palms[idx].cy = cy;
     st.palms[idx].lastMs = nowMs;
@@ -848,6 +851,31 @@ inline bool hbpIsNearRecentPalm(const HbpEngineState &st, int32_t px, int32_t py
         if ((nowMs - st.palms[i].lastMs) > st.cfg.palmSatHoldMs) continue;
         int64_t dx = static_cast<int64_t>(px) - st.palms[i].cx;
         int64_t dy = static_cast<int64_t>(py) - st.palms[i].cy;
+        if (dx * dx + dy * dy <= r2) return true;
+    }
+    return false;
+}
+
+inline bool hbpIsNearActivePalm(const HbpEngineState &st, int32_t px, int32_t py) {
+    const int64_t r2 = static_cast<int64_t>(st.cfg.palmSatRadiusPx) *
+                       static_cast<int64_t>(st.cfg.palmSatRadiusPx);
+    for (uint32_t i = 0; i < kHbpPalmHistCap; ++i) {
+        if (!st.palms[i].valid || !st.palms[i].active) continue;
+        int64_t dx = static_cast<int64_t>(px) - st.palms[i].cx;
+        int64_t dy = static_cast<int64_t>(py) - st.palms[i].cy;
+        if (dx * dx + dy * dy <= r2) return true;
+    }
+    // A matched palm track remains kRolePalm through a brief footprint-classification
+    // dip. Treat its current matched blob as active even though it was not recorded in
+    // palms[] this frame, so nearby corner recovery stays suppressed while the palm remains.
+    for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
+        const HbpTrackSlot &sl = st.slots[s];
+        if (!sl.active || sl.role != kRolePalm) continue;
+        const int8_t bIdx = st.slotToBlob[s];
+        if (bIdx < 0) continue;
+        const HbpBlob &bl = st.blobs[static_cast<uint32_t>(bIdx)];
+        int64_t dx = static_cast<int64_t>(px) - bl.px;
+        int64_t dy = static_cast<int64_t>(py) - bl.py;
         if (dx * dx + dy * dy <= r2) return true;
     }
     return false;
@@ -868,10 +896,14 @@ inline void processHbpFrame(
     st.stats.frames++;
     if (!posDelta || rows == 0u || cols == 0u || rows * cols > kHbpMaxTaxels) return;
 
-    // 1. Expire stale palm history entries
+    // 1. Expire stale palm history entries and clear current-frame activity markers
     for (uint32_t i = 0; i < kHbpPalmHistCap; ++i) {
-        if (st.palms[i].valid && (nowMs - st.palms[i].lastMs) > st.cfg.palmSatHoldMs) {
+        if (!st.palms[i].valid) continue;
+        if ((nowMs - st.palms[i].lastMs) > st.cfg.palmSatHoldMs) {
             st.palms[i].valid = false;
+            st.palms[i].active = false;
+        } else {
+            st.palms[i].active = false;
         }
     }
 
@@ -1019,30 +1051,51 @@ inline void processHbpFrame(
             sl.stableFrames++;
         }
 
-        // Per-contact role classification (one-way ratchet for Palm & Cancelled!)
-        if (sl.everPalm || bl.isPalm) {
+        const bool inLeftEdge  = (sl.downLogX < st.cfg.edgeMarginPx);
+        const bool inRightEdge = (sl.downLogX > (logMaxX - st.cfg.edgeMarginPx));
+        const bool inCornerUi  = (sl.downLogY < st.cfg.edgeCornerTopPx) ||
+                                 (sl.downLogY > (logMaxY - st.cfg.edgeCornerBotPx));
+        const bool isCompactTip = (bl.areaTaxels <= 12u) && (bl.aspectQ8 < 420);
+        const bool currentLeftEdge = (lx < st.cfg.edgeMarginPx);
+        const bool currentRightEdge = (lx > (logMaxX - st.cfg.edgeMarginPx));
+        const bool currentBottomCorner = ly > (logMaxY - st.cfg.edgeCornerBotPx);
+        const bool isBottomCornerCompactHighConf =
+            st.cfg.edgeGuardEnable && st.cfg.edgeMarginPx > 0 && st.cfg.edgeCornerBotPx > 0 &&
+            (currentLeftEdge || currentRightEdge) && currentBottomCorner &&
+            isCompactTip && (bl.peakVal >= highSnrThresh);
+        // Historical-only palm evidence may not permanently ratchet an independently observed
+        // compact, high-confidence bottom-corner fingertip into a palm satellite. Genuine active
+        // palm evidence still suppresses it, and non-corner/edge contacts retain prior behavior.
+        const bool historicalCornerFingerPass =
+            isBottomCornerCompactHighConf && !hbpIsNearActivePalm(st, bl.px, bl.py);
+
+        // Per-contact role classification. A real palm and a cancelled contact remain silent
+        // until lift. A satellite may recover only when the nearby palm is no longer active and
+        // the current blob is still a compact, high-confidence bottom-corner fingertip.
+        if (sl.everCancelled) {
+            sl.role = kRoleCancelled;
+        } else if (sl.role == kRolePalmSatellite && sl.everPalm && !bl.isPalm &&
+                   historicalCornerFingerPass) {
+            sl.everPalm = false;
+            sl.role = kRoleFinger;
+        } else if (sl.everPalm || bl.isPalm) {
             if (!sl.everPalm) st.stats.palmRejects++;
             sl.everPalm = true;
-            sl.role = kRolePalm;
-        } else if (sl.everCancelled) {
-            sl.role = kRoleCancelled;
-        } else if (st.cfg.palmRejectEnable && isNew && hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs)) {
-            sl.everPalm = true; // lock satellite until lift
+            if (bl.isPalm || sl.role != kRolePalmSatellite) sl.role = kRolePalm;
+        } else if (st.cfg.palmRejectEnable && isNew &&
+                   hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs) &&
+                   !historicalCornerFingerPass) {
+            sl.everPalm = true; // keep the satellite lock until lift or bounded corner recovery
             sl.role = kRolePalmSatellite;
             st.stats.palmSatRejects++;
         } else if (st.cfg.palmRejectEnable && !isNew && sl.ageFrames <= 3u &&
                    sl.hidSlot >= 0 && hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs) &&
-                   bl.areaTaxels >= 12u) {
+                   bl.areaTaxels >= 12u && !historicalCornerFingerPass) {
             // Fragment landed slightly before main palm blob formed -> retroactive cancel!
             sl.everPalm = true;
             sl.role = kRolePalmSatellite;
             st.stats.palmSatRejects++;
         } else if (st.cfg.edgeGuardEnable && st.cfg.edgeMarginPx > 0) {
-            const bool inLeftEdge  = (sl.downLogX < st.cfg.edgeMarginPx);
-            const bool inRightEdge = (sl.downLogX > (logMaxX - st.cfg.edgeMarginPx));
-            const bool inCornerUi  = (sl.downLogY < st.cfg.edgeCornerTopPx) ||
-                                     (sl.downLogY > (logMaxY - st.cfg.edgeCornerBotPx));
-            const bool isCompactTip = (bl.areaTaxels <= 12u) && (bl.aspectQ8 < 420);
             if (isNew && (inLeftEdge || inRightEdge)) {
                 if (inCornerUi && isCompactTip) {
                     // Exempt compact fingertip taps in the 4 UI corners (Apple logo, menu bar
