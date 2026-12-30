@@ -1190,7 +1190,7 @@ static void govTickOnce() {
                     batOk, bt.batCentiC);
                 if (shellDeci > kTsensInvalidDeciC) {
                     if (!usedNtc) __atomic_store_n(&gSeenAt[kSeenCase], 0ULL, __ATOMIC_SEQ_CST);   // battery + 2 C is a guess, nobody has measured the case
-                    gGov.lastShellDeciC = shellDeci;
+                    __atomic_store_n(&gGov.lastShellDeciC, shellDeci, __ATOMIC_RELEASE);
                     __atomic_store_n(&gGov.lastShellUsedNtc, usedNtc ? 1u : 0u, __ATOMIC_RELEASE);
                     if (usedNtc) seenNow(kSeenCase);
                     const int32_t effShellDeci = shellDeci + caseOffsetDeciC(pol, gTuneCaseC);
@@ -2825,6 +2825,10 @@ extern "C" void opd2515_thermal_seen(Opd2515ThermalSeen *out) {
     out->caseDeciC    = __atomic_load_n(&gGov.lastShellDeciC, __ATOMIC_ACQUIRE);
     out->boardDeciC   = __atomic_load_n(&gGov.lastBoardNtcDeciC, __ATOMIC_ACQUIRE);
     out->displayDeciC = __atomic_load_n(&gGov.lastOledNtcDeciC, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int32_t opd2515_thermal_get_shell_deci_c(void) {
+    return __atomic_load_n(&gGov.lastShellDeciC, __ATOMIC_ACQUIRE);
 }
 
 extern "C" void opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz,
