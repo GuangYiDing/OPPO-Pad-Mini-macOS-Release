@@ -1094,10 +1094,14 @@ enum OPDKeyboardLayoutBuilder {
         let enter = returnKey(contextKind: contextKind, compact: compact, weight: 1.25)
         let functions: [OPDKeySpec]
         if compact {
-            functions = [zero, delete, space, enter]
+            functions = [
+                OPDKeySpec(id: "t9_num", role: .layerSwitch(target: .numbers, label: "123"), style: .function, weight: 1.15),
+                zero, delete, space, enter,
+            ]
         } else {
             functions = [
                 OPDKeySpec(id: "globe", role: .globe, style: .function, weight: 0.82, sfSymbol: "globe"),
+                OPDKeySpec(id: "t9_num", role: .layerSwitch(target: .numbers, label: "123"), style: .function, weight: 1.05),
                 zero,
                 delete,
                 space,

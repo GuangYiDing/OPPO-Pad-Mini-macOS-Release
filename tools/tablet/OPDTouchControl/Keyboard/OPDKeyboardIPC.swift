@@ -139,8 +139,70 @@ enum OPDT9Policy {
     static let schemaID = "t9"
     static let baseSchemaID = "rime_ice"
 
+    static func advertisedCapability(
+        usable: Bool,
+        visible: Bool,
+        externalKeyboardConnected: Bool
+    ) -> Bool {
+        usable && visible && !externalKeyboardConnected
+    }
+
     static func acceptsGeneration(_ generation: UInt64, current: UInt64) -> Bool {
         generation == 0 || generation == current
+    }
+
+    static func acceptsSchemaRequest(schemaID: String, generation: UInt64, current: UInt64) -> Bool {
+        if schemaID == baseSchemaID {
+            return generation == 0 || generation == current
+        }
+        return generation == current
+    }
+
+    static func acceptsFilterRequest(generation: UInt64, current: UInt64) -> Bool {
+        generation == current
+    }
+
+    static func acceptsT9SchemaResponse(schemaID: String, pendingSchemaID: String?, active: Bool = false) -> Bool {
+        guard schemaID == OPDT9Policy.schemaID else { return false }
+        // The first acknowledgement consumes the request. Subsequent snapshots
+        // belong to the same active schema until an exit is requested.
+        if let pendingSchemaID { return pendingSchemaID == OPDT9Policy.schemaID }
+        return active
+    }
+
+    static func acceptsFreshSchemaResponse(
+        schemaID: String,
+        pendingSchemaID: String?,
+        active: Bool = false,
+        responseGeneration: UInt64,
+        pendingGeneration: UInt64?
+    ) -> Bool {
+        acceptsT9SchemaResponse(schemaID: schemaID, pendingSchemaID: pendingSchemaID, active: active) &&
+            (pendingGeneration == nil || responseGeneration > (pendingGeneration ?? 0))
+    }
+
+    static func shouldClearPendingSchema(afterResponse schemaID: String, pendingSchemaID: String?) -> Bool {
+        schemaID == baseSchemaID || (schemaID != OPDT9Policy.schemaID && pendingSchemaID != baseSchemaID)
+    }
+
+    static func acceptsBaseSchemaResponse(
+        responseGeneration: UInt64,
+        pendingGeneration: UInt64?
+    ) -> Bool {
+        pendingGeneration == nil || responseGeneration > (pendingGeneration ?? 0)
+    }
+
+    static func shouldRequestT9Exit(
+        schemaID: String,
+        active: Bool,
+        responseGeneration: UInt64,
+        pendingSchemaID: String?,
+        pendingGeneration: UInt64?
+    ) -> Bool {
+        guard schemaID == OPDT9Policy.schemaID, !active, responseGeneration > 0 else { return false }
+        if pendingSchemaID == nil { return true }
+        return pendingSchemaID == OPDT9Policy.baseSchemaID &&
+            (pendingGeneration == nil || responseGeneration > (pendingGeneration ?? 0))
     }
 
     static func selectableSchema(requested: String, canUseT9: Bool) -> String? {
@@ -180,6 +242,7 @@ public final class OPDDatagramEndpoint: @unchecked Sendable {
     private var boundInode: ino_t = 0
     private var readSource: DispatchSourceRead?
     private let ioQueue: DispatchQueue
+    private let queueKey = DispatchSpecificKey<Bool>()
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -189,15 +252,27 @@ public final class OPDDatagramEndpoint: @unchecked Sendable {
         self.localPath = localPath
         self.peerPath = peerPath
         self.ioQueue = DispatchQueue(label: queueLabel, qos: .userInteractive)
+        self.ioQueue.setSpecific(key: queueKey, value: true)
     }
 
     deinit {
         stop()
     }
 
+    private func onIOQueue<T>(_ body: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: queueKey) == true {
+            return body()
+        }
+        return ioQueue.sync(execute: body)
+    }
+
     @discardableResult
     public func start() -> Bool {
-        stop()
+        onIOQueue { startLocked() }
+    }
+
+    private func startLocked() -> Bool {
+        stopLocked()
         let s = socket(AF_UNIX, SOCK_DGRAM, 0)
         guard s >= 0 else { return false }
 
@@ -245,6 +320,10 @@ public final class OPDDatagramEndpoint: @unchecked Sendable {
     }
 
     public func stop() {
+        onIOQueue { stopLocked() }
+    }
+
+    private func stopLocked() {
         let hadSocket = (readSource != nil || fd >= 0)
         if let src = readSource {
             src.cancel()

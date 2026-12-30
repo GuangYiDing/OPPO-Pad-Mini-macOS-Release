@@ -190,6 +190,7 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidRequestDPadToggle()
     func keyboardViewDidRequestCycleBarEdge()
     func keyboardViewDidRequestExpandKeyboard()
+    func keyboardViewDidRequestLayerSwitch(_ target: OPDKeyboardLayer)
     func keyboardViewDidToggleBarPin()
     func keyboardViewDidSetBarMiniOrb(_ mini: Bool)
     func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect)
@@ -201,6 +202,7 @@ extension OPDKeyboardViewDelegate {
     func keyboardViewDidRequestDPadToggle() {}
     func keyboardViewDidRequestCycleBarEdge() {}
     func keyboardViewDidRequestExpandKeyboard() {}
+    func keyboardViewDidRequestLayerSwitch(_ target: OPDKeyboardLayer) {}
     func keyboardViewDidToggleBarPin() {}
     func keyboardViewDidSetBarMiniOrb(_ mini: Bool) {}
     func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect) {}
@@ -1697,7 +1699,11 @@ final class OPDMultiTouchKeyView: NSView {
 
         case .layerSwitch(let target, _):
             contacts[id] = contact
-            currentLayer = target
+            if isT9Mode {
+                delegate?.keyboardViewDidRequestLayerSwitch(target)
+            } else {
+                currentLayer = target
+            }
 
         case .emoji:
             contacts[id] = contact

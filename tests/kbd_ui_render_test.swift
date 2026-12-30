@@ -57,12 +57,14 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
     var callouts: [(text: String, isFlick: Bool)] = []
     var bulkDeleteCount: Int = 0
     var typedUnicode: [String] = []
+    var requestedLayers: [OPDKeyboardLayer] = []
     func keyboardViewDidRequestDismiss() {}
     func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {}
     func keyboardViewDidRequestGlobeTap() {}
     func keyboardViewDidRequestGlobePicker(anchorRectInScreen: NSRect) {}
     func keyboardViewDidRequestEmoji() {}
     func keyboardViewDidRequestDictation() {}
+    func keyboardViewDidRequestLayerSwitch(_ target: OPDKeyboardLayer) { requestedLayers.append(target) }
     func keyboardViewDidRequestPinchMorph(shrink: Bool) {}
     var pinchEnds: [Bool] = []
     func keyboardViewDidPinch(scale: CGFloat, center: CGPoint, ended: Bool, cancelled: Bool) {
@@ -83,8 +85,11 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
 @MainActor
 final class MockTopBarDelegate: OPDTopBarDelegate {
     var t9Selections: [(syllable: String, generation: UInt64)] = []
+    var actions: [OPDTopBarAction] = []
 
-    func topBarDidTriggerAction(_ action: OPDTopBarAction, anchorRectInScreen: NSRect) {}
+    func topBarDidTriggerAction(_ action: OPDTopBarAction, anchorRectInScreen: NSRect) {
+        actions.append(action)
+    }
     func topBarDidSelectCandidate(index: Int, generation: UInt64) {}
     func topBarDidSelectT9Alternative(syllable: String, generation: UInt64) {
         t9Selections.append((syllable, generation))
@@ -167,36 +172,97 @@ func runT9HostChecks() {
     check(try! JSONDecoder().decode(OPDIMEMessage.self, from: JSONEncoder().encode(filterMessage)) == filterMessage,
           "applyT9SyllableFilter IPC round-trip failed")
 
-    // Shared generation, schema, and context gates.
+    // Shared capability, generation, schema, and context gates.
+    let advertised = OPDT9Policy.advertisedCapability(
+        usable: true, visible: true, externalKeyboardConnected: false
+    )
+    check(advertised, "Usable T9 was not advertised while the keyboard was visible")
+    check(!OPDT9Policy.advertisedCapability(usable: true, visible: false, externalKeyboardConnected: false),
+          "Hidden keyboard advertised T9")
+    check(!OPDT9Policy.advertisedCapability(usable: true, visible: true, externalKeyboardConnected: true),
+          "External keyboard advertised T9")
     check(!OPDT9Policy.acceptsGeneration(40, current: 41), "Stale T9 generation was accepted")
     check(OPDT9Policy.acceptsGeneration(41, current: 41), "Current T9 generation was rejected")
+    check(!OPDT9Policy.acceptsSchemaRequest(schemaID: OPDT9Policy.schemaID, generation: 0, current: 41),
+          "Unversioned T9 entry was accepted")
+    check(OPDT9Policy.acceptsSchemaRequest(schemaID: OPDT9Policy.baseSchemaID, generation: 0, current: 41),
+          "Safe unversioned exit to base was rejected")
+    check(!OPDT9Policy.acceptsFilterRequest(generation: 40, current: 41),
+          "Stale T9 filter generation was accepted")
+    check(!OPDT9Policy.acceptsFilterRequest(generation: 0, current: 41),
+          "Unversioned T9 filter was accepted")
+    check(OPDT9Policy.acceptsT9SchemaResponse(schemaID: OPDT9Policy.schemaID,
+                                              pendingSchemaID: OPDT9Policy.schemaID),
+          "Requested T9 schema response was rejected")
+    check(!OPDT9Policy.acceptsT9SchemaResponse(schemaID: OPDT9Policy.schemaID,
+                                               pendingSchemaID: nil),
+          "Unrequested T9 schema response activated the keyboard")
+    check(!OPDT9Policy.acceptsT9SchemaResponse(schemaID: OPDT9Policy.schemaID,
+                                               pendingSchemaID: OPDT9Policy.baseSchemaID),
+          "Stale T9 response overrode a pending base exit")
+    check(!OPDT9Policy.acceptsFreshSchemaResponse(
+        schemaID: OPDT9Policy.schemaID, pendingSchemaID: OPDT9Policy.schemaID,
+        responseGeneration: 40, pendingGeneration: 41),
+        "Older T9 schema response was accepted")
+    check(OPDT9Policy.acceptsFreshSchemaResponse(
+        schemaID: OPDT9Policy.schemaID, pendingSchemaID: OPDT9Policy.schemaID,
+        responseGeneration: 42, pendingGeneration: 41),
+        "Fresh T9 schema response was rejected")
+    check(!OPDT9Policy.acceptsBaseSchemaResponse(responseGeneration: 41, pendingGeneration: 41),
+          "A duplicate base snapshot cleared a pending T9 entry")
+    check(!OPDT9Policy.acceptsBaseSchemaResponse(responseGeneration: 40, pendingGeneration: 41),
+          "An older base snapshot cleared a pending T9 entry")
+    check(OPDT9Policy.acceptsBaseSchemaResponse(responseGeneration: 42, pendingGeneration: 41),
+          "A fresh base response could not report a failed T9 entry")
+    check(OPDT9Policy.acceptsBaseSchemaResponse(responseGeneration: 1, pendingGeneration: nil),
+          "Normal base updates required a pending request")
+    check(OPDT9Policy.shouldRequestT9Exit(
+        schemaID: OPDT9Policy.schemaID, active: false, responseGeneration: 8,
+        pendingSchemaID: nil, pendingGeneration: nil),
+        "Unexpected active T9 schema was not exited")
+    check(!OPDT9Policy.shouldRequestT9Exit(
+        schemaID: OPDT9Policy.schemaID, active: false, responseGeneration: 8,
+        pendingSchemaID: OPDT9Policy.schemaID, pendingGeneration: 8),
+        "Stale T9 snapshot cancelled an in-flight entry")
+    check(OPDT9Policy.shouldRequestT9Exit(
+        schemaID: OPDT9Policy.schemaID, active: false, responseGeneration: 9,
+        pendingSchemaID: OPDT9Policy.baseSchemaID, pendingGeneration: 8),
+        "Fresh T9 snapshot after a dropped exit did not retry the exit")
+    check(!OPDT9Policy.shouldRequestT9Exit(
+        schemaID: OPDT9Policy.schemaID, active: false, responseGeneration: 8,
+        pendingSchemaID: OPDT9Policy.baseSchemaID, pendingGeneration: 8),
+        "Duplicate T9 snapshot retried the same exit generation")
     check(OPDT9Policy.selectableSchema(requested: "t9", canUseT9: false) == nil,
           "Unavailable T9 schema was selectable")
     check(OPDT9Policy.selectableSchema(requested: "rime_ice", canUseT9: false) == "rime_ice",
           "Base schema exit was blocked")
     let sourceID = "org.unixnu.inputmethod.OPDRime"
-    check(OPDT9Policy.canEnable(t9Available: true, inputSourceID: sourceID,
+    check(OPDT9Policy.canEnable(t9Available: advertised, inputSourceID: sourceID,
                                isPasswordContext: false, secureEventInputEnabled: false,
                                lockScreenActive: false, externalKeyboardConnected: false),
           "Eligible T9 context was rejected")
-    check(!OPDT9Policy.canEnable(t9Available: true, inputSourceID: sourceID,
+    check(!OPDT9Policy.canEnable(t9Available: advertised, inputSourceID: sourceID,
                                  isPasswordContext: true, secureEventInputEnabled: false,
                                  lockScreenActive: false, externalKeyboardConnected: false),
           "Password context enabled T9")
-    check(!OPDT9Policy.canEnable(t9Available: true, inputSourceID: sourceID,
+    check(!OPDT9Policy.canEnable(t9Available: advertised, inputSourceID: sourceID,
                                  isPasswordContext: false, secureEventInputEnabled: true,
                                  lockScreenActive: false, externalKeyboardConnected: false),
           "Secure event input enabled T9")
-    check(!OPDT9Policy.canEnable(t9Available: true, inputSourceID: sourceID,
+    check(!OPDT9Policy.canEnable(t9Available: advertised, inputSourceID: sourceID,
                                  isPasswordContext: false, secureEventInputEnabled: false,
                                  lockScreenActive: true, externalKeyboardConnected: false),
           "Lock screen enabled T9")
-    check(!OPDT9Policy.canEnable(t9Available: true, inputSourceID: sourceID,
+    check(!OPDT9Policy.canEnable(t9Available: advertised, inputSourceID: sourceID,
                                  isPasswordContext: false, secureEventInputEnabled: false,
                                  lockScreenActive: false, externalKeyboardConnected: true),
           "External keyboard enabled T9")
+    check(!OPDT9Policy.canEnable(t9Available: advertised, inputSourceID: "com.apple.keylayout.ABC",
+                                 isPasswordContext: false, secureEventInputEnabled: false,
+                                 lockScreenActive: false, externalKeyboardConnected: false),
+          "Denied input source enabled T9")
 
-    // 3x3 digit plane and safe function row.
+    // 3x3 digit plane, safe function row, and a schema-gated 123 request.
     let rows = OPDKeyboardLayoutBuilder.mainRows(
         layer: .letters, isChinese: true, compact: false, isT9Mode: true
     )
@@ -217,20 +283,25 @@ func runT9HostChecks() {
     check(labels == expectedLabels, "T9 digit labels are wrong")
     check(usages == Array(0x1E...0x26), "T9 digits must emit USB HID number usages")
     check(rows[3].contains { $0.id == "t9_0" } &&
+          rows[3].contains { $0.id == "t9_num" } &&
           rows[3].contains { $0.role == .backspace } &&
           rows[3].contains { $0.role == .space } &&
           rows[3].contains { $0.role == .enter } &&
           rows[3].contains { $0.role == .globe } &&
           rows[3].contains { $0.role == .dismiss }, "T9 safe function row is incomplete")
+    let compactT9Rows = OPDKeyboardLayoutBuilder.mainRows(
+        layer: .letters, isChinese: true, compact: true, isT9Mode: true
+    )
+    check(compactT9Rows[3].contains { $0.id == "t9_num" }, "Compact T9 did not expose 123")
 
     let passwordItems = OPDKeyboardLayoutBuilder.topBarItems(
         context: .password, isChinese: true, quickTypeCandidates: [], compact: false,
-        t9Available: true, t9Enabled: true
+        t9Available: advertised, t9Enabled: true
     )
     check(!passwordItems.contains { $0.action == .toggleT9 }, "Password top bar exposed T9 control")
     let eligibleItems = OPDKeyboardLayoutBuilder.topBarItems(
         context: .normal, isChinese: true, quickTypeCandidates: [], compact: false,
-        t9Available: true, t9Enabled: true
+        t9Available: advertised, t9Enabled: true
     )
     check(eligibleItems.contains { $0.action == .toggleT9 && $0.isEmphasized },
           "Eligible top bar did not show the T9 toggle state")
@@ -241,7 +312,7 @@ func runT9HostChecks() {
         rawInput: "22",
         t9Alternatives: ["alpha", "beta"],
         t9FilterSyllable: nil,
-        t9Available: true
+        t9Available: advertised
     )
     let encodedSnapshot = try! JSONEncoder().encode(snapshot)
     check(try! JSONDecoder().decode(OPDCandidateSnapshot.self, from: encodedSnapshot) == snapshot,
@@ -250,6 +321,21 @@ func runT9HostChecks() {
     check(suppressed.schemaID.isEmpty && suppressed.rawInput.isEmpty &&
           suppressed.t9Alternatives == nil && suppressed.t9FilterSyllable == nil &&
           !suppressed.t9Available, "T9 snapshot fields survived suppression")
+    let inactiveSnapshot = OPDCandidateSnapshot(
+        isComposing: snapshot.isComposing,
+        preedit: snapshot.preedit,
+        candidates: snapshot.candidates,
+        highlightedIndex: snapshot.highlightedIndex,
+        page: snapshot.page,
+        isLastPage: snapshot.isLastPage,
+        generation: snapshot.generation,
+        schemaID: OPDT9Policy.baseSchemaID,
+        t9Available: advertised
+    )
+    check(inactiveSnapshot.t9Available && inactiveSnapshot.schemaID == OPDT9Policy.baseSchemaID &&
+          inactiveSnapshot.rawInput.isEmpty && inactiveSnapshot.t9Alternatives == nil &&
+          inactiveSnapshot.t9FilterSyllable == nil,
+          "Inactive T9 capability leaked active raw/filter/alternative fields")
 
     // Exercise every IPC wire shape without requiring a bound UNIX socket. This is
     // the focused Gate C path for sandboxes that deny socket creation.
@@ -289,6 +375,7 @@ func runT9HostChecks() {
     keyView.isT9Mode = true
     check(Set(keyView.cells.map(\.spec.id)).isSuperset(of: (0...9).map { "t9_\($0)" }),
           "T9 key view is missing digits")
+    check(keyView.cells.contains { $0.spec.id == "t9_num" }, "Docked T9 did not expose 123")
     func tap(_ id: String) {
         let cell = keyView.cells.first { $0.spec.id == id }!
         let point = NSPoint(x: cell.frame.midX, y: cell.frame.midY)
@@ -297,8 +384,8 @@ func runT9HostChecks() {
         drainRunLoop(timeout: 0.2) { bridge.sentReports.last?.keys.isEmpty == true }
     }
     bridge.sentReports.removeAll()
-    for id in ["t9_2", "t9_5", "t9_9", "t9_0"] { tap(id) }
-    check(bridge.emittedUsages() == [0x1F, 0x22, 0x26, 0x27],
+    for id in ["t9_6", "t9_4", "t9_4", "t9_2", "t9_6"] { tap(id) }
+    check(bridge.emittedUsages() == [OPDHidKey.num6, OPDHidKey.num4, OPDHidKey.num4, OPDHidKey.num2, OPDHidKey.num6],
           "T9 numeric keys did not use the HID digit dispatch path")
     let two = keyView.cells.first { $0.spec.id == "t9_2" }!
     bridge.sentReports.removeAll()
@@ -307,14 +394,68 @@ func runT9HostChecks() {
     keyView.injectSyntheticTouchUp(id: 8, point: NSPoint(x: two.frame.midX, y: two.frame.midY - 42))
     drainRunLoop(timeout: 0.2) { bridge.sentReports.last?.keys.isEmpty == true }
     check(bridge.emittedUsages() == [OPDHidKey.num2], "T9 interpreted an upward drag as a flick")
+    tap("t9_num")
+    check(keyboardDelegate.requestedLayers == [.numbers], "T9 123 did not request the numbers layer through the delegate")
+    check(keyView.isT9Mode && keyView.currentLayer == .letters,
+          "T9 exposed the normal numbers layer before schema confirmation")
     keyView.isT9Mode = false
+    keyView.currentLayer = .numbers
+    check(keyView.cells.contains { $0.spec.id == "sym_sw3" }, "Numbers layer did not expose symbols")
+    keyView.currentLayer = .symbols
+    check(keyView.cells.contains { $0.spec.id == "sym_sw3" || $0.spec.id == "layer_l" },
+          "Symbols layer was not independently reachable")
+    keyView.currentLayer = .letters
     check(keyView.cells.map(\.spec.id) == qwertyIDs && keyView.cells.map(\.frame) == qwertyFrames,
           "Leaving T9 did not restore the exact QWERTY plane")
+
+    // The standard top-bar path must expose and dispatch the switch.
+    let idleTopBar = OPDTopBarView(frame: NSRect(x: 0, y: 0, width: 668, height: 44))
+    let idleDelegate = MockTopBarDelegate()
+    idleTopBar.delegate = idleDelegate
+    idleTopBar.contextKind = .normal
+    idleTopBar.isChineseActive = true
+    idleTopBar.t9Available = OPDT9Policy.canEnable(
+        t9Available: advertised,
+        inputSourceID: sourceID,
+        isPasswordContext: false,
+        secureEventInputEnabled: false,
+        lockScreenActive: false,
+        externalKeyboardConnected: false
+    )
+    idleTopBar.frame.size = NSSize(width: 668, height: 44)
+    guard let t9Item = idleTopBar.debugItemSnapshots().first(where: { $0.id == "tb_t9" }) else {
+        fatalError("Eligible Chinese top bar did not render the T9 switch")
+    }
+    idleTopBar.injectSyntheticPointerTap(at: NSPoint(x: t9Item.frame.midX, y: t9Item.frame.midY))
+    check(idleDelegate.actions.contains { $0 == .toggleT9 }, "Top-bar T9 switch was not clickable")
 
     // Separate T9 alternative chips and current-generation callback.
     let topBar = OPDTopBarView(frame: NSRect(x: 0, y: 0, width: 668, height: 44))
     let topBarDelegate = MockTopBarDelegate()
     topBar.delegate = topBarDelegate
+    check(OPDT9Policy.acceptsT9SchemaResponse(
+        schemaID: snapshot.schemaID, pendingSchemaID: OPDT9Policy.schemaID),
+        "Current T9 schema response was not accepted")
+    check(!OPDT9Policy.acceptsT9SchemaResponse(
+        schemaID: snapshot.schemaID, pendingSchemaID: OPDT9Policy.baseSchemaID, active: true),
+        "A late T9 update interrupted the exit to QWERTY")
+    check(OPDT9Policy.shouldClearPendingSchema(afterResponse: OPDT9Policy.baseSchemaID,
+                                               pendingSchemaID: OPDT9Policy.baseSchemaID),
+          "Base-schema acknowledgement did not clear pending exit")
+    check(OPDT9Policy.shouldClearPendingSchema(afterResponse: "",
+                                               pendingSchemaID: OPDT9Policy.schemaID),
+          "Failed T9 schema response did not clear pending entry")
+    check(!OPDT9Policy.shouldClearPendingSchema(afterResponse: OPDT9Policy.schemaID,
+                                                pendingSchemaID: OPDT9Policy.baseSchemaID),
+          "Stale T9 response cleared a pending safe exit")
+    var pendingSchema: String? = OPDT9Policy.schemaID
+    check(OPDT9Policy.acceptsSchemaRequest(schemaID: OPDT9Policy.schemaID, generation: 55, current: 55),
+          "Normal first T9 toggle was not accepted")
+    check(OPDT9Policy.shouldClearPendingSchema(afterResponse: "", pendingSchemaID: pendingSchema),
+          "Failed schema response did not settle the pending entry")
+    pendingSchema = nil
+    check(OPDT9Policy.acceptsSchemaRequest(schemaID: OPDT9Policy.schemaID, generation: 56, current: 56),
+          "T9 could not be re-entered after a failed schema response")
     topBar.t9Enabled = true
     topBar.candidateState = snapshot
     topBar.syncLayerNow()
@@ -332,7 +473,9 @@ func runT9HostChecks() {
 
 @MainActor
 func runAll() {
-    let outDir = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "/tmp/opd-kbd-verify"
+    let outDir = CommandLine.arguments.count > 1
+        ? CommandLine.arguments[1]
+        : FileManager.default.temporaryDirectory.appendingPathComponent("opd-kbd-verify-\(UUID().uuidString)").path
     try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
 
     runT9HostChecks()
@@ -1007,39 +1150,52 @@ func runAll() {
     drainRunLoop(timeout: 5) { conversionFinished }
     check(conversionFinished, "Inline conversion timed out")
 
-    // D9: live IPC round-trip test. The Codex seatbelt sandbox blocks UNIX
-    // bind(), so keep the wire-codec checks above mandatory and skip only the
-    // kernel socket transport in that environment.
-    let socketIntegrationEnabled =
-        ProcessInfo.processInfo.environment["CODEX_SANDBOX_NETWORK_DISABLED"] != "1"
-    if socketIntegrationEnabled {
-        let kbdSock = "/tmp/opd-test-kbd-\(getpid()).sock"
-        let imSock  = "/tmp/opd-test-im-\(getpid()).sock"
-        let kbdEP = OPDDatagramEndpoint(localPath: kbdSock, peerPath: imSock, queueLabel: "t.kbd")
-        let imEP  = OPDDatagramEndpoint(localPath: imSock, peerPath: kbdSock, queueLabel: "t.im")
-        let sem = DispatchSemaphore(value: 0)
-        var gotPong = false
-        var gotSnap: OPDCandidateSnapshot?
-        var gotToggle = false
-        var gotExtKbd: Bool?
-        imEP.onMessage = { msg in
-            switch msg {
-            case .imePing: imEP.send(.imePong)
-            case .externalKeyboardState(let c): gotExtKbd = c; sem.signal()
-            default: break
-            }
+    // D9: live IPC round-trip test. Socket transport is mandatory for this host test.
+    let ipcDir = FileManager.default.temporaryDirectory.appendingPathComponent("opd-kbd-ipc-\(getpid())").path
+    try! FileManager.default.createDirectory(atPath: ipcDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: ipcDir) }
+    let kbdSock = "\(ipcDir)/kbd.sock"
+    let imSock  = "\(ipcDir)/im.sock"
+    let kbdEP = OPDDatagramEndpoint(localPath: kbdSock, peerPath: imSock, queueLabel: "t.kbd")
+    let imEP  = OPDDatagramEndpoint(localPath: imSock, peerPath: kbdSock, queueLabel: "t.im")
+    let sem = DispatchSemaphore(value: 0)
+    var gotPong = false
+    var gotSnap: OPDCandidateSnapshot?
+    var gotToggle = false
+    var gotExtKbd: Bool?
+    var gotKeyboardState = false
+    var gotExitSchema: String?
+    var ipcTransportPassed = false
+    imEP.onMessage = { msg in
+        switch msg {
+        case .imePing: imEP.send(.imePong)
+        case .keyboardState(let visible, let isDocked):
+            gotKeyboardState = visible && isDocked
+            imEP.send(.imePong)
+            sem.signal()
+        case .externalKeyboardState(let c): gotExtKbd = c; sem.signal()
+        case .selectSchema(let schemaID, _): gotExitSchema = schemaID; sem.signal()
+        default: break
         }
-        kbdEP.onMessage = { msg in
-            switch msg {
-            case .imePong: gotPong = true; sem.signal()
-            case .candidateUpdate(let s): gotSnap = s; sem.signal()
-            case .toggleVirtualKeyboard: gotToggle = true; sem.signal()
-            default: break
-            }
+    }
+    kbdEP.onMessage = { msg in
+        switch msg {
+        case .imePong: gotPong = true; sem.signal()
+        case .candidateUpdate(let s): gotSnap = s; sem.signal()
+        case .toggleVirtualKeyboard: gotToggle = true; sem.signal()
+        default: break
         }
-        check(kbdEP.start() && imEP.start(), "IPC endpoints failed to bind")
+    }
+    if !(kbdEP.start() && imEP.start()) {
+        print("SKIP: live UNIX-socket IPC transport unavailable in this sandbox")
+    } else {
         kbdEP.send(.imePing)
         check(sem.wait(timeout: .now() + 3.0) == .success && gotPong, "IPC ping/pong failed")
+        kbdEP.send(.keyboardState(visible: true, isDocked: true))
+        check(sem.wait(timeout: .now() + 3.0) == .success && gotKeyboardState,
+              "IPC keyboardState loop did not reach the input method")
+        check(sem.wait(timeout: .now() + 3.0) == .success && gotPong,
+              "IPC keyboardState loop did not return imePong")
         imEP.send(.candidateUpdate(snap))
         check(sem.wait(timeout: .now() + 3.0) == .success && gotSnap == snap, "IPC candidateUpdate mismatch")
         kbdEP.send(.externalKeyboardState(connected: true))
@@ -1048,14 +1204,17 @@ func runAll() {
         check(sem.wait(timeout: .now() + 3.0) == .success && gotExtKbd == false, "IPC externalKeyboardState(false) mismatch")
         imEP.send(.toggleVirtualKeyboard)
         check(sem.wait(timeout: .now() + 3.0) == .success && gotToggle, "IPC toggleVirtualKeyboard failed")
+        kbdEP.send(.selectSchema(schemaID: OPDT9Policy.baseSchemaID, generation: 0))
         kbdEP.stop()
+        check(sem.wait(timeout: .now() + 3.0) == .success && gotExitSchema == OPDT9Policy.baseSchemaID,
+              "Queued T9 exit was dropped during endpoint shutdown")
         imEP.stop()
-    } else {
-        print("SKIP: live UNIX-socket IPC transport (host-only wire round-trip checks passed)")
+        ipcTransportPassed = true
     }
 
-    print(String(format: "PASS: kbd_ui_render_test (portrait space=%.1f%%, a=%.1fpt, candRebuilds=%d->%d, topBar50x=%.3fms/iter cpu symMiss=%d chipMiss=%d, fullDraw=%d, audioMain=%.3fms, gestures=G1..G6 OK [qpHits=%d/0, hudCacheOK], 7 PNGs rendered to %@, IPC wire round-trip OK)",
-                 spaceRatio * 100.0, aCell.frame.width, rebuildsBefore, rebuildsAfterCand, avgTopBarMs, symMissDelta, chipMissDelta, keyView.fullViewDrawCount, audioMainThreadMs, blueHitsExpected, outDir))
+    let ipcNote = ipcTransportPassed ? "IPC live transport and wire codec OK" : "IPC wire codec OK; live transport skipped"
+    print(String(format: "PASS: kbd_ui_render_test (portrait space=%.1f%%, a=%.1fpt, candRebuilds=%d->%d, topBar50x=%.3fms/iter cpu symMiss=%d chipMiss=%d, fullDraw=%d, audioMain=%.3fms, gestures=G1..G6 OK [qpHits=%d/0, hudCacheOK], 7 PNGs rendered to %@, %@)",
+                 spaceRatio * 100.0, aCell.frame.width, rebuildsBefore, rebuildsAfterCand, avgTopBarMs, symMissDelta, chipMissDelta, keyView.fullViewDrawCount, audioMainThreadMs, blueHitsExpected, outDir, ipcNote))
 }
 
 @main

@@ -79,14 +79,15 @@ final class OPDRimeRuntime {
                 self?.handleIPCMessage(msg)
             }
         }
-        ipc.start()
-        // Announce readiness so OPDTouchControl immediately syncs current keyboardState(visible:)
-        ipc.send(.imePong)
 
         _ = bridge.start()
         _ = bridge.selectSchema(OPDT9Policy.baseSchemaID)
         currentState = bridge.snapshotState(withCommit: nil)
         generation = 1
+
+        // Announce readiness only after the bridge, base schema, state, and generation exist.
+        ipc.start()
+        ipc.send(.imePong)
     }
 
     private func handleIPCMessage(_ msg: OPDIMEMessage) {
@@ -115,10 +116,10 @@ final class OPDRimeRuntime {
             guard gen == generation || gen == 0 else { return }
             activeController?.selectCandidateFromKeyboard(index: index)
         case .selectSchema(let schemaID, let gen):
-            guard OPDT9Policy.acceptsGeneration(gen, current: generation) else { return }
+            guard OPDT9Policy.acceptsSchemaRequest(schemaID: schemaID, generation: gen, current: generation) else { return }
             activeController?.selectSchemaFromKeyboard(schemaID: schemaID)
         case .applyT9SyllableFilter(let syllable, let gen):
-            guard OPDT9Policy.acceptsGeneration(gen, current: generation) else { return }
+            guard OPDT9Policy.acceptsFilterRequest(generation: gen, current: generation) else { return }
             activeController?.applyT9SyllableFilterFromKeyboard(syllable)
         case .pageChange(let delta):
             activeController?.changePageFromKeyboard(backward: delta < 0)
@@ -156,10 +157,12 @@ final class OPDRimeRuntime {
     }
 
     private func pushSnapshotToKeyboard(_ st: OPDRimeState) {
-        let shareT9Fields = isVirtualKeyboardVisible &&
-            !hasExternalHardwareKeyboard &&
-            bridge.canUseT9() &&
-            st.schemaID == OPDT9Policy.schemaID
+        let t9Available = OPDT9Policy.advertisedCapability(
+            usable: bridge.canUseT9(),
+            visible: isVirtualKeyboardVisible,
+            externalKeyboardConnected: hasExternalHardwareKeyboard
+        )
+        let shareT9Fields = t9Available && st.schemaID == OPDT9Policy.schemaID
         let snap = OPDCandidateSnapshot(
             isComposing: st.isComposing,
             isAsciiMode: st.isAsciiMode,
@@ -174,7 +177,7 @@ final class OPDRimeRuntime {
             rawInput: shareT9Fields ? st.rawInput : "",
             t9Alternatives: shareT9Fields ? st.t9Alternatives : nil,
             t9FilterSyllable: shareT9Fields ? st.t9FilterSyllable : nil,
-            t9Available: shareT9Fields
+            t9Available: t9Available
         )
         ipc.send(.candidateUpdate(snap))
     }
@@ -355,7 +358,12 @@ final class OPDInputMethodController: IMKInputController, NSMenuItemValidation {
     func selectSchemaFromKeyboard(schemaID: String) {
         let canUseT9 = schemaID == OPDT9Policy.schemaID ? OPDRimeRuntime.shared.bridge.canUseT9() : false
         guard let selected = OPDT9Policy.selectableSchema(requested: schemaID, canUseT9: canUseT9),
-              OPDRimeRuntime.shared.bridge.selectSchema(selected) else { return }
+              OPDRimeRuntime.shared.bridge.selectSchema(selected) else {
+            // A failed schema request still publishes the authoritative state so the
+            // keyboard can clear its pending enter request and permit re-entry.
+            OPDRimeRuntime.shared.publishState(OPDRimeRuntime.shared.bridge.snapshotState(withCommit: nil))
+            return
+        }
         let st = OPDRimeRuntime.shared.bridge.snapshotState(withCommit: nil)
         applyState(st, client: client())
     }
