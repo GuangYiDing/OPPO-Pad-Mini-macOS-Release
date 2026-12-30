@@ -1152,6 +1152,8 @@ struct AutoRotateDeferral {
     bool     pendingAnimated;
     bool     waitingSettle;
     uint64_t settleStartMs;
+    bool     hasRecentLift;
+    uint64_t lastLiftMs;
 };
 
 static inline void autoRotateDeferralInit(AutoRotateDeferral &st) {
@@ -1166,6 +1168,29 @@ static inline void autoRotateDeferralClear(AutoRotateDeferral &st) {
     st.settleStartMs   = 0ULL;
 }
 
+static inline void autoRotateOnTouchLift(AutoRotateDeferral &st, uint64_t nowMs) {
+    st.hasRecentLift = true;
+    st.lastLiftMs    = nowMs;
+}
+
+static inline void autoRotateClearLiftHistory(AutoRotateDeferral &st) {
+    st.hasRecentLift = false;
+    st.lastLiftMs    = 0ULL;
+}
+
+// Pre-commit guard for asynchronous animated auto-rotations: defer commit if
+// input is currently active OR a touch lifted within the post-lift settle window.
+static inline bool autoRotateShouldDeferCommit(const AutoRotateDeferral &st,
+                                               bool inputActive,
+                                               uint64_t nowMs,
+                                               uint64_t settleMs = kAutoRotateSettleMs) {
+    if (inputActive) {
+        return true;
+    }
+    return st.hasRecentLift && settleMs > 0ULL &&
+           nowMs >= st.lastLiftMs && (nowMs - st.lastLiftMs) < settleMs;
+}
+
 // Re-evaluate a pending deferred auto-rotation on touch/pointer state changes,
 // rotation completion, or settle/poll timer firing.
 static inline AutoRotateDecision autoRotateOnStateUpdate(AutoRotateDeferral &st,
@@ -1175,11 +1200,14 @@ static inline AutoRotateDecision autoRotateOnStateUpdate(AutoRotateDeferral &st,
                                                          uint64_t nowMs,
                                                          uint64_t settleMs = kAutoRotateSettleMs,
                                                          uint64_t pollMs = kAutoRotatePollMs) {
+    if (inputActive) {
+        autoRotateClearLiftHistory(st);
+    }
     if (!st.hasPending) {
         return { kAutoRotateNone, 0u, false, 0ULL };
     }
     const uint32_t cur = normalizeDisplayRotDeg(currentDeg);
-    if (st.pendingDeg == cur) {
+    if (st.pendingDeg == cur && !rotationInFlight) {
         autoRotateDeferralClear(st);
         return { kAutoRotateNone, cur, false, 0ULL };
     }
@@ -1203,7 +1231,10 @@ static inline AutoRotateDecision autoRotateOnStateUpdate(AutoRotateDeferral &st,
         st.settleStartMs = nowMs;
         return { kAutoRotateScheduleCheck, st.pendingDeg, st.pendingAnimated, settleMs };
     }
-    const uint64_t elapsed = (nowMs >= st.settleStartMs) ? (nowMs - st.settleStartMs) : 0ULL;
+    if (nowMs < st.settleStartMs) {
+        st.settleStartMs = nowMs;
+    }
+    const uint64_t elapsed = nowMs - st.settleStartMs;
     if (elapsed >= settleMs) {
         const uint32_t tgt = st.pendingDeg;
         const bool anim = st.pendingAnimated;
@@ -1220,12 +1251,15 @@ static inline AutoRotateDecision autoRotateRequest(AutoRotateDeferral &st,
                                                    bool animated,
                                                    bool inputActive,
                                                    bool rotationInFlight,
-                                                   uint64_t nowMs = 0ULL,
+                                                   uint64_t nowMs,
                                                    uint64_t settleMs = kAutoRotateSettleMs,
                                                    uint64_t pollMs = kAutoRotatePollMs) {
+    if (inputActive) {
+        autoRotateClearLiftHistory(st);
+    }
     const uint32_t tgt = normalizeDisplayRotDeg(targetDeg);
     const uint32_t cur = normalizeDisplayRotDeg(currentDeg);
-    if (tgt == cur) {
+    if (tgt == cur && !rotationInFlight) {
         autoRotateDeferralClear(st);
         return { kAutoRotateNone, cur, false, 0ULL };
     }
@@ -1237,6 +1271,20 @@ static inline AutoRotateDecision autoRotateRequest(AutoRotateDeferral &st,
             st.pendingDeg      = tgt;
             st.pendingAnimated = animated;
             return autoRotateOnStateUpdate(st, currentDeg, false, false, nowMs, settleMs, pollMs);
+        }
+        // Also honor the post-lift settle window when an IMU dwell completes
+        // within `settleMs` after the last touch lift so WindowServer/Dock finish
+        // draining touchesEnded/mouseUp before SLSSetDisplayRotation runs.
+        if (st.hasRecentLift) {
+            if (settleMs > 0ULL && nowMs >= st.lastLiftMs && (nowMs - st.lastLiftMs) < settleMs) {
+                st.hasPending      = true;
+                st.pendingDeg      = tgt;
+                st.pendingAnimated = animated;
+                st.waitingSettle   = true;
+                st.settleStartMs   = st.lastLiftMs;
+                return { kAutoRotateScheduleCheck, tgt, animated, settleMs - (nowMs - st.lastLiftMs) };
+            }
+            autoRotateClearLiftHistory(st);
         }
         autoRotateDeferralClear(st);
         return { kAutoRotateCommitNow, tgt, animated, 0ULL };
