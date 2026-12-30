@@ -155,6 +155,39 @@ static void films() {
         t.run(30000u); assert(lost > 10u || rate != 30000u || t.lowMs != 0u);
         t.run(570000u); assert(t.switches <= (rate == 30000u ? 10u : 30u));
     }
+    // Films that broke off make the panel wait longer, but not for the next one: nobody touches the tablet between two of a list.
+    for (const uint32_t rate : {30000u, 60000u}) {
+        Tablet t; t.film = rate; t.films = kFilms60;
+        for (uint32_t n = 0u; n < 4u; ++n) { assert(t.until(60u, 60000u) < 60000u); t.other = 120000u; t.run(20000u); t.other = 0u; }
+        if (rate == 30000u) assert(t.until(60u, 60000u) > 15000u);    // the same film: by now it has to be steady for long
+        t.film = 0u; t.other = 120000u; t.run(12000u); t.other = 0u; assert(t.panel == 120u);
+        t.film = rate; assert(t.until(60u, 60000u) < 9000u);          // another
+    }
+    // A film that has to load again and again, with something turning meanwhile, is the same film: the panel is not switched to and fro.
+    for (const uint32_t rate : {30000u, 60000u}) for (const uint32_t gap : {2000u, 3000u, 5000u, 8000u}) {
+        Tablet t; t.film = rate; t.films = kFilms60;
+        for (uint32_t past = 0u; past < 600000u; past += 10000u + gap) { t.film = rate; t.other = 0u; t.run(10000u); t.film = 0u; t.other = 60000u; t.run(gap); }
+        assert(rate != 30000u || t.switches <= 10u);
+    }
+    {   // The decoder's batches as the tablet showed them (int68, 2026-12-30: pictures decoded in each second of a film of 60 that lost none).
+        static const uint32_t made[] = {60, 61, 59, 57, 60, 58, 69, 60, 57, 58, 57, 60, 64, 65, 59, 58, 59, 58, 63, 65, 60, 57, 59, 58, 67, 62, 59, 57, 57, 63, 65, 55, 58, 62,
+                                        67, 58, 56, 59, 64, 61, 61, 60, 56, 59, 69, 61, 57, 56, 59, 70, 58, 57, 57};
+        constexpr uint32_t kMade = sizeof made / sizeof made[0];
+        for (uint32_t from = 0u; from < kMade; ++from) {              // whichever second the film is looked at first
+            Film g; filmReset(g, 0u, 0u, 0u);
+            uint32_t all = 0u, seen = 0u;
+            for (uint32_t n = 0u; n < kMade; ++n) { all += made[(from + n) % kMade]; if (filmStep(g, (n + 1u) * 1000u, (n + 1u) * 60u, all, 15u, kFilms60)) ++seen; }
+            assert(g.need == kFilmWindows && seen >= 38u);
+        }
+        Film f; filmReset(f, 0u, 0u, 0u);
+        uint32_t decoded = 0u, ms = 0u, flips = 0u, low = 0u, broke = 0u;
+        for (const uint32_t n : made) { decoded += n; ms += 1000u; flips += 60u; if (filmStep(f, ms, flips, decoded, 15u, kFilms60)) ++low; if (f.missed || f.rate == 0u) ++broke; }
+        assert(broke == 0u && low >= 40u);
+        // A film of 50 with something small beside it is 60 as well, but not a film of 60.
+        filmReset(f, 0u, 0u, 0u); decoded = ms = flips = low = 0u;
+        for (uint32_t n = 0u; n < 60u; ++n) { decoded += 50u; ms += 1000u; flips += 60u; if (filmStep(f, ms, flips, decoded, 15u, kFilms60)) ++low; }
+        assert(low == 0u);
+    }
     {   // The screen goes off and on; the switch is turned off while a film runs.
         Tablet t; t.film = 30000u;
         t.run(10000u); assert(t.panel == 60u); t.off = true; t.run(12u); assert(t.panel == 120u);

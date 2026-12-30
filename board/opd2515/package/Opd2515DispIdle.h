@@ -23,7 +23,9 @@ constexpr uint32_t kFilms30        = 1u, kFilms60 = 2u;   // step()'s films; 0 =
 constexpr uint32_t kFilmWindowMs   = 1000u;
 constexpr uint32_t kFilmWindows    = 6u;     // so many in a row are a film; twice as many after each film that ended by itself ...
 constexpr uint32_t kFilmWindowsMost = 48u;   // ... up to this: pictures that come at nearly the right rate would switch the panel to and fro
+constexpr uint32_t kFilmOver       = 10u;    // so many without a picture of the decoder: the next film is a new one, not the same that had to load for a moment
 constexpr uint32_t kFilmApart      = 8u;     // so many pictures the decoder and the panel may be apart; one a second (a clock) is forgiven
+constexpr uint32_t kFilmApart60    = 12u;    // of a film of 60: the decoder hands its pictures over in batches, 9 apart were seen on the tablet
 constexpr uint32_t kFilmOverFlips  = 6u;     // this many flips in kWindowMs are more than a film of 30 ...
 constexpr uint32_t kFilmOverWindow = 34u;    // ... and so are this many before a window is over
 constexpr uint32_t kFilmLook       = 5u;     // a film of 60: after so many windows a look at the full rate, then after twice as many ...
@@ -79,6 +81,7 @@ struct Film {
     uint32_t less, more;   // how far the decoder has fallen behind the panel, and got ahead of it
     uint32_t rate, seen;   // of the last window, 0 = no film, and how many in a row had it
     uint32_t need;         // so many in a row are a film
+    uint32_t idle;         // so many in a row had no picture of the decoder
     uint32_t look;         // the next look comes after so many more, 0 = no steady film of 60 yet
     bool     missed;
 };
@@ -115,7 +118,7 @@ inline void filmEnd(Film &f) {
 // How far a is ahead of b by now. One picture a window is forgiven, and nothing is kept beyond what one good window makes up for.
 inline uint32_t filmApart(uint32_t before, uint32_t a, uint32_t b) {
     const uint32_t sum = before + a, off = b + 1u;
-    return sum <= off ? 0u : sum - off < kFilmApart + 1u ? sum - off : kFilmApart + 1u;
+    return sum <= off ? 0u : sum - off < kFilmApart60 + 1u ? sum - off : kFilmApart60 + 1u;
 }
 
 // True: for the last f.need windows a film was all that moved. The panel has to be given what the video decoder makes, not more and not less: 24 pictures
@@ -128,10 +131,17 @@ inline bool filmStep(Film &f, uint32_t nowMs, uint32_t flips, uint32_t decoded, 
         f.made = decoded - f.startDecoded;
         f.less = filmApart(f.less, f.shown, f.made);
         f.more = filmApart(f.more, f.made, f.shown);
-        const uint32_t rate = f.less <= kFilmApart && f.more <= kFilmApart ? filmRate(shown, ms, films) : 0u;
+        const uint32_t looks = filmRate(shown, ms, films), apart = looks == 60u ? kFilmApart60 : kFilmApart;
+        const uint32_t rate = f.less <= apart && f.more <= apart ? looks : 0u;
+        if (looks != 60u) {   // nothing is kept beyond what one good window makes up for
+            if (f.less > kFilmApart + 1u) f.less = kFilmApart + 1u;
+            if (f.more > kFilmApart + 1u) f.more = kFilmApart + 1u;
+        }
         if (rate != 0u && rate == f.rate) { ++f.seen; f.missed = false; }
         else if (f.seen >= f.need && !f.missed) f.missed = true;   // one bad window (a late picture) is forgiven
         else { filmEnd(f); f.rate = rate; f.seen = rate != 0u ? 1u : 0u; f.missed = false; }
+        f.idle = f.made != 0u ? 0u : f.idle + 1u;
+        if (f.idle >= kFilmOver) f.need = kFilmWindows;
         f.startMs = nowMs;
         f.startFlips = flips;
         f.startDecoded = decoded;
