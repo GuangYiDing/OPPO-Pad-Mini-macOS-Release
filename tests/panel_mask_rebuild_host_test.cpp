@@ -188,7 +188,10 @@ static void restoreBank() {}
 static void pipesToPanel(bool);
 #include "panel_mask_rebuild.inc"
 static void pipesToPanel(bool) {
-    if (gRcOwned) restorePanelMask();
+    if (gRcOwned) {
+        restorePanelMask();
+        mmioWr32(gDir.mdss, kCtlFlush, kCtlDspp);
+    }
     handedBack = true;
 }
 
@@ -229,6 +232,7 @@ void boot(unsigned bootMask = 1u, uint32_t kelvin = 0u) {
     gAlsRampBusy = 0u;
     gFlips = 0u;
     gMdss = {};
+    gPccStaged = false;
     gColourGate = {};
     gColourReady = true;
     gBootMask = bootMask;
@@ -345,12 +349,14 @@ void test_serial_colour_during_mask_flush() {
 
 // Pause the first PCC store until undo either waits for us or hands the panel back.
 // The latter must never allow further stores, a successful write or a stale readback.
-void test_undo_during_colour() {
-    boot();
+void test_undo_during_colour(uint32_t previous, int32_t k) {
+    boot(1u, previous);
     wake();
     draining = handedBack = false;
     static std::atomic<bool> started{false};
     static unsigned late = 0;
+    started = false;
+    late = 0;
     std::thread stop([] {
         while (!started) std::this_thread::yield();
         opd2515_dpu_direct_undo();
@@ -361,14 +367,25 @@ void test_undo_during_colour() {
         started = true;
         while (!draining && !handedBack) std::this_thread::yield();
     };
-    int32_t k = 5100;
     sysctl_req req{&k, sizeof(k), -1};
     const int rc = sysctlColour(nullptr, nullptr, 0, &req);
     stop.join();
     onWrite = nullptr;
     CHECK(handedBack && !gDir.live);
-    CHECK(late == 0 && rc == EBUSY && opd2515_dpu_get_colour() == 0u);
+    CHECK(late == 0 && rc == EBUSY && opd2515_dpu_get_colour() == previous);
+    gModel.frame();
+    for (uint32_t unit : kPccUnit) CHECK(gModel.active[unit] == (previous ? 1u : 0u));
     CHECK(!opd2515_dpu_set_colour(4500) && irqEnabled);
+}
+
+void test_off_then_undo_before_frame() {
+    boot(1u, 5100u);
+    wake();
+    CHECK(colourShown() && opd2515_dpu_set_colour(0));
+    CHECK(colourShown() && !opd2515_dpu_get_colour());
+    opd2515_dpu_direct_undo();
+    gModel.frame();
+    CHECK(!gModel.active[kPccUnit[0]] && !gModel.active[kPccUnit[1]] && unitsOff());
 }
 
 void test_colour_reset_drain() {
@@ -510,7 +527,9 @@ int main() {
     test_rebuilt_at_once_then_serial_colour();
     test_serial_colour_during_mask_flush();
     test_colour_control();
-    test_undo_during_colour();
+    test_undo_during_colour(0, 5100);
+    test_undo_during_colour(5100, 0);
+    test_off_then_undo_before_frame();
     test_colour_reset_drain();
     test_colour_change_keeps_mask();
     test_direct_scanout_ends_during_write();

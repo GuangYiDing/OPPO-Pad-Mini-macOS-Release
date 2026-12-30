@@ -188,7 +188,7 @@ class DisplayFlipTests(unittest.TestCase):
         source = PANEL
         for name, text in {
             "FLIP\n": cut(driver, "    return kSlotBase + slot * kSlotBytes;\n}\n", "bool opd2515_dpu_flushed(void)", after=True),
-            "COLOUR_STATE\n": cut(driver, "static volatile uint32_t gColourKelvin", "// The new values are taken over"),
+            "COLOUR_STATE\n": cut(driver, "static volatile uint32_t gColourKelvin", "static uint32_t stageColour("),
             "SAVE\n": cut(driver, "int opd2515_dpu_power_save(void) {", "// The translation setup of the display's own bank."),
             "POWER_BACK\n": cut(driver, "static int powerBackLocked(uint32_t *bankWords) {", "int opd2515_dpu_power_back(void) {"),
         }.items():

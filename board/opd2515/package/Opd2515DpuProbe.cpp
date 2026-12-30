@@ -291,10 +291,12 @@ static bool gRcOwned = false;
 constexpr uint32_t kCtl0DsppFlushOff = 0x2013cu;
 constexpr uint32_t kDsppFlushPcc     = 1u << 4;
 constexpr uint32_t kDsppFlushRc      = 1u << 10;
-static bool colourOn(void);   // further down
+// After the first PCC commit keep naming it, even when the pending
+// frame switches it off. DSPP_FLUSH is write-only and replaces both bits.
+static bool gPccStaged = false;
 
 void stagePanelMaskFlush() {
-    const uint32_t bits = kDsppFlushRc | (colourOn() ? kDsppFlushPcc : 0u);
+    const uint32_t bits = kDsppFlushRc | (__atomic_load_n(&gPccStaged, __ATOMIC_ACQUIRE) ? kDsppFlushPcc : 0u);
     for (uint32_t d = 0u; d < 2u; ++d) mmioWr32(gDir.mdss, kCtl0DsppFlushOff + 4u * d, bits);
 }
 
@@ -476,13 +478,7 @@ static volatile uint32_t gColourKelvin = 0u;       // 0 = off, the blocks stay b
 static uint32_t colourKelvin() { return __atomic_load_n(&gColourKelvin, __ATOMIC_ACQUIRE); }
 static bool colourOn(void) { return colourKelvin() != 0u; }
 
-// The new values are taken over with the next frame. After a deep sleep powerBackLocked() writes them again.
-static bool colourWriteActive(uint32_t kelvin) {
-    const opd2515_dispgate::Use writer(gColourGate);
-    if (!writer.ok || !__atomic_load_n(&gColourReady, __ATOMIC_ACQUIRE) ||
-        !__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) return false;
-    const MdssUse use;
-    if (!gDir.mdss || !use.ok) return false;
+static uint32_t stageColour(uint32_t kelvin) {
     const opd2515_colour::Gains g = opd2515_colour::fromKelvin(kelvin);
     const uint32_t on = opd2515_colour::neutral(g) ? 0u : 1u;
     for (uint32_t d = 0u; d < 2u; ++d) {
@@ -491,10 +487,25 @@ static bool colourWriteActive(uint32_t kelvin) {
             mmioWr32(gDir.mdss, pcc + o, o == kPccRed ? g.r : o == kPccGreen ? g.g : o == kPccBlue ? g.b : 0u);
         mmioWr32(gDir.mdss, pcc, on);
     }
-    // Do not publish a new colour or request a PCC flush if undo intervened.
-    if (opd2515_dispgate::isClosed(gColourGate)) return false;
-    // Publish before the flush so a concurrent mask flush names PCC as well.
-    __atomic_store_n(&gColourKelvin, on ? kelvin : 0u, __ATOMIC_RELEASE);
+    return on ? kelvin : 0u;
+}
+
+// The new values are taken over with the next frame. After a deep sleep powerBackLocked() writes them again.
+static bool colourWriteActive(uint32_t kelvin) {
+    const opd2515_dispgate::Use writer(gColourGate);
+    if (!writer.ok || !__atomic_load_n(&gColourReady, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) return false;
+    const MdssUse use;
+    if (!gDir.mdss || !use.ok) return false;
+    const uint32_t applied = stageColour(kelvin);
+    if (opd2515_dispgate::isClosed(gColourGate)) {
+        // The handoff can latch shadow registers, including a still-pending
+        // previous commit. Never leave a cancelled value in either half.
+        stageColour(colourKelvin());
+        return false;
+    }
+    __atomic_store_n(&gPccStaged, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&gColourKelvin, applied, __ATOMIC_RELEASE);
     for (uint32_t d = 0u; d < 2u; ++d) mmioWr32(gDir.mdss, kCtl0DsppFlushOff + 4u * d, kDsppFlushPcc | (gRcOwned ? kDsppFlushRc : 0u));
     __asm__ volatile("dsb sy" ::: "memory");
     mmioWr32(gDir.mdss, kCtl0FlushOff, kFlushDspp);
