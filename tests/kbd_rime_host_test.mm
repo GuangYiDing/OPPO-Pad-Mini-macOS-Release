@@ -295,6 +295,38 @@ int main(int argc, const char **argv) {
             check(![stAfterCommit.rawInput isEqualToString:@"64426"],
                   "Backspace after full commit replayed stale T9 digits");
 
+            // Direct partial selection must not expose syllable alternatives for
+            // the already-consumed numeric prefix.
+            stT9 = typeT9("64426");
+            check(stT9.t9FilterSyllable == nil, "Unfiltered T9 input unexpectedly has a filter");
+            NSUInteger unfilteredPartialIndex = NSNotFound;
+            for (NSUInteger i = 0; i < stT9.candidates.count; i++) {
+                if (stT9.candidates[i].length == 1) {
+                    unfilteredPartialIndex = i;
+                    break;
+                }
+            }
+            check(unfilteredPartialIndex != NSNotFound,
+                  "No unfiltered single-character partial-commit candidate found");
+            OPDRimeState *stUnfilteredPartial = nil;
+            check([bridge selectCandidateOnCurrentPage:unfilteredPartialIndex state:&stUnfilteredPartial],
+                  "Unfiltered T9 partial candidate commit failed");
+            check(stUnfilteredPartial.isComposing, "Unfiltered T9 partial candidate ended composition");
+            check(stUnfilteredPartial.commitText == nil,
+                  "Unfiltered T9 partial candidate unexpectedly committed text");
+            check([stUnfilteredPartial.rawInput isEqualToString:@"64426"],
+                  "Unfiltered T9 partial commit changed raw input unexpectedly");
+            check(stUnfilteredPartial.t9FilterSyllable == nil,
+                  "Unfiltered T9 partial commit created a filter");
+            check(stUnfilteredPartial.t9Alternatives == nil,
+                  "Unfiltered T9 partial commit exposed stale syllable alternatives");
+            OPDRimeState *stUnfilteredFilterAttempt = nil;
+            check(![bridge applyT9SyllableFilter:@"ni" state:&stUnfilteredFilterAttempt],
+                  "Unfiltered T9 partial commit accepted a stale syllable filter");
+            check([stUnfilteredFilterAttempt.rawInput isEqualToString:@"64426"] &&
+                  [stUnfilteredFilterAttempt.preedit isEqualToString:stUnfilteredPartial.preedit],
+                  "Rejected stale syllable filter changed the partial composition");
+
             // Partial candidate commit: Rime keeps raw input but commits a leading
             // character into preedit. Filter undo must not replay old digits.
             stT9 = typeT9("64426");

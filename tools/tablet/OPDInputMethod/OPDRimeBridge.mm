@@ -249,6 +249,13 @@ static std::string OPDT9CodeForSyllable(const std::string &syllable) {
     if (![[self currentSchemaID] isEqualToString:kOPDT9SchemaID]) return nil;
     std::string rawString(raw.UTF8String ?: "");
     if (!rawString.empty() && OPDIsAllASCIIDigits(rawString)) {
+        // Rime can keep numeric raw input after a partial candidate selection
+        // while preedit already contains the committed text. Do not offer
+        // prefix filters against that stale numeric input.
+        NSString *normalizedPreedit =
+            [[preedit componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+                componentsJoinedByString:@""];
+        if (normalizedPreedit.length == 0 || ![normalizedPreedit isEqualToString:raw]) return nil;
         for (size_t length = rawString.size(); length > 0; --length) {
             std::string prefix = rawString.substr(0, length);
             NSMutableArray<NSString *> *matches = [NSMutableArray array];
