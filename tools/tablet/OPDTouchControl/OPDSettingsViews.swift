@@ -966,8 +966,8 @@ struct OPDDisplaySensorsSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    // Advantage / detail description for hovered or active preset
-                    Text(OPDL10n.s(en: previewPreset.summaryEn, zh: previewPreset.summaryZh))
+                    // Advantage / detail description for hovered or active preset (orientation-aware)
+                    Text(previewPreset.summaryText(landscape: isLandscape, zh: OPDL10n.isChinese))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

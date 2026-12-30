@@ -34,8 +34,6 @@ public struct OPDDisplayScalePreset: Equatable, Identifiable, Sendable {
     public let portraitHeight: Int
     public let titleEn: String
     public let titleZh: String
-    public let summaryEn: String
-    public let summaryZh: String
     /// Relative visual scale of the miniature desktop window preview (Larger Text -> More Space).
     public let previewScale: Double
     /// Whether this preset is included in the compact onboarding picker.
@@ -48,6 +46,68 @@ public struct OPDDisplayScalePreset: Equatable, Identifiable, Sendable {
     public func looksLikeText(landscape: Bool) -> String {
         let (w, h) = logicalSize(landscape: landscape)
         return "\(w) × \(h)"
+    }
+
+    /// Logical height delta (in pt) relative to the default 2.5× preset in the given orientation.
+    public func heightDeltaFromDefault(landscape: Bool) -> Int {
+        let baseHeight = OPDDisplayScaleCore.defaultPreset.logicalSize(landscape: landscape).height
+        return logicalSize(landscape: landscape).height - baseHeight
+    }
+
+    /// Orientation-aware advantage summary matching the transposed logical dimensions.
+    public func summaryText(landscape: Bool, zh: Bool) -> String {
+        let dh = heightDeltaFromDefault(landscape: landscape)
+        switch id {
+        case "2.625":
+            return zh
+                ? "最接近 MacBook 物理字号（~131 pt/in），阅读和触控最轻松。"
+                : "Closest to MacBook physical font size (~131 pt/in); easiest touch reading."
+        case "2.5":
+            if landscape {
+                return zh
+                    ? "掌持触控甜点（~138 pt/in），横屏跨过 1000 pt 桌面宽度断点。"
+                    : "Handheld touch sweet spot (~138 pt/in) with >= 1000 pt landscape width."
+            }
+            return zh
+                ? "掌持触控甜点（~138 pt/in），竖屏高度达 1008 pt，阅读与单手触控均衡。"
+                : "Handheld touch sweet spot (~138 pt/in) with 1008 pt portrait height."
+        case "2.33":
+            if landscape {
+                return zh
+                    ? "相比 2.5× 多出 +\(dh) pt 高度（经典 720p），兼顾清晰大字与常见软件兼容。"
+                    : "+\(dh) pt taller than 2.5× (classic 720p height), sharper with comfortable text."
+            }
+            return zh
+                ? "相比 2.5× 多出 +\(dh) pt 竖屏高度（宽度 720 pt），兼顾清晰大字与浏览视野。"
+                : "+\(dh) pt taller than 2.5× in portrait (720 pt width), sharper with comfortable text."
+        case "2.23":
+            if landscape {
+                return zh
+                    ? "相比 2.5× 多出 +\(dh) pt 垂直高度，高窗口软件不易溢框且画质更锐利。"
+                    : "+\(dh) pt taller than 2.5×, ~1.12× GPU scale for sharp text & tall windows."
+            }
+            return zh
+                ? "相比 2.5× 多出 +\(dh) pt 竖屏高度，长页面与文档同屏内容更充裕且画质更锐利。"
+                : "+\(dh) pt taller than 2.5× in portrait, ~1.12× GPU scale for sharper reading & tall content."
+        case "2.15":
+            if landscape {
+                return zh
+                    ? "相比 2.5× 多出 +\(dh) pt 高度，接近原生锐度同时 UI 比 2.0× 略大。"
+                    : "+\(dh) pt taller than 2.5×, nearly native sharpness with slightly larger UI."
+            }
+            return zh
+                ? "相比 2.5× 多出 +\(dh) pt 竖屏高度，接近原生锐度同时 UI 比 2.0× 略大。"
+                : "+\(dh) pt taller than 2.5× in portrait, nearly native sharpness with slightly larger UI."
+        case "2.0":
+            let nativePx = landscape ? "2520×1680" : "1680×2520"
+            return zh
+                ? "原生 1:1 \(nativePx) 点对点直出（最锐利、零额外缩放），最大窗口空间。"
+                : "Native 1:1 \(nativePx) scanout (sharpest, zero GPU rescale) & maximum space."
+        default:
+            return zh
+                ? "当前方向逻辑分辨率 \(looksLikeText(landscape: landscape))。"
+                : "Logical resolution \(looksLikeText(landscape: landscape))."
+        }
     }
 }
 
@@ -71,8 +131,6 @@ public enum OPDDisplayScaleCore {
             portraitHeight: 960,
             titleEn: "Larger Text",
             titleZh: "更大文字",
-            summaryEn: "Closest to MacBook physical font size (~131 pt/in); easiest touch reading.",
-            summaryZh: "最接近 MacBook 物理字号（~131 pt/in），阅读和触控最轻松。",
             previewScale: 1.24,
             showInOnboarding: true
         ),
@@ -86,8 +144,6 @@ public enum OPDDisplayScaleCore {
             portraitHeight: 1008,
             titleEn: "Recommended",
             titleZh: "推荐甜点",
-            summaryEn: "Handheld touch sweet spot (~138 pt/in) with >= 1000 pt desktop width.",
-            summaryZh: "掌持触控甜点（~138 pt/in），横屏跨过 1000 pt 桌面宽度断点。",
             previewScale: 1.14,
             showInOnboarding: true
         ),
@@ -101,8 +157,6 @@ public enum OPDDisplayScaleCore {
             portraitHeight: 1080,
             titleEn: "Balanced 720p",
             titleZh: "720p 均衡",
-            summaryEn: "+48 pt taller than 2.5× (classic 720p height), sharper with comfortable text.",
-            summaryZh: "相比 2.5× 多出 +48 pt 高度（经典 720p），兼顾清晰大字与常见软件兼容。",
             previewScale: 1.02,
             showInOnboarding: true
         ),
@@ -116,8 +170,6 @@ public enum OPDDisplayScaleCore {
             portraitHeight: 1128,
             titleEn: "Crisp Spacious",
             titleZh: "宽裕清晰",
-            summaryEn: "+80 pt taller than 2.5×, ~1.12× GPU scale for sharp text & tall windows.",
-            summaryZh: "相比 2.5× 多出 +80 pt 垂直高度，高窗口软件不易溢框且画质更锐利。",
             previewScale: 0.92,
             showInOnboarding: true
         ),
@@ -131,8 +183,6 @@ public enum OPDDisplayScaleCore {
             portraitHeight: 1170,
             titleEn: "Extra Space",
             titleZh: "进阶空间",
-            summaryEn: "+108 pt taller than 2.5×, nearly native sharpness with slightly larger UI.",
-            summaryZh: "相比 2.5× 多出 +108 pt 高度，接近原生锐度同时 UI 比 2.0× 略大。",
             previewScale: 0.83,
             showInOnboarding: false
         ),
@@ -146,8 +196,6 @@ public enum OPDDisplayScaleCore {
             portraitHeight: 1260,
             titleEn: "More Space",
             titleZh: "更多空间",
-            summaryEn: "Native 1:1 2520×1680 scanout (sharpest, zero GPU rescale) & maximum height.",
-            summaryZh: "原生 1:1 点对点直出（最锐利、零额外缩放），最大窗口空间。",
             previewScale: 0.72,
             showInOnboarding: true
         ),

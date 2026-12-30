@@ -25,12 +25,13 @@ struct DisplayScaleSwiftTest {
         testSelectBestHiDpiModeFallbackAndTies()
         testShouldReapplyModeAfterRotation()
         testDetectFactor()
+        testOrientationAwareSummaryAndTransposition()
 
         if failures > 0 {
             fputs("FAILED: display_scale_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: display_scale_swift_test (6/6 suites: target-size + refresh-fidelity + hidpi-filter + fallback-ties + rotation-hz-reapply + detect-factor 100% GREEN)")
+        print("PASS: display_scale_swift_test (7/7 suites: target-size + refresh-fidelity + hidpi-filter + fallback-ties + rotation-hz-reapply + detect-factor + orientation-summary 100% GREEN)")
     }
 
     private static func testTargetLogicalSize() {
@@ -354,5 +355,58 @@ struct DisplayScaleSwiftTest {
 
         check(OPDDisplayScaleCore.availablePresetIDs(in: [], landscape: true).isEmpty,
               "availablePresetIDs on empty candidates must be empty")
+    }
+
+    private static func testOrientationAwareSummaryAndTransposition() {
+        // Pure-data regression for orientation-transposed logical height deltas & copy consistency:
+        // Baseline 2.5x is 1008x672 (landscape) / 672x1008 (portrait).
+        let expectedDeltas: [(id: String, landDelta: Int, portDelta: Int)] = [
+            ("2.33", 48, 72),   // 720 - 672 = +48,  1080 - 1008 = +72
+            ("2.23", 80, 120),  // 752 - 672 = +80,  1128 - 1008 = +120
+            ("2.15", 108, 162), // 780 - 672 = +108, 1170 - 1008 = +162
+        ]
+        for item in expectedDeltas {
+            guard let p = OPDDisplayScaleCore.presets.first(where: { $0.id == item.id }) else {
+                check(false, "missing preset \(item.id)")
+                continue
+            }
+            check(p.heightDeltaFromDefault(landscape: true) == item.landDelta,
+                  "\(item.id) landscape height delta must be +\(item.landDelta) pt")
+            check(p.heightDeltaFromDefault(landscape: false) == item.portDelta,
+                  "\(item.id) portrait height delta must be +\(item.portDelta) pt")
+
+            for zh in [true, false] {
+                let landText = p.summaryText(landscape: true, zh: zh)
+                let portText = p.summaryText(landscape: false, zh: zh)
+                check(landText.contains("+\(item.landDelta) pt"),
+                      "\(item.id) landscape summary (zh=\(zh)) must state +\(item.landDelta) pt: \(landText)")
+                check(!landText.contains("+\(item.portDelta) pt"),
+                      "\(item.id) landscape summary (zh=\(zh)) must not leak portrait +\(item.portDelta) pt: \(landText)")
+                check(portText.contains("+\(item.portDelta) pt"),
+                      "\(item.id) portrait summary (zh=\(zh)) must state +\(item.portDelta) pt: \(portText)")
+                check(!portText.contains("+\(item.landDelta) pt"),
+                      "\(item.id) portrait summary (zh=\(zh)) must not leak landscape +\(item.landDelta) pt: \(portText)")
+            }
+        }
+
+        // 2.0x native pixel dimensions transpose between 2520x1680 (landscape) and 1680x2520 (portrait)
+        let p20 = OPDDisplayScaleCore.preset(forFactor: 2.0)
+        for zh in [true, false] {
+            check(p20.summaryText(landscape: true, zh: zh).contains("2520×1680"),
+                  "2.0x landscape summary (zh=\(zh)) must mention 2520×1680")
+            check(p20.summaryText(landscape: false, zh: zh).contains("1680×2520"),
+                  "2.0x portrait summary (zh=\(zh)) must mention 1680×2520")
+        }
+
+        // 2.5x default delta is 0 in both orientations and copy tracks orientation
+        let p25 = OPDDisplayScaleCore.defaultPreset
+        check(p25.heightDeltaFromDefault(landscape: true) == 0, "2.5x landscape delta must be 0")
+        check(p25.heightDeltaFromDefault(landscape: false) == 0, "2.5x portrait delta must be 0")
+        check(p25.summaryText(landscape: true, zh: false).contains("1000 pt"),
+              "2.5x landscape English summary must cite 1000 pt width")
+        check(p25.summaryText(landscape: false, zh: false).contains("1008 pt"),
+              "2.5x portrait English summary must cite 1008 pt height")
+        check(p25.summaryText(landscape: false, zh: true).contains("1008 pt"),
+              "2.5x portrait Chinese summary must cite 1008 pt height")
     }
 }
