@@ -23,6 +23,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include "Opd2515NpuReserve.h"
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -883,6 +884,7 @@ bool smmuWindowOnLocked() {
     // Pick free CB in [10..77] strictly obeying isSmmuCbAllowedForCamera().
     uint32_t bank = 0u;
     for (uint32_t b = kCamMinSmmuCb; b < ncb && b <= kCamMaxSmmuCb; ++b) {
+        if (opd_npu::reservedBank(b)) continue;
         if (!isSmmuCbAllowedForCamera(b)) continue;
         const uint64_t cbOff = static_cast<uint64_t>(npage + b) * page;
         if (cbOff + page > kAppsSmmuSize) break;
@@ -961,6 +963,7 @@ bool smmuWindowOnLocked() {
 
     uint32_t chosenSmr = 0xffffffffu;
     for (uint32_t at = kCamMinSmmuSmr; at < lim && at <= kCamMaxSmmuSmr; ++at) {
+        if (opd_npu::reservedSmr(at)) continue;
         if (!isSmmuSmrAllowedForCamera(at)) continue;
         const uint32_t fSmr  = mmioRd32(gC.smmu.va, 0x800u + 4u * at);
         if (fSmr >> 31) continue;

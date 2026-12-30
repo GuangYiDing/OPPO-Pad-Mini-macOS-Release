@@ -85,6 +85,10 @@ DISP_IDLE_HOST_TEST_CPP = ROOT / "tests/disp_idle_host_test.cpp"
 STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
 TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
 SENSOR_LIST_HOST_TEST_CPP = ROOT / "tests/sensor_list_host_test.cpp"
+CDSP_RPC_HOST_TEST_CPP = ROOT / "tests/cdsp_rpc_host_test.cpp"
+NPU_HOST_TEST_CPP = ROOT / "tests/npu_host_test.cpp"
+NPU_SLEEP_HOST_TEST_CPP = ROOT / "tests/npu_sleep_host_test.cpp"
+NPU_DMA_HOST_TEST_CPP = ROOT / "tests/npu_dma_host_test.cpp"
 COLOUR_HOST_TEST_CPP = ROOT / "tests/colour_host_test.cpp"
 USB_HOST_TEST_CPP = ROOT / "tests/usb_host_test.cpp"
 DP_HOST_TEST_CPP = ROOT / "tests/dp_host_test.cpp"
@@ -256,6 +260,7 @@ def gate_a_binary_audit():
     for req_obj in (
         "Opd2515Wifi.o", "Opd2515WifiNet.o", "Opd2515Ethernet.late.o", "Opd2515UsbNet.late.o", "Opd2515WifiApNet.late.o",
         "Opd2515Bluetooth.o", "Opd2515ThermalPower.o", "NativeKeyStoreEvents.late.o", "KeyStoreProbe.o",
+        "Opd2515Rproc.o", "Opd2515NpuDma.o", "Opd2515NpuService.late.o",
     ):
         if req_obj not in max_by_name:
             errs.append(f"Gate A: required built object missing: {req_obj}")
@@ -936,6 +941,10 @@ def gate_c_host_unit_test(
         ("stylus_host_test", STYLUS_HOST_TEST_CPP),
         ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP),
         ("sensor_list_host_test", SENSOR_LIST_HOST_TEST_CPP),
+        ("cdsp_rpc_host_test", CDSP_RPC_HOST_TEST_CPP),
+        ("npu_host_test", NPU_HOST_TEST_CPP),
+        ("npu_sleep_host_test", NPU_SLEEP_HOST_TEST_CPP),
+        ("npu_dma_host_test", NPU_DMA_HOST_TEST_CPP),
         ("colour_host_test", COLOUR_HOST_TEST_CPP),
         ("usb_host_test", USB_HOST_TEST_CPP),
         ("dp_host_test", DP_HOST_TEST_CPP),
@@ -1908,6 +1917,7 @@ def gate_c_host_unit_test(
     all_probe_suites = sorted((ROOT / "scripts/probes/suites").glob("*.suite"))
 
     for py_label, test_rel, watched_rels in (
+        ("test_cdsp_memory", "tests/test_cdsp_memory.py", ["tests/test_firmware_memory.py", "board/opd2515/board.toml", "scripts/npu_payload.py", "scripts/pack_bootimg.py"]),
         ("test_nativemetal", "tests/test_nativemetal.py", [
             "scripts/nativemetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
             "scripts/prepare_runtime_inputs.py", "scripts/prepare_esp_upgrade.py", "scripts/build_and_audit.sh",

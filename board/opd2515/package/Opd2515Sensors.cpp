@@ -11,6 +11,7 @@
 #include "Opd2515AuxProto.h"
 
 #include <IOKit/IOLib.h>
+#include "Opd2515NpuReserve.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -862,6 +863,7 @@ static bool frpcSmmuUp() {
     // Pick first free writable CB in [9..77] (strictly skipping CB0/3/7/8/78/79)
     uint32_t bank = 0u;
     for (uint32_t b = 9u; b < gSns->smmuNcb && b < 78u; ++b) {
+        if (opd_npu::reservedBank(b)) continue;
         if (!frpcBankIsFree(b)) continue;
         mmioWr32(base, gSns->smmuPage + 0x800u + 4u * b, 1u);
         mmioWr32(base, gSns->smmuPage + 4u * b, kFrpcCbar);
@@ -913,6 +915,7 @@ static bool frpcSmmuUp() {
     const uint32_t want[2] = { (1u << 31) | (0x80u << 16) | 0x1003u, (1u << 31) | (0x20u << 16) | 0x1043u };
     bool paired = false;
     for (uint32_t at = 14u; isValidFastRpcSmrStart(at, lim); ++at) {
+        if (opd_npu::reservedSmr(at, 2)) continue;
         uint32_t f0 = mmioRd32(base, 0x800u + 4u * at);
         uint32_t f1 = mmioRd32(base, 0x800u + 4u * (at + 1u));
         if ((f0 >> 31) || (f1 >> 31)) continue;
@@ -968,6 +971,7 @@ static bool frpcAudioSmrUp() {
     // Program free SMR pair >= 14 for compute-cb@4: <0x1004 0x80> and <0x1044 0x20> onto same CB9
     const uint32_t want[2] = { (1u << 31) | (0x80u << 16) | 0x1004u, (1u << 31) | (0x20u << 16) | 0x1044u };
     for (uint32_t at = 14u; isValidFastRpcSmrStart(at, lim); ++at) {
+        if (opd_npu::reservedSmr(at, 2)) continue;
         uint32_t f0 = mmioRd32(base, 0x800u + 4u * at);
         uint32_t f1 = mmioRd32(base, 0x800u + 4u * (at + 1u));
         if ((f0 >> 31) || (f1 >> 31)) continue;

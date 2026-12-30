@@ -186,7 +186,38 @@ static void testLostAnswers() {
     }
 }
 
+static void testCdspHandover() {
+    for (bool taken : {false, true}) {
+        Rpmh shared;
+        shared.video();
+        shared.rail(kCdsp, 0, kTurbo, 0);
+        shared.cameraOn();
+        shared.lost = kMmcx;
+        shared.taken = taken;
+        shared.cameraOff();
+        check(shared.rail(kCdsp, 0, 0, 0) == -60, "unconfirmed MMCX blocks CDSP handover");
+        check(shared.level[kMxc] == kTurbo, "keep memory high until logic confirms");
+        shared.lost = -1;
+        check(shared.rail(kCdsp, 0, 0, 0) == 0 && shared.is(kNom, kNom, 0), "retry releases to video");
+        check(!shared.memoryBelowLogic, "retry lowers logic before memory");
+    }
+
+    Rpmh p;
+    p.video();
+    check(p.rail(kCdsp, 0, kTurbo, 0) == 0 && p.level[kMxc] == 384, "CDSP raises MXC");
+    p.cameraOn();
+    check(p.is(320, 384, 320), "camera cannot lower MXC during CDSP startup");
+    p.lost = kMxc;
+    check(p.rail(kCdsp, 0, 0, 0) == -60, "CDSP must retry an unconfirmed handover");
+    p.lost = -1;
+    check(p.rail(kCdsp, 0, 0, 0) == 0 && p.is(320, 320, 320), "preserve camera at handover");
+    p.cameraOff();
+    check(p.is(256, 256, 0), "video still owns its request");
+    check(!p.memoryBelowLogic, "MXC never below MMCX during handover");
+}
+
 int main() {
+    testCdspHandover();
     testAlone();
     testTogether();
     testDisplayStays();

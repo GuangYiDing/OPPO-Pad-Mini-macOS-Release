@@ -8,7 +8,7 @@
 
 namespace opd2515_rails {
 
-enum Client : uint32_t { kVideo = 0, kCamera, kWifi, kClients };
+enum Client : uint32_t { kVideo = 0, kCamera, kWifi, kCdsp, kClients };
 enum Rail : uint32_t { kMx = 0, kMxc, kMmcx, kRails };
 
 // RPMh levels (qcom,rpmh-regulator-levels.h of the published kernel)
@@ -31,13 +31,13 @@ struct Rails {
     // What `client` needs from now on. vote(rail, level) is called for each rail that has to change: up first mx, mxc, mmcx, then down mmcx, mxc, mx.
     // mxc carries the memories of the logic on mmcx: it is never lowered as long as mmcx may be higher, and mmcx not raised before it. vote returns 0
     // when RPMh has answered; if not,
-    // either may be true, and the next call asks again. Returns the last error of a rail that `client` needs, else 0.
+    // either may be true, and the next call asks again. Returns the last error of a rail that `client` needs, or an unconfirmed CDSP MXC release, else 0.
     template <typename Vote>
     int set(uint32_t client, uint32_t mmcx, uint32_t mxc, uint32_t mx, Vote vote) {
         need[client][kMmcx] = mmcx;
         need[client][kMxc] = mxc > mmcx ? mxc : mmcx;
         need[client][kMx] = mx;
-        int rc = 0;
+        int rc = 0, mmcxDownError = 0;
         for (uint32_t i = 0u; i < 2u * kRails; ++i) {
             const bool up = i < kRails;
             const uint32_t rail = up ? i : 2u * kRails - 1u - i;
@@ -45,16 +45,23 @@ struct Rails {
             const bool wanted = level != 0u;
             if (level < kFloor[rail]) level = kFloor[rail];
             if (up ? !wanted || level <= low[rail] : level >= high[rail]) continue;
-            if (!up && rail == kMxc && high[kMmcx] > level) continue;
+            if (!up && rail == kMxc && high[kMmcx] > level) {
+                // Logic did not confirm its drop. Preserve the memory vote and
+                // keep the CDSP release pending until both steps can complete.
+                if (client == kCdsp) rc = mmcxDownError;
+                continue;
+            }
             if (up && rail == kMmcx && low[kMxc] < level) continue;     // mxc gave no answer: the logic stays where it is, and `rc` says so
             const int r = vote(rail, level);
             if (r == 0) {
                 low[rail] = high[rail] = level;
                 continue;
             }
+            if (!up && rail == kMmcx) mmcxDownError = r;
             if (level < low[rail]) low[rail] = level;
             if (level > high[rail]) high[rail] = level;
-            if (need[client][rail] != 0u) rc = r;
+            // CDSP handover is not complete until the shared MXC vote is confirmed.
+            if (need[client][rail] != 0u || (client == kCdsp && rail == kMxc)) rc = r;
         }
         return rc;
     }

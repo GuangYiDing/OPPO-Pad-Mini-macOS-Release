@@ -22,6 +22,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include "Opd2515NpuReserve.h"
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -617,7 +618,7 @@ bool configureSmmuBypassForQup1(uint64_t dmaPhys, size_t dmaBytes) {
     for (unsigned i = 0; i < numSmrg; ++i) {
         uint32_t smr = smmu.rd32(0x800u + 4u * i);
         if ((smr & 0x80000000u) == 0) {
-            if (slot < 0) slot = static_cast<int>(i);
+            if (slot < 0 && !opd_npu::reservedSmr(i)) slot = static_cast<int>(i);
             continue;
         }
         uint32_t s2cr = smmu.rd32(0xc00u + 4u * i);
