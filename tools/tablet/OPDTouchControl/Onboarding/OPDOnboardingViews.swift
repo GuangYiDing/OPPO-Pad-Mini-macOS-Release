@@ -763,148 +763,188 @@ private struct OPDDisplayStepView: View {
 
     @Namespace private var scaleNS
     @State private var selectedFactor: Double = 2.5
+    @State private var isLandscape: Bool = true
     @State private var batteryArcProgress: Double = 0.0
 
-    private let options: [(factor: Double, label: String, sampleSize: CGFloat)] = [
-        (2.0,   OPDL10n.s(en: "More Space", zh: "更多空间"), 9.0),
-        (2.5,   OPDL10n.s(en: "Recommended", zh: "推荐"),     11.5),
-        (2.625, OPDL10n.s(en: "Larger Font", zh: "更大字体"), 13.5),
-    ]
+    private var options: [OPDDisplayScalePreset] {
+        OPDDisplayScaleCore.presets.filter(\.showInOnboarding)
+    }
 
     var body: some View {
-        VStack(spacing: 20) {
+        let activePreset = OPDDisplayScaleCore.preset(forFactor: selectedFactor)
+        VStack(spacing: 18) {
             VStack(spacing: 6) {
                 Text(OPDL10n.s(en: "Choose your vision", zh: "选择你的视野"))
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .opdStaggered(0)
-                Text(OPDL10n.s(en: "Tap to preview and it will take effect immediately", zh: "轻点预览，立即生效"))
-                    .font(.system(size: 14))
-                    .foregroundStyle(.secondary)
-                    .opdStaggered(1)
+                Text(OPDL10n.s(
+                    en: "Tap to preview · Looks like \(activePreset.looksLikeText(landscape: isLandscape)) (\(activePreset.factorLabel))",
+                    zh: "轻点预览立即生效 · 看起来像 \(activePreset.looksLikeText(landscape: isLandscape))（\(activePreset.factorLabel)）"
+                ))
+                .font(.system(size: 13.5))
+                .foregroundStyle(.secondary)
+                .opdStaggered(1)
             }
 
-            // 3 Miniature Desktop Look Cards
-            HStack(spacing: 12) {
-                ForEach(options, id: \.factor) { opt in
-                    let isSelected = abs(selectedFactor - opt.factor) < 0.05
-                    Button {
-                        switch applyHiDpiScale(opt.factor) {
-                        case .applied:
-                            withAnimation(OPDOnboardingTheme.snappySpring) {
-                                selectedFactor = opt.factor
+            // 5 macOS Displays-style Miniature Desktop Look Cards (Larger Text -> More Space)
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    ForEach(options) { opt in
+                        let isSelected = (opt.id == activePreset.id)
+                        let pScale: CGFloat = CGFloat(opt.previewScale)
+                        let sampleSize: CGFloat = max(8.0, min(13.0, 10.2 * pScale))
+                        let subSampleSize: CGFloat = max(sampleSize - 2.6, 6.5)
+                        let winPadH: CGFloat = max(4.0, min(10.0, 10.0 - (pScale - 0.72) * 11.0))
+                        Button {
+                            let label = OPDL10n.s(en: opt.titleEn, zh: opt.titleZh)
+                            switch applyHiDpiScale(opt.factor) {
+                            case .applied:
+                                withAnimation(OPDOnboardingTheme.snappySpring) {
+                                    selectedFactor = opt.factor
+                                }
+                                refreshDisplayState()
+                                let sizeText = opt.looksLikeText(landscape: isLandscape)
+                                onFeedback(
+                                    label,
+                                    OPDL10n.s(
+                                        en: "\(opt.factorLabel) HiDPI active (\(sizeText))",
+                                        zh: "\(opt.factorLabel) HiDPI 已生效（\(sizeText)）"
+                                    )
+                                )
+                            case .modeNotFound:
+                                refreshDisplayState()
+                                onFeedback(
+                                    label,
+                                    OPDL10n.s(
+                                        en: "HiDPI mode not loaded (update display override & log out/in)",
+                                        zh: "未找到对应 HiDPI 模式（需先更新显示配置并注销重登）"
+                                    )
+                                )
+                            case .configFailed(let errCode):
+                                refreshDisplayState()
+                                onFeedback(
+                                    label,
+                                    OPDL10n.s(
+                                        en: "Display mode configuration failed (err=\(errCode))",
+                                        zh: "显示模式配置失败（err=\(errCode)）"
+                                    )
+                                )
                             }
-                            onFeedback(opt.label, String(format: "%.3g× HiDPI 已生效", opt.factor))
-                        case .modeNotFound:
-                            let actual = detectCurrentScaleFactor()
-                            withAnimation(OPDOnboardingTheme.snappySpring) {
-                                selectedFactor = actual
-                            }
-                            onFeedback(opt.label, "未找到对应 HiDPI 模式（需先安装显示配置）")
-                        case .configFailed(let errCode):
-                            let actual = detectCurrentScaleFactor()
-                            withAnimation(OPDOnboardingTheme.snappySpring) {
-                                selectedFactor = actual
-                            }
-                            onFeedback(opt.label, "显示模式配置失败（err=\(errCode)）")
-                        }
-                    } label: {
-                        VStack(spacing: 10) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(LinearGradient(
-                                        colors: [
-                                            Color(red: 0.24, green: 0.22, blue: 0.56),
-                                            OPDOnboardingTheme.indigo,
-                                            Color(red: 0.54, green: 0.45, blue: 0.88),
-                                        ],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ))
+                        } label: {
+                            VStack(spacing: 8) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(LinearGradient(
+                                            colors: [
+                                                Color(red: 0.24, green: 0.22, blue: 0.56),
+                                                OPDOnboardingTheme.indigo,
+                                                Color(red: 0.54, green: 0.45, blue: 0.88),
+                                            ],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        ))
 
-                                VStack(spacing: 0) {
-                                    // Miniature macOS translucent menu bar
-                                    HStack(spacing: 3) {
-                                        Circle().fill(Color.white.opacity(0.75)).frame(width: 3, height: 3)
-                                        Capsule().fill(Color.white.opacity(0.45)).frame(width: 16, height: 2.5)
-                                        Spacer()
-                                        Capsule().fill(Color.white.opacity(0.45)).frame(width: 10, height: 2.5)
-                                    }
-                                    .padding(.horizontal, 6)
-                                    .frame(height: 11)
-                                    .background(Color.black.opacity(0.20))
-
-                                    Spacer(minLength: 4)
-
-                                    // Floating frosted miniature window
-                                    VStack(alignment: .leading, spacing: 2.5) {
-                                        HStack(spacing: 3) {
-                                            Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34)).frame(width: 4.5, height: 4.5)
-                                            Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18)).frame(width: 4.5, height: 4.5)
-                                            Circle().fill(Color(red: 0.16, green: 0.78, blue: 0.25)).frame(width: 4.5, height: 4.5)
+                                    VStack(spacing: 0) {
+                                        // Miniature macOS translucent menu bar
+                                        HStack(spacing: 2.5) {
+                                            Circle().fill(Color.white.opacity(0.75)).frame(width: 2.5, height: 2.5)
+                                            Capsule().fill(Color.white.opacity(0.45)).frame(width: 12, height: 2)
+                                            Spacer()
+                                            Capsule().fill(Color.white.opacity(0.45)).frame(width: 8, height: 2)
                                         }
-                                        Text("OPPO Pad")
-                                            .font(.system(size: opt.sampleSize, weight: .bold))
-                                            .foregroundStyle(Color(white: 0.10))
-                                        Text("macOS 27.3")
-                                            .font(.system(size: max(opt.sampleSize - 2.2, 7.5)))
-                                            .foregroundStyle(Color(white: 0.42))
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 6)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                    .shadow(color: .black.opacity(0.22), radius: 5, y: 2)
-                                    .padding(.horizontal, 10)
-                                    .scaleEffect(isSelected ? 1.03 : 0.97)
+                                        .padding(.horizontal, 5)
+                                        .frame(height: 9)
+                                        .background(Color.black.opacity(0.20))
 
-                                    Spacer(minLength: 4)
+                                        Spacer(minLength: 3)
 
-                                    // Miniature frosted Dock pill
-                                    HStack(spacing: 3) {
-                                        ForEach(0..<4, id: \.self) { _ in
-                                            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                                .fill(Color.white.opacity(0.75))
-                                                .frame(width: 6, height: 6)
+                                        // Floating frosted miniature window
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 2.5) {
+                                                Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34)).frame(width: 3.5, height: 3.5)
+                                                Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18)).frame(width: 3.5, height: 3.5)
+                                                Circle().fill(Color(red: 0.16, green: 0.78, blue: 0.25)).frame(width: 3.5, height: 3.5)
+                                            }
+                                            Text("Aa")
+                                                .font(.system(size: sampleSize, weight: .bold, design: .rounded))
+                                                .foregroundStyle(Color(white: 0.10))
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.75)
+                                            Text("macOS")
+                                                .font(.system(size: subSampleSize))
+                                                .foregroundStyle(Color(white: 0.42))
+                                                .lineLimit(1)
                                         }
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 4)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(Color.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        .shadow(color: .black.opacity(0.22), radius: 4, y: 1.5)
+                                        .padding(.horizontal, winPadH)
+                                        .scaleEffect(isSelected ? 1.03 : 0.97)
+
+                                        Spacer(minLength: 3)
+
+                                        // Miniature frosted Dock pill
+                                        HStack(spacing: 2.5) {
+                                            ForEach(0..<4, id: \.self) { _ in
+                                                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                                    .fill(Color.white.opacity(0.75))
+                                                    .frame(width: 4.5, height: 4.5)
+                                            }
+                                        }
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(Color.white.opacity(0.24), in: Capsule())
+                                        .padding(.bottom, 3)
                                     }
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2.5)
-                                    .background(Color.white.opacity(0.24), in: Capsule())
-                                    .padding(.bottom, 4)
+                                }
+                                .frame(height: 82)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(Color.white.opacity(0.18), lineWidth: 0.7)
+                                )
+
+                                VStack(spacing: 1.5) {
+                                    Text(OPDL10n.s(en: opt.titleEn, zh: opt.titleZh))
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
+                                    Text(opt.factorLabel)
+                                        .font(.system(size: 10.5, design: .rounded))
+                                        .foregroundStyle(.secondary)
                                 }
                             }
-                            .frame(height: 96)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .stroke(Color.white.opacity(0.18), lineWidth: 0.7)
-                            )
-
-                            VStack(spacing: 2) {
-                                Text(opt.label)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                Text(String(format: "%.3g×", opt.factor))
-                                    .font(.system(size: 11, design: .rounded))
-                                    .foregroundStyle(.secondary)
+                            .padding(8)
+                            .background(Color.primary.opacity(isSelected ? 0.10 : 0.05), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                            .overlay {
+                                if isSelected {
+                                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                        .stroke(OPDOnboardingTheme.lavender, lineWidth: 2)
+                                        .matchedGeometryEffect(id: "scaleBorder", in: scaleNS)
+                                } else {
+                                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                        .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+                                }
                             }
                         }
-                        .padding(10)
-                        .background(Color.primary.opacity(isSelected ? 0.10 : 0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .overlay {
-                            if isSelected {
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .stroke(OPDOnboardingTheme.lavender, lineWidth: 2)
-                                    .matchedGeometryEffect(id: "scaleBorder", in: scaleNS)
-                            } else {
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .stroke(Color.primary.opacity(0.12), lineWidth: 1)
-                            }
-                        }
+                        .buttonStyle(OPDTouchSpringButtonStyle())
                     }
-                    .buttonStyle(OPDTouchSpringButtonStyle())
                 }
+
+                HStack {
+                    Text(OPDL10n.s(en: "Larger Text", zh: "更大文字"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(OPDL10n.s(en: "More Space", zh: "更多空间"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 4)
             }
-            .frame(maxWidth: 540)
+            .frame(maxWidth: 560)
             .opdStaggered(2)
 
             // 2 Compact Animated Ergonomic Pills (Auto-Rotate + 80% Charge Limit)
@@ -981,10 +1021,16 @@ private struct OPDDisplayStepView: View {
         }
         .onAppear {
             telemetry.refreshSwitchesFromKernel()
-            selectedFactor = detectCurrentScaleFactor()
+            refreshDisplayState()
             withAnimation(.easeOut(duration: 0.8).delay(0.15)) {
                 batteryArcProgress = telemetry.chargeLimitOn ? 0.80 : 0.0
             }
+        }
+        .onChange(of: store.displayRotationDeg) { _, _ in
+            refreshDisplayState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            refreshDisplayState()
         }
     }
 
@@ -994,9 +1040,13 @@ private struct OPDDisplayStepView: View {
         case configFailed(Int32)
     }
 
-    private func detectCurrentScaleFactor() -> Double {
-        guard let cur = CGDisplayCopyDisplayMode(opdResolveBuiltinDisplayID()) else { return 2.5 }
-        return OPDDisplayScaleCore.detectFactor(width: cur.width, height: cur.height)
+    private func refreshDisplayState() {
+        guard let cur = CGDisplayCopyDisplayMode(opdResolveBuiltinDisplayID()) else { return }
+        isLandscape = (cur.width > cur.height)
+        let detected = OPDDisplayScaleCore.detectFactor(width: cur.width, height: cur.height)
+        withAnimation(OPDOnboardingTheme.snappySpring) {
+            selectedFactor = detected
+        }
     }
 
     private func applyHiDpiScale(_ factor: Double) -> HiDpiApplyResult {

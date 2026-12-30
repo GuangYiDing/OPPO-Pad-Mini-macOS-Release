@@ -21,6 +21,36 @@ public struct OPDDisplayModeCandidate: Equatable, Sendable {
     }
 }
 
+/// First-class HiDPI scale preset for the 8.8" 1680x2520 BOE XN254 panel.
+public struct OPDDisplayScalePreset: Equatable, Identifiable, Sendable {
+    public let id: String
+    /// Effective scale factor (`1680.0 / portraitLogicalWidth`).
+    public let factor: Double
+    /// Compact label such as `"2.23×"`.
+    public let factorLabel: String
+    public let landscapeWidth: Int
+    public let landscapeHeight: Int
+    public let portraitWidth: Int
+    public let portraitHeight: Int
+    public let titleEn: String
+    public let titleZh: String
+    public let summaryEn: String
+    public let summaryZh: String
+    /// Relative visual scale of the miniature desktop window preview (Larger Text -> More Space).
+    public let previewScale: Double
+    /// Whether this preset is included in the compact onboarding picker.
+    public let showInOnboarding: Bool
+
+    public func logicalSize(landscape: Bool) -> (width: Int, height: Int) {
+        landscape ? (landscapeWidth, landscapeHeight) : (portraitWidth, portraitHeight)
+    }
+
+    public func looksLikeText(landscape: Bool) -> String {
+        let (w, h) = logicalSize(landscape: landscape)
+        return "\(w) × \(h)"
+    }
+}
+
 /// Pure HiDPI display scaling core for the 8.8" 1680x2520 OPD2515 panel.
 public enum OPDDisplayScaleCore {
     /// Physical short-edge pixel count of the OPD2515 panel (1680x2520).
@@ -28,19 +58,131 @@ public enum OPDDisplayScaleCore {
     /// Refresh-rate error tolerance (Hz) within which a higher refresh rate is preferred.
     public static let refreshRateTieToleranceHz: Double = 0.01
 
+    /// All supported HiDPI scale presets, ordered from Larger Text (left) to More Space (right),
+    /// matching native macOS System Settings -> Displays layout.
+    public static let presets: [OPDDisplayScalePreset] = [
+        OPDDisplayScalePreset(
+            id: "2.625",
+            factor: 2.625,
+            factorLabel: "2.625×",
+            landscapeWidth: 960,
+            landscapeHeight: 640,
+            portraitWidth: 640,
+            portraitHeight: 960,
+            titleEn: "Larger Text",
+            titleZh: "更大文字",
+            summaryEn: "Closest to MacBook physical font size (~131 pt/in); easiest touch reading.",
+            summaryZh: "最接近 MacBook 物理字号（~131 pt/in），阅读和触控最轻松。",
+            previewScale: 1.24,
+            showInOnboarding: true
+        ),
+        OPDDisplayScalePreset(
+            id: "2.5",
+            factor: 2.5,
+            factorLabel: "2.5×",
+            landscapeWidth: 1008,
+            landscapeHeight: 672,
+            portraitWidth: 672,
+            portraitHeight: 1008,
+            titleEn: "Recommended",
+            titleZh: "推荐甜点",
+            summaryEn: "Handheld touch sweet spot (~138 pt/in) with >= 1000 pt desktop width.",
+            summaryZh: "掌持触控甜点（~138 pt/in），横屏跨过 1000 pt 桌面宽度断点。",
+            previewScale: 1.14,
+            showInOnboarding: true
+        ),
+        OPDDisplayScalePreset(
+            id: "2.33",
+            factor: 2.333,
+            factorLabel: "2.33×",
+            landscapeWidth: 1080,
+            landscapeHeight: 720,
+            portraitWidth: 720,
+            portraitHeight: 1080,
+            titleEn: "Balanced 720p",
+            titleZh: "720p 均衡",
+            summaryEn: "+48 pt taller than 2.5× (classic 720p height), sharper with comfortable text.",
+            summaryZh: "相比 2.5× 多出 +48 pt 高度（经典 720p），兼顾清晰大字与常见软件兼容。",
+            previewScale: 1.02,
+            showInOnboarding: true
+        ),
+        OPDDisplayScalePreset(
+            id: "2.23",
+            factor: 2.234,
+            factorLabel: "2.23×",
+            landscapeWidth: 1128,
+            landscapeHeight: 752,
+            portraitWidth: 752,
+            portraitHeight: 1128,
+            titleEn: "Crisp Spacious",
+            titleZh: "宽裕清晰",
+            summaryEn: "+80 pt taller than 2.5×, ~1.12× GPU scale for sharp text & tall windows.",
+            summaryZh: "相比 2.5× 多出 +80 pt 垂直高度，高窗口软件不易溢框且画质更锐利。",
+            previewScale: 0.92,
+            showInOnboarding: true
+        ),
+        OPDDisplayScalePreset(
+            id: "2.15",
+            factor: 2.154,
+            factorLabel: "2.15×",
+            landscapeWidth: 1170,
+            landscapeHeight: 780,
+            portraitWidth: 780,
+            portraitHeight: 1170,
+            titleEn: "Extra Space",
+            titleZh: "进阶空间",
+            summaryEn: "+108 pt taller than 2.5×, nearly native sharpness with slightly larger UI.",
+            summaryZh: "相比 2.5× 多出 +108 pt 高度，接近原生锐度同时 UI 比 2.0× 略大。",
+            previewScale: 0.83,
+            showInOnboarding: false
+        ),
+        OPDDisplayScalePreset(
+            id: "2.0",
+            factor: 2.0,
+            factorLabel: "2.0×",
+            landscapeWidth: 1260,
+            landscapeHeight: 840,
+            portraitWidth: 840,
+            portraitHeight: 1260,
+            titleEn: "More Space",
+            titleZh: "更多空间",
+            summaryEn: "Native 1:1 2520×1680 scanout (sharpest, zero GPU rescale) & maximum height.",
+            summaryZh: "原生 1:1 点对点直出（最锐利、零额外缩放），最大窗口空间。",
+            previewScale: 0.72,
+            showInOnboarding: true
+        ),
+    ]
+
+    /// Default preset returned on invalid / out-of-range inputs (`2.5×`).
+    public static var defaultPreset: OPDDisplayScalePreset {
+        presets[1]
+    }
+
+    /// Resolves a scale factor (e.g. `2.23`, `2.234`, `2.33`, `2.333`, `2.5`) to the nearest preset.
+    public static func preset(forFactor factor: Double) -> OPDDisplayScalePreset {
+        guard factor.isFinite, factor > 0 else { return defaultPreset }
+        var best = defaultPreset
+        var bestDiff = Double.infinity
+        for candidate in presets {
+            let diff = abs(candidate.factor - factor)
+            if diff < bestDiff {
+                bestDiff = diff
+                best = candidate
+            }
+        }
+        return best
+    }
+
     /// Returns the target logical point dimensions `(width, height)` for a HiDPI scale preset
     /// in the requested orientation:
     /// - `2.0`   -> `1260x840` (landscape) / `840x1260` (portrait)
+    /// - `2.15`  -> `1170x780` (landscape) / `780x1170` (portrait)
+    /// - `2.23`  -> `1128x752` (landscape) / `752x1128` (portrait)
+    /// - `2.33`  -> `1080x720` (landscape) / `720x1080` (portrait)
     /// - `2.5`   -> `1008x672` (landscape) / `672x1008` (portrait)
     /// - `2.625` -> `960x640`  (landscape) / `640x960`  (portrait)
     public static func targetLogicalSize(factor: Double, landscape: Bool) -> (width: Int, height: Int) {
-        if abs(factor - 2.0) < 0.01 {
-            return landscape ? (1260, 840) : (840, 1260)
-        } else if abs(factor - 2.5) < 0.01 {
-            return landscape ? (1008, 672) : (672, 1008)
-        } else {
-            return landscape ? (960, 640) : (640, 960)
-        }
+        preset(forFactor: factor).logicalSize(landscape: landscape)
     }
 
     /// Selects the index of the best matching 2x HiDPI display mode candidate.
@@ -137,13 +279,34 @@ public enum OPDDisplayScaleCore {
     }
 
     /// Maps the current logical display dimensions `(width, height)` to the nearest supported
-    /// onboarding scale preset (`2.0`, `2.5`, or `2.625`), defaulting to `2.5`.
+    /// HiDPI scale preset (`2.0`, `2.154`, `2.234`, `2.333`, `2.5`, or `2.625`), defaulting to `2.5`
+    /// for invalid or non-HiDPI (`eff < 1.8` or `eff > 2.85`) dimensions.
     public static func detectFactor(width: Int, height: Int) -> Double {
         let shortEdge = min(width, height)
-        guard shortEdge > 0 else { return 2.5 }
+        guard shortEdge > 0 else { return defaultPreset.factor }
         let eff = panelShortEdgePixels / Double(shortEdge)
-        if abs(eff - 2.0) < 0.2 { return 2.0 }
-        if abs(eff - 2.625) < 0.08 { return 2.625 }
-        return 2.5
+        guard eff >= 1.8, eff <= 2.85 else { return defaultPreset.factor }
+        return preset(forFactor: eff).factor
+    }
+
+    /// Returns the set of preset IDs that have at least one matching 2x HiDPI mode
+    /// in `candidates` for the given orientation.
+    public static func availablePresetIDs(
+        in candidates: [OPDDisplayModeCandidate],
+        landscape: Bool
+    ) -> Set<String> {
+        var result = Set<String>()
+        for p in presets {
+            let (tw, th) = p.logicalSize(landscape: landscape)
+            if selectBestHiDpiModeIndex(
+                candidates: candidates,
+                targetWidth: tw,
+                targetHeight: th,
+                preferredRefreshRate: 0
+            ) != nil {
+                result.insert(p.id)
+            }
+        }
+        return result
     }
 }

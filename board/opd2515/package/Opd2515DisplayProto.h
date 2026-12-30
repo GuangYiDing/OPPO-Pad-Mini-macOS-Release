@@ -698,6 +698,12 @@ constexpr uint32_t kDpoutScaleLimit          = 1u;
 
 constexpr uint32_t kDefaultHiDpiLogicalW     = 840u;
 constexpr uint32_t kDefaultHiDpiLogicalH     = 1260u;
+constexpr uint32_t kScaled215xBackingW       = 1560u;
+constexpr uint32_t kScaled215xBackingH       = 2340u;
+constexpr uint32_t kScaled223xBackingW       = 1504u;
+constexpr uint32_t kScaled223xBackingH       = 2256u;
+constexpr uint32_t kScaled233xBackingW       = 1440u;
+constexpr uint32_t kScaled233xBackingH       = 2160u;
 constexpr uint32_t kScaled25xBackingW        = 1344u;
 constexpr uint32_t kScaled25xBackingH        = 2016u;
 constexpr uint32_t kScaled2625xBackingW      = 1280u;

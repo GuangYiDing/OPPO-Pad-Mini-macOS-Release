@@ -723,10 +723,147 @@ private struct OPDProMotionSection: View {
 }
 
 @available(macOS 26.0, *)
+private struct OPDMacScalePreviewCard: View {
+    let preset: OPDDisplayScalePreset
+    let isSelected: Bool
+    let isHovered: Bool
+    let isAvailable: Bool
+
+    private var s: CGFloat { CGFloat(preset.previewScale) }
+    private var winH: CGFloat { max(24, min(39, 29 * s)) }
+    private var winPad: CGFloat { max(3, min(8, 8 - (s - 0.72) * 9.5)) }
+    private var aaSize: CGFloat { max(8.5, min(13.5, 10.2 * s)) }
+    private var barH: CGFloat { max(1.5, 1.9 * s) }
+    private var borderColor: Color {
+        if isSelected { return Color.accentColor }
+        return isHovered ? Color.primary.opacity(0.35) : Color.primary.opacity(0.14)
+    }
+    private var cardFill: Color {
+        if isSelected { return Color.accentColor.opacity(0.10) }
+        return isHovered ? Color.primary.opacity(0.04) : Color.clear
+    }
+    private var labelColor: Color {
+        if isSelected { return Color.accentColor }
+        return isAvailable ? Color.primary : Color.secondary
+    }
+
+    var body: some View {
+        VStack(spacing: 5) {
+            desktopThumbnail
+            Text(preset.factorLabel)
+                .font(.system(size: 11, weight: isSelected ? .semibold : .regular, design: .rounded))
+                .foregroundStyle(labelColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(4)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardFill))
+        .opacity(isAvailable ? 1.0 : 0.65)
+        .contentShape(Rectangle())
+    }
+
+    private var desktopThumbnail: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.22, green: 0.30, blue: 0.62),
+                            Color(red: 0.34, green: 0.42, blue: 0.78),
+                            Color(red: 0.56, green: 0.46, blue: 0.84),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+
+            VStack(spacing: 0) {
+                HStack(spacing: 2) {
+                    Circle().fill(Color.white.opacity(0.82)).frame(width: 2.5, height: 2.5)
+                    Capsule().fill(Color.white.opacity(0.48)).frame(width: 11, height: 2)
+                    Spacer()
+                    Capsule().fill(Color.white.opacity(0.48)).frame(width: 7, height: 2)
+                }
+                .padding(.horizontal, 4)
+                .frame(height: 8)
+                .background(Color.black.opacity(0.22))
+
+                Spacer(minLength: 2)
+
+                miniWindow
+
+                Spacer(minLength: 2)
+
+                HStack(spacing: 2) {
+                    ForEach(0..<4, id: \.self) { _ in
+                        RoundedRectangle(cornerRadius: 1.2, style: .continuous)
+                            .fill(Color.white.opacity(0.78))
+                            .frame(width: 3.5, height: 3.5)
+                    }
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1.5)
+                .background(Color.white.opacity(0.24), in: Capsule())
+                .padding(.bottom, 2.5)
+            }
+
+            if !isAvailable {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.black.opacity(0.22))
+            }
+        }
+        .frame(height: 60)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(borderColor, lineWidth: isSelected ? 2.5 : 1)
+        )
+        .shadow(color: isSelected ? Color.accentColor.opacity(0.28) : .clear, radius: 4, y: 1)
+    }
+
+    private var miniWindow: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 1.8) {
+                Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34)).frame(width: 2.8, height: 2.8)
+                Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18)).frame(width: 2.8, height: 2.8)
+                Circle().fill(Color(red: 0.16, green: 0.78, blue: 0.25)).frame(width: 2.8, height: 2.8)
+                Spacer(minLength: 0)
+            }
+            Text("Aa")
+                .font(.system(size: aaSize, weight: .bold, design: .rounded))
+                .foregroundStyle(Color(white: 0.12))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .layoutPriority(1)
+            Capsule()
+                .fill(Color(white: 0.40).opacity(0.42))
+                .frame(maxWidth: .infinity, minHeight: barH, maxHeight: barH)
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+        .frame(maxWidth: .infinity, minHeight: winH, maxHeight: winH, alignment: .topLeading)
+        .background(Color.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+        .shadow(color: .black.opacity(0.18), radius: 2.5, y: 1)
+        .padding(.horizontal, winPad)
+    }
+}
+
+@available(macOS 26.0, *)
 struct OPDDisplaySensorsSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var telemetry: OPDTelemetryStore
     @State private var scaleStatus: String = ""
+    @State private var scaleError: String = ""
+    @State private var selectedPresetID: String = OPDDisplayScaleCore.defaultPreset.id
+    @State private var hoveredPresetID: String? = nil
+    @State private var isLandscape: Bool = true
+    @State private var availablePresetIDs: Set<String> = Set(OPDDisplayScaleCore.presets.map(\.id))
+
+    private var previewPreset: OPDDisplayScalePreset {
+        let targetID = hoveredPresetID ?? selectedPresetID
+        return OPDDisplayScaleCore.presets.first(where: { $0.id == targetID })
+            ?? OPDDisplayScaleCore.defaultPreset
+    }
 
     var body: some View {
         Form {
@@ -768,17 +905,84 @@ struct OPDDisplaySensorsSettingsView: View {
                 }
             }
 
-            Section(OPDL10n.s(en: "HiDPI Scaling (8.8\" 1680×2520)", zh: "HiDPI 缩放倍率（8.8\" 1680×2520）")) {
-                HStack(spacing: 10) {
-                    Button(OPDL10n.s(en: "2.0× More Space", zh: "2.0× 更多空间")) { applyHiDpiScale(2.0) }
-                    Button(OPDL10n.s(en: "2.5× Recommended", zh: "2.5× 推荐甜点")) { applyHiDpiScale(2.5) }
-                    Button(OPDL10n.s(en: "2.625× Larger Text", zh: "2.625× 更大字体")) { applyHiDpiScale(2.625) }
-                }
-                if !scaleStatus.isEmpty {
-                    Text(scaleStatus)
+            Section(OPDL10n.s(en: "Display Scaling (8.8\" 1680×2520 HiDPI)", zh: "显示缩放（8.8\" 1680×2520 HiDPI）")) {
+                VStack(alignment: .leading, spacing: 10) {
+                    // Native macOS Displays-style "Looks like W × H" live header
+                    HStack(alignment: .firstTextBaseline) {
+                        let preview = previewPreset
+                        Text(OPDL10n.s(
+                            en: "Looks like \(preview.looksLikeText(landscape: isLandscape))",
+                            zh: "看起来像 \(preview.looksLikeText(landscape: isLandscape))"
+                        ))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+
+                        Spacer()
+
+                        Text("\(preview.factorLabel) · \(OPDL10n.s(en: preview.titleEn, zh: preview.titleZh))")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+
+                    // 6 macOS-style miniature desktop thumbnail cards (Larger Text -> More Space)
+                    HStack(spacing: 6) {
+                        ForEach(OPDDisplayScaleCore.presets) { preset in
+                            let isSelected = (preset.id == selectedPresetID)
+                            let isHovered = (preset.id == hoveredPresetID)
+                            let isAvailable = availablePresetIDs.contains(preset.id)
+                            Button {
+                                applyHiDpiPreset(preset)
+                            } label: {
+                                OPDMacScalePreviewCard(
+                                    preset: preset,
+                                    isSelected: isSelected,
+                                    isHovered: isHovered,
+                                    isAvailable: isAvailable
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { hovering in
+                                withAnimation(.easeOut(duration: 0.12)) {
+                                    if hovering {
+                                        hoveredPresetID = preset.id
+                                    } else if hoveredPresetID == preset.id {
+                                        hoveredPresetID = nil
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Larger Text <---> More Space axis legend
+                    HStack {
+                        Text(OPDL10n.s(en: "Larger Text", zh: "更大文字"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(OPDL10n.s(en: "More Space", zh: "更多空间"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    // Advantage / detail description for hovered or active preset
+                    Text(OPDL10n.s(en: previewPreset.summaryEn, zh: previewPreset.summaryZh))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if !scaleError.isEmpty {
+                        Label(scaleError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    } else if !scaleStatus.isEmpty {
+                        Text(scaleStatus)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
                 }
+                .padding(.vertical, 4)
             }
 
             OPDProMotionSection()
@@ -800,27 +1004,73 @@ struct OPDDisplaySensorsSettingsView: View {
         .formStyle(.grouped)
         .onAppear {
             telemetry.refreshSwitchesFromKernel()
-            refreshScaleStatus()
+            refreshScaleStatus(clearError: true)
+        }
+        .onDisappear {
+            hoveredPresetID = nil
+        }
+        .onChange(of: store.displayRotationDeg) { _, _ in
+            refreshScaleStatus(clearError: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            refreshScaleStatus(clearError: true)
         }
     }
 
-    private func refreshScaleStatus() {
+    private func refreshScaleStatus(clearError: Bool = false) {
+        if clearError { scaleError = "" }
         let d = CGDirectDisplayID(store.bridge.builtinDisplayID)
         guard let cur = CGDisplayCopyDisplayMode(d) else { return }
         let w = cur.width, h = cur.height
-        let eff = w > 0 ? 1680.0 / Double(min(w, h)) : 0
-        scaleStatus = String(format: OPDL10n.s(en: "Current: %zux%zu pt @ %.0f Hz (valid %.2f×)", zh: "当前：%zux%zu pt @ %.0f Hz（有效 %.2f×）"), w, h, cur.refreshRate, eff)
+        let land = (w > h)
+        isLandscape = land
+        let detected = OPDDisplayScaleCore.detectFactor(width: w, height: h)
+        selectedPresetID = OPDDisplayScaleCore.preset(forFactor: detected).id
+
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
+        if let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] {
+            let candidates = modes.map {
+                OPDDisplayModeCandidate(
+                    width: $0.width,
+                    height: $0.height,
+                    pixelWidth: $0.pixelWidth,
+                    refreshRate: $0.refreshRate
+                )
+            }
+            availablePresetIDs = OPDDisplayScaleCore.availablePresetIDs(in: candidates, landscape: land)
+        }
+
+        let shortEdge = min(w, h)
+        let eff = shortEdge > 0 ? OPDDisplayScaleCore.panelShortEdgePixels / Double(shortEdge) : 0
+        scaleStatus = String(
+            format: OPDL10n.s(
+                en: "Active: %zux%zu pt @ %.0f Hz (effective %.2f×)",
+                zh: "当前生效：%zux%zu pt @ %.0f Hz（有效 %.2f×）"
+            ),
+            w, h, cur.refreshRate, eff
+        )
     }
 
-    private func applyHiDpiScale(_ factor: Double) {
+    private func applyHiDpiPreset(_ preset: OPDDisplayScalePreset) {
+        scaleError = ""
         let d = CGDirectDisplayID(store.bridge.builtinDisplayID)
-        guard let cur = CGDisplayCopyDisplayMode(d) else { return }
-        let (tw, th) = OPDDisplayScaleCore.targetLogicalSize(
-            factor: factor,
-            landscape: cur.width > cur.height
-        )
+        guard let cur = CGDisplayCopyDisplayMode(d) else {
+            scaleError = OPDL10n.s(
+                en: "Unable to query current built-in display mode.",
+                zh: "无法读取当前内置显示器模式。"
+            )
+            return
+        }
+        let land = (cur.width > cur.height)
+        let (tw, th) = preset.logicalSize(landscape: land)
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
-        guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else { return }
+        guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else {
+            scaleError = OPDL10n.s(
+                en: "Unable to enumerate built-in display modes.",
+                zh: "无法枚举内置显示器可用模式。"
+            )
+            return
+        }
         let candidates = modes.map {
             OPDDisplayModeCandidate(
                 width: $0.width,
@@ -835,27 +1085,34 @@ struct OPDDisplaySensorsSettingsView: View {
             targetHeight: th,
             preferredRefreshRate: cur.refreshRate
         ) else {
-            scaleStatus = OPDL10n.s(en: "\(tw)×\(th) HiDPI mode not found", zh: "未找到 \(tw)×\(th) HiDPI 模式")
+            scaleError = OPDL10n.s(
+                en: "\(tw)×\(th) HiDPI mode not loaded yet — update DisplayProductID-2515 and log out/in to activate.",
+                zh: "尚未加载 \(tw)×\(th) HiDPI 模式，请先更新显示配置（install-opd-display-override.sh）并注销重登。"
+            )
+            refreshScaleStatus()
             return
         }
         let best = modes[bestIndex]
         var cfg: CGDisplayConfigRef?
         let beginErr = CGBeginDisplayConfiguration(&cfg)
         guard beginErr == .success, let cfg else {
-            scaleStatus = "切换失败 err=\(beginErr.rawValue)"
+            scaleError = OPDL10n.s(en: "Switch failed (err=\(beginErr.rawValue))", zh: "切换失败（err=\(beginErr.rawValue)）")
             return
         }
         let cfgErr = CGConfigureDisplayWithDisplayMode(cfg, d, best, nil)
         guard cfgErr == .success else {
             CGCancelDisplayConfiguration(cfg)
-            scaleStatus = "切换失败 err=\(cfgErr.rawValue)"
+            scaleError = OPDL10n.s(en: "Switch failed (err=\(cfgErr.rawValue))", zh: "切换失败（err=\(cfgErr.rawValue)）")
             return
         }
         let err = CGCompleteDisplayConfiguration(cfg, .permanently)
         if err == .success {
+            withAnimation(.easeOut(duration: 0.16)) {
+                selectedPresetID = preset.id
+            }
             refreshScaleStatus()
         } else {
-            scaleStatus = OPDL10n.s(en: "Switching failed err=\(err.rawValue)", zh: "切换失败 err=\(err.rawValue)")
+            scaleError = OPDL10n.s(en: "Switch failed (err=\(err.rawValue))", zh: "切换失败（err=\(err.rawValue)）")
         }
     }
 }
