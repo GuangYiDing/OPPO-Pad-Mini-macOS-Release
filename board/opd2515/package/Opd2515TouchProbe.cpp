@@ -66,6 +66,7 @@ void opd2515_touch_hid_inject_multi(uint32_t flags, uint32_t durMs, uint32_t n,
                                     const int32_t *x0, const int32_t *y0,
                                     const int32_t *x1, const int32_t *y1);
 void opd2515_buttons_wake_by_tap(void);
+int  opd2515_sleep_cover_wake_enabled(void);
 int  opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3], int8_t *outOrient,
                                    uint8_t *outAlsOn, int32_t *outAlsLux,
                                    uint8_t *outHallOn, uint8_t *outHallClosed);
@@ -1789,10 +1790,13 @@ static void penSetUpAgain(GoodixSession &s) {
 
 static bool isHallCoverClosed() {
     uint8_t hallOn = 0u, hallClosed = 0u;
-    if (opd2515_sensors_get_telemetry(nullptr, nullptr, nullptr, nullptr, &hallOn, &hallClosed) == 0) {
+    if (opd2515_sensors_get_telemetry(nullptr, nullptr, nullptr, nullptr, &hallOn, &hallClosed) == 0 ||
+        hallOn == 0u) {
         return false;
     }
-    return hallOn != 0u && hallClosed != 0u;
+    // Prefer the live TLMM GPIO 88 level (active-LOW near magnet) so wake-from-deep-sleep
+    // tap filtering never stalls on a stale pre-sleep ADSP GLINK Hall state.
+    return opd2515_cover_closed(1) != 0;
 }
 
 struct TapChip {
@@ -1868,7 +1872,8 @@ __attribute__((noinline))
 static void tapDark(GoodixSession &s) {
     const uint32_t wantMode = opd2515_touch::effectiveTapWakeMode(
         __atomic_load_n(&opd2515_touch_tap_wake, __ATOMIC_ACQUIRE),
-        isHallCoverClosed());
+        isHallCoverClosed(),
+        opd2515_sleep_cover_wake_enabled() != 0);
     TapChip chip{s, wantMode};
     const bool before = s.tap.refused;
     s.tap.darkMode(chip, wantMode, opd2515_touch_dark_sleep != 0u);

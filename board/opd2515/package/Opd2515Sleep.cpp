@@ -112,6 +112,9 @@ int opd2515_buttons_sleep_pending(void);
 void opd2515_buttons_wake_by_power(void);
 int opd2515_sleep_screen_later(void);
 int opd2515_touch_tap_pending(void);
+int opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3], int8_t *outOrient,
+                                  uint8_t *outAlsOn, int32_t *outAlsLux,
+                                  uint8_t *outHallOn, uint8_t *outHallClosed);
 void sm8845_ufs_coherent_check(void);              // kernel patch 0081
 extern unsigned int opd2515_sleep_ready;           // kernel patch 0050: macOS is refused every sleep until this is 1
 }
@@ -170,7 +173,15 @@ volatile uint32_t gUfsGroups = kUfsParkAll & ~kUfsParkPhyAux;   // slp ufs: what
 uint32_t gDispOff = 1u, gGpuPark = 1u, gUsbRest = 1u;           // slp disp, slp gpu, slp usb
 uint32_t gVideoRest = 1u;             // slp video: 0 = left alone, and the supplies go whatever it does; 2 = not asked to rest, but looked at (a test: as if it were at work)
 int gVideoRc = 1;
-uint32_t gCoverWake = 0u;              // slp cover, boot-arg opd-sleep-cover=1: off until somebody has tried it with a real cover
+uint32_t gCoverWake = 1u;              // slp cover, boot-arg opd-sleep-cover=0|1: default on when Hall cover is enabled
+
+bool hallEnabledForSleep(void) {
+    uint8_t hallOn = 0u;
+    if (opd2515_sensors_get_telemetry(nullptr, nullptr, nullptr, nullptr, &hallOn, nullptr) == 0) {
+        return false;
+    }
+    return hallOn != 0u;
+}
 
 // ---- How deep the boot core waits ----
 constexpr uint32_t kStates[4] = {0u, 0x00000004u, 0x01000054u, 0x0200b354u};   // idle-states of the live device tree
@@ -470,7 +481,9 @@ const char *wokeBy(uint32_t reason) {
 }
 bool wokeByPerson(void) { return armcpu_sleep_stats.last_reason == kReasonSource && gPollSays != OpdPmicAlarm && gPollSays != kSaysAgain; }
 const char *personName(void) {
-    return gPollSays == OpdPmicPlug ? "opd2515 charger" : gPollSays == OpdPmicTap ? "opd2515 double tap" : "opd2515 power key";
+    return gPollSays == OpdPmicPlug ? "opd2515 charger" :
+           gPollSays == OpdPmicCover ? "opd2515 cover" :
+           gPollSays == OpdPmicTap ? "opd2515 double tap" : "opd2515 power key";
 }
 
 // ---- The votes of a deep sleep ----
@@ -568,7 +581,7 @@ void goDown(void) {
     if (gDepthNow == 3u) (void)opd2515_rpmh_sleep_votes_wake_as_before();   // after everybody above has changed its votes
     gUsbRc[0] = gUsbRest ? opd2515_usb_console_sleep(1) : 1;
     gPlugRc[0] = opd2515_plug_wake_set(1);
-    if (gCoverWake) (void)opd2515_cover_set(1);
+    if (gCoverWake && hallEnabledForSleep()) (void)opd2515_cover_set(1);
     if (gLateCall) {
         uint64_t when = 0;
         clock_interval_to_deadline(kLateMs, kMillisecondScale, &when);
@@ -965,6 +978,10 @@ extern "C" int opd2515_sleep_guard(int set, uint32_t which) {
         gGuard = which;
     }
     return static_cast<int>(gGuard);
+}
+
+extern "C" int opd2515_sleep_cover_wake_enabled(void) {
+    return (gStage == 2 && gCoverWake != 0u && hallEnabledForSleep()) ? 1 : 0;
 }
 
 extern "C" int opd2515_sleep_depth(int set, uint32_t depth) {

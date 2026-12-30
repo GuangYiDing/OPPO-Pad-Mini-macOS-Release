@@ -324,7 +324,11 @@ extern "C" void opd2515_pmic_irq_init(uint32_t volDownPpid, void (*keyDown)(void
     if (kernel_thread_start(attachThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
 }
 
-extern "C" int opd2515_cover_set(int on) { return wakePinSet(gCover, on != 0) == 0 && on ? 1 : 0; }
+extern "C" int opd2515_cover_set(int on) {
+    const int rc = wakePinSet(gCover, on != 0);
+    if (gCover.rc == 0) (void)armcpu_spi_mask(OPD_COVER_INTID, on == 0);
+    return rc == 0 && on ? 1 : 0;
+}
 
 extern "C" int opd2515_cover_should_wake(void) { return gCover.on && gCover.va && (rd(gCover.va, 4u) & 1u) != 0u ? OpdPmicCover : OpdPmicNone; }
 

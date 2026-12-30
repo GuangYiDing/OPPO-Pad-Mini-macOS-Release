@@ -25,8 +25,11 @@ inline uint32_t gestureBitForWakeMode(uint32_t mode) {
     return mode == kTapWakeSingle ? kGestureSingleTapBit : kGestureDoubleTapBit;
 }
 
-inline uint32_t effectiveTapWakeMode(uint32_t configuredMode, bool coverClosed) {
-    if (coverClosed) return kTapWakeOff;
+// coverCanWakeSleep: true when opening the magnetic cover wakes deep sleep directly (gCoverWake=1).
+// When false, keep gesture firmware armed while closed (filtering closed-cover taps in listen()
+// against the live Hall GPIO level) so opening the cover after deep sleep never deadlocks tap-to-wake.
+inline uint32_t effectiveTapWakeMode(uint32_t configuredMode, bool coverClosed, bool coverCanWakeSleep = true) {
+    if (coverClosed && coverCanWakeSleep) return kTapWakeOff;
     return (configuredMode == kTapWakeDouble || configuredMode == kTapWakeSingle) ? configuredMode : kTapWakeOff;
 }
 

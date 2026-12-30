@@ -16,6 +16,7 @@ int  opd2515_pmic_irq_armed(void);              // the power key raises an inter
 int  opd2515_pmic_irq_should_wake(void);        // asleep, boot core alone: OpdPmic...
 int  opd2515_cover_set(int on);                  // opening the cover ends a sleep; 1 = that works now
 int  opd2515_cover_should_wake(void);           // asleep, boot core alone: OpdPmicCover when the cover is open
+int  opd2515_cover_closed(int mayMap);          // live TLMM GPIO 88 level (1 = closed/low, 0 = open/high)
 int  opd2515_plug_wake_set(int on);              // a charger being plugged in ends a sleep; 1 = that works now
 int  opd2515_plug_should_wake(void);            // asleep, boot core alone: OpdPmicPlug
 int  opd2515_tap_set(int on, void (*fell)(void));   // the touch controller waits for a double tap: its line calls fell (primary interrupt context) and ends a sleep; 1 = that works now
