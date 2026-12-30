@@ -50,7 +50,7 @@ class PanelMaskRebuildTests(unittest.TestCase):
             (Path(td) / "panel_mask_rebuild.inc").write_text(source, encoding="utf-8")
             exe = Path(td) / "panel_mask_rebuild_host_test"
             build = subprocess.run(
-                [cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined",
+                [cxx, "-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined",
                  "-I", td, "-I", str(PACKAGE), str(ROOT / "tests/panel_mask_rebuild_host_test.cpp"), "-o", str(exe)],
                 capture_output=True, text=True,
             )

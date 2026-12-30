@@ -75,7 +75,7 @@ static void arefSet(bool) { point(); }
 [[maybe_unused]] static void noteFlip() {}   // a driver that counts the pictures for the refresh rate calls it here
 static int sm8845_usbcon_printf(const char *, ...) { return 0; }
 static void opd2515_dpu_direct_undo(void) { CHECK(!gLockMemory.held); gDir.live = false; }
-static bool colourWrite(uint32_t) { point(); return true; }
+static void colourRestoreAfterPower(bool) { if (colourOn()) point(); }
 static void panelMaskBack(void) { point(); }
 static bool gPanelAsleep = true;
 static volatile uint32_t gUlpsActive = 31u;

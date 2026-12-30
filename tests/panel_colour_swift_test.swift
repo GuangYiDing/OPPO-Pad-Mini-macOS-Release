@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+import Combine
 import Foundation
 
 @main
@@ -136,6 +137,54 @@ struct PanelColourTests {
             afterUndo.set(afterUndo.kelvin)
             precondition(panel == k && prefs.integer(forKey: "panelColourKelvin") == k)
         }
+        // App warm restart while the panel already holds the saved colour must not
+        // issue a redundant write (which would fail with EBUSY if the screen is asleep).
+        panel = 5100
+        busy = 0
+        afterUndo.set(5100)
+        writes.removeAll()
+        busy = 4
+        let warm = make()
+        warm.start()
+        while let task = warm.pending { await task.value }
+        precondition(writes.isEmpty && warm.enabled && warm.kelvin == 5100 && !warm.failed && warm.restoresAtLaunch)
+        // Refreshing when external state has not changed must keep a launch failure visible,
+        // while an external change clears the stale failure banner.
+        panel = 0
+        busy = 4
+        writes.removeAll()
+        let ext = make()
+        var restoreHistory = [Bool]()
+        let restoreCancellable = ext.$restoresAtLaunch.sink { restoreHistory.append($0) }
+        defer { restoreCancellable.cancel() }
+        ext.start()
+        while let task = ext.pending { await task.value }
+        precondition(ext.failed && !ext.enabled && ext.restoresAtLaunch)
+        ext.refresh()
+        precondition(ext.failed && !ext.enabled)
+        panel = 5100
+        ext.refresh()
+        precondition(!ext.failed && ext.enabled && ext.kelvin == 5100)
+        // Cancelling restore publishes false via @Published restoresAtLaunch, and a later write publishes true.
+        busy = 4
+        ext.set(0)
+        while let task = ext.pending { await task.value }
+        precondition(ext.failed && ext.canCancelRestore)
+        ext.cancelRestore()
+        precondition(!ext.restoresAtLaunch && !ext.failed)
+        busy = 0
+        ext.set(5100)
+        precondition(ext.restoresAtLaunch && restoreHistory.suffix(2) == [false, true])
+        // Non-EBUSY errors (e.g. EINVAL) fail immediately without retrying.
+        writes.removeAll()
+        let einvalObj = OPDPanelColour(defaults: prefs, read: { panel }, write: { k in
+            writes.append(k)
+            return EINVAL
+        })
+        einvalObj.start()
+        writes.removeAll()
+        einvalObj.set(4800)
+        precondition(einvalObj.pending == nil && writes == [4800] && einvalObj.failed)
         print("panel_colour_swift_test: ok")
     }
 }
