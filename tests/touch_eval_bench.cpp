@@ -1020,6 +1020,449 @@ static void seedTransientHbpPalm(NewPipeline &p, bool right, uint32_t t,
     assert(p.hbp.palms[0].valid);
 }
 
+// Reporter parameter vector adapted from Frederic711/SmartPalm commit
+// d2b9d5d2b117f4573097f827e7d5752bb58ccba1 ports/opd2515/probe.cpp.
+static int32_t widenedFingerTraceX(uint32_t frame) {
+    if (frame < 6u) return 950 + static_cast<int32_t>(frame * 25u);
+    static const int32_t kCycle[] = {1100, 1100, 1100, 1100, 1075, 1050,
+                                     1025, 1000, 1025, 1050, 1075};
+    return kCycle[(frame - 6u) % (sizeof(kCycle) / sizeof(kCycle[0]))];
+}
+
+static void assertWidenedFingerTrace(bool widened) {
+    NewPipeline p;
+    p.init(0u);
+    int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+    int32_t firstId = -1;
+
+    for (uint32_t f = 0; f < 140u; ++f) {
+        SimMatrix sm;
+        sm.clear();
+        const bool wide = widened && (f == 8u || f == 9u);
+        sm.addBlobPx(static_cast<double>(widenedFingerTraceX(f)), 1800.0, 240.0,
+                     wide ? 22.0 : 10.0, wide ? 23.0 : 11.0);
+        assert(p.step(sm, 1000u + f * 8u, ox, oy, oid) == 1u);
+        if (firstId < 0) firstId = oid[0];
+        assert(oid[0] == firstId);
+    }
+    assert(firstId == 0);
+
+    SimMatrix empty;
+    empty.clear();
+    assert(p.step(empty, 1000u + 140u * 8u, ox, oy, oid) == 0u);
+    assert(p.obs.downs == 1u && p.obs.normalUps == 1u);
+    assert(p.obs.cancelledTouches == 0u && p.obs.completedClicks == 0u);
+    assert(p.hbp.stats.palmRejects == 0u && p.hbp.stats.palmSatRejects == 0u);
+}
+
+static void testWidenedFingerDecisionRegression() {
+    assertWidenedFingerTrace(false);
+    assertWidenedFingerTrace(true);
+}
+
+static uint32_t stepFinger(NewPipeline &p, int32_t x, double widthMm, double heightMm,
+                           uint32_t nowMs, int32_t ox[5], int32_t oy[5], int32_t oid[5]) {
+    SimMatrix sm;
+    sm.clear();
+    sm.addBlobPx(static_cast<double>(x), 1800.0, 240.0, widthMm, heightMm);
+    return p.step(sm, nowMs, ox, oy, oid);
+}
+
+static uint32_t stepEmpty(NewPipeline &p, uint32_t nowMs,
+                          int32_t ox[5], int32_t oy[5], int32_t oid[5]) {
+    SimMatrix sm;
+    sm.clear();
+    return p.step(sm, nowMs, ox, oy, oid);
+}
+
+static void primeEstablishedFinger(NewPipeline &p, uint32_t startMs,
+                                   int32_t ox[5], int32_t oy[5], int32_t oid[5]) {
+    for (uint32_t f = 0; f < 8u; ++f) {
+        assert(stepFinger(p, widenedFingerTraceX(f), 10.0, 11.0,
+                          startMs + f * 8u, ox, oy, oid) == 1u);
+        assert(oid[0] == 0 && p.lastOut.cancelMask == 0u);
+    }
+    assert(p.obs.downs == 1u && p.obs.cancelledTouches == 0u);
+}
+
+static bool hasValidPalmHistory(const NewPipeline &p) {
+    for (const HbpPalmHistory &palm : p.hbp.palms) {
+        if (palm.valid) return true;
+    }
+    return false;
+}
+
+static void assertPublishedFingerResetForReuse(const NewPipeline &p, int32_t hidId) {
+    for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
+        const HbpTrackSlot &sl = p.hbp.slots[s];
+        if (!sl.active || sl.hidSlot != hidId) continue;
+        assert(sl.role == kRoleFinger && !sl.everPalm && !sl.everCancelled);
+        assert(sl.compactRunFrames == 0u && sl.compactNetTravelPx == 0u);
+        assert(sl.marginalWideFrames == 0u);
+        return;
+    }
+    assert(false);
+}
+
+static void assertSingleFingerCancel(const NewPipeline &p, uint32_t palmRejects = 1u) {
+    assert(p.lastOut.cancelMask == 1u);
+    assert(p.obs.cancelledTouches == 1u && p.obs.normalUps == 0u);
+    assert(p.obs.completedClicks == 0u);
+    assert(p.hbp.stats.palmRejects == palmRejects);
+}
+
+static void testWidenedFingerNegativeCases() {
+    int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+
+    // Three consecutive widened scans exceed the two-sample budget and cancel once.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 3000u;
+        primeEstablishedFinger(p, t, ox, oy, oid);
+        for (uint32_t i = 0; i < 2u; ++i) {
+            assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u + i * 8u, ox, oy, oid) == 1u);
+            assert(oid[0] == 0 && p.lastOut.cancelMask == 0u);
+        }
+        assert(stepFinger(p, 1100, 22.0, 23.0, t + 80u, ox, oy, oid) == 0u);
+        assertSingleFingerCancel(p);
+        assert(hasValidPalmHistory(p));
+        assert(stepFinger(p, 1100, 10.0, 11.0, t + 88u, ox, oy, oid) == 0u);
+        assert(stepEmpty(p, t + 96u, ox, oy, oid) == 0u);
+        assert(p.obs.cancelledTouches == 1u && p.obs.normalUps == 0u);
+        assert(stepFinger(p, 1100, 10.0, 11.0, t + 352u, ox, oy, oid) == 1u);
+        assert(oid[0] == 0);
+        assertPublishedFingerResetForReuse(p, 0);
+        assert(stepEmpty(p, t + 360u, ox, oy, oid) == 0u);
+        assert(p.obs.downs == 2u && p.obs.normalUps == 1u);
+        assert(p.obs.cancelledTouches == 1u && p.obs.completedClicks == 1u);
+    }
+
+    // Gross palm footprints stay outside the narrow marginal-wide exception.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 4000u;
+        primeEstablishedFinger(p, t, ox, oy, oid);
+        assert(stepFinger(p, 1100, 32.0, 38.0, t + 64u, ox, oy, oid) == 0u);
+        assertSingleFingerCancel(p);
+        assert(hasValidPalmHistory(p));
+    }
+
+    // Stationary and young moving contacts cannot qualify.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 5000u;
+        for (uint32_t f = 0; f < 8u; ++f) {
+            assert(stepFinger(p, 1100, 10.0, 11.0, t + f * 8u, ox, oy, oid) == 1u);
+        }
+        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 0u);
+        assertSingleFingerCancel(p);
+    }
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 6000u;
+        for (uint32_t f = 0; f < 3u; ++f) {
+            assert(stepFinger(p, 950 + static_cast<int32_t>(f * 50u), 10.0, 11.0,
+                              t + f * 8u, ox, oy, oid) == 1u);
+        }
+        assert(stepFinger(p, 1100, 22.0, 23.0, t + 24u, ox, oy, oid) == 0u);
+        assertSingleFingerCancel(p);
+    }
+
+    // A pending marginal-wide contact that lifts is cancelled once, never clicked.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 7000u;
+        primeEstablishedFinger(p, t, ox, oy, oid);
+        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 1u);
+        assert(p.lastOut.cancelMask == 0u);
+        assert(stepEmpty(p, t + 72u, ox, oy, oid) == 0u);
+        assertSingleFingerCancel(p, 0u);
+        assert(!hasValidPalmHistory(p));
+        assert(stepEmpty(p, t + 80u, ox, oy, oid) == 0u);
+        assert(p.lastOut.cancelMask == 0u && p.obs.cancelledTouches == 1u);
+        assert(stepFinger(p, 1100, 10.0, 11.0, t + 96u, ox, oy, oid) == 1u);
+        assert(oid[0] == 0);
+        assertPublishedFingerResetForReuse(p, 0);
+        assert(stepEmpty(p, t + 104u, ox, oy, oid) == 0u);
+        assert(p.obs.downs == 2u && p.obs.normalUps == 1u);
+        assert(p.obs.cancelledTouches == 1u && p.obs.completedClicks == 1u);
+    }
+
+    // A competing contact disables the single-finger exception.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 8000u;
+        primeEstablishedFinger(p, t, ox, oy, oid);
+        SimMatrix sm;
+        sm.clear();
+        sm.addBlobPx(1100.0, 1800.0, 240.0, 22.0, 23.0);
+        sm.addBlobPx(400.0, 1800.0, 240.0, 10.0, 11.0);
+        assert(p.step(sm, t + 64u, ox, oy, oid) == 1u && oid[0] == 1);
+        assertSingleFingerCancel(p);
+        assert(hasValidPalmHistory(p));
+    }
+
+    // Two prior tracks remain ambiguous even when only the widened blob remains.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 9000u;
+        for (uint32_t f = 0; f < 8u; ++f) {
+            const int32_t xa = (f < 6u) ? 950 + static_cast<int32_t>(f * 25u) : 1100;
+            const int32_t xb = (f < 6u) ? 400 + static_cast<int32_t>(f * 25u) : 550;
+            SimMatrix sm;
+            sm.clear();
+            sm.addBlobPx(static_cast<double>(xa), 1800.0, 240.0, 10.0, 11.0);
+            sm.addBlobPx(static_cast<double>(xb), 1800.0, 240.0, 10.0, 11.0);
+            assert(p.step(sm, t + f * 8u, ox, oy, oid) == 2u);
+            assert((oid[0] == 0 && oid[1] == 1) || (oid[0] == 1 && oid[1] == 0));
+        }
+        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 0u);
+        assert(p.lastOut.cancelMask != 0u &&
+               (p.lastOut.cancelMask & (p.lastOut.cancelMask - 1u)) == 0u);
+        assert(p.obs.cancelledTouches == 1u && p.obs.normalUps == 1u);
+        assert(p.obs.completedClicks == 0u && p.hbp.stats.palmRejects == 1u);
+    }
+
+    // A stale wide sample (>16 ms after the last compact scan) is rejected.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 10000u;
+        primeEstablishedFinger(p, t, ox, oy, oid);
+        assert(stepFinger(p, 1100, 22.0, 23.0, t + 80u, ox, oy, oid) == 0u);
+        assertSingleFingerCancel(p);
+    }
+
+    // Unsigned timestamp wrap keeps all elapsed-time gates correct.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 0xfffffff0u;
+        primeEstablishedFinger(p, t, ox, oy, oid);
+        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 1u);
+        assert(stepFinger(p, 1100, 22.0, 23.0, t + 72u, ox, oy, oid) == 1u);
+        assert(p.lastOut.cancelMask == 0u);
+        assert(stepFinger(p, 1100, 10.0, 11.0, t + 80u, ox, oy, oid) == 1u);
+        assert(stepEmpty(p, t + 88u, ox, oy, oid) == 0u);
+        assert(p.obs.cancelledTouches == 0u && p.obs.normalUps == 1u);
+        assert(p.obs.completedClicks == 0u && p.hbp.stats.palmRejects == 0u);
+        assert(!hasValidPalmHistory(p));
+    }
+
+    // A compact scan after a masked wide starts a fresh run; alternating widths cannot extend it.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 11000u;
+        primeEstablishedFinger(p, t, ox, oy, oid);
+        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 1u);
+        assert(stepFinger(p, 1100, 10.0, 11.0, t + 72u, ox, oy, oid) == 1u);
+        assert(stepFinger(p, 1100, 22.0, 23.0, t + 80u, ox, oy, oid) == 0u);
+        assertSingleFingerCancel(p);
+    }
+
+    // A fresh compact moving run (7 scans, 56 ms, 150 px) rearms the exception.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 12000u;
+        primeEstablishedFinger(p, t, ox, oy, oid);
+        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 1u);
+        for (uint32_t f = 0; f < 7u; ++f) {
+            assert(stepFinger(p, 1100 + static_cast<int32_t>(f * 25u), 10.0, 11.0,
+                              t + 72u + f * 8u, ox, oy, oid) == 1u);
+            assert(p.lastOut.cancelMask == 0u);
+        }
+        assert(stepFinger(p, 1250, 22.0, 23.0, t + 128u, ox, oy, oid) == 1u);
+        assert(p.lastOut.cancelMask == 0u);
+        assert(p.hbp.stats.palmRejects == 0u && !hasValidPalmHistory(p));
+        assert(stepFinger(p, 1250, 10.0, 11.0, t + 136u, ox, oy, oid) == 1u);
+        assert(stepEmpty(p, t + 144u, ox, oy, oid) == 0u);
+        assert(p.obs.downs == 1u && p.obs.normalUps == 1u);
+        assert(p.obs.cancelledTouches == 0u && p.obs.completedClicks == 0u);
+    }
+
+    // A low-confidence non-palm scan is not compact history.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 13000u;
+        primeEstablishedFinger(p, t, ox, oy, oid);
+        SimMatrix low;
+        low.clear();
+        low.addBlobPx(1100.0, 1800.0, 100.0, 10.0, 11.0);
+        assert(p.step(low, t + 64u, ox, oy, oid) == 1u);
+        assert(stepFinger(p, 1100, 22.0, 23.0, t + 72u, ox, oy, oid) == 0u);
+        assertSingleFingerCancel(p);
+    }
+
+    // Run elapsed is measured to the last compact frame, not the wide arrival.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 14000u;
+        primeEstablishedFinger(p, t, ox, oy, oid);
+        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 1u);
+        for (uint32_t f = 0; f < 7u; ++f) {
+            assert(stepFinger(p, 1100 + static_cast<int32_t>(f * 25u), 10.0, 11.0,
+                              t + 72u + f * 4u, ox, oy, oid) == 1u);
+        }
+        assert(stepFinger(p, 1250, 22.0, 23.0, t + 112u, ox, oy, oid) == 0u);
+        assertSingleFingerCancel(p);
+    }
+}
+
+static void testStationaryJitterCannotRearmWideOverride() {
+    static const int32_t kAmplitudes[] = {3, 5, 7, 10, 15};
+    for (int32_t amp : kAmplitudes) {
+        NewPipeline p;
+        p.init(0u);
+        int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+        for (uint32_t f = 0; f < 50u; ++f) {
+            const int32_t x = 1100 + ((f & 1u) ? amp : -amp);
+            assert(stepFinger(p, x, 10.0, 11.0, 1000u + f * 8u, ox, oy, oid) == 1u);
+            assert(oid[0] == 0 && p.lastOut.cancelMask == 0u);
+        }
+        assert(stepFinger(p, 1100, 22.0, 23.0, 1400u, ox, oy, oid) == 0u);
+        assertSingleFingerCancel(p);
+    }
+}
+
+static void testTruePalmProvenanceAndActiveCornerGuard() {
+    const double palmX[2] = { 320.0, 1320.0 };
+    const double cornerX[2] = { 32.0, 1646.0 };
+
+    for (int side = 0; side < 2; ++side) {
+        int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+        auto step = [&](NewPipeline &p, bool a, bool palm, bool corner, uint32_t nowMs) {
+            SimMatrix sm;
+            sm.clear();
+            if (a) sm.addBlobPx(palmX[side], 2100.0, 250.0, 12.0, 12.0);
+            if (palm) sm.addBlobPx(palmX[side], 2100.0, 250.0, 32.0, 38.0);
+            if (corner) sm.addBlobPx(cornerX[side], 2465.0, 255.0, 9.0, 9.0);
+            return p.step(sm, nowMs, ox, oy, oid);
+        };
+
+        // A reported finger that becomes a palm, then is cancelled, must retain true-palm
+        // provenance while that same matched contact remains active.
+        {
+            NewPipeline p;
+            p.init(0u);
+            assert(step(p, true, false, false, 1000u) == 1u);
+            assert(p.obs.downs == 1u);
+            assert(step(p, false, true, false, 1008u) == 0u);
+            assert(p.lastOut.cancelMask != 0u && p.obs.cancelledTouches == 1u);
+            assert(step(p, false, true, true, 1016u) == 0u);
+            assert(step(p, true, false, true, 1024u) == 0u);
+            assert(step(p, true, false, true, 1032u) == 0u);
+            assert(step(p, true, false, false, 1040u) == 0u);
+            assert(step(p, false, false, false, 1048u) == 0u);
+            assert(p.obs.downs == 1u && p.obs.cancelledTouches == 1u);
+            assert(p.obs.normalUps == 0u && p.obs.completedClicks == 0u);
+        }
+
+        // The matched palm remains active after history expiry and must still block a
+        // nearby corner satellite, but recovery must resume once the palm lifts.
+        {
+            NewPipeline p;
+            p.init(0u);
+            assert(step(p, false, true, false, 1000u) == 0u);
+            for (uint32_t t = 1008u; t <= 1248u; t += 8u) {
+                assert(step(p, true, false, false, t) == 0u);
+            }
+            assert(step(p, true, false, true, 1256u) == 0u);
+            assert(!hasValidPalmHistory(p));
+            assert(step(p, true, false, true, 1264u) == 0u);
+            assert(step(p, true, false, false, 1272u) == 0u);
+            assert(step(p, false, false, false, 1280u) == 0u);
+            assert(p.obs.downs == 0u && p.obs.completedClicks == 0u);
+            assert(step(p, false, false, true, 1288u) == 1u);
+            assert(step(p, false, false, true, 1296u) == 1u);
+            assert(step(p, false, false, false, 1304u) == 0u);
+            assert(p.obs.downs == 1u && p.obs.normalUps == 1u);
+            assert(p.obs.completedClicks == 1u);
+        }
+    }
+}
+
+static void advanceExpiredPalmHistory(NewPipeline &p, int32_t ox[5], int32_t oy[5],
+                                      int32_t oid[5]) {
+    SimMatrix sm;
+    sm.clear();
+    sm.addBlobPx(600.0, 2100.0, 250.0, 32.0, 38.0);
+    assert(p.step(sm, 1000u, ox, oy, oid) == 0u);
+    for (uint32_t t = 1008u; t <= 1248u; t += 8u) {
+        sm.clear();
+        sm.addBlobPx(600.0, 2100.0, 250.0, 12.0, 12.0);
+        assert(p.step(sm, t, ox, oy, oid) == 0u);
+    }
+}
+
+static uint32_t stepExpiredPalmPlusTip(NewPipeline &p, int32_t palmX, bool includeTip,
+                                       int32_t tipX, int32_t tipY, double tipW, double tipH,
+                                       uint32_t nowMs, int32_t ox[5], int32_t oy[5],
+                                       int32_t oid[5]) {
+    SimMatrix sm;
+    sm.clear();
+    sm.addBlobPx(static_cast<double>(palmX), 2100.0, 250.0, 12.0, 12.0);
+    if (includeTip) {
+        sm.addBlobPx(static_cast<double>(tipX), static_cast<double>(tipY), 255.0, tipW, tipH);
+    }
+    return p.step(sm, nowMs, ox, oy, oid);
+}
+
+static void testActivePalmEvidenceScopedAfterHistoryExpiry() {
+    NewPipeline p;
+    p.init(0u);
+    int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+    advanceExpiredPalmHistory(p, ox, oy, oid);
+    assert(stepExpiredPalmPlusTip(p, 600, true, 1000, 1800, 9.0, 9.0,
+                                  1256u, ox, oy, oid) == 1u);
+    assert(!hasValidPalmHistory(p));
+    assert(iabs32(ox[0] - 1000) < 120 && iabs32(oy[0] - 1800) < 120);
+    assert(p.obs.downs == 1u && p.obs.cancelledTouches == 0u);
+    assert(stepExpiredPalmPlusTip(p, 490, true, 1000, 1800, 9.0, 9.0,
+                                  1264u, ox, oy, oid) == 1u);
+    assert(stepExpiredPalmPlusTip(p, 490, false, 0, 0, 0.0, 0.0,
+                                  1272u, ox, oy, oid) == 0u);
+    assert(p.obs.downs == 1u && p.obs.normalUps == 1u);
+    assert(p.obs.completedClicks == 1u && p.obs.cancelledTouches == 0u);
+}
+
+static void testRetroactiveActivePalmCancellationAfterHistoryExpiry() {
+    NewPipeline p;
+    p.init(0u);
+    int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+    advanceExpiredPalmHistory(p, ox, oy, oid);
+    assert(stepExpiredPalmPlusTip(p, 600, true, 32, 2465, 19.25, 19.25,
+                                  1256u, ox, oy, oid) == 1u);
+    assert(!hasValidPalmHistory(p));
+    bool foundTip = false;
+    for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
+        const HbpTrackSlot &sl = p.hbp.slots[s];
+        if (sl.active && sl.hidSlot == 0) {
+            assert(sl.areaTaxels == 12u);
+            foundTip = true;
+        }
+    }
+    assert(foundTip);
+    assert(p.obs.downs == 1u && p.obs.cancelledTouches == 0u);
+    assert(stepExpiredPalmPlusTip(p, 490, true, 32, 2465, 19.25, 19.25,
+                                  1264u, ox, oy, oid) == 0u);
+    assert(p.lastOut.cancelMask == 1u);
+    assert(p.obs.cancelledTouches == 1u && p.obs.completedClicks == 0u);
+    assert(stepExpiredPalmPlusTip(p, 490, false, 0, 0, 0.0, 0.0,
+                                  1272u, ox, oy, oid) == 0u);
+    assert(p.obs.normalUps == 0u && p.obs.completedClicks == 0u);
+}
+
 static void testPalmHistoryCornerRecovery() {
     const double cornerX[2] = { 32.0, 1646.0 };
     const double cornerY = 2465.0;
@@ -1369,6 +1812,12 @@ int main(int argc, char **argv) {
     }
 
     BenchMetrics newM = runFullSuite<NewPipeline>(true);
+    testWidenedFingerDecisionRegression();
+    testWidenedFingerNegativeCases();
+    testStationaryJitterCannotRearmWideOverride();
+    testTruePalmProvenanceAndActiveCornerGuard();
+    testActivePalmEvidenceScopedAfterHistoryExpiry();
+    testRetroactiveActivePalmCancellationAfterHistoryExpiry();
     testPalmHistoryCornerRecovery();
     if (doCompare || jsonPath) {
         BenchMetrics oldM = runFullSuite<LegacyPipeline>(false);
