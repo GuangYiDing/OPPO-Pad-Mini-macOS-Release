@@ -18,6 +18,7 @@ import QuartzCore
 protocol OPDTopBarDelegate: AnyObject {
     func topBarDidTriggerAction(_ action: OPDTopBarAction, anchorRectInScreen: NSRect)
     func topBarDidSelectCandidate(index: Int, generation: UInt64)
+    func topBarDidSelectT9Alternative(syllable: String, generation: UInt64)
     func topBarDidTapPreeditRaw()
     func topBarDidToggleCandidateGrid()
     func topBarDidRequestMoreCandidates()
@@ -105,18 +106,37 @@ final class OPDTopBarView: NSView {
     var isGridExpanded: Bool = false { didSet { if oldValue != isGridExpanded { needsDisplay = true } } }
     var highlightUndo: Bool = false { didSet { if oldValue != highlightUndo { rebuildItems() } } }
     var quickTypeCandidates: [String] = [] { didSet { if oldValue != quickTypeCandidates { rebuildItems() } } }
+    var t9Available: Bool = false { didSet { if oldValue != t9Available { rebuildItems() } } }
+    var t9Enabled: Bool = false {
+        didSet {
+            guard oldValue != t9Enabled else { return }
+            pressedT9Alternative = nil
+            rebuildItems()
+            layoutComposingStrip()
+            if window != nil && !isHidden {
+                syncSublayers()
+            } else {
+                needsDisplay = true
+            }
+        }
+    }
 
     var candidateState: OPDCandidateSnapshot = .empty {
         didSet {
             guard oldValue != candidateState else { return }
-            if oldValue.generation != candidateState.generation { pressedCandidateIdx = nil }
+            if oldValue.generation != candidateState.generation {
+                pressedCandidateIdx = nil
+                pressedT9Alternative = nil
+            }
             let visualChanged =
                 oldValue.isComposing != candidateState.isComposing ||
                 oldValue.preedit != candidateState.preedit ||
                 oldValue.candidates != candidateState.candidates ||
                 oldValue.highlightedIndex != candidateState.highlightedIndex ||
                 oldValue.page != candidateState.page ||
-                oldValue.isLastPage != candidateState.isLastPage
+                oldValue.isLastPage != candidateState.isLastPage ||
+                oldValue.t9Alternatives != candidateState.t9Alternatives ||
+                oldValue.t9FilterSyllable != candidateState.t9FilterSyllable
             guard visualChanged else { return }
             let changedList = oldValue.candidates != candidateState.candidates || oldValue.isComposing != candidateState.isComposing
             if changedList {
@@ -129,7 +149,9 @@ final class OPDTopBarView: NSView {
                 oldValue.isComposing != candidateState.isComposing ||
                 oldValue.preedit != candidateState.preedit ||
                 oldValue.candidates != candidateState.candidates ||
-                oldValue.page != candidateState.page
+                oldValue.page != candidateState.page ||
+                oldValue.t9Alternatives != candidateState.t9Alternatives ||
+                oldValue.t9FilterSyllable != candidateState.t9FilterSyllable
             if layoutChanged {
                 layoutComposingStrip()
             }
@@ -163,7 +185,11 @@ final class OPDTopBarView: NSView {
         let frame: NSRect
     }
     private struct LaidOutCandidate {
-        let index: Int
+        enum Kind: Equatable {
+            case candidate(index: Int)
+            case t9Alternative(syllable: String)
+        }
+        let kind: Kind
         let text: String
         let frame: NSRect // in unscrolled content coords inside candidateClipRect
     }
@@ -279,17 +305,30 @@ final class OPDTopBarView: NSView {
     }
 
     func debugCandidateSnapshots() -> [(index: Int, text: String, frame: NSRect)] {
-        laidOutCandidates.map { c in
+        laidOutCandidates.compactMap { c in
+            guard case .candidate(let index) = c.kind else { return nil }
             let r = NSRect(x: candidateClipRect.minX + c.frame.minX - scrollOffsetX,
                            y: c.frame.minY,
                            width: c.frame.width,
                            height: c.frame.height)
-            return (c.index, c.text, r)
+            return (index, c.text, r)
+        }
+    }
+
+    func debugT9AlternativeSnapshots() -> [(syllable: String, frame: NSRect)] {
+        laidOutCandidates.compactMap { c in
+            guard case .t9Alternative(let syllable) = c.kind else { return nil }
+            let r = NSRect(x: candidateClipRect.minX + c.frame.minX - scrollOffsetX,
+                           y: c.frame.minY,
+                           width: c.frame.width,
+                           height: c.frame.height)
+            return (syllable, r)
         }
     }
 
     private var pressedID: String?
     private var pressedCandidateIdx: Int?
+    private var pressedT9Alternative: String?
     private var pressedPreedit: Bool = false
     private var pressedExpand: Bool = false
     private var isDraggingCandidates: Bool = false
@@ -342,7 +381,9 @@ final class OPDTopBarView: NSView {
             isChinese: isChineseActive,
             quickTypeCandidates: quickTypeCandidates,
             compact: isFloating,
-            highlightUndo: highlightUndo
+            highlightUndo: highlightUndo,
+            t9Available: t9Available,
+            t9Enabled: t9Enabled
         )
         laidOutItems.removeAll(keepingCapacity: true)
         if isSplitLayout {
@@ -422,11 +463,23 @@ final class OPDTopBarView: NSView {
         let minChipW: CGFloat = 44.0 // HI spec: even single-char candidates have >= 44 pt tap width!
         laidOutCandidates.removeAll(keepingCapacity: true)
         var cx: CGFloat = 0
-        for (idx, word) in candidateState.candidates.enumerated() {
-            let tw = cachedTextMetrics(word, font: candFont, fontTag: candTag).width
+        func appendChip(kind: LaidOutCandidate.Kind, text: String) {
+            let tw = cachedTextMetrics(text, font: candFont, fontTag: candTag).width
             let cw = round(max(minChipW, tw + (isFloating ? 20 : 30)))
-            laidOutCandidates.append(LaidOutCandidate(index: idx, text: word, frame: NSRect(x: cx, y: 0, width: cw, height: h)))
+            laidOutCandidates.append(LaidOutCandidate(
+                kind: kind,
+                text: text,
+                frame: NSRect(x: cx, y: 0, width: cw, height: h)
+            ))
             cx += cw + 4
+        }
+        if t9Enabled, let alternatives = candidateState.t9Alternatives {
+            for syllable in alternatives {
+                appendChip(kind: .t9Alternative(syllable: syllable), text: syllable)
+            }
+        }
+        for (idx, word) in candidateState.candidates.enumerated() {
+            appendChip(kind: .candidate(index: idx), text: word)
         }
         candidateContentWidth = max(0, cx - 4)
         let maxScroll = max(0, candidateContentWidth - candidateClipRect.width)
@@ -456,10 +509,12 @@ final class OPDTopBarView: NSView {
         isDraggingCandidates = false
         let oldID = pressedID
         let oldCand = pressedCandidateIdx
+        let oldT9 = pressedT9Alternative
         let oldPre = pressedPreedit
         let oldExp = pressedExpand
         pressedID = nil
         pressedCandidateIdx = nil
+        pressedT9Alternative = nil
         pressedPreedit = false
         pressedExpand = false
 
@@ -471,7 +526,10 @@ final class OPDTopBarView: NSView {
             } else if candidateClipRect.contains(pt) {
                 let localX = pt.x - candidateClipRect.minX + scrollOffsetX
                 if let hit = laidOutCandidates.first(where: { localX >= $0.frame.minX && localX <= $0.frame.maxX }) {
-                    pressedCandidateIdx = hit.index
+                    switch hit.kind {
+                    case .candidate(let index): pressedCandidateIdx = index
+                    case .t9Alternative(let syllable): pressedT9Alternative = syllable
+                    }
                 }
             }
         } else {
@@ -479,7 +537,8 @@ final class OPDTopBarView: NSView {
                 pressedID = hit.item.id
             }
         }
-        if pressedID != oldID || pressedCandidateIdx != oldCand || pressedPreedit != oldPre || pressedExpand != oldExp {
+        if pressedID != oldID || pressedCandidateIdx != oldCand || pressedT9Alternative != oldT9 ||
+           pressedPreedit != oldPre || pressedExpand != oldExp {
             needsDisplay = true
         }
     }
@@ -491,6 +550,7 @@ final class OPDTopBarView: NSView {
         if !isDraggingCandidates && abs(pt.x - dragStartPt.x) > 8.0 {
             isDraggingCandidates = true
             pressedCandidateIdx = nil
+            pressedT9Alternative = nil
         }
         if isDraggingCandidates {
             let maxScroll = max(0, candidateContentWidth - candidateClipRect.width)
@@ -503,10 +563,12 @@ final class OPDTopBarView: NSView {
     }
 
     private func handlePointerUp(at pt: NSPoint, cancelled: Bool) {
-        let hadPressed = (pressedID != nil || pressedCandidateIdx != nil || pressedPreedit || pressedExpand)
+        let hadPressed = (pressedID != nil || pressedCandidateIdx != nil ||
+                          pressedT9Alternative != nil || pressedPreedit || pressedExpand)
         defer {
             pressedID = nil
             pressedCandidateIdx = nil
+            pressedT9Alternative = nil
             pressedPreedit = false
             pressedExpand = false
             isDraggingCandidates = false
@@ -525,6 +587,10 @@ final class OPDTopBarView: NSView {
                 delegate?.topBarDidToggleCandidateGrid()
                 return
             }
+            if !isDraggingCandidates, let syllable = pressedT9Alternative, candidateClipRect.contains(pt) {
+                delegate?.topBarDidSelectT9Alternative(syllable: syllable, generation: candidateState.generation)
+                return
+            }
             if !isDraggingCandidates, let idx = pressedCandidateIdx, candidateClipRect.contains(pt) {
                 // Brief 70 ms accidental-tap guard right after candidate list refreshed while finger wasn't down
                 let sinceRefresh = CACurrentMediaTime() - lastCandidateRefreshTime
@@ -535,6 +601,11 @@ final class OPDTopBarView: NSView {
             let screenRect = window.map { $0.convertToScreen(convert(hit.frame, to: nil)) } ?? hit.frame
             delegate?.topBarDidTriggerAction(hit.item.action, anchorRectInScreen: screenRect)
         }
+    }
+
+    func injectSyntheticPointerTap(at pt: NSPoint) {
+        handlePointerDown(at: pt)
+        handlePointerUp(at: pt, cancelled: false)
     }
 
     // MARK: - Pure Sublayer Rendering (Per-Chip Native BGRA8 Cache, Zero 1 MB Full-Bar Upload!)
@@ -652,12 +723,33 @@ final class OPDTopBarView: NSView {
             if localX + c.frame.width < 0 || localX > candidateClipRect.width { continue }
             guard slot < candidateChipLayers.count else { break }
 
-            let isSel = (c.index == pressedCandidateIdx)
-            let isTop = (c.index == candidateState.highlightedIndex)
+            let isT9: Bool
+            let isSel: Bool
+            let isTop: Bool
+            let isActiveT9Filter: Bool
+            switch c.kind {
+            case .candidate(let index):
+                isT9 = false
+                isSel = index == pressedCandidateIdx
+                isTop = index == candidateState.highlightedIndex
+                isActiveT9Filter = false
+            case .t9Alternative(let syllable):
+                isT9 = true
+                isSel = syllable == pressedT9Alternative
+                isTop = false
+                isActiveT9Filter = syllable == candidateState.t9FilterSyllable
+            }
             let stateTag = isSel ? 2 : (isTop ? (isSplitLayout ? 3 : 1) : 0)
-            let chipKey = "c|\(c.text)|\(stateTag)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(c.frame.width))x\(Int(c.frame.height))@\(scaleTag)"
-            let bg: OPDRGBA? = isSel ? pal.standardKeyPressedBg : (isSplitLayout && isTop ? pal.standardKeyBg : nil)
-            let fg = pal.primaryFg
+            let chipKey = "\(isT9 ? "t9" : "c")|\(c.text)|\(isActiveT9Filter ? 4 : stateTag)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(c.frame.width))x\(Int(c.frame.height))@\(scaleTag)"
+            let bg: OPDRGBA?
+            let fg: OPDRGBA
+            if isT9 {
+                bg = (isSel || isActiveT9Filter) ? pal.accentKeyPressedBg : pal.accentKeyBg
+                fg = pal.accentFg
+            } else {
+                bg = isSel ? pal.standardKeyPressedBg : (isSplitLayout && isTop ? pal.standardKeyBg : nil)
+                fg = pal.primaryFg
+            }
             let img = cachedTextChipImage(
                 cacheKey: chipKey,
                 size: c.frame.size,

@@ -231,6 +231,7 @@ enum OPDTopBarAction: Equatable {
     case pasteAndGo
     case clearField
     case quickType(index: Int, text: String)
+    case toggleT9
     case openMoreMenu
     case spacer
 }
@@ -861,7 +862,9 @@ enum OPDKeyboardLayoutBuilder {
         isChinese: Bool,
         quickTypeCandidates: [String],
         compact: Bool,
-        highlightUndo: Bool = false
+        highlightUndo: Bool = false,
+        t9Available: Bool = false,
+        t9Enabled: Bool = false
     ) -> [OPDTopBarItem] {
         switch context {
         case .password:
@@ -882,6 +885,10 @@ enum OPDKeyboardLayoutBuilder {
                 OPDTopBarItem(id: "url_sp",  action: .spacer, isFlexible: true, minWidth: 8),
                 OPDTopBarItem(id: "url_pg",  label: compact ? OPDL10n.s(en: "Go", zh: "前往") : OPDL10n.s(en: "Paste and Go", zh: "粘贴并前往"), symbol: "arrow.right.circle", action: .pasteAndGo, isEmphasized: true, minWidth: compact ? 58 : 96),
             ]
+            if t9Available {
+                items.append(OPDTopBarItem(id: "tb_t9", label: "T9", action: .toggleT9,
+                                           isEmphasized: t9Enabled, minWidth: 44))
+            }
             if !compact {
                 items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
             }
@@ -895,6 +902,10 @@ enum OPDKeyboardLayoutBuilder {
                 OPDTopBarItem(id: "em_sp",  action: .spacer, isFlexible: true, minWidth: 8),
                 OPDTopBarItem(id: "em_paste", label: OPDL10n.s(en: "Paste", zh: "粘贴"), symbol: "doc.on.clipboard", action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v), minWidth: 56),
             ]
+            if t9Available {
+                items.append(OPDTopBarItem(id: "tb_t9", label: "T9", action: .toggleT9,
+                                           isEmphasized: t9Enabled, minWidth: 44))
+            }
             if !compact {
                 items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
             }
@@ -917,6 +928,10 @@ enum OPDKeyboardLayoutBuilder {
                     OPDTopBarItem(id: "tm_sp", action: .spacer, isFlexible: true, minWidth: 4),
                 ]
             }
+            if t9Available {
+                items.append(OPDTopBarItem(id: "tb_t9", label: "T9", action: .toggleT9,
+                                           isEmphasized: t9Enabled, minWidth: 44))
+            }
             items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: compact ? 36 : 44))
             return items
 
@@ -936,6 +951,16 @@ enum OPDKeyboardLayoutBuilder {
                     id: "tb_redo",
                     symbol: "arrow.uturn.forward",
                     action: .combo(mods: OPDHidMod.cmd | OPDHidMod.shift, usage: OPDHidKey.z),
+                    minWidth: 44
+                ))
+            }
+
+            if t9Available {
+                items.append(OPDTopBarItem(
+                    id: "tb_t9",
+                    label: "T9",
+                    action: .toggleT9,
+                    isEmphasized: t9Enabled,
                     minWidth: 44
                 ))
             }
@@ -1015,8 +1040,12 @@ enum OPDKeyboardLayoutBuilder {
         isPortrait: Bool = true,
         landscapeStyle: OPDLandscapeLayoutStyle = .comfort,
         contextKind: OPDInputContextKind = .normal,
-        keymap: OPDSystemKeymap? = nil
+        keymap: OPDSystemKeymap? = nil,
+        isT9Mode: Bool = false
     ) -> [[OPDKeySpec]] {
+        if isT9Mode {
+            return t9Rows(compact: compact, contextKind: contextKind)
+        }
         if compact && layer != .letters {
             return floatingSymbols(layer: layer, isChinese: isChinese, context: contextKind)
         }
@@ -1050,6 +1079,54 @@ enum OPDKeyboardLayoutBuilder {
             let separator = OPDKeySpec(id: "split_gap_\(rIdx)", role: .spacer)
             return left + [separator] + right
         }
+    }
+
+    private static func t9Rows(compact: Bool, contextKind: OPDInputContextKind) -> [[OPDKeySpec]] {
+        let rows: [[OPDKeySpec]] = [
+            [t9Digit(1), t9Digit(2, letters: "ABC"), t9Digit(3, letters: "DEF")],
+            [t9Digit(4, letters: "GHI"), t9Digit(5, letters: "JKL"), t9Digit(6, letters: "MNO")],
+            [t9Digit(7, letters: "PQRS"), t9Digit(8, letters: "TUV"), t9Digit(9, letters: "WXYZ")],
+        ]
+        let zero = t9Digit(0)
+        let delete = OPDKeySpec(id: "bs", role: .backspace, style: .function, weight: 1.1,
+                                sfSymbol: "delete.left")
+        let space = OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 3.4)
+        let enter = returnKey(contextKind: contextKind, compact: compact, weight: 1.25)
+        let functions: [OPDKeySpec]
+        if compact {
+            functions = [zero, delete, space, enter]
+        } else {
+            functions = [
+                OPDKeySpec(id: "globe", role: .globe, style: .function, weight: 0.82, sfSymbol: "globe"),
+                zero,
+                delete,
+                space,
+                enter,
+                OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 0.9,
+                           sfSymbol: "keyboard.chevron.compact.down"),
+            ]
+        }
+        return rows + [functions]
+    }
+
+    private static func t9Digit(_ digit: Int, letters: String? = nil) -> OPDKeySpec {
+        let label = letters.map { "\(digit) \($0)" } ?? String(digit)
+        let usage: UInt8 = digit == 0 ? OPDHidKey.num0 : OPDHidKey.num1 + UInt8(digit - 1)
+        return OPDKeySpec(
+            id: "t9_\(digit)",
+            role: .character(
+                usage: usage,
+                primaryShift: false,
+                label: label,
+                shiftedLabel: label,
+                flickLabel: nil,
+                flickUsage: nil,
+                flickShift: false,
+                variants: []
+            ),
+            style: .standard,
+            weight: 1.08
+        )
     }
 
     static func returnKey(contextKind: OPDInputContextKind, compact: Bool, weight: CGFloat) -> OPDKeySpec {
