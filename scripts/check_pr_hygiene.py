@@ -154,8 +154,15 @@ GATE_C_MACOS_EXACT = {
     "scripts/firmware_pins.py",
     "tests/test_ota_pipeline.py",
     "tests/test_opd_linkd.py",
+    "tests/test_unixnu_kernel_patches.py",  # Includes the macOS rotation CLI probe.
+    "tests/unlock_host_test.cpp",  # Also compiled as Objective-C++ on macOS.
     "tests/corefp_shim_host_test.c",
     "board/opd2515/configs/unixnu.toml.template",
+    "board/opd2515/package/Opd2515IdleDisplayProto.h",
+    "board/opd2515/package/Opd2515KbdProto.h",
+    "board/opd2515/package/Opd2515OrientProto.h",
+    "board/opd2515/package/Opd2515TouchGesture.h",
+    "board/opd2515/package/Opd2515TouchProto.h",
 }
 
 RE_SMMU_BYPASS = re.compile(r"\bS2CR\s*\[\s*0\s*\]\s*=\s*0x0*10000\b", re.IGNORECASE)

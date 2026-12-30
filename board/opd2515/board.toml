@@ -265,6 +265,79 @@ text_fixups = [
   #    touching CLinkD (port 49633).
   "rapportd,f77cc,c1050054,61000054",
   "rapportd,1290b4,e0031aaa,e0031faa",
+  # SkyLight fractional HiDPI (26C5035r .01 UUID 7c9b5fa1-846d-3cde-85d2-750588409133,
+  # RX base VA 0x180400000). At emplace VA 0x18291e45c branch to 160 B of RX padding
+  # at 0x1826aed00..0x1826aed9f, replay mov v3.16b, v8.16b, then return to Mode::Mode
+  # at 0x18291e460. All guard misses pass the original arguments through.
+  # Require a 2x override (w28 == 2, w6 == 0), a non-null built-in SLCADisplay (x24,
+  # bit 2 at +0xad8), vendor/model 0x0610/0x2515 at +0x428, and both panel and CA
+  # timing dimensions 1680x2520. Map 1344x2016 to s0 = 2.5f and 1280x1920 to
+  # s0 = 2.625f, with native w2/w3 = 1680/2520 and pipe scales s1 = s2 = 1.0f.
+  # Fractional HiDPI uses 14 SkyLight, 21 QuartzCore and 1 AppKit fixup (77/128 total with the 41 above).
+  "dyld_shared_cache_arm64e.01,22aed00,00000000000000000000000000000000,031da84e9f0b0071a104005486040035",
+  "dyld_shared_cache_arm64e.01,22aed10,00000000000000000000000000000000,780400b408636b3928041036081742f9",
+  "dyld_shared_cache_arm64e.01,22aed20,00000000000000000000000000000000,09c280d2a9a2c4f21f0109eb81030054",
+  "dyld_shared_cache_arm64e.01,22aed30,00000000000000000000000000000000,a80341f91f411af121030054a8af40f9",
+  "dyld_shared_cache_arm64e.01,22aed40,00000000000000000000000000000000,1f6127f1c1020054e801391e1f411a71",
+  "dyld_shared_cache_arm64e.01,22aed50,00000000000000000000000000000000,61020054c801391e1f61277101020054",
+  "dyld_shared_cache_arm64e.01,22aed60,00000000000000000000000000000000,5f0015f1a10000547f801ff181010054",
+  "dyld_shared_cache_arm64e.01,22aed70,00000000000000000000000000000000,0090201e060000145f0014f101010054",
+  "dyld_shared_cache_arm64e.01,22aed80,00000000000000000000000000000000,7f001ef1c100005400b0201e02d28052",
+  "dyld_shared_cache_arm64e.01,22aed90,00000000000000000000000000000000,033b815201102e1e02102e1eb1bd0914",
+  "dyld_shared_cache_arm64e.01,251e45c,031da84e,2942f617",
+  # WSCompositeDestination stores the scale at +0x68. Keep the original float
+  # instead of s0 rounded down by fcvtzu/ucvtf (2.5f and 2.625f would both become 2.0f).
+  # CreateWithIOSurface    VA 0x1826efaa4: str s11, [x20, #0x68]
+  # CreateWithMetalTexture VA 0x182886990: str s8,  [x23, #0x68]
+  "dyld_shared_cache_arm64e.01,22efaa4,806a00bd,8b6a00bd",
+  "dyld_shared_cache_arm64e.01,2486990,e06a00bd,e86a00bd",
+  # QuartzCore CA::OGL::capture_backdrop (26C5035r .03 UUID 12c09024-bd03-321f-989a-28512b5971dd,
+  # RX base 0x188400000, QuartzCore __TEXT 0x18de24000). The fractional path enters
+  # 0x18decab60 with x28 = 0. Translate A and B separately, scale finite axes by
+  # float(Renderer.device_scale), and use 1.0 for each infinite axis. When both
+  # axes are infinite, keep the translated shape and skip the scale call.
+  # Save A in x28 and [sp, #0x2d0], then loop for B from [group, #0x2a8]. Reuse
+  # the original exterior intersection at 0x18decaa9c and its edge replication flag.
+  # The guard at 0x18decaad0 sends a NULL intersection to the same A cleanup as
+  # a failed second pass. Other paths retain their NULL exit at 0x18decac48.
+  "dyld_shared_cache_arm64e.03,5acaad0,e00314aa37008052f4bb40f9f80f41f9,b40800b4e00314aa37008052f4bb40f9",
+  "dyld_shared_cache_arm64e.03,5acab60,f44310919f7e06a9e1c31191987efe97,e10a5b2919a20a94c00300b4fb0300aa",
+  "dyld_shared_cache_arm64e.03,5acab70,89224d293f01086b28c1881ae9731f32,f4431091e1c31191957efe97892a4d29",
+  "dyld_shared_cache_arm64e.03,5acab80,2001271e0101271e2034a04e0004044e,e8731f32e01a40fd0040621e02102e1e",
+  "dyld_shared_cache_arm64e.03,5acab90,813640fd21a4200f21d8614e0802f092,5f01086b019c221e3f01086b009c221e",
+  "dyld_shared_cache_arm64e.03,5acaba0,020d084e411ca06e823240fd42a4200f,4081487a48010054e0031baae1031f2a",
+  "dyld_shared_cache_arm64e.03,5acabb0,42d8614e0804e092030d084e601c626e,e2031f2af2a00a94f60300aae0031baa",
+  "dyld_shared_cache_arm64e.03,5acabc0,e21a40fd03106e1e4020631e80020054,fb0316aafe5eff97db0000b49cf6ffb5",
+  "dyld_shared_cache_arm64e.03,5acabd0,0802f0920401679e83e4e16e6304084e,fc031baafc6b01f9205741f920fcffb5",
+  "dyld_shared_cache_arm64e.03,5acabe0,4508601e061ca04ea604086ec01ca36e,7cfbffb4e06b41f9f55eff97d8ffff17",
+  # QuartzCore CA::OGL::Renderer::render (26C5035r, VA 0x18df3c5d4).
+  # Convert clip_bounds from pixels to points for fractional scales too.
+  # Branch to 0x18df3c704 at 1.0x. Fall through with device_scale in d2
+  # for the existing zero check at 0x18df3c5e4 and reciprocal calculation.
+  "dyld_shared_cache_arm64e.03,5b3c5d4,48f342391f05007141090054621a40fd,621a40fd03106e1e4020631e20090054",
+  # SkyLight MetalContext::ClearScissor (26C5035r, VA 0x18292aa4c).
+  # Round both fractional extents up to cover the final row and column.
+  "dyld_shared_cache_arm64e.01,252aa4c,4300791e6400791e,4300691e6400691e",
+  # QuartzCore Renderer::render, guarded sparse dirty shape (VA 0x18df3cac8).
+  # Use device_scale for finite bounds and preserve the infinite-bounds path.
+  "dyld_shared_cache_arm64e.03,5b3cac8,03106e1e4020631e800200540802f092,2020631ea00200544820601e2d080054",
+  "dyld_shared_cache_arm64e.03,5b3cad8,0401679e83e4e06e6304084e4508611e,610a5b292800022ae8000035e01340f9",
+  "dyld_shared_cache_arm64e.03,5b3cae8,261ca14ea604086ec11ca36e4508601e,4040621e0140201e23d90894a00700b5",
+  "dyld_shared_cache_arm64e.03,5b3caf8,061ca04ea604086ec01ca36e0304185e,380000140090c24f2190c24f07000014",
+  # QuartzCore prepare_layer_image, prepare_layer and prepare_layers_roi.
+  # Load the floating-point device_scale for fractional layer geometry.
+  "dyld_shared_cache_arm64e.03,5abed94,885243391f050071610fff5488d240b9,88d240b96800003488524339480f0736",
+  "dyld_shared_cache_arm64e.03,5abedd8,0001621e,801a40fd",
+  "dyld_shared_cache_arm64e.03,5b6cad4,88524339f9031aaa1f050071c1b6ff54,88d240b96800003488524339a8b00736",
+  "dyld_shared_cache_arm64e.03,5b6cb1c,0001621e,801a40fd",
+  "dyld_shared_cache_arm64e.03,5b6d028,a85243391f050071,a01a40fd06000014",
+  # prepare_layer_image framing: use device_scale as the geometryScale divisor.
+  "dyld_shared_cache_arm64e.03,5abc7e0,e202621e,821a40fd",
+  # AppKit -[NSCGSWindow _updateLayer] (VA 0x18b0e675c): fmov d0, #2.0 -> #2.625.
+  # At 2.5x and 2.625x keep the window root layer out of box-filter rasterization.
+  # Otherwise QuartzCore collect_surfaces stops at that surface (bit 2 at +0x9c),
+  # cutting off cross-window Liquid Glass / BentoBackdrop capture.
+  "dyld_shared_cache_arm64e.03,2ce675c,0010601e,00b0601e",
 ]
 # Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
 # owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,

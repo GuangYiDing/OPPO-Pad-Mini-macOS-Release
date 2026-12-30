@@ -14,9 +14,8 @@
 
 #include <dlfcn.h>
 #include <math.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <unistd.h>
+#include <atomic>
 #include <string>
 #include <vector>
 #include "Opd2515TouchGesture.h"
@@ -25,6 +24,12 @@
 #include "OPDUnlockCore.h"
 #include "OPDIdleDisplayStatus.h"
 #include <notify.h>
+
+#define OPD_DISPLAY_SCALE_EMBEDDED
+#define OPD_DISPLAY_SCALE_DAEMON
+#include "../opd-display-scale.m"
+#undef OPD_DISPLAY_SCALE_DAEMON
+#undef OPD_DISPLAY_SCALE_EMBEDDED
 
 void OPDObserveIdleLock(void (^handler)(void)) {
     static dispatch_once_t once;
@@ -176,137 +181,22 @@ static CGError callSLSSetDisplayRotation(CGDirectDisplayID d, uint32_t deg) {
     return fn(d, deg);
 }
 
-static void snapshotDisplayScaleAndHz(CGDirectDisplayID d, double *outEff, double *outHz) {
-    if (outEff) *outEff = 0.0;
-    if (outHz) *outHz = 0.0;
-    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return;
-    size_t w = CGDisplayModeGetWidth(cur), h = CGDisplayModeGetHeight(cur);
-    double hz = CGDisplayModeGetRefreshRate(cur);
-    CGDisplayModeRelease(cur);
-    size_t shortSide = w < h ? w : h;
-    if (outEff) *outEff = shortSide ? (1680.0 / (double)shortSide) : 0.0;
-    if (outHz) *outHz = (hz > 0.0 && isfinite(hz)) ? hz : 0.0;
-}
-
-static double currentEffectiveScale(CGDirectDisplayID d) {
-    double eff = 0.0;
-    snapshotDisplayScaleAndHz(d, &eff, NULL);
-    return eff;
-}
-
-static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff, double targetHz) {
-    if (targetEff <= 0.5) return;
-    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return;
-    size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
-    double curHz = CGDisplayModeGetRefreshRate(cur);
-    BOOL landscape = (cw > ch);
-    CGDisplayModeRelease(cur);
-
-    double desiredHz = (targetHz > 0.0 && isfinite(targetHz))
-        ? targetHz
-        : ((curHz > 0.0 && isfinite(curHz)) ? curHz : 0.0);
-
-    size_t shortTarget = (size_t)llround(1680.0 / targetEff);
-    size_t longTarget  = (size_t)llround(2520.0 / targetEff);
-    size_t tw = landscape ? longTarget : shortTarget;
-    size_t th = landscape ? shortTarget : longTarget;
-    if (cw == tw && ch == th &&
-        (targetHz <= 0.0 || !isfinite(targetHz) ||
-         (curHz > 0.0 && isfinite(curHz) && fabs(curHz - targetHz) <= 0.5))) {
-        return;
+static void preserveHiDPIMode(CGDirectDisplayID d, OPDModeSnapshot saved, int32_t fromDeg, int32_t toDeg,
+                              OPDModeGuard preferenceUnchanged) {
+    if (!saved.width || !saved.height) return;
+    CGError err = opdRestoreRotatedMode(d, saved, fromDeg, toDeg, preferenceUnchanged);
+    if (err != kCGErrorSuccess) {
+        NSLog(@"OPD2515 failed to restore %zux%zu @ %.1f Hz after rotation, err=%d",
+              saved.width, saved.height, saved.hz, err);
     }
-
-    NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
-    CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
-    if (!modes) return;
-
-    CGDisplayModeRef best = NULL;
-    double bestDiff = 1e9;
-    double bestHzDiff = 1e9;
-    double bestHz = -1.0;
-    for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
-        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
-        size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
-        size_t pw = CGDisplayModeGetPixelWidth(m);
-        if (pw != w * 2) continue;
-        if ((landscape && w <= h) || (!landscape && h <= w)) continue;
-        double diff = fabs((double)w - (double)tw) + fabs((double)h - (double)th);
-        double hz = CGDisplayModeGetRefreshRate(m);
-        double hzDiff = (desiredHz > 0.0) ? fabs(hz - desiredHz) : 0.0;
-        BOOL better = NO;
-        if (!best || diff < bestDiff - 0.01) {
-            better = YES;
-        } else if (fabs(diff - bestDiff) <= 0.01) {
-            if (desiredHz > 0.0) {
-                if (hzDiff < bestHzDiff - 0.01 ||
-                    (fabs(hzDiff - bestHzDiff) <= 0.01 && hz > bestHz)) {
-                    better = YES;
-                }
-            } else if (hz > bestHz) {
-                better = YES;
-            }
-        }
-        if (better) {
-            bestDiff = diff;
-            bestHzDiff = hzDiff;
-            bestHz = hz;
-            best = m;
-        }
-    }
-    if (best && bestDiff <= 4.0) {
-        CGDisplayConfigRef cfg = NULL;
-        if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
-            CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);
-            CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently);
-        }
-    }
-    CFRelease(modes);
 }
 
 static uint32_t readCurrentEffectiveScaleMilli(CGDirectDisplayID d) {
-    double eff = currentEffectiveScale(d);
+    OPDModeSnapshot current = opdSnapshotDisplayMode(d);
+    double eff = opdEffectiveScale(current.width, current.height);
     if (eff <= 0.5) return 0u;
     return opd_unlock::clampDisplayScaleMilli((uint32_t)llround(eff * 1000.0));
 }
-
-static constexpr const char *kUnlockDaemonSockPath = "/var/run/org.unixnu.opdunlock.sock";
-
-static bool unlockDaemonRpc(const std::string &reqJson, std::string &respJson) {
-    respJson.clear();
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return false;
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-    struct timeval tv = { 1, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    struct sockaddr_un addr = {};
-    addr.sun_family = AF_UNIX;
-    strlcpy(addr.sun_path, kUnlockDaemonSockPath, sizeof(addr.sun_path));
-    if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
-        close(fd);
-        return false;
-    }
-    std::string line = reqJson + "\n";
-    size_t off = 0;
-    while (off < line.size()) {
-        ssize_t w = write(fd, line.data() + off, line.size() - off);
-        if (w <= 0) { close(fd); return false; }
-        off += static_cast<size_t>(w);
-    }
-    char buf[2048];
-    ssize_t n;
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        respJson.append(buf, static_cast<size_t>(n));
-        if (respJson.find('\n') != std::string::npos || respJson.size() > 8192) break;
-    }
-    close(fd);
-    return !respJson.empty();
-}
-
-typedef CFUUIDRef (*CGDisplayCreateUUIDFromDisplayIDFn)(CGDirectDisplayID display);
 
 static std::vector<opd2515_orient::OnlineDisplayInfo> collectOnlineDisplays(void) {
     std::vector<opd2515_orient::OnlineDisplayInfo> out;
@@ -321,7 +211,9 @@ static std::vector<opd2515_orient::OnlineDisplayInfo> collectOnlineDisplays(void
         CGDirectDisplayID d = ids[i];
         opd2515_orient::OnlineDisplayInfo info = {};
         info.displayId        = static_cast<uint32_t>(d);
-        info.isBuiltin        = CGDisplayIsBuiltin(d) ? true : false;
+        // NativeLegacyDisplay can report an external sink as built-in even
+        // when the panel is offline. Classify once using the OPD vendor/model.
+        info.isBuiltin        = isOPD2515Display(d);
         info.isMain           = (d == mainId);
         info.isInMirrorSet    = CGDisplayIsInMirrorSet(d) ? true : false;
         info.mirrorsDisplayId = static_cast<uint32_t>(CGDisplayMirrorsDisplay(d));
@@ -345,41 +237,21 @@ static std::vector<opd2515_orient::OnlineDisplayInfo> collectOnlineDisplays(void
     return out;
 }
 
-static CGDirectDisplayID resolveBuiltinDisplayID(void) {
-    const auto list = collectOnlineDisplays();
-    return static_cast<CGDirectDisplayID>(
-        opd2515_orient::selectBuiltinDisplayId(list.data(), list.size(), static_cast<uint32_t>(CGMainDisplayID())));
+static CGDirectDisplayID panelInList(const std::vector<opd2515_orient::OnlineDisplayInfo> &displays) {
+    for (const auto &display : displays) {
+        if (display.isBuiltin) return display.displayId;
+    }
+    return kCGNullDirectDisplay;
 }
 
-static std::string copyBuiltinDisplayUuid(CGDirectDisplayID builtinId) {
-    static CGDisplayCreateUUIDFromDisplayIDFn fn = NULL;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        void *h = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/ColorSync.framework/ColorSync", RTLD_LAZY);
-        if (h) fn = (CGDisplayCreateUUIDFromDisplayIDFn)dlsym(h, "CGDisplayCreateUUIDFromDisplayID");
-        if (!fn) fn = (CGDisplayCreateUUIDFromDisplayIDFn)dlsym(RTLD_DEFAULT, "CGDisplayCreateUUIDFromDisplayID");
-    });
-    if (fn && builtinId != kCGNullDirectDisplay) {
-        CFUUIDRef uuid = fn(builtinId);
-        if (uuid) {
-            CFStringRef s = CFUUIDCreateString(kCFAllocatorDefault, uuid);
-            CFRelease(uuid);
-            if (s) {
-                char buf[96] = {};
-                if (CFStringGetCString(s, buf, sizeof(buf), kCFStringEncodingUTF8) && buf[0] != '\0') {
-                    CFRelease(s);
-                    return std::string(buf);
-                }
-                CFRelease(s);
-            }
-        }
-    }
+static NSString *copyBuiltinDisplayUuid(CGDirectDisplayID builtinId) {
+    NSString *uuid = opdDisplayUUID(builtinId);
+    if (uuid.length) return uuid;
     // Fallback: query non-external NativeLegacyDisplay IOMFBUUID directly from IORegistry
     CFMutableDictionaryRef match = IOServiceMatching("NativeLegacyDisplay");
-    if (!match) return {};
+    if (!match) return nil;
     io_iterator_t iter = 0;
-    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) return {};
-    std::string out;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) return nil;
     io_service_t svc = 0;
     while ((svc = IOIteratorNext(iter)) != 0) {
         CFTypeRef extRef = IORegistryEntryCreateCFProperty(svc, CFSTR("external"), kCFAllocatorDefault, 0);
@@ -388,29 +260,26 @@ static std::string copyBuiltinDisplayUuid(CGDirectDisplayID builtinId) {
         if (!isExt) {
             CFTypeRef uRef = IORegistryEntryCreateCFProperty(svc, CFSTR("IOMFBUUID"), kCFAllocatorDefault, 0);
             if (uRef && CFGetTypeID(uRef) == CFStringGetTypeID()) {
-                char buf[96] = {};
-                if (CFStringGetCString((CFStringRef)uRef, buf, sizeof(buf), kCFStringEncodingUTF8) && buf[0] != '\0') {
-                    out = buf;
-                }
+                uuid = (__bridge NSString *)uRef;
             }
             if (uRef) CFRelease(uRef);
             IOObjectRelease(svc);
-            if (!out.empty()) break;
+            if (uuid.length) break;
         } else {
             IOObjectRelease(svc);
         }
     }
     IOObjectRelease(iter);
-    return out;
+    return uuid;
 }
 
 static void guardExternalDisplaysAfterRotation(uint32_t tabletTargetDeg,
                                                const std::vector<opd2515_orient::OnlineDisplayInfo> &beforeList) {
     const auto afterList = collectOnlineDisplays();
-    const uint32_t builtinId = opd2515_orient::selectBuiltinDisplayId(
-        afterList.data(), afterList.size(), static_cast<uint32_t>(CGMainDisplayID()));
+    const CGDirectDisplayID builtinId = panelInList(afterList);
+    if (!builtinId) return;
     for (const auto &ext : afterList) {
-        if (!opd2515_orient::isExternalOnlineDisplay(ext, builtinId)) continue;
+        if (ext.isBuiltin) continue;
         uint32_t prevDeg = ext.rotationDeg;
         for (const auto &b : beforeList) {
             if (b.displayId == ext.displayId) {
@@ -426,7 +295,9 @@ static void guardExternalDisplaysAfterRotation(uint32_t tabletTargetDeg,
 }
 
 static int32_t readCurrentDisplayRotationDeg(void) {
-    double r = CGDisplayRotation(resolveBuiltinDisplayID());
+    CGDirectDisplayID d = resolveBuiltinDisplayID();
+    if (!d) return 0;
+    double r = CGDisplayRotation(d);
     return (int32_t)opd2515_kbd::normalizeRotationDeg((int)llround(r));
 }
 
@@ -436,6 +307,42 @@ static BOOL isSessionOnConsole(void) {
     NSNumber *onCon = sess[(__bridge NSString *)kCGSessionOnConsoleKey];
     if (!onCon) return YES;
     return onCon.boolValue;
+}
+
+// LoginWindow also runs this bridge on the console. Only the signed-in
+// desktop owner can promote WindowServer preferences to a permanent snapshot.
+static BOOL isDesktopScaleOwner(void) {
+    const uid_t uid = geteuid();
+    if (uid < 500) return NO;  // Same LoginWindow boundary as OPDLiquidGlassUI.
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    NSNumber *userID = session[(__bridge NSString *)kCGSessionUserIDKey];
+    NSString *name = session[(__bridge NSString *)kCGSessionUserNameKey];
+    return session[(__bridge NSString *)kCGSessionOnConsoleKey] == (__bridge id)kCFBooleanTrue &&
+           session[(__bridge NSString *)kCGSessionLoginDoneKey] == (__bridge id)kCFBooleanTrue &&
+           opdDisplayInteger(userID) && userID.longLongValue == uid &&
+           [name isKindOfClass:NSString.class] && name.length && [name isEqualToString:NSUserName()];
+}
+
+static bool savedPanelModeMatches(NSDictionary *sets, NSString *uuid, CGDisplayModeRef mode) {
+    const auto saved = opdPanelPreference(sets, uuid);
+    if (!mode || !saved.shortPt) return false;
+    const size_t w = CGDisplayModeGetWidth(mode), h = CGDisplayModeGetHeight(mode);
+    const size_t pw = CGDisplayModeGetPixelWidth(mode), ph = CGDisplayModeGetPixelHeight(mode);
+    const bool nativeOneX = saved.backing == 1.0 && saved.shortPt == 1680 && saved.longPt == 2520;
+    return saved.shortPt == std::min(w, h) && saved.longPt == std::max(w, h) &&
+           (nativeOneX || opdModeBacking(mode) != OPDBackingInvalid) &&
+           w * saved.backing == pw && h * saved.backing == ph;
+}
+
+// Passive repair must yield to a newer desktop choice, even if it arrives
+// while CoreGraphics is staging the same-size backing change.
+static CGError repairDesktopBacking(CGDirectDisplayID d, CGDisplayModeRef expected, CGDisplayModeRef best) {
+    if (!best) return kCGErrorRangeCheck;
+    if (opdModeMatches(expected, best)) return kCGErrorSuccess;
+
+    return opdConfigureMode(d, best, kCGConfigureForSession, ^BOOL{
+        return isSessionOnConsole() && opdLiveModeUnchanged(d, expected);
+    });
 }
 
 typedef void (*CoreDockSendNotifFn)(CFStringRef notification, void *unused);
@@ -478,6 +385,8 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     io_object_t           _interestNotif;
     io_service_t          _ctrlService;
     NSTimer              *_pollTimer;
+    id                    _screenObserver;
+    id                    _sessionObserver;
 
     uint32_t _mode;
     uint32_t _modeSeq;
@@ -489,6 +398,10 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     BOOL     _hasExternalDisplay;
     int32_t  _externalDisplayRotDeg;
     dispatch_queue_t _displaySyncQueue;
+    // Main owns start/stop. The worker queues also check the captured run.
+    std::atomic<bool> _started;
+    std::atomic<uint64_t> _lifecycleToken;
+    std::atomic<uint64_t> _scaleCheckGeneration;
     dispatch_queue_t _hidIoQueue;
     BOOL     _rotationAnimation;
     BOOL     _rotationHUD;
@@ -508,12 +421,19 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     opd2515_touch::GestureConfig _cfg;
 }
 
+- (BOOL)isCurrentLifecycle:(uint64_t)token {
+    return _started.load() && token == _lifecycleToken.load();
+}
+
 static void onServiceInterest(void *refcon, io_service_t service, uint32_t messageType, void *messageArgument) {
     (void)service; (void)messageArgument;
     if (messageType == kIOMessageServicePropertyChange) {
-        OPDTouchBridge *self = (__bridge OPDTouchBridge *)refcon;
+        OPDTouchBridge *bridge = (__bridge OPDTouchBridge *)refcon;
+        const uint64_t token = bridge->_lifecycleToken.load();
+        __weak OPDTouchBridge *weakBridge = bridge;
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self handleKernelModePropertyChange];
+            OPDTouchBridge *s = weakBridge;
+            if ([s isCurrentLifecycle:token]) [s handleKernelModePropertyChange];
         });
     }
 }
@@ -580,6 +500,9 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         _imuOrientSeq = 0;
         _displayRotDeg = 0;
         _displayScaleMilli = 0u;
+        std::atomic_init(&_started, false);
+        std::atomic_init(&_lifecycleToken, uint64_t{0});
+        std::atomic_init(&_scaleCheckGeneration, uint64_t{0});
         _displaySyncQueue = dispatch_queue_create("org.unixnu.opdtouch.displaysync", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_attr_t hiAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         _hidIoQueue = dispatch_queue_create("org.unixnu.opdtouch.hidio", hiAttr);
@@ -593,20 +516,28 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)start {
+    if (_started.load()) return;
+    const uint64_t token = ++_lifecycleToken;
+    _started = true;
+    __weak OPDTouchBridge *weakSelf = self;
     [self loadMacOSTrackpadPreferencesIntoCfg];
     _displayRotDeg = readCurrentDisplayRotationDeg();
     _cfg.displayRotation = (uint8_t)((_displayRotDeg / 90) & 3);
     [self setupIOKitBridge];
     [self setupExternalKeyboardMonitor];
     [self setupDistributedNotifications];
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(onScreenParametersChanged:)
-                                                 name:NSApplicationDidChangeScreenParametersNotification
-                                               object:nil];
-    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self
-                                                           selector:@selector(onSessionDidBecomeActive:)
-                                                               name:NSWorkspaceSessionDidBecomeActiveNotification
-                                                             object:nil];
+    _screenObserver = [[NSNotificationCenter defaultCenter]
+        addObserverForName:NSApplicationDidChangeScreenParametersNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            OPDTouchBridge *s = weakSelf;
+            if ([s isCurrentLifecycle:token]) [s onScreenParametersChanged:note];
+        }];
+    _sessionObserver = [NSWorkspace.sharedWorkspace.notificationCenter
+        addObserverForName:NSWorkspaceSessionDidBecomeActiveNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            OPDTouchBridge *s = weakSelf;
+            if ([s isCurrentLifecycle:token]) [s onSessionDidBecomeActive:note];
+        }];
     [self pullFromKernelNotify:NO];
     [self pushConfigToKernelWithMode:0];
     [self clearAllKeys];
@@ -616,29 +547,49 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self writeSharedRotationState];
     [self reconcileDisplayStateFromUnlockDaemon];
     [self checkKernelOrientPropertyAnimated:NO];
+    if (![self isCurrentLifecycle:token]) return;
     _displayScaleMilli = readCurrentEffectiveScaleMilli(resolveBuiltinDisplayID());
     [self refreshExternalDisplaySummary];
     [self syncDisplayStateToUnlockDaemon];
+    [self scheduleDesktopScaleCheck];
     [self notifyStateChanged];
 
-    __weak __typeof__(self) weakSelf = self;
+    if (![self isCurrentLifecycle:token]) return;
     _pollTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull t) {
-        (void)t;
         OPDTouchBridge *s = weakSelf;
-        if (!s) return;
+        if (![s isCurrentLifecycle:token]) {
+            [t invalidate];
+            return;
+        }
         if (!s->_hidConnected) [s reconnectIOKitIfNeeded];
         [s pollKernelModeAndPrefsLight];
     }];
 }
 
+- (void)removeDisplayObservers {
+    if (_screenObserver) [[NSNotificationCenter defaultCenter] removeObserver:_screenObserver];
+    if (_sessionObserver) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:_sessionObserver];
+    _screenObserver = nil;
+    _sessionObserver = nil;
+}
+
+- (void)dealloc {
+    [self removeDisplayObservers];
+}
+
 - (void)stop {
+    if (!_started.load()) return;
+    _started = false;
+    ++_lifecycleToken;
+    ++_scaleCheckGeneration;
+    _rotationInFlight = NO;
+    _suppressPrefLoop = NO;
     [self clearAllKeys];
     [self clearDirectTouchRect];
     [self setCurtainLockActive:NO];
     [_pollTimer invalidate];
     _pollTimer = nil;
-    [[NSNotificationCenter defaultCenter] removeObserver:self];
-    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
+    [self removeDisplayObservers];
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     if (_interestNotif) { IOObjectRelease(_interestNotif); _interestNotif = 0; }
     if (_ctrlService)   { IOObjectRelease(_ctrlService); _ctrlService = 0; }
@@ -647,6 +598,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [_extKbdSet removeAllObjects];
     if (_touchMgr)      { IOHIDManagerClose(_touchMgr, kIOHIDOptionsTypeNone); CFRelease(_touchMgr); _touchMgr = NULL; }
     if (_hidMgr)        { IOHIDManagerClose(_hidMgr, kIOHIDOptionsTypeNone); CFRelease(_hidMgr); _hidMgr = NULL; }
+    _ctrlDev = NULL;
+    _hidConnected = NO;
 }
 
 - (void)refreshNow {
@@ -776,12 +729,26 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self setDisplayRotationDeg:deg fromUser:fromUser animated:_rotationAnimation];
 }
 
+- (OPDModeGuard)rotationGuardForDisplay:(CGDirectDisplayID)d {
+    const uint64_t token = _lifecycleToken.load();
+    OPDModeGuard unchanged = opdRotationPreferenceGuard(copyBuiltinDisplayUuid(d), ^{
+        return [self savedDesktopDisplaySets];
+    });
+    return ^BOOL{ return [self isCurrentLifecycle:token] && unchanged() && isSessionOnConsole(); };
+}
+
 - (void)setDisplayRotationDeg:(int32_t)deg fromUser:(BOOL)fromUser animated:(BOOL)animated {
-    if (!isSessionOnConsole()) return;
+    const uint64_t token = _lifecycleToken.load();
+    if (![self isCurrentLifecycle:token] || !isSessionOnConsole()) return;
     int32_t norm = (int32_t)opd2515_kbd::normalizeRotationDeg((int)deg);
     if (_rotationInFlight) return;
-    int32_t cur = readCurrentDisplayRotationDeg();
+    const auto beforeDisplays = collectOnlineDisplays();
+    const CGDirectDisplayID builtinBefore = panelInList(beforeDisplays);
+    if (!builtinBefore) return;
+    int32_t cur = (int32_t)opd2515_kbd::normalizeRotationDeg((int)llround(CGDisplayRotation(builtinBefore)));
     if (norm == cur && norm == _displayRotDeg) {
+        OPDModeGuard guard = [self rotationGuardForDisplay:builtinBefore];
+        preserveHiDPIMode(builtinBefore, opdSnapshotDisplayMode(builtinBefore), cur, norm, guard);
         _cfg.displayRotation = (uint8_t)((norm / 90) & 3);
         [self pushConfigToKernelWithMode:0];
         [self writeSharedRotationState];
@@ -789,33 +756,35 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     }
 
     _rotationInFlight = YES;
-    const auto beforeDisplays = collectOnlineDisplays();
-    const CGDirectDisplayID builtinBefore = static_cast<CGDirectDisplayID>(
-        opd2515_orient::selectBuiltinDisplayId(beforeDisplays.data(), beforeDisplays.size(),
-                                               static_cast<uint32_t>(CGMainDisplayID())));
-    double savedScale = 0.0;
-    double savedHz = 0.0;
-    snapshotDisplayScaleAndHz(builtinBefore, &savedScale, &savedHz);
     if (self.onBeforeDisplayRotation) {
         self.onBeforeDisplayRotation(norm);
+        if (![self isCurrentLifecycle:token]) return;
     }
 
     __weak __typeof__(self) weakSelf = self;
     void (^commit)(void) = ^{
         OPDTouchBridge *s = weakSelf;
-        if (!s) return;
+        // A previous animation must never clear a new run's in-flight flag.
+        if (![s isCurrentLifecycle:token]) return;
         if (!isSessionOnConsole()) {
             s->_rotationInFlight = NO;
             return;
         }
         CGDirectDisplayID d = resolveBuiltinDisplayID();
+        if (!opd2515_orient::shouldPreserveBuiltinHiDpiScale(d, builtinBefore)) {
+            s->_rotationInFlight = NO;
+            return;
+        }
+        // A permanent scale change can land while the fade animation is pending.
+        OPDModeGuard guard = [s rotationGuardForDisplay:d];
+        const int32_t fromDeg = (int32_t)llround(CGDisplayRotation(d));
+        const OPDModeSnapshot saved = opdSnapshotDisplayMode(d);
+        if (![s isCurrentLifecycle:token]) return;
         CGError err = callSLSSetDisplayRotation(d, (uint32_t)norm);
+        if (![s isCurrentLifecycle:token]) return;
         if (err == kCGErrorSuccess) {
-            if (savedScale > 0.5 &&
-                opd2515_orient::shouldPreserveBuiltinHiDpiScale(static_cast<uint32_t>(d),
-                                                                static_cast<uint32_t>(builtinBefore))) {
-                preserveHiDPIScale(d, savedScale, savedHz);
-            }
+            preserveHiDPIMode(d, saved, fromDeg, readCurrentDisplayRotationDeg(), guard);
+            if (![s isCurrentLifecycle:token]) return;
             guardExternalDisplaysAfterRotation(static_cast<uint32_t>(norm), beforeDisplays);
             s->_displayRotDeg = readCurrentDisplayRotationDeg();
             s->_displayScaleMilli = readCurrentEffectiveScaleMilli(d);
@@ -824,13 +793,14 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
             [s pushConfigToKernelWithMode:0];
             [s writeSharedRotationState];
             [s syncDisplayStateToUnlockDaemon];
+            [s scheduleDesktopScaleCheck];
             [s postOrientationDidChange];
             [s notifyStateChanged];
-            if (s.onOrientationHUD) {
+            if ([s isCurrentLifecycle:token] && s.onOrientationHUD) {
                 s.onOrientationHUD(s->_displayRotDeg, s->_cfg.rotationLocked, NO);
             }
         }
-        s->_rotationInFlight = NO;
+        if ([s isCurrentLifecycle:token]) s->_rotationInFlight = NO;
     };
 
     if (animated && self.onRotationWillChange) {
@@ -891,132 +861,251 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self notifyStateChanged];
 }
 
-- (void)refreshExternalDisplaySummary {
+- (BOOL)refreshExternalDisplaySummary {
     const auto list = collectOnlineDisplays();
-    const uint32_t builtinId = opd2515_orient::selectBuiltinDisplayId(
-        list.data(), list.size(), static_cast<uint32_t>(CGMainDisplayID()));
     BOOL hasExt = NO;
     int32_t extRot = 0;
     for (const auto &d : list) {
-        if (opd2515_orient::isExternalOnlineDisplay(d, builtinId)) {
-            hasExt = YES;
-            extRot = static_cast<int32_t>(d.rotationDeg);
-            break;
-        }
+        if (d.isBuiltin) continue;
+        hasExt = YES;
+        // Keep Reset available when only a later display needs it.
+        if (d.rotationDeg == 0u) continue;
+        extRot = static_cast<int32_t>(d.rotationDeg);
+        break;
     }
+    BOOL changed = hasExt != _hasExternalDisplay || extRot != _externalDisplayRotDeg;
     _hasExternalDisplay = hasExt;
     _externalDisplayRotDeg = extRot;
+    return changed;
 }
 
 - (void)resetExternalDisplaysToUpright {
-    if (!isSessionOnConsole()) return;
+    if (!_started.load() || !isSessionOnConsole()) return;
     const auto list = collectOnlineDisplays();
-    const uint32_t builtinId = opd2515_orient::selectBuiltinDisplayId(
-        list.data(), list.size(), static_cast<uint32_t>(CGMainDisplayID()));
     BOOL changed = NO;
     for (const auto &d : list) {
-        if (opd2515_orient::isExternalOnlineDisplay(d, builtinId) && d.rotationDeg != 0u) {
+        if (!d.isBuiltin && d.rotationDeg != 0u) {
             if (callSLSSetDisplayRotation(static_cast<CGDirectDisplayID>(d.displayId), 0u) == kCGErrorSuccess) {
                 changed = YES;
             }
         }
     }
-    [self refreshExternalDisplaySummary];
-    if (changed) {
+    if ([self refreshExternalDisplaySummary] || changed) {
         [self notifyStateChanged];
     }
 }
 
 - (void)onSessionDidBecomeActive:(NSNotification *)note {
     (void)note;
+    if (!_started.load()) return;
+    const uint64_t token = _lifecycleToken.load();
     _rotationInFlight = NO;
     __weak __typeof__(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         OPDTouchBridge *s = weakSelf;
-        if (!s || !isSessionOnConsole()) return;
-        int32_t nowDeg = readCurrentDisplayRotationDeg();
-        if (nowDeg != s->_displayRotDeg) {
-            s->_displayRotDeg = nowDeg;
-            s->_cfg.displayRotation = (uint8_t)((nowDeg / 90) & 3);
-            [s pushConfigToKernelWithMode:0];
-            [s writeSharedRotationState];
-            [s postOrientationDidChange];
-            [s notifyStateChanged];
-        }
-        // Reconcile locked/fixed desktop orientation first, then live IMU without a blur curtain
-        [s reconcileDisplayStateFromUnlockDaemon];
-        [s checkKernelOrientPropertyAnimated:NO];
-        s->_displayScaleMilli = readCurrentEffectiveScaleMilli(resolveBuiltinDisplayID());
-        [s refreshExternalDisplaySummary];
-        [s syncDisplayStateToUnlockDaemon];
+        if (![s isCurrentLifecycle:token] || !isSessionOnConsole()) return;
+        [s refreshDisplayStateForScreenChange:NO sessionActivated:YES];
     });
 }
 
 - (void)onScreenParametersChanged:(NSNotification *)note {
     (void)note;
-    if (!isSessionOnConsole()) return;
+    if (!_started.load() || !isSessionOnConsole()) return;
+    [self refreshDisplayStateForScreenChange:YES sessionActivated:NO];
+}
+
+- (void)refreshDisplayStateForScreenChange:(BOOL)screenChanged sessionActivated:(BOOL)activated {
+    const uint64_t token = _lifecycleToken.load();
+    if (!_started.load()) return;
     const auto curDisplays = collectOnlineDisplays();
-    const CGDirectDisplayID builtinId = static_cast<CGDirectDisplayID>(
-        opd2515_orient::selectBuiltinDisplayId(curDisplays.data(), curDisplays.size(),
-                                               static_cast<uint32_t>(CGMainDisplayID())));
-    int32_t nowDeg = (int32_t)opd2515_kbd::normalizeRotationDeg((int)llround(CGDisplayRotation(builtinId)));
+    const CGDirectDisplayID builtinId = panelInList(curDisplays);
+    int32_t nowDeg = _displayRotDeg;
+    if (builtinId) {
+        nowDeg = (int32_t)opd2515_kbd::normalizeRotationDeg((int)llround(CGDisplayRotation(builtinId)));
+    }
     // Heal mirrored landscape external displays that inherited a non-zero tablet rotation on hot-plug
-    if (!_rotationInFlight) {
+    if (builtinId && screenChanged && !_rotationInFlight) {
         guardExternalDisplaysAfterRotation(static_cast<uint32_t>(nowDeg), curDisplays);
     }
-    uint32_t nowScale = readCurrentEffectiveScaleMilli(builtinId);
-    const BOOL prevHasExt = _hasExternalDisplay;
-    const int32_t prevExtRot = _externalDisplayRotDeg;
-    [self refreshExternalDisplaySummary];
-    BOOL extChanged = (prevHasExt != _hasExternalDisplay) || (prevExtRot != _externalDisplayRotDeg);
-    BOOL changed = (nowDeg != _displayRotDeg) || (nowScale != 0u && nowScale != _displayScaleMilli);
-    if (nowDeg != _displayRotDeg) {
+    BOOL rotationChanged = nowDeg != _displayRotDeg;
+    if (rotationChanged) {
         _displayRotDeg = nowDeg;
         _cfg.displayRotation = (uint8_t)((nowDeg / 90) & 3);
         [self pushConfigToKernelWithMode:0];
         [self writeSharedRotationState];
         [self postOrientationDidChange];
-        [self notifyStateChanged];
-    } else if (extChanged) {
+    }
+    if (activated) {
+        // IMU reconciliation compares its target with the live desktop rotation.
+        [self reconcileDisplayStateFromUnlockDaemon];
+        [self checkKernelOrientPropertyAnimated:NO];
+    }
+    uint32_t nowScale = readCurrentEffectiveScaleMilli(builtinId);
+    BOOL scaleChanged = nowScale != _displayScaleMilli;
+    _displayScaleMilli = nowScale;
+    BOOL extChanged = [self refreshExternalDisplaySummary];
+    if (rotationChanged || scaleChanged || extChanged) {
         [self notifyStateChanged];
     }
-    if (nowScale != 0u) _displayScaleMilli = nowScale;
-    if (changed) {
+    if (![self isCurrentLifecycle:token]) return;
+    if (rotationChanged || activated) {
         [self syncDisplayStateToUnlockDaemon];
     }
+    if (screenChanged || activated || scaleChanged) [self scheduleDesktopScaleCheck];
+}
+
+- (NSDictionary *)savedDesktopDisplaySets {
+    return opdSavedDesktopDisplaySets();
+}
+
+- (void)onDisplayScaleSaved:(NSNotification *)note {
+    // Ignore all sender-supplied data, including the scale and panel identity.
+    (void)note;
+    [self scheduleDesktopScaleCheck];
+}
+
+- (void)scheduleDesktopScaleCheck {
+    if (!_started.load()) return;
+    const uint64_t generation = ++_scaleCheckGeneration;
+    if (!isDesktopScaleOwner()) return;
+    [self checkDesktopScale:generation attempt:0];
+}
+
+- (BOOL)isCurrentScaleCheck:(uint64_t)generation lifecycle:(uint64_t)token {
+    return [self isCurrentLifecycle:token] && generation == _scaleCheckGeneration.load();
+}
+
+- (NSDictionary *)verifiedDesktopScaleRequest:(NSDictionary *)sets {
+    CGDirectDisplayID d = resolveBuiltinDisplayID();
+    if (!d || _rotationInFlight || CGDisplayIsInMirrorSet(d)) return nil;
+    NSString *uuid = copyBuiltinDisplayUuid(d);
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(d);
+    if (!mode) return nil;
+    const bool matched = savedPanelModeMatches(sets, uuid, mode);
+    const size_t w = CGDisplayModeGetWidth(mode), h = CGDisplayModeGetHeight(mode);
+    CGDisplayModeRelease(mode);
+
+    const size_t shortPt = std::min(w, h), longPt = std::max(w, h);
+    if (!matched || longPt > 4096 || shortPt < 320) return nil;
+    const uint32_t scale = (uint32_t)llround(1680000.0 / shortPt);
+    if (opd_unlock::clampDisplayScaleMilli(scale) != scale) return nil;
+    return opdScaleRequest(scale, (uint32_t)shortPt, (uint32_t)longPt, uuid);
+}
+
+- (void)checkDesktopScale:(uint64_t)generation attempt:(unsigned)attempt {
+    // Coalesce screen changes and allow up to two delayed checks for a late
+    // preference flush or an unconfirmed daemon save. Never replay an old request.
+    if (attempt > 2 || !_started.load()) return;
+    const uint64_t token = _lifecycleToken.load();
+    __weak OPDTouchBridge *weakSelf = self;
+    const int64_t delay = (attempt ? 1000 : 120) * NSEC_PER_MSEC;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
+        OPDTouchBridge *bridge = weakSelf;
+        if (![bridge isCurrentScaleCheck:generation lifecycle:token] || !isDesktopScaleOwner()) return;
+        dispatch_async(bridge->_displaySyncQueue, ^{
+            OPDTouchBridge *reader = weakSelf;
+            if (![reader isCurrentScaleCheck:generation lifecycle:token]) return;
+            NSDictionary *sets = [reader savedDesktopDisplaySets];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                OPDTouchBridge *s = weakSelf;
+                if (![s isCurrentScaleCheck:generation lifecycle:token] || !isDesktopScaleOwner()) return;
+                NSDictionary *request = [s verifiedDesktopScaleRequest:sets];
+                if (!request) {
+                    [s checkDesktopScale:generation attempt:attempt + 1];
+                    return;
+                }
+                [s sendDisplayScaleRequest:request passiveGeneration:generation completion:^(BOOL saved, NSString *wsSync) {
+                    OPDTouchBridge *owner = weakSelf;
+                    if (![owner isCurrentScaleCheck:generation lifecycle:token]) return;
+                    if (!saved || ![wsSync isEqualToString:@"ok"]) {
+                        NSLog(@"OPD2515 desktop scale sync jsonSaved=%d wsSync=%@", saved, wsSync);
+                    }
+                    if (!saved && isDesktopScaleOwner()) {
+                        [owner checkDesktopScale:generation attempt:attempt + 1];
+                    }
+                }];
+            });
+        });
+    });
 }
 
 - (void)syncDisplayStateToUnlockDaemon {
-    if (!isSessionOnConsole() || !_displaySyncQueue) return;
+    // A live scale may be session-only. Never infer persistence from a screen event.
+    if (!_started.load() || !isSessionOnConsole() || !_displaySyncQueue) return;
+    const uint64_t token = _lifecycleToken.load();
+    __weak OPDTouchBridge *weakSelf = self;
     CGDirectDisplayID builtinId = resolveBuiltinDisplayID();
-    int32_t liveDeg = (int32_t)opd2515_kbd::normalizeRotationDeg((int)llround(CGDisplayRotation(builtinId)));
-    uint32_t rotDeg = opd_unlock::normalizeDisplayRotationDeg((int)liveDeg);
-    uint32_t scaleMilli = readCurrentEffectiveScaleMilli(builtinId);
-    if (scaleMilli == 0u) scaleMilli = _displayScaleMilli;
-    std::string builtinUuid = copyBuiltinDisplayUuid(builtinId);
-    BOOL autoRot = _cfg.autoRotateEnable;
-    BOOL locked  = _cfg.rotationLocked;
-    BOOL dynVol  = _cfg.dynamicVolumeKeys;
-
+    if (!builtinId) return;
+    uint32_t rotation = opd_unlock::normalizeDisplayRotationDeg((int)llround(CGDisplayRotation(builtinId)));
+    NSMutableDictionary *request = [@{
+        @"cmd": @"sync_display_state", @"persistScale": @NO,
+        @"rotationDeg": @(rotation), @"autoRotateEnable": @(_cfg.autoRotateEnable != 0),
+        @"rotationLocked": @(_cfg.rotationLocked != 0), @"dynamicVolumeKeys": @(_cfg.dynamicVolumeKeys != 0)
+    } mutableCopy];
+    NSString *uuid = copyBuiltinDisplayUuid(builtinId);
+    if (uuid.length) request[@"builtinDisplayUuid"] = uuid;
     dispatch_async(_displaySyncQueue, ^{
-        std::string req = "{\"cmd\":\"sync_display_state\",\"rotationDeg\":" + std::to_string(rotDeg) +
-                          ",\"scaleMilli\":" + std::to_string(scaleMilli) +
-                          ",\"autoRotateEnable\":" + (autoRot ? "true" : "false") +
-                          ",\"rotationLocked\":" + (locked ? "true" : "false") +
-                          ",\"dynamicVolumeKeys\":" + (dynVol ? "true" : "false");
-        if (!builtinUuid.empty()) {
-            req += ",\"builtinDisplayUuid\":\"" + opd_unlock::json_detail::escape(builtinUuid) + "\"";
-        }
-        req += "}";
-        std::string resp;
-        (void)unlockDaemonRpc(req, resp);
+        if (![weakSelf isCurrentLifecycle:token]) return;
+        opdDisplayDaemonRpc(request, nil, nullptr);
+    });
+}
+
+- (void)persistDisplayScaleMilli:(uint32_t)scaleMilli
+                 logicalShortPt:(uint32_t)shortPt
+                  logicalLongPt:(uint32_t)longPt
+                     completion:(void (^)(BOOL, NSString *))completion {
+    if (!_started.load()) {
+        completion(NO, nil);
+        return;
+    }
+    CGDirectDisplayID builtinId = resolveBuiltinDisplayID();
+    NSString *uuid = builtinId ? copyBuiltinDisplayUuid(builtinId) : nil;
+    if (!uuid.length || !isSessionOnConsole() || !_displaySyncQueue ||
+        !scaleMilli || opd_unlock::clampDisplayScaleMilli(scaleMilli) != scaleMilli ||
+        !shortPt || shortPt > longPt) {
+        completion(NO, nil);
+        return;
+    }
+    // Explicit settings supersede passive checks, including pending daemon replies.
+    ++_scaleCheckGeneration;
+    NSDictionary *request = opdScaleRequest(scaleMilli, shortPt, longPt, uuid);
+    [self sendDisplayScaleRequest:request passiveGeneration:0 completion:completion];
+}
+
+- (void)sendDisplayScaleRequest:(NSDictionary *)request
+              passiveGeneration:(uint64_t)generation
+                     completion:(void (^)(BOOL, NSString *))completion {
+    const uint64_t token = _lifecycleToken.load();
+    __weak OPDTouchBridge *weakSelf = self;
+    dispatch_async(_displaySyncQueue, ^{
+        // A slow rotation RPC may have held the queue since main validated
+        // this preference. Check the generation after reading the session.
+        if (generation && (![weakSelf isCurrentLifecycle:token] || !isDesktopScaleOwner())) return;
+        const BOOL active = generation ? [weakSelf isCurrentScaleCheck:generation lifecycle:token]
+                                       : [weakSelf isCurrentLifecycle:token];
+        if (!active && generation) return;
+        NSString *wsSync = nil;
+        BOOL jsonSaved = active && opdDisplayDaemonRpc(request, nil, &wsSync) != nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![weakSelf isCurrentLifecycle:token]) {
+                // Resolve an explicit save as cancelled so the UI can clear its busy state.
+                if (!generation) completion(NO, nil);
+                return;
+            }
+            completion(jsonSaved, wsSync);
+        });
     });
 }
 
 - (void)reconcileDisplayStateFromUnlockDaemon {
-    if (!isSessionOnConsole()) return;
-    std::string resp;
-    if (!unlockDaemonRpc("{\"cmd\":\"get_display_state\"}", resp)) return;
+    if (!_started.load() || !isSessionOnConsole()) return;
+    const uint64_t token = _lifecycleToken.load();
+    NSData *reply = opdDisplayDaemonRpc(@{@"cmd": @"get_display_state"}, nil, nullptr);
+    if (reply && [self isCurrentLifecycle:token]) [self reconcileDisplayState:reply];
+}
+
+- (void)reconcileDisplayState:(NSData *)reply {
+    std::string resp((const char *)reply.bytes, reply.length);
     bool present = false;
     if (!opd_unlock::json_detail::findJsonBool(resp, "present", present) || !present) return;
     opd_unlock::DisplayAlignState saved;
@@ -1028,17 +1117,25 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     saved.dynamicVolumeKeys = _cfg.dynamicVolumeKeys ? true : false;
 
     CGDirectDisplayID d = resolveBuiltinDisplayID();
+    if (!d) return;
     int32_t curDeg = readCurrentDisplayRotationDeg();
     if (opd_unlock::shouldReconcileDesktopOnResume(saved, curDeg)) {
         [self setDisplayRotationDeg:(int32_t)saved.rotationDeg fromUser:NO animated:NO];
     }
-    if (saved.scaleMilli >= 1000u) {
-        uint32_t curScale = readCurrentEffectiveScaleMilli(d);
-        int32_t diff = (int32_t)curScale - (int32_t)saved.scaleMilli;
-        if (curScale > 0u && (diff > 25 || diff < -25)) {
-            preserveHiDPIScale(d, (double)saved.scaleMilli / 1000.0, 0.0);
+    // The saved login-screen size may already differ from the desktop.
+    CGDisplayModeRef current = CGDisplayCopyDisplayMode(d);
+    if (!current) return;
+    size_t width = CGDisplayModeGetWidth(current), height = CGDisplayModeGetHeight(current);
+    if (opd_unlock::shouldRefreshDesktopBacking(saved, width, height)) {
+        CFArrayRef modes = opdCopyDisplayModes(d);
+        CGDisplayModeRef best = modes ? opdBestMode(modes, width, height, CGDisplayModeGetRefreshRate(current)) : nullptr;
+        CGError err = repairDesktopBacking(d, current, best);
+        if (modes) CFRelease(modes);
+        if (err != kCGErrorSuccess) {
+            NSLog(@"OPD2515 failed to refresh %zux%zu pt backing, err=%d", width, height, err);
         }
     }
+    CGDisplayModeRelease(current);
 }
 
 - (void)postOrientationDidChange {
@@ -1122,7 +1219,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         frame(contacts, count, cancelled);
     }
     if (prev == 0u && mask != 0u && (mask & (mask - 1u)) == 0u && haveFirst) {
-        int rotDeg = (int)llround(CGDisplayRotation(resolveBuiltinDisplayID()));
+        int rotDeg = readCurrentDisplayRotationDeg();
         uint8_t rot = (uint8_t)(((rotDeg / 90) % 4 + 4) % 4);
         int32_t lx = 0, ly = 0, maxX = opd2515_touch::kPanelMaxX, maxY = opd2515_touch::kPanelMaxY;
         opd2515_touch::physToLogicalPx(firstX, firstY, rot, lx, ly);
@@ -1427,14 +1524,23 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 // IOHIDDeviceSetReport Mach traps NEVER stall @MainActor / 120 Hz UI rendering!
 // -----------------------------------------------------------------------------
 - (BOOL)sendKbdInjectPacket:(const uint8_t[opd2515_kbd::kKbdInjectReportLen])pkt {
+    const uint64_t token = _lifecycleToken.load();
+    // stop still needs to release keys and clear touch regions on the old device.
+    const bool teardown = !_started.load();
     if (!_ctrlDev) {
+        if (teardown) return NO;
         [self reconnectIOKitIfNeeded];
         if (!_ctrlDev) return NO;
     }
     IOHIDDeviceRef dev = _ctrlDev;
     CFRetain(dev);
     NSData *payload = [NSData dataWithBytes:pkt length:opd2515_kbd::kKbdInjectReportLen];
+    __weak OPDTouchBridge *weakSelf = self;
     dispatch_async(_hidIoQueue, ^{
+        if (!teardown && ![weakSelf isCurrentLifecycle:token]) {
+            CFRelease(dev);
+            return;
+        }
         const uint8_t *bytes = (const uint8_t *)payload.bytes;
         IOReturn rc = IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature,
                                            opd2515_kbd::kKbdInjectReportId,
@@ -1785,10 +1891,11 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     [dnc postNotificationName:@"4FHorizSwipeDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
     [dnc postNotificationName:@"AppleEnableSwipeNavigateWithScrollsDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
 
+    const uint64_t token = _lifecycleToken.load();
     __weak __typeof__(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(220 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         OPDTouchBridge *s = weakSelf;
-        if (s) s->_suppressPrefLoop = NO;
+        if ([s isCurrentLifecycle:token]) s->_suppressPrefLoop = NO;
     });
 }
 
@@ -1810,6 +1917,7 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     for (NSString *name in sysNotifs) {
         [dnc addObserver:self selector:@selector(onMacOSTrackpadPrefChanged:) name:name object:nil];
     }
+    [dnc addObserver:self selector:@selector(onDisplayScaleSaved:) name:@"org.unixnu.opdtouch.DisplayScaleSaved" object:nil];
     [dnc addObserver:self selector:@selector(onExternalSetMode:) name:kNotifSetMode object:nil];
     [dnc addObserver:self selector:@selector(onExternalTogglePanel:) name:kNotifTogglePanel object:nil];
     [dnc addObserver:self selector:@selector(onExternalSetRotation:) name:kNotifSetRotation object:nil];
@@ -1937,27 +2045,7 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
 - (void)pollKernelModeAndPrefsLight {
     if (!isSessionOnConsole()) return;
     [self checkKernelOrientProperty];
-    int32_t nowDeg = readCurrentDisplayRotationDeg();
-    uint32_t nowScale = readCurrentEffectiveScaleMilli(resolveBuiltinDisplayID());
-    const BOOL prevHasExt = _hasExternalDisplay;
-    const int32_t prevExtRot = _externalDisplayRotDeg;
-    [self refreshExternalDisplaySummary];
-    BOOL extChanged = (prevHasExt != _hasExternalDisplay) || (prevExtRot != _externalDisplayRotDeg);
-    BOOL dispChanged = (nowDeg != _displayRotDeg) || (nowScale != 0u && nowScale != _displayScaleMilli);
-    if (nowDeg != _displayRotDeg) {
-        _displayRotDeg = nowDeg;
-        _cfg.displayRotation = (uint8_t)((nowDeg / 90) & 3);
-        [self pushConfigToKernelWithMode:0];
-        [self writeSharedRotationState];
-        [self postOrientationDidChange];
-        [self notifyStateChanged];
-    } else if (extChanged) {
-        [self notifyStateChanged];
-    }
-    if (nowScale != 0u) _displayScaleMilli = nowScale;
-    if (dispChanged) {
-        [self syncDisplayStateToUnlockDaemon];
-    }
+    [self refreshDisplayStateForScreenChange:NO sessionActivated:NO];
     uint32_t m = _mode, s = _modeSeq;
     if ([self readKernelModeFromIORegistry:&m seq:&s]) {
         if (m != _mode || (s != _modeSeq && _modeSeq != 0)) {

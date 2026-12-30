@@ -110,6 +110,8 @@ sleep:1
         # Tablet ObjC/C++ headers included by macOS tests still run macOS Gate C
         self.assertTrue(cph._needs_gate_c_macos([("M", "tools/tablet/OPDUnlock/OPDUnlockSystem.h")]))
         self.assertTrue(cph._needs_gate_c_macos([("M", "tools/tablet/OPDUnlock/opd-unlockd.mm")]))
+        self.assertTrue(cph._needs_gate_c_macos([("M", "tests/unlock_host_test.cpp")]))
+        self.assertTrue(cph._needs_gate_c_macos([("M", "tests/test_unixnu_kernel_patches.py")]))
 
         # check_pr_hygiene.py runs only on Ubuntu and its unit tests are portable
         self.assertFalse(cph._needs_gate_c_macos([("M", "scripts/check_pr_hygiene.py")]))
@@ -135,6 +137,19 @@ sleep:1
             self.assertTrue(cph._needs_gate_c([("M", corefp_path)]), corefp_path)
             self.assertTrue(cph._needs_gate_c_macos([("M", corefp_path)]), corefp_path)
         self.assertFalse(cph._needs_gate_c_macos([("M", "board/opd2515/tools/corefp-helper/README.md")]))
+
+    def test_macos_display_bridge_header_routing(self) -> None:
+        for header in (
+            "Opd2515IdleDisplayProto.h",
+            "Opd2515KbdProto.h",
+            "Opd2515OrientProto.h",
+            "Opd2515TouchGesture.h",
+            "Opd2515TouchProto.h",
+        ):
+            with self.subTest(header=header):
+                changed = [("M", f"board/opd2515/package/{header}")]
+                self.assertTrue(cph._needs_gate_c(changed))
+                self.assertTrue(cph._needs_gate_c_macos(changed))
 
     def test_preflight_audit_diff_macos_routing(self) -> None:
         changed = [

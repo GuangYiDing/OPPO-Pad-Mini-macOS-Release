@@ -657,6 +657,43 @@ int requestedIdleMode(const std::string &req) {
     return mode.intValue;
 }
 
+bool parseDisplayStateUpdate(const std::string &req, DisplayStateUpdate &update) {
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:req.data() length:req.size()];
+        NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![dict isKindOfClass:NSDictionary.class] || ![dict[@"cmd"] isEqual:@"sync_display_state"]) return false;
+        auto readBool = [&](NSString *key, auto &dest) {
+            NSNumber *number = dict[key];
+            if (!number) return true;
+            if (![number isKindOfClass:NSNumber.class] ||
+                CFGetTypeID((__bridge CFTypeRef)number) != CFBooleanGetTypeID()) return false;
+            dest = static_cast<bool>(number.boolValue);
+            return true;
+        };
+        auto readU32 = [&](NSString *key, auto &dest) {
+            NSNumber *number = dict[key];
+            if (!number) return true;
+            if (![number isKindOfClass:NSNumber.class] ||
+                CFGetTypeID((__bridge CFTypeRef)number) != CFNumberGetTypeID() ||
+                CFNumberIsFloatType((__bridge CFNumberRef)number) ||
+                number.longLongValue < 0 || number.unsignedLongLongValue > UINT32_MAX) return false;
+            dest = number.unsignedIntValue;
+            return true;
+        };
+        NSString *uuid = dict[@"builtinDisplayUuid"];
+        if (uuid && ![uuid isKindOfClass:NSString.class]) return false;
+        if (uuid.length) update.builtinDisplayUuid = uuid.UTF8String ?: "";
+        return readBool(@"persistScale", update.persistScale) &&
+               readU32(@"scaleMilli", update.scaleMilli) &&
+               readU32(@"logicalShortPt", update.logicalShortPt) &&
+               readU32(@"logicalLongPt", update.logicalLongPt) &&
+               readU32(@"rotationDeg", update.rotationDeg) &&
+               readBool(@"autoRotateEnable", update.autoRotateEnable) &&
+               readBool(@"rotationLocked", update.rotationLocked) &&
+               readBool(@"dynamicVolumeKeys", update.dynamicVolumeKeys);
+    }
+}
+
 std::string buildStatusJson() {
     VaultEnvelope env;
     bool vaultExists = (access(kVaultPath, F_OK) == 0);
@@ -703,8 +740,11 @@ std::string buildStatusJson() {
     resp += ",\"triesUntilNextLock\":" + std::to_string(dec.triesUntilNextLock);
     resp += ",\"forceNativePassword\":" + jsonBool(dec.forceNativePassword);
     resp += ",\"displayStatePresent\":" + jsonBool(dstPresent);
+    resp += ",\"hasRotation\":" + jsonBool(dstPresent && dst.hasRotation);
     resp += ",\"displayRotationDeg\":" + std::to_string(dstPresent ? dst.rotationDeg : 0u);
     resp += ",\"displayScaleMilli\":" + std::to_string(dstPresent ? dst.scaleMilli : 2500u);
+    resp += ",\"logicalShortPt\":" + std::to_string(dst.logicalShortPt);
+    resp += ",\"logicalLongPt\":" + std::to_string(dst.logicalLongPt);
     resp += ",\"autoRotateEnable\":" + jsonBool(dstPresent ? dst.autoRotateEnable : true);
     resp += ",\"rotationLocked\":" + jsonBool(dstPresent ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(dstPresent ? dst.dynamicVolumeKeys : true);
@@ -713,14 +753,27 @@ std::string buildStatusJson() {
     return resp;
 }
 
-std::string buildDisplayStateJson() {
-    DisplayAlignState dst;
-    bool present = loadDisplayState(dst);
+std::string displaySyncFailure(const std::string &error, bool jsonSaved = false, const std::string &detail = "") {
+    std::string resp = "{\"ok\":false,\"error\":\"" + json_detail::escape(error) + "\"";
+    if (!detail.empty()) resp += ",\"detail\":\"" + json_detail::escape(detail) + "\"";
+    return resp + ",\"jsonSaved\":" + jsonBool(jsonSaved) + ",\"wsSync\":\"failed\"}";
+}
+
+std::string buildDisplayStateJson(const DisplayAlignState &dst, std::optional<WsSyncStatus> sync = std::nullopt) {
+    if (sync == WsSyncStatus::Failed) return displaySyncFailure("windowserver_sync_failed", true);
+    const bool present = dst.hasSaved;
     std::string resp = "{";
     resp += "\"ok\":true";
+    if (sync) {
+        const char *status = *sync == WsSyncStatus::SkippedStableCompat ? "skipped_stable_compat" : "ok";
+        resp += ",\"jsonSaved\":true,\"wsSync\":\"" + std::string(status) + "\"";
+    }
     resp += ",\"present\":" + jsonBool(present);
+    resp += ",\"hasRotation\":" + jsonBool(present && dst.hasRotation);
     resp += ",\"rotationDeg\":" + std::to_string(present ? dst.rotationDeg : 0u);
     resp += ",\"scaleMilli\":" + std::to_string(present ? dst.scaleMilli : 2500u);
+    resp += ",\"logicalShortPt\":" + std::to_string(dst.logicalShortPt);
+    resp += ",\"logicalLongPt\":" + std::to_string(dst.logicalLongPt);
     resp += ",\"autoRotateEnable\":" + jsonBool(present ? dst.autoRotateEnable : true);
     resp += ",\"rotationLocked\":" + jsonBool(present ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(present ? dst.dynamicVolumeKeys : true);
@@ -1230,45 +1283,29 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "get_display_state") {
-        return buildDisplayStateJson();
+        DisplayAlignState dst;
+        loadDisplayState(dst);
+        return buildDisplayStateJson(dst);
     }
 
     if (cmd == "sync_display_state") {
         if (!peer.may.root && !peer.may.controlCentre) {
-            return errJson("unauthorized");
+            return displaySyncFailure("unauthorized");
+        }
+        DisplayStateUpdate update;
+        if (!parseDisplayStateUpdate(req, update)) {
+            return displaySyncFailure("bad_request", false, "invalid display state");
         }
         DisplayAlignState prev;
         bool hadPrev = loadDisplayState(prev);
-        DisplayAlignState next = hadPrev ? prev : DisplayAlignState{};
-
-        uint64_t u64 = 0;
-        bool b = false;
-        if (json_detail::findJsonU64(req, "rotationDeg", u64)) {
-            next.rotationDeg = normalizeDisplayRotationDeg(static_cast<int>(u64));
-        }
-        if (json_detail::findJsonU64(req, "scaleMilli", u64)) {
-            next.scaleMilli = clampDisplayScaleMilli(static_cast<uint32_t>(u64));
-        }
-        if (json_detail::findJsonBool(req, "autoRotateEnable", b)) {
-            next.autoRotateEnable = b;
-        }
-        if (json_detail::findJsonBool(req, "rotationLocked", b)) {
-            next.rotationLocked = b;
-        }
-        if (json_detail::findJsonBool(req, "dynamicVolumeKeys", b)) {
-            next.dynamicVolumeKeys = b;
-        }
-        std::string builtinUuid;
-        if (json_detail::findJsonString(req, "builtinDisplayUuid", builtinUuid) && !builtinUuid.empty()) {
-            next.builtinDisplayUuid = builtinUuid;
-        } else if (next.builtinDisplayUuid.empty()) {
+        DisplayAlignState next = displayStateForSync(prev, update);
+        if (next.builtinDisplayUuid.empty()) {
             next.builtinDisplayUuid = resolveBuiltinDisplayUuidFromIORegistry();
         }
-        next.hasSaved = true;
 
         if (!hadPrev || !displayAlignStatesEqual(prev, next)) {
             if (!saveDisplayState(next)) {
-                return errJson("display_state_save_failed");
+                return displaySyncFailure("display_state_save_failed");
             }
             os_log(OS_LOG_DEFAULT,
                    "[opd-unlockd] sync_display_state rot=%u scale=%u autoRot=%d locked=%d dynVol=%d (pid=%d)",
@@ -1276,13 +1313,13 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                    (int)next.rotationLocked, (int)next.dynamicVolumeKeys, peer.pid);
         }
         bool wsChanged = false;
-        bool wsOk = syncSystemWindowServerDisplayRotation(next.rotationDeg, next.scaleMilli, &wsChanged, next.builtinDisplayUuid);
-        if (wsChanged || !wsOk) {
+        const auto wsSync = syncSystemWindowServerDisplayRotation(next, &wsChanged);
+        if (wsChanged || wsSync != WsSyncStatus::Ok) {
             os_log(OS_LOG_DEFAULT,
-                   "[opd-unlockd] sync_windowserver_displays rot=%u scale=%u ok=%d changed=%d",
-                   next.rotationDeg, next.scaleMilli, wsOk ? 1 : 0, wsChanged ? 1 : 0);
+                   "[opd-unlockd] sync_windowserver_displays rot=%u scale=%u status=%d changed=%d",
+                   next.rotationDeg, next.scaleMilli, static_cast<int>(wsSync), wsChanged ? 1 : 0);
         }
-        return buildDisplayStateJson();
+        return buildDisplayStateJson(next, wsSync);
     }
 
     if (cmd == "apply_kernel_rot") {
@@ -1295,6 +1332,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         uint32_t rotDeg = hasSaved ? dst.rotationDeg : 0u;
         if (json_detail::findJsonU64(req, "rotationDeg", u64)) {
             rotDeg = normalizeDisplayRotationDeg(static_cast<int>(u64));
+        } else if (!dst.hasRotation) {
+            return errJson("bad_request", "no rotation snapshot");
         }
         bool ok = gHidGuard.writeRotation(rotDeg,
                                           hasSaved ? dst.autoRotateEnable : true,
@@ -1914,11 +1953,11 @@ int main() {
         DisplayAlignState bootDst;
         if (loadDisplayState(bootDst)) {
             bool wsChanged = false;
-            bool wsOk = syncSystemWindowServerDisplayRotation(bootDst.rotationDeg, bootDst.scaleMilli, &wsChanged, bootDst.builtinDisplayUuid);
-            if (wsChanged || !wsOk) {
+            const auto wsSync = syncSystemWindowServerDisplayRotation(bootDst, &wsChanged);
+            if (wsChanged || wsSync != WsSyncStatus::Ok) {
                 os_log(OS_LOG_DEFAULT,
-                       "[opd-unlockd] startup sync_windowserver_displays rot=%u scale=%u ok=%d changed=%d",
-                       bootDst.rotationDeg, bootDst.scaleMilli, wsOk ? 1 : 0, wsChanged ? 1 : 0);
+                       "[opd-unlockd] startup sync_windowserver_displays rot=%u scale=%u status=%d changed=%d",
+                       bootDst.rotationDeg, bootDst.scaleMilli, static_cast<int>(wsSync), wsChanged ? 1 : 0);
             }
         }
     }

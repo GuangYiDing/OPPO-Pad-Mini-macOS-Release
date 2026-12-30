@@ -727,6 +727,9 @@ struct OPDDisplaySensorsSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var telemetry: OPDTelemetryStore
     @State private var scaleStatus: String = ""
+    @State private var selectedFactor: Double?
+    @State private var savingScale = false
+    @State private var scaleSaveWarning: String?
 
     var body: some View {
         Form {
@@ -770,14 +773,20 @@ struct OPDDisplaySensorsSettingsView: View {
 
             Section(OPDL10n.s(en: "HiDPI Scaling (8.8\" 1680×2520)", zh: "HiDPI 缩放倍率（8.8\" 1680×2520）")) {
                 HStack(spacing: 10) {
-                    Button(OPDL10n.s(en: "2.0× More Space", zh: "2.0× 更多空间")) { applyHiDpiScale(2.0) }
-                    Button(OPDL10n.s(en: "2.5× Recommended", zh: "2.5× 推荐甜点")) { applyHiDpiScale(2.5) }
-                    Button(OPDL10n.s(en: "2.625× Larger Text", zh: "2.625× 更大字体")) { applyHiDpiScale(2.625) }
+                    scaleButton(2.0, OPDL10n.s(en: "2.0× More Space", zh: "2.0× 更多空间"))
+                    scaleButton(2.5, OPDL10n.s(en: "2.5× Recommended", zh: "2.5× 推荐甜点"))
+                    scaleButton(2.625, OPDL10n.s(en: "2.625× Larger Text", zh: "2.625× 更大字体"))
                 }
+                .disabled(savingScale)
                 if !scaleStatus.isEmpty {
                     Text(scaleStatus)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                if let scaleSaveWarning {
+                    Label(scaleSaveWarning, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
             }
 
@@ -802,61 +811,151 @@ struct OPDDisplaySensorsSettingsView: View {
             telemetry.refreshSwitchesFromKernel()
             refreshScaleStatus()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            refreshScaleStatus()
+        }
+    }
+
+    private func scaleButton(_ factor: Double, _ title: String) -> some View {
+        let selected = selectedFactor == factor
+        return Button(title) { applyHiDpiScale(factor) }
+            .buttonStyle(.bordered)
+            .tint(selected ? Color.accentColor : Color.secondary)
+            .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func refreshScaleStatus() {
-        let d = CGDirectDisplayID(store.bridge.builtinDisplayID)
-        guard let cur = CGDisplayCopyDisplayMode(d) else { return }
-        let w = cur.width, h = cur.height
-        let eff = w > 0 ? 1680.0 / Double(min(w, h)) : 0
-        scaleStatus = String(format: OPDL10n.s(en: "Current: %zux%zu pt @ %.0f Hz (valid %.2f×)", zh: "当前：%zux%zu pt @ %.0f Hz（有效 %.2f×）"), w, h, cur.refreshRate, eff)
+        let current = OPDPanelScale.currentMode(store.bridge.builtinDisplayID)
+        selectedFactor = OPDDisplayScaleCore.selectedPreset(for: current)
+        scaleStatus = current.map(OPDPanelScale.status) ?? OPDPanelScale.unavailable
     }
 
     private func applyHiDpiScale(_ factor: Double) {
-        let d = CGDirectDisplayID(store.bridge.builtinDisplayID)
-        guard let cur = CGDisplayCopyDisplayMode(d) else { return }
-        let (tw, th) = OPDDisplayScaleCore.targetLogicalSize(
-            factor: factor,
-            landscape: cur.width > cur.height
-        )
-        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
-        guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else { return }
-        let candidates = modes.map {
-            OPDDisplayModeCandidate(
-                width: $0.width,
-                height: $0.height,
-                pixelWidth: $0.pixelWidth,
-                refreshRate: $0.refreshRate
-            )
-        }
-        guard let bestIndex = OPDDisplayScaleCore.selectBestHiDpiModeIndex(
-            candidates: candidates,
-            targetWidth: tw,
-            targetHeight: th,
-            preferredRefreshRate: cur.refreshRate
-        ) else {
-            scaleStatus = OPDL10n.s(en: "\(tw)×\(th) HiDPI mode not found", zh: "未找到 \(tw)×\(th) HiDPI 模式")
-            return
-        }
-        let best = modes[bestIndex]
-        var cfg: CGDisplayConfigRef?
-        let beginErr = CGBeginDisplayConfiguration(&cfg)
-        guard beginErr == .success, let cfg else {
-            scaleStatus = "切换失败 err=\(beginErr.rawValue)"
-            return
-        }
-        let cfgErr = CGConfigureDisplayWithDisplayMode(cfg, d, best, nil)
-        guard cfgErr == .success else {
-            CGCancelDisplayConfiguration(cfg)
-            scaleStatus = "切换失败 err=\(cfgErr.rawValue)"
-            return
-        }
-        let err = CGCompleteDisplayConfiguration(cfg, .permanently)
-        if err == .success {
+        scaleSaveWarning = nil
+        switch OPDPanelScale.apply(factor, to: store.bridge.builtinDisplayID) {
+        case .applied(let current):
+            selectedFactor = OPDDisplayScaleCore.selectedPreset(for: current)
+            scaleStatus = OPDPanelScale.status(current)
+            savingScale = true
+            OPDPanelScale.persist(current, using: store.bridge) { jsonSaved, wsSync in
+                savingScale = false
+                scaleSaveWarning = OPDPanelScale.saveWarning(jsonSaved: jsonSaved, wsSync: wsSync)
+            }
+        case .failed(let message):
             refreshScaleStatus()
-        } else {
-            scaleStatus = OPDL10n.s(en: "Switching failed err=\(err.rawValue)", zh: "切换失败 err=\(err.rawValue)")
+            scaleStatus = message
         }
+    }
+}
+
+/// Shared Core Graphics transaction for Settings and Onboarding.
+enum OPDPanelScale {
+    enum ApplyResult {
+        case applied(OPDDisplayModeCandidate)
+        case failed(String)
+    }
+
+    static var unavailable: String {
+        OPDL10n.s(en: "OPD2515 built-in display unavailable", zh: "无法读取 OPD2515 内屏")
+    }
+
+    static func saveWarning(jsonSaved: Bool, wsSync: String?) -> String? {
+        guard jsonSaved else {
+            return OPDL10n.s(en: "Scaling applied. OPDUnlock could not confirm the save.",
+                             zh: "缩放已生效，但 OPDUnlock 未确认保存。")
+        }
+        switch wsSync {
+        case "ok": return nil
+        case "failed":
+            return OPDL10n.s(en: "Preference saved. WindowServer could not sync the login screen.",
+                             zh: "缩放偏好已保存。WindowServer 同步登录屏失败。")
+        case "skipped_stable_compat":
+            return OPDL10n.s(en: "Preference saved. Login-screen sync skipped for Stable compatibility.",
+                             zh: "缩放偏好已保存。为兼容 Stable，已跳过登录屏同步。")
+        default:
+            return OPDL10n.s(en: "Preference saved. Login-screen sync is unconfirmed.",
+                             zh: "缩放偏好已保存。登录屏同步结果未确认。")
+        }
+    }
+
+    static func persist(_ mode: OPDDisplayModeCandidate, using bridge: OPDTouchBridge,
+                        completion: @escaping (Bool, String?) -> Void) {
+        let short = min(mode.width, mode.height)
+        let long = max(mode.width, mode.height)
+        let factor = OPDDisplayScaleCore.panelShortEdgePixels / Double(short)
+        bridge.persistDisplayScaleMilli(UInt32((factor * 1000).rounded()),
+                                        logicalShortPt: UInt32(short), logicalLongPt: UInt32(long),
+                                        completion: completion)
+    }
+
+    private static func isPanel(_ d: CGDirectDisplayID) -> Bool {
+        d != kCGNullDirectDisplay && CGDisplayIsBuiltin(d) != 0 &&
+            CGDisplayVendorNumber(d) == 0x0610 && CGDisplayModelNumber(d) == 0x2515
+    }
+
+    private static func snapshot(_ mode: CGDisplayMode) -> OPDDisplayModeCandidate {
+        OPDDisplayModeCandidate(
+            width: mode.width, height: mode.height,
+            pixelWidth: mode.pixelWidth, pixelHeight: mode.pixelHeight,
+            refreshRate: mode.refreshRate
+        )
+    }
+
+    static func currentMode(_ d: CGDirectDisplayID) -> OPDDisplayModeCandidate? {
+        guard isPanel(d), let mode = CGDisplayCopyDisplayMode(d) else { return nil }
+        return snapshot(mode)
+    }
+
+    static func status(_ mode: OPDDisplayModeCandidate) -> String {
+        let backing = OPDDisplayScaleCore.backingScale(width: mode.width, pixelWidth: mode.pixelWidth)
+        let shortEdge = min(mode.width, mode.height)
+        let effective = shortEdge > 0 ? OPDDisplayScaleCore.panelShortEdgePixels / Double(shortEdge) : 0
+        return String(format: OPDL10n.s(
+            en: "%zux%zu pt · %zux%zu px @ %.1f Hz · backing %.3f× · effective %.3f×",
+            zh: "%zux%zu pt · %zux%zu px @ %.1f Hz · 渲染 %.3f× · 有效 %.3f×"
+        ), mode.width, mode.height, mode.pixelWidth, mode.pixelHeight, mode.refreshRate, backing, effective)
+    }
+
+    static func apply(_ factor: Double, to d: CGDirectDisplayID) -> ApplyResult {
+        guard let current = currentMode(d) else { return .failed(unavailable) }
+        let (tw, th) = OPDDisplayScaleCore.targetLogicalSize(
+            factor: factor, landscape: current.width > current.height
+        )
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(d, options) as? [CGDisplayMode] else {
+            return .failed(unavailable)
+        }
+        let candidates = modes.map(snapshot)
+        guard let index = OPDDisplayScaleCore.selectBestHiDpiModeIndex(
+            candidates: candidates, targetWidth: tw, targetHeight: th,
+            preferredRefreshRate: current.refreshRate
+        ) else {
+            return .failed(OPDL10n.s(en: "\(tw)×\(th) HiDPI mode not found", zh: "未找到 \(tw)×\(th) HiDPI 模式"))
+        }
+
+        func failure(_ error: CGError) -> ApplyResult {
+            .failed(OPDL10n.s(en: "Display switch failed (\(error.rawValue))", zh: "显示模式切换失败（\(error.rawValue)）"))
+        }
+
+        var config: CGDisplayConfigRef?
+        let begin = CGBeginDisplayConfiguration(&config)
+        guard begin == .success, let config else { return failure(begin) }
+        guard isPanel(d) else {
+            CGCancelDisplayConfiguration(config)
+            return .failed(unavailable)
+        }
+        let configured = CGConfigureDisplayWithDisplayMode(config, d, modes[index], nil)
+        guard configured == .success else {
+            CGCancelDisplayConfiguration(config)
+            return failure(configured)
+        }
+        let completed = CGCompleteDisplayConfiguration(config, .permanently)
+        guard completed == .success else { return failure(completed) }
+        guard let actual = currentMode(d) else { return .failed(unavailable) }
+        if OPDDisplayScaleCore.shouldReapplyMode(current: actual, target: candidates[index]) {
+            return .failed(OPDL10n.s(en: "Display mode mismatch · ", zh: "显示模式不匹配 · ") + status(actual))
+        }
+        return .applied(actual)
     }
 }
 

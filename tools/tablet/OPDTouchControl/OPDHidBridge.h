@@ -16,6 +16,7 @@ typedef struct {
 // Darwin notification is a wakeup only. Pull an expiring intent from the root daemon.
 FOUNDATION_EXPORT void OPDObserveIdleLock(void (^handler)(void));
 FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
+FOUNDATION_EXPORT BOOL OPDDisplaySaveAcknowledged(NSDictionary *response, NSString * _Nullable * _Nullable wsSync);
 
 // Private SkyLight space bridge used only while the native Aqua lock screen is active.
 // The OPD keyboard remains the rendered view and HID path. This controller only gives
@@ -122,6 +123,12 @@ FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 
 // Phase R2/R3: 4-way Auto-Rotation controls (SLSSetDisplayRotation + Report ID 6 sync)
 - (void)setDisplayRotationDeg:(int32_t)deg fromUser:(BOOL)fromUser;
+// Main queue. jsonSaved confirms the daemon preference independently of the
+// login-screen result (ok, failed, skipped_stable_compat, or legacy unconfirmed).
+- (void)persistDisplayScaleMilli:(uint32_t)scaleMilli
+                 logicalShortPt:(uint32_t)shortPt
+                  logicalLongPt:(uint32_t)longPt
+                     completion:(void (^)(BOOL jsonSaved, NSString * _Nullable wsSync))completion;
 - (void)setAutoRotateEnableValue:(BOOL)v;
 - (void)setRotationLockedValue:(BOOL)v;
 - (void)toggleRotationLock;

@@ -693,6 +693,8 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                          "e34f2c58d3a3c94162a214066a7f99e85575a5ec3c7353dabcddb531495113e7")
 
     def test_display_rounded_corners_text_fixups_and_adt(self) -> None:
+        import hashlib
+
         board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
 
         # 1. [adt.product.u32] invariants for OPD2515's 4-corner rounded display (no camera notch/island)
@@ -704,18 +706,16 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         self.assertRegex(prod_sec, r'(?m)^"partially-occluded-display"\s*=\s*0\b')
 
         # 2. Validate every text_fixups entry against XNU native-text-fixup.patch constraints
-        tf_m = re.search(r"(?m)^text_fixups\s*=\s*\[(.*?)^\]", board_toml, re.S)
-        self.assertIsNotNone(tf_m, "board.toml missing text_fixups array")
-        tf_body = re.sub(r"#.*", "", tf_m.group(1))
-        entries = re.findall(r'"([^"]+)"', tf_body)
-        self.assertLessEqual(
-            len(entries), 64,
-            f"text_fixups exceeds CS_TEXT_FIXUP_MAX=64 ({len(entries)} entries)",
-        )
-        # Ensure XNU patch bumping CS_TEXT_FIXUP_MAX to 64 is wired into series
-        xnu_series = (BOARD_DIR / "patches" / "xnu" / "series").read_text(encoding="utf-8")
-        self.assertIn("0038-opd2515-text-fixup-max-64.patch", xnu_series)
-        seen_keys: set[tuple[str, int]] = set()
+        entries = tomllib.loads(board_toml)["payload"]["text_fixups"]
+        # 41 base + 14 SkyLight + 21 QuartzCore + 1 AppKit. The series keeps the original filename.
+        self.assertEqual(len(entries), 77)
+        self.assertLessEqual(len(entries), 128)
+        self.assertEqual(len(set(entries)), len(entries))
+        limit_patch = "0038-opd2515-text-fixup-max-64.patch"
+        self.assertIn(limit_patch, _parse_series(SERIES_FILE))
+        patch = (XNU_DIR / limit_patch).read_text(encoding="utf-8")
+        self.assertIn("+#define CS_TEXT_FIXUP_MAX 128", patch.splitlines())
+        occupied: set[tuple[str, int]] = set()
         parsed: dict[tuple[str, int], tuple[bytes, bytes]] = {}
         for entry in entries:
             self.assertLess(len(entry), 160, f"text_fixup entry exceeds 160-byte XNU buffer: {entry}")
@@ -735,10 +735,49 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 (off & 0xFFF) + len(orig), 0x1000,
                 f"text_fixup crosses 4K page boundary: {entry}",
             )
-            key = (name, off)
-            self.assertNotIn(key, seen_keys, f"Duplicate text_fixup target {name}+0x{off:x}")
-            seen_keys.add(key)
-            parsed[key] = (orig, repl)
+            for pos in range(off, off + len(orig)):
+                self.assertNotIn((name, pos), occupied, f"Overlapping text_fixups at {name}+0x{pos:x}")
+                occupied.add((name, pos))
+            parsed[name, off] = (orig, repl)
+
+        # SkyLight 26C5035r: ten cave chunks, the emplace hook, two stores and ClearScissor.
+        cache = "dyld_shared_cache_arm64e.01"
+        rx_base = 0x180400000
+        cave_va, hook_va = 0x1826AED00, 0x18291E45C
+        cave = bytearray()
+        for va in range(cave_va, cave_va + 160, 16):
+            self.assertIn((cache, va - rx_base), parsed, f"Missing SkyLight cave chunk at {va:#x}")
+            orig, repl = parsed[cache, va - rx_base]
+            self.assertEqual(orig, bytes(16), f"Expected zero padding at {va:#x}")
+            cave.extend(repl)
+        self.assertEqual(hashlib.sha256(cave).hexdigest(),
+                         "28cf3ad02b81163e129b5ed9546f57a5666f316222341dae24809002ee696fb5")
+
+        self.assertIn((cache, hook_va - rx_base), parsed, f"Missing SkyLight hook at {hook_va:#x}")
+        original, hook = parsed[cache, hook_va - rx_base]
+        self.assertEqual(original, bytes.fromhex("031da84e"))
+        self.assertEqual(cave[:4], original)  # Replay mov v3.16b, v8.16b before the guards.
+        self._assert_arm64_branch(hook_va, int.from_bytes(hook, "little"), cave_va)
+        self._assert_arm64_branch(cave_va + 156, int.from_bytes(cave[-4:], "little"), hook_va + 4)
+
+        # STR St, [Xn, #0x68] uses a four-byte scaled immediate. Only St changes.
+        for va, base_reg, scale_reg in ((0x1826EFAA4, 20, 11), (0x182886990, 23, 8)):
+            with self.subTest(composite_destination=hex(va)):
+                self.assertIn((cache, va - rx_base), parsed)
+                store_s0 = 0xBD000000 | ((0x68 // 4) << 10) | (base_reg << 5)
+                self.assertEqual(parsed[cache, va - rx_base],
+                                 (struct.pack("<I", store_s0), struct.pack("<I", store_s0 | scale_reg)))
+
+        self.assertEqual(parsed[cache, 0x252AA4C],
+                         (bytes.fromhex("4300791e6400791e"), bytes.fromhex("4300691e6400691e")))
+        self._assert_quartzcore_backdrop(parsed)
+        self._assert_quartzcore_fractional_rendering(parsed)
+
+        # AppKit -[NSCGSWindow _updateLayer]: FMOV D0, #2.0 -> #2.625.
+        appkit_offset = 0x18B0E675C - 0x188400000
+        self.assertEqual(entries[-1], "dyld_shared_cache_arm64e.03,2ce675c,0010601e,00b0601e")
+        self.assertEqual(parsed["dyld_shared_cache_arm64e.03", appkit_offset],
+                         (struct.pack("<I", 0x1E601000), struct.pack("<I", 0x1E60B000)))
 
         # 3. Required rounded-corner, orientation-aware Menu Bar height, ATLM cursor & DP mirroring fixups (26C5035r)
         # QuartzCore IOMFBDisplay::clone_update: allow MetalContext::copy_surface GPU fallback for Display Mirroring
@@ -841,6 +880,132 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "com.apple.macos.driver.AppleUSBEthernetHost",
             ):
                 self.assertIn(f'"{kext_id}"', prof_txt, f"profile.toml missing USB-C Continuity kext {kext_id}")
+
+    def _assert_arm64_branch(self, pc: int, word: int, target: int, *, link: bool = False) -> None:
+        self.assertEqual(word >> 26, 0b100101 if link else 0b000101, hex(pc))  # BL or B
+        imm26 = word & 0x03FFFFFF
+        if imm26 & (1 << 25):
+            imm26 -= 1 << 26
+        self.assertEqual(pc + 4 * imm26, target, hex(pc))
+
+    def _assert_quartzcore_backdrop(self, parsed: dict[tuple[str, int], tuple[bytes, bytes]]) -> None:
+        # 26C5035r .03, UUID 12c09024-bd03-321f-989a-28512b5971dd. The null
+        # exit at 0x18decac48 must stay reachable from the other render paths.
+        cache = "dyld_shared_cache_arm64e.03"
+        self.assertNotIn((cache, 0x5ACAC40), parsed)
+        expected = {
+            0x5ACAAD0: ("e00314aa37008052f4bb40f9f80f41f9", "b40800b4e00314aa37008052f4bb40f9"),
+            0x5ACAB60: ("f44310919f7e06a9e1c31191987efe97", "e10a5b2919a20a94c00300b4fb0300aa"),
+            0x5ACAB70: ("89224d293f01086b28c1881ae9731f32", "f4431091e1c31191957efe97892a4d29"),
+            0x5ACAB80: ("2001271e0101271e2034a04e0004044e", "e8731f32e01a40fd0040621e02102e1e"),
+            0x5ACAB90: ("813640fd21a4200f21d8614e0802f092", "5f01086b019c221e3f01086b009c221e"),
+            0x5ACABA0: ("020d084e411ca06e823240fd42a4200f", "4081487a48010054e0031baae1031f2a"),
+            0x5ACABB0: ("42d8614e0804e092030d084e601c626e", "e2031f2af2a00a94f60300aae0031baa"),
+            0x5ACABC0: ("e21a40fd03106e1e4020631e80020054", "fb0316aafe5eff97db0000b49cf6ffb5"),
+            0x5ACABD0: ("0802f0920401679e83e4e16e6304084e", "fc031baafc6b01f9205741f920fcffb5"),
+            0x5ACABE0: ("4508601e061ca04ea604086ec01ca36e", "7cfbffb4e06b41f9f55eff97d8ffff17"),
+        }
+        words = {}
+        for off, (preimage, replacement) in expected.items():
+            self.assertIn((cache, off), parsed)
+            original, patched = parsed[cache, off]
+            self.assertEqual((original.hex(), patched.hex()), (preimage, replacement), hex(off))
+            for i, word in enumerate(struct.unpack("<4I", patched)):
+                words[0x188400000 + off + 4 * i] = word
+
+        # Decode the signed PC-relative displacements, including the backward
+        # loop for shape B, the original intersection block and both exits.
+        cbz, cbnz, b_hi = 0xB4000000, 0xB5000000, 0x54000008
+        for pc, opcode, target in (
+            (0x18DECAAD0, cbz | 20, 0x18DECABE4),   # Release A if the intersection is NULL.
+            (0x18DECAB68, cbz | 0, 0x18DECABE0),    # Translation failed.
+            (0x18DECABA4, b_hi, 0x18DECABCC),       # Both axes infinite, keep the translated shape.
+            (0x18DECABC8, cbz | 27, 0x18DECABE0),   # Scaling failed.
+            (0x18DECABCC, cbnz | 28, 0x18DECAA9C),  # Intersect B with the exterior.
+            (0x18DECABDC, cbnz | 0, 0x18DECAB60),   # Process group + 0x2a8 as B.
+            (0x18DECABE0, cbz | 28, 0x18DECAB4C),   # A absent, nothing to release.
+        ):
+            word = words[pc]
+            self.assertEqual(word & 0xFF00001F, opcode, hex(pc))
+            imm19 = (word >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            self.assertEqual(pc + 4 * imm19, target, hex(pc))
+
+        for pc, target in (
+            (0x18DECAB64, 0x18E1733C8),  # translate
+            (0x18DECAB78, 0x18DE6A5CC),  # get_bounds
+            (0x18DECABB4, 0x18E172F7C),  # scale
+            (0x18DECABC4, 0x18DEA27BC),  # unref translated temporary
+            (0x18DECABE8, 0x18DEA27BC),  # unref A on failure
+        ):
+            self._assert_arm64_branch(pc, words[pc], target, link=True)
+        self._assert_arm64_branch(0x18DECABEC, words[0x18DECABEC], 0x18DECAB4C)
+
+        # Translate by Renderer.d8/dc. Select float(device_scale) for each
+        # finite axis and 1.0 for the 0x3fffffff sentinel, with zero offsets.
+        self.assertEqual(words[0x18DECAB60], 0x29400000 | ((0xD8 // 4) << 15) | (2 << 10) | (23 << 5) | 1)
+        self.assertEqual(words[0x18DECAB80], 0x321F73E8)  # mov w8, #0x3ffffffe
+        self.assertEqual(words[0x18DECAB84], 0xFD400000 | ((0x30 // 8) << 10) | (23 << 5))
+        self.assertEqual(words[0x18DECAB88], 0x1E624000)  # fcvt s0, d0
+        self.assertEqual(words[0x18DECAB8C], 0x1E2E1002)  # fmov s2, #1.0
+        self.assertEqual(words[0x18DECAB94], 0x1E229C01)  # fcsel s1, s0, s2, ls
+        self.assertEqual(words[0x18DECAB9C], 0x1E229C00)  # fcsel s0, s0, s2, ls
+        self.assertEqual(words[0x18DECABA0], 0x7A488140)  # ccmp w10, w8, #0, hi
+        self.assertEqual((words[0x18DECABAC], words[0x18DECABB0]), (0x2A1F03E1, 0x2A1F03E2))
+
+        # Save owned A on the stack, fetch B from the group and release A
+        # from the same stack slot if B or the intersection is NULL.
+        self.assertEqual(words[0x18DECABD4], 0xF9000000 | ((0x2D0 // 8) << 10) | (31 << 5) | 28)
+        self.assertEqual(words[0x18DECABD8], 0xF9400000 | ((0x2A8 // 8) << 10) | (25 << 5))
+        self.assertEqual(words[0x18DECABE4], 0xF9400000 | ((0x2D0 // 8) << 10) | (31 << 5))
+        original, guard = parsed[cache, 0x5ACAAD0]
+        self.assertEqual(guard[4:], original[:12])  # restore x0, edge replication and x20 on success
+
+    def _assert_quartzcore_fractional_rendering(self, parsed: dict[tuple[str, int], tuple[bytes, bytes]]) -> None:
+        # 26C5035r .03: clip_bounds, guarded sparse dirty shape, prepare_layer_image,
+        # prepare_layer, prepare_layers_roi and the framing geometryScale divisor.
+        cache = "dyld_shared_cache_arm64e.03"
+        expected = {
+            0x5B3C5D4: ("48f342391f05007141090054621a40fd", "621a40fd03106e1e4020631e20090054"),
+            0x5B3CAC8: ("03106e1e4020631e800200540802f092", "2020631ea00200544820601e2d080054"),
+            0x5B3CAD8: ("0401679e83e4e06e6304084e4508611e", "610a5b292800022ae8000035e01340f9"),
+            0x5B3CAE8: ("261ca14ea604086ec11ca36e4508601e", "4040621e0140201e23d90894a00700b5"),
+            0x5B3CAF8: ("061ca04ea604086ec01ca36e0304185e", "380000140090c24f2190c24f07000014"),
+            0x5ABED94: ("885243391f050071610fff5488d240b9", "88d240b96800003488524339480f0736"),
+            0x5ABEDD8: ("0001621e", "801a40fd"),
+            0x5B6CAD4: ("88524339f9031aaa1f050071c1b6ff54", "88d240b96800003488524339a8b00736"),
+            0x5B6CB1C: ("0001621e", "801a40fd"),
+            0x5B6D028: ("a85243391f050071", "a01a40fd06000014"),
+            0x5ABC7E0: ("e202621e", "821a40fd"),
+        }
+        for offset, (before, after) in expected.items():
+            with self.subTest(quartzcore_offset=hex(offset)):
+                self.assertEqual(parsed[cache, offset], (bytes.fromhex(before), bytes.fromhex(after)))
+
+    @unittest.skipUnless(sys.platform == "darwin", "CoreGraphics and AppKit required")
+    def test_rotate_cli_probe_without_opd_panel(self) -> None:
+        import tempfile
+
+        # Compile the real command dispatcher with no panel and a headless probe.
+        tablet = RELEASE_ROOT / "tools" / "tablet"
+        source = (tablet / "opd-display-rotate.m").read_text(encoding="utf-8")
+        before, main, after = source.partition("int main(")
+        self.assertTrue(main)
+        stubs = """
+#define resolveBuiltinDisplayID() kCGNullDirectDisplay
+#define runTouchProbe(seconds, limit) ((seconds) == 2.5 && (limit) == 7 ? 0 : 9)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "rotate"
+            subprocess.run(["clang", "-fobjc-arc", "-x", "objective-c", "-I", str(tablet), "-",
+                            "-framework", "Cocoa", "-framework", "CoreGraphics", "-o", str(exe)],
+                           input=before + stubs + main + after, text=True, check=True)
+            for args, expected in [(("probe-touch", "2.5", "--max-events=7"), 0),
+                                   (("status",), 1), (("90",), 1)]:
+                with self.subTest(args=args):
+                    run = subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=5)
+                    self.assertEqual(run.returncode, expected, run.stderr)
 
     def test_display_override_plist_contents(self) -> None:
         """Directly parse tools/tablet/DisplayVendorID-610/DisplayProductID-2515 via plistlib."""

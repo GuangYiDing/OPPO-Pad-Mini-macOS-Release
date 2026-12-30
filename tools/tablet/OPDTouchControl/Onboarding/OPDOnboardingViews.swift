@@ -762,7 +762,8 @@ private struct OPDDisplayStepView: View {
     let onFeedback: (String, String) -> Void
 
     @Namespace private var scaleNS
-    @State private var selectedFactor: Double = 2.5
+    @State private var selectedFactor: Double?
+    @State private var savingScale = false
     @State private var batteryArcProgress: Double = 0.0
 
     private let options: [(factor: Double, label: String, sampleSize: CGFloat)] = [
@@ -786,26 +787,30 @@ private struct OPDDisplayStepView: View {
             // 3 Miniature Desktop Look Cards
             HStack(spacing: 12) {
                 ForEach(options, id: \.factor) { opt in
-                    let isSelected = abs(selectedFactor - opt.factor) < 0.05
+                    let isSelected = selectedFactor == opt.factor
                     Button {
-                        switch applyHiDpiScale(opt.factor) {
-                        case .applied:
+                        switch OPDPanelScale.apply(opt.factor, to: store.bridge.builtinDisplayID) {
+                        case .applied(let current):
                             withAnimation(OPDOnboardingTheme.snappySpring) {
-                                selectedFactor = opt.factor
+                                selectedFactor = OPDDisplayScaleCore.selectedPreset(for: current)
                             }
-                            onFeedback(opt.label, String(format: "%.3g× HiDPI 已生效", opt.factor))
-                        case .modeNotFound:
+                            let backing = OPDDisplayScaleCore.backingScale(width: current.width, pixelWidth: current.pixelWidth)
+                            let status = String(format: OPDL10n.s(
+                                en: "%.3f× HiDPI · %.3f× backing · %.1f Hz",
+                                zh: "%.3f× HiDPI · 渲染 %.3f× · %.1f Hz"
+                            ), opt.factor, backing, current.refreshRate)
+                            savingScale = true
+                            OPDPanelScale.persist(current, using: store.bridge) { jsonSaved, wsSync in
+                                savingScale = false
+                                let warning = OPDPanelScale.saveWarning(jsonSaved: jsonSaved, wsSync: wsSync)
+                                onFeedback(opt.label, warning ?? status)
+                            }
+                        case .failed(let message):
                             let actual = detectCurrentScaleFactor()
                             withAnimation(OPDOnboardingTheme.snappySpring) {
                                 selectedFactor = actual
                             }
-                            onFeedback(opt.label, "未找到对应 HiDPI 模式（需先安装显示配置）")
-                        case .configFailed(let errCode):
-                            let actual = detectCurrentScaleFactor()
-                            withAnimation(OPDOnboardingTheme.snappySpring) {
-                                selectedFactor = actual
-                            }
-                            onFeedback(opt.label, "显示模式配置失败（err=\(errCode)）")
+                            onFeedback(opt.label, message)
                         }
                     } label: {
                         VStack(spacing: 10) {
@@ -905,6 +910,7 @@ private struct OPDDisplayStepView: View {
                 }
             }
             .frame(maxWidth: 540)
+            .disabled(savingScale)
             .opdStaggered(2)
 
             // 2 Compact Animated Ergonomic Pills (Auto-Rotate + 80% Charge Limit)
@@ -986,59 +992,13 @@ private struct OPDDisplayStepView: View {
                 batteryArcProgress = telemetry.chargeLimitOn ? 0.80 : 0.0
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            selectedFactor = detectCurrentScaleFactor()
+        }
     }
 
-    private enum HiDpiApplyResult {
-        case applied
-        case modeNotFound
-        case configFailed(Int32)
-    }
-
-    private func detectCurrentScaleFactor() -> Double {
-        guard let cur = CGDisplayCopyDisplayMode(opdResolveBuiltinDisplayID()) else { return 2.5 }
-        return OPDDisplayScaleCore.detectFactor(width: cur.width, height: cur.height)
-    }
-
-    private func applyHiDpiScale(_ factor: Double) -> HiDpiApplyResult {
-        let d = opdResolveBuiltinDisplayID()
-        guard let cur = CGDisplayCopyDisplayMode(d) else { return .modeNotFound }
-        let (tw, th) = OPDDisplayScaleCore.targetLogicalSize(
-            factor: factor,
-            landscape: cur.width > cur.height
-        )
-        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
-        guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else {
-            return .modeNotFound
-        }
-        let candidates = modes.map {
-            OPDDisplayModeCandidate(
-                width: $0.width,
-                height: $0.height,
-                pixelWidth: $0.pixelWidth,
-                refreshRate: $0.refreshRate
-            )
-        }
-        guard let bestIndex = OPDDisplayScaleCore.selectBestHiDpiModeIndex(
-            candidates: candidates,
-            targetWidth: tw,
-            targetHeight: th,
-            preferredRefreshRate: cur.refreshRate
-        ) else {
-            return .modeNotFound
-        }
-        let best = modes[bestIndex]
-        var cfg: CGDisplayConfigRef?
-        let beginErr = CGBeginDisplayConfiguration(&cfg)
-        guard beginErr == .success, let cfg else {
-            return .configFailed(beginErr.rawValue)
-        }
-        let cfgErr = CGConfigureDisplayWithDisplayMode(cfg, d, best, nil)
-        guard cfgErr == .success else {
-            CGCancelDisplayConfiguration(cfg)
-            return .configFailed(cfgErr.rawValue)
-        }
-        let completeErr = CGCompleteDisplayConfiguration(cfg, .permanently)
-        return completeErr == .success ? .applied : .configFailed(completeErr.rawValue)
+    private func detectCurrentScaleFactor() -> Double? {
+        OPDDisplayScaleCore.selectedPreset(for: OPDPanelScale.currentMode(store.bridge.builtinDisplayID))
     }
 }
 

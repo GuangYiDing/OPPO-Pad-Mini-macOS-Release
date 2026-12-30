@@ -663,7 +663,7 @@ def gate_b_stock_ko_crosscheck(public_mode: bool = False, allow_skip_ko: bool = 
     return errs
 
 
-_LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
+_LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*(?:include|import)\s*"([^"]+)"', re.M)
 
 
 def _collect_local_includes(entry_files: list[Path], include_dirs: list[Path]) -> list[Path]:
@@ -755,7 +755,7 @@ def _find_rime_prefix() -> Path | None:
 
 
 def _run_python_unittest(label: str, test_file: Path, watched_files: list[Path], *,
-                         use_cache: bool, workspace_root: Path):
+                         use_cache: bool, workspace_root: Path, required_test: str = ""):
     if not test_file.is_file():
         return label, "FAIL", f"Gate C ({label}): missing Python test {test_file}", False
     # unittest's CLI rewrites file paths to dotted module names relative
@@ -769,15 +769,21 @@ import importlib.util
 import sys
 import unittest
 
+required_test = sys.argv.pop()
 spec = importlib.util.spec_from_file_location("_opd_gate_c_test_module", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
-suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+if required_test:
+    suite = unittest.defaultTestLoader.loadTestsFromName(required_test, module)
+else:
+    suite = unittest.defaultTestLoader.loadTestsFromModule(module)
 result = unittest.TextTestRunner().run(suite)
+if required_test and (result.testsRun != 1 or result.skipped):
+    sys.exit(f"Required test did not execute: {required_test}")
 sys.exit(0 if result.testsRun and result.wasSuccessful() else 1)
 """
-    command = [sys.executable, "-c", runner, str(test_file.resolve())]
+    command = [sys.executable, "-c", runner, str(test_file.resolve()), required_test]
     key = _compute_cache_key(label, [test_file, *watched_files], command)
     if use_cache:
         cached = _read_gate_c_cache(label, key)
@@ -832,6 +838,8 @@ def _kpatch_watched_files(root: Path = ROOT) -> list[Path]:
         root / "board/opd2515/configs/unixnu.toml.template",
         root / "releases/efi/unixnu.toml.template",
         root / "tools/tablet/DisplayVendorID-610/DisplayProductID-2515",
+        root / "tools/tablet/opd-display-rotate.m",
+        root / "tools/tablet/opd-display-scale.m",
         root / "work/UniXNU/.gitmodules",
         root / "work/UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml",
         root / "work/UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp",
@@ -1378,6 +1386,40 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_display_bridge():
+        label = "display_scale_bridge_swift_test"
+        bridge = swift_display_scale.parent / "OPDHidBridge.mm"
+        header = bridge.with_suffix(".h")
+        swift_sources = [swift_display_scale, swift_display_scale_test]
+        deps = _collect_local_includes([bridge, header], [PKG_DIR, UNLOCK_DIR])
+        compile_bridge = [
+            _host_cc(cxx=True), "-std=c++17", "-fobjc-arc", "-Ddlsym=opdTestLookup",
+            "-Dconnect=opdTestConnect", "-Dgeteuid=opdTestEuid",
+            "-Wall", "-Wextra", "-Werror", "-O1", "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all", "-I", str(PKG_DIR), "-I", str(UNLOCK_DIR), "-c", str(bridge),
+        ]
+        link_test = [
+            "swiftc", "-parse-as-library", "-O", "-sanitize=address", "-D", "OPD_DISPLAY_BRIDGE_TEST",
+            "-import-objc-header", str(header), *(str(s) for s in swift_sources),
+            "-framework", "AppKit", "-framework", "IOKit", "-framework", "ApplicationServices", "-lc++",
+        ]
+        key = _compute_cache_key(label, [*swift_sources, *deps], [*compile_bridge, *link_test])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            obj = str(Path(td) / "OPDHidBridge.o")
+            exe = str(Path(td) / label)
+            for cmd in ([*compile_bridge, "-o", obj], [*link_test, obj, "-o", exe], [exe]):
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                if r.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): {cmd[0]} failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_rime():
         label = "kbd_rime_host_test"
         rime_test = ROOT / "tests/kbd_rime_host_test.mm"
@@ -1475,6 +1517,11 @@ def gate_c_host_unit_test(
         jobs.append(_run_music_bridge_fairplay)
     if run_macos and COREFP_SHIM_HOST_TEST_C.is_file():
         jobs.append(_run_corefp_shim)
+    if run_macos:
+        jobs.append(lambda: _run_cpp("unlock_objcpp_host_test", UNLOCK_HOST_TEST_CPP, (
+            "-x", "objective-c++", "-fobjc-arc", "-fno-sanitize-recover=all",
+            "-framework", "Foundation", "-framework", "IOKit", "-framework", "CoreGraphics",
+        )))
 
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
     swift_l10n = ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"
@@ -1527,8 +1574,9 @@ def gate_c_host_unit_test(
 
     swift_display_scale = ROOT / "tools/tablet/OPDTouchControl/OPDDisplayScaleCore.swift"
     swift_display_scale_test = ROOT / "tests/display_scale_swift_test.swift"
-    if run_macos and swift_display_scale.is_file() and swift_display_scale_test.is_file():
+    if run_macos:
         jobs.append(lambda: _run_swift("display_scale_swift_test", [swift_display_scale, swift_display_scale_test]))
+        jobs.append(_run_display_bridge)
 
     swift_face_enroll = ROOT / "tools/tablet/OPDTouchControl/OPDFaceEnrollCore.swift"
     swift_face_enroll_test = ROOT / "tests/face_enroll_host_test.swift"
@@ -1799,6 +1847,18 @@ def gate_c_host_unit_test(
                 "test_unixnu_kernel_patches",
                 kpatch_test,
                 kpatch_watched,
+            )
+        )
+    elif run_macos:
+        # The full module already runs on Darwin with --suite-filter all.
+        # Linux skips its Cocoa probe, so macos-only must execute it directly.
+        rotate_probe = "test_rotate_cli_probe_without_opd_panel"
+        jobs.append(
+            lambda: _run_python_unittest(
+                rotate_probe, kpatch_test,
+                [ROOT / "tools/tablet/opd-display-rotate.m", ROOT / "tools/tablet/opd-display-scale.m"],
+                use_cache=use_cache, workspace_root=WORKSPACE_ROOT,
+                required_test=f"UniXnuKernelPatchTests.{rotate_probe}",
             )
         )
 

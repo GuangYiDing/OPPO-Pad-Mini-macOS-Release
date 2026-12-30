@@ -17,11 +17,17 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -1185,8 +1191,7 @@ inline bool mayDisableAuthDb(const PeerRights &r, bool passwordOk) {
 // Single source of truth persisted by root opd-unlockd and shared between:
 //   - OPDTouchControl.app (Aqua desktop session)
 //   - OPDUnlockPlugin.bundle (pre-login / lockscreen SecurityAgentHelper)
-// Policy: lockscreen ALWAYS strictly follows the last desktop orientation
-// (and HiDPI effective scale) from before shutdown or lock.
+// A scale-only request can precede the first desktop orientation snapshot.
 struct DisplayAlignState {
     uint32_t rotationDeg       = 0u;     // Canonical: 0, 90, 180, 270
     uint32_t scaleMilli        = 2500u;  // Effective HiDPI scale * 1000 (e.g. 2000=2.0x, 2500=2.5x, 2625=2.625x; 0=unspecified)
@@ -1195,6 +1200,9 @@ struct DisplayAlignState {
     bool     dynamicVolumeKeys = true;
     bool     hasSaved          = false;  // True once desktop has persisted at least one snapshot
     std::string builtinDisplayUuid;      // Optional built-in BOE OLED UUID (protects external displays in DisplaySets)
+    uint32_t logicalShortPt    = 0u;     // Zero pair derives both axes from scaleMilli.
+    uint32_t logicalLongPt     = 0u;
+    bool     hasRotation       = false;  // A captured 0 degrees is distinct from an unknown orientation.
 };
 
 inline bool asciiCaseInsensitiveEqual(const std::string &a, const std::string &b) {
@@ -1209,19 +1217,140 @@ inline bool asciiCaseInsensitiveEqual(const std::string &a, const std::string &b
     return true;
 }
 
-// Guard for opd-unlockd's /Library/Preferences/com.apple.windowserver.displays.plist sync:
-//   - When builtinDisplayUuid is known, ONLY patch entries matching that exact built-in UUID
-//     (never overwrite external DP/HDMI monitors' Rotation or CurrentInfo!).
-//   - When builtinDisplayUuid is unknown (fallback), ONLY patch single-display configs
-//     (displayCount == 1) and never touch multi-display entries.
+// A single-display config can describe an external-only session.
 inline bool shouldPatchWindowServerDisplayEntry(const std::string &entryUuid,
                                                 const std::string &builtinDisplayUuid,
-                                                uint32_t displayCount) {
-    if (entryUuid.empty()) return false;
-    if (!builtinDisplayUuid.empty()) {
-        return asciiCaseInsensitiveEqual(entryUuid, builtinDisplayUuid);
+                                                uint32_t /*displayCount*/) {
+    return !builtinDisplayUuid.empty() && asciiCaseInsensitiveEqual(entryUuid, builtinDisplayUuid);
+}
+
+// 26C5035r: SkyLight, QuartzCore and AppKit code required for fractional HiDPI.
+// Keep the full preimages and replacements in sync with board/opd2515/board.toml.
+inline constexpr std::array<std::string_view, 36> kFractionalHiDpiAdtTextFixups = {
+    "dyld_shared_cache_arm64e.01,22aed00,00000000000000000000000000000000,031da84e9f0b0071a104005486040035",
+    "dyld_shared_cache_arm64e.01,22aed10,00000000000000000000000000000000,780400b408636b3928041036081742f9",
+    "dyld_shared_cache_arm64e.01,22aed20,00000000000000000000000000000000,09c280d2a9a2c4f21f0109eb81030054",
+    "dyld_shared_cache_arm64e.01,22aed30,00000000000000000000000000000000,a80341f91f411af121030054a8af40f9",
+    "dyld_shared_cache_arm64e.01,22aed40,00000000000000000000000000000000,1f6127f1c1020054e801391e1f411a71",
+    "dyld_shared_cache_arm64e.01,22aed50,00000000000000000000000000000000,61020054c801391e1f61277101020054",
+    "dyld_shared_cache_arm64e.01,22aed60,00000000000000000000000000000000,5f0015f1a10000547f801ff181010054",
+    "dyld_shared_cache_arm64e.01,22aed70,00000000000000000000000000000000,0090201e060000145f0014f101010054",
+    "dyld_shared_cache_arm64e.01,22aed80,00000000000000000000000000000000,7f001ef1c100005400b0201e02d28052",
+    "dyld_shared_cache_arm64e.01,22aed90,00000000000000000000000000000000,033b815201102e1e02102e1eb1bd0914",
+    "dyld_shared_cache_arm64e.01,251e45c,031da84e,2942f617",
+    "dyld_shared_cache_arm64e.01,22efaa4,806a00bd,8b6a00bd",
+    "dyld_shared_cache_arm64e.01,2486990,e06a00bd,e86a00bd",
+    "dyld_shared_cache_arm64e.03,5acaad0,e00314aa37008052f4bb40f9f80f41f9,b40800b4e00314aa37008052f4bb40f9",
+    "dyld_shared_cache_arm64e.03,5acab60,f44310919f7e06a9e1c31191987efe97,e10a5b2919a20a94c00300b4fb0300aa",
+    "dyld_shared_cache_arm64e.03,5acab70,89224d293f01086b28c1881ae9731f32,f4431091e1c31191957efe97892a4d29",
+    "dyld_shared_cache_arm64e.03,5acab80,2001271e0101271e2034a04e0004044e,e8731f32e01a40fd0040621e02102e1e",
+    "dyld_shared_cache_arm64e.03,5acab90,813640fd21a4200f21d8614e0802f092,5f01086b019c221e3f01086b009c221e",
+    "dyld_shared_cache_arm64e.03,5acaba0,020d084e411ca06e823240fd42a4200f,4081487a48010054e0031baae1031f2a",
+    "dyld_shared_cache_arm64e.03,5acabb0,42d8614e0804e092030d084e601c626e,e2031f2af2a00a94f60300aae0031baa",
+    "dyld_shared_cache_arm64e.03,5acabc0,e21a40fd03106e1e4020631e80020054,fb0316aafe5eff97db0000b49cf6ffb5",
+    "dyld_shared_cache_arm64e.03,5acabd0,0802f0920401679e83e4e16e6304084e,fc031baafc6b01f9205741f920fcffb5",
+    "dyld_shared_cache_arm64e.03,5acabe0,4508601e061ca04ea604086ec01ca36e,7cfbffb4e06b41f9f55eff97d8ffff17",
+    "dyld_shared_cache_arm64e.03,5b3c5d4,48f342391f05007141090054621a40fd,621a40fd03106e1e4020631e20090054",
+    "dyld_shared_cache_arm64e.01,252aa4c,4300791e6400791e,4300691e6400691e",
+    "dyld_shared_cache_arm64e.03,5b3cac8,03106e1e4020631e800200540802f092,2020631ea00200544820601e2d080054",
+    "dyld_shared_cache_arm64e.03,5b3cad8,0401679e83e4e06e6304084e4508611e,610a5b292800022ae8000035e01340f9",
+    "dyld_shared_cache_arm64e.03,5b3cae8,261ca14ea604086ec11ca36e4508601e,4040621e0140201e23d90894a00700b5",
+    "dyld_shared_cache_arm64e.03,5b3caf8,061ca04ea604086ec01ca36e0304185e,380000140090c24f2190c24f07000014",
+    "dyld_shared_cache_arm64e.03,5abed94,885243391f050071610fff5488d240b9,88d240b96800003488524339480f0736",
+    "dyld_shared_cache_arm64e.03,5abedd8,0001621e,801a40fd",
+    "dyld_shared_cache_arm64e.03,5b6cad4,88524339f9031aaa1f050071c1b6ff54,88d240b96800003488524339a8b00736",
+    "dyld_shared_cache_arm64e.03,5b6cb1c,0001621e,801a40fd",
+    "dyld_shared_cache_arm64e.03,5b6d028,a85243391f050071,a01a40fd06000014",
+    "dyld_shared_cache_arm64e.03,5abc7e0,e202621e,821a40fd",
+    "dyld_shared_cache_arm64e.03,2ce675c,0010601e,00b0601e",
+};
+
+// UniXNU stores comma-delimited entries separated by NULs in /chosen/text-fixups.
+// Diagnostic output uses colon-delimited tokens separated by whitespace.
+inline bool adtTextFixupsSupportsFractionalHiDpi(std::string_view textFixups) {
+    constexpr std::string_view separators(" \t\r\n\f\v\0", 7);
+    std::array<std::string_view, 128> tokens; // XNU CS_TEXT_FIXUP_MAX
+    size_t count = 0;
+    while (!textFixups.empty()) {
+        const auto start = textFixups.find_first_not_of(separators);
+        if (start == std::string_view::npos) break;
+        if (count == tokens.size()) return false;
+        textFixups.remove_prefix(start);
+        const auto token = textFixups.substr(0, textFixups.find_first_of(separators));
+        tokens[count++] = token;
+        textFixups.remove_prefix(token.size());
     }
-    return displayCount == 1u;
+    if (count < kFractionalHiDpiAdtTextFixups.size()) return false;
+
+    std::array<bool, kFractionalHiDpiAdtTextFixups.size()> found{};
+    for (size_t i = 0; i < count; ++i) {
+        auto token = tokens[i];
+        std::string normalized;
+        if (token.find(':') != std::string_view::npos) {
+            if (token.find(',') != std::string_view::npos) return false;
+            normalized.assign(token);
+            std::replace(normalized.begin(), normalized.end(), ':', ',');
+            token = normalized;
+        }
+        for (size_t j = 0; j < kFractionalHiDpiAdtTextFixups.size(); ++j) {
+            const auto expected = kFractionalHiDpiAdtTextFixups[j];
+            const size_t keyLength = expected.find(',', expected.find(',') + 1) + 1;
+            if (token.substr(0, keyLength) != expected.substr(0, keyLength)) continue;
+            if (token != expected || found[j]) return false;
+            found[j] = true;
+            break;
+        }
+    }
+    return std::all_of(found.begin(), found.end(), [](bool present) { return present; });
+}
+
+// A mapped range is one short fixup or a sequence of full 16-byte chunks.
+template <size_t First, size_t N>
+inline bool fractionalDisplayChunksMatch(const std::array<uint8_t, N> &bytes) {
+    constexpr size_t chunkSize = std::min<size_t>(N, 16);
+    static_assert(N % chunkSize == 0 && First + N / chunkSize <= kFractionalHiDpiAdtTextFixups.size());
+    for (size_t i = 0; i < N / chunkSize; ++i) {
+        const auto entry = kFractionalHiDpiAdtTextFixups[First + i];
+        if (toHex(bytes.data() + i * chunkSize, chunkSize) != entry.substr(entry.rfind(',') + 1)) return false;
+    }
+    return true;
+}
+
+inline bool fractionalDisplayCodeMatches(uint32_t hook, const std::array<uint8_t, 160> &cave,
+                                         uint32_t ioSurfaceStore, uint32_t metalTextureStore,
+                                         const std::array<uint8_t, 8> &clearScissor) {
+    return hook == 0x17f64229u && ioSurfaceStore == 0xbd006a8bu && metalTextureStore == 0xbd006ae8u &&
+           fractionalDisplayChunksMatch<0>(cave) && fractionalDisplayChunksMatch<24>(clearScissor);
+}
+
+struct QuartzCoreFractionalCode {
+    std::array<uint8_t, 16> guard{};
+    std::array<uint8_t, 144> body{};
+    std::array<uint8_t, 16> clipBounds{};
+    std::array<uint8_t, 64> dirtyShape{};
+    std::array<uint8_t, 16> imageGuard{};
+    std::array<uint8_t, 4> imageScale{};
+    std::array<uint8_t, 16> layerGuard{};
+    std::array<uint8_t, 4> layerScale{};
+    std::array<uint8_t, 8> layersRoi{};
+    std::array<uint8_t, 4> framingScale{};
+};
+
+inline bool quartzCoreFractionalCodeMatches(const QuartzCoreFractionalCode &code) {
+    return fractionalDisplayChunksMatch<13>(code.guard) &&
+           fractionalDisplayChunksMatch<14>(code.body) &&
+           fractionalDisplayChunksMatch<23>(code.clipBounds) &&
+           fractionalDisplayChunksMatch<25>(code.dirtyShape) &&
+           fractionalDisplayChunksMatch<29>(code.imageGuard) &&
+           fractionalDisplayChunksMatch<30>(code.imageScale) &&
+           fractionalDisplayChunksMatch<31>(code.layerGuard) &&
+           fractionalDisplayChunksMatch<32>(code.layerScale) &&
+           fractionalDisplayChunksMatch<33>(code.layersRoi) &&
+           fractionalDisplayChunksMatch<34>(code.framingScale);
+}
+
+inline bool appKitFractionalCodeMatches(const std::array<uint8_t, 4> &boxFilterThreshold) {
+    return fractionalDisplayChunksMatch<35>(boxFilterThreshold);
 }
 
 inline uint32_t normalizeDisplayRotationDeg(int deg) {
@@ -1238,8 +1367,43 @@ inline uint32_t clampDisplayScaleMilli(uint32_t scaleMilli) {
     return scaleMilli;
 }
 
+// sync_display_state is a partial update. Desktop rotation and a CLI scale
+// request can arrive separately, in either order, under the daemon state lock.
+struct DisplayStateUpdate {
+    bool persistScale = true;
+    std::optional<uint32_t> scaleMilli;
+    uint32_t logicalShortPt = 0u;
+    uint32_t logicalLongPt = 0u;
+    std::optional<uint32_t> rotationDeg;
+    std::optional<bool> autoRotateEnable;
+    std::optional<bool> rotationLocked;
+    std::optional<bool> dynamicVolumeKeys;
+    std::string builtinDisplayUuid;
+};
+
+inline DisplayAlignState displayStateForSync(const DisplayAlignState &previous, const DisplayStateUpdate &update) {
+    DisplayAlignState next = previous;
+    if (!previous.hasSaved) next.scaleMilli = 0u;
+    if (update.persistScale) {
+        if (update.scaleMilli) next.scaleMilli = clampDisplayScaleMilli(*update.scaleMilli);
+        const bool hasPair = update.logicalShortPt && update.logicalLongPt;
+        next.logicalShortPt = hasPair ? update.logicalShortPt : 0u;
+        next.logicalLongPt = hasPair ? update.logicalLongPt : 0u;
+    }
+    if (update.rotationDeg) {
+        next.rotationDeg = normalizeDisplayRotationDeg(static_cast<int>(*update.rotationDeg % 360u));
+        next.hasRotation = true;
+    }
+    next.autoRotateEnable = update.autoRotateEnable.value_or(previous.autoRotateEnable);
+    next.rotationLocked = update.rotationLocked.value_or(previous.rotationLocked);
+    next.dynamicVolumeKeys = update.dynamicVolumeKeys.value_or(previous.dynamicVolumeKeys);
+    if (!update.builtinDisplayUuid.empty()) next.builtinDisplayUuid = update.builtinDisplayUuid;
+    next.hasSaved = true;
+    return next;
+}
+
 inline uint32_t computeLockscreenTargetRotation(const DisplayAlignState &saved, int liveDisplayDeg) {
-    if (saved.hasSaved) {
+    if (saved.hasSaved && saved.hasRotation) {
         return normalizeDisplayRotationDeg(static_cast<int>(saved.rotationDeg));
     }
     return normalizeDisplayRotationDeg(liveDisplayDeg);
@@ -1252,81 +1416,256 @@ inline uint32_t computeLockscreenTargetScaleMilli(const DisplayAlignState &saved
     return clampDisplayScaleMilli(liveScaleMilli);
 }
 
+inline bool validLogicalDisplaySize(uint32_t shortPt, uint32_t longPt) {
+    return shortPt >= 320u && shortPt <= longPt && longPt <= 4096u;
+}
+
 // Candidate entry extracted from WindowServer DisplayAnyUserSets["Configs"][configIndex]
 // for a given display UUID. WindowServer stores Configs in MRU-first order (index 0 is most recent);
 // trailing entries often come from older multi-display / virtual-display sessions (including 1x unscaled).
 struct DisplayConfigCandidate {
-    uint32_t wide         = 0u;  // CurrentInfo["Wide"]
-    uint32_t high         = 0u;  // CurrentInfo["High"]
-    uint32_t scale        = 0u;  // CurrentInfo["Scale"] (1 = unscaled 1x, 2 = HiDPI 2x)
-    uint32_t displayCount = 0u;  // Number of displays in this Config's DisplayConfig array
-    uint32_t configIndex  = 0u;  // Position in DisplayAnyUserSets["Configs"] (0 = MRU)
+    uint32_t wide         = 0u;
+    uint32_t high         = 0u;
+    double   scale        = 0.0; // Missing or nonnumeric Scale is invalid.
+    uint32_t displayCount = 0u;
+    uint32_t configIndex  = 0u;
+
+    bool scaleValid() const {
+        return std::isfinite(scale) && scale >= 1.0 && scale <= 4.0;
+    }
+
+    uint32_t scaleMilli() const {
+        if (!scaleValid()) return 0u;
+        return static_cast<uint32_t>(std::llround(scale * 1000.0));
+    }
 };
 
-// Select the best DisplayAnyUserSets candidate to mirror into system DisplaySets for loginwindow.
-// Prevents stale trailing 1x / multi-display entries from overwriting the active desktop HiDPI mode
-// (which causes tiny unscaled lockscreen UI and forced mode 0 <-> 4 reconfigures on lock/unlock).
+// Compare orientation-independent logical geometry before backing. Legacy HiDPI
+// entries report Scale=2 even for effective scales of 2.5 and 2.625.
 inline int selectPreferredDisplayCandidateIndex(const std::vector<DisplayConfigCandidate> &candidates,
                                                 uint32_t targetScaleMilli,
-                                                uint32_t nativeShortPx = 1680u) {
-    const uint32_t clampedTarget = clampDisplayScaleMilli(targetScaleMilli);
-    const bool wantHiDpi = (clampedTarget == 0u || clampedTarget >= 1500u);
+                                                uint32_t nativeShortPx = 1680u,
+                                                bool allowFractionalScale = false,
+                                                uint32_t logicalShortPt = 0u,
+                                                uint32_t logicalLongPt = 0u) {
+    const uint32_t target = clampDisplayScaleMilli(targetScaleMilli);
+    const bool explicitSize = validLogicalDisplaySize(logicalShortPt, logicalLongPt);
+    const uint64_t nativeShortMilli = uint64_t{nativeShortPx} * 1000u;
+    const uint64_t nativeLongMilli = nativeShortMilli * 3u / 2u; // OPD2515 panel aspect ratio
+    const uint64_t targetShort = target ? (nativeShortMilli + target / 2u) / target : 0u;
+    const uint64_t targetLong = target ? (nativeLongMilli + target / 2u) / target : 0u;
+    constexpr uint32_t toleranceMilli = 50u;
+    auto distance = [](uint64_t a, uint64_t b) { return a > b ? a - b : b - a; };
 
-    int bestIdx = -1;
-    auto isBetter = [&](const DisplayConfigCandidate &cand, const DisplayConfigCandidate &best) -> bool {
-        auto effDiff = [&](const DisplayConfigCandidate &c) -> uint32_t {
-            if (clampedTarget < 1000u || nativeShortPx == 0u) return 0u;
-            const uint32_t shortSide = (c.wide < c.high) ? c.wide : c.high;
-            if (shortSide == 0u) return 1000000u;
-            const uint32_t effMilli = static_cast<uint32_t>(
-                (static_cast<uint64_t>(nativeShortPx) * 1000ULL + (shortSide / 2u)) / shortSide);
-            return (effMilli >= clampedTarget) ? (effMilli - clampedTarget) : (clampedTarget - effMilli);
-        };
-
-        // 1. Prefer HiDPI (Scale >= 2) when desktop is HiDPI (or unspecified)
-        if (wantHiDpi) {
-            const bool cHi = (cand.scale >= 2u);
-            const bool bHi = (best.scale >= 2u);
-            if (cHi != bHi) return cHi;
-        } else if (clampedTarget >= 1000u) {
-            const bool c1x = (cand.scale <= 1u);
-            const bool b1x = (best.scale <= 1u);
-            if (c1x != b1x) return c1x;
-        }
-
-        // 2. When desktop scaleMilli is known, prefer exact match (within 50/1000), then closest scale
-        if (clampedTarget >= 1000u) {
-            const uint32_t cDiff = effDiff(cand);
-            const uint32_t bDiff = effDiff(best);
-            const bool cExact = (cDiff <= 50u);
-            const bool bExact = (bDiff <= 50u);
-            if (cExact != bExact) return cExact;
-            if (!cExact && cDiff != bDiff) return cDiff < bDiff;
-        }
-
-        // 3. Prefer single-display desktop config (standalone tablet) over multi-display/virtual configs
-        const bool cSingle = (cand.displayCount == 1u);
-        const bool bSingle = (best.displayCount == 1u);
-        if (cSingle != bSingle) return cSingle;
-
-        // 4. Tie-breaker: MRU-first (smaller configIndex wins; never let trailing stale entries clobber Configs[0])
-        return cand.configIndex < best.configIndex;
-    };
-
+    using Rank = std::tuple<bool, uint64_t, uint64_t, int, bool, uint32_t>;
+    Rank bestRank{};
+    int bestIndex = -1;
     for (size_t i = 0; i < candidates.size(); ++i) {
         const auto &c = candidates[i];
-        if (c.wide <= 100u || c.high <= 100u) continue;
-        if (bestIdx < 0 || isBetter(c, candidates[static_cast<size_t>(bestIdx)])) {
-            bestIdx = static_cast<int>(i);
+        if (c.wide <= 100u || c.high <= 100u || !c.scaleValid()) continue;
+        const uint32_t scale = c.scaleMilli();
+        if (target > 1000u && scale <= 1000u) continue;
+        // The dictionary is copied verbatim, so also catch fractions rounded to an integer.
+        if (!allowFractionalScale && (scale % 1000u != 0u || c.scale != std::trunc(c.scale))) continue;
+
+        uint64_t sizeError = 0;
+        uint64_t scaleError = 0;
+        const auto [shortSide, longSide] = std::minmax(c.wide, c.high);
+        if (explicitSize) {
+            if (shortSide != logicalShortPt || longSide != logicalLongPt) continue;
+        } else if (target && nativeShortPx) {
+            sizeError = distance(shortSide, targetShort) + distance(longSide, targetLong);
+            scaleError = distance((nativeShortMilli + shortSide / 2u) / shortSide, target);
+            const auto longError = distance((nativeLongMilli + longSide / 2u) / longSide, target);
+            if (sizeError && (scaleError > toleranceMilli || longError > toleranceMilli)) continue;
+        }
+
+        int backingRank = 3;
+        if (scale == target) backingRank = 0;
+        else if (scale == 2000u) backingRank = 1;
+        else if (scale == 1000u) backingRank = 2;
+        const Rank rank{sizeError != 0, sizeError, scaleError, backingRank, c.displayCount != 1u, c.configIndex};
+        if (bestIndex < 0 || rank < bestRank) {
+            bestIndex = static_cast<int>(i);
+            bestRank = rank;
         }
     }
-    return bestIdx;
+    return bestIndex;
 }
+
+// A stable slot may inherit a fractional dictionary from another boot. Only
+// a legacy 2x entry for exactly the same logical dimensions can repair it.
+inline int selectLegacyDisplayRepairIndex(const std::vector<DisplayConfigCandidate> &candidates,
+                                         uint32_t wide, uint32_t high) {
+    const auto [shortPt, longPt] = std::minmax(wide, high);
+    if (!validLogicalDisplaySize(shortPt, longPt)) return -1;
+    const int index = selectPreferredDisplayCandidateIndex(candidates, 2000u, 1680u, false, shortPt, longPt);
+    return index >= 0 && candidates[index].scale == 2.0 ? index : -1;
+}
+
+// Keep the old nativeShortPx argument distinct from an explicit capability flag.
+template<typename Flag, std::enable_if_t<std::is_same_v<Flag, bool>, int> = 0>
+inline int selectPreferredDisplayCandidateIndex(const std::vector<DisplayConfigCandidate> &candidates,
+                                                uint32_t targetScaleMilli, Flag allowFractionalScale) {
+    return selectPreferredDisplayCandidateIndex(candidates, targetScaleMilli, 1680u, allowFractionalScale);
+}
+
+struct DisplayModeCandidate {
+    size_t width, height;
+    size_t pixelWidth, pixelHeight;
+    double refreshRate;
+};
+
+inline double validRefreshRate(double hz) {
+    return std::isfinite(hz) && hz > 0.0 ? hz : 0.0;
+}
+
+struct DisplayScaleTarget {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    double refreshRate = 0.0;
+    bool explicitOneX = false;
+};
+
+inline DisplayScaleTarget computeDisplayScaleTarget(uint32_t scaleMilli, bool landscape, double preferredHz,
+                                                    uint32_t shortPt = 0u, uint32_t longPt = 0u) {
+    if (!validLogicalDisplaySize(shortPt, longPt)) {
+        if (scaleMilli < 1000u || scaleMilli > 4000u) return {};
+        shortPt = static_cast<uint32_t>((uint64_t{1680} * 1000u + scaleMilli / 2u) / scaleMilli);
+        longPt = static_cast<uint32_t>((uint64_t{2520} * 1000u + scaleMilli / 2u) / scaleMilli);
+    }
+    if (landscape) std::swap(shortPt, longPt);
+    return {shortPt, longPt, validRefreshRate(preferredHz), scaleMilli == 1000u};
+}
+
+// Loginwindow and the desktop can have independently saved preferences. A
+// passive resume may repair backing only at the desktop's current point size.
+inline bool shouldRefreshDesktopBacking(const DisplayAlignState &saved, size_t width, size_t height) {
+    if (!saved.hasSaved || !width || !height) return false;
+    const auto target = computeDisplayScaleTarget(saved.scaleMilli, width > height, 0.0,
+                                                  saved.logicalShortPt, saved.logicalLongPt);
+    return target.width == width && target.height == height;
+}
+
+inline DisplayScaleTarget computeLockscreenDisplayTarget(const DisplayAlignState &saved, uint32_t rotationDeg,
+                                                         uint32_t liveScaleMilli, double preferredHz) {
+    const bool landscape = rotationDeg == 90u || rotationDeg == 270u;
+    auto target = computeDisplayScaleTarget(computeLockscreenTargetScaleMilli(saved, liveScaleMilli),
+                                            landscape, preferredHz, saved.logicalShortPt, saved.logicalLongPt);
+    // A live low-resolution mode alone cannot authorize a 1x restore.
+    target.explicitOneX = saved.hasSaved && saved.scaleMilli == 1000u;
+    return target;
+}
+
+// Compare endpoints directly: 120.01 - 120.0 rounds slightly above 0.01.
+inline bool refreshRateInBand(double hz, double preferredHz, double minDelta = 0.0) {
+    const double band = minDelta + 0.01;
+    const double lo = preferredHz - band;
+    const double hi = preferredHz + band;
+    return hz >= lo && hz <= hi;
+}
+
+// The same logical size can have 1x, legacy 2x and native fractional backing.
+// Rank backing before refresh rate, preserving the first index on equal rates.
+inline int chooseDisplayScaleTarget(const std::vector<DisplayModeCandidate> &modes, const DisplayScaleTarget &target) {
+    if (!target.width || !target.height) return -1;
+    const auto [shortSide, longSide] = std::minmax(target.width, target.height);
+    if (target.explicitOneX && (shortSide != 1680 || longSide != 2520)) return -1;
+    const bool landscape = target.width > target.height;
+    const bool preset = (shortSide == 840 && longSide == 1260) ||
+                        (shortSide == 672 && longSide == 1008) ||
+                        (shortSide == 640 && longSide == 960);
+    const double preferred = validRefreshRate(target.refreshRate);
+    auto tier = [&](const DisplayModeCandidate &mode) {
+        if (mode.width != target.width || mode.height != target.height) return 0;
+        if (target.explicitOneX) {
+            return mode.pixelWidth == target.width && mode.pixelHeight == target.height ? 2 : 0;
+        }
+        if (preset && mode.pixelWidth == (landscape ? 2520u : 1680u) &&
+            mode.pixelHeight == (landscape ? 1680u : 2520u)) return 2;
+        if (mode.pixelWidth == target.width * 2 && mode.pixelHeight == target.height * 2) return 1;
+        return 0;
+    };
+
+    int winningTier = 0;
+    double minDelta = std::numeric_limits<double>::infinity();
+    for (const auto &mode : modes) {
+        const int candidateTier = tier(mode);
+        if (!candidateTier || candidateTier < winningTier) continue;
+        if (candidateTier > winningTier) {
+            winningTier = candidateTier;
+            minDelta = std::numeric_limits<double>::infinity();
+        }
+        const double hz = validRefreshRate(mode.refreshRate);
+        if (hz > 0.0 && preferred > 0.0) minDelta = std::min(minDelta, std::fabs(hz - preferred));
+    }
+    if (!winningTier) return -1;
+
+    // Anchor the closed band to the global minimum so near ties cannot chain.
+    int bestIndex = -1;
+    double bestHz = 0.0;
+    for (size_t i = 0; i < modes.size(); ++i) {
+        const auto &mode = modes[i];
+        if (tier(mode) != winningTier) continue;
+        const double hz = validRefreshRate(mode.refreshRate);
+        if (std::isfinite(minDelta) && (hz == 0.0 || !refreshRateInBand(hz, preferred, minDelta))) continue;
+        if (bestIndex < 0 || hz > bestHz) {
+            bestIndex = static_cast<int>(i);
+            bestHz = hz;
+        }
+    }
+    return bestIndex;
+}
+
+inline int chooseDisplayScaleTarget(const std::vector<DisplayModeCandidate> &modes,
+                                    uint32_t scaleMilli, bool landscape, double preferredHz) {
+    return chooseDisplayScaleTarget(modes, computeDisplayScaleTarget(scaleMilli, landscape, preferredHz));
+}
+
+inline bool displayModeDimensionsMatch(const DisplayModeCandidate &current, const DisplayModeCandidate &best) {
+    return current.width == best.width && current.height == best.height &&
+           current.pixelWidth == best.pixelWidth && current.pixelHeight == best.pixelHeight;
+}
+
+// The initial preference ranks modes only. Verify the actual winning rate.
+inline bool shouldReapplyDisplayMode(const DisplayModeCandidate &current, const DisplayModeCandidate &best,
+                                     double /*preferredHz*/ = 0.0) {
+    if (!displayModeDimensionsMatch(current, best)) return true;
+    if (!validRefreshRate(best.refreshRate)) return false;
+    return !validRefreshRate(current.refreshRate) || current.refreshRate < best.refreshRate - 0.5 ||
+           current.refreshRate > best.refreshRate + 0.5;
+}
+
+enum class DisplayScaleAlignmentResult { AlreadyMatched, AppliedVerified, RetryableFailure, PermanentSkip };
+
+// The initial alignment is free. Notifications and delayed retries share two
+// subsequent attempts. Ignore recursive CG notifications during a transaction.
+struct DisplayScaleRetryState {
+    bool begin() {
+        if (busy || retries >= maxRetries) return false;
+        busy = true;
+        return true;
+    }
+
+    uint32_t finish(DisplayScaleAlignmentResult result, bool initial) {
+        using Result = DisplayScaleAlignmentResult;
+        if (!initial && (result == Result::AppliedVerified || result == Result::RetryableFailure)) ++retries;
+        busy = result == Result::RetryableFailure && retries < maxRetries;
+        return busy ? (retries == 0u ? 250u : 500u) : 0u;
+    }
+
+    void resume() { busy = false; }
+
+private:
+    static constexpr uint32_t maxRetries = 2;
+    uint32_t retries = 0;
+    bool busy = false;
+};
 
 // On desktop startup / session resume, if rotation is locked or auto-rotate is disabled,
 // reconcile macOS WindowServer back to the persisted desktop angle (covers reboot/session drift).
 inline bool shouldReconcileDesktopOnResume(const DisplayAlignState &saved, int liveDisplayDeg) {
-    if (!saved.hasSaved) return false;
+    if (!saved.hasSaved || !saved.hasRotation) return false;
     if (!saved.rotationLocked && saved.autoRotateEnable) return false;
     return normalizeDisplayRotationDeg(liveDisplayDeg) !=
            normalizeDisplayRotationDeg(static_cast<int>(saved.rotationDeg));
@@ -1334,9 +1673,11 @@ inline bool shouldReconcileDesktopOnResume(const DisplayAlignState &saved, int l
 
 inline bool displayAlignStatesEqual(const DisplayAlignState &a, const DisplayAlignState &b) {
     return a.hasSaved == b.hasSaved &&
+           a.hasRotation == b.hasRotation &&
            normalizeDisplayRotationDeg(static_cast<int>(a.rotationDeg)) ==
                normalizeDisplayRotationDeg(static_cast<int>(b.rotationDeg)) &&
            clampDisplayScaleMilli(a.scaleMilli) == clampDisplayScaleMilli(b.scaleMilli) &&
+           a.logicalShortPt == b.logicalShortPt && a.logicalLongPt == b.logicalLongPt &&
            a.autoRotateEnable == b.autoRotateEnable &&
            a.rotationLocked == b.rotationLocked &&
            a.dynamicVolumeKeys == b.dynamicVolumeKeys &&
@@ -1346,8 +1687,11 @@ inline bool displayAlignStatesEqual(const DisplayAlignState &a, const DisplayAli
 inline std::string serializeDisplayStateJson(const DisplayAlignState &st) {
     std::string out = "{\n";
     out += "  \"version\": 1,\n";
+    out += "  \"hasRotation\": " + std::string(st.hasRotation ? "true" : "false") + ",\n";
     out += "  \"rotationDeg\": " + std::to_string(normalizeDisplayRotationDeg(static_cast<int>(st.rotationDeg))) + ",\n";
     out += "  \"scaleMilli\": " + std::to_string(clampDisplayScaleMilli(st.scaleMilli)) + ",\n";
+    out += "  \"logicalShortPt\": " + std::to_string(st.logicalShortPt) + ",\n";
+    out += "  \"logicalLongPt\": " + std::to_string(st.logicalLongPt) + ",\n";
     out += "  \"autoRotateEnable\": " + std::string(st.autoRotateEnable ? "true" : "false") + ",\n";
     out += "  \"rotationLocked\": " + std::string(st.rotationLocked ? "true" : "false") + ",\n";
     out += "  \"dynamicVolumeKeys\": " + std::string(st.dynamicVolumeKeys ? "true" : "false");
@@ -1360,10 +1704,30 @@ inline std::string serializeDisplayStateJson(const DisplayAlignState &st) {
     return out;
 }
 
+inline void readDisplayLogicalSizeJson(const std::string &json, DisplayAlignState &out) {
+    uint64_t shortPt = 0, longPt = 0;
+    const bool hasPair = json_detail::findJsonU64(json, "logicalShortPt", shortPt) &&
+                         json_detail::findJsonU64(json, "logicalLongPt", longPt) &&
+                         shortPt > 0u && shortPt <= UINT32_MAX && longPt > 0u && longPt <= UINT32_MAX;
+    out.logicalShortPt = hasPair ? static_cast<uint32_t>(shortPt) : 0u;
+    out.logicalLongPt = hasPair ? static_cast<uint32_t>(longPt) : 0u;
+}
+
+inline bool readDisplayRotationJson(const std::string &json, const char *key, DisplayAlignState &out) {
+    // Older snapshots and daemon status replies always included a real angle.
+    bool hasRotation = true;
+    if (json.find("\"hasRotation\"") != std::string::npos &&
+        !json_detail::findJsonBool(json, "hasRotation", hasRotation)) return false;
+    uint64_t rot = 0;
+    if (!json_detail::findJsonU64(json, key, rot) && hasRotation) return false;
+    out.hasRotation = hasRotation;
+    out.rotationDeg = normalizeDisplayRotationDeg(static_cast<int>(rot % 360u));
+    return true;
+}
+
 inline bool parseDisplayStateJson(const std::string &json, DisplayAlignState &out) {
     out = DisplayAlignState{};
-    uint64_t rot = 0;
-    if (!json_detail::findJsonU64(json, "rotationDeg", rot)) return false;
+    if (!readDisplayRotationJson(json, "rotationDeg", out)) return false;
     uint64_t sc = 2500u;
     (void)json_detail::findJsonU64(json, "scaleMilli", sc);
     bool autoRot = true, locked = false, dynVol = true;
@@ -1373,8 +1737,8 @@ inline bool parseDisplayStateJson(const std::string &json, DisplayAlignState &ou
     std::string uuid;
     (void)json_detail::findJsonString(json, "builtinDisplayUuid", uuid);
 
-    out.rotationDeg        = normalizeDisplayRotationDeg(static_cast<int>(rot));
     out.scaleMilli         = clampDisplayScaleMilli(static_cast<uint32_t>(sc));
+    readDisplayLogicalSizeJson(json, out);
     out.autoRotateEnable   = autoRot;
     out.rotationLocked     = locked;
     out.dynamicVolumeKeys  = dynVol;
