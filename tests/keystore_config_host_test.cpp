@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -20,8 +21,48 @@ constexpr uint64_t device = static_cast<uint64_t>(-3);
 constexpr uint32_t capacity = 32768;
 constexpr opd2515_aks::ConfigErrors errors{
     int32_t(0xe00002c2), int32_t(0xe00002c7), int32_t(0xe00002db),
-    int32_t(0xe00002c8), int32_t(0xe00002bd)};
+    int32_t(0xe00002c8), int32_t(0xe00002bd), int32_t(0xe00002c1)};
 constexpr uint8_t guard = 0xa5;
+
+// Who calls selector 30. The entitlement sets are what the signed 26C5035r-era binaries carry
+// (`codesign -d --entitlements`), cut down to the keystore/admin rights; no other right matters here.
+struct MockCaller {
+    bool root = false;
+    std::vector<std::string> rights;
+    mutable unsigned asks = 0;
+    bool isAdministrator() const { ++asks; return root; }
+    bool isTrue(const char *name) const {
+        ++asks;
+        return std::find(rights.begin(), rights.end(), std::string(name)) != rights.end();
+    }
+};
+// /usr/sbin/sysadminctl, run by an admin user without sudo (-screenLock ... -password ...).
+[[maybe_unused]] static MockCaller sysadminctlCaller() {
+    return {false, {"com.apple.authorization.extract-password", "com.apple.private.admin.writeconfig"}};
+}
+// /System/Library/ExtensionKit/Extensions/LockScreen.appex (System Settings > Lock Screen).
+[[maybe_unused]] static MockCaller lockScreenCaller() {
+    return {false, {"com.apple.authorization.extract-password", "com.apple.private.CoreAuthentication.SPI",
+                    "com.apple.private.LocalAuthentication.ExtractCredential", "com.apple.private.admin.writeconfig"}};
+}
+// loginwindow: holds AppleKeyStore's own right for aks_set_configuration.
+[[maybe_unused]] static MockCaller loginwindowCaller() {
+    return {false, {"com.apple.keystore.config.set", "com.apple.keystore.console", "com.apple.keystore.device"}};
+}
+// `sudo` anything: root without any entitlement.
+[[maybe_unused]] static MockCaller rootCaller() { return {true, {}}; }
+// A normal user's program, or a sandboxed app: no right at all.
+[[maybe_unused]] static MockCaller plainCaller() { return {false, {}}; }
+// keybagd and coreauthd talk to AppleKeyStore but may not set the device configuration; keybagd's
+// config.set.user_uuid must not count as config.set.
+[[maybe_unused]] static MockCaller keybagdCaller() {
+    return {false, {"com.apple.keystore.config.bind_kek_to_kb", "com.apple.keystore.config.set.user_uuid",
+                    "com.apple.keystore.device", "com.apple.keystore.device.verify"}};
+}
+[[maybe_unused]] static MockCaller sandboxedCaller() {
+    return {false, {"com.apple.security.app-sandbox", "com.apple.security.network.client",
+                    "com.apple.keystore.config", "com.apple.private.admin", "com.apple.private.admin.writeconfig.x"}};
+}
 
 struct Descriptor {
     std::array<uint8_t, capacity + 2> bytes;
@@ -66,6 +107,7 @@ struct Request {
     uint32_t structureOutputSize = 0;
     Descriptor *structureOutputDescriptor = nullptr;
     uint32_t structureOutputDescriptorSize = 0;
+    MockCaller caller = sysadminctlCaller();
 
     Request() = default;
     explicit Request(Descriptor &d) : structureOutputDescriptor(&d), structureOutputDescriptorSize(capacity) {}
@@ -74,7 +116,7 @@ struct Request {
     }
     template <typename Reader>
     int32_t update(opd2515_aks::ConfigState &state, Reader &reader) {
-        return opd2515_aks::setConfiguration(*this, state, errors, reader);
+        return opd2515_aks::setConfiguration(*this, state, errors, caller, reader);
     }
 };
 
@@ -208,13 +250,15 @@ static std::vector<uint8_t> makeSet(const std::vector<std::vector<uint8_t>> &ent
 }
 
 static int32_t callSet(opd2515_aks::ConfigState &state, const std::vector<uint8_t> &der,
-                       uint64_t handle = device, MockUserReader *customReader = nullptr) {
+                       uint64_t handle = device, MockUserReader *customReader = nullptr,
+                       const MockCaller *caller = nullptr) {
     MockUserReader local;
     MockUserReader &reader = customReader ? *customReader : local;
     reader.mappedBytes = der.empty() ? nullptr : der.data();
     reader.mappedLen = der.size();
     const uint64_t scalars[3] = {handle, reader.mappedAddr, der.size()};
     Request req;
+    if (caller) req.caller = *caller;
     req.scalarInput = scalars;
     req.scalarInputCount = 3;
     const int32_t rc = req.update(state, reader);
@@ -569,6 +613,67 @@ static void testSetRejectionsAndScrubbing() {
     assert(opd2515_aks::loadGracePeriod(state) == 300u);
 }
 
+static void testCallerPrivilege() {
+    // Red before the fix: any task could write {gp: 0x7fffffff} ("never") without a password.
+    const auto never = makeSet({makeEntry("gp", 0x02u, {0x7f, 0xff, 0xff, 0xff})});
+    const auto neverWithPass = makeSet({makeEntry("gp", 0x02u, {0x7f, 0xff, 0xff, 0xff}),
+                                        makeEntry("p", 0x04u, {'g', 'u', 'e', 's', 's'})});
+    const auto neverWithAcm = makeSet({makeEntry("acmh", 0x04u, std::vector<uint8_t>(32, 0x11)),
+                                       makeEntry("gp", 0x02u, {0x7f, 0xff, 0xff, 0xff})});
+
+    for (const MockCaller &who : {plainCaller(), keybagdCaller(), sandboxedCaller()}) {
+        for (const auto *der : {&never, &neverWithPass, &neverWithAcm}) {
+            opd2515_aks::ConfigState state;
+            opd2515_aks::storeGracePeriod(state, 300u);
+            MockUserReader reader;
+            assert(callSet(state, *der, device, &reader, &who) == errors.notPrivileged);
+            // Refused before any user memory is read or allocated, and nothing changes.
+            assert(reader.allocs == 0 && reader.copies == 0 && reader.frees == 0);
+            assert(opd2515_aks::loadGracePeriod(state) == 300u);
+        }
+        // The refusal comes first: malformed arguments tell an unprivileged caller nothing more.
+        opd2515_aks::ConfigState state;
+        MockUserReader reader;
+        Request req;
+        req.caller = who;
+        req.scalarInputCount = 0;
+        assert(req.update(state, reader) == errors.notPrivileged);
+        const uint64_t otherHandle[3] = {0, reader.mappedAddr, 8};
+        req.scalarInput = otherHandle;
+        req.scalarInputCount = 3;
+        assert(req.update(state, reader) == errors.notPrivileged);
+        assert(reader.allocs == 0 && reader.copies == 0);
+        assert(opd2515_aks::loadGracePeriod(state) == 0u);
+        // Reading stays open to everybody.
+        Descriptor d;
+        Request get(d);
+        assert(get.query(state) == 0);
+    }
+
+    // The real writers keep working: sysadminctl ("p"), System Settings ("acmh"), loginwindow, and root.
+    const std::array<std::pair<MockCaller, const std::vector<uint8_t> *>, 4> allowed = {{
+        {sysadminctlCaller(), &neverWithPass},
+        {lockScreenCaller(), &neverWithAcm},
+        {loginwindowCaller(), &never},
+        {rootCaller(), &never},
+    }};
+    for (const auto &[who, der] : allowed) {
+        opd2515_aks::ConfigState state;
+        assert(callSet(state, *der, device, nullptr, &who) == 0);
+        assert(opd2515_aks::loadGracePeriod(state) == 0x7fffffffu);
+    }
+
+    // Each right on its own is enough; the check stops at the first one that holds.
+    assert(opd2515_aks::mayWriteConfiguration(MockCaller{true, {}}));
+    assert(opd2515_aks::mayWriteConfiguration(MockCaller{false, {opd2515_aks::kRightConfigSet}}));
+    assert(opd2515_aks::mayWriteConfiguration(MockCaller{false, {opd2515_aks::kRightWriteConfig}}));
+    assert(!opd2515_aks::mayWriteConfiguration(MockCaller{false, {}}));
+    const MockCaller root = rootCaller();
+    assert(opd2515_aks::mayWriteConfiguration(root) && root.asks == 1);
+    const MockCaller plain = plainCaller();
+    assert(!opd2515_aks::mayWriteConfiguration(plain) && plain.asks == 3);
+}
+
 static void testConcurrentReadWrite() {
     opd2515_aks::ConfigState state;
     const std::array<uint32_t, 6> values = {0u, 5u, 128u, 300u, 32768u, 0x7fffffffu};
@@ -626,15 +731,17 @@ int main() {
     }
     testSetAndGetVectors();
     testSetRejectionsAndScrubbing();
+    testCallerPrivilege();
     testConcurrentReadWrite();
     assert(!opd2515_aks::isPerUserStateHandle(-6) && opd2515_aks::isPerUserStateHandle(-501));
-    std::puts("PASS: keystore_config_host_test (30/31/-3, DER, inline/OOL, scrubbing, rejections, concurrent)");
+    std::puts("PASS: keystore_config_host_test (30/31/-3, caller gate, DER, inline/OOL, scrubbing, rejections, concurrent)");
 #else
     assert(original.query(state) == errors.unsupported);
     d.check(0, 0, 0);
     MockUserReader reader;
     const uint64_t scalars[3] = {device, reader.mappedAddr, 11};
     Request setReq;
+    setReq.caller = rootCaller();
     setReq.scalarInput = scalars;
     setReq.scalarInputCount = 3;
     assert(setReq.update(state, reader) == errors.unsupported);

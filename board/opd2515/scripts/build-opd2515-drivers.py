@@ -2186,11 +2186,36 @@ require(keyevents_text.count(state_labels) == 1 and keyevents_text.count('case k
         and 'case 30:' not in keyevents_text and 'case 31:' not in keyevents_text,
         'AppleKeyStoreState dispatch changed: recheck the OPD2515 selector 30/31 backport')
 config_helpers = """#include <IOKit/IOLib.h>
+#include <IOKit/IOUserClient.h>
+#include <kern/task.h>
+#include <sys/proc.h>
 #include <sys/systm.h>
 #include "Opd2515KeyStoreState.h"
 #include "Opd2515KeyStoreConfig.h"
 namespace {
 opd2515_aks::ConfigState gOpd2515KeyStoreConfig;
+// The task that makes the call, not the one that opened the connection: a send right can be handed on.
+struct Opd2515KeyStoreCaller {
+    task_t task;
+    bool isAdministrator() const {
+        return IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+    }
+    bool isTrue(const char *name) const {
+        OSObject *right = IOUserClient::copyClientEntitlement(task, name);
+        const bool yes = right == kOSBooleanTrue;
+        OSSafeReleaseNULL(right);
+        return yes;
+    }
+};
+void opd2515KeyStoreConfigRefused() {
+    static uint32_t refused = 0u;
+    const uint32_t n = __atomic_add_fetch(&refused, 1u, __ATOMIC_RELAXED);
+    if ((n & (n - 1u)) != 0u) return;
+    char name[32] = {};
+    proc_selfname(name, sizeof(name));
+    IOLog("AppleKeyStore: %s[%d] may not set the configuration: not root, no keystore/writeconfig right (#%u)\\n",
+          name, proc_selfpid(), n);
+}
 struct Opd2515KeyStoreUserReader {
     uint8_t *alloc(uint32_t len) { return static_cast<uint8_t *>(IOMallocData(len)); }
     void free(uint8_t *buf, uint32_t len) { IOFreeData(buf, len); }
@@ -2201,14 +2226,18 @@ struct Opd2515KeyStoreUserReader {
 } // namespace
 """
 config_case = """        case 30: { // aks_set_configuration
+            const Opd2515KeyStoreCaller caller{current_task()};
             Opd2515KeyStoreUserReader reader;
             rc = opd2515_aks::setConfiguration(*args, gOpd2515KeyStoreConfig, {
-                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError, kIOReturnNoMemory}, reader);
+                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError, kIOReturnNoMemory,
+                kIOReturnNotPrivileged}, caller, reader);
+            if (rc == kIOReturnNotPrivileged) opd2515KeyStoreConfigRefused();
             break;
         }
         case 31: // aks_get_configuration
             rc = opd2515_aks::getConfiguration(*args, gOpd2515KeyStoreConfig, {
-                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError, kIOReturnNoMemory});
+                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError, kIOReturnNoMemory,
+                kIOReturnNotPrivileged});
             break;
 """
 keyevents_src = BOARD_OUT / 'NativeKeyStoreEvents.cpp'

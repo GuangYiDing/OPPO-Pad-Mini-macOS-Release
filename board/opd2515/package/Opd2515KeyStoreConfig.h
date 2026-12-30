@@ -14,7 +14,30 @@ struct ConfigErrors {
     int32_t noSpace;
     int32_t vmError;
     int32_t noMemory;
+    int32_t notPrivileged;
 };
+
+// ---- Who may write the configuration (selector 30) ----
+// Without a SEP the "p" / "acmh" blobs cannot be verified, and the user client is open to every task. So the
+// driver itself decides who may change the grace period; anybody else could set it to "never" (0x7fffffff)
+// without knowing the password. Reading it (selector 31) stays open.
+//
+// Allowed: root, or a task holding one of these restricted Apple entitlements (AMFI refuses to start a program
+// claiming them that is neither Apple's nor in the trust record, see Opd2515CameraUse.h):
+//   com.apple.keystore.config.set        loginwindow, ManagedClient: AppleKeyStore's own right for this call
+//   com.apple.private.admin.writeconfig  sysadminctl (-screenLock, MKBDeviceSetGracePeriod) and
+//                                        LockScreen.appex (System Settings, MKBDeviceSetGracePeriodWithACM),
+//                                        which call libaks in-process and hold no com.apple.keystore.* right.
+// Everything else, including a normal user's or a sandboxed program, gets notPrivileged before any user
+// memory is read or state is touched.
+static constexpr char kRightConfigSet[] = "com.apple.keystore.config.set";
+static constexpr char kRightWriteConfig[] = "com.apple.private.admin.writeconfig";
+
+// caller.isAdministrator(): root; caller.isTrue(name): the entitlement is boolean true.
+template <typename Caller>
+static inline bool mayWriteConfiguration(const Caller &caller) {
+    return caller.isAdministrator() || caller.isTrue(kRightConfigSet) || caller.isTrue(kRightWriteConfig);
+}
 
 // In-memory macOS device configuration state (no SEP NVRAM backing; resets to
 // immediate / 0 s on cold boot). Matches NativeKeyStoreEvents's offline threat
@@ -242,12 +265,14 @@ static inline int32_t getConfiguration(Arguments &args, const ConfigState &state
 
 // 26C5035r aks_set_configuration (selector 30).
 // libaks passes 3 scalars [handle, user_der_ptr, user_der_len] and zero struct
-// arguments. Reader copies the user buffer once (no TOCTOU) and this helper
-// scrubs the temporary copy before freeing it on every exit path.
-template <typename Arguments, typename Reader>
-static inline int32_t setConfiguration(Arguments &args, ConfigState &state,
-                                       const ConfigErrors &errors, Reader &reader) {
+// arguments. The caller is checked first (mayWriteConfiguration). Reader copies
+// the user buffer once (no TOCTOU) and this helper scrubs the temporary copy
+// before freeing it on every exit path.
+template <typename Arguments, typename Caller, typename Reader>
+static inline int32_t setConfiguration(Arguments &args, ConfigState &state, const ConfigErrors &errors,
+                                       const Caller &caller, Reader &reader) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (!mayWriteConfiguration(caller)) return errors.notPrivileged;
     if (args.scalarInputCount != 3 || !args.scalarInput || args.scalarOutputCount != 0 ||
         args.structureInputSize != 0 || args.structureInputDescriptor ||
         args.structureOutputSize != 0 || args.structureOutputDescriptor) {
@@ -281,6 +306,7 @@ static inline int32_t setConfiguration(Arguments &args, ConfigState &state,
 #else
     (void)args;
     (void)state;
+    (void)caller;
     (void)reader;
     return errors.unsupported;
 #endif
