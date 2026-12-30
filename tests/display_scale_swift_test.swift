@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host-side real-source Swift unit tests for OPDDisplayScaleCore.swift:
-//   1. targetLogicalSize (landscape & portrait for 2.0 / 2.5 / 2.625)
+//   1. targetLogicalSize (landscape & portrait for 2.0 / 2.15 / 2.23 / 2.33 / 2.5 / 2.625)
 //   2. selectBestHiDpiModeIndex (refresh-rate preservation across 144/120/90/60 Hz,
 //      strict 2x HiDPI filtering, missing target, no-preference highest Hz, nearest-Hz fallback & ties)
 //   3. detectFactor (all presets in landscape & portrait plus boundary / invalid inputs)
@@ -25,18 +25,50 @@ struct DisplayScaleSwiftTest {
         testSelectBestHiDpiModeFallbackAndTies()
         testShouldReapplyModeAfterRotation()
         testDetectFactor()
+        testOrientationAwareSummaryAndTransposition()
 
         if failures > 0 {
             fputs("FAILED: display_scale_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: display_scale_swift_test (6/6 suites: target-size + refresh-fidelity + hidpi-filter + fallback-ties + rotation-hz-reapply + detect-factor 100% GREEN)")
+        print("PASS: display_scale_swift_test (7/7 suites: target-size + refresh-fidelity + hidpi-filter + fallback-ties + rotation-hz-reapply + detect-factor + orientation-summary 100% GREEN)")
     }
 
     private static func testTargetLogicalSize() {
+        // Preset ordering & table invariants: Larger Text (2.625x) -> More Space (2.0x)
+        check(OPDDisplayScaleCore.presets.count == 6, "must expose 6 HiDPI presets")
+        check(OPDDisplayScaleCore.presets.first?.id == "2.625", "leftmost preset must be 2.625x (Larger Text)")
+        check(OPDDisplayScaleCore.presets.last?.id == "2.0", "rightmost preset must be 2.0x (More Space)")
+        check(OPDDisplayScaleCore.defaultPreset.id == "2.5", "defaultPreset must be 2.5x")
+        check(Set(OPDDisplayScaleCore.presets.map(\.id)).count == OPDDisplayScaleCore.presets.count,
+              "preset IDs must be unique")
+        check(OPDDisplayScaleCore.presets.filter(\.showInOnboarding).count == 5,
+              "onboarding subset must expose 5 presets")
+        for idx in 0..<OPDDisplayScaleCore.presets.count {
+            let p = OPDDisplayScaleCore.presets[idx]
+            check(p.landscapeWidth * 2 == p.landscapeHeight * 3, "\(p.id) landscape must be exact 3:2")
+            check(p.portraitWidth == p.landscapeHeight && p.portraitHeight == p.landscapeWidth,
+                  "\(p.id) portrait must transpose landscape")
+            check(p.looksLikeText(landscape: true) == "\(p.landscapeWidth) × \(p.landscapeHeight)",
+                  "\(p.id) looksLikeText(landscape: true) mismatch")
+            check(p.looksLikeText(landscape: false) == "\(p.portraitWidth) × \(p.portraitHeight)",
+                  "\(p.id) looksLikeText(landscape: false) mismatch")
+            if idx > 0 {
+                let prev = OPDDisplayScaleCore.presets[idx - 1]
+                check(prev.factor > p.factor, "presets must have strictly decreasing factor")
+                check(prev.previewScale > p.previewScale, "presets must have strictly decreasing previewScale")
+            }
+        }
+
         // Landscape
         check(OPDDisplayScaleCore.targetLogicalSize(factor: 2.0, landscape: true) == (1260, 840),
               "2.0x landscape must map to 1260x840")
+        check(OPDDisplayScaleCore.targetLogicalSize(factor: 2.15, landscape: true) == (1170, 780),
+              "2.15x landscape must map to 1170x780")
+        check(OPDDisplayScaleCore.targetLogicalSize(factor: 2.23, landscape: true) == (1128, 752),
+              "2.23x landscape must map to 1128x752")
+        check(OPDDisplayScaleCore.targetLogicalSize(factor: 2.33, landscape: true) == (1080, 720),
+              "2.33x landscape must map to 1080x720")
         check(OPDDisplayScaleCore.targetLogicalSize(factor: 2.5, landscape: true) == (1008, 672),
               "2.5x landscape must map to 1008x672")
         check(OPDDisplayScaleCore.targetLogicalSize(factor: 2.625, landscape: true) == (960, 640),
@@ -45,6 +77,12 @@ struct DisplayScaleSwiftTest {
         // Portrait
         check(OPDDisplayScaleCore.targetLogicalSize(factor: 2.0, landscape: false) == (840, 1260),
               "2.0x portrait must map to 840x1260")
+        check(OPDDisplayScaleCore.targetLogicalSize(factor: 2.154, landscape: false) == (780, 1170),
+              "2.154x portrait must map to 780x1170")
+        check(OPDDisplayScaleCore.targetLogicalSize(factor: 2.234, landscape: false) == (752, 1128),
+              "2.234x portrait must map to 752x1128")
+        check(OPDDisplayScaleCore.targetLogicalSize(factor: 2.333, landscape: false) == (720, 1080),
+              "2.333x portrait must map to 720x1080")
         check(OPDDisplayScaleCore.targetLogicalSize(factor: 2.5, landscape: false) == (672, 1008),
               "2.5x portrait must map to 672x1008")
         check(OPDDisplayScaleCore.targetLogicalSize(factor: 2.625, landscape: false) == (640, 960),
@@ -55,6 +93,16 @@ struct DisplayScaleSwiftTest {
               "factor within 0.01 of 2.0 must resolve to 2.0x preset")
         check(OPDDisplayScaleCore.targetLogicalSize(factor: 2.495, landscape: false) == (672, 1008),
               "factor within 0.01 of 2.5 must resolve to 2.5x preset")
+        check(OPDDisplayScaleCore.targetLogicalSize(factor: .nan, landscape: true) == (1008, 672),
+              "NaN factor must safely fall back to default 2.5x preset")
+        check(OPDDisplayScaleCore.targetLogicalSize(factor: 0.0, landscape: true) == (1008, 672),
+              "zero factor must safely fall back to default 2.5x preset")
+        check(OPDDisplayScaleCore.targetLogicalSize(factor: -2.0, landscape: false) == (672, 1008),
+              "negative factor must safely fall back to default 2.5x preset")
+        check(OPDDisplayScaleCore.targetLogicalSize(factor: .infinity, landscape: true) == (1008, 672),
+              "+infinity factor must safely fall back to default 2.5x preset")
+        check(OPDDisplayScaleCore.targetLogicalSize(factor: -.infinity, landscape: true) == (1008, 672),
+              "-infinity factor must safely fall back to default 2.5x preset")
     }
 
     private static func testSelectBestHiDpiModeRefreshPreservation() {
@@ -246,6 +294,18 @@ struct DisplayScaleSwiftTest {
               "1260x840 must detect 2.0")
         check(OPDDisplayScaleCore.detectFactor(width: 840, height: 1260) == 2.0,
               "840x1260 must detect 2.0")
+        check(OPDDisplayScaleCore.detectFactor(width: 1170, height: 780) == 2.154,
+              "1170x780 must detect 2.154")
+        check(OPDDisplayScaleCore.detectFactor(width: 780, height: 1170) == 2.154,
+              "780x1170 must detect 2.154")
+        check(OPDDisplayScaleCore.detectFactor(width: 1128, height: 752) == 2.234,
+              "1128x752 must detect 2.234")
+        check(OPDDisplayScaleCore.detectFactor(width: 752, height: 1128) == 2.234,
+              "752x1128 must detect 2.234")
+        check(OPDDisplayScaleCore.detectFactor(width: 1080, height: 720) == 2.333,
+              "1080x720 must detect 2.333")
+        check(OPDDisplayScaleCore.detectFactor(width: 720, height: 1080) == 2.333,
+              "720x1080 must detect 2.333")
         check(OPDDisplayScaleCore.detectFactor(width: 1008, height: 672) == 2.5,
               "1008x672 must detect 2.5")
         check(OPDDisplayScaleCore.detectFactor(width: 672, height: 1008) == 2.5,
@@ -263,12 +323,90 @@ struct DisplayScaleSwiftTest {
         check(OPDDisplayScaleCore.detectFactor(width: 1260, height: 0) == 2.5,
               "zero height must safely default to 2.5")
         check(OPDDisplayScaleCore.detectFactor(width: 2520, height: 1680) == 2.5,
-              "1x native 2520x1680 (eff=1.0) must default to 2.5")
-        check(OPDDisplayScaleCore.detectFactor(width: 1120, height: 746) == 2.5,
-              "intermediate ~2.25x (eff=2.252) outside 2.0 tolerance must default to 2.5")
-        check(OPDDisplayScaleCore.detectFactor(width: 1200, height: 800) == 2.0,
-              "shortEdge 800 (eff=2.1, within 0.2 of 2.0) must detect 2.0")
+              "1x native 2520x1680 (eff=1.0, below 1.8) must default to 2.5")
+        check(OPDDisplayScaleCore.detectFactor(width: 750, height: 500) == 2.5,
+              "tiny 750x500 (eff=3.36, above 2.85) must default to 2.5")
+        check(OPDDisplayScaleCore.detectFactor(width: 1120, height: 746) == 2.234,
+              "intermediate ~2.25x (eff=2.252) must detect nearest 2.234 preset")
+        check(OPDDisplayScaleCore.detectFactor(width: 1230, height: 820) == 2.0,
+              "shortEdge 820 (eff=2.049) must detect nearest 2.0 preset")
         check(OPDDisplayScaleCore.detectFactor(width: 975, height: 650) == 2.625,
-              "shortEdge 650 (eff=2.585, within 0.08 of 2.625) must detect 2.625")
+              "shortEdge 650 (eff=2.585) must detect nearest 2.625 preset")
+
+        // availablePresetIDs filtering (landscape, portrait, empty)
+        let sampleModes: [OPDDisplayModeCandidate] = [
+            OPDDisplayModeCandidate(width: 1260, height: 840, pixelWidth: 2520, refreshRate: 120.0),
+            OPDDisplayModeCandidate(width: 1128, height: 752, pixelWidth: 2256, refreshRate: 120.0),
+            OPDDisplayModeCandidate(width: 1080, height: 720, pixelWidth: 2160, refreshRate: 120.0),
+            OPDDisplayModeCandidate(width: 1008, height: 672, pixelWidth: 1008, refreshRate: 120.0), // 1x decoy
+        ]
+        let avail = OPDDisplayScaleCore.availablePresetIDs(in: sampleModes, landscape: true)
+        check(avail == Set(["2.0", "2.23", "2.33"]),
+              "availablePresetIDs(landscape: true) must only include 2x HiDPI matching presets, got \(avail)")
+
+        let portraitSampleModes: [OPDDisplayModeCandidate] = [
+            OPDDisplayModeCandidate(width: 752, height: 1128, pixelWidth: 1504, refreshRate: 120.0),
+            OPDDisplayModeCandidate(width: 720, height: 1080, pixelWidth: 1440, refreshRate: 144.0),
+            OPDDisplayModeCandidate(width: 672, height: 1008, pixelWidth: 672, refreshRate: 120.0), // 1x decoy
+        ]
+        let availPortrait = OPDDisplayScaleCore.availablePresetIDs(in: portraitSampleModes, landscape: false)
+        check(availPortrait == Set(["2.23", "2.33"]),
+              "availablePresetIDs(landscape: false) must match portrait 2x HiDPI presets, got \(availPortrait)")
+
+        check(OPDDisplayScaleCore.availablePresetIDs(in: [], landscape: true).isEmpty,
+              "availablePresetIDs on empty candidates must be empty")
+    }
+
+    private static func testOrientationAwareSummaryAndTransposition() {
+        // Pure-data regression for orientation-transposed logical height deltas & copy consistency:
+        // Baseline 2.5x is 1008x672 (landscape) / 672x1008 (portrait).
+        let expectedDeltas: [(id: String, landDelta: Int, portDelta: Int)] = [
+            ("2.33", 48, 72),   // 720 - 672 = +48,  1080 - 1008 = +72
+            ("2.23", 80, 120),  // 752 - 672 = +80,  1128 - 1008 = +120
+            ("2.15", 108, 162), // 780 - 672 = +108, 1170 - 1008 = +162
+        ]
+        for item in expectedDeltas {
+            guard let p = OPDDisplayScaleCore.presets.first(where: { $0.id == item.id }) else {
+                check(false, "missing preset \(item.id)")
+                continue
+            }
+            check(p.heightDeltaFromDefault(landscape: true) == item.landDelta,
+                  "\(item.id) landscape height delta must be +\(item.landDelta) pt")
+            check(p.heightDeltaFromDefault(landscape: false) == item.portDelta,
+                  "\(item.id) portrait height delta must be +\(item.portDelta) pt")
+
+            for zh in [true, false] {
+                let landText = p.summaryText(landscape: true, zh: zh)
+                let portText = p.summaryText(landscape: false, zh: zh)
+                check(landText.contains("+\(item.landDelta) pt"),
+                      "\(item.id) landscape summary (zh=\(zh)) must state +\(item.landDelta) pt: \(landText)")
+                check(!landText.contains("+\(item.portDelta) pt"),
+                      "\(item.id) landscape summary (zh=\(zh)) must not leak portrait +\(item.portDelta) pt: \(landText)")
+                check(portText.contains("+\(item.portDelta) pt"),
+                      "\(item.id) portrait summary (zh=\(zh)) must state +\(item.portDelta) pt: \(portText)")
+                check(!portText.contains("+\(item.landDelta) pt"),
+                      "\(item.id) portrait summary (zh=\(zh)) must not leak landscape +\(item.landDelta) pt: \(portText)")
+            }
+        }
+
+        // 2.0x native pixel dimensions transpose between 2520x1680 (landscape) and 1680x2520 (portrait)
+        let p20 = OPDDisplayScaleCore.preset(forFactor: 2.0)
+        for zh in [true, false] {
+            check(p20.summaryText(landscape: true, zh: zh).contains("2520×1680"),
+                  "2.0x landscape summary (zh=\(zh)) must mention 2520×1680")
+            check(p20.summaryText(landscape: false, zh: zh).contains("1680×2520"),
+                  "2.0x portrait summary (zh=\(zh)) must mention 1680×2520")
+        }
+
+        // 2.5x default delta is 0 in both orientations and copy tracks orientation
+        let p25 = OPDDisplayScaleCore.defaultPreset
+        check(p25.heightDeltaFromDefault(landscape: true) == 0, "2.5x landscape delta must be 0")
+        check(p25.heightDeltaFromDefault(landscape: false) == 0, "2.5x portrait delta must be 0")
+        check(p25.summaryText(landscape: true, zh: false).contains("1000 pt"),
+              "2.5x landscape English summary must cite 1000 pt width")
+        check(p25.summaryText(landscape: false, zh: false).contains("1008 pt"),
+              "2.5x portrait English summary must cite 1008 pt height")
+        check(p25.summaryText(landscape: false, zh: true).contains("1008 pt"),
+              "2.5x portrait Chinese summary must cite 1008 pt height")
     }
 }

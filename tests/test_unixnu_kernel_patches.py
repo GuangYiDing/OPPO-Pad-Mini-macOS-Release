@@ -856,10 +856,15 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             struct.pack(">III", 840, 1260, 0),
         )
 
-        # Scaled HiDPI backing resolutions: 1344x2016 (2.5x) and 1280x1920 (2.625x)
+        # Scaled HiDPI backing resolutions:
+        #   1560x2340 (2.154x), 1504x2256 (2.234x), 1440x2160 (2.333x),
+        #   1344x2016 (2.5x), 1280x1920 (2.625x)
         scale_res = data.get("scale-resolutions")
         self.assertIsInstance(scale_res, list)
         expected_entries = [
+            struct.pack(">II", 1560, 2340),  # 2.154x HiDPI backing (780x1170 @ 2x)
+            struct.pack(">II", 1504, 2256),  # 2.234x HiDPI backing (752x1128 @ 2x)
+            struct.pack(">II", 1440, 2160),  # 2.333x HiDPI backing (720x1080 @ 2x)
             struct.pack(">II", 1344, 2016),  # 2.5x HiDPI backing (672x1008 @ 2x)
             struct.pack(">II", 1280, 1920),  # 2.625x HiDPI backing (640x960 @ 2x)
         ]

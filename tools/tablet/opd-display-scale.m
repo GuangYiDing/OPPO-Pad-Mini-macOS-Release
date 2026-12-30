@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Zero-dependency macOS 27.3 HiDPI Display Scale Switcher for OPD2515 (8.8" 1680x2520 @ 120Hz).
 // Build: clang -arch arm64 -O2 -fobjc-arc -framework Cocoa opd-display-scale.m -o opd-display-scale
-// Usage: opd-display-scale [list | 2.0 | 2.5 | 2.625 | <w_pt> <h_pt>] [--persist]
+// Usage: opd-display-scale [list | 2.0 | 2.15 | 2.23 | 2.33 | 2.5 | 2.625 | <w_pt> <h_pt>] [--persist]
 
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -71,6 +71,12 @@ int main(int argc, const char *argv[]) {
         }
         if (strcmp(argv[1], "2.0") == 0 || strcmp(argv[1], "2") == 0) {
             tw = landscape ? 1260 : 840; th = landscape ? 840 : 1260;
+        } else if (strcmp(argv[1], "2.15") == 0 || strcmp(argv[1], "2.154") == 0) {
+            tw = landscape ? 1170 : 780; th = landscape ? 780 : 1170;
+        } else if (strcmp(argv[1], "2.23") == 0 || strcmp(argv[1], "2.234") == 0) {
+            tw = landscape ? 1128 : 752; th = landscape ? 752 : 1128;
+        } else if (strcmp(argv[1], "2.33") == 0 || strcmp(argv[1], "2.333") == 0) {
+            tw = landscape ? 1080 : 720; th = landscape ? 720 : 1080;
         } else if (strcmp(argv[1], "2.5") == 0 || strcmp(argv[1], "sweet") == 0) {
             tw = landscape ? 1008 : 672; th = landscape ? 672 : 1008;
         } else if (strcmp(argv[1], "2.625") == 0 || strcmp(argv[1], "large") == 0) {
@@ -79,7 +85,7 @@ int main(int argc, const char *argv[]) {
             tw = (size_t)atoi(argv[1]);
             th = (size_t)atoi(argv[2]);
         } else {
-            fprintf(stderr, "Usage: %s [status|list|2.0|2.5|2.625|<w> <h>] [--persist]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [status|list|2.0|2.15|2.23|2.33|2.5|2.625|<w> <h>] [--persist]\n", argv[0]);
             CFRelease(modes);
             return 2;
         }

@@ -502,6 +502,12 @@ static void test_hidpi_scaling_and_product_id() {
 
     const double scale20xW   = static_cast<double>(kPanelWidthPx)  / static_cast<double>(kDefaultHiDpiLogicalW * 2u);
     const double scale20xH   = static_cast<double>(kPanelHeightPx) / static_cast<double>(kDefaultHiDpiLogicalH * 2u);
+    const double scale215xW  = static_cast<double>(kPanelWidthPx)  / static_cast<double>(kScaled215xBackingW);
+    const double scale215xH  = static_cast<double>(kPanelHeightPx) / static_cast<double>(kScaled215xBackingH);
+    const double scale223xW  = static_cast<double>(kPanelWidthPx)  / static_cast<double>(kScaled223xBackingW);
+    const double scale223xH  = static_cast<double>(kPanelHeightPx) / static_cast<double>(kScaled223xBackingH);
+    const double scale233xW  = static_cast<double>(kPanelWidthPx)  / static_cast<double>(kScaled233xBackingW);
+    const double scale233xH  = static_cast<double>(kPanelHeightPx) / static_cast<double>(kScaled233xBackingH);
     const double scale25xW   = static_cast<double>(kPanelWidthPx)  / static_cast<double>(kScaled25xBackingW);
     const double scale25xH   = static_cast<double>(kPanelHeightPx) / static_cast<double>(kScaled25xBackingH);
     const double scale2625xW = static_cast<double>(kPanelWidthPx)  / static_cast<double>(kScaled2625xBackingW);
@@ -509,11 +515,17 @@ static void test_hidpi_scaling_and_product_id() {
     const double scaleOverW  = static_cast<double>(kPanelWidthPx)  / 3360.0; // oversized 3360x5040 backing
 
     assert(scale20xW == 1.0 && scale20xH == 1.0);
+    assert(fabs(scale215xW - scale215xH) < 1e-9 && scale215xW >= builtinMinScale && scale215xW <= builtinMaxScale);
+    assert(fabs(scale223xW - scale223xH) < 1e-9 && scale223xW >= builtinMinScale && scale223xW <= builtinMaxScale);
+    assert(fabs(scale233xW - scale233xH) < 1e-9 && scale233xW >= builtinMinScale && scale233xW <= builtinMaxScale);
     assert(scale25xW == 1.25 && scale25xH == 1.25);
     assert(scale2625xW == 1.3125 && scale2625xH == 1.3125);
     assert(scale25xW >= builtinMinScale && scale25xW <= builtinMaxScale);
     assert(scale2625xW >= builtinMinScale && scale2625xW <= builtinMaxScale);
     assert(scaleOverW == 0.5 && scaleOverW < builtinMinScale);
+    assert(!(scale215xW >= dpoutMinScale && scale215xW <= dpoutMaxScale));
+    assert(!(scale223xW >= dpoutMinScale && scale223xW <= dpoutMaxScale));
+    assert(!(scale233xW >= dpoutMinScale && scale233xW <= dpoutMaxScale));
     assert(!(scale25xW >= dpoutMinScale && scale25xW <= dpoutMaxScale));
     assert(!(scale2625xW >= dpoutMinScale && scale2625xW <= dpoutMaxScale));
 
@@ -531,6 +543,30 @@ static void test_hidpi_scaling_and_product_id() {
     encodeDefaultResolutionBe(kDefaultHiDpiLogicalW, kDefaultHiDpiLogicalH, 0x01020304u, defWithFlags);
     assert(defWithFlags[8] == 0x01u && defWithFlags[9] == 0x02u &&
            defWithFlags[10] == 0x03u && defWithFlags[11] == 0x04u);
+
+    uint8_t s215Bytes[8] = {};
+    encodeScaleResolutionBe(kScaled215xBackingW, kScaled215xBackingH, s215Bytes);
+    const uint8_t expectS215[8] = {
+        0x00u, 0x00u, 0x06u, 0x18u, // 1560
+        0x00u, 0x00u, 0x09u, 0x24u, // 2340
+    };
+    assert(memcmp(s215Bytes, expectS215, sizeof(expectS215)) == 0);
+
+    uint8_t s223Bytes[8] = {};
+    encodeScaleResolutionBe(kScaled223xBackingW, kScaled223xBackingH, s223Bytes);
+    const uint8_t expectS223[8] = {
+        0x00u, 0x00u, 0x05u, 0xe0u, // 1504
+        0x00u, 0x00u, 0x08u, 0xd0u, // 2256
+    };
+    assert(memcmp(s223Bytes, expectS223, sizeof(expectS223)) == 0);
+
+    uint8_t s233Bytes[8] = {};
+    encodeScaleResolutionBe(kScaled233xBackingW, kScaled233xBackingH, s233Bytes);
+    const uint8_t expectS233[8] = {
+        0x00u, 0x00u, 0x05u, 0xa0u, // 1440
+        0x00u, 0x00u, 0x08u, 0x70u, // 2160
+    };
+    assert(memcmp(s233Bytes, expectS233, sizeof(expectS233)) == 0);
 
     uint8_t s25Bytes[8] = {};
     encodeScaleResolutionBe(kScaled25xBackingW, kScaled25xBackingH, s25Bytes);
