@@ -170,6 +170,14 @@ struct PanelColourTests {
         ext.set(0)
         while let task = ext.pending { await task.value }
         precondition(ext.failed && ext.canCancelRestore)
+        // A transient unavailable readback (5100 -> nil -> 5100) must not clear
+        // the unresolved off failure or drop the cancel-restore action.
+        panel = nil
+        ext.refresh()
+        precondition(!ext.available && ext.failed && ext.canCancelRestore)
+        panel = 5100
+        ext.refresh()
+        precondition(ext.available && ext.enabled && ext.kelvin == 5100 && ext.failed && ext.canCancelRestore)
         ext.cancelRestore()
         precondition(!ext.restoresAtLaunch && !ext.failed)
         busy = 0

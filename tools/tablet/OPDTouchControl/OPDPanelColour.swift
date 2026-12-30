@@ -60,13 +60,12 @@ final class OPDPanelColour: ObservableObject {
     private func refresh(clearStaleFailure: Bool) {
         guard pending == nil else { return }
         guard let current = read() else { available = false; return }
-        let wasAvailable = available
         let oldEnabled = enabled
         let oldKelvin = kelvin
         available = true
         enabled = current != 0
         if enabled { kelvin = min(Self.activeRange.upperBound, max(Self.activeRange.lowerBound, current)) }
-        if clearStaleFailure && failed && (!wasAvailable || enabled != oldEnabled || (enabled && kelvin != oldKelvin)) {
+        if clearStaleFailure && failed && (enabled != oldEnabled || (enabled && kelvin != oldKelvin)) {
             failed = false
         }
     }
