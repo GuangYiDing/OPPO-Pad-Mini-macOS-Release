@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // OPPO Pad Mini (OPD2515 / SM8845P): macOS IOKit "Opd2515Camera" IOService + Opd2515CameraUserClient.
 //
-// Exposes zero-copy RO mapping of the 16 MiB + 4 KiB camera DMA ring via clientMemoryForType(0)
+// Exposes zero-copy RO mapping of the 64 MiB + 4 KiB camera DMA rings via clientMemoryForType(0) and (1)
 // and 5 scalar-only externalMethod selectors (defined in Opd2515CameraProto.h) for the Phase 4
 // CoreMediaIO Camera Extension (OPDCamera). Uses kIOUserClientDefaultLockingKey=false so
 // waitFrame never blocks stop/clientClose, and refcounted releaseStream() guarantees 100%
@@ -86,14 +86,15 @@ bool Opd2515Camera::start(IOService *provider) {
 class Opd2515CameraUserClient : public IOUserClient {
     OSDeclareDefaultStructors(Opd2515CameraUserClient)
 
-    SInt32   streaming_;
-    uint32_t activeCam_;
+    uint32_t stream_;   // number of the stream this client uses, 0 = none
 
-    void releaseStream() {
-        if (OSCompareAndSwap(1, 0, &streaming_)) {
-            opd2515_camera_uc_stop(activeCam_);
-        }
+    // Each start is given back once, whoever comes first.
+    void useStream(uint32_t stream) {
+        const uint32_t before = __atomic_exchange_n(&stream_, stream, __ATOMIC_ACQ_REL);
+        if (before != 0u) opd2515_camera_uc_stop(before);
     }
+    void releaseStream() { useStream(0u); }
+    uint32_t stream() const { return __atomic_load_n(&stream_, __ATOMIC_ACQUIRE); }
 
     static IOReturn sGetCaps(OSObject *, void *, IOExternalMethodArguments *args) {
         uint64_t out[4] = {};
@@ -110,15 +111,13 @@ class Opd2515CameraUserClient : public IOUserClient {
         if (camId >= kCamCount) return kIOReturnBadArgument;
 
         // If switching cameras on an already-streaming client, stop old first
-        if (OSCompareAndSwap(1, 0, &uc->streaming_)) {
-            opd2515_camera_uc_stop(uc->activeCam_);
-        }
+        uc->releaseStream();
         uint64_t out[4] = {};
-        if (opd2515_camera_uc_start(camId, mode, out) != 0) {
+        uint32_t stream = 0u;
+        if (opd2515_camera_uc_start(camId, mode, out, &stream) != 0) {
             return kIOReturnIOError;
         }
-        uc->activeCam_ = camId;
-        (void)OSCompareAndSwap(0, 1, &uc->streaming_);
+        uc->useStream(stream);
         for (uint32_t i = 0u; i < 4u; ++i) args->scalarOutput[i] = out[i];
         return kIOReturnSuccess;
     }
@@ -129,20 +128,24 @@ class Opd2515CameraUserClient : public IOUserClient {
         return kIOReturnSuccess;
     }
 
-    static IOReturn sWaitFrame(OSObject *, void *, IOExternalMethodArguments *args) {
+    static IOReturn sWaitFrame(OSObject *target, void *, IOExternalMethodArguments *args) {
+        Opd2515CameraUserClient *uc = OSDynamicCast(Opd2515CameraUserClient, target);
+        const uint32_t stream = uc ? uc->stream() : 0u;
+        if (stream == 0u) return kIOReturnNotReady;
         uint64_t out[4] = {};
         const uint64_t lastSeq   = args->scalarInput[0];
         const uint32_t timeoutMs = static_cast<uint32_t>(args->scalarInput[1]);
-        const int rc = opd2515_camera_uc_wait_frame(lastSeq, timeoutMs, out);
+        const int rc = opd2515_camera_uc_wait_frame(stream, lastSeq, timeoutMs, out);
         for (uint32_t i = 0u; i < 4u; ++i) args->scalarOutput[i] = out[i];
         if (rc == 0) return kIOReturnSuccess;
         if (rc == 1) return kIOReturnTimeout;
         return kIOReturnNotReady;
     }
 
-    static IOReturn sGetStats(OSObject *, void *, IOExternalMethodArguments *args) {
+    static IOReturn sGetStats(OSObject *target, void *, IOExternalMethodArguments *args) {
+        Opd2515CameraUserClient *uc = OSDynamicCast(Opd2515CameraUserClient, target);
         uint64_t out[4] = {};
-        if (opd2515_camera_uc_get_stats(out) != 0) return kIOReturnNotReady;
+        if (opd2515_camera_uc_get_stats(uc ? uc->stream() : 0u, out) != 0) return kIOReturnNotReady;
         for (uint32_t i = 0u; i < 4u; ++i) args->scalarOutput[i] = out[i];
         return kIOReturnSuccess;
     }
@@ -161,8 +164,7 @@ public:
 OSDefineMetaClassAndStructors(Opd2515CameraUserClient, IOUserClient)
 
 bool Opd2515CameraUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type) {
-    streaming_ = 0;
-    activeCam_ = 0u;
+    stream_ = 0u;
     if (!opd2515_cam_use::mayOpen(TaskRights{ owningTask })) {
         noteRefused();
         return false;
@@ -194,9 +196,9 @@ IOReturn Opd2515CameraUserClient::clientClose(void) {
 }
 
 IOReturn Opd2515CameraUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
-    if (!memory || !options || type != 0u) return kIOReturnBadArgument;
+    if (!memory || !options) return kIOReturnBadArgument;
     *memory = nullptr;
-    IOBufferMemoryDescriptor *desc = reinterpret_cast<IOBufferMemoryDescriptor *>(opd2515_camera_uc_get_shm_desc());
+    IOBufferMemoryDescriptor *desc = reinterpret_cast<IOBufferMemoryDescriptor *>(opd2515_camera_uc_get_shm_desc(type));
     if (!desc) return kIOReturnNoMemory;
     desc->retain();
     *memory  = desc;

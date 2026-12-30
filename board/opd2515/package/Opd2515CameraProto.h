@@ -442,10 +442,10 @@ static inline bool isRingBufferFrameWhole(const uint8_t *slotBase,
     return headWritten && tailWritten;
 }
 
-// Shared ring geometry (Phase 3 DMA + Phase 4 IOUserClient clientMemoryForType(0)).
+// Shared ring geometry (Phase 3 DMA + Phase 4 IOUserClient clientMemoryForType(0), and type 1 for the second camera at the same time).
 // Layout in the single IOBufferMemoryDescriptor:
 //   [0x0000000 .. 0x0001000) : Opd2515CamShmHeader (4 KiB metadata page)
-//   [0x0001000 .. 0x4001000) : 64 MiB DMA ring mapped contiguously at IOVA 0x10000000..0x14000000.
+//   [0x0001000 .. 0x4001000) : 64 MiB DMA ring mapped contiguously at IOVA 0x10000000..0x14000000, the second ring behind it.
 //     - kCamModeBinned (mode=0): 4 x 4 MiB slots (0/4/8/12 MiB) — 100% ABI-compatible with legacy pre-#388
 //       OPDCamera.systemextension clients that hardcode 4 MiB slot stride AND dynamic #388+ clients.
 //     - kCamModeFull   (mode=1): 4 x 16 MiB slots (0/16/32/48 MiB) for unbinned 13MP/8MP streaming.
@@ -490,11 +490,17 @@ static inline uint32_t resolveClientSlotBytes(uint32_t headerSlotBytes, uint64_t
 // IOUserClient externalMethod selectors (Phase 4 CMIOExtension <-> Opd2515CameraUserClient).
 enum CamUcSelector : uint32_t {
     kCamUcGetCaps   = 0u, // out[0]=flags, out[1]=frontChipId|(rearChipId<<16), out[2]=displayRotDeg, out[3]=shmBytes
-    kCamUcStart     = 1u, // in[0]=camId (0=front,1=rear), in[1]=mode (0=binned,1=full) -> out[0]=w, out[1]=h, out[2]=stride, out[3]=slotBytes
+    kCamUcStart     = 1u, // in[0]=camId (0=front,1=rear), in[1]=mode (0=binned,1=full), plus kCamStartBeside -> out[0]=w, out[1]=h, out[2]=stride, out[3]=slotBytes|(ring<<32)
     kCamUcStop      = 2u, // in[0]=camId
     kCamUcWaitFrame = 3u, // in[0]=lastSeq, in[1]=timeoutMs -> out[0]=seq, out[1]=slotIdx, out[2]=timestampNs, out[3]=displayRotDeg
     kCamUcGetStats  = 4u, // out[0]=frames, out[1]=drops, out[2]=smmuBank, out[3]=smmuFsr
 };
+
+// Both cameras at the same time. Who asks with kCamStartBeside leaves the other camera running and finds the frames in the ring that
+// kCamUcStart names, which is its type for clientMemoryForType(). Without it the other camera stops, and the ring is always the first one:
+// that is all a program knows that was made before.
+constexpr uint32_t kCamStartBeside = 1u << 8;
+constexpr uint64_t kCamCapBoth     = 1ULL << 4;   // in the flags of kCamUcGetCaps: the driver can do it, and the setting camera.both allows it
 
 struct Opd2515CamShmHeader {
     uint32_t magic;         // kCamShmMagic
