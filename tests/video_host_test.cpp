@@ -1592,7 +1592,123 @@ static void testFrameInPieces() {
     assert(!gHeld);
 }
 
+// A decoder may see far more surface IDs than its capture queue can hold.
+// Six queued frames must survive churn; a seventh is the pending Dbuf reply.
+static void testLookupLifetime() {
+    struct Owner {
+        unsigned *closed = nullptr;
+        void close() { if (closed) { ++*closed; closed = nullptr; } }
+    };
+    unsigned closed = 0, opened = 0;
+    vtwire::DecodeLookups<Owner> pool;
+    auto acquire = [&](unsigned id) {
+        return pool.acquire(id, [&](Owner &owner) {
+            owner.closed = &closed;
+            ++opened;
+            return id != 999;
+        });
+    };
+    for (unsigned id = 1; id <= 7; ++id) assert(acquire(id));
+    assert(!acquire(1)); // a queued buffer must not be overwritten
+    for (unsigned id = 8; id < 800; ++id) {
+        assert(acquire(id));
+        assert(opened - closed <= 24);
+        pool.put(id);
+        assert(acquire(id) && opened == id);
+        pool.put(id);
+        for (unsigned busy = 1; busy <= 7; ++busy) assert(pool.find(busy));
+    }
+    assert(!acquire(999) && !pool.find(999));
+    pool.put(7);  // timed out before delivery
+    assert(acquire(7));
+    pool.clear();
+    assert(closed == opened && !pool.find(1));
+    for (unsigned id = 1; id <= 24; ++id) assert(acquire(id));
+    assert(!acquire(25));
+    pool.put(3);
+    assert(acquire(25) && !pool.find(3));
+    pool.clear();
+    assert(closed == opened);
+}
+
+static void testBufferReply() {
+    using namespace vtwire;
+    GuestWait wait;
+    constexpr auto buffer = cc("Dbuf"), frame = cc("Demt");
+    wait.begin(100, frame);
+    assert(!wait.matches(100, buffer));
+    assert(wait.matches(100, frame));
+    wait.cancel(false); // transport refused the send
+    assert(!wait.matches(100, frame));
+    wait.begin(101, buffer);
+    assert(!wait.matches(100, buffer));
+    auto ok = wait.finish(101, buffer, true, true, true);
+    assert(ok.deliver && !ok.unpin && !ok.giveBack);
+    auto duplicate = wait.finish(101, buffer, wait.matches(101, buffer), true, false);
+    assert(!duplicate.deliver && !duplicate.unpin && !duplicate.giveBack);
+    wait.begin(102, buffer);
+    auto failedLookup = wait.finish(102, buffer, true, true, false);
+    assert(failedLookup.deliver && !failedLookup.unpin && failedLookup.giveBack);
+    wait.begin(103, buffer);
+    const bool pending = wait.matches(103, buffer);
+    wait.cancel(true); // timed out after lookup started
+    wait.begin(104, frame);
+    auto late = wait.finish(103, buffer, pending, true, true);
+    assert(!late.deliver && late.unpin && late.giveBack);
+    assert(wait.matches(104, frame));
+    auto wrong = wait.finish(104, buffer, false, true, false);
+    assert(!wrong.deliver && !wrong.giveBack && wait.matches(104, frame));
+    wait.begin(105, buffer);
+    wait.cancel(true); // sent, timed out before the first reply
+    wait.begin(106, buffer);
+    auto first = wait.finish(105, buffer, false, true, false);
+    assert(!first.deliver && !first.unpin && first.giveBack);
+    assert(!wait.finish(105, buffer, false, true, false).giveBack);
+    assert(!wait.finish(103, buffer, false, true, false).giveBack);
+    assert(!wait.finish(999, buffer, false, true, false).giveBack);
+    assert(wait.matches(106, buffer));
+    wait.cancel(false);
+    assert(!wait.finish(106, buffer, false, true, false).giveBack);
+    for (unsigned i = 0; i < GuestWait::Capacity; ++i) {
+        assert(wait.begin(200 + i, buffer));
+        wait.cancel(true);
+    }
+    assert(!wait.begin(300, buffer));
+    assert(wait.begin(301, frame));
+    assert(!wait.finish(201, frame, false, false, false).giveBack);
+    assert(wait.finish(201, buffer, false, true, false).giveBack);
+    assert(wait.matches(301, frame));
+    wait.cancel(true);
+    assert(wait.begin(302, buffer));
+    wait.cancel(true);
+    assert(!wait.begin(303, buffer));
+    wait.deviceClosed();
+    assert(wait.exhausted() && !wait.begin(304, buffer));
+    GuestWait replacement;
+    assert(!replacement.exhausted() && replacement.begin(1, buffer));
+    assert(wait.begin(304, frame));
+    auto stale = wait.finish(202, buffer, false, true, false);
+    assert(!stale.deliver && stale.giveBack && wait.matches(304, frame));
+    assert(!wait.finish(202, buffer, false, true, false).giveBack);
+    assert(wait.finish(304, frame, true, false, false).deliver);
+    wait.cancel(true);
+    assert(!wait.exhausted() && wait.begin(305, buffer));
+
+    for (unsigned fail = 0; fail < 6; ++fail) {
+        unsigned taken = 0;
+        assert(!prepareDirectSlots(6, [fail](unsigned i) { return i != fail; },
+            [&](unsigned) { ++taken; return true; }, [&](unsigned) { assert(false); }));
+        assert(taken == 0); // no guest UUID acquired until every QUERYBUF succeeds
+        assert(!prepareDirectSlots(6, [](unsigned) { return true; },
+            [&](unsigned i) { if (i == fail) return false; ++taken; return true; },
+            [&](unsigned n) { assert(n == taken); taken -= n; }));
+        assert(taken == 0);
+    }
+}
+
 int main() {
+    testBufferReply();
+    testLookupLifetime();
     testPropertyName();
     testHardwareConstants();
     testDeviceRoom();

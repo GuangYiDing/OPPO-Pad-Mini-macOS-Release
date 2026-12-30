@@ -53,6 +53,7 @@ extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out
 extern volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped;
 extern volatile uint32_t vt_host_anew, vt_host_keep;
 extern vtwire::KeepCounts *vt_host_kept;
+extern uint32_t vt_lookup_live;
 extern volatile uint32_t vt_host_ten_bit_frames, vt_host_widened_frames, vt_host_frames_too_large;
 extern volatile uint32_t vt_host_errors, vt_host_error_stage, vt_host_replies, vt_host_encoder_drains;
 extern volatile uint32_t vt_host_unknown, vt_host_last_unknown;
@@ -1260,6 +1261,8 @@ static int parseVideoCmd(const char *line) {
         sm8845_usbcon_printf("\r\n[video] keep surfaces %u: hits=%u misses=%u (changed=%u refused=%u, %u scattered) evicted=%u expired=%u idle=%llu KB\r\n",
                              vt_host_keep, k.hits, k.misses, k.changed, k.refused, k.scattered, k.evicted, k.expired,
                              static_cast<unsigned long long>(k.idleBytes >> 10));
+        sm8845_usbcon_printf("[video] decode lookups: live=%u limit_per_session=%u\r\n",
+                             __atomic_load_n(&vt_lookup_live, __ATOMIC_RELAXED), vtwire::KeptSurfaces);
         using Why = vtwire::KeepDiffers;
         auto why = [&k](Why reason) { return k.differs[static_cast<unsigned>(reason)]; };
         sm8845_usbcon_printf("[video] changed: address=%u gone=%u split=%u unwired=%u object=%u offset=%u page=%u; last kept at %#llx of its VM object\r\n",
