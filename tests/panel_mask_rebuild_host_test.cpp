@@ -8,6 +8,7 @@
 // as 0 and a write replaces what it held; CTL0_FLUSH keeps pending bits and reads them back. The RC SRAM is filled directly through RC0's
 // data port. A power loss puts RC and PCC back to their reset values, empties the SRAM and drops every pending flush; opd2515_dispcold keeps
 // no RC words.
+#include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -108,6 +109,17 @@ Model gModel;
 
 // ---- What the driver's code calls ------------------------------------------------------------------------------------------------------
 struct IOLock {};
+static bool busy = false;
+static bool IOLockTryLock(IOLock *) { return !busy; }
+struct sysctl_oid {};
+struct sysctl_req { const int32_t *newptr; size_t newlen; int32_t old; };
+#undef USER_ADDR_NULL
+#define USER_ADDR_NULL nullptr
+static int sysctl_io_number(sysctl_req *req, int32_t old, int, int32_t *out, void *) {
+    req->old = old;
+    if (req->newptr) *out = *req->newptr;
+    return 0;
+}
 static void IOLockLock(IOLock *) {}
 static void IOLockUnlock(IOLock *) {}
 static void IOSleep(unsigned) { if (gModel.frames) gModel.frame(); }
@@ -304,6 +316,34 @@ void test_serial_colour_during_mask_flush() {
     CHECK(colourShown() && unitsOn());
 }
 
+// Existing serial contract: off, 2610..6940 K. Issue #403 reports 5100 K on the panel.
+void test_colour_control() {
+    boot(1u, 0u);
+    auto write = [](int32_t k, size_t len = sizeof(int32_t)) {
+        sysctl_req req{&k, len, -1};
+        return sysctlColour(nullptr, nullptr, 0, &req);
+    };
+    CHECK(write(5100) == EBUSY); // asleep
+    wake();
+    busy = true;
+    CHECK(write(5100) == EBUSY);
+    busy = false;
+    CHECK(write(-1) == EINVAL && write(2609) == EINVAL && write(6941) == EINVAL);
+    CHECK(write(5100, 8) == EINVAL && opd2515_dpu_get_colour() == 0u);
+    CHECK(write(2610) == 0 && write(5100) == 0);
+    gModel.frame();
+    CHECK(colourShown() && unitsOn());
+    sysctl_req read{nullptr, 0, -1};
+    CHECK(sysctlColour(nullptr, nullptr, 0, &read) == 0 && read.old == 5100);
+    gDir.live = false;
+    CHECK(write(0) == EBUSY && opd2515_dpu_get_colour() == 5100u);
+    gDir.live = true;
+    CHECK(write(6940) == 0 && opd2515_dpu_get_colour() == 0u);
+    CHECK(write(4500) == 0 && write(0) == 0);
+    gModel.frame();
+    CHECK(!colourShown() && unitsOn() && opd2515_dpu_get_colour() == 0u);
+}
+
 // A colour change on a running panel keeps the mask.
 void test_colour_change_keeps_mask() {
     boot(1u, 5000u);
@@ -398,6 +438,7 @@ int main() {
     test_rebuilt_at_once_with_colour();
     test_rebuilt_at_once_then_serial_colour();
     test_serial_colour_during_mask_flush();
+    test_colour_control();
     test_colour_change_keeps_mask();
     test_direct_scanout_ends_during_write();
     test_nothing_lost_nothing_written();

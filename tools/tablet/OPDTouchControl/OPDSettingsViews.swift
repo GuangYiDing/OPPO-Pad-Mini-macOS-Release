@@ -723,6 +723,50 @@ private struct OPDProMotionSection: View {
 }
 
 @available(macOS 26.0, *)
+private struct OPDPanelColourSection: View {
+    @ObservedObject private var colour = OPDPanelColour.shared
+
+    var body: some View {
+        Section(OPDL10n.s(en: "Built-in display", zh: "内建显示屏")) {
+            Toggle(OPDL10n.s(en: "Colour temperature", zh: "屏幕色温"), isOn: Binding(
+                get: { colour.enabled },
+                set: { colour.set($0 ? colour.kelvin : 0) }
+            ))
+            .disabled(!colour.available)
+            if !colour.available {
+                Text(OPDL10n.s(en: "Colour control is unavailable on this kernel.", zh: "当前内核的色温接口不可用。"))
+            } else {
+                if colour.enabled {
+                    HStack {
+                        Slider(value: Binding(
+                            get: { Double(colour.kelvin) },
+                            set: { colour.preview(Int($0.rounded())) }
+                        ), in: Double(OPDPanelColour.range.lowerBound)...Double(OPDPanelColour.range.upperBound), step: 10) {
+                            Text(OPDL10n.s(en: "Colour temperature", zh: "屏幕色温"))
+                        } minimumValueLabel: {
+                            Text(OPDL10n.s(en: "Warm", zh: "暖"))
+                        } maximumValueLabel: {
+                            Text(OPDL10n.s(en: "Cool", zh: "冷"))
+                        }
+                        .labelsHidden()
+                        .accessibilityValue(Text(verbatim: "\(colour.kelvin) K"))
+                        Text(verbatim: "\(colour.kelvin) K").monospacedDigit()
+                    }
+                }
+                if colour.failed {
+                    Text(OPDL10n.s(en: "Couldn’t apply the setting. Please try again.", zh: "设置未生效，请重试。"))
+                        .foregroundStyle(.orange)
+                }
+                Text(OPDL10n.s(en: "When enabled, the app restores this setting at launch. Add the app to Login Items to apply it at login. Turn off to restore the default.",
+                               zh: "开启后，控制中心每次启动时会恢复色温。将它加入登录项即可在登录后自动应用。关闭开关可恢复默认色温。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .onAppear { colour.refresh() }
+    }
+}
+
+@available(macOS 26.0, *)
 struct OPDDisplaySensorsSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var telemetry: OPDTelemetryStore
@@ -794,6 +838,7 @@ struct OPDDisplaySensorsSettingsView: View {
                 ))
             }
 
+            OPDPanelColourSection()
             OPDIdleDisplaySection()
             OPDAutoSleepSection()
         }

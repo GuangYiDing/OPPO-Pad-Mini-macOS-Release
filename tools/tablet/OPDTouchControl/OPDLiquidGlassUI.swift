@@ -733,6 +733,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        OPDPanelColour.shared.start()
         OPDUnlockDaemonClient.primeCacheAsync()
         OPDCurtainLockController.shared.attachTouchBridge(store.bridge)
         installStandardEditMenuIfNeeded()
