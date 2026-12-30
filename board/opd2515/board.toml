@@ -288,18 +288,12 @@ text_fixups = [
   #    path at +0xd7428 over encrypted Rapport RPIdentity for wireless Continuity Camera.
   "rapportd,cf2ec,740500b5,2b000014",
   "rapportd,db3bc,c0110054,1f2003d5",
-  # rapportd AirDrop _appSvcPrePair._tcp bidirectional discovery fixups (26C5035r fat slice 0):
-  # 1. +0xf77cc (0x1000f37cc): `b.ne +0xb8` (c1050054 -> b.ne +0xc 61000054) in RPPairingClient
-  #    activeBrowserEndpoints update so SameAccountDevice (type==2) peers without BLE Type 16
-  #    fall through to the `identity == nil` PairingMode|AirDropUsable (0x8080000000) path
-  #    (accepted by sharingd isAirDropable) instead of being dropped.
-  # 2. +0x1290b4 (0x1001250b4): `mov x0, x26` (e0031aaa -> mov x0, xzr e0031faa) in
-  #    RPPairingDistributedActor Server PairVerifySign so _appSvcPrePair._tcp does not sign M2
-  #    with iCloud-synced RPIdentity-Self (which unpatched Mac/iPhone verify as SameAccountDevice
-  #    type==2 and drop at `cmp w0, #0xf; b.ne skip`), exposing Pad in Everyone mode without
-  #    touching CLinkD (port 49633).
+  # Keep the 26C5035r RPPairingClient activeBrowserEndpoints discovery fallback
+  # for same-account peers without BLE Type 16. AirDrop compat (from UniXNU
+  # scripts/airdrop-compat) scopes PairVerify and RPPairing identity queries, not
+  # the browser list. Leave Server PairVerifySign intact for both the local
+  # pairing identity and the native path when the dylib is absent.
   "rapportd,f77cc,c1050054,61000054",
-  "rapportd,1290b4,e0031aaa,e0031faa",
   # WiFiCloudSyncEngine -[WiFiCloudSyncEngineCore readStoreValueForKey:] (26C5035r dyld_shared_cache_arm64e.40 +0x6d0ffe0, +0x6d10078):
   # `mov w5, #1` -> `mov w5, #0` (waitUntilDone:YES -> NO) on both performSelector:onThread:withObject:waitUntilDone: calls.
   # Each entry starts 8 bytes earlier and also matches `mov x2, ...; mov x4, ...` and the `bl` after it; only the w5 word changes.

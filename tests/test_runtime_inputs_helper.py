@@ -464,16 +464,289 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             self.assertIn("not signed at all", err.getvalue())
             self.assertNotIn("Traceback", err.getvalue())
 
+    def test_airdrop_rejects_nil_signature_fixup_before_build(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            board = root / "board/opd2515"
+            board.mkdir(parents=True)
+            builder = root / mod.AIRDROP_COMPAT_BUILDER_REL
+            builder.parent.mkdir(parents=True)
+            builder.write_text("# stub\n")
+            for snippet in (
+                '[payload]\ntext_fixups = ["rapportd,1290b4,e0031aaa,e0031faa"]\n',
+                '[payload]\ntext_fixups = ["rapportd,1290b0,00000000e0031aaa,00000000e0031faa"]\n',
+                "[payload]\ntext_fixups = ['rapportd,1290b4,e0031aaa,e0031faa']\n",
+            ):
+                (board / "board.toml").write_text(snippet)
+                with patch.object(mod, "ROOT", root), patch.object(mod.subprocess, "run") as run:
+                    with self.assertRaisesRegex(ValueError, "PairVerifySign"):
+                        mod.stage_airdrop_compat(root, root / "input.bin", root)
+                    run.assert_not_called()
+
+            # Python <3.11 fallback parses single/double quotes, strips comments, and terminates [payload] at [[...]].
+            fallback_toml = (
+                '[other]\ntext_fixups = ["rapportd,1290b4,e0031aaa,e0031faa"]\n'
+                "[payload]\n"
+                "# \"rapportd,1290b4,e0031aaa,e0031faa\"\n"
+                "text_fixups = [\n"
+                "  'rapportd,1290b0,00000000e0031aaa,00000000e0031faa', # inline comment\n"
+                '  "rapportd,f77cc,c1050054,61000054",\n'
+                "]\n"
+                "[[bootimg.dtb_node]]\n"
+                'text_fixups = ["rapportd,1290b4,e0031aaa,e0031faa"]\n'
+            )
+            parsed = mod._parse_board_text_fixups_fallback(fallback_toml)
+            self.assertEqual(
+                parsed,
+                [
+                    "rapportd,1290b0,00000000e0031aaa,00000000e0031faa",
+                    "rapportd,f77cc,c1050054,61000054",
+                ],
+            )
+            self.assertTrue(mod._fixup_covers_rapportd_pairverify_sign(parsed[0]))
+            self.assertFalse(mod._fixup_covers_rapportd_pairverify_sign(parsed[1]))
+
+            # [[...]] immediately after empty [payload] must NOT bleed into [payload].
+            bleed_toml = (
+                "[payload]\n"
+                "[[bootimg.dtb_node]]\n"
+                'text_fixups = ["rapportd,1290b4,e0031aaa,e0031faa"]\n'
+            )
+            self.assertEqual(mod._parse_board_text_fixups_fallback(bleed_toml), [])
+
+            # Exact adjacent non-overlap boundaries vs 1-byte overlap and malformed rapportd entries.
+            self.assertFalse(mod._fixup_covers_rapportd_pairverify_sign("rapportd,1290b0,11223344,55667788"))
+            self.assertFalse(mod._fixup_covers_rapportd_pairverify_sign("rapportd,1290b8,11223344,55667788"))
+            self.assertTrue(mod._fixup_covers_rapportd_pairverify_sign("rapportd,1290b7,11,22"))
+            for bad in ("rapportd,1290b4", "rapportd,1290b4,", "rapportd,-4,e0031aaa,e0031faa"):
+                with self.assertRaises(ValueError):
+                    mod._fixup_covers_rapportd_pairverify_sign(bad)
+
+            # Malformed TOML types/syntax must fail closed with ValueError in BOTH tomllib and Python <3.11 fallback.
+            for bad_toml in (
+                '[payload]\ntext_fixups = "rapportd,1290b4,e0031aaa,e0031faa"\n',
+                '[payload]\ntext_fixups = [123]\n',
+                '[payload]\ntext_fixups = [123, "rapportd,f77cc,c1050054,61000054"]\n',
+                'payload = "not-a-table"\n',
+                '[[payload]]\ntext_fixups = ["rapportd,1290b4,e0031aaa,e0031faa"]\n',
+                '[payload.text_fixups]\na = 1\n',
+                '[[payload.text_fixups]]\na = 1\n',
+                '[payload]\ntext_fixups.a = 1\n',
+                '[payload]\n[payload]\ntext_fixups = []\n',
+                '[payload]\ntext_fixups = ["rapportd,1290b4,e0031aaa,e0031faa"\n',
+                '[payload]\ntext_fixups = ["""a \\ b"""]\n',
+                '[payload]\r# comment\rtext_fixups = ["rapportd,1290b4,e0031aaa,e0031faa"]\r',
+                '[payload]\n# bare cr\rinside comment\ntext_fixups = []\n',
+                '[payload]\ntext_fixups = ["""line1\rline2"""]\n',
+                '[payload]\ntext_fixups = ["""line1\\\r  line2"""]\n',
+                '[payload]\nother = [\n  # bare cr\rin array comment\n  1,\n]\ntext_fixups = []\n',
+            ):
+                (board / "board.toml").write_text(bad_toml)
+                with self.assertRaises(ValueError):
+                    mod._parse_board_text_fixups(board / "board.toml")
+                with self.assertRaises(ValueError):
+                    mod._parse_board_text_fixups_fallback(bad_toml)
+
+            # Dotted keys, quoted/escaped keys & values, 4-quote multiline end, and ']' inside strings must match tomllib.
+            for valid_toml, expected in (
+                ('payload.text_fixups = ["rapportd,1290b4,e0031aaa,e0031faa"]\n',
+                 ["rapportd,1290b4,e0031aaa,e0031faa"]),
+                ('["payload"]\n"text_fixups" = ["a]b", \'rapportd,1290b4,e0031aaa,e0031faa\']\n',
+                 ["a]b", "rapportd,1290b4,e0031aaa,e0031faa"]),
+                ('["\\u0070ayload"]\ntext_fixups = ["\\u0072apportd,1290b4,e0031aaa,e0031faa"]\n',
+                 ["rapportd,1290b4,e0031aaa,e0031faa"]),
+                ('[payload]\ntext_fixups = [\n  """rapportd,1290b4,e0031aaa,e0031faa""",\n  """foo""""\n]\n',
+                 ["rapportd,1290b4,e0031aaa,e0031faa", 'foo"']),
+                ('[payload]\r\n# CRLF comment\r\ntext_fixups = ["rapportd,1290b4,e0031aaa,e0031faa"]\r\n',
+                 ["rapportd,1290b4,e0031aaa,e0031faa"]),
+                ('[payload]\r\ntext_fixups = ["""\r\nline1\r\nline2"""]\r\n',
+                 ["line1\nline2"]),
+                ('[payload]\r\ntext_fixups = ["""line1\\\r\n  line2"""]\r\n',
+                 ["line1line2"]),
+            ):
+                self.assertEqual(mod._parse_board_text_fixups_fallback(valid_toml), expected)
+                (board / "board.toml").write_text(valid_toml)
+                self.assertEqual(mod._parse_board_text_fixups(board / "board.toml"), expected)
+
+            # ModuleNotFoundError dispatch path routes cleanly to _parse_board_text_fixups_fallback.
+            real_import = __import__
+
+            def no_tomllib(name, *args, **kwargs):
+                if name == "tomllib":
+                    raise ModuleNotFoundError("tomllib")
+                return real_import(name, *args, **kwargs)
+
+            (board / "board.toml").write_text('["\\u0070ayload"]\ntext_fixups = ["\\u0072apportd,1290b4,e0031aaa,e0031faa"]\n')
+            with patch("builtins.__import__", side_effect=no_tomllib):
+                self.assertEqual(
+                    mod._parse_board_text_fixups(board / "board.toml"),
+                    ["rapportd,1290b4,e0031aaa,e0031faa"],
+                )
+
+            # Real repo board.toml parity between _parse_board_text_fixups and Python <3.11 fallback.
+            real_board_toml = REPO_ROOT / "board/opd2515/board.toml"
+            self.assertEqual(
+                mod._parse_board_text_fixups(real_board_toml),
+                mod._parse_board_text_fixups_fallback(real_board_toml.read_text(encoding="utf-8")),
+            )
+
+    def test_airdrop_requires_unixnu_builder_script(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            board = root / "board/opd2515"
+            board.mkdir(parents=True)
+            (board / "board.toml").write_text("[payload]\ntext_fixups = []\n")
+            with patch.object(mod, "ROOT", root), patch.object(mod.subprocess, "run") as run:
+                with self.assertRaisesRegex(FileNotFoundError, "scripts/airdrop-compat/build.py"):
+                    mod.stage_airdrop_compat(root / "UniXNU", root / "input.bin", root)
+                run.assert_not_called()
+
+                # cmd_build_gpu_and_trust fails fast before touching plugin build when builder is absent
+                # OR when board.toml still carries a conflicting PairVerifySign fixup.
+                fast_args = SimpleNamespace(
+                    unixnu=root / "UniXNU", build_plugin=True, force=False, user="macos:macos", ipsw="unused.ipsw",
+                    extra_cdhash=[], camera_cdhash=[], forget_camera_cdhash=[], with_nativemetal=False,
+                    sim_dylibs_dir=None,
+                )
+                with self.assertRaises(SystemExit) as cm:
+                    mod.cmd_build_gpu_and_trust(fast_args)
+                self.assertIn("scripts/airdrop-compat/build.py", str(cm.exception))
+                run.assert_not_called()
+
+                builder = root / "UniXNU" / mod.AIRDROP_COMPAT_BUILDER_REL
+                builder.parent.mkdir(parents=True)
+                builder.write_text("# stub\n")
+                (board / "board.toml").write_text('[payload]\ntext_fixups = ["rapportd,1290b4,e0031aaa,e0031faa"]\n')
+                with self.assertRaises(SystemExit) as cm:
+                    mod.cmd_build_gpu_and_trust(fast_args)
+                self.assertIn("PairVerifySign", str(cm.exception))
+                run.assert_not_called()
+
+    def test_airdrop_stages_from_unixnu_isolated_and_whitelisted(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            board = root / "repo/board/opd2515"
+            board.mkdir(parents=True)
+            (board / "board.toml").write_text('[payload]\ntext_fixups = ["rapportd,f77cc,c1050054,61000054"]\n')
+            unixnu = root / "UniXNU"
+            builder = unixnu / mod.AIRDROP_COMPAT_BUILDER_REL
+            builder.parent.mkdir(parents=True)
+            builder.write_text("# stub\n")
+            work = root / "work"
+            work.mkdir()
+            # Pre-existing junk in work/airdrop-compat/lib must NEVER leak into staged addon.
+            (work / "airdrop-compat/lib").mkdir(parents=True)
+            (work / "airdrop-compat/lib/stale_junk.dylib").write_bytes(b"junk")
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append([str(x) for x in cmd])
+                tool = Path(str(cmd[1])).name
+                if tool == "build.py":
+                    out = Path(cmd[2]) / mod.AIRDROP_COMPAT_ENTRY
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(b"\xcf\xfa\xed\xfe")
+                elif tool == "addon-add-dir.py":
+                    Path(cmd[3]).write_bytes(b"staged-addon")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(mod, "ROOT", root / "repo"), patch.object(mod.subprocess, "run", side_effect=fake_run):
+                res = mod.stage_airdrop_compat(unixnu, root / "input.bin", work)
+            self.assertEqual(res, work / "gpu-with-airdrop.bin")
+            self.assertEqual(res.read_bytes(), b"staged-addon")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][1], str(builder))
+            self.assertEqual(calls[0][3:], ["macos27", "--pagesize", "4096"])
+            self.assertEqual(calls[1][1], str(unixnu / "scripts/addon-add-dir.py"))
+            self.assertEqual(calls[1][4], "lib")
+            self.assertNotEqual(Path(calls[1][5]), work / "airdrop-compat/lib")
+
+            # Unexpected extra file produced under lib/ must be rejected before addon-add-dir.py runs.
+            def fake_run_extra(cmd, **_kwargs):
+                tool = Path(str(cmd[1])).name
+                if tool == "build.py":
+                    out_lib = Path(cmd[2]) / "lib"
+                    out_lib.mkdir(parents=True, exist_ok=True)
+                    (out_lib / "libunixnu_airdrop_compat.dylib").write_bytes(b"ok")
+                    (out_lib / "unexpected.dylib").write_bytes(b"bad")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(mod, "ROOT", root / "repo"), patch.object(mod.subprocess, "run", side_effect=fake_run_extra):
+                with self.assertRaisesRegex(ValueError, "expected only"):
+                    mod.stage_airdrop_compat(unixnu, root / "input.bin", work)
+
+            # Symlinked dylib and symlinked lib/ directory must both be rejected before addon-add-dir.py runs.
+            external_lib = root / "external-lib"
+            external_lib.mkdir()
+            external_dylib = external_lib / "libunixnu_airdrop_compat.dylib"
+            external_dylib.write_bytes(b"\xcf\xfa\xed\xfe")
+
+            def fake_run_symlink_file(cmd, **_kwargs):
+                tool = Path(str(cmd[1])).name
+                if tool == "build.py":
+                    out_lib = Path(cmd[2]) / "lib"
+                    out_lib.mkdir(parents=True, exist_ok=True)
+                    (out_lib / "libunixnu_airdrop_compat.dylib").symlink_to(external_dylib)
+                else:
+                    raise AssertionError("addon-add-dir.py must not run on symlinked dylib")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(mod, "ROOT", root / "repo"), patch.object(mod.subprocess, "run", side_effect=fake_run_symlink_file):
+                with self.assertRaisesRegex(ValueError, "expected only"):
+                    mod.stage_airdrop_compat(unixnu, root / "input.bin", work)
+
+            def fake_run_symlink_dir(cmd, **_kwargs):
+                tool = Path(str(cmd[1])).name
+                if tool == "build.py":
+                    out = Path(cmd[2])
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / "lib").symlink_to(external_lib)
+                else:
+                    raise AssertionError("addon-add-dir.py must not run on symlinked lib dir")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(mod, "ROOT", root / "repo"), patch.object(mod.subprocess, "run", side_effect=fake_run_symlink_dir):
+                with self.assertRaisesRegex(ValueError, "real directory"):
+                    mod.stage_airdrop_compat(unixnu, root / "input.bin", work)
+
+    def test_airdrop_warns_about_an_older_addon_without_rereading_known_entries(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            addon = Path(td) / "addon.bin"
+            for entries, missing in (
+                ([("sbin/BlueTool", 0o755, b"BT")], True),
+                ([(mod.AIRDROP_COMPAT_ENTRY, 0o755, b"LIB")], False),
+            ):
+                make_synthetic_addon(addon, entries)
+                with patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(mod.warn_missing_airdrop_compat(addon), missing)
+                self.assertEqual("build-gpu-and-trust" in err.getvalue(), missing)
+                self.assertEqual("persistent Data" in err.getvalue(), missing)
+
+            # Passing pre-validated entries avoids redundant full-addon decompression.
+            with patch.object(mod, "validate_gpu_addon", side_effect=AssertionError("should not re-read")), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertTrue(mod.warn_missing_airdrop_compat(addon, entries={"sbin/BlueTool"}))
+                self.assertIn("missing lib/libunixnu_airdrop_compat.dylib", err.getvalue())
+                self.assertFalse(mod.warn_missing_airdrop_compat(addon, entries={mod.AIRDROP_COMPAT_ENTRY}))
+
     def test_build_gpu_and_trust_trusts_and_records_the_cameras(self) -> None:
         """build-gpu-and-trust puts the kit's OPDCamera, the recorded ones and --camera-cdhash into the owner module, leaves
         out --forget-camera-cdhash, and writes the same set back to the record. Every tool it runs is faked."""
         mod = self.mod
         recorded, forgotten, given, kit, bluetool = "88" * 20, "aa" * 20, "Cd" * 20, "e7" * 20, "b1" * 20
+        airdrop = "a7" * 20
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             unixnu = root / "UniXNU"
             runtime = unixnu / mod.RUNTIME_REL
             runtime.mkdir(parents=True)
+            airdrop_builder = unixnu / mod.AIRDROP_COMPAT_BUILDER_REL
+            airdrop_builder.parent.mkdir(parents=True)
+            airdrop_builder.write_text("# stub\n")
             plugin = unixnu / "build/adreno-metal-plugin-macos27"
             (plugin / "NativeAdrenoMetal.bundle/Contents/MacOS").mkdir(parents=True)
             (plugin / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal").write_bytes(b"\xcf\xfa\xed\xfe")
@@ -481,6 +754,9 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             kit_tar = root / "repo/releases/companion/OPDCamera-kit.tar.zst"
             kit_tar.parent.mkdir(parents=True)
             kit_tar.write_bytes(b"kit")
+            board = root / "repo/board/opd2515"
+            board.mkdir(parents=True)
+            (board / "board.toml").write_text("[payload]\ntext_fixups = []\n")
             mod.write_camera_record(runtime / mod.CAMERA_TRUST_RECORD, {recorded, forgotten})
             appended: list[str] = []
 
@@ -490,9 +766,15 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                     camera = Path(cmd[-1]) / "OPDCamera.systemextension/Contents/MacOS/OPDCamera"
                     camera.parent.mkdir(parents=True)
                     camera.write_bytes(b"\xcf\xfa\xed\xfe")
+                elif tool == "build.py":
+                    out_lib = Path(cmd[2]) / mod.AIRDROP_COMPAT_ENTRY
+                    out_lib.parent.mkdir(parents=True, exist_ok=True)
+                    out_lib.write_bytes(b"\xcf\xfa\xed\xfe")
                 elif tool == "make-gpu-addon.py":
                     Path(cmd[-1]).write_bytes(b"addon")
                 elif tool in ("addon-add-dir.py", "make-macos-autologin-addon.py"):
+                    if tool == "make-macos-autologin-addon.py":
+                        self.assertEqual(Path(cmd[2]).name, "gpu-with-airdrop.bin")
                     Path(cmd[3]).write_bytes(b"addon")
                 elif tool == "bundle-ipsw-trust.py":
                     make_synthetic_trust_bundle(Path(cmd[2]), [[b"\x01" * 20]])
@@ -523,7 +805,8 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                     patch.object(mod.shutil, "which", return_value="/fake/zstd"), \
                     patch.object(mod, "_codesign_cdhash", side_effect=lambda p: kit if p.name == "OPDCamera" else bluetool), \
                     patch.object(mod, "_fetch_ipsw_trustcaches", return_value=[]), \
-                    patch.object(mod, "_extract_addon_macho_cdhashes", return_value={}), \
+                    patch.object(mod, "_extract_addon_macho_cdhashes",
+                                 return_value={mod.AIRDROP_COMPAT_ENTRY: airdrop}), \
                     patch.object(mod, "validate_gpu_addon", return_value={"bytes": 5, "entry_count": 1}), \
                     patch.object(mod, "ensure_root_policies", return_value={"trusted_key_sha256": "0" * 64}), \
                     patch("sys.stdout", new_callable=io.StringIO) as out:
@@ -531,11 +814,155 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             cameras = {recorded, given.lower(), kit}
             self.assertEqual(mod.read_camera_record(runtime / mod.CAMERA_TRUST_RECORD), sorted(cameras))
             trusted = mod.trust_bundle_cdhashes(runtime / "opd2515-owner-trust-gpu.bundle")
-            self.assertLessEqual(cameras | {bluetool}, trusted)
+            self.assertLessEqual(cameras | {bluetool, airdrop}, trusted)
             self.assertNotIn(forgotten, trusted)
             self.assertEqual(appended, sorted(set(appended)))
             self.assertIn(f"OPDCamera {recorded} kept from", out.getvalue())
             self.assertIn(f"OPDCamera {forgotten} forgotten", out.getvalue())
+
+            # Missing final AirDrop CDHash must fail cleanly with SystemExit and preserve existing runtime payloads.
+            prev_addon = (runtime / "opd2515-gpu-addon.bin").read_bytes()
+            prev_trust = (runtime / "opd2515-owner-trust-gpu.bundle").read_bytes()
+            with patch.object(mod, "ROOT", root / "repo"), \
+                    patch.object(mod.subprocess, "run", side_effect=run), \
+                    patch.object(mod.subprocess, "check_output", return_value="/sdk\n"), \
+                    patch.object(mod.subprocess, "Popen", return_value=Zstd()), \
+                    patch.object(mod.shutil, "which", return_value="/fake/zstd"), \
+                    patch.object(mod, "_codesign_cdhash", side_effect=lambda p: kit if p.name == "OPDCamera" else bluetool), \
+                    patch.object(mod, "_fetch_ipsw_trustcaches", return_value=[]), \
+                    patch.object(mod, "_extract_addon_macho_cdhashes", return_value={}), \
+                    patch.object(mod, "validate_gpu_addon", return_value={"bytes": 5, "entry_count": 1}), \
+                    patch.object(mod, "ensure_root_policies", return_value={"trusted_key_sha256": "0" * 64}), \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as cm:
+                    mod.cmd_build_gpu_and_trust(args)
+            self.assertIn("AirDrop compat missing", str(cm.exception))
+            self.assertEqual((runtime / "opd2515-gpu-addon.bin").read_bytes(), prev_addon)
+            self.assertEqual((runtime / "opd2515-owner-trust-gpu.bundle").read_bytes(), prev_trust)
+
+    def test_ota_gpu_stages_airdrop_compat_when_unixnu_builder_present(self) -> None:
+        mod = self.mod
+        airdrop_hash = "d4" * 20
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unixnu = root / "UniXNU"
+            runtime = unixnu / mod.RUNTIME_REL
+            runtime.mkdir(parents=True)
+            builder = unixnu / mod.AIRDROP_COMPAT_BUILDER_REL
+            builder.parent.mkdir(parents=True)
+            builder.write_text("# stub\n")
+            board = root / "board"
+            board.mkdir()
+            (board / "board.toml").write_text('[payload]\ntext_fixups = ["rapportd,f77cc,c1050054,61000054"]\n')
+            make_synthetic_trust_bundle(runtime / "opd2515-owner-trust-gpu.bundle", [[b"\x01" * 20]])
+            make_synthetic_addon(runtime / "opd2515-gpu-addon.bin", [("sbin/BlueTool", 0o755, b"BT")])
+            dest = root / "stage"
+            dest.mkdir()
+            appended: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                tool = Path(str(cmd[1])).name
+                if tool == "build.py":
+                    out_lib = Path(cmd[2]) / mod.AIRDROP_COMPAT_ENTRY
+                    out_lib.parent.mkdir(parents=True, exist_ok=True)
+                    out_lib.write_bytes(b"\xcf\xfa\xed\xfe")
+                elif tool == "addon-add-dir.py":
+                    make_synthetic_addon(Path(cmd[3]), [("sbin/BlueTool", 0o755, b"BT"), (mod.AIRDROP_COMPAT_ENTRY, 0o755, b"LIB")])
+                elif tool == "trust-append-module.py":
+                    appended.append(cmd[4:])
+                    shutil.copyfile(cmd[2], cmd[3])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(mod.subprocess, "check_output", return_value="x\n"), \
+                    patch.object(mod, "gpu_component", return_value="x"), \
+                    patch.object(mod, "_extract_addon_macho_cdhashes",
+                                 return_value={mod.AIRDROP_COMPAT_ENTRY: airdrop_hash}), \
+                    patch.object(mod, "_extract_addon_fat_arm64_cdhashes", return_value=[]), \
+                    patch.object(mod.subprocess, "run", side_effect=fake_run):
+                addon_out, _trust_out = mod.prepare_ota_gpu(unixnu, board, dest, None)
+            self.assertEqual(addon_out, dest / "opd2515-gpu-addon.bin")
+            self.assertIn(mod.AIRDROP_COMPAT_ENTRY, mod.validate_gpu_addon(addon_out)["entries"])
+            self.assertEqual(appended, [[airdrop_hash]])
+
+            # Fail closed when airdrop_staged=True but AIRDROP_COMPAT_ENTRY is absent from extracted CDHashes.
+            prev_runtime_addon = (runtime / "opd2515-gpu-addon.bin").read_bytes()
+            prev_runtime_trust = (runtime / "opd2515-owner-trust-gpu.bundle").read_bytes()
+            with patch.object(mod.subprocess, "check_output", return_value="x\n"), \
+                    patch.object(mod, "gpu_component", return_value="x"), \
+                    patch.object(mod, "_extract_addon_macho_cdhashes", return_value={}), \
+                    patch.object(mod, "_extract_addon_fat_arm64_cdhashes", return_value=[]), \
+                    patch.object(mod.subprocess, "run", side_effect=fake_run):
+                with self.assertRaisesRegex(ValueError, "AirDrop compat missing"):
+                    mod.prepare_ota_gpu(unixnu, board, dest, None)
+            self.assertEqual((runtime / "opd2515-gpu-addon.bin").read_bytes(), prev_runtime_addon)
+            self.assertEqual((runtime / "opd2515-owner-trust-gpu.bundle").read_bytes(), prev_runtime_trust)
+
+            # In-place swap path when gpu_component(addon) != revision (addon == output_path == dest / addon.name).
+            plugin = unixnu / "build/adreno-metal-plugin-macos27"
+            meta_file = plugin / mod.GPU_METADATA.split("/", 1)[1]
+            meta_file.parent.mkdir(parents=True, exist_ok=True)
+            meta_file.write_bytes(b'{"component":"rev-new","target":"macos27"}')
+            reg_bin = plugin / "Shader Cache.app/Contents/MacOS/ShaderCacheRegister"
+            reg_bin.parent.mkdir(parents=True, exist_ok=True)
+            reg_bin.write_bytes(b"\xcf\xfa\xed\xfe")
+            (board / "configs").mkdir(parents=True, exist_ok=True)
+            (board / "configs/NativeAdrenoMetal.primelist").write_text("")
+            make_synthetic_addon(
+                runtime / "opd2515-gpu-addon.bin",
+                [(mod.GPU_METADATA, 0o644, b'{"component":"rev-old"}'), ("sbin/BlueTool", 0o755, b"BT")],
+            )
+            dest2 = root / "stage-rebuild"
+            dest2.mkdir()
+            appended.clear()
+            saw_inplace_input = False
+
+            def fake_run_rebuild(cmd, **_kwargs):
+                nonlocal saw_inplace_input
+                if cmd[0] == "codesign":
+                    return subprocess.CompletedProcess(cmd, 0)
+                tool = Path(str(cmd[1])).name
+                if tool == "make-gpu-addon.py":
+                    make_synthetic_addon(Path(cmd[-1]), [(mod.GPU_METADATA, 0o644, b'{"component":"rev-new"}')])
+                elif tool == "build.py":
+                    out_lib = Path(cmd[2]) / mod.AIRDROP_COMPAT_ENTRY
+                    out_lib.parent.mkdir(parents=True, exist_ok=True)
+                    out_lib.write_bytes(b"\xcf\xfa\xed\xfe")
+                elif tool == "addon-add-dir.py":
+                    src_addon = Path(cmd[2])
+                    saw_inplace_input = (src_addon == dest2 / "opd2515-gpu-addon.bin")
+                    self.assertEqual(mod.gpu_component(src_addon), "rev-new")
+                    make_synthetic_addon(
+                        Path(cmd[3]),
+                        [
+                            (mod.GPU_METADATA, 0o644, b'{"component":"rev-new"}'),
+                            ("sbin/BlueTool", 0o755, b"BT"),
+                            (mod.AIRDROP_COMPAT_ENTRY, 0o755, b"LIB"),
+                        ],
+                    )
+                elif tool == "trust-append-module.py":
+                    appended.append(cmd[4:])
+                    shutil.copyfile(cmd[2], cmd[3])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(mod.subprocess, "check_output", return_value="rev-new\n"), \
+                    patch.object(mod, "_extract_addon_macho_cdhashes",
+                                 return_value={mod.AIRDROP_COMPAT_ENTRY: airdrop_hash}), \
+                    patch.object(mod, "_extract_addon_fat_arm64_cdhashes", return_value=[]), \
+                    patch.object(mod.subprocess, "run", side_effect=fake_run_rebuild):
+                addon_out2, _trust_out2 = mod.prepare_ota_gpu(unixnu, board, dest2, None)
+            self.assertTrue(saw_inplace_input)
+            self.assertEqual(addon_out2, dest2 / "opd2515-gpu-addon.bin")
+            self.assertEqual(mod.gpu_component(addon_out2), "rev-new")
+            self.assertIn(mod.AIRDROP_COMPAT_ENTRY, mod.validate_gpu_addon(addon_out2)["entries"])
+            self.assertEqual(appended, [[airdrop_hash]])
+
+            # prepare_ota_gpu fails fast on conflicting board.toml BEFORE rebuilding AdrenoMetal plugin.
+            (board / "board.toml").write_text('[payload]\ntext_fixups = ["rapportd,1290b4,e0031aaa,e0031faa"]\n')
+            with patch.object(mod.subprocess, "check_output", return_value="rev-brand-new\n"), \
+                    patch.object(mod.subprocess, "run") as run_never:
+                with self.assertRaisesRegex(ValueError, "PairVerifySign"):
+                    mod.prepare_ota_gpu(unixnu, board, dest2, None)
+                run_never.assert_not_called()
 
     def test_ota_gpu_trusts_the_recorded_cameras(self) -> None:
         mod = self.mod
@@ -557,9 +984,11 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                     patch.object(mod, "gpu_component", return_value="x"), \
                     patch.object(mod, "_extract_addon_macho_cdhashes", return_value={}), \
                     patch.object(mod, "_codesign_cdhash", return_value="e7" * 20), \
-                    patch.object(mod.subprocess, "run", side_effect=append):
+                    patch.object(mod.subprocess, "run", side_effect=append), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
                 mod.prepare_ota_gpu(root / "UniXNU", root / "board", root, root / "OPDCamera")
             self.assertEqual(appended, [sorted(["88" * 20, "e7" * 20])])
+            self.assertIn(f"missing {mod.AIRDROP_COMPAT_ENTRY}", err.getvalue())
 
             # A malformed record stops ota-gpu with one ERROR line naming the record, not a traceback.
             (runtime / mod.CAMERA_TRUST_RECORD).write_text("88" * 20 + "\nnot a hash\n")
@@ -1135,7 +1564,11 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             (plugin / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal").write_bytes(b"\xcf\xfa\xed\xfe")
             (plugin / "trust.json").write_text(json.dumps({"cdhash": "11" * 20, "turnip_cdhash": "22" * 20}))
             (unixnu / mod.RUNTIME_REL).mkdir(parents=True)
+            airdrop_builder = unixnu / mod.AIRDROP_COMPAT_BUILDER_REL
+            airdrop_builder.parent.mkdir(parents=True)
+            airdrop_builder.write_text("# stub\n")
             (root / "repo/board/opd2515/configs").mkdir(parents=True)
+            (root / "repo/board/opd2515/board.toml").write_text("[payload]\ntext_fixups = []\n")
             (root / "repo/board/opd2515/configs/NativeAdrenoMetal.primelist").write_text("")
             (root / "repo/board/opd2515/configs/opd2515-boot-shims.bin").write_bytes(b"shims")
             (root / "repo/board/opd2515/tools").mkdir(parents=True)
@@ -1159,7 +1592,11 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
 
             def run(cmd, **_kwargs):
                 tool = Path(cmd[1]).name if len(cmd) > 1 and str(cmd[1]).endswith(".py") else Path(cmd[0]).name
-                if tool == "make-gpu-addon.py":
+                if tool == "build.py":
+                    out_lib = Path(cmd[2]) / mod.AIRDROP_COMPAT_ENTRY
+                    out_lib.parent.mkdir(parents=True, exist_ok=True)
+                    out_lib.write_bytes(b"\xcf\xfa\xed\xfe")
+                elif tool == "make-gpu-addon.py":
                     Path(cmd[-1]).write_bytes(b"base")
                 elif tool == "addon-add-dir.py":
                     if "lib/system" in cmd:
@@ -1189,7 +1626,8 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                 patch.object(mod.subprocess, "check_output", return_value="/sdk\n"),
                 patch.object(mod, "_codesign_cdhash", side_effect=fake_cdhash),
                 patch.object(mod, "_fetch_ipsw_trustcaches", return_value=[]),
-                patch.object(mod, "_extract_addon_macho_cdhashes", return_value={}),
+                patch.object(mod, "_extract_addon_macho_cdhashes",
+                             return_value={mod.AIRDROP_COMPAT_ENTRY: "a7" * 20}),
                 patch.object(mod, "validate_gpu_addon", return_value={"bytes": 5, "entry_count": 4}),
                 patch.object(mod, "ensure_root_policies", return_value={"trusted_key_sha256": "0" * 64}),
             )

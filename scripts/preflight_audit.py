@@ -831,6 +831,30 @@ sys.exit(0 if result.testsRun and result.wasSuccessful() else 1)
     return label, "PASS", out, False
 
 
+def _airdrop_compat_watched_files(root: Path = ROOT) -> list[Path]:
+    """Return every file read by work/UniXNU/tests/macos/test_airdrop_compat.py for Gate C cache invalidation."""
+    unixnu = root / "work/UniXNU"
+    airdrop_dir = unixnu / "scripts/airdrop-compat"
+    watched: list[Path] = []
+    if airdrop_dir.is_dir():
+        watched.extend(
+            sorted(
+                p for p in airdrop_dir.rglob("*")
+                if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+            )
+        )
+    else:
+        watched.extend([
+            airdrop_dir / "AirdropCompat.mm",
+            airdrop_dir / "build.py",
+        ])
+    watched.extend([
+        unixnu / "scripts/build-boot-runtime.py",
+        unixnu / "profiles/os/macos-27.3-26C5035r/patches/xnu-12377/owner-compat-inject.patch",
+    ])
+    return watched
+
+
 def _kpatch_watched_files(root: Path = ROOT) -> list[Path]:
     """Return every workspace/submodule file read by tests/test_unixnu_kernel_patches.py for Gate C cache invalidation."""
     watched = [
@@ -1552,6 +1576,24 @@ def gate_c_host_unit_test(
             "-x", "objective-c++", "-fobjc-arc", "-fno-sanitize-recover=all",
             "-framework", "Foundation", "-framework", "IOKit", "-framework", "CoreGraphics",
         )))
+        unixnu_airdrop_test = ROOT / "work/UniXNU/tests/macos/test_airdrop_compat.py"
+        if unixnu_airdrop_test.is_file():
+            jobs.append(
+                lambda: _run_workspace_unittest(
+                    "test_airdrop_compat",
+                    unixnu_airdrop_test,
+                    _airdrop_compat_watched_files(ROOT),
+                )
+            )
+        else:
+            jobs.append(
+                lambda: (
+                    "test_airdrop_compat",
+                    "SKIP",
+                    "SKIP: test_airdrop_compat (work/UniXNU/tests/macos/test_airdrop_compat.py absent)",
+                    False,
+                )
+            )
 
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
     swift_l10n = ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"
@@ -2021,7 +2063,7 @@ def gate_c_host_unit_test(
                 rt_test,
                 [ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/ota_toolchain.py",
                  ROOT / "scripts/firmware_pins.py", ROOT / "scripts/grow_data_seed.py",
-                 ROOT / "scripts/deploy_esp_kernel.sh"],
+                 ROOT / "scripts/deploy_esp_kernel.sh", ROOT / "board/opd2515/board.toml"],
             )
         )
 

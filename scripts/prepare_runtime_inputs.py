@@ -778,6 +778,7 @@ def cmd_check(args: argparse.Namespace) -> int:
                     if "GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal" in meta["entries"]:
                         bt_note += " + NativeMetal (default mainline)"
                     print(f"  [PASS] {label}: {path.name} ({meta['bytes']:,} B, {meta['entry_count']} files {bt_note})")
+                    warn_missing_airdrop_compat(path, entries=meta["entries"])
             elif label == "owner_trust_cache":
                 print(f"  [PASS] {label}: {path.name} ({meta['bytes']:,} B, {meta['module_count']} modules, {meta['total_entries']} CDHashes)")
             else:
@@ -912,6 +913,7 @@ def cmd_import_from_esp(args: argparse.Namespace) -> int:
         print(f"  2. {dst_trust.name:34s} ({trust_meta['bytes']:,} B, {trust_meta['module_count']} modules / {trust_meta['total_entries']} CDHashes)")
         print(f"  3. {dst_data.name:34s} ({data_meta['encoded_bytes']:,} B packed -> {gib or '?'} GiB, UUID={DEFAULT_VOLUME_UUID})")
         print(f"  4. verified-root-26C5035r           (OS/SystemOS/App signed policies, key={pmeta['trusted_key_sha256'][:16]}...)")
+        warn_missing_airdrop_compat(dst_gpu, entries=gpu_meta["entries"])
         print("\nNext step: run `bash scripts/build_and_audit.sh` to compile your updated boot image!")
     return 0
 
@@ -1496,6 +1498,9 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
         raise CameraRecordError(f"cannot read the trusted OPDCameras: {error}") from None
     if camera:
         hashes.add(_codesign_cdhash(camera))
+    has_airdrop_builder = (unixnu / AIRDROP_COMPAT_BUILDER_REL).is_file()
+    if has_airdrop_builder:
+        _validate_airdrop_compat_prereqs(unixnu, board_dir=board)
     if gpu_component(addon) != revision:
         plugin = unixnu / "build/adreno-metal-plugin-macos27"
         metadata = plugin / GPU_METADATA.split("/", 1)[1]
@@ -1566,8 +1571,19 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
         addon = merged
         if gpu_component(addon) != revision:
             raise RuntimeError("Packed GPU revision mismatch")
-    # Register the actual packed binaries, including preserved boot shims and universal sim dylibs.
-    hashes.update(_extract_addon_macho_cdhashes(addon, destination).values())
+    airdrop_staged = False
+    if has_airdrop_builder:
+        addon = stage_airdrop_compat(
+            unixnu, addon, destination, board_dir=board, output_path=destination / addon.name,
+        )
+        airdrop_staged = True
+    else:
+        warn_missing_airdrop_compat(addon)
+    # Register the actual packed binaries, including preserved boot shims, AirDrop compat, and universal sim dylibs.
+    addon_macho_hashes = _extract_addon_macho_cdhashes(addon, destination)
+    if airdrop_staged and AIRDROP_COMPAT_ENTRY not in addon_macho_hashes:
+        raise ValueError("AirDrop compat missing from the OTA signed addon")
+    hashes.update(addon_macho_hashes.values())
     hashes.update(_extract_addon_fat_arm64_cdhashes(addon, destination))
     if hashes:
         combined = destination / trust.name
@@ -1647,8 +1663,386 @@ def _fetch_ipsw_trustcaches(ipsw_spec: str, cache_dir: Path) -> list[Path]:
     return paths
 
 
+AIRDROP_COMPAT_ENTRY = "lib/libunixnu_airdrop_compat.dylib"
+AIRDROP_COMPAT_BUILDER_REL = Path("scripts/airdrop-compat/build.py")
+_RAPPORTD_PAIRVERIFY_SIGN_START = 0x1290B4
+_RAPPORTD_PAIRVERIFY_SIGN_END = _RAPPORTD_PAIRVERIFY_SIGN_START + 4
+
+
+def _parse_board_text_fixups(board_toml: Path) -> list[str]:
+    text = board_toml.read_bytes().decode("utf-8")
+    try:
+        import tomllib  # Python 3.11+
+        doc = tomllib.loads(text)
+    except ModuleNotFoundError:
+        return _parse_board_text_fixups_fallback(text)
+    payload = doc.get("payload", {})
+    if not isinstance(payload, dict):
+        raise ValueError(f"Malformed [payload] table in {board_toml}")
+    fixups = payload.get("text_fixups", [])
+    if not isinstance(fixups, list) or not all(isinstance(item, str) for item in fixups):
+        raise ValueError(f"Malformed [payload].text_fixups in {board_toml}: expected list of strings")
+    return list(fixups)
+
+
+def _at_toml_eol(text: str, pos: int) -> bool:
+    n = len(text)
+    if pos >= n:
+        return True
+    ch = text[pos]
+    return ch == "\n" or (ch == "\r" and pos + 1 < n and text[pos + 1] == "\n")
+
+
+def _skip_toml_ws_and_comments(text: str, pos: int, *, allow_newlines: bool) -> int:
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch in (" ", "\t"):
+            pos += 1
+        elif allow_newlines and ch == "\n":
+            pos += 1
+        elif allow_newlines and ch == "\r":
+            if pos + 1 >= n or text[pos + 1] != "\n":
+                raise ValueError("Bare CR ('\\r') is not allowed in TOML")
+            pos += 2
+        elif ch == "#":
+            nl = text.find("\n", pos)
+            end = n if nl == -1 else nl
+            cr = text.find("\r", pos, end)
+            if cr != -1 and (nl == -1 or cr != nl - 1):
+                raise ValueError("Bare CR ('\\r') is not allowed in TOML comment")
+            if nl == -1:
+                return n
+            pos = nl + 1 if allow_newlines else nl
+        else:
+            break
+    return pos
+
+
+_TOML_SIMPLE_ESCAPES = {
+    "b": "\b",
+    "t": "\t",
+    "n": "\n",
+    "f": "\f",
+    "r": "\r",
+    '"': '"',
+    "\\": "\\",
+}
+
+
+def _decode_toml_escape(text: str, pos: int) -> tuple[str, int]:
+    """Decode one TOML basic-string escape starting at the backslash."""
+    n = len(text)
+    if pos + 1 >= n:
+        raise ValueError("Unterminated escape in TOML string")
+    nxt = text[pos + 1]
+    if nxt in _TOML_SIMPLE_ESCAPES:
+        return _TOML_SIMPLE_ESCAPES[nxt], pos + 2
+    if nxt in ("u", "U"):
+        width = 4 if nxt == "u" else 8
+        hex_str = text[pos + 2:pos + 2 + width]
+        if len(hex_str) != width or not all(c in "0123456789abcdefABCDEF" for c in hex_str):
+            raise ValueError(f"Invalid TOML unicode escape: \\{nxt}{hex_str!r}")
+        cp = int(hex_str, 16)
+        if cp > 0x10FFFF or (0xD800 <= cp <= 0xDFFF):
+            raise ValueError(f"Invalid TOML unicode scalar value: U+{cp:04X}")
+        return chr(cp), pos + 2 + width
+    raise ValueError(f"Invalid TOML escape sequence: \\{nxt!r}")
+
+
+def _parse_toml_string_token(text: str, pos: int) -> tuple[str, int]:
+    n = len(text)
+    if text.startswith('"""', pos) or text.startswith("'''", pos):
+        delim = text[pos:pos + 3]
+        q = delim[0]
+        pos += 3
+        if pos < n and text[pos] == "\n":
+            pos += 1
+        elif text.startswith("\r\n", pos):
+            pos += 2
+        out: list[str] = []
+        while pos < n:
+            if text.startswith(delim, pos):
+                run = 3
+                while pos + run < n and text[pos + run] == q:
+                    run += 1
+                if run > 5:
+                    raise ValueError("Too many consecutive quotes in multiline TOML string")
+                if run > 3:
+                    out.append(q * (run - 3))
+                return "".join(out), pos + run
+            if delim == '"""' and text[pos] == "\\":
+                scan = pos + 1
+                while scan < n and text[scan] in (" ", "\t"):
+                    scan += 1
+                if scan < n and text[scan] in ("\r", "\n"):
+                    while scan < n and text[scan] in (" ", "\t", "\r", "\n"):
+                        scan += 1
+                    pos = scan
+                    continue
+                decoded, pos = _decode_toml_escape(text, pos)
+                out.append(decoded)
+                continue
+            out.append(text[pos])
+            pos += 1
+        raise ValueError("Unterminated multiline TOML string")
+    quote = text[pos]
+    pos += 1
+    out = []
+    while pos < n:
+        ch = text[pos]
+        if ch in ("\r", "\n"):
+            raise ValueError("Unterminated TOML string")
+        if quote == '"' and ch == "\\":
+            decoded, pos = _decode_toml_escape(text, pos)
+            out.append(decoded)
+            continue
+        if ch == quote:
+            return "".join(out), pos + 1
+        out.append(ch)
+        pos += 1
+    raise ValueError("Unterminated TOML string")
+
+
+def _parse_toml_key_path(text: str, pos: int) -> tuple[tuple[str, ...], int]:
+    n = len(text)
+    keys: list[str] = []
+    while True:
+        pos = _skip_toml_ws_and_comments(text, pos, allow_newlines=False)
+        if pos >= n:
+            raise ValueError("Unexpected EOF while parsing TOML key")
+        if text[pos] in ('"', "'"):
+            if text.startswith('"""', pos) or text.startswith("'''", pos):
+                raise ValueError("Multiline string is not valid as a TOML key")
+            key, pos = _parse_toml_string_token(text, pos)
+            keys.append(key)
+        else:
+            start = pos
+            while pos < n and (text[pos].isalnum() or text[pos] in ("_", "-")):
+                pos += 1
+            if pos == start:
+                raise ValueError(f"Malformed TOML key near {text[pos:pos + 20]!r}")
+            keys.append(text[start:pos])
+        pos = _skip_toml_ws_and_comments(text, pos, allow_newlines=False)
+        if pos < n and text[pos] == ".":
+            pos += 1
+            continue
+        return tuple(keys), pos
+
+
+def _skip_toml_value(text: str, pos: int) -> int:
+    n = len(text)
+    pos = _skip_toml_ws_and_comments(text, pos, allow_newlines=False)
+    if pos >= n or text[pos] in ("\r", "\n"):
+        raise ValueError("Missing TOML value")
+    if text[pos] in ('"', "'"):
+        _, pos = _parse_toml_string_token(text, pos)
+        return pos
+    if text[pos] in ("[", "{"):
+        stack = [text[pos]]
+        pos += 1
+        while pos < n and stack:
+            ch = text[pos]
+            if ch == "#":
+                nl = text.find("\n", pos)
+                pos = n if nl == -1 else nl + 1
+            elif ch in ('"', "'"):
+                _, pos = _parse_toml_string_token(text, pos)
+            elif ch in ("[", "{"):
+                stack.append(ch)
+                pos += 1
+            elif ch == "]":
+                if stack[-1] != "[":
+                    raise ValueError("Mismatched ']' in TOML value")
+                stack.pop()
+                pos += 1
+            elif ch == "}":
+                if stack[-1] != "{":
+                    raise ValueError("Mismatched '}' in TOML value")
+                stack.pop()
+                pos += 1
+            else:
+                pos += 1
+        if stack:
+            raise ValueError("Unclosed bracket/brace in TOML value")
+        return pos
+    while pos < n and text[pos] not in ("\r", "\n", "#"):
+        pos += 1
+    return pos
+
+
+def _parse_board_text_fixups_fallback(text: str) -> list[str]:
+    """Strict Python <3.11 TOML parser for [payload].text_fixups (fail-closed on malformed types/syntax)."""
+    # Per TOML 1.0 (matching stdlib tomllib), normalize CRLF -> LF up front and reject any bare CR everywhere.
+    text = text.replace("\r\n", "\n")
+    if "\r" in text:
+        raise ValueError("Bare CR ('\\r') is not allowed in TOML")
+    n = len(text)
+    pos = 0
+    current_table: tuple[str, ...] | None = ()
+    seen_tables: set[tuple[str, ...]] = set()
+    found_fixups: list[str] | None = None
+    while True:
+        pos = _skip_toml_ws_and_comments(text, pos, allow_newlines=True)
+        if pos >= n:
+            break
+        if text[pos] == "[":
+            is_array_table = text.startswith("[[", pos)
+            pos += 2 if is_array_table else 1
+            keys, pos = _parse_toml_key_path(text, pos)
+            pos = _skip_toml_ws_and_comments(text, pos, allow_newlines=False)
+            end_delim = "]]" if is_array_table else "]"
+            if not text.startswith(end_delim, pos):
+                raise ValueError(f"Unclosed TOML table header near {text[pos:pos + 20]!r}")
+            pos += len(end_delim)
+            pos = _skip_toml_ws_and_comments(text, pos, allow_newlines=False)
+            if not _at_toml_eol(text, pos):
+                raise ValueError(f"Unexpected trailing token after TOML table header near {text[pos:pos + 20]!r}")
+            if is_array_table and keys == ("payload",):
+                raise ValueError("Malformed [payload] table: array of tables is not supported")
+            if keys[:2] == ("payload", "text_fixups"):
+                raise ValueError("Malformed [payload].text_fixups: expected list of strings, got table")
+            if not is_array_table:
+                if keys in seen_tables:
+                    raise ValueError(f"Duplicate TOML table header [{'.'.join(keys)}]")
+                seen_tables.add(keys)
+            current_table = None if is_array_table else keys
+            continue
+
+        keys, pos = _parse_toml_key_path(text, pos)
+        pos = _skip_toml_ws_and_comments(text, pos, allow_newlines=False)
+        if pos >= n or text[pos] != "=":
+            raise ValueError(f"Expected '=' in TOML assignment near {text[pos:pos + 20]!r}")
+        pos += 1
+        pos = _skip_toml_ws_and_comments(text, pos, allow_newlines=False)
+        full_key = (current_table + keys) if current_table is not None else None
+        if full_key == ("payload",):
+            raise ValueError("Malformed [payload] table: expected table, got value assignment")
+        if full_key is not None and len(full_key) > 2 and full_key[:2] == ("payload", "text_fixups"):
+            raise ValueError("Malformed [payload].text_fixups: expected list of strings, got dotted subkey")
+        if full_key == ("payload", "text_fixups"):
+            if found_fixups is not None:
+                raise ValueError("Duplicate [payload].text_fixups definition")
+            if pos >= n or text[pos] != "[":
+                raise ValueError("Malformed [payload].text_fixups: expected list of strings")
+            pos += 1
+            items: list[str] = []
+            while True:
+                pos = _skip_toml_ws_and_comments(text, pos, allow_newlines=True)
+                if pos >= n:
+                    raise ValueError("Unclosed [payload].text_fixups array")
+                if text[pos] == "]":
+                    pos += 1
+                    break
+                if text[pos] not in ('"', "'"):
+                    raise ValueError(
+                        f"Malformed [payload].text_fixups element: expected string near {text[pos:pos + 20]!r}"
+                    )
+                item, pos = _parse_toml_string_token(text, pos)
+                items.append(item)
+                pos = _skip_toml_ws_and_comments(text, pos, allow_newlines=True)
+                if pos < n and text[pos] == ",":
+                    pos += 1
+                    continue
+                if pos < n and text[pos] == "]":
+                    pos += 1
+                    break
+                raise ValueError(f"Expected ',' or ']' in [payload].text_fixups near {text[pos:pos + 20]!r}")
+            found_fixups = items
+            pos = _skip_toml_ws_and_comments(text, pos, allow_newlines=False)
+            if not _at_toml_eol(text, pos):
+                raise ValueError(f"Unexpected trailing token after [payload].text_fixups near {text[pos:pos + 20]!r}")
+        else:
+            pos = _skip_toml_value(text, pos)
+            pos = _skip_toml_ws_and_comments(text, pos, allow_newlines=False)
+            if not _at_toml_eol(text, pos):
+                raise ValueError(f"Unexpected trailing token in TOML value near {text[pos:pos + 20]!r}")
+    return found_fixups if found_fixups is not None else []
+
+
+def _fixup_covers_rapportd_pairverify_sign(fixup: str) -> bool:
+    parts = [p.strip() for p in fixup.split(",")]
+    if not parts or parts[0] != "rapportd":
+        return False
+    if len(parts) < 3:
+        raise ValueError(f"Malformed rapportd text_fixup entry: {fixup!r}")
+    offset = int(parts[1], 16)
+    orig_len = len(bytes.fromhex(parts[2]))
+    if offset < 0 or orig_len <= 0:
+        raise ValueError(f"Malformed rapportd text_fixup entry: {fixup!r}")
+    return offset < _RAPPORTD_PAIRVERIFY_SIGN_END and (offset + orig_len) > _RAPPORTD_PAIRVERIFY_SIGN_START
+
+
+def warn_missing_airdrop_compat(addon: Path, entries: set[str] | list[str] | None = None) -> bool:
+    """Report an older addon that does not carry libunixnu_airdrop_compat.dylib."""
+    known_entries = entries if entries is not None else validate_gpu_addon(addon)["entries"]
+    if AIRDROP_COMPAT_ENTRY in known_entries:
+        return False
+    print(
+        f"  [WARN] {addon.name}: missing {AIRDROP_COMPAT_ENTRY}; fresh installs will lack AirDrop pairing "
+        "compatibility and persistent Data copies may be stale or untrusted. "
+        "Run: python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust",
+        file=sys.stderr,
+    )
+    return True
+
+
+def _validate_airdrop_compat_prereqs(unixnu: Path, board_dir: Path | None = None) -> Path:
+    board_toml = (board_dir or (ROOT / "board/opd2515")) / "board.toml"
+    for fixup in _parse_board_text_fixups(board_toml):
+        if _fixup_covers_rapportd_pairverify_sign(fixup):
+            raise ValueError("AirDrop compat requires the original rapportd PairVerifySign result")
+
+    builder = unixnu / AIRDROP_COMPAT_BUILDER_REL
+    if not builder.is_file():
+        raise FileNotFoundError(
+            f"Missing {builder}; update work/UniXNU to a GuangYiDing/UniXNU opd2515 commit "
+            "containing scripts/airdrop-compat/build.py"
+        )
+    return builder
+
+
+def stage_airdrop_compat(
+    unixnu: Path,
+    addon: Path,
+    work_dir: Path,
+    *,
+    board_dir: Path | None = None,
+    output_path: Path | None = None,
+) -> Path:
+    """Build and stage UniXNU's rapportd AirDrop compatibility library before collecting owner CDHashes."""
+    builder = _validate_airdrop_compat_prereqs(unixnu, board_dir=board_dir)
+
+    final_result = output_path if output_path is not None else (work_dir / "gpu-with-airdrop.bin")
+    final_result.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="airdrop-compat-", dir=final_result.parent) as stage_td:
+        stage_root = Path(stage_td)
+        out = stage_root / "build"
+        staged_addon = stage_root / "gpu-with-airdrop.bin"
+        subprocess.run([sys.executable, str(builder), str(out), "macos27", "--pagesize", "4096"], check=True)
+        lib_dir = out / "lib"
+        if out.is_symlink() or lib_dir.is_symlink() or not lib_dir.is_dir():
+            raise ValueError(f"AirDrop compat builder did not produce a real directory at {lib_dir}")
+        produced = sorted(p.relative_to(out).as_posix() for p in lib_dir.rglob("*") if p.is_file() or p.is_symlink())
+        if produced != [AIRDROP_COMPAT_ENTRY] or (out / AIRDROP_COMPAT_ENTRY).is_symlink():
+            raise ValueError(
+                f"AirDrop compat staging expected only [{AIRDROP_COMPAT_ENTRY}], got {produced}"
+            )
+        subprocess.run(
+            [sys.executable, str(unixnu / "scripts/addon-add-dir.py"),
+             str(addon), str(staged_addon), "lib", str(lib_dir)],
+            check=True,
+        )
+        os.replace(staged_addon, final_result)
+    return final_result
+
+
 def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
     unixnu_dir = args.unixnu.resolve()
+    try:
+        _validate_airdrop_compat_prereqs(unixnu_dir)
+    except (FileNotFoundError, ValueError) as exc:
+        raise SystemExit(f"ERROR: {exc}") from None
     runtime_dir = unixnu_dir / RUNTIME_REL
     runtime_dir.mkdir(parents=True, exist_ok=True)
     plugin_dir = unixnu_dir / "build/adreno-metal-plugin-macos27"
@@ -1823,6 +2217,12 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
             )
             with_bt_addon = with_sim_addon
 
+        print("==> [3d/5] Compiling and 4K-signing AirDrop compat for rapportd...")
+        try:
+            with_airdrop = stage_airdrop_compat(unixnu_dir, with_bt_addon, td_p)
+        except (FileNotFoundError, ValueError) as err:
+            raise SystemExit(f"ERROR: {err}") from None
+
         # 4. Add AutoLogin daemon for user:password
         print(f"==> [4/5] Adding AutoLogin addon for user '{args.user.split(':', 1)[0]}'...")
         final_addon_tmp = td_p / "opd2515-gpu-addon.bin"
@@ -1830,7 +2230,7 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         subprocess.run(
             [
                 sys.executable, str(unixnu_dir / "scripts/make-macos-autologin-addon.py"),
-                str(with_bt_addon), str(final_addon_tmp),
+                str(with_airdrop), str(final_addon_tmp),
                 "--user", user_name, "--password-stdin",
             ],
             input=user_pw + "\n", text=True, check=True,
@@ -1861,6 +2261,8 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         # opd2515-boot-shims.bin binaries such as bootshim/apfs_boot_util, bin/unixnu-absentd,
         # and bin/unixnu-session-restorer even when boot_shims already exists on disk).
         addon_macho_hashes = _extract_addon_macho_cdhashes(final_addon_tmp, td_p)
+        if AIRDROP_COMPAT_ENTRY not in addon_macho_hashes:
+            raise SystemExit("ERROR: AirDrop compat missing from the final signed addon")
         for entry_name, entry_hash in addon_macho_hashes.items():
             cdhashes.append(entry_hash)
         if sim_stage is not None:

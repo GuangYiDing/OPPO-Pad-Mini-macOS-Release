@@ -164,6 +164,47 @@ class Probe(unittest.TestCase):
             )
             self.assertNotEqual(k8, k9, "Gate C cache key must invalidate when files appear in forbidden patch dirs")
 
+    def test_airdrop_compat_watched_invalidates_on_patch_and_builder(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            unixnu = ws / "work/UniXNU"
+            mm = unixnu / "scripts/airdrop-compat/AirdropCompat.mm"
+            bpy = unixnu / "scripts/airdrop-compat/build.py"
+            bbr = unixnu / "scripts/build-boot-runtime.py"
+            patch_f = unixnu / "profiles/os/macos-27.3-26C5035r/patches/xnu-12377/owner-compat-inject.patch"
+            for p in (mm, bpy, bbr, patch_f):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("v1\n", encoding="utf-8")
+
+            k0 = audit._compute_cache_key("test_airdrop_compat", audit._airdrop_compat_watched_files(ws), [])
+            patch_f.write_text("v2\n", encoding="utf-8")
+            k1 = audit._compute_cache_key("test_airdrop_compat", audit._airdrop_compat_watched_files(ws), [])
+            self.assertNotEqual(k0, k1, "Gate C cache key must invalidate when owner-compat-inject.patch changes")
+
+            bbr.write_text("v2\n", encoding="utf-8")
+            k2 = audit._compute_cache_key("test_airdrop_compat", audit._airdrop_compat_watched_files(ws), [])
+            self.assertNotEqual(k1, k2, "Gate C cache key must invalidate when build-boot-runtime.py changes")
+
+            mm.write_text("v2\n", encoding="utf-8")
+            k3 = audit._compute_cache_key("test_airdrop_compat", audit._airdrop_compat_watched_files(ws), [])
+            self.assertNotEqual(k2, k3, "Gate C cache key must invalidate when AirdropCompat.mm changes")
+
+            bpy.write_text("v2\n", encoding="utf-8")
+            k4 = audit._compute_cache_key("test_airdrop_compat", audit._airdrop_compat_watched_files(ws), [])
+            self.assertNotEqual(k3, k4, "Gate C cache key must invalidate when airdrop-compat/build.py changes")
+
+            # __pycache__/*.pyc inside scripts/airdrop-compat must NOT churn the Gate C cache key.
+            pyc = unixnu / "scripts/airdrop-compat/__pycache__/build.cpython-315.pyc"
+            pyc.parent.mkdir(parents=True, exist_ok=True)
+            pyc.write_bytes(b"\x00\x01\x02")
+            k5 = audit._compute_cache_key("test_airdrop_compat", audit._airdrop_compat_watched_files(ws), [])
+            self.assertEqual(k4, k5, "__pycache__ artifacts must not invalidate test_airdrop_compat cache key")
+
+            # test_runtime_inputs_helper reads board/opd2515/board.toml so preflight_audit must watch it.
+            audit_src = (audit.ROOT / "scripts/preflight_audit.py").read_text(encoding="utf-8")
+            rt_idx = audit_src.index('"test_runtime_inputs_helper"')
+            self.assertIn('ROOT / "board/opd2515/board.toml"', audit_src[rt_idx:rt_idx + 400])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
