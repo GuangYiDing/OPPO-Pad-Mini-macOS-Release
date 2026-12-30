@@ -93,6 +93,23 @@ struct PanelColourTests {
         let cancelled = make()
         cancelled.start()
         precondition(!cancelled.enabled && writes.isEmpty)
+        // A failed launch restore must be visible and cancellable while off.
+        cancelled.set(5100)
+        panel = 0
+        busy = 4
+        writes.removeAll()
+        let exhausted = make()
+        exhausted.start()
+        while let task = exhausted.pending { await task.value }
+        precondition(writes == [5100, 5100, 5100, 5100] && exhausted.failed && !exhausted.enabled)
+        precondition(prefs.bool(forKey: "panelColourEnabled"))
+        writes.removeAll()
+        precondition(exhausted.canCancelRestore)
+        exhausted.cancelRestore()
+        precondition(!exhausted.canCancelRestore && !exhausted.failed)
+        let later = make()
+        later.start()
+        precondition(!later.enabled && writes.isEmpty && !prefs.bool(forKey: "panelColourEnabled"))
         print("panel_colour_swift_test: ok")
     }
 }

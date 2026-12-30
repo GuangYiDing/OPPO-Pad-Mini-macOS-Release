@@ -733,6 +733,11 @@ private struct OPDPanelColourSection: View {
                 set: { colour.set($0 ? colour.kelvin : 0) }
             ))
             .disabled(!colour.available)
+            if colour.canCancelRestore {
+                Button(OPDL10n.s(en: "Cancel restore at next launch", zh: "取消下次启动时恢复色温")) {
+                    colour.cancelRestore()
+                }
+            }
             if !colour.available {
                 Text(OPDL10n.s(en: "Colour control is unavailable on this kernel.", zh: "当前内核的色温接口不可用。"))
             } else {

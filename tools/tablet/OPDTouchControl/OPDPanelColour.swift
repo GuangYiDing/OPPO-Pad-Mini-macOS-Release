@@ -57,6 +57,17 @@ final class OPDPanelColour: ObservableObject {
         if enabled { kelvin = min(Self.range.upperBound, max(Self.range.lowerBound, current)) }
     }
 
+    // A busy launch can leave the panel off while the login preference is on.
+    var canCancelRestore: Bool {
+        !enabled && pending == nil && defaults.bool(forKey: Self.restore)
+    }
+
+    func cancelRestore() {
+        guard canCancelRestore else { return }
+        defaults.set(false, forKey: Self.restore)
+        failed = false
+    }
+
     // Coalesce slider samples. A switch action supersedes both previews and retries.
     func preview(_ k: Int) {
         guard enabled, available, Self.range.contains(k) else { return }
