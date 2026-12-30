@@ -231,6 +231,7 @@ enum OPDTopBarAction: Equatable {
     case pasteAndGo
     case clearField
     case quickType(index: Int, text: String)
+    case dismissKeyboard
     case openMoreMenu
     case spacer
 }
@@ -802,10 +803,138 @@ enum OPDKeyboardGeometry {
                 CGRect(x: frame.maxX - right, y: frame.minY, width: right, height: frame.height))
     }
 
+    static let floatingMinWidth: CGFloat = 334
+    static let floatingDefaultWidth: CGFloat = 420
+    static let floatingMaxWidth: CGFloat = 540
+
+    enum FloatingSizePreset: Int, CaseIterable {
+        case compact = 0
+        case standard = 1
+        case large = 2
+
+        var width: CGFloat {
+            switch self {
+            case .compact:  return 340
+            case .standard: return 420
+            case .large:    return 500
+            }
+        }
+
+        var label: String {
+            switch self {
+            case .compact:  return OPDL10n.s(en: "Compact", zh: "迷你")
+            case .standard: return OPDL10n.s(en: "Standard", zh: "标准")
+            case .large:    return OPDL10n.s(en: "Large", zh: "宽大")
+            }
+        }
+    }
+
+    enum FloatingResizeCorner: Int {
+        case bottomRight = 0
+        case bottomLeft = 1
+    }
+
     static func floatingSize(in screen: CGRect) -> CGSize {
         let side = min(floatingSide, screen.width, screen.height)
         return CGSize(width: side, height: side)
     }
+
+    static func floatingSize(in screen: CGRect, preferredWidth: CGFloat) -> CGSize {
+        let safeScreenW = (screen.width.isFinite && screen.width > 0) ? screen.width : floatingMinWidth
+        let safeScreenH = (screen.height.isFinite && screen.height > 0) ? screen.height : floatingSide
+        let safePreferred = preferredWidth.isFinite ? preferredWidth : floatingDefaultWidth
+        let minW = min(floatingMinWidth, safeScreenW)
+        let maxW = max(minW, min(floatingMaxWidth, safeScreenW - 16))
+        let w = min(max(safePreferred, minW), maxW).rounded()
+        let extraW = max(0, w - floatingMinWidth)
+        let idealH = (floatingSide + extraW * 0.34).rounded()
+        let maxH = max(min(floatingSide, safeScreenH), safeScreenH - 64)
+        let h = min(idealH, maxH).rounded()
+        return CGSize(width: w, height: h)
+    }
+
+    static func resizedFloatingFrame(
+        startFrame: CGRect,
+        deltaScreen: CGPoint,
+        corner: FloatingResizeCorner,
+        in screen: CGRect
+    ) -> CGRect {
+        guard startFrame.origin.x.isFinite, startFrame.origin.y.isFinite,
+              startFrame.width.isFinite, startFrame.height.isFinite,
+              deltaScreen.x.isFinite, deltaScreen.y.isFinite,
+              screen.origin.x.isFinite, screen.origin.y.isFinite,
+              screen.width.isFinite, screen.height.isFinite else {
+            return startFrame
+        }
+        // Smooth, strictly monotonic linear projection (1:1 horizontal tracking + gentle
+        // downward assist when the corner rests near a screen bezel; zero branch jumps).
+        let rawDx = (corner == .bottomRight) ? deltaScreen.x : -deltaScreen.x
+        // AppKit bottom-left screen coords: dragging downward is negative deltaScreen.y.
+        let rawDy = -deltaScreen.y
+        let effectiveDelta = rawDx + rawDy * 0.45
+        let targetSize = floatingSize(in: screen, preferredWidth: startFrame.width + effectiveDelta)
+        var x: CGFloat
+        switch corner {
+        case .bottomRight:
+            x = startFrame.minX
+            if x + targetSize.width > screen.maxX {
+                x = screen.maxX - targetSize.width
+            }
+        case .bottomLeft:
+            x = startFrame.maxX - targetSize.width
+            if x < screen.minX {
+                x = screen.minX
+            }
+        }
+        var y = startFrame.maxY - targetSize.height
+        y = max(screen.minY, min(y, screen.maxY - targetSize.height))
+        x = max(screen.minX, min(x, screen.maxX - targetSize.width))
+        return CGRect(x: x.rounded(), y: y.rounded(), width: targetSize.width, height: targetSize.height)
+    }
+}
+
+/// Pure, zero-AppKit state tracker for a live floating-keyboard corner resize gesture.
+/// Latches `startFrame` on the first sample so cumulative `totalDeltaScreen` callbacks
+/// never re-integrate onto the already-mutated frame, and guarantees exact rollback on cancel.
+struct OPDFloatingResizeSession: Equatable {
+    private(set) var startFrame: CGRect?
+
+    var isActive: Bool { startFrame != nil }
+
+    mutating func reset() {
+        startFrame = nil
+    }
+
+    mutating func step(
+        currentFrame: CGRect,
+        totalDeltaScreen: CGPoint,
+        corner: OPDKeyboardGeometry.FloatingResizeCorner,
+        in bounds: CGRect,
+        ended: Bool,
+        cancelled: Bool
+    ) -> CGRect {
+        let start = startFrame ?? currentFrame
+        if startFrame == nil {
+            startFrame = start
+        }
+        if cancelled {
+            startFrame = nil
+            return start
+        }
+        let next = OPDKeyboardGeometry.resizedFloatingFrame(
+            startFrame: start,
+            deltaScreen: totalDeltaScreen,
+            corner: corner,
+            in: bounds
+        )
+        if ended {
+            startFrame = nil
+        }
+        return next
+    }
+}
+
+extension OPDKeyboardGeometry {
 
     static func dockedHeight(in screen: CGRect) -> CGFloat {
         // TUIKeyplane class 2 + assistant and safe area. Keep the desktop usable at high HiDPI.
@@ -866,12 +995,16 @@ enum OPDKeyboardLayoutBuilder {
         switch context {
         case .password:
             // Strictly hide ALL predictions & candidates in password fields!
-            return [
+            var items = [
                 OPDTopBarItem(id: "pw_spacer_l", action: .spacer, isFlexible: true, minWidth: 8),
                 OPDTopBarItem(id: "pw_paste", label: OPDL10n.s(en: "Paste", zh: "粘贴"), symbol: "doc.on.clipboard", action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v), minWidth: 64),
                 OPDTopBarItem(id: "pw_clear", label: OPDL10n.s(en: "Clear", zh: "清空"), symbol: "xmark.circle", action: .clearField, minWidth: 64),
                 OPDTopBarItem(id: "pw_spacer_r", action: .spacer, isFlexible: true, minWidth: 8),
             ]
+            if compact {
+                items.append(OPDTopBarItem(id: "tb_dismiss", symbol: "keyboard.chevron.compact.down", action: .dismissKeyboard, minWidth: 36))
+            }
+            return items
 
         case .url:
             // Suppress Chinese/QuickType suggestions in URL bars; surface URL helpers
@@ -882,7 +1015,9 @@ enum OPDKeyboardLayoutBuilder {
                 OPDTopBarItem(id: "url_sp",  action: .spacer, isFlexible: true, minWidth: 8),
                 OPDTopBarItem(id: "url_pg",  label: compact ? OPDL10n.s(en: "Go", zh: "前往") : OPDL10n.s(en: "Paste and Go", zh: "粘贴并前往"), symbol: "arrow.right.circle", action: .pasteAndGo, isEmphasized: true, minWidth: compact ? 58 : 96),
             ]
-            if !compact {
+            if compact {
+                items.append(OPDTopBarItem(id: "tb_dismiss", symbol: "keyboard.chevron.compact.down", action: .dismissKeyboard, minWidth: 36))
+            } else {
                 items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
             }
             return items
@@ -895,7 +1030,9 @@ enum OPDKeyboardLayoutBuilder {
                 OPDTopBarItem(id: "em_sp",  action: .spacer, isFlexible: true, minWidth: 8),
                 OPDTopBarItem(id: "em_paste", label: OPDL10n.s(en: "Paste", zh: "粘贴"), symbol: "doc.on.clipboard", action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v), minWidth: 56),
             ]
-            if !compact {
+            if compact {
+                items.append(OPDTopBarItem(id: "tb_dismiss", symbol: "keyboard.chevron.compact.down", action: .dismissKeyboard, minWidth: 36))
+            } else {
                 items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
             }
             return items
@@ -903,11 +1040,11 @@ enum OPDKeyboardLayoutBuilder {
         case .terminal:
             // Terminal / code editor strip (zero autocorrect)
             var items: [OPDTopBarItem] = [
-                OPDTopBarItem(id: "tm_esc", label: "Esc", action: .combo(mods: 0, usage: OPDHidKey.escape), minWidth: compact ? 38 : 44),
-                OPDTopBarItem(id: "tm_tab", label: "Tab", action: .combo(mods: 0, usage: OPDHidKey.tab),    minWidth: compact ? 38 : 44),
-                OPDTopBarItem(id: "tm_cc",  label: "⌃C",  action: .combo(mods: OPDHidMod.ctrl, usage: OPDHidKey.c), minWidth: compact ? 36 : 44),
-                OPDTopBarItem(id: "tm_cd",  label: "⌃D",  action: .combo(mods: OPDHidMod.ctrl, usage: OPDHidKey.d), minWidth: compact ? 36 : 44),
-                OPDTopBarItem(id: "tm_cr",  label: "⌃R",  action: .combo(mods: OPDHidMod.ctrl, usage: OPDHidKey.r), minWidth: compact ? 36 : 44),
+                OPDTopBarItem(id: "tm_esc", label: "Esc", action: .combo(mods: 0, usage: OPDHidKey.escape), minWidth: compact ? 36 : 44),
+                OPDTopBarItem(id: "tm_tab", label: "Tab", action: .combo(mods: 0, usage: OPDHidKey.tab),    minWidth: compact ? 36 : 44),
+                OPDTopBarItem(id: "tm_cc",  label: "⌃C",  action: .combo(mods: OPDHidMod.ctrl, usage: OPDHidKey.c), minWidth: compact ? 34 : 44),
+                OPDTopBarItem(id: "tm_cd",  label: "⌃D",  action: .combo(mods: OPDHidMod.ctrl, usage: OPDHidKey.d), minWidth: compact ? 34 : 44),
+                OPDTopBarItem(id: "tm_cr",  label: "⌃R",  action: .combo(mods: OPDHidMod.ctrl, usage: OPDHidKey.r), minWidth: compact ? 34 : 44),
             ]
             if !compact {
                 items += [
@@ -916,8 +1053,11 @@ enum OPDKeyboardLayoutBuilder {
                     OPDTopBarItem(id: "tm_tilde", label: "~", action: .literal("~"), minWidth: 44),
                     OPDTopBarItem(id: "tm_sp", action: .spacer, isFlexible: true, minWidth: 4),
                 ]
+            } else {
+                items.append(OPDTopBarItem(id: "tm_sp", action: .spacer, isFlexible: true, minWidth: 4))
+                items.append(OPDTopBarItem(id: "tb_dismiss", symbol: "keyboard.chevron.compact.down", action: .dismissKeyboard, minWidth: 34))
             }
-            items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: compact ? 36 : 44))
+            items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: compact ? 34 : 44))
             return items
 
         case .normal, .messaging, .search:
@@ -960,7 +1100,10 @@ enum OPDKeyboardLayoutBuilder {
             if context == .search && !compact {
                 items.append(OPDTopBarItem(id: "tb_clear", symbol: "xmark.circle", action: .clearField, minWidth: 44))
             }
-            if compact && showQT { return items }
+            if compact && showQT {
+                items.append(OPDTopBarItem(id: "tb_dismiss", symbol: "keyboard.chevron.compact.down", action: .dismissKeyboard, minWidth: 36))
+                return items
+            }
             items.insert(OPDTopBarItem(
                 id: "tb_paste",
                 label: compact ? "" : OPDL10n.s(en: "Paste", zh: "粘贴"),
@@ -968,7 +1111,10 @@ enum OPDKeyboardLayoutBuilder {
                 action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v),
                 minWidth: 44
             ), at: compact ? 1 : 2)
-            items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
+            if compact {
+                items.append(OPDTopBarItem(id: "tb_dismiss", symbol: "keyboard.chevron.compact.down", action: .dismissKeyboard, minWidth: 38))
+            }
+            items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: compact ? 38 : 44))
             return items
         }
     }

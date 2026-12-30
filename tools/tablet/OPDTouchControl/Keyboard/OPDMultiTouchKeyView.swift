@@ -187,6 +187,7 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidShowCallout(text: String, isFlick: Bool, anchorRectInScreen: NSRect)
     func keyboardViewDidHideCallout()
     func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool, cancelled: Bool)
+    func keyboardViewDidResizeFloating(totalDeltaScreen: NSPoint, corner: OPDKeyboardGeometry.FloatingResizeCorner, ended: Bool, cancelled: Bool)
     func keyboardViewDidRequestDPadToggle()
     func keyboardViewDidRequestCycleBarEdge()
     func keyboardViewDidRequestExpandKeyboard()
@@ -195,9 +196,10 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect)
 }
 
-// Shortcut bar additions: default no-ops so existing delegates keep compiling.
+// Shortcut bar & floating resize additions: default no-ops so existing delegates keep compiling.
 @MainActor
 extension OPDKeyboardViewDelegate {
+    func keyboardViewDidResizeFloating(totalDeltaScreen: NSPoint, corner: OPDKeyboardGeometry.FloatingResizeCorner, ended: Bool, cancelled: Bool) {}
     func keyboardViewDidRequestDPadToggle() {}
     func keyboardViewDidRequestCycleBarEdge() {}
     func keyboardViewDidRequestExpandKeyboard() {}
@@ -278,6 +280,24 @@ final class OPDMultiTouchKeyView: NSView {
     private var activeHighlights = Set<String>()
     private var displayedAtlas: CGImage?
     private let grabberLayer = CALayer()
+    private let resizeRightArcLayer: CAShapeLayer = {
+        let l = CAShapeLayer()
+        l.actions = noImplicitActions
+        l.fillColor = nil
+        l.lineWidth = 2.6
+        l.lineCap = .round
+        l.isHidden = true
+        return l
+    }()
+    private let resizeLeftArcLayer: CAShapeLayer = {
+        let l = CAShapeLayer()
+        l.actions = noImplicitActions
+        l.fillColor = nil
+        l.lineWidth = 2.6
+        l.lineCap = .round
+        l.isHidden = true
+        return l
+    }()
     private let barSeparatorLayer: CALayer = {
         let l = CALayer()
         l.actions = noImplicitActions
@@ -331,6 +351,8 @@ final class OPDMultiTouchKeyView: NSView {
         if grabberLayer.superlayer !== root {
             grabberLayer.actions = Self.noImplicitActions
             root.addSublayer(grabberLayer)
+            root.addSublayer(resizeLeftArcLayer)
+            root.addSublayer(resizeRightArcLayer)
             root.addSublayer(barSeparatorLayer)
             root.addSublayer(cursorHudLayer)
             root.addSublayer(quickPathLayer)
@@ -341,7 +363,7 @@ final class OPDMultiTouchKeyView: NSView {
         let scale = window?.backingScaleFactor ?? endpointScale ?? 2.0
         var modSig = 0
         for (bit, st) in modifierTracker.states { modSig ^= (Int(bit) &* 17 &+ st.rawValue) }
-        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isShortcutBar ? 1 : 0)|\(isBarMiniOrb ? 1 : 0)|\(barEdge.rawValue)|\(barSpecialKey.rawValue)|\(barSwapOrbs ? 1 : 0)|\(barSingleKeyIDs.joined(separator: ","))|\(barComboKeyIDs.joined(separator: ","))|\(isDPadExpanded ? 1 : 0)|\(isBarPinned ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
+        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isShortcutBar ? 1 : 0)|\(isBarMiniOrb ? 1 : 0)|\(barEdge.rawValue)|\(barSpecialKey.rawValue)|\(barSwapOrbs ? 1 : 0)|\(barSingleKeyIDs.joined(separator: ","))|\(barComboKeyIDs.joined(separator: ","))|\(isDPadExpanded ? 1 : 0)|\(isBarPinned ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(Int(OPDKeyboardGeometry.activeCenterGap.rounded()))|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
     }
 
     private func ensureStaticKeyplaneCache(shiftEngaged: Bool, cmdEngaged: Bool) -> CGImage? {
@@ -421,7 +443,16 @@ final class OPDMultiTouchKeyView: NSView {
             }
         }
     }
-    var isCompactFloating: Bool = false { didSet { if oldValue != isCompactFloating { rebuildLayout() } } }
+    var isCompactFloating: Bool = false {
+        didSet {
+            if oldValue != isCompactFloating {
+                if !isCompactFloating {
+                    cancelActiveFloatingGestures()
+                }
+                rebuildLayout()
+            }
+        }
+    }
     var isSplitLayout: Bool = false { didSet { if oldValue != isSplitLayout { rebuildLayout() } } }
     /// Shortcut bar keyplane: one row of keycaps, plus the D-pad rows above it when expanded.
     var isShortcutBar: Bool = false { didSet { if oldValue != isShortcutBar { rebuildLayout() } } }
@@ -531,6 +562,26 @@ final class OPDMultiTouchKeyView: NSView {
     var onCapsLockRelease: (() -> Void)?
     var composeInline: ((OPDEngineAction) -> Bool)?
     var onJapaneseMode: ((Bool) -> Void)?
+    /// Set to `true` when dual split wing panels mirror this view while the host panel is ordered out.
+    var isMirroredExternally: Bool = false
+    /// Invoked whenever static/highlight/overlay layers sync (`dirtyCellIDs == nil` means full mirror sync).
+    var onVisualLayersSynced: ((_ dirtyCellIDs: Set<String>?) -> Void)?
+    private var mirrorSyncScheduled: Bool = false
+
+    override var needsDisplay: Bool {
+        didSet {
+            if needsDisplay && isMirroredExternally && !mirrorSyncScheduled {
+                mirrorSyncScheduled = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.mirrorSyncScheduled = false
+                    if self.isMirroredExternally {
+                        self.syncAllLayersNow()
+                    }
+                }
+            }
+        }
+    }
     var systemKeymap: OPDSystemKeymap? {
         didSet {
             guard oldValue != systemKeymap else { return }
@@ -608,26 +659,58 @@ final class OPDMultiTouchKeyView: NSView {
     var quickPathTrailGeometryFlipped: Bool { quickPathLayer.isGeometryFlipped }
     var quickPathTrailBoundingBox: CGRect { quickPathLayer.path?.boundingBoxOfPath ?? .zero }
     var isCursorHudVisible: Bool { !cursorHudLayer.isHidden && cursorHudLayer.contents != nil }
+    var isResizingFloatingActive: Bool { isResizingFloating }
     var activeChordSlideTargetID: String? { contacts.values.compactMap { $0.chordSlideTargetID }.first }
     var lastCursorStepsEmitted: Int { cursorStepsEmitted }
 
-    func injectSyntheticTouchDown(id: Int, point: NSPoint, source: String = "synth") {
-        handleContactDown(id: TouchContactID(syntheticID: id), at: point, source: source)
+    func injectSyntheticTouchDown(id: Int, point: NSPoint, source: String = "synth", wingTag: Int = 0) {
+        let tid = TouchContactID(syntheticID: id)
+        if let corner = resizeCornerAt(point), contacts.isEmpty && !isDraggingGrabber && !isResizingFloating {
+            beginResize(tid, corner: corner, screenPt: screenPoint(forLocal: point), wingTag: wingTag)
+            return
+        }
+        handleContactDown(id: tid, at: point, source: source, wingTag: wingTag)
     }
 
     func injectSyntheticTouchMove(id: Int, point: NSPoint) {
-        handleContactMove(id: TouchContactID(syntheticID: id), to: point)
+        let tid = TouchContactID(syntheticID: id)
+        if resizeTouch == tid {
+            moveResize(tid, screenPt: screenPoint(forLocal: point))
+            return
+        }
+        handleContactMove(id: tid, to: point)
     }
 
     func injectSyntheticTouchUp(id: Int, cancelled: Bool = false, point: NSPoint? = nil) {
         let tid = TouchContactID(syntheticID: id)
+        if resizeTouch == tid {
+            let screenPt = point.map { screenPoint(forLocal: $0) } ?? resizeDownScreenPt
+            endResize(tid, screenPt: screenPt, cancelled: cancelled)
+            return
+        }
         routeContactEnd(id: tid, at: point ?? contacts[tid]?.currentPoint, cancelled: cancelled)
+    }
+
+    func cancelActiveFloatingGestures() {
+        if let rt = resizeTouch {
+            endResize(rt, screenPt: resizeDownScreenPt, cancelled: true)
+        }
+        if let gt = grabberTouch {
+            endGrabber(gt, cancelled: true)
+        }
+    }
+
+    func sweepStaleSyntheticTouches(liveIDs: Set<Int>, wingTag: Int = 0) {
+        let liveSet = Set(liveIDs.map { TouchContactID(syntheticID: $0) })
+        sweepStaleDirectState(liveTouching: liveSet, wingTag: wingTag, now: CACurrentMediaTime())
     }
 
     private(set) var cells: [OPDKeyCell] = []
     private var cellByID: [String: OPDKeyCell] = [:]
     private var engineKeyRects: [OPDEngineKeyRect] = []
     private(set) var grabberRect: NSRect = .zero
+    private(set) var resizeLeftCornerRect: NSRect = .zero
+    private(set) var resizeRightCornerRect: NSRect = .zero
 
     private struct ActiveContact {
         let numericID: Int
@@ -657,6 +740,7 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private var contacts: [TouchContactID: ActiveContact] = [:]
+    private var contactWingTags: [TouchContactID: Int] = [:]
     private var nextNumericTouchID: Int = 1
     private let mouseContactToken = NSObject()
     private var lastDirectTouchTime: CFTimeInterval = 0
@@ -664,6 +748,11 @@ final class OPDMultiTouchKeyView: NSView {
     private var lastCharCommitTime: CFTimeInterval = 0
     private var isDraggingGrabber: Bool = false
     private var grabberLastScreenPt: NSPoint = .zero
+    private var isResizingFloating: Bool = false
+    private var resizeTouch: TouchContactID?
+    private var resizeCorner: OPDKeyboardGeometry.FloatingResizeCorner = .bottomRight
+    private var resizeDownScreenPt: CGPoint = .zero
+    private var didDragResize: Bool = false
 
     // 2D Cursor Trackpad state
     private(set) var cursorTrackpadActive: Bool = false
@@ -761,7 +850,7 @@ final class OPDMultiTouchKeyView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
 
     @objc private func handlePinchGesture(_ gr: NSMagnificationGestureRecognizer) {
-        guard contacts.isEmpty, pinchPair == nil, !isDraggingGrabber, !cursorTrackpadActive,
+        guard contacts.isEmpty, pinchPair == nil, !isSplitLayout, !isDraggingGrabber, !isResizingFloating, !cursorTrackpadActive,
               inputContextKind != .password else { return }
         let cancelled = gr.state == .cancelled || gr.state == .failed
         delegate?.keyboardViewDidPinch(scale: 1 + gr.magnification, center: screenPoint(forLocal: gr.location(in: self)),
@@ -770,9 +859,10 @@ final class OPDMultiTouchKeyView: NSView {
 
     // Hold the second key until the pair either spreads/contracts or resolves as a rollover.
     // A pinch must never send a key that would have to be erased in the host.
-    private func beginPinchIfPossible(_ id: TouchContactID, at point: CGPoint, cell: OPDKeyCell) -> Bool {
-        guard inputContextKind != .password, !quickPathActive, !isDraggingGrabber,
+    private func beginPinchIfPossible(_ id: TouchContactID, at point: CGPoint, cell: OPDKeyCell, wingTag: Int = 0) -> Bool {
+        guard !isSplitLayout, inputContextKind != .password, !quickPathActive, !isDraggingGrabber, !isResizingFloating,
               contacts.count == 1, let (first, contact) = contacts.first, first != id,
+              (contactWingTags[first] ?? 0) == wingTag,
               !contact.isShowingVariants, !contact.isPreviewingFlick,
               stateMachine.activeTouches[contact.numericID]?.committed == false,
               case .character = contact.spec.role, case .character = cell.spec.role else { return false }
@@ -791,8 +881,10 @@ final class OPDMultiTouchKeyView: NSView {
         let travel = (pair.scale - 1) * pair.distance * (isCompactFloating ? 1 : -1)
         if !pair.tracking && travel >= 12 {
             pair.tracking = true
+            let savedFirstTag = contactWingTags[pair.first]
             pinchPair = nil
             handleContactUp(id: pair.first, cancelled: true)
+            if let savedFirstTag { contactWingTags[pair.first] = savedFirstTag }
             hideCalloutImmediately()
         }
         pinchPair = pair
@@ -817,11 +909,13 @@ final class OPDMultiTouchKeyView: NSView {
             suppressedContacts.insert(id == pair.first ? pair.second : pair.first)
             return true
         }
-        handleContactDown(id: pair.second, at: pair.secondDown, source: "rollover", allowPinch: false)
+        let secondTag = contactWingTags[pair.second] ?? 0
+        handleContactDown(id: pair.second, at: pair.secondDown, source: "rollover", allowPinch: false, wingTag: secondTag)
         return false
     }
 
-    private func beginGrabber(_ id: TouchContactID, point: CGPoint) {
+    private func beginGrabber(_ id: TouchContactID, point: CGPoint, wingTag: Int = 0) {
+        contactWingTags[id] = wingTag
         grabberTouch = id
         grabberDownPoint = point
         grabberLastScreenPt = point
@@ -849,6 +943,7 @@ final class OPDMultiTouchKeyView: NSView {
 
     private func endGrabber(_ id: TouchContactID, cancelled: Bool) {
         guard grabberTouch == id else { return }
+        contactWingTags.removeValue(forKey: id)
         grabberMenuWork?.cancel()
         grabberTouch = nil
         isDraggingGrabber = false
@@ -857,6 +952,50 @@ final class OPDMultiTouchKeyView: NSView {
         } else if !cancelled && !didOpenGrabberMenu {
             // Single tap on the floating mini keyboard's bottom grabber bar opens the layout switcher menu.
             delegate?.keyboardViewDidRequestModeMenu(anchorRectInScreen: screenRect(forLocal: grabberRect))
+        }
+    }
+
+    private func resizeCornerAt(_ pt: NSPoint) -> OPDKeyboardGeometry.FloatingResizeCorner? {
+        guard isCompactFloating else { return nil }
+        if !resizeRightCornerRect.isEmpty && resizeRightCornerRect.contains(pt) {
+            return .bottomRight
+        }
+        if !resizeLeftCornerRect.isEmpty && resizeLeftCornerRect.contains(pt) {
+            return .bottomLeft
+        }
+        return nil
+    }
+
+    private func beginResize(_ id: TouchContactID, corner: OPDKeyboardGeometry.FloatingResizeCorner, screenPt: CGPoint, wingTag: Int = 0) {
+        contactWingTags[id] = wingTag
+        resizeTouch = id
+        resizeCorner = corner
+        resizeDownScreenPt = screenPt
+        didDragResize = false
+        isResizingFloating = true
+        syncResizeHandleLayers()
+    }
+
+    private func moveResize(_ id: TouchContactID, screenPt: CGPoint) {
+        guard resizeTouch == id else { return }
+        let delta = CGPoint(x: screenPt.x - resizeDownScreenPt.x, y: screenPt.y - resizeDownScreenPt.y)
+        guard didDragResize || hypot(delta.x, delta.y) >= 6.0 else { return }
+        didDragResize = true
+        delegate?.keyboardViewDidResizeFloating(totalDeltaScreen: delta, corner: resizeCorner, ended: false, cancelled: false)
+    }
+
+    private func endResize(_ id: TouchContactID, screenPt: CGPoint, cancelled: Bool) {
+        guard resizeTouch == id else { return }
+        contactWingTags.removeValue(forKey: id)
+        let delta = CGPoint(x: screenPt.x - resizeDownScreenPt.x, y: screenPt.y - resizeDownScreenPt.y)
+        let corner = resizeCorner
+        let dragged = didDragResize
+        resizeTouch = nil
+        didDragResize = false
+        isResizingFloating = false
+        syncResizeHandleLayers()
+        if dragged {
+            delegate?.keyboardViewDidResizeFloating(totalDeltaScreen: delta, corner: corner, ended: true, cancelled: cancelled)
         }
     }
 
@@ -921,7 +1060,7 @@ final class OPDMultiTouchKeyView: NSView {
 
     var hasActiveDirectContacts: Bool {
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
-        return contacts.keys.contains { $0 != mouseID } || isDraggingGrabber || pinchPair != nil || !suppressedContacts.isEmpty
+        return contacts.keys.contains { $0 != mouseID } || isDraggingGrabber || isResizingFloating || pinchPair != nil || !suppressedContacts.isEmpty
     }
 
     func resetAllInputState(sendClear: Bool) {
@@ -930,6 +1069,7 @@ final class OPDMultiTouchKeyView: NSView {
             c.repeatTimer?.invalidate()
         }
         contacts.removeAll()
+        contactWingTags.removeAll()
         isSpecialKeyActive = false
         didDragMiniOrb = false
         lastKana = nil
@@ -958,6 +1098,9 @@ final class OPDMultiTouchKeyView: NSView {
         grabberMenuWork?.cancel()
         grabberMenuWork = nil
         grabberTouch = nil
+        isResizingFloating = false
+        resizeTouch = nil
+        didDragResize = false
         pinchPair = nil
         suppressedContacts.removeAll()
         recentlyEndedDirectIDs.removeAll(keepingCapacity: true)
@@ -1053,15 +1196,20 @@ final class OPDMultiTouchKeyView: NSView {
 
         if isCompactFloating {
             let footer = NSRect(x: 0, y: b.height - grabberH, width: b.width, height: grabberH)
-            grabberRect = footer.insetBy(dx: 72 * scale, dy: 0)
-            let buttonSize = min(54 * scale, grabberH)
-            let centerY = footer.midY + min(5, grabberH * 0.07)
+            let cornerSide: CGFloat = 32
+            resizeLeftCornerRect = NSRect(x: 0, y: b.height - cornerSide, width: cornerSide, height: cornerSide)
+            resizeRightCornerRect = NSRect(x: b.width - cornerSide, y: b.height - cornerSide, width: cornerSide, height: cornerSide)
+            let sideBtnX = max(56 * scale, 54)
+            let grabInset = min(b.width * 0.32, sideBtnX + 28)
+            grabberRect = footer.insetBy(dx: grabInset, dy: 0)
+            let buttonSize = min(46 * scale, max(28, grabberH - 10))
+            let centerY = footer.midY + min(4, grabberH * 0.06)
             grabberRect.origin.y += centerY - grabberRect.midY
             let globe = OPDKeySpec(id: "globe", role: .globe, sfSymbol: "globe")
             let action = inputContextKind == .password
                 ? OPDKeySpec(id: "dismiss", role: .dismiss, sfSymbol: "keyboard.chevron.compact.down")
                 : OPDKeySpec(id: "dictation", role: .dictation, sfSymbol: "mic")
-            for (spec, x) in [(globe, 45 * scale), (action, b.width - 45 * scale)] {
+            for (spec, x) in [(globe, sideBtnX), (action, b.width - sideBtnX)] {
                 let frame = NSRect(x: x - buttonSize / 2, y: centerY - buttonSize / 2, width: buttonSize, height: buttonSize)
                 let cell = OPDKeyCell(spec: spec, frame: frame)
                 cells.append(cell)
@@ -1069,6 +1217,8 @@ final class OPDMultiTouchKeyView: NSView {
             }
         } else {
             grabberRect = .zero
+            resizeLeftCornerRect = .zero
+            resizeRightCornerRect = .zero
         }
 
         engineKeyRects = cells.compactMap { cell -> OPDEngineKeyRect? in
@@ -1342,24 +1492,60 @@ final class OPDMultiTouchKeyView: NSView {
         handleContactUp(id: id, cancelled: cancelled)
     }
 
-    func handleDirectTouchEvent(_ event: NSEvent, phase: NSTouch.Phase) {
+    private func sweepStaleDirectState(liveTouching: Set<TouchContactID>, wingTag: Int, now: CFTimeInterval) {
+        let mouseID = TouchContactID(mouseToken: mouseContactToken)
+        if let rt = resizeTouch, rt != mouseID, (contactWingTags[rt] ?? 0) == wingTag, !liveTouching.contains(rt) {
+            endResize(rt, screenPt: resizeDownScreenPt, cancelled: true)
+        }
+        if let gt = grabberTouch, gt != mouseID, (contactWingTags[gt] ?? 0) == wingTag, !liveTouching.contains(gt) {
+            endGrabber(gt, cancelled: true)
+        }
+        // Sweep stale pinchPair BEFORE suppressedContacts so a dead partner inserted by
+        // endPinch(..., cancelled: true) is immediately reclaimed if absent from liveTouching.
+        if let pair = pinchPair,
+           (contactWingTags[pair.first] ?? 0) == wingTag,
+           (!liveTouching.contains(pair.first) || !liveTouching.contains(pair.second)) {
+            _ = endPinch(pair.first, cancelled: true)
+        }
+        let staleSuppressed = suppressedContacts.filter {
+            (wingTag == 0 || (contactWingTags[$0] ?? 0) == wingTag) && !liveTouching.contains($0)
+        }
+        for sid in staleSuppressed {
+            suppressedContacts.remove(sid)
+            contactWingTags.removeValue(forKey: sid)
+        }
+        // Only sweep stale contacts that originated from this same wing/window so left-wing
+        // and right-wing touches in dual-NSPanel split mode NEVER cancel each other!
+        let staleIDs = contacts.keys.filter {
+            $0 != mouseID && (contactWingTags[$0] ?? 0) == wingTag && !liveTouching.contains($0)
+        }
+        for sid in staleIDs {
+            recentlyEndedDirectIDs[sid] = now
+            routeContactEnd(id: sid, at: nil)
+        }
+    }
+
+    func handleDirectTouchEvent(
+        _ event: NSEvent,
+        phase: NSTouch.Phase,
+        in sourceView: NSView? = nil,
+        xOffset: CGFloat = 0,
+        wingTag: Int = 0
+    ) {
         let now = CACurrentMediaTime()
         lastDirectTouchTime = now
         lastDirectGRTime = now
 
-        let mouseID = TouchContactID(mouseToken: mouseContactToken)
+        let targetView = sourceView ?? self
+        func translatedPoint(_ t: NSTouch) -> NSPoint {
+            var p = t.location(in: targetView)
+            p.x += xOffset
+            return p
+        }
+
         if phase == .began {
-            let liveTouching = Set(event.touches(matching: .touching, in: self).map { TouchContactID(touch: $0) })
-            suppressedContacts.formIntersection(liveTouching)
-            if let pair = pinchPair, !liveTouching.contains(pair.first) || !liveTouching.contains(pair.second) {
-                _ = endPinch(pair.first, cancelled: true)
-                suppressedContacts.formIntersection(liveTouching)
-            }
-            let staleIDs = contacts.keys.filter { $0 != mouseID && !liveTouching.contains($0) }
-            for sid in staleIDs {
-                recentlyEndedDirectIDs[sid] = now
-                routeContactEnd(id: sid, at: nil)
-            }
+            let liveTouching = Set(event.touches(matching: .touching, in: targetView).map { TouchContactID(touch: $0) })
+            sweepStaleDirectState(liveTouching: liveTouching, wingTag: wingTag, now: now)
         }
 
         if !recentlyEndedDirectIDs.isEmpty {
@@ -1368,14 +1554,14 @@ final class OPDMultiTouchKeyView: NSView {
 
         // Catch any live touching finger whose .began AppKit omitted while dispatching another
         // finger's event (e.g. rapid 25 ms 2-thumb rollover from space -> next letter).
-        if !isDraggingGrabber && pinchPair == nil {
-            for lt in event.touches(matching: .touching, in: self) {
+        if !isDraggingGrabber && !isResizingFloating && pinchPair == nil {
+            for lt in event.touches(matching: .touching, in: targetView) {
                 guard lt.phase != .began && lt.phase != .ended && lt.phase != .cancelled else { continue }
                 let ltid = TouchContactID(touch: lt)
                 if contacts[ltid] == nil && cursorSelectFingerID != ltid && recentlyEndedDirectIDs[ltid] == nil {
-                    let lpt = lt.location(in: self)
-                    if !(isCompactFloating && grabberRect.contains(lpt)) {
-                        handleContactDown(id: ltid, at: lpt, source: "directGR-live-began")
+                    let lpt = translatedPoint(lt)
+                    if !(isCompactFloating && (grabberRect.contains(lpt) || resizeCornerAt(lpt) != nil)) {
+                        handleContactDown(id: ltid, at: lpt, source: "directGR-live-began", wingTag: wingTag)
                     }
                 }
             }
@@ -1383,44 +1569,56 @@ final class OPDMultiTouchKeyView: NSView {
 
         // Resolve both fingers from one event before reporting scale or velocity.
         // The panel may change its window coordinates in response to the callback.
-        if phase == .moved, var pair = pinchPair {
-            for touch in event.touches(matching: .touching, in: self) {
+        if phase == .moved, var pair = pinchPair, (contactWingTags[pair.first] ?? 0) == wingTag {
+            for touch in event.touches(matching: .touching, in: targetView) {
                 let id = TouchContactID(touch: touch)
-                if id == pair.first { pair.firstPoint = touch.location(in: self) }
-                if id == pair.second { pair.secondPoint = touch.location(in: self) }
+                if id == pair.first { pair.firstPoint = translatedPoint(touch) }
+                if id == pair.second { pair.secondPoint = translatedPoint(touch) }
             }
             pinchPair = pair
             _ = updatePinch(pair.first, at: pair.firstPoint)
             return
         }
-        for t in event.touches(matching: phase, in: self) {
-            let pt = t.location(in: self)
+        for t in event.touches(matching: phase, in: targetView) {
+            let pt = translatedPoint(t)
             let tid = TouchContactID(touch: t)
             switch phase {
             case .began:
                 recentlyEndedDirectIDs.removeValue(forKey: tid)
-                if isCompactFloating && grabberRect.contains(pt) && contacts.isEmpty && !isDraggingGrabber {
-                    beginGrabber(tid, point: screenPoint(forLocal: pt))
+                if let corner = resizeCornerAt(pt), contacts.isEmpty && !isDraggingGrabber && !isResizingFloating {
+                    beginResize(tid, corner: corner, screenPt: screenPoint(forLocal: pt), wingTag: wingTag)
                     continue
                 }
-                handleContactDown(id: tid, at: pt, source: "directGR")
+                if isCompactFloating && grabberRect.contains(pt) && contacts.isEmpty && !isDraggingGrabber && !isResizingFloating {
+                    beginGrabber(tid, point: screenPoint(forLocal: pt), wingTag: wingTag)
+                    continue
+                }
+                handleContactDown(id: tid, at: pt, source: wingTag == 0 ? "directGR" : "directGR-wing\(wingTag)", wingTag: wingTag)
             case .moved:
+                if resizeTouch == tid {
+                    moveResize(tid, screenPt: screenPoint(forLocal: pt))
+                    continue
+                }
                 if grabberTouch == tid {
                     moveGrabber(tid, point: screenPoint(forLocal: pt))
                     continue
                 }
                 if contacts[tid] == nil && cursorSelectFingerID != tid && recentlyEndedDirectIDs[tid] == nil {
-                    handleContactDown(id: tid, at: pt, source: "directGR-move-began")
+                    handleContactDown(id: tid, at: pt, source: "directGR-move-began", wingTag: wingTag)
                 }
                 handleContactMove(id: tid, to: pt)
             case .ended, .cancelled:
+                if resizeTouch == tid {
+                    endResize(tid, screenPt: screenPoint(forLocal: pt), cancelled: phase == .cancelled)
+                    continue
+                }
                 if grabberTouch == tid {
                     endGrabber(tid, cancelled: phase == .cancelled)
                     continue
                 }
                 // Recover a very fast tap whose .began + .ended were coalesced into one NSEvent
                 if phase == .ended && contacts[tid] == nil && cursorSelectFingerID != tid && recentlyEndedDirectIDs[tid] == nil {
-                    handleContactDown(id: tid, at: pt, source: "directGR-end-began")
+                    handleContactDown(id: tid, at: pt, source: "directGR-end-began", wingTag: wingTag)
                 }
                 recentlyEndedDirectIDs[tid] = now
                 routeContactEnd(id: tid, at: pt, cancelled: phase == .cancelled)
@@ -1430,11 +1628,35 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
-    override func mouseDown(with event: NSEvent) {
+    func handleExternalMouseDown(at pt: NSPoint) {
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
         if !contacts.isEmpty && contacts[mouseID] == nil { return }
         if (CACurrentMediaTime() - lastDirectTouchTime) < 0.08 { return }
+        handleContactDown(id: mouseID, at: pt, source: "mouse-wing")
+    }
+
+    func handleExternalMouseDragged(at pt: NSPoint) {
+        let mouseID = TouchContactID(mouseToken: mouseContactToken)
+        if contacts[mouseID] == nil { return }
+        handleContactMove(id: mouseID, to: pt)
+    }
+
+    func handleExternalMouseUp(at pt: NSPoint) {
+        let mouseID = TouchContactID(mouseToken: mouseContactToken)
+        if contacts[mouseID] == nil { return }
+        routeContactEnd(id: mouseID, at: pt)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let mouseID = TouchContactID(mouseToken: mouseContactToken)
+        if isDraggingGrabber || isResizingFloating { return }
+        if !contacts.isEmpty && contacts[mouseID] == nil { return }
+        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.08 { return }
         let pt = convert(event.locationInWindow, from: nil)
+        if let corner = resizeCornerAt(pt) {
+            beginResize(mouseID, corner: corner, screenPt: NSEvent.mouseLocation)
+            return
+        }
         if isCompactFloating && grabberRect.contains(pt) {
             beginGrabber(mouseID, point: NSEvent.mouseLocation)
             return
@@ -1443,6 +1665,10 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if isResizingFloating {
+            moveResize(TouchContactID(mouseToken: mouseContactToken), screenPt: NSEvent.mouseLocation)
+            return
+        }
         if isDraggingGrabber {
             moveGrabber(TouchContactID(mouseToken: mouseContactToken), point: NSEvent.mouseLocation)
             return
@@ -1453,6 +1679,10 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if isResizingFloating {
+            endResize(TouchContactID(mouseToken: mouseContactToken), screenPt: NSEvent.mouseLocation, cancelled: false)
+            return
+        }
         if isDraggingGrabber {
             endGrabber(TouchContactID(mouseToken: mouseContactToken), cancelled: false)
             return
@@ -1464,18 +1694,20 @@ final class OPDMultiTouchKeyView: NSView {
 
     // MARK: - Core Contact Lifecycle (Unified Rollover + Zero-Hack Flicks/Variants)
 
-    private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String, allowPinch: Bool = true) {
-        if suppressedContacts.contains(id) || isDraggingGrabber { return }
+    private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String, allowPinch: Bool = true, wingTag: Int = 0) {
+        if suppressedContacts.contains(id) || isDraggingGrabber || isResizingFloating { return }
         if let pair = pinchPair {
             if pair.first == id || pair.second == id { return }
             if pair.tracking {
+                contactWingTags[id] = wingTag
                 suppressedContacts.insert(id)
                 return
             }
             pinchPair = nil
-            handleContactDown(id: pair.second, at: pair.secondDown, source: "rollover", allowPinch: false)
+            handleContactDown(id: pair.second, at: pair.secondDown, source: "rollover", allowPinch: false, wingTag: contactWingTags[pair.second] ?? 0)
         }
         if cursorTrackpadActive {
+            contactWingTags[id] = wingTag
             cursorSelectingText = true
             cursorSelectFingerID = id
             soundEngine.play(.modifier)
@@ -1486,10 +1718,11 @@ final class OPDMultiTouchKeyView: NSView {
         if contacts[id] != nil { routeContactEnd(id: id, at: nil) }
         guard let cell = cellAt(pt) else { return }
         if case .spacer = cell.spec.role { return }
+        contactWingTags[id] = wingTag
         if cell.spec.role != .kanaModifier { lastKana = nil }
         let now = CACurrentMediaTime()
 
-        if allowPinch && beginPinchIfPossible(id, at: pt, cell: cell) { return }
+        if allowPinch && beginPinchIfPossible(id, at: pt, cell: cell, wingTag: wingTag) { return }
 
         // 0 ms tactile key-click sound
         switch cell.spec.role {
@@ -1982,7 +2215,9 @@ final class OPDMultiTouchKeyView: NSView {
             }
         } else if case .character = c.spec.role {
             if abs(rawDy) > (isPortrait ? 110 : 80) && !c.didFlick {
+                let savedTag = contactWingTags[id]
                 handleContactUp(id: id, cancelled: true)
+                if let savedTag { contactWingTags[id] = savedTag }
                 suppressedContacts.insert(id)
                 return
             }
@@ -2035,7 +2270,14 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func handleContactUp(id: TouchContactID, cancelled: Bool) {
-        if suppressedContacts.remove(id) != nil || endPinch(id, cancelled: cancelled) { return }
+        defer {
+            let stillTracked = (pinchPair?.first == id || pinchPair?.second == id || suppressedContacts.contains(id))
+            if !stillTracked {
+                contactWingTags.removeValue(forKey: id)
+            }
+        }
+        if suppressedContacts.remove(id) != nil { return }
+        if endPinch(id, cancelled: cancelled) { return }
         if cursorSelectFingerID == id {
             cursorSelectFingerID = nil
             cursorSelectingText = false
@@ -2725,6 +2967,88 @@ final class OPDMultiTouchKeyView: NSView {
             grabberLayer.contentsRect = atlasRect(grabberRect)
             grabberLayer.contents = baseImg
         }
+        syncResizeHandleLayers()
+        onVisualLayersSynced?(nil)
+    }
+
+    private func syncResizeHandleLayers() {
+        let show = isCompactFloating && bounds.width > 80 && bounds.height > 80
+        resizeLeftArcLayer.isHidden = !show
+        resizeRightArcLayer.isHidden = !show
+        guard show else { return }
+
+        let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: true)
+        let idleStroke = nsColor(pal.grabberFill).withAlphaComponent(isDarkAppearance ? 0.55 : 0.48).cgColor
+        let activeStroke = nsColor(pal.accentKeyBg).cgColor
+        let r: CGFloat = 20.0
+        let cornerOffset: CGFloat = 27.0
+
+        // Bottom-right curved corner handle (flipped Y: +y is downward, 0 = right, π/2 = down)
+        let brPath = CGMutablePath()
+        brPath.addArc(
+            center: CGPoint(x: bounds.width - cornerOffset, y: bounds.height - cornerOffset),
+            radius: r,
+            startAngle: CGFloat.pi * 0.14,
+            endAngle: CGFloat.pi * 0.36,
+            clockwise: false
+        )
+        resizeRightArcLayer.frame = bounds
+        resizeRightArcLayer.path = brPath
+        resizeRightArcLayer.strokeColor = (isResizingFloating && resizeCorner == .bottomRight) ? activeStroke : idleStroke
+        resizeRightArcLayer.lineWidth = (isResizingFloating && resizeCorner == .bottomRight) ? 3.2 : 2.6
+
+        // Bottom-left curved corner handle (symmetric; enables resizing when snapped to right edge)
+        let blPath = CGMutablePath()
+        blPath.addArc(
+            center: CGPoint(x: cornerOffset, y: bounds.height - cornerOffset),
+            radius: r,
+            startAngle: CGFloat.pi * 0.64,
+            endAngle: CGFloat.pi * 0.86,
+            clockwise: false
+        )
+        resizeLeftArcLayer.frame = bounds
+        resizeLeftArcLayer.path = blPath
+        resizeLeftArcLayer.strokeColor = (isResizingFloating && resizeCorner == .bottomLeft) ? activeStroke : idleStroke
+        resizeLeftArcLayer.lineWidth = (isResizingFloating && resizeCorner == .bottomLeft) ? 3.2 : 2.6
+    }
+
+    // MARK: - Read-Only Mirror Snapshots for Dual-Panel Split Mode
+
+    struct MirrorFaceSnapshot {
+        let frame: NSRect
+        let contents: Any?
+        let contentsRect: CGRect
+        let contentsScale: CGFloat
+        let backgroundColor: CGColor?
+        let cornerRadius: CGFloat
+    }
+
+    func mirrorFaceSnapshot(for cellID: String) -> MirrorFaceSnapshot? {
+        guard let face = highlightLayers[cellID] else { return nil }
+        return MirrorFaceSnapshot(
+            frame: face.frame,
+            contents: face.contents,
+            contentsRect: face.contentsRect,
+            contentsScale: face.contentsScale,
+            backgroundColor: face.backgroundColor,
+            cornerRadius: face.cornerRadius
+        )
+    }
+
+    func mirrorCellIDs(inXRange range: ClosedRange<CGFloat>) -> [String] {
+        cells.compactMap { cell in
+            guard cell.spec.role != .spacer else { return nil }
+            let midX = cell.frame.midX
+            return range.contains(midX) ? cell.spec.id : nil
+        }
+    }
+
+    var mirrorCursorHudSnapshot: (isHidden: Bool, frame: CGRect, contents: Any?, contentsScale: CGFloat) {
+        (cursorHudLayer.isHidden, cursorHudLayer.frame, cursorHudLayer.contents, cursorHudLayer.contentsScale)
+    }
+
+    var mirrorQuickPathSnapshot: (isHidden: Bool, path: CGPath?) {
+        (quickPathLayer.isHidden, quickPathLayer.path)
     }
 
     private func atlasRect(_ rect: CGRect) -> CGRect {
@@ -2879,6 +3203,7 @@ final class OPDMultiTouchKeyView: NSView {
         }
         let unionIDs = pressedIDs.union(flickedIDs).union(chordTargets)
         guard !unionIDs.isEmpty || !activeHighlights.isEmpty else { return }
+        let dirtyForMirror = activeHighlights.union(unionIDs)
         let palette = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isCompactFloating)
         for id in activeHighlights.subtracting(unionIDs) {
             if let face = highlightLayers[id], let cell = cellByID[id] {
@@ -2916,11 +3241,15 @@ final class OPDMultiTouchKeyView: NSView {
             }
         }
         highlightLayerUpdateCount &+= 1
+        onVisualLayersSynced?(dirtyForMirror)
     }
 
     private func syncOverlayLayers() {
         ensureSublayersAttached()
         let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
+        let hudWasHidden = cursorHudLayer.isHidden
+        let hudPrevFrame = cursorHudLayer.frame
+        let hudPrevContents = cursorHudLayer.contents as AnyObject?
 
         if cursorTrackpadActive, bounds.width > 40, bounds.height > 40, !(isShortcutBar && barEdge.isVertical) {
             let wings = OPDKeyboardGeometry.wings(in: bounds)
@@ -2939,6 +3268,11 @@ final class OPDMultiTouchKeyView: NSView {
         } else if !cursorHudLayer.isHidden {
             cursorHudLayer.isHidden = true
         }
+        if hudWasHidden != cursorHudLayer.isHidden
+            || hudPrevFrame != cursorHudLayer.frame
+            || hudPrevContents !== (cursorHudLayer.contents as AnyObject?) {
+            onVisualLayersSynced?(nil)
+        }
 
         if quickPathActive && quickPathPoints.count >= 2 {
             let cgPath = CGMutablePath()
@@ -2950,9 +3284,11 @@ final class OPDMultiTouchKeyView: NSView {
             quickPathLayer.path = cgPath
             quickPathLayer.isHidden = false
             quickPathLayerUpdateCount &+= 1
+            onVisualLayersSynced?(nil)
         } else if !quickPathLayer.isHidden {
             quickPathLayer.isHidden = true
             quickPathLayer.path = nil
+            onVisualLayersSynced?(nil)
         }
     }
 
@@ -3276,5 +3612,210 @@ final class OPDMultiTouchKeyView: NSView {
         if symbolCache.count > 256 { symbolCache.removeAll(keepingCapacity: true) }
         symbolCache[key] = tinted
         return tinted
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Dual-NSPanel Split Wing Key Mirror View
+// Hosts GPU-shared CALayer slices of a single wing of OPDMultiTouchKeyView inside
+// an independent wing NSPanel, leaving ZERO WindowServer window in the center gap
+// while routing all direct-touch & mouse events back to the single canonical
+// OPDMultiTouchKeyView so two-handed chords & rollover work seamlessly!
+// -----------------------------------------------------------------------------
+@MainActor
+private final class OPDSplitWingDirectTouchGR: NSGestureRecognizer {
+    weak var mirrorView: OPDSplitWingKeyMirrorView?
+
+    init(mirrorView: OPDSplitWingKeyMirrorView) {
+        self.mirrorView = mirrorView
+        super.init(target: nil, action: nil)
+        allowedTouchTypes = [.direct]
+        delaysPrimaryMouseButtonEvents = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
+
+    override func touchesBegan(with event: NSEvent) {
+        mirrorView?.forwardDirectTouch(event, phase: .began)
+        if state == .possible { state = .began }
+        else if state == .began || state == .changed { state = .changed }
+    }
+
+    override func touchesMoved(with event: NSEvent) {
+        mirrorView?.forwardDirectTouch(event, phase: .moved)
+        if state == .began || state == .changed { state = .changed }
+    }
+
+    override func touchesEnded(with event: NSEvent) {
+        mirrorView?.forwardDirectTouch(event, phase: .ended)
+        if event.touches(matching: .touching, in: mirrorView).isEmpty { state = .ended }
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        mirrorView?.forwardDirectTouch(event, phase: .cancelled)
+        if event.touches(matching: .touching, in: mirrorView).isEmpty { state = .cancelled }
+    }
+}
+
+@MainActor
+final class OPDSplitWingKeyMirrorView: NSView {
+    private static let noImplicitActions: [String: CAAction] = [
+        "position": NSNull(),
+        "bounds": NSNull(),
+        "contents": NSNull(),
+        "contentsScale": NSNull(),
+        "contentsRect": NSNull(),
+        "backgroundColor": NSNull(),
+        "cornerRadius": NSNull(),
+        "hidden": NSNull(),
+        "opacity": NSNull(),
+    ]
+
+    weak var sourceKeyView: OPDMultiTouchKeyView?
+    var wingOffsetX: CGFloat = 0
+    let wingTag: Int
+
+    private var faceLayers: [String: CALayer] = [:]
+    private let hudLayer: CALayer = {
+        let l = CALayer()
+        l.actions = noImplicitActions
+        l.isHidden = true
+        l.contentsGravity = .resize
+        return l
+    }()
+    private let quickPathMirrorLayer: CAShapeLayer = {
+        let l = CAShapeLayer()
+        l.actions = noImplicitActions
+        l.isHidden = true
+        l.fillColor = nil
+        l.strokeColor = CGColor(srgbRed: 0.04, green: 0.48, blue: 0.96, alpha: 0.65)
+        l.lineWidth = 6.0
+        l.lineCap = .round
+        l.lineJoin = .round
+        return l
+    }()
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+    override var wantsUpdateLayer: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var acceptsFirstResponder: Bool { false }
+
+    init(frame frameRect: NSRect, wingTag: Int) {
+        self.wingTag = wingTag
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.actions = Self.noImplicitActions
+        layer?.masksToBounds = true
+        layer?.addSublayer(hudLayer)
+        layer?.addSublayer(quickPathMirrorLayer)
+        allowedTouchTypes = [.direct]
+        wantsRestingTouches = false
+        addGestureRecognizer(OPDSplitWingDirectTouchGR(mirrorView: self))
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
+
+    var mirroredCellCount: Int { faceLayers.count }
+
+    func mirroredCellIDs() -> Set<String> { Set(faceLayers.keys) }
+
+    func mirroredFrame(for cellID: String) -> CGRect? { faceLayers[cellID]?.frame }
+
+    func syncFromSource(dirtyIDs: Set<String>?) {
+        guard let src = sourceKeyView, let root = layer, bounds.width > 4, bounds.height > 4 else { return }
+        if hudLayer.superlayer !== root {
+            root.addSublayer(hudLayer)
+        }
+        if quickPathMirrorLayer.superlayer !== root {
+            root.addSublayer(quickPathMirrorLayer)
+        }
+        let range = (wingOffsetX - 1.0)...(wingOffsetX + bounds.width + 1.0)
+        if let dirtyIDs {
+            for id in dirtyIDs {
+                guard let local = faceLayers[id], let snap = src.mirrorFaceSnapshot(for: id) else { continue }
+                apply(snap, to: local)
+            }
+        } else {
+            let validIDs = Set(src.mirrorCellIDs(inXRange: range))
+            for id in faceLayers.keys where !validIDs.contains(id) {
+                faceLayers.removeValue(forKey: id)?.removeFromSuperlayer()
+            }
+            for id in validIDs {
+                guard let snap = src.mirrorFaceSnapshot(for: id) else { continue }
+                let local = faceLayers[id] ?? CALayer()
+                if local.superlayer == nil {
+                    local.actions = Self.noImplicitActions
+                    local.cornerCurve = .continuous
+                    root.insertSublayer(local, below: hudLayer)
+                    faceLayers[id] = local
+                }
+                apply(snap, to: local)
+            }
+        }
+
+        let hud = src.mirrorCursorHudSnapshot
+        let shiftedHud = hud.frame.offsetBy(dx: -wingOffsetX, dy: 0)
+        if !hud.isHidden && shiftedHud.intersects(bounds) {
+            hudLayer.frame = shiftedHud
+            hudLayer.contentsScale = hud.contentsScale
+            if (hudLayer.contents as AnyObject?) !== (hud.contents as AnyObject?) {
+                hudLayer.contents = hud.contents
+            }
+            if hudLayer.isHidden { hudLayer.isHidden = false }
+        } else if !hudLayer.isHidden {
+            hudLayer.isHidden = true
+        }
+
+        let qp = src.mirrorQuickPathSnapshot
+        if !qp.isHidden, let p = qp.path {
+            var tx = CGAffineTransform(translationX: -wingOffsetX, y: 0)
+            quickPathMirrorLayer.frame = bounds
+            quickPathMirrorLayer.path = p.copy(using: &tx)
+            if quickPathMirrorLayer.isHidden { quickPathMirrorLayer.isHidden = false }
+        } else if !quickPathMirrorLayer.isHidden {
+            quickPathMirrorLayer.isHidden = true
+            quickPathMirrorLayer.path = nil
+        }
+    }
+
+    private func apply(_ snap: OPDMultiTouchKeyView.MirrorFaceSnapshot, to local: CALayer) {
+        let localFrame = snap.frame.offsetBy(dx: -wingOffsetX, dy: 0)
+        if local.frame != localFrame { local.frame = localFrame }
+        if local.contentsScale != snap.contentsScale { local.contentsScale = snap.contentsScale }
+        if local.cornerRadius != snap.cornerRadius { local.cornerRadius = snap.cornerRadius }
+        if local.contentsRect != snap.contentsRect { local.contentsRect = snap.contentsRect }
+        if local.backgroundColor != snap.backgroundColor { local.backgroundColor = snap.backgroundColor }
+        if (local.contents as AnyObject?) !== (snap.contents as AnyObject?) {
+            local.contents = snap.contents
+        }
+    }
+
+    override func updateLayer() {
+        syncFromSource(dirtyIDs: nil)
+    }
+
+    func forwardDirectTouch(_ event: NSEvent, phase: NSTouch.Phase) {
+        sourceKeyView?.handleDirectTouchEvent(event, phase: phase, in: self, xOffset: wingOffsetX, wingTag: wingTag)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        var pt = convert(event.locationInWindow, from: nil)
+        pt.x += wingOffsetX
+        sourceKeyView?.handleExternalMouseDown(at: pt)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        var pt = convert(event.locationInWindow, from: nil)
+        pt.x += wingOffsetX
+        sourceKeyView?.handleExternalMouseDragged(at: pt)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        var pt = convert(event.locationInWindow, from: nil)
+        pt.x += wingOffsetX
+        sourceKeyView?.handleExternalMouseUp(at: pt)
     }
 }

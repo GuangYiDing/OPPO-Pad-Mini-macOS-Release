@@ -584,11 +584,19 @@ private struct OPDComboDeckPopoverView: View {
 @available(macOS 26.0, *)
 private struct OPDDockFloatMenuView: View {
     let currentMode: OPDKeyboardPresentationMode
+    let currentFloatingWidth: CGFloat
     let isDark: Bool
     /// Lock screen only offers split + floating; the full-width docked keyboard is excluded.
     let lockScreenOnly: Bool
     let onChoose: (OPDKeyboardPresentationMode) -> Void
+    let onChooseFloatingWidth: (CGFloat) -> Void
     let onDismiss: () -> Void
+
+    private var activePreset: OPDKeyboardGeometry.FloatingSizePreset? {
+        OPDKeyboardGeometry.FloatingSizePreset.allCases.min(by: {
+            abs($0.width - currentFloatingWidth) < abs($1.width - currentFloatingWidth)
+        }).flatMap { abs($0.width - currentFloatingWidth) <= 28 ? $0 : nil }
+    }
 
     var body: some View {
         let tint = isDark ? Color.black.opacity(0.36) : Color.white.opacity(0.72)
@@ -608,6 +616,32 @@ private struct OPDDockFloatMenuView: View {
                 menuRow(icon: "capsule", title: OPDL10n.s(en: "Shortcut bar", zh: "快捷条"), selected: currentMode == .bar) {
                     onChoose(.bar)
                 }
+            }
+            if currentMode == .floating {
+                HStack(spacing: 4) {
+                    ForEach(OPDKeyboardGeometry.FloatingSizePreset.allCases, id: \.rawValue) { preset in
+                        let isSel = (activePreset == preset)
+                        Button {
+                            onChooseFloatingWidth(preset.width)
+                        } label: {
+                            Text(preset.label)
+                                .font(.system(size: 12.5, weight: isSel ? .semibold : .regular))
+                                .foregroundStyle(isSel ? Color.white : (isDark ? Color.white.opacity(0.88) : Color.black.opacity(0.82)))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 28)
+                                .background(
+                                    isSel
+                                        ? Color(red: 0.04, green: 0.52, blue: 1.0)
+                                        : (isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
             }
             menuRow(icon: "keyboard.chevron.compact.down", title: OPDL10n.s(en: "Hide Keyboard", zh: "收起键盘"), selected: false) {
                 onDismiss()
@@ -1128,6 +1162,7 @@ private final class OPDKeyboardMorph: NSView {
 final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OPDTopBarDelegate {
     private static let prefKeyTheme       = "KbdThemeMode"
     private static let prefKeyFloat       = "KbdFloatingMode"
+    private static let prefKeyFloatWidth  = "KbdFloatingWidth"
     private static let prefKeyLandscape   = "KbdLandscapeLayoutStyle"
     private static let prefKeyCapsule     = "KbdShowEdgeCapsule"
     private static let prefKeyAutoPopup   = "KbdAutoPopupEnabled"
@@ -1172,6 +1207,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 }
             }
             finishTransition()
+            floatingResizeSession.reset()
             dismissPopover()
             // Lock-screen layout choices are temporary: the desktop preference is
             // restored on unlock and must never be overwritten from the lock screen.
@@ -1195,6 +1231,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
             keyView.isCompactFloating = floating
             keyView.isSplitLayout = (presentationMode == .split)
+            keyView.isMirroredExternally = (presentationMode == .split)
             keyView.isShortcutBar = isBar
             topBarView.isFloating = floating
             candidateGridView.isFloating = floating
@@ -1209,6 +1246,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
         }
     }
+    private(set) var floatingWidth: CGFloat = OPDKeyboardGeometry.floatingDefaultWidth
     @Published var landscapeLayoutStyle: OPDLandscapeLayoutStyle = .comfort {
         didSet {
             UserDefaults.standard.set(landscapeLayoutStyle.rawValue, forKey: Self.prefKeyLandscape)
@@ -1398,21 +1436,40 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     private let normalPanel: OPDNonActivatingPanel
     private var panel: NSWindow
+    private let normalSplitLeftPanel: OPDNonActivatingPanel
+    private let normalSplitRightPanel: OPDNonActivatingPanel
+    private var splitLeftPanel: NSWindow
+    private var splitRightPanel: NSWindow
     private var lockSpace: OPDLockScreenSpaceController?
     private var nativeLockWindow: NSWindow?
+    private var lockSplitLeftWindow: NSWindow?
+    private var lockSplitRightWindow: NSWindow?
     private var nativeLockSpaceActive = false
     /// True while the keyboard is hosted in the native Aqua lock-screen space.
     var isInNativeLockScreen: Bool { nativeLockSpaceActive }
     private var lockKeyboardAttached = false
+    private var lockSplitLeftAttached = false
+    private var lockSplitRightAttached = false
     private var lockToggleWindow: NSWindow?
     private var lockToggleHost: NSHostingView<OPDEdgeCapsuleView>?
     private var lockPreviousPresentationMode: OPDKeyboardPresentationMode?
+    private var lockPreviousFloatingWidth: CGFloat?
+    private var lockPreviousFloatingOrigin: NSPoint?
     private var suppressPresentationModePersistence = false
     private let containerView: NSView
     private let backdropView: OPDKeyboardBackdropView
     private let topBarView: OPDTopBarView
     private let keyView: OPDMultiTouchKeyView
+    private let splitLeftContainer: NSView
+    private let splitRightContainer: NSView
+    private let splitLeftBackdrop: OPDKeyboardBackdropView
+    private let splitRightBackdrop: OPDKeyboardBackdropView
+    private let splitLeftTopBar: OPDTopBarView
+    private let splitRightTopBar: OPDTopBarView
+    private let splitLeftMirror: OPDSplitWingKeyMirrorView
+    private let splitRightMirror: OPDSplitWingKeyMirrorView
     private let candidateGridView: OPDCandidateGridView
+    private var usesDualSplitPanels: Bool { presentationMode == .split }
     private let calloutPanel: OPDNonActivatingPanel
     private let calloutOverlay: OPDKeyCalloutOverlayView
     private let quickType = OPDQuickTypeEngine()
@@ -1464,6 +1521,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var didShowMiniOrbHint = false
 
     private var floatingOrigin: NSPoint?
+    private var floatingResizeSession = OPDFloatingResizeSession()
     private var miniOrbOrigin: NSPoint?
     private var transitionFrame: CGRect?
     private var morph: OPDKeyboardMorph?
@@ -1561,6 +1619,64 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         stage.addSubview(container)
         panel.contentView = stage
 
+        // Dual independent non-activating panels for Split Thumb mode so the center gap
+        // has ZERO WindowServer window — enabling 100% native click/touch/scroll pass-through!
+        func makeWingPanel() -> OPDNonActivatingPanel {
+            let p = OPDNonActivatingPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 320, height: 300),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = false
+            p.isFloatingPanel = true
+            p.hidesOnDeactivate = false
+            p.canBecomeVisibleWithoutLogin = true
+            p.ignoresMouseEvents = true
+            p.level = baseLevel
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            return p
+        }
+        normalSplitLeftPanel = makeWingPanel()
+        normalSplitRightPanel = makeWingPanel()
+        splitLeftPanel = normalSplitLeftPanel
+        splitRightPanel = normalSplitRightPanel
+
+        splitLeftBackdrop = OPDKeyboardBackdropView(frame: NSRect(x: 0, y: 0, width: 320, height: 300))
+        splitRightBackdrop = OPDKeyboardBackdropView(frame: NSRect(x: 0, y: 0, width: 320, height: 300))
+        splitLeftTopBar = OPDTopBarView(frame: .zero)
+        splitLeftTopBar.isSplitLayout = true
+        splitLeftTopBar.splitWingMode = .left
+        splitRightTopBar = OPDTopBarView(frame: .zero)
+        splitRightTopBar.isSplitLayout = true
+        splitRightTopBar.splitWingMode = .right
+        splitLeftMirror = OPDSplitWingKeyMirrorView(frame: NSRect(x: 0, y: 0, width: 320, height: 246), wingTag: 1)
+        splitRightMirror = OPDSplitWingKeyMirrorView(frame: NSRect(x: 0, y: 0, width: 320, height: 246), wingTag: 2)
+        splitLeftMirror.sourceKeyView = keyView
+        splitRightMirror.sourceKeyView = keyView
+
+        let leftContainer = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 300))
+        leftContainer.wantsLayer = true
+        leftContainer.layer?.backgroundColor = NSColor.clear.cgColor
+        splitLeftBackdrop.autoresizingMask = [.width, .height]
+        leftContainer.addSubview(splitLeftBackdrop)
+        leftContainer.addSubview(splitLeftTopBar)
+        leftContainer.addSubview(splitLeftMirror)
+        splitLeftContainer = leftContainer
+        normalSplitLeftPanel.contentView = leftContainer
+
+        let rightContainer = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 300))
+        rightContainer.wantsLayer = true
+        rightContainer.layer?.backgroundColor = NSColor.clear.cgColor
+        splitRightBackdrop.autoresizingMask = [.width, .height]
+        rightContainer.addSubview(splitRightBackdrop)
+        rightContainer.addSubview(splitRightTopBar)
+        rightContainer.addSubview(splitRightMirror)
+        splitRightContainer = rightContainer
+        normalSplitRightPanel.contentView = rightContainer
+
         // Pre-warmed fixed-frame Key Callout overlay panel (ignoresMouseEvents, 0 backing store on root,
         // repositioned ONLY when keyboard panel shows/resizes/drags — ZERO _windowMoved IPC per tap!)
         let calloutRect = NSRect(x: 0, y: 0, width: initRect.width, height: initRect.height + 28)
@@ -1599,10 +1715,23 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.enableDynamicHitBias = dynamicHitBiasEnabled
         topBarView.delegate = self
         topBarView.isFloating = floating
+        splitLeftTopBar.delegate = self
+        splitRightTopBar.delegate = self
+        keyView.onVisualLayersSynced = { [weak self] dirtyIDs in
+            guard let self, self.usesDualSplitPanels else { return }
+            self.splitLeftMirror.syncFromSource(dirtyIDs: dirtyIDs)
+            self.splitRightMirror.syncFromSource(dirtyIDs: dirtyIDs)
+        }
         candidateGridView.delegate = self
         candidateGridView.isFloating = floating
         layoutContainerSubviews(in: container.bounds.size)
         applyEffectiveAppearance(force: true)
+    }
+
+    private func forEachTopBar(_ body: (OPDTopBarView) -> Void) {
+        body(topBarView)
+        body(splitLeftTopBar)
+        body(splitRightTopBar)
     }
 
     private func topBarHeight(floating: Bool) -> CGFloat {
@@ -1616,9 +1745,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         guard OPDKeyboardGeometry.activeCenterGap != gap else { return }
         OPDKeyboardGeometry.activeCenterGap = gap
         layoutContainerSubviews(in: panel.frame.size)
-        topBarView.rebuildItems()
+        forEachTopBar { $0.rebuildItems() }
         backdropView.needsLayout = true
         keyView.rebuildLayout()
+        if usesDualSplitPanels {
+            syncSplitWingPanels(for: panel.frame)
+        }
     }
 
     private func layoutContainerSubviews(in size: NSSize) {
@@ -1633,12 +1765,84 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         topBarView.isHidden = isBar
         keyView.frame = NSRect(x: 0, y: 0, width: size.width, height: kvH)
         let split = presentationMode == .split
+        keyView.isMirroredExternally = split
         topBarView.isSplitLayout = split
         candidateGridView.isSplitLayout = split
-        candidateGridView.frame = split ? OPDKeyboardGeometry.wings(in: backdropView.bounds).right : keyView.frame
-        keyView.isHidden = isCandidateGridExpanded && !split
-        keyView.rightWingCovered = isCandidateGridExpanded && split
+        if split {
+            let wings = OPDKeyboardGeometry.wings(in: CGRect(origin: .zero, size: size))
+            if candidateGridView.superview !== splitRightContainer {
+                candidateGridView.removeFromSuperview()
+                splitRightContainer.addSubview(candidateGridView)
+            }
+            candidateGridView.frame = NSRect(x: 0, y: 0, width: wings.right.width, height: kvH)
+            keyView.isHidden = false
+            keyView.rightWingCovered = isCandidateGridExpanded
+            splitRightMirror.isHidden = isCandidateGridExpanded
+        } else {
+            if candidateGridView.superview !== containerView {
+                candidateGridView.removeFromSuperview()
+                containerView.addSubview(candidateGridView)
+            }
+            candidateGridView.frame = keyView.frame
+            keyView.isHidden = isCandidateGridExpanded
+            keyView.rightWingCovered = false
+            splitRightMirror.isHidden = false
+        }
         if isBar { candidateGridView.isHidden = true }
+    }
+
+    private func syncSplitWingPanels(for unionFrame: NSRect) {
+        let wings = OPDKeyboardGeometry.wings(in: unionFrame)
+        let tbH = topBarHeight(floating: false)
+        let kvH = max(20, unionFrame.height - tbH)
+
+        if splitLeftPanel.frame != wings.left {
+            splitLeftPanel.setFrame(wings.left, display: false)
+        }
+        if splitRightPanel.frame != wings.right {
+            splitRightPanel.setFrame(wings.right, display: false)
+        }
+
+        splitLeftContainer.frame = NSRect(origin: .zero, size: wings.left.size)
+        splitLeftBackdrop.frame = splitLeftContainer.bounds
+        splitLeftTopBar.frame = NSRect(x: 0, y: kvH, width: wings.left.width, height: tbH)
+        splitLeftMirror.frame = NSRect(x: 0, y: 0, width: wings.left.width, height: kvH)
+        splitLeftMirror.wingOffsetX = wings.left.minX - unionFrame.minX
+
+        splitRightContainer.frame = NSRect(origin: .zero, size: wings.right.size)
+        splitRightBackdrop.frame = splitRightContainer.bounds
+        splitRightTopBar.frame = NSRect(x: 0, y: kvH, width: wings.right.width, height: tbH)
+        splitRightMirror.frame = NSRect(x: 0, y: 0, width: wings.right.width, height: kvH)
+        splitRightMirror.wingOffsetX = wings.right.minX - unionFrame.minX
+        if candidateGridView.superview === splitRightContainer {
+            candidateGridView.frame = NSRect(x: 0, y: 0, width: wings.right.width, height: kvH)
+        }
+        splitRightMirror.isHidden = isCandidateGridExpanded
+
+        keyView.syncAllLayersNow()
+        splitLeftTopBar.syncLayerNow()
+        splitRightTopBar.syncLayerNow()
+        splitLeftMirror.syncFromSource(dirtyIDs: nil)
+        splitRightMirror.syncFromSource(dirtyIDs: nil)
+    }
+
+    private func orderOutSplitWingPanels(detachLock: Bool) {
+        splitLeftPanel.ignoresMouseEvents = true
+        splitRightPanel.ignoresMouseEvents = true
+        splitLeftContainer.layer?.removeAllAnimations()
+        splitRightContainer.layer?.removeAllAnimations()
+        if detachLock {
+            if lockSplitLeftAttached, let lw = lockSplitLeftWindow {
+                lockSpace?.opdDetachPanel(lw)
+                lockSplitLeftAttached = false
+            }
+            if lockSplitRightAttached, let rw = lockSplitRightWindow {
+                lockSpace?.opdDetachPanel(rw)
+                lockSplitRightAttached = false
+            }
+        }
+        splitLeftPanel.orderOut(nil)
+        splitRightPanel.orderOut(nil)
     }
 
     private func syncCalloutPanelFrame(for panelFrame: NSRect) {
@@ -1694,14 +1898,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             let allowed = self.isVisible && !self.inputSources.usesComposition &&
                 self.keyView.inputContextKind != .password && !self.inputSources.isSecureEventInputEnabled &&
                 !self.nativeLockSpaceActive
-            self.topBarView.quickTypeCandidates = allowed ? cands : []
+            self.forEachTopBar { $0.quickTypeCandidates = allowed ? cands : [] }
         }
         focusMonitor?.onFocusedElementChanged = { [weak self] ctxKind in
             guard let self else { return }
             self.keyView.clearTypedContext()
             self.keyView.clearOneShotModifiers()
             self.quickType.clear()
-            self.topBarView.quickTypeCandidates = []
+            self.forEachTopBar { $0.quickTypeCandidates = [] }
             self.imeIPC?.send(.clearComposition)
             self.clearSystemCandidates()
             self.handleCandidateSnapshot(.empty)
@@ -1731,7 +1935,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             self.keyView.currentSourceName = self.inputSources.currentSourceName
             self.keyView.isChineseActive = self.inputSources.isChineseActive
             self.keyView.isCapsLockOn = self.inputSources.isCapsLockOn
-            self.topBarView.isChineseActive = self.inputSources.isChineseActive
+            self.forEachTopBar { $0.isChineseActive = self.inputSources.isChineseActive }
             if self.inputSources.isChineseActive {
                 self.quickType.clear()
                 if self.inputSources.currentSourceID.lowercased().contains("opdrime") {
@@ -1745,7 +1949,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.currentSourceName = inputSources.currentSourceName
         keyView.isChineseActive = inputSources.isChineseActive
         keyView.isCapsLockOn = inputSources.isCapsLockOn
-        topBarView.isChineseActive = inputSources.isChineseActive
+        forEachTopBar { $0.isChineseActive = inputSources.isChineseActive }
 
         // Start ultra-low-latency local UNIX-domain IPC for OPDInputMethod (librime)
         let ipc = OPDDatagramEndpoint(
@@ -1790,6 +1994,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.floatingOrigin = nil
+                // Cancel active gestures BEFORE resetting the session so the cancelled
+                // callback restores the pre-drag floatingWidth (e.g. 420 pt instead of 500 pt).
+                self.keyView.cancelActiveFloatingGestures()
+                self.floatingResizeSession.reset()
                 if self.isVisible {
                     self.relayoutPanel(animated: false)
                 }
@@ -1859,11 +2067,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                              target.origin.x, target.origin.y, target.width, target.height, warmMs))
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self else { return }
-            // Only the desktop panel can be mid-show; once `panel` was swapped to the
-            // lock-space window, the captured prewarm window is always safe to order out.
-            if self.panel === warmPanel && self.isVisible { return }
+            // Only the single desktop panel can be mid-show; in dual-panel split mode
+            // or once swapped to the lock-space window, the prewarm panel stays ordered out.
+            if self.panel === warmPanel && self.isVisible && !self.usesDualSplitPanels { return }
             warmPanel.orderOut(nil)
-            warmPanel.ignoresMouseEvents = false
+            warmPanel.ignoresMouseEvents = self.usesDualSplitPanels
         }
     }
 
@@ -1899,6 +2107,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         if ud.object(forKey: Self.prefKeyFloat) != nil {
             presentationMode = OPDKeyboardPresentationMode(rawValue: ud.integer(forKey: Self.prefKeyFloat)) ?? .docked
+        }
+        if ud.object(forKey: Self.prefKeyFloatWidth) != nil {
+            let savedW = CGFloat(ud.double(forKey: Self.prefKeyFloatWidth))
+            if savedW.isFinite && savedW >= OPDKeyboardGeometry.floatingMinWidth && savedW <= OPDKeyboardGeometry.floatingMaxWidth {
+                floatingWidth = savedW.rounded()
+            }
         }
         if ud.object(forKey: Self.prefKeyLandscape) != nil {
             landscapeLayoutStyle = OPDLandscapeLayoutStyle(rawValue: ud.integer(forKey: Self.prefKeyLandscape)) ?? .comfort
@@ -2036,15 +2250,21 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "debug:touch:on":
             keyView.debugTouchLogging = true
             normalPanel.debugEventLogging = true
+            normalSplitLeftPanel.debugEventLogging = true
+            normalSplitRightPanel.debugEventLogging = true
             focusMonitor?.debugLogging = true
         case "debug:touch:off":
             keyView.debugTouchLogging = false
             normalPanel.debugEventLogging = false
+            normalSplitLeftPanel.debugEventLogging = false
+            normalSplitRightPanel.debugEventLogging = false
             focusMonitor?.debugLogging = false
         case "ime:ping":
             imeIPC?.send(.imePing)
         case "dump":
             let f = panel.frame
+            let slf = splitLeftPanel.frame
+            let srf = splitRightPanel.frame
             let winList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
             var caretWins = 0
             for w in winList {
@@ -2058,6 +2278,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 "visible": isVisible,
                 "trusted": AXIsProcessTrusted(),
                 "mode": presentationMode.rawValue,
+                "floatingWidth": floatingWidth,
+                "splitDualPanels": usesDualSplitPanels,
+                "mainPanelVisible": panel.isVisible,
+                "splitLeftVisible": splitLeftPanel.isVisible,
+                "splitRightVisible": splitRightPanel.isVisible,
+                "splitLeftFrame": ["x": slf.origin.x, "y": slf.origin.y, "w": slf.width, "h": slf.height],
+                "splitRightFrame": ["x": srf.origin.x, "y": srf.origin.y, "w": srf.width, "h": srf.height],
                 "landscapeStyle": landscapeLayoutStyle.rawValue,
                 "isPortrait": keyView.isPortrait,
                 "ctx": keyView.inputContextKind.rawValue,
@@ -2155,7 +2382,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                                  (bridge?.hasExternalHardwareKeyboard ?? false) ? 1 : 0,
                                  f.origin.x, f.origin.y, f.width, f.height))
         default:
-            if cmd.hasPrefix("snap:") {
+            if cmd.hasPrefix("floatwidth:"), let val = Double(cmd.dropFirst(11)), val.isFinite {
+                setFloatingWidth(CGFloat(val), animated: true)
+            } else if cmd.hasPrefix("snap:") {
                 let path = String(cmd.dropFirst(5))
                 if let rep = containerView.bitmapImageRepForCachingDisplay(in: containerView.bounds) {
                     containerView.cacheDisplay(in: containerView.bounds, to: rep)
@@ -2220,6 +2449,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         guard let lockSpace,
               let lockWindow = lockSpace.makeWindow(withContentRect: panel.frame),
+              let lockLeft = lockSpace.makeWindow(withContentRect: splitLeftPanel.frame),
+              let lockRight = lockSpace.makeWindow(withContentRect: splitRightPanel.frame),
               let content = panel.contentView else {
             opdKbdPerfLog("[kbd-lock-space] unavailable, keeping the Aqua panel path")
             return false
@@ -2229,9 +2460,22 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         // once the content sits in the lock-space window.
         let wasVisible = isVisible
         if isVisible { hide(animated: false, manual: false) }
+        // Cancel any in-flight desktop animated hide() completion block and ensure desktop
+        // panels are fully ordered out before transferring content views to lock windows.
+        visibilityGeneration &+= 1
+        containerView.layer?.removeAllAnimations()
+        splitLeftContainer.layer?.removeAllAnimations()
+        splitRightContainer.layer?.removeAllAnimations()
+        normalPanel.ignoresMouseEvents = true
+        normalPanel.orderOut(nil)
+        orderOutSplitWingPanels(detachLock: false)
         // Lock screen keeps the user's split/floating choice; docked (the default)
         // falls back to split because the full-width keyboard hides the password field.
+        floatingResizeSession.reset()
+        keyView.cancelActiveFloatingGestures()
         lockPreviousPresentationMode = presentationMode
+        lockPreviousFloatingWidth = floatingWidth
+        lockPreviousFloatingOrigin = floatingOrigin
         let lockMode: OPDKeyboardPresentationMode =
             OPDLockScreenKeyboardMode.resolved(desktopMode: presentationMode.rawValue) == .floating
                 ? .floating : .split
@@ -2242,21 +2486,46 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         applyLockScreenClearance(lockMode == .split)
         let sourceFrame = computeTargetFrame()
         layoutContainerSubviews(in: sourceFrame.size)
+        let lockAppearance = NSAppearance(named: effectiveDark ? .darkAqua : .aqua)
         panel.contentView = nil
         lockWindow.contentView = content
         lockWindow.setFrame(sourceFrame, display: false)
         lockWindow.isOpaque = false
         lockWindow.backgroundColor = .clear
         lockWindow.hasShadow = false
+        lockWindow.appearance = lockAppearance
         lockWindow.level = Self.keyboardBaseLevel
         lockWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         lockWindow.ignoresMouseEvents = true
         lockWindow.alphaValue = 1.0
 
+        normalSplitLeftPanel.contentView = nil
+        normalSplitRightPanel.contentView = nil
+        for (lw, container) in [(lockLeft, splitLeftContainer), (lockRight, splitRightContainer)] {
+            lw.contentView = container
+            lw.isOpaque = false
+            lw.backgroundColor = .clear
+            lw.hasShadow = false
+            lw.appearance = lockAppearance
+            lw.level = Self.keyboardBaseLevel
+            lw.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            lw.ignoresMouseEvents = true
+            lw.alphaValue = 1.0
+        }
+
         nativeLockWindow = lockWindow
+        lockSplitLeftWindow = lockLeft
+        lockSplitRightWindow = lockRight
         panel = lockWindow
+        splitLeftPanel = lockLeft
+        splitRightPanel = lockRight
         nativeLockSpaceActive = true
         lockKeyboardAttached = false
+        lockSplitLeftAttached = false
+        lockSplitRightAttached = false
+        if lockMode == .split {
+            syncSplitWingPanels(for: sourceFrame)
+        }
         isVisible = false
         // The flag flip changes the capsule gate: re-evaluate so the desktop
         // capsule is orderOut'd (it cannot render above the lock screen).
@@ -2279,21 +2548,42 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             hide(animated: false, manual: false)
         }
         hideLockToggle()
-        if lockKeyboardAttached {
-            lockSpace?.opdDetachPanel(lockWindow)
-            lockKeyboardAttached = false
-        }
+        detachLockKeyboard()
         let content = lockWindow.contentView
         lockWindow.contentView = nil
         lockWindow.orderOut(nil)
         if let content {
             normalPanel.contentView = content
         }
+        if let lockLeft = lockSplitLeftWindow {
+            lockLeft.contentView = nil
+            lockLeft.orderOut(nil)
+        }
+        if let lockRight = lockSplitRightWindow {
+            lockRight.contentView = nil
+            lockRight.orderOut(nil)
+        }
+        normalSplitLeftPanel.contentView = splitLeftContainer
+        normalSplitRightPanel.contentView = splitRightContainer
         panel = normalPanel
+        splitLeftPanel = normalSplitLeftPanel
+        splitRightPanel = normalSplitRightPanel
         nativeLockWindow = nil
+        lockSplitLeftWindow = nil
+        lockSplitRightWindow = nil
         nativeLockSpaceActive = false
         isVisible = false
+        floatingResizeSession.reset()
+        keyView.cancelActiveFloatingGestures()
         applyLockScreenClearance(false)
+        if let prevW = lockPreviousFloatingWidth {
+            lockPreviousFloatingWidth = nil
+            floatingWidth = prevW
+        }
+        if let prevOrigin = lockPreviousFloatingOrigin {
+            lockPreviousFloatingOrigin = nil
+            floatingOrigin = prevOrigin
+        }
         if let previous = lockPreviousPresentationMode {
             lockPreviousPresentationMode = nil
             suppressPresentationModePersistence = true
@@ -2395,9 +2685,46 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     @discardableResult
     private func attachLockKeyboardIfNeeded() -> Bool {
-        guard nativeLockSpaceActive, let lockWindow = nativeLockWindow else { return true }
+        guard nativeLockSpaceActive, let lockSpace else { return true }
+        if usesDualSplitPanels {
+            if lockKeyboardAttached, let lw = nativeLockWindow {
+                lockSpace.opdDetachPanel(lw)
+                lockKeyboardAttached = false
+            }
+            guard let lockLeft = lockSplitLeftWindow, let lockRight = lockSplitRightWindow else { return false }
+            if !lockSplitLeftAttached {
+                guard lockSpace.opdAttachPanel(lockLeft) else {
+                    opdKbdPerfLog("[kbd-lock-space] addWindow(splitLeft) failed")
+                    return false
+                }
+                lockSplitLeftAttached = true
+            }
+            if !lockSplitRightAttached {
+                guard lockSpace.opdAttachPanel(lockRight) else {
+                    opdKbdPerfLog("[kbd-lock-space] addWindow(splitRight) failed")
+                    lockSpace.opdDetachPanel(lockLeft)
+                    lockSplitLeftAttached = false
+                    return false
+                }
+                lockSplitRightAttached = true
+            }
+            lockLeft.level = Self.keyboardBaseLevel
+            lockRight.level = Self.keyboardBaseLevel
+            lockLeft.ignoresMouseEvents = false
+            lockRight.ignoresMouseEvents = false
+            return true
+        }
+        if lockSplitLeftAttached, let lw = lockSplitLeftWindow {
+            lockSpace.opdDetachPanel(lw)
+            lockSplitLeftAttached = false
+        }
+        if lockSplitRightAttached, let rw = lockSplitRightWindow {
+            lockSpace.opdDetachPanel(rw)
+            lockSplitRightAttached = false
+        }
+        guard let lockWindow = nativeLockWindow else { return true }
         if lockKeyboardAttached { return true }
-        guard let lockSpace, lockSpace.opdAttachPanel(lockWindow) else {
+        guard lockSpace.opdAttachPanel(lockWindow) else {
             opdKbdPerfLog("[kbd-lock-space] addWindow failed")
             return false
         }
@@ -2408,9 +2735,19 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     private func detachLockKeyboard() {
-        guard nativeLockSpaceActive, let lockWindow = nativeLockWindow, lockKeyboardAttached else { return }
-        lockSpace?.opdDetachPanel(lockWindow)
-        lockKeyboardAttached = false
+        guard nativeLockSpaceActive else { return }
+        if lockKeyboardAttached, let lockWindow = nativeLockWindow {
+            lockSpace?.opdDetachPanel(lockWindow)
+            lockKeyboardAttached = false
+        }
+        if lockSplitLeftAttached, let lockLeft = lockSplitLeftWindow {
+            lockSpace?.opdDetachPanel(lockLeft)
+            lockSplitLeftAttached = false
+        }
+        if lockSplitRightAttached, let lockRight = lockSplitRightWindow {
+            lockSpace?.opdDetachPanel(lockRight)
+            lockSplitRightAttached = false
+        }
     }
 
     func show(animated: Bool = true, perfContext: OPDFocusPerfContext? = nil) {
@@ -2455,7 +2792,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         // without moving or resizing the active application window.
         if presentationMode == .floating && !ff.isEmpty &&
             (floatingOrigin == nil || panel.frame.intersects(ff.insetBy(dx: -16, dy: -16))) {
-            let floatSize = OPDKeyboardGeometry.floatingSize(in: vf)
+            let floatSize = OPDKeyboardGeometry.floatingSize(in: vf, preferredWidth: floatingWidth)
             floatingOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(
                 focusedFrame: ff,
                 floatingSize: floatSize,
@@ -2488,7 +2825,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             panel.setFrame(target, display: false)
         }
         layoutContainerSubviews(in: target.size)
-        panel.ignoresMouseEvents = false
+        if usesDualSplitPanels {
+            panel.ignoresMouseEvents = true
+            panel.orderOut(nil)
+            syncSplitWingPanels(for: target)
+        } else {
+            orderOutSplitWingPanels(detachLock: nativeLockSpaceActive)
+            panel.ignoresMouseEvents = false
+        }
         var attachOutcome: OPDLockScreenAttachOutcome = .attached
         if nativeLockSpaceActive {
             attachOutcome = attachLockKeyboardIfNeeded() ? .attached : .failed
@@ -2498,6 +2842,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         guard OPDLockScreenVisibilityPolicy.shouldCommitVisible(
             lockActive: nativeLockSpaceActive, attach: attachOutcome) else {
             panel.ignoresMouseEvents = true
+            splitLeftPanel.ignoresMouseEvents = true
+            splitRightPanel.ignoresMouseEvents = true
             return
         }
 
@@ -2511,20 +2857,42 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             // Push 2D direct-touch rect to kernel immediately before animation finishes
             syncDirectTouchRectToKernel(panelFrame: target, force: true)
 
-            let start = panel.isVisible ? containerView.layer?.presentation()?.transform : nil
-            containerView.layer?.removeAllAnimations()
-            panel.alphaValue = 1
-            panel.orderFrontRegardless()
-            if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                animateVisibility(showing: true, start: start)
+            if usesDualSplitPanels {
+                let startL = splitLeftPanel.isVisible ? splitLeftContainer.layer?.presentation()?.transform : nil
+                let startR = splitRightPanel.isVisible ? splitRightContainer.layer?.presentation()?.transform : nil
+                // Strip any interrupted forwards-fill hide animations on containerView so a later
+                // .split -> .floating/.docked transition never resurfaces an invisible container.
+                containerView.layer?.removeAllAnimations()
+                splitLeftContainer.layer?.removeAllAnimations()
+                splitRightContainer.layer?.removeAllAnimations()
+                splitLeftPanel.ignoresMouseEvents = false
+                splitRightPanel.ignoresMouseEvents = false
+                splitLeftPanel.alphaValue = 1
+                splitRightPanel.alphaValue = 1
+                splitLeftPanel.orderFrontRegardless()
+                splitRightPanel.orderFrontRegardless()
+                if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    animateLayerVisibility(splitLeftContainer.layer, bounds: splitLeftContainer.bounds, showing: true, floating: false, start: startL)
+                    animateLayerVisibility(splitRightContainer.layer, bounds: splitRightContainer.bounds, showing: true, floating: false, start: startR)
+                }
+            } else {
+                let start = panel.isVisible ? containerView.layer?.presentation()?.transform : nil
+                containerView.layer?.removeAllAnimations()
+                panel.alphaValue = 1
+                panel.orderFrontRegardless()
+                if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    animateVisibility(showing: true, start: start)
+                }
             }
 
-            // Position & arm the fixed-frame callout overlay once per show() (zero per-tap window-move IPC)
+            // Position & arm the fixed-frame callout overlay once per show() (zero per-tap window-move IPC).
+            // In dual-panel split mode keep calloutPanel ordered out at rest so ZERO WindowServer
+            // window at any layer spans the center pass-through gap (ordered front only during flicks).
             calloutOverlay.hide()
             syncCalloutPanelFrame(for: target)
-            // The callout panel is a plain panel: it is invisible above the lock
-            // screen, so never order it front while hosted in the lock space.
-            if !nativeLockSpaceActive, !calloutPanel.isVisible {
+            if usesDualSplitPanels {
+                calloutPanel.orderOut(nil)
+            } else if !nativeLockSpaceActive, !calloutPanel.isVisible {
                 calloutPanel.alphaValue = 1.0
                 calloutPanel.orderFrontRegardless()
             }
@@ -2557,7 +2925,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 }
             }
         } else {
-            panel.orderFrontRegardless()
+            if usesDualSplitPanels {
+                splitLeftPanel.ignoresMouseEvents = false
+                splitRightPanel.ignoresMouseEvents = false
+                splitLeftPanel.orderFrontRegardless()
+                splitRightPanel.orderFrontRegardless()
+            } else {
+                panel.orderFrontRegardless()
+            }
             if frameChanged {
                 relayoutPanel(animated: animated)
             } else {
@@ -2580,6 +2955,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         calloutPanel.orderOut(nil)
         if pinch != nil { relayoutPanel(animated: false) }
         finishTransition()
+        floatingResizeSession.reset()
         keyboardViewDidHideVariants()
         keyView.resetAllInputState(sendClear: true)
         clearSystemCandidates()
@@ -2587,13 +2963,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         setCandidateGridExpanded(false)
         imeIPC?.send(.clearComposition)
         handleCandidateSnapshot(.empty)
-        topBarView.quickTypeCandidates = []
+        forEachTopBar { $0.quickTypeCandidates = [] }
         if !inputSources.isSecureEventInputEnabled {
             applyContextKind(.normal)
         }
 
         guard isVisible else {
             keyView.suspendAudio()
+            orderOutSplitWingPanels(detachLock: nativeLockSpaceActive)
             syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
             return
         }
@@ -2602,6 +2979,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         isVisible = false
         // A transparent panel would still take the taps meant for the window below it.
         panel.ignoresMouseEvents = true
+        splitLeftPanel.ignoresMouseEvents = true
+        splitRightPanel.ignoresMouseEvents = true
         keyView.suspendAudio()
         sendIMEKeyboardState()
         updateEdgeCapsuleAppearance()
@@ -2612,33 +2991,54 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if nativeLockSpaceActive {
             detachLockKeyboard()
             panel.orderOut(nil)
+            splitLeftPanel.orderOut(nil)
+            splitRightPanel.orderOut(nil)
             syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
             return
         }
 
         if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            let start = containerView.layer?.presentation()?.transform
-            CATransaction.begin()
-            CATransaction.setCompletionBlock { [weak self] in
-                Task { @MainActor in
-                    guard let self, self.visibilityGeneration == gen, !self.isVisible else { return }
-                    self.panel.orderOut(nil)
-                    self.containerView.layer?.removeAllAnimations()
+            if usesDualSplitPanels {
+                let startL = splitLeftContainer.layer?.presentation()?.transform
+                let startR = splitRightContainer.layer?.presentation()?.transform
+                CATransaction.begin()
+                CATransaction.setCompletionBlock { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.visibilityGeneration == gen, !self.isVisible else { return }
+                        self.panel.orderOut(nil)
+                        self.orderOutSplitWingPanels(detachLock: false)
+                    }
                 }
+                animateLayerVisibility(splitLeftContainer.layer, bounds: splitLeftContainer.bounds, showing: false, floating: false, start: startL)
+                animateLayerVisibility(splitRightContainer.layer, bounds: splitRightContainer.bounds, showing: false, floating: false, start: startR)
+                CATransaction.commit()
+            } else {
+                let start = containerView.layer?.presentation()?.transform
+                CATransaction.begin()
+                CATransaction.setCompletionBlock { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.visibilityGeneration == gen, !self.isVisible else { return }
+                        self.panel.orderOut(nil)
+                        self.containerView.layer?.removeAllAnimations()
+                    }
+                }
+                animateVisibility(showing: false, start: start)
+                CATransaction.commit()
             }
-            animateVisibility(showing: false, start: start)
-            CATransaction.commit()
         } else {
             containerView.layer?.removeAllAnimations()
             panel.orderOut(nil)
+            orderOutSplitWingPanels(detachLock: false)
         }
         syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
     }
 
     private func animateVisibility(showing: Bool, start: CATransform3D?) {
-        guard let layer = containerView.layer else { return }
-        let bounds = containerView.bounds
-        let floating = presentationMode == .floating
+        animateLayerVisibility(containerView.layer, bounds: containerView.bounds, showing: showing, floating: presentationMode == .floating, start: start)
+    }
+
+    private func animateLayerVisibility(_ layer: CALayer?, bounds: CGRect, showing: Bool, floating: Bool, start: CATransform3D?) {
+        guard let layer else { return }
         let hidden = floating
             ? Self.transform(from: bounds, to: bounds.insetBy(dx: bounds.width * 0.06, dy: bounds.height * 0.06), anchor: layer.anchorPoint)
             : CATransform3DMakeTranslation(0, -bounds.height, 0)
@@ -2700,7 +3100,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
         if presentationMode == .floating {
             let bounds = nativeLockSpaceActive ? sf : vf
-            let size = OPDKeyboardGeometry.floatingSize(in: bounds)
+            let size = OPDKeyboardGeometry.floatingSize(in: bounds, preferredWidth: floatingWidth)
             let origin = floatingOrigin ?? CGPoint(x: bounds.maxX - size.width, y: bounds.minY + 40)
             let frame = OPDKeyboardGeometry.floatingFrame(CGRect(origin: origin, size: size), in: bounds, snap: true)
             floatingOrigin = frame.origin
@@ -2758,6 +3158,47 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         transitionGeneration &+= 1
         let generation = transitionGeneration
+        if usesDualSplitPanels {
+            removeMorph()
+            transitionFrame = nil
+            containerView.layer?.removeAllAnimations()
+            panel.setFrame(target, display: false)
+            containerView.setFrameOrigin(.zero)
+            panel.ignoresMouseEvents = true
+            panel.orderOut(nil)
+            calloutOverlay.hide()
+            calloutPanel.orderOut(nil)
+            layoutContainerSubviews(in: target.size)
+            syncSplitWingPanels(for: target)
+            syncCalloutPanelFrame(for: target)
+            if isVisible {
+                var attachOutcome: OPDLockScreenAttachOutcome = .attached
+                if nativeLockSpaceActive {
+                    attachOutcome = attachLockKeyboardIfNeeded() ? .attached : .failed
+                }
+                guard OPDLockScreenVisibilityPolicy.shouldCommitVisible(
+                    lockActive: nativeLockSpaceActive, attach: attachOutcome) else {
+                    isVisible = false
+                    orderOutSplitWingPanels(detachLock: nativeLockSpaceActive)
+                    updateEdgeCapsuleAppearance()
+                    updateLockToggleAppearance()
+                    onVisibilityChanged?(false)
+                    syncDirectTouchRectToKernel(panelFrame: target, force: true)
+                    return
+                }
+                splitLeftPanel.ignoresMouseEvents = false
+                splitRightPanel.ignoresMouseEvents = false
+                splitLeftPanel.alphaValue = 1
+                splitRightPanel.alphaValue = 1
+                splitLeftPanel.orderFrontRegardless()
+                splitRightPanel.orderFrontRegardless()
+            }
+            syncDirectTouchRectToKernel(panelFrame: target, force: true)
+            return
+        }
+        orderOutSplitWingPanels(detachLock: nativeLockSpaceActive)
+        containerView.layer?.removeAnimation(forKey: "visibility")
+        containerView.layer?.removeAnimation(forKey: "opacity")
         let animate = animated && (source != target || morph != nil) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if !animate { removeMorph() }
         let stage = animate ? (morph == nil ? source : panel.frame).union(target) : target
@@ -2766,6 +3207,28 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         containerView.setFrameOrigin(CGPoint(x: target.minX - stage.minX, y: target.minY - stage.minY))
         layoutContainerSubviews(in: target.size)
         syncCalloutPanelFrame(for: target)
+        if isVisible {
+            var attachOutcome: OPDLockScreenAttachOutcome = .attached
+            if nativeLockSpaceActive {
+                attachOutcome = attachLockKeyboardIfNeeded() ? .attached : .failed
+            }
+            guard OPDLockScreenVisibilityPolicy.shouldCommitVisible(
+                lockActive: nativeLockSpaceActive, attach: attachOutcome) else {
+                isVisible = false
+                panel.ignoresMouseEvents = true
+                panel.orderOut(nil)
+                updateEdgeCapsuleAppearance()
+                updateLockToggleAppearance()
+                onVisibilityChanged?(false)
+                syncDirectTouchRectToKernel(panelFrame: target, force: true)
+                return
+            }
+            panel.ignoresMouseEvents = false
+            panel.alphaValue = 1
+            if !panel.isVisible {
+                panel.orderFrontRegardless()
+            }
+        }
         syncDirectTouchRectToKernel(panelFrame: target, force: true)
         transitionFrame = nil
         guard let layer = containerView.layer else { return }
@@ -2808,6 +3271,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     private func finishTransition() {
         guard let target = transitionFrame else { return }
+        floatingResizeSession.reset()
         transitionGeneration &+= 1
         transitionFrame = nil
         removeMorph()
@@ -2918,10 +3382,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         lastAppliedDark = nextDark
         let appAppearance = NSAppearance(named: effectiveDark ? .darkAqua : .aqua)
         panel.appearance = appAppearance
+        splitLeftPanel.appearance = appAppearance
+        splitRightPanel.appearance = appAppearance
         calloutPanel.appearance = appAppearance
         calloutOverlay.setDark(effectiveDark)
         keyView.isDarkAppearance = effectiveDark
-        topBarView.isDarkAppearance = effectiveDark
+        forEachTopBar { $0.isDarkAppearance = effectiveDark }
         candidateGridView.isDarkAppearance = effectiveDark
         updateBackdrop()
         updateEdgeCapsuleAppearance()
@@ -2964,6 +3430,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                                isBar: isBar, isBarMiniOrb: isBarMiniOrb, barEdge: barEdge, barSwapOrbs: barSwapOrbs,
                                barSingleCount: singleCount, barTotalMiddleCount: totalMiddle, barDPadIndex: dpadIndex,
                                isDPadExpanded: isDPadExpanded)
+        splitLeftBackdrop.configure(isDark: effectiveDark, isFloating: false, cornerRadius: 15, isSplit: false)
+        splitRightBackdrop.configure(isDark: effectiveDark, isFloating: false, cornerRadius: 15, isSplit: false)
     }
 
     // -------------------------------------------------------------------------
@@ -3193,23 +3661,62 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         showNonActivatingPopover(rootView: view, size: NSSize(width: 212, height: h), anchorRectInScreen: anchorRectInScreen)
     }
 
+    func setFloatingWidth(_ width: CGFloat, animated: Bool = true) {
+        guard width.isFinite else { return }
+        finishTransition()
+        floatingResizeSession.reset()
+        keyView.cancelActiveFloatingGestures()
+        let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0)
+        let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 1260, height: 840)
+        let bounds = nativeLockSpaceActive ? sf : (scr?.visibleFrame ?? sf)
+        let targetSize = OPDKeyboardGeometry.floatingSize(in: bounds, preferredWidth: width)
+        if floatingWidth != targetSize.width {
+            floatingWidth = targetSize.width
+        }
+        if !nativeLockSpaceActive && !Self.isLoginWindowSession {
+            UserDefaults.standard.set(Double(floatingWidth), forKey: Self.prefKeyFloatWidth)
+        }
+        if presentationMode == .floating {
+            // Keep right/left edge alignment intuitive when switching presets.
+            let old = currentPanelFrame
+            let nearRight = abs(old.maxX - bounds.maxX) <= 24
+            let x = nearRight ? (bounds.maxX - targetSize.width) : old.minX
+            let y = max(bounds.minY, min(old.minY, bounds.maxY - targetSize.height))
+            floatingOrigin = OPDKeyboardGeometry.floatingFrame(
+                CGRect(x: x, y: y, width: targetSize.width, height: targetSize.height),
+                in: bounds,
+                snap: true
+            ).origin
+            if isVisible {
+                relayoutPanel(animated: animated)
+            }
+        }
+    }
+
     func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {
         let lockOnly = nativeLockSpaceActive
+        let isFloating = (presentationMode == .floating)
         let view = OPDDockFloatMenuView(
             currentMode: presentationMode,
+            currentFloatingWidth: floatingWidth,
             isDark: effectiveDark,
             lockScreenOnly: lockOnly,
             onChoose: { [weak self] mode in
                 self?.dismissPopover()
                 self?.setDefaultMode(mode)
             },
+            onChooseFloatingWidth: { [weak self] width in
+                self?.dismissPopover()
+                self?.setFloatingWidth(width, animated: true)
+            },
             onDismiss: { [weak self] in
                 self?.dismissPopover()
                 self?.hide(animated: true, manual: true)
             }
         )
+        let baseH: CGFloat = lockOnly ? 150 : 226
         showNonActivatingPopover(rootView: view,
-                                 size: NSSize(width: 236, height: lockOnly ? 150 : 226),
+                                 size: NSSize(width: 236, height: baseH + (isFloating ? 44 : 0)),
                                  anchorRectInScreen: anchorRectInScreen)
     }
 
@@ -3263,7 +3770,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func keyboardViewDidPinch(scale: CGFloat, center: CGPoint, ended: Bool, cancelled: Bool) {
-        guard !nativeLockSpaceActive, isVisible, presentationMode != .bar, candidateGridView.isHidden,
+        guard !nativeLockSpaceActive, isVisible, presentationMode != .bar, presentationMode != .split, candidateGridView.isHidden,
               let screen = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) else { return }
         let floating = presentationMode == .floating
         let now = CACurrentMediaTime()
@@ -3280,7 +3787,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             containerView.setFrameOrigin(CGPoint(x: source.minX - sf.minX, y: source.minY - sf.minY))
         }
         guard var state = pinch else { return }
-        let size = OPDKeyboardGeometry.floatingSize(in: vf)
+        let size = OPDKeyboardGeometry.floatingSize(in: vf, preferredWidth: floatingWidth)
         let proposed = CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
                               width: size.width, height: size.height)
         let small = OPDKeyboardGeometry.floatingFrame(proposed, in: vf, snap: ended)
@@ -3334,10 +3841,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func keyboardViewDidBulkDelete() {
-        topBarView.highlightUndo = true
+        forEachTopBar { $0.highlightUndo = true }
         undoHighlightWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.topBarView.highlightUndo = false
+            self?.forEachTopBar { $0.highlightUndo = false }
         }
         undoHighlightWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
@@ -3361,10 +3868,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private func applyContextKind(_ kind: OPDInputContextKind) {
         let effectiveKind: OPDInputContextKind = (inputSources.isSecureEventInputEnabled || nativeLockSpaceActive) ? .password : kind
         keyView.inputContextKind = effectiveKind
-        topBarView.contextKind = effectiveKind
+        forEachTopBar { $0.contextKind = effectiveKind }
         if effectiveKind == .password || effectiveKind == .terminal || effectiveKind == .url {
             quickType.clear()
-            topBarView.quickTypeCandidates = []
+            forEachTopBar { $0.quickTypeCandidates = [] }
             keyView.clearOneShotModifiers()
         }
         if effectiveKind == .password {
@@ -3590,7 +4097,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let suppressed = !isVisible || keyView.inputContextKind == .password || inputSources.isSecureEventInputEnabled || nativeLockSpaceActive
         let effective = suppressed ? .empty : snap
         // Update ONLY topBarView (and candidateGridView only when expanded) — 0 keyplane bitmap rebuilds!
-        topBarView.candidateState = effective
+        forEachTopBar { $0.candidateState = effective }
         if isCandidateGridExpanded && candidateGridView.candidateState != effective {
             candidateGridView.candidateState = effective
         }
@@ -3601,7 +4108,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     private func setCandidateGridExpanded(_ expanded: Bool) {
         isCandidateGridExpanded = expanded
-        topBarView.isGridExpanded = expanded
+        forEachTopBar { $0.isGridExpanded = expanded }
         if expanded {
             candidateGridView.candidateState = topBarView.candidateState
             if inputSources.usesSystemCandidates && !topBarView.candidateState.isLastPage {
@@ -3611,6 +4118,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         candidateGridView.isHidden = !expanded
         keyView.isHidden = expanded && presentationMode != .split
         keyView.rightWingCovered = expanded && presentationMode == .split
+        splitRightMirror.isHidden = expanded && presentationMode == .split
     }
 
     // MARK: - OPDTopBarDelegate
@@ -3620,7 +4128,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case .combo(let mods, let usage):
             keyView.sendComboTap(mods: mods, usage: usage)
             if mods == OPDHidMod.cmd && usage == OPDHidKey.z {
-                topBarView.highlightUndo = false
+                forEachTopBar { $0.highlightUndo = false }
             }
         case .literal(let str):
             keyboardViewDidTypeUnicodeText(str)
@@ -3640,6 +4148,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             let partialCount = quickType.currentPartialWord.count
             keyView.replaceTrailingPartialWord(charsToDelete: partialCount, with: text)
             quickType.clear()
+        case .dismissKeyboard:
+            keyboardViewDidRequestDismiss()
         case .openMoreMenu:
             keyboardViewDidRequestComboDeck(anchorRectInScreen: anchorRectInScreen)
         case .spacer:
@@ -3780,11 +4290,18 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             height: h
         )
         calloutOverlay.show(text: text, isFlick: isFlick, isDark: effectiveDark, localRect: localRect)
+        if !calloutPanel.isVisible {
+            calloutPanel.alphaValue = 1.0
+            calloutPanel.orderFrontRegardless()
+        }
     }
 
     func keyboardViewDidHideCallout() {
         // Pure GPU CALayer hide inside fixed-frame overlay (0 WindowServer window-move/alpha IPC)
         calloutOverlay.hide()
+        if usesDualSplitPanels && calloutPanel.isVisible {
+            calloutPanel.orderOut(nil)
+        }
     }
 
     func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool, cancelled: Bool) {
@@ -3860,6 +4377,45 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         panel.setFrameOrigin(CGPoint(x: frame.minX.rounded(), y: frame.minY.rounded()))
         syncCalloutPanelFrame(for: panel.frame)
         syncDirectTouchRectToKernel(panelFrame: panel.frame, force: false)
+    }
+
+    func keyboardViewDidResizeFloating(
+        totalDeltaScreen: NSPoint,
+        corner: OPDKeyboardGeometry.FloatingResizeCorner,
+        ended: Bool,
+        cancelled: Bool
+    ) {
+        guard presentationMode == .floating, isVisible,
+              let screen = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) else {
+            floatingResizeSession.reset()
+            return
+        }
+        if !floatingResizeSession.isActive {
+            finishTransition()
+        }
+        let bounds = nativeLockSpaceActive ? screen.frame : screen.visibleFrame
+        let nextFrame = floatingResizeSession.step(
+            currentFrame: panel.frame,
+            totalDeltaScreen: totalDeltaScreen,
+            corner: corner,
+            in: bounds,
+            ended: ended,
+            cancelled: cancelled
+        )
+        if floatingWidth != nextFrame.width {
+            floatingWidth = nextFrame.width
+        }
+        floatingOrigin = nextFrame.origin
+        if panel.frame != nextFrame {
+            panel.setFrame(nextFrame, display: false)
+            layoutContainerSubviews(in: nextFrame.size)
+            panel.displayIfNeeded()
+            syncCalloutPanelFrame(for: nextFrame)
+        }
+        syncDirectTouchRectToKernel(panelFrame: nextFrame, force: ended || cancelled)
+        if ended && !cancelled && !nativeLockSpaceActive && !Self.isLoginWindowSession {
+            UserDefaults.standard.set(Double(floatingWidth), forKey: Self.prefKeyFloatWidth)
+        }
     }
 
     private func showNonActivatingPopover<V: View>(rootView: V, size: NSSize, anchorRectInScreen: NSRect) {

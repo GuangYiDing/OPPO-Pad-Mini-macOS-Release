@@ -65,6 +65,12 @@ private final class OPDTopBarDirectTouchGR: NSGestureRecognizer {
     }
 }
 
+enum OPDSplitWingMode: Int {
+    case all = 0
+    case left = 1
+    case right = 2
+}
+
 @MainActor
 final class OPDTopBarView: NSView {
     weak var delegate: OPDTopBarDelegate?
@@ -84,6 +90,13 @@ final class OPDTopBarView: NSView {
     var isSplitLayout = false {
         didSet {
             guard oldValue != isSplitLayout else { return }
+            rebuildItems()
+            layoutComposingStrip()
+        }
+    }
+    var splitWingMode: OPDSplitWingMode = .all {
+        didSet {
+            guard oldValue != splitWingMode else { return }
             rebuildItems()
             layoutComposingStrip()
         }
@@ -345,7 +358,13 @@ final class OPDTopBarView: NSView {
             highlightUndo: highlightUndo
         )
         laidOutItems.removeAll(keepingCapacity: true)
-        if isSplitLayout {
+        if splitWingMode != .all {
+            let split = specs.firstIndex(where: { $0.isFlexible }) ?? ((specs.count + 1) / 2)
+            let slice: [OPDTopBarItem] = (splitWingMode == .left)
+                ? Array(specs.prefix(split))
+                : Array(specs.dropFirst(split))
+            layoutItems(slice, in: bounds)
+        } else if isSplitLayout {
             let wings = OPDKeyboardGeometry.wings(in: bounds)
             let split = specs.firstIndex(where: { $0.isFlexible }) ?? ((specs.count + 1) / 2)
             layoutItems(Array(specs.prefix(split)), in: wings.left)
@@ -400,9 +419,23 @@ final class OPDTopBarView: NSView {
         let preTag = isFloating ? "pf" : "pd"
         let preText = candidateState.preedit.isEmpty ? "…" : candidateState.preedit
         let preTextW = cachedTextMetrics(preText, font: preFont, fontTag: preTag).width
-        let maxPreW = min(bounds.width * 0.30, isFloating ? 96 : 168)
+        let maxPreW = splitWingMode == .left
+            ? min(max(44, bounds.width - 55 - padX - gap), 168)
+            : min(bounds.width * 0.30, isFloating ? 96 : 168)
         let preW = candidateState.preedit.isEmpty ? 0 : round(min(max(preTextW + 18, 44), maxPreW))
-        if isSplitLayout {
+        if splitWingMode == .left {
+            expandRect = NSRect(x: bounds.maxX - 55, y: y, width: 55, height: h)
+            let rawWidth = min(preW, max(0, expandRect.minX - padX - gap))
+            preeditRect = NSRect(x: padX, y: y, width: rawWidth, height: h)
+            candidateClipRect = .zero
+            laidOutCandidates.removeAll(keepingCapacity: true)
+            candidateContentWidth = 0
+            return
+        } else if splitWingMode == .right {
+            preeditRect = .zero
+            expandRect = .zero
+            candidateClipRect = bounds.insetBy(dx: 9, dy: y)
+        } else if isSplitLayout {
             let wings = OPDKeyboardGeometry.wings(in: bounds)
             expandRect = NSRect(x: wings.left.maxX - 55, y: y, width: 55, height: h)
             let rawWidth = min(preW, max(0, expandRect.minX - padX - gap))
@@ -555,9 +588,10 @@ final class OPDTopBarView: NSView {
         let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
         let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isFloating)
 
+        let isSplitStyle = isSplitLayout || splitWingMode != .all
         let rule = isDarkAppearance ? CGColor(gray: 1, alpha: 0.14) : CGColor(gray: 0, alpha: 0.11)
         dividerLayer.backgroundColor = rule
-        dividerLayer.isHidden = isSplitLayout || !candidateState.isComposing
+        dividerLayer.isHidden = isSplitStyle || !candidateState.isComposing
         dividerLayer.frame = CGRect(x: expandRect.minX, y: 10, width: 1, height: max(0, bounds.height - 20))
         let predictions = laidOutItems.filter {
             if case .quickType = $0.item.action { return true }
@@ -566,7 +600,7 @@ final class OPDTopBarView: NSView {
         for (index, divider) in predictionDividers.enumerated() {
             divider.backgroundColor = rule
             if candidateState.isComposing {
-                divider.isHidden = isSplitLayout || (isFloating && (index == 1 || preeditRect.isEmpty))
+                divider.isHidden = isSplitStyle || (isFloating && (index == 1 || preeditRect.isEmpty))
                 let x = index == 0 ? preeditRect.maxX : expandRect.maxX
                 divider.frame = CGRect(x: x, y: 11, width: 1, height: max(0, bounds.height - 22))
             } else {
@@ -639,8 +673,9 @@ final class OPDTopBarView: NSView {
         }
 
         // 2. Scrollable visible candidate chips (only visible chips, each ~50x38 pt cached by word+state!)
+        let isSplitStyle = isSplitLayout || splitWingMode != .all
         candidateClipLayer.frame = candidateClipRect
-        candidateClipLayer.isHidden = isSplitLayout && isGridExpanded
+        candidateClipLayer.isHidden = (splitWingMode == .left) || (isSplitStyle && isGridExpanded)
 
         let candFont = isFloating ? Self.fontCandRegFloating : Self.fontCandRegDocked
         let candTag = isFloating ? "crf" : "crd"
@@ -654,9 +689,9 @@ final class OPDTopBarView: NSView {
 
             let isSel = (c.index == pressedCandidateIdx)
             let isTop = (c.index == candidateState.highlightedIndex)
-            let stateTag = isSel ? 2 : (isTop ? (isSplitLayout ? 3 : 1) : 0)
+            let stateTag = isSel ? 2 : (isTop ? (isSplitStyle ? 3 : 1) : 0)
             let chipKey = "c|\(c.text)|\(stateTag)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(c.frame.width))x\(Int(c.frame.height))@\(scaleTag)"
-            let bg: OPDRGBA? = isSel ? pal.standardKeyPressedBg : (isSplitLayout && isTop ? pal.standardKeyBg : nil)
+            let bg: OPDRGBA? = isSel ? pal.standardKeyPressedBg : (isSplitStyle && isTop ? pal.standardKeyBg : nil)
             let fg = pal.primaryFg
             let img = cachedTextChipImage(
                 cacheKey: chipKey,
@@ -690,7 +725,7 @@ final class OPDTopBarView: NSView {
         // 3. Expand chevron button (44x38 pt, cached once — 0 re-uploads during typing!)
         if expandRect.width > 1 && expandRect.height > 1 {
             let expBg = pressedExpand ? pal.standardKeyPressedBg : OPDRGBA(0, 0, 0, 0)
-            let sym = isGridExpanded == (isFloating || isSplitLayout) ? "chevron.up" : "chevron.down"
+            let sym = isGridExpanded == (isFloating || isSplitStyle) ? "chevron.up" : "chevron.down"
             let expKey = "exp|\(sym)|\(pressedExpand ? 1 : 0)|\(isGridExpanded ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(expandRect.width))x\(Int(expandRect.height))@\(scaleTag)"
             expandLayer.frame = expandRect
             expandLayer.contentsScale = scale

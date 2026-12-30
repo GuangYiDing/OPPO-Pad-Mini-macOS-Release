@@ -68,6 +68,10 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
     func keyboardViewDidPinch(scale: CGFloat, center: CGPoint, ended: Bool, cancelled: Bool) {
         if ended { pinchEnds.append(cancelled) }
     }
+    var resizeEvents: [(delta: NSPoint, corner: OPDKeyboardGeometry.FloatingResizeCorner, ended: Bool, cancelled: Bool)] = []
+    func keyboardViewDidResizeFloating(totalDeltaScreen: NSPoint, corner: OPDKeyboardGeometry.FloatingResizeCorner, ended: Bool, cancelled: Bool) {
+        resizeEvents.append((totalDeltaScreen, corner, ended, cancelled))
+    }
     func keyboardViewDidUpdateTypedContext(_ text: String) {}
     func keyboardViewDidBulkDelete() { bulkDeleteCount += 1 }
     func keyboardViewDidTypeUnicodeText(_ text: String) { typedUnicode.append(text) }
@@ -785,6 +789,261 @@ func runAll() {
     }
     topBar.isSplitLayout = false
     keyView.isSplitLayout = false
+
+    // D10: Dual-Panel Split Mirrors + Per-Wing Top Bars + Lock-Screen Gap Cache + Cross-Wing Chords
+    keyView.frame.size = NSSize(width: 1260, height: 282)
+    keyView.isSplitLayout = true
+    keyView.syncAllLayersNow()
+    let splitWings = OPDKeyboardGeometry.wings(in: keyView.bounds)
+    let leftMirror = OPDSplitWingKeyMirrorView(frame: NSRect(origin: .zero, size: splitWings.left.size), wingTag: 1)
+    let rightMirror = OPDSplitWingKeyMirrorView(frame: NSRect(origin: .zero, size: splitWings.right.size), wingTag: 2)
+    leftMirror.sourceKeyView = keyView
+    leftMirror.wingOffsetX = splitWings.left.minX
+    rightMirror.sourceKeyView = keyView
+    rightMirror.wingOffsetX = splitWings.right.minX
+    let rebuildsBeforeMirror = keyView.keyplaneRebuildCount
+    leftMirror.syncFromSource(dirtyIDs: nil)
+    rightMirror.syncFromSource(dirtyIDs: nil)
+    check(keyView.keyplaneRebuildCount == rebuildsBeforeMirror, "Split wing mirror sync must cause 0 keyplane rebuilds")
+    let leftIDs = leftMirror.mirroredCellIDs()
+    let rightIDs = rightMirror.mirroredCellIDs()
+    check(leftIDs.contains("q") && leftIDs.contains("space_l") && !leftIDs.contains("p"), "Left wing mirror key mismatch")
+    check(rightIDs.contains("y") && rightIDs.contains("p") && rightIDs.contains("space_r") && !rightIDs.contains("q"), "Right wing mirror key mismatch")
+    check(leftIDs.isDisjoint(with: rightIDs), "Left and right wing mirrors must be strictly disjoint")
+
+    // Incremental dirty mirror sync + cross-wing chord + stale-wing isolation (wing 2 sweep must NOT drop wing 1 Shift)
+    bridge.sentReports.removeAll()
+    keyView.injectSyntheticTouchDown(id: 901, point: centerOf("lshift"), wingTag: 1)
+    keyView.sweepStaleSyntheticTouches(liveIDs: [], wingTag: 2)
+    keyView.injectSyntheticTouchDown(id: 902, point: centerOf("p"), wingTag: 2)
+    leftMirror.syncFromSource(dirtyIDs: ["lshift"])
+    rightMirror.syncFromSource(dirtyIDs: ["p"])
+    keyView.injectSyntheticTouchUp(id: 902)
+    keyView.injectSyntheticTouchUp(id: 901)
+    drainRunLoop(timeout: 0.3) {
+        bridge.sentReports.contains { ($0.mods & OPDHidMod.shift) != 0 && $0.keys.contains(OPDHidKey.p) }
+    }
+    check(bridge.sentReports.contains { ($0.mods & OPDHidMod.shift) != 0 && $0.keys.contains(OPDHidKey.p) },
+          "Cross-wing Shift+P chord failed after opposite-wing stale sweep")
+
+    // Active center-gap transition (desktop 0 -> lock-screen 280 -> desktop 0) MUST invalidate atlas cache & re-align BOTH mirrors
+    OPDKeyboardGeometry.activeCenterGap = OPDKeyboardGeometry.lockScreenCenterGap
+    keyView.rebuildLayout()
+    let rebuildsBeforeLockSync = keyView.keyplaneRebuildCount
+    keyView.syncAllLayersNow()
+    check(keyView.keyplaneRebuildCount == rebuildsBeforeLockSync + 1,
+          "activeCenterGap change must miss stale desktop atlas cache and rebuild for lock screen")
+    let lockWings = OPDKeyboardGeometry.wings(in: keyView.bounds)
+    leftMirror.frame = NSRect(origin: .zero, size: lockWings.left.size)
+    leftMirror.wingOffsetX = lockWings.left.minX
+    leftMirror.syncFromSource(dirtyIDs: nil)
+    for id in leftMirror.mirroredCellIDs() {
+        let f = leftMirror.mirroredFrame(for: id)!
+        check(f.minX >= 0 && f.maxX <= lockWings.left.width + 0.5,
+              "Lock-screen left wing mirror key '\(id)' overflows narrowed wing: \(f) vs \(lockWings.left.width)")
+    }
+    rightMirror.frame = NSRect(origin: .zero, size: lockWings.right.size)
+    rightMirror.wingOffsetX = lockWings.right.minX
+    rightMirror.syncFromSource(dirtyIDs: nil)
+    check(rightMirror.mirroredCellCount > 0, "Lock-screen right mirror must contain keys")
+    for id in rightMirror.mirroredCellIDs() {
+        let f = rightMirror.mirroredFrame(for: id)!
+        check(f.minX >= 0 && f.maxX <= lockWings.right.width + 0.5,
+              "Lock-screen right wing mirror key '\(id)' overflows narrowed wing: \(f) vs \(lockWings.right.width)")
+    }
+    OPDKeyboardGeometry.activeCenterGap = 0
+    keyView.rebuildLayout()
+    keyView.syncAllLayersNow()
+
+    // Split-mode contactWingTags survival across same-ID reuse and swipe-off cancel
+    keyView.injectSyntheticTouchDown(id: 903, point: centerOf("q"), wingTag: 1)
+    keyView.injectSyntheticTouchDown(id: 903, point: centerOf("w"), wingTag: 1) // same-ID reuse
+    keyView.sweepStaleSyntheticTouches(liveIDs: [], wingTag: 1)
+    check(!keyView.hasActiveDirectContacts, "Reused split contact on wing 1 must remain sweepable by wing 1")
+    let qSplit = centerOf("q")
+    keyView.injectSyntheticTouchDown(id: 904, point: qSplit, wingTag: 1)
+    keyView.injectSyntheticTouchMove(id: 904, point: NSPoint(x: qSplit.x, y: qSplit.y - 120)) // swipe-off cancel -> suppressedContacts
+    keyView.sweepStaleSyntheticTouches(liveIDs: [], wingTag: 1)
+    check(!keyView.hasActiveDirectContacts, "Swipe-off cancelled split contact must remain sweepable by its originating wing")
+
+    let leftTopBar = OPDTopBarView(frame: NSRect(origin: .zero, size: CGSize(width: splitWings.left.width, height: 54)))
+    let rightTopBar = OPDTopBarView(frame: NSRect(origin: .zero, size: CGSize(width: splitWings.right.width, height: 54)))
+    leftTopBar.isSplitLayout = true
+    leftTopBar.splitWingMode = .left
+    rightTopBar.isSplitLayout = true
+    rightTopBar.splitWingMode = .right
+    leftTopBar.candidateState = snap
+    rightTopBar.candidateState = snap
+    leftTopBar.syncLayerNow()
+    rightTopBar.syncLayerNow()
+    check(leftTopBar.debugCandidateSnapshots().isEmpty, "Left wing top bar must not render candidate chips")
+    check(!rightTopBar.debugCandidateSnapshots().isEmpty, "Right wing top bar must render candidate chips")
+    keyView.isSplitLayout = false
+
+    // D11: Floating Dismiss Button Placement + Resizable Geometry, Continuity, NaN Safety & Corner State Machine
+    let floatNorm = OPDKeyboardLayoutBuilder.topBarItems(context: .normal, isChinese: false, quickTypeCandidates: [], compact: true)
+    let dismissIdx = floatNorm.firstIndex(where: { $0.action == .dismissKeyboard })
+    let moreIdx = floatNorm.firstIndex(where: { $0.action == .openMoreMenu })
+    check(dismissIdx != nil && moreIdx != nil && dismissIdx! + 1 == moreIdx!,
+          "Floating normal top bar must place dismiss button immediately left of '...'")
+    let dockedNorm = OPDKeyboardLayoutBuilder.topBarItems(context: .normal, isChinese: false, quickTypeCandidates: [], compact: false)
+    check(!dockedNorm.contains(where: { $0.action == .dismissKeyboard }),
+          "Docked top bar must NOT add redundant dismiss button")
+    for ctx in [OPDInputContextKind.url, .email, .terminal, .password] {
+        let items = OPDKeyboardLayoutBuilder.topBarItems(context: ctx, isChinese: false, quickTypeCandidates: [], compact: true)
+        check(items.contains(where: { $0.action == .dismissKeyboard }),
+              "Floating top bar missing dismiss button for context \(ctx)")
+    }
+    let floatQT = OPDKeyboardLayoutBuilder.topBarItems(context: .normal, isChinese: false, quickTypeCandidates: ["hello", "help"], compact: true)
+    check(floatQT.contains(where: { $0.action == .dismissKeyboard }), "Floating QuickType bar must keep dismiss button")
+
+    let desktopScr = CGRect(x: 0, y: 0, width: 1260, height: 800)
+    let szCompact = OPDKeyboardGeometry.floatingSize(in: desktopScr, preferredWidth: 300)
+    let szDefault = OPDKeyboardGeometry.floatingSize(in: desktopScr, preferredWidth: OPDKeyboardGeometry.floatingDefaultWidth)
+    let szLarge = OPDKeyboardGeometry.floatingSize(in: desktopScr, preferredWidth: 680)
+    check(szCompact == CGSize(width: 334, height: 334), "Floating resize min clamp failed: \(szCompact)")
+    check(szDefault.width == 420 && szDefault.height > 340 && szDefault.height < 400, "Floating default size unexpected: \(szDefault)")
+    check(szLarge.width == 540 && szLarge.height <= 420, "Floating resize max clamp failed: \(szLarge)")
+
+    // Non-finite & tiny-screen negative tests (must NEVER produce NaN or crash)
+    for bad in [CGFloat.nan, CGFloat.infinity, -CGFloat.infinity] {
+        let safe = OPDKeyboardGeometry.floatingSize(in: desktopScr, preferredWidth: bad)
+        check(safe.width.isFinite && safe.height.isFinite && safe.width >= 334 && safe.width <= 540,
+              "floatingSize must sanitize non-finite width \(bad), got \(safe)")
+    }
+    let tinyScr = CGRect(x: 0, y: 0, width: 280, height: 280)
+    let szTiny = OPDKeyboardGeometry.floatingSize(in: tinyScr, preferredWidth: 420)
+    check(szTiny.width == 280 && szTiny.height == 280, "Tiny screen clamp failed: \(szTiny)")
+
+    let startFloat = CGRect(x: 840, y: 120, width: 420, height: szDefault.height)
+    let nanResized = OPDKeyboardGeometry.resizedFloatingFrame(
+        startFrame: startFloat, deltaScreen: CGPoint(x: CGFloat.nan, y: 0), corner: .bottomRight, in: desktopScr
+    )
+    check(nanResized == startFloat, "Non-finite deltaScreen must leave startFrame unchanged")
+
+    let grownBR = OPDKeyboardGeometry.resizedFloatingFrame(
+        startFrame: startFloat, deltaScreen: CGPoint(x: 80, y: 0), corner: .bottomRight, in: desktopScr
+    )
+    check(grownBR.width == 500 && grownBR.maxX <= desktopScr.maxX && abs(grownBR.maxY - startFloat.maxY) <= 1,
+          "Bottom-right resize near right edge must grow smoothly inward: \(grownBR)")
+    let grownBL = OPDKeyboardGeometry.resizedFloatingFrame(
+        startFrame: startFloat, deltaScreen: CGPoint(x: -80, y: 0), corner: .bottomLeft, in: desktopScr
+    )
+    check(grownBL.width == 500 && abs(grownBL.maxX - startFloat.maxX) <= 1 && abs(grownBL.maxY - startFloat.maxY) <= 1,
+          "Bottom-left resize must anchor top-right: \(grownBL)")
+
+    // Multi-tick OPDFloatingResizeSession regression (cumulative deltas must NEVER re-integrate onto mutated frame; cancel rolls back!)
+    var session = OPDFloatingResizeSession()
+    let tick1 = session.step(currentFrame: startFloat, totalDeltaScreen: CGPoint(x: 10, y: 0), corner: .bottomRight, in: desktopScr, ended: false, cancelled: false)
+    let tick2 = session.step(currentFrame: tick1, totalDeltaScreen: CGPoint(x: 12, y: 0), corner: .bottomRight, in: desktopScr, ended: false, cancelled: false)
+    let tick3 = session.step(currentFrame: tick2, totalDeltaScreen: CGPoint(x: 20, y: 0), corner: .bottomRight, in: desktopScr, ended: false, cancelled: false)
+    check(tick1.width == 430 && tick2.width == 432 && tick3.width == 440,
+          "OPDFloatingResizeSession re-integrated cumulative delta! got \(tick1.width), \(tick2.width), \(tick3.width)")
+    let rolledBack = session.step(currentFrame: tick3, totalDeltaScreen: CGPoint(x: 20, y: 0), corner: .bottomRight, in: desktopScr, ended: true, cancelled: true)
+    check(rolledBack == startFloat && !session.isActive,
+          "OPDFloatingResizeSession cancel must roll back to exact startFrame: got \(rolledBack) vs \(startFloat)")
+    let blTick = session.step(currentFrame: startFloat, totalDeltaScreen: CGPoint(x: -40, y: 0), corner: .bottomLeft, in: desktopScr, ended: true, cancelled: false)
+    check(blTick.width == 460 && !session.isActive, "OPDFloatingResizeSession bottomLeft commit failed: \(blTick)")
+
+    // Screen-change ordering regression: cancel BEFORE reset restores original 420pt;
+    // reset BEFORE cancel loses startFrame and keeps the 500pt preview width.
+    var orderSession = OPDFloatingResizeSession()
+    let preview500 = orderSession.step(currentFrame: startFloat, totalDeltaScreen: CGPoint(x: 80, y: 0), corner: .bottomRight, in: desktopScr, ended: false, cancelled: false)
+    check(preview500.width == 500, "Precondition: live drag preview should be 500pt")
+    let restoredFirst = orderSession.step(currentFrame: preview500, totalDeltaScreen: CGPoint(x: 80, y: 0), corner: .bottomRight, in: desktopScr, ended: true, cancelled: true)
+    orderSession.reset()
+    check(restoredFirst.width == 420 && !orderSession.isActive,
+          "Cancel before reset must restore original 420pt width, got \(restoredFirst.width)")
+    var badOrderSession = OPDFloatingResizeSession()
+    let badPreview = badOrderSession.step(currentFrame: startFloat, totalDeltaScreen: CGPoint(x: 80, y: 0), corner: .bottomRight, in: desktopScr, ended: false, cancelled: false)
+    badOrderSession.reset()
+    let afterResetCancel = badOrderSession.step(currentFrame: badPreview, totalDeltaScreen: CGPoint(x: 80, y: 0), corner: .bottomRight, in: desktopScr, ended: true, cancelled: true)
+    check(afterResetCancel.width == 500,
+          "Reset before cancel documents why order matters: returns preview width 500pt, got \(afterResetCancel.width)")
+
+    // Continuity & monotonicity check across diagonal sweep (regression for 2.33x branch jump)
+    var prevW = OPDKeyboardGeometry.resizedFloatingFrame(
+        startFrame: startFloat, deltaScreen: CGPoint(x: -100, y: -100), corner: .bottomRight, in: desktopScr
+    ).width
+    for dx in stride(from: -98, through: 100, by: 2) {
+        let curW = OPDKeyboardGeometry.resizedFloatingFrame(
+            startFrame: startFloat, deltaScreen: CGPoint(x: CGFloat(dx), y: -100), corner: .bottomRight, in: desktopScr
+        ).width
+        check(curW >= prevW && (curW - prevW) <= 3.0,
+              "Diagonal resize jump or reversal at dx=\(dx): \(prevW) -> \(curW)")
+        prevW = curW
+    }
+
+    // Footer non-overlap across 334, 420, 540 widths and normal/password contexts + corner resize state machine
+    keyView.isCompactFloating = true
+    for ctx in [OPDInputContextKind.normal, .password] {
+        keyView.inputContextKind = ctx
+        let rightBtnID = (ctx == .password) ? "dismiss" : "dictation"
+        for fw: CGFloat in [334, 420, 540] {
+            let sz = OPDKeyboardGeometry.floatingSize(in: desktopScr, preferredWidth: fw)
+            keyView.frame.size = CGSize(width: sz.width, height: sz.height - OPDKeyboardGeometry.floatingBar)
+            keyView.syncAllLayersNow()
+            let globeCell = keyView.cells.first(where: { $0.spec.id == "globe" })!
+            let rightCell = keyView.cells.first(where: { $0.spec.id == rightBtnID })!
+            check(!keyView.resizeLeftCornerRect.isEmpty && !keyView.resizeRightCornerRect.isEmpty, "Resize corner rects empty at \(fw)")
+            check(!keyView.resizeLeftCornerRect.intersects(globeCell.frame), "Left resize corner overlaps globe at \(fw)")
+            check(!keyView.resizeRightCornerRect.intersects(rightCell.frame), "Right resize corner overlaps \(rightBtnID) at \(fw)")
+            check(!keyView.grabberRect.intersects(globeCell.frame) && !keyView.grabberRect.intersects(rightCell.frame), "Grabber overlaps footer buttons at \(fw)")
+        }
+    }
+    keyView.inputContextKind = .normal
+    keyView.frame.size = CGSize(width: 420, height: 315)
+    keyView.syncAllLayersNow()
+    mockDelegate.resizeEvents.removeAll()
+    let brPt = NSPoint(x: keyView.resizeRightCornerRect.midX, y: keyView.resizeRightCornerRect.midY)
+    keyView.injectSyntheticTouchDown(id: 910, point: brPt)
+    check(keyView.isResizingFloatingActive, "Corner touch-down must enter resize mode")
+    keyView.injectSyntheticTouchMove(id: 910, point: NSPoint(x: brPt.x + 24, y: brPt.y + 8))
+    check(mockDelegate.resizeEvents.last?.corner == .bottomRight && mockDelegate.resizeEvents.last?.ended == false,
+          "Corner drag beyond 6 pt threshold must emit live resize event")
+    keyView.injectSyntheticTouchUp(id: 910, cancelled: false, point: NSPoint(x: brPt.x + 24, y: brPt.y + 8))
+    check(!keyView.isResizingFloatingActive && mockDelegate.resizeEvents.last?.ended == true && mockDelegate.resizeEvents.last?.cancelled == false,
+          "Corner touch-up must commit resize cleanly")
+
+    // Dropped touch-end recovery: stale resizeTouch must be cancelled by next .began sweep so keyboard NEVER freezes
+    mockDelegate.resizeEvents.removeAll()
+    keyView.injectSyntheticTouchDown(id: 911, point: brPt)
+    keyView.injectSyntheticTouchMove(id: 911, point: NSPoint(x: brPt.x + 20, y: brPt.y))
+    check(keyView.isResizingFloatingActive, "Precondition: resize active before dropped touch-end")
+    keyView.sweepStaleSyntheticTouches(liveIDs: [])
+    check(!keyView.isResizingFloatingActive, "Stale resizeTouch must clear when absent from live touches")
+    check(mockDelegate.resizeEvents.last?.ended == true && mockDelegate.resizeEvents.last?.cancelled == true,
+          "Stale resizeTouch recovery must emit cancelled end event")
+
+    // Sub-threshold (< 6 pt) bottom-left corner tap must NOT emit resize delegate call and must clear resize mode
+    mockDelegate.resizeEvents.removeAll()
+    let blPt = NSPoint(x: keyView.resizeLeftCornerRect.midX, y: keyView.resizeLeftCornerRect.midY)
+    keyView.injectSyntheticTouchDown(id: 912, point: blPt)
+    keyView.injectSyntheticTouchMove(id: 912, point: NSPoint(x: blPt.x - 3, y: blPt.y))
+    keyView.injectSyntheticTouchUp(id: 912, cancelled: false, point: NSPoint(x: blPt.x - 3, y: blPt.y))
+    check(!keyView.isResizingFloatingActive && mockDelegate.resizeEvents.isEmpty,
+          "Sub-threshold corner tap must not emit resize event or stay stuck")
+
+    // Mode switch (isCompactFloating = false) mid-resize must cancel active resize so keyboard is never deadlocked
+    mockDelegate.resizeEvents.removeAll()
+    keyView.injectSyntheticTouchDown(id: 913, point: blPt)
+    keyView.injectSyntheticTouchMove(id: 913, point: NSPoint(x: blPt.x - 18, y: blPt.y))
+    check(keyView.isResizingFloatingActive, "Precondition: bottom-left resize active before mode switch")
+    keyView.isCompactFloating = false
+    check(!keyView.isResizingFloatingActive, "Leaving floating mode mid-resize must clear isResizingFloatingActive")
+    check(mockDelegate.resizeEvents.last?.ended == true && mockDelegate.resizeEvents.last?.cancelled == true,
+          "Leaving floating mode mid-resize must emit cancelled end callback")
+
+    // Stale pinchPair sweep must NOT trap partner finger in suppressedContacts
+    keyView.frame.size = CGSize(width: 980, height: 260)
+    keyView.syncAllLayersNow()
+    let qPinch = centerOf("q")
+    let tPinch = centerOf("t")
+    keyView.injectSyntheticTouchDown(id: 914, point: qPinch)
+    keyView.injectSyntheticTouchDown(id: 915, point: tPinch)
+    keyView.injectSyntheticTouchMove(id: 915, point: NSPoint(x: qPinch.x + 30, y: qPinch.y))
+    keyView.sweepStaleSyntheticTouches(liveIDs: [])
+    check(!keyView.hasActiveDirectContacts, "Stale pinch sweep must not leave partner finger stuck in suppressedContacts")
 
     // Pinyin partial picks must consume the matching prefix, not the whole composition.
     var conversionFinished = false
