@@ -448,6 +448,164 @@ static void testMultiDisplayOrientationSync() {
     CHECK(!shouldPreserveBuiltinHiDpiScale(2u, 1u), "never apply 1680x2520 HiDPI math to external");
 }
 
+static void testAutoRotateDeferralStateMachine() {
+    AutoRotateDeferral st;
+    autoRotateDeferralInit(st);
+
+    // 1. Idle + not in-flight commits immediately
+    {
+        AutoRotateDecision d = autoRotateRequest(st, 0, 90, true, false, false);
+        CHECK(d.action == kAutoRotateCommitNow && d.targetDeg == 0u && d.animated,
+              "idle auto-rotate commits immediately");
+        CHECK(!st.hasPending, "no pending state after immediate commit");
+    }
+
+    // 2. Same angle is a no-op
+    {
+        AutoRotateDecision d = autoRotateRequest(st, 90, 90, true, true, false);
+        CHECK(d.action == kAutoRotateNone && !st.hasPending,
+              "same-angle auto-rotate is a no-op");
+    }
+
+    // 3. Real 17:00:45 incident replay: 90 -> 0 arrives mid-drag, then returns 0 -> 90 before lift
+    {
+        AutoRotateDecision d1 = autoRotateRequest(st, 0, 90, true, true, false);
+        CHECK(d1.action == kAutoRotateScheduleCheck && d1.delayMs == kAutoRotatePollMs &&
+              st.hasPending && st.pendingDeg == 0u,
+              "mid-drag 90->0 must defer instead of rotating immediately");
+
+        // Still dragging: update keeps deferring without starting settle countdown
+        AutoRotateDecision d2 = autoRotateOnStateUpdate(st, 90, true, false, 1000ULL);
+        CHECK(d2.action == kAutoRotateScheduleCheck && !st.waitingSettle,
+              "active drag prevents settle countdown");
+
+        // Tablet tilts back to 90 before finger lifts -> self-cancels cleanly
+        AutoRotateDecision d3 = autoRotateRequest(st, 90, 90, true, true, false);
+        CHECK(d3.action == kAutoRotateNone && !st.hasPending,
+              "returning to current angle mid-drag cancels deferred rotation");
+    }
+
+    // 4. Mid-drag 90 -> 0 -> 270 coalescing, lift -> 150 ms settle -> commit 270
+    {
+        autoRotateDeferralInit(st);
+        AutoRotateDecision d1 = autoRotateRequest(st, 0, 90, true, true, false);
+        CHECK(d1.action == kAutoRotateScheduleCheck && st.pendingDeg == 0u, "defer 0 deg");
+        AutoRotateDecision d2 = autoRotateRequest(st, 270, 90, false, true, false);
+        CHECK(d2.action == kAutoRotateScheduleCheck && st.pendingDeg == 270u && !st.pendingAnimated,
+              "coalesce latest pending target to 270 deg");
+
+        // Finger lifts at t=2000ms -> starts 150ms settle window (does NOT commit immediately)
+        AutoRotateDecision d3 = autoRotateOnStateUpdate(st, 90, false, false, 2000ULL);
+        CHECK(d3.action == kAutoRotateScheduleCheck && d3.delayMs == kAutoRotateSettleMs &&
+              st.waitingSettle && st.settleStartMs == 2000ULL,
+              "lift starts 150ms settle window");
+
+        // Early check at t=2050ms -> still waits 100ms
+        AutoRotateDecision d4 = autoRotateOnStateUpdate(st, 90, false, false, 2050ULL);
+        CHECK(d4.action == kAutoRotateScheduleCheck && d4.delayMs == 100ULL && st.hasPending,
+              "must not commit before settle window elapses");
+
+        // Periodic poll/reconcile re-requesting the same target during settle at t=2080ms
+        // MUST preserve settle window instead of committing early
+        AutoRotateDecision d4b = autoRotateRequest(st, 270, 90, false, false, false, 2080ULL);
+        CHECK(d4b.action == kAutoRotateScheduleCheck && d4b.delayMs == 70ULL &&
+              st.waitingSettle && st.pendingDeg == 270u,
+              "reconcile request during settle preserves remaining settle window");
+
+        // Second IMU angle arriving during settle at t=2100ms coalesces without bypassing settle
+        AutoRotateDecision d4c = autoRotateRequest(st, 180, 90, true, false, false, 2100ULL);
+        CHECK(d4c.action == kAutoRotateScheduleCheck && d4c.delayMs == 50ULL &&
+              st.waitingSettle && st.pendingDeg == 180u && st.pendingAnimated,
+              "new target during settle coalesces and preserves settle window");
+
+        // New touch lands during settle window at t=2120ms -> cancels settle countdown
+        AutoRotateDecision d5 = autoRotateOnStateUpdate(st, 90, true, false, 2120ULL);
+        CHECK(d5.action == kAutoRotateScheduleCheck && !st.waitingSettle,
+              "re-touch during settle cancels settle countdown");
+
+        // Second lift at t=2500ms -> fresh 150ms settle -> commits at t=2650ms
+        AutoRotateDecision d6 = autoRotateOnStateUpdate(st, 90, false, false, 2500ULL);
+        CHECK(d6.action == kAutoRotateScheduleCheck && d6.delayMs == kAutoRotateSettleMs,
+              "second lift starts fresh settle window");
+        AutoRotateDecision d7 = autoRotateOnStateUpdate(st, 90, false, false, 2650ULL);
+        CHECK(d7.action == kAutoRotateCommitNow && d7.targetDeg == 180u && d7.animated && !st.hasPending,
+              "commits coalesced 180 deg once settle elapses");
+    }
+
+    // 5. Arrival while rotationInFlight=true queues without polling, then drains after completion
+    {
+        autoRotateDeferralInit(st);
+        AutoRotateDecision d1 = autoRotateRequest(st, 180, 90, true, false, true);
+        CHECK(d1.action == kAutoRotateNone && st.hasPending && st.pendingDeg == 180u,
+              "in-flight rotation queues latest target without spin-polling");
+
+        // Still in-flight: stays quiet
+        AutoRotateDecision d2 = autoRotateOnStateUpdate(st, 90, false, true, 3000ULL);
+        CHECK(d2.action == kAutoRotateNone && st.hasPending, "stays queued while in-flight");
+
+        // In-flight completes at t=3100ms -> starts settle -> commits at t=3250ms
+        AutoRotateDecision d3 = autoRotateOnStateUpdate(st, 90, false, false, 3100ULL);
+        CHECK(d3.action == kAutoRotateScheduleCheck && d3.delayMs == kAutoRotateSettleMs,
+              "starts settle after in-flight rotation completes");
+        AutoRotateDecision d4 = autoRotateOnStateUpdate(st, 90, false, false, 3250ULL);
+        CHECK(d4.action == kAutoRotateCommitNow && d4.targetDeg == 180u && d4.animated,
+              "commits queued target after settle");
+    }
+
+    // 6. External display rotation matching pendingDeg self-clears deferral cleanly
+    {
+        autoRotateDeferralInit(st);
+        (void)autoRotateRequest(st, 0, 90, true, true, false);
+        CHECK(st.hasPending && st.pendingDeg == 0u, "pending 0 deg set");
+        AutoRotateDecision d = autoRotateOnStateUpdate(st, 0, false, false, 3500ULL);
+        CHECK(d.action == kAutoRotateNone && !st.hasPending,
+              "external change matching pendingDeg self-clears without rotating");
+    }
+
+    // 7. Pending deferral (waitingSettle==false) when mouse/input was just released
+    //    before the 50 ms poll timer fires MUST enter settle window, NOT commit immediately
+    {
+        autoRotateDeferralInit(st);
+        AutoRotateDecision d1 = autoRotateRequest(st, 0, 90, false, true, false, 5000ULL, kAutoRotateSettleMs, 0ULL);
+        CHECK(d1.action == kAutoRotateScheduleCheck && d1.delayMs == kAutoRotatePollMs &&
+              st.hasPending && !st.waitingSettle,
+              "active drag defers and falls back to default pollMs when 0");
+
+        // Mouse button releases; 5 ms later periodic reconcile calls autoRotateRequest with inputActive=false
+        AutoRotateDecision d2 = autoRotateRequest(st, 0, 90, false, false, false, 5005ULL);
+        CHECK(d2.action == kAutoRotateScheduleCheck && d2.delayMs == kAutoRotateSettleMs &&
+              st.waitingSettle && st.settleStartMs == 5005ULL,
+              "post-release request while hasPending must enter settle window");
+
+        // Clock-regression guard (nowMs < settleStartMs) must not underflow or commit early
+        AutoRotateDecision d3 = autoRotateOnStateUpdate(st, 90, false, false, 5000ULL);
+        CHECK(d3.action == kAutoRotateScheduleCheck && d3.delayMs == kAutoRotateSettleMs && st.hasPending,
+              "clock regression does not underflow or commit early");
+
+        // Commits cleanly once settle window elapses
+        AutoRotateDecision d4 = autoRotateOnStateUpdate(st, 90, false, false, 5155ULL);
+        CHECK(d4.action == kAutoRotateCommitNow && d4.targetDeg == 0u && !st.hasPending,
+              "commits cleanly after settle window");
+
+        // settleMs == 0 commits immediately on release
+        (void)autoRotateRequest(st, 270, 90, true, true, false, 6000ULL);
+        AutoRotateDecision d5 = autoRotateOnStateUpdate(st, 90, false, false, 6010ULL, 0ULL);
+        CHECK(d5.action == kAutoRotateCommitNow && d5.targetDeg == 270u && !st.hasPending,
+              "settleMs==0 commits immediately on release");
+    }
+
+    // 8. Manual override / lock / disable clears pending deferred rotation
+    {
+        autoRotateDeferralInit(st);
+        (void)autoRotateRequest(st, 0, 90, true, true, false);
+        CHECK(st.hasPending, "pending set before clear");
+        autoRotateDeferralClear(st);
+        CHECK(!st.hasPending && !st.waitingSettle, "clear resets all deferral state");
+        AutoRotateDecision d = autoRotateOnStateUpdate(st, 90, false, false, 4000ULL);
+        CHECK(d.action == kAutoRotateNone, "cleared deferral emits nothing");
+    }
+}
+
 int main() {
     testSmmuGuard();
     testPathMappingAndArchive();
@@ -458,8 +616,9 @@ int main() {
     testWiseRgbLux();
     testAutoOrientFailover();
     testMultiDisplayOrientationSync();
+    testAutoRotateDeferralStateMachine();
     if (gFails == 0) {
-        std::printf("orient_host_test: ALL 9 SUITES PASS\n");
+        std::printf("orient_host_test: ALL 10 SUITES PASS\n");
         return 0;
     }
     std::fprintf(stderr, "orient_host_test: %d FAILURES\n", gFails);
