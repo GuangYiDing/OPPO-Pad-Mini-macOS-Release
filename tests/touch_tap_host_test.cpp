@@ -412,6 +412,13 @@ void testSingleTapAndHallCoverGuard() {
     assert(effectiveTapWakeMode(kTapWakeSingle, false) == kTapWakeSingle);
     assert(effectiveTapWakeMode(kTapWakeDouble, true) == kTapWakeOff);
     assert(effectiveTapWakeMode(kTapWakeSingle, true) == kTapWakeOff);
+    assert(effectiveTapWakeMode(kTapWakeDouble, true, true) == kTapWakeOff);
+    assert(effectiveTapWakeMode(kTapWakeSingle, true, true) == kTapWakeOff);
+    // When deep sleep cover-wake is disabled, keep gesture firmware armed while closed so opening
+    // the cover after deep sleep never deadlocks tap-to-wake (closed taps are still filtered via GPIO 88).
+    assert(effectiveTapWakeMode(kTapWakeDouble, true, false) == kTapWakeDouble);
+    assert(effectiveTapWakeMode(kTapWakeSingle, true, false) == kTapWakeSingle);
+    assert(effectiveTapWakeMode(kTapWakeOff, true, false) == kTapWakeOff);
     assert(effectiveTapWakeMode(99u, false) == kTapWakeOff);
 
     // Switching double-tap <-> single-tap while dark re-arms with the new gesture bit cleanly;
