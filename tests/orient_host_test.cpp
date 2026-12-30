@@ -446,6 +446,123 @@ static void testMultiDisplayOrientationSync() {
     // 4. Built-in HiDPI scale preservation guard (never apply 1680x2520 math to external monitor)
     CHECK(shouldPreserveBuiltinHiDpiScale(1u, 1u), "preserve HiDPI on builtin");
     CHECK(!shouldPreserveBuiltinHiDpiScale(2u, 1u), "never apply 1680x2520 HiDPI math to external");
+
+    // 5. Built-in Mirror Master auto-promotion (AirPlay / external mirroring)
+    {
+        // 5a. Fresh AirPlay mirror connect: AppleTV (id=3) defaults as Mirror Master -> promote builtin (id=1)
+        const OnlineDisplayInfo airplayConnect[2] = {
+            { 1u, true,  false, true, 3u, 270u, 1680u, 2520u },
+            { 3u, false, true,  true, 0u, 0u,   3840u, 2160u },
+        };
+        const BuiltinMirrorMasterPlan p1 = planBuiltinMirrorMaster(airplayConnect, 2u, 3u, 0u);
+        CHECK(p1.shouldPromote && p1.builtinDisplayId == 1u && p1.prevMasterDisplayId == 3u &&
+              p1.slaveCount == 1u && p1.slaveDisplayIds[0] == 3u && p1.nextLastPromotedMasterId == 3u,
+              "fresh AirPlay mirror promotes built-in display to Mirror Master");
+
+        // 5b. Steady state after promotion: builtin (id=1) is Master, AppleTV (id=3) mirrors 1 -> no-op
+        const OnlineDisplayInfo airplaySteady[2] = {
+            { 1u, true,  true,  true, 0u, 270u, 1680u, 2520u },
+            { 3u, false, false, true, 1u, 0u,   2520u, 1680u },
+        };
+        const BuiltinMirrorMasterPlan p2 = planBuiltinMirrorMaster(airplaySteady, 2u, 1u, p1.nextLastPromotedMasterId);
+        CHECK(!p2.shouldPromote && p2.nextLastPromotedMasterId == 3u,
+              "already built-in master stays idle and preserves session token");
+
+        // 5c. User explicitly selects "Optimize for AppleTV" during same session -> do not fight user
+        const BuiltinMirrorMasterPlan p3 = planBuiltinMirrorMaster(airplayConnect, 2u, 3u, p2.nextLastPromotedMasterId);
+        CHECK(!p3.shouldPromote && p3.nextLastPromotedMasterId == 3u,
+              "respects manual external master choice within same mirror session");
+
+        // 5d. User switches to Extended Display -> clears session token and never touches display config
+        const OnlineDisplayInfo extendedMode[2] = {
+            { 1u, true,  true,  false, 0u, 270u, 1680u, 2520u },
+            { 3u, false, false, false, 0u, 0u,   1920u, 1080u },
+        };
+        const BuiltinMirrorMasterPlan p4 = planBuiltinMirrorMaster(extendedMode, 2u, 1u, p3.nextLastPromotedMasterId);
+        CHECK(!p4.shouldPromote && p4.nextLastPromotedMasterId == 0u,
+              "extended mode untouched and resets session token");
+
+        // 5e. Disconnect AirPlay -> resets session token, so next reconnect (even reusing id=3) auto-promotes
+        const OnlineDisplayInfo standalone[1] = {
+            { 1u, true, true, false, 0u, 270u, 1680u, 2520u },
+        };
+        const BuiltinMirrorMasterPlan p5 = planBuiltinMirrorMaster(standalone, 1u, 1u, p2.nextLastPromotedMasterId);
+        CHECK(!p5.shouldPromote && p5.nextLastPromotedMasterId == 0u,
+              "disconnect resets session token");
+        const BuiltinMirrorMasterPlan p6 = planBuiltinMirrorMaster(airplayConnect, 2u, 3u, p5.nextLastPromotedMasterId);
+        CHECK(p6.shouldPromote && p6.builtinDisplayId == 1u && p6.slaveCount == 1u && p6.slaveDisplayIds[0] == 3u,
+              "reconnect reusing same display ID auto-promotes built-in master again");
+
+        // 5f. Multi-external mirror set (ext=3 master, ext=4 & builtin=1 mirror 3) -> moves both externals under builtin
+        const OnlineDisplayInfo multiExt[3] = {
+            { 1u, true,  false, true, 3u, 0u, 1680u, 2520u },
+            { 3u, false, true,  true, 0u, 0u, 3840u, 2160u },
+            { 4u, false, false, true, 3u, 0u, 1920u, 1080u },
+        };
+        const BuiltinMirrorMasterPlan p7 = planBuiltinMirrorMaster(multiExt, 3u, 3u, 0u);
+        CHECK(p7.shouldPromote && p7.builtinDisplayId == 1u && p7.slaveCount == 2u &&
+              p7.slaveDisplayIds[0] == 3u && p7.slaveDisplayIds[1] == 4u,
+              "multi-external mirror set re-parents all mirrored externals under built-in display");
+    }
+
+    // 6. Mirrored external display one-time portrait -> landscape stream upgrade state machine
+    {
+        const OnlineDisplayInfo mirroredPortrait[2] = {
+            { 1u, true,  true,  true, 0u, 0u,   1680u, 2520u },
+            { 3u, false, false, true, 1u, 0u,   1680u, 2520u },
+        };
+        const OnlineDisplayInfo mirroredPortrait180[2] = {
+            { 1u, true,  true,  true, 0u, 180u, 1680u, 2520u },
+            { 3u, false, false, true, 1u, 0u,   1680u, 2520u },
+        };
+        const OnlineDisplayInfo mirroredLandscape90[2] = {
+            { 1u, true,  true,  true, 0u, 90u,  1680u, 2520u },
+            { 3u, false, false, true, 1u, 0u,   2520u, 1680u },
+        };
+        const OnlineDisplayInfo mirroredLandscape270[2] = {
+            { 1u, true,  true,  true, 0u, 270u, 1680u, 2520u },
+            { 3u, false, false, true, 1u, 0u,   2520u, 1680u },
+        };
+        const OnlineDisplayInfo extMode[2] = {
+            { 1u, true,  true,  false, 0u, 90u, 1680u, 2520u },
+            { 3u, false, false, false, 0u, 0u,  1920u, 1080u },
+        };
+
+        // 6a. Fresh mirror session in portrait (-1 -> 0): seeds portrait stream without refresh
+        const MirrorRefreshPlan r0 = planMirroredExternalRefreshIfNeeded(mirroredPortrait, 2u, 1u, -1);
+        CHECK(!r0.shouldRefresh && r0.nextMirroredOrient == 0,
+              "fresh portrait mirror seeds portrait stream without refresh");
+        // 6b. Portrait 0 -> 180: stays portrait -> no refresh
+        const MirrorRefreshPlan r1 = planMirroredExternalRefreshIfNeeded(mirroredPortrait180, 2u, 1u, r0.nextMirroredOrient);
+        CHECK(!r1.shouldRefresh && r1.nextMirroredOrient == 0,
+              "portrait->portrait skips mirror refresh");
+        // 6c. Pre-rotation check: portrait stream rotating to 90 deg -> one-time upgrade to landscape stream
+        const MirrorRefreshPlan r2pre = planMirroredExternalRefreshForTarget(mirroredPortrait, 2u, 1u, r1.nextMirroredOrient, 90);
+        CHECK(r2pre.shouldRefresh && r2pre.nextMirroredOrient == 1 &&
+              r2pre.builtinDisplayId == 1u && r2pre.slaveCount == 1u && r2pre.slaveDisplayIds[0] == 3u,
+              "portrait stream rotating to landscape triggers one-time pre-rotation upgrade");
+        // 6d. Landscape 90 -> 270: already on landscape stream -> no refresh
+        const MirrorRefreshPlan r3 = planMirroredExternalRefreshIfNeeded(mirroredLandscape270, 2u, 1u, r2pre.nextMirroredOrient);
+        CHECK(!r3.shouldRefresh && r3.nextMirroredOrient == 1,
+              "landscape->landscape skips mirror refresh");
+        // 6e. Landscape -> Portrait (270 -> 0): landscape 2520x1680 stream natively pillarboxes upright
+        //     portrait with full height -> MUST NOT refresh (avoids wallpaper flash!)
+        const MirrorRefreshPlan r4 = planMirroredExternalRefreshIfNeeded(mirroredPortrait, 2u, 1u, r3.nextMirroredOrient);
+        CHECK(!r4.shouldRefresh && r4.nextMirroredOrient == 1,
+              "landscape->portrait keeps landscape stream without detach/re-attach");
+        // 6f. Portrait -> Landscape again after already upgraded -> STILL on landscape stream -> instant, zero refresh!
+        const MirrorRefreshPlan r4b = planMirroredExternalRefreshForTarget(mirroredPortrait, 2u, 1u, r4.nextMirroredOrient, 90);
+        CHECK(!r4b.shouldRefresh && r4b.nextMirroredOrient == 1,
+              "subsequent portrait->landscape stays instant with zero refresh");
+        // 6g. Switch to Window/Extended mode -> resets stream state to -1
+        const MirrorRefreshPlan r5 = planMirroredExternalRefreshIfNeeded(extMode, 2u, 1u, r4b.nextMirroredOrient);
+        CHECK(!r5.shouldRefresh && r5.nextMirroredOrient == -1,
+              "window/extended mode resets mirrored stream tracker");
+        // 6h. Return from Window mode to Mirror mode in landscape -> seeds to 1 (zero refresh ever needed)
+        const MirrorRefreshPlan r6 = planMirroredExternalRefreshIfNeeded(mirroredLandscape90, 2u, 1u, r5.nextMirroredOrient);
+        CHECK(!r6.shouldRefresh && r6.nextMirroredOrient == 1,
+              "re-entering mirror mode in landscape seeds landscape stream directly");
+    }
 }
 
 int main() {

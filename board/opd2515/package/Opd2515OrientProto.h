@@ -1118,4 +1118,165 @@ static inline bool shouldPreserveBuiltinHiDpiScale(uint32_t targetDisplayId,
     return targetDisplayId != 0u && targetDisplayId == builtinDisplayId;
 }
 
+struct BuiltinMirrorMasterPlan {
+    bool     shouldPromote;
+    uint32_t builtinDisplayId;
+    uint32_t prevMasterDisplayId;
+    uint32_t nextLastPromotedMasterId;
+    uint32_t slaveCount;
+    uint32_t slaveDisplayIds[8];
+};
+
+// When an external/AirPlay display enters a mirror set with the built-in 3:2 OLED,
+// macOS defaults to making the external 16:9 display Mirror Master, letterboxing the
+// tablet, breaking full-panel touch coordinate mapping, and shrinking portrait mode.
+// Promote the built-in OLED to Mirror Master once per mirror session (tracked via
+// `lastPromotedMasterId` so an explicit user choice to optimize for the external
+// display during the same session is never fought, and Extended mode is untouched).
+static inline BuiltinMirrorMasterPlan planBuiltinMirrorMaster(const OnlineDisplayInfo *displays,
+                                                              size_t count,
+                                                              uint32_t fallbackMainId,
+                                                              uint32_t lastPromotedMasterId) {
+    BuiltinMirrorMasterPlan plan = {};
+    uint32_t effectiveLast = 0u;
+    if (displays && lastPromotedMasterId != 0u) {
+        for (size_t i = 0u; i < count; ++i) {
+            if (displays[i].displayId == lastPromotedMasterId && displays[i].isInMirrorSet) {
+                effectiveLast = lastPromotedMasterId;
+                break;
+            }
+        }
+    }
+    plan.nextLastPromotedMasterId = effectiveLast;
+    if (!displays || count < 2u) return plan;
+
+    const uint32_t builtinId = selectBuiltinDisplayId(displays, count, fallbackMainId);
+    if (builtinId == 0u) return plan;
+
+    const OnlineDisplayInfo *builtin = nullptr;
+    for (size_t i = 0u; i < count; ++i) {
+        if (displays[i].displayId == builtinId) {
+            builtin = &displays[i];
+            break;
+        }
+    }
+    if (!builtin || !builtin->isInMirrorSet) return plan;
+
+    const uint32_t curMaster = builtin->mirrorsDisplayId;
+    if (curMaster == 0u || curMaster == builtinId) return plan;
+    if (curMaster == effectiveLast) return plan;
+
+    plan.builtinDisplayId = builtinId;
+    plan.prevMasterDisplayId = curMaster;
+    for (size_t i = 0u; i < count && plan.slaveCount < 8u; ++i) {
+        const OnlineDisplayInfo &d = displays[i];
+        if (!isExternalOnlineDisplay(d, builtinId)) continue;
+        if (d.displayId == curMaster || d.mirrorsDisplayId == curMaster) {
+            plan.slaveDisplayIds[plan.slaveCount++] = d.displayId;
+        }
+    }
+    if (plan.slaveCount > 0u) {
+        plan.shouldPromote = true;
+        plan.nextLastPromotedMasterId = curMaster;
+    }
+    return plan;
+}
+
+struct MirrorRefreshPlan {
+    bool     shouldRefresh;
+    uint32_t builtinDisplayId;
+    int32_t  nextMirroredOrient; // -1 = none mirrored, 0 = portrait stream (1440x2160), 1 = landscape stream (2520x1680)
+    uint32_t slaveCount;
+    uint32_t slaveDisplayIds[8];
+};
+
+// Track AirPlay / VirtualDisplay encoder stream orientation across portrait <-> landscape rotations.
+//
+// Why this is asymmetric (one-time upgrade 0 -> 1 only):
+//   - A landscape VirtualDisplay stream (2520x1680, 3:2) renders BOTH landscape (full-height 3:2)
+//     AND portrait (full-height upright 2:3 pillarboxed inside 2520x1680) natively on a 16:9 TV
+//     with zero windowboxing and zero detach/re-attach flicker!
+//   - A portrait VirtualDisplay stream (1440x2160, 2:3 — created when mirroring starts while the
+//     tablet is held upright) windowboxes landscape into a tiny center box on TV if the tablet
+//     later rotates to landscape, because SLSSetDisplayRotation does not rebuild VCPEnc.
+//
+// State transitions of `lastStreamOrient`:
+//   - No external display mirrors `builtinId` -> next = -1, shouldRefresh = false.
+//   - Fresh mirror session (`lastStreamOrient < 0`) -> seed to current orientation (0 or 1),
+//     shouldRefresh = false (AirPlayXPCHelper just initialized VCPEnc for that orientation).
+//   - Already on a landscape stream (`lastStreamOrient == 1`) -> keep next = 1, shouldRefresh = false
+//     for ALL subsequent portrait <-> landscape rotations (zero Extended wallpaper flash!).
+//   - Portrait stream (`lastStreamOrient == 0`) rotating to landscape (`targetOrient == 1`) ->
+//     shouldRefresh = true, next = 1 (one-time upgrade to 2520x1680 for this mirror session).
+static inline MirrorRefreshPlan planMirroredExternalRefreshForTarget(
+    const OnlineDisplayInfo *displays,
+    size_t count,
+    uint32_t fallbackMainId,
+    int32_t lastStreamOrient,
+    int32_t targetBuiltinRotDeg) {
+    MirrorRefreshPlan plan = {};
+    plan.nextMirroredOrient = -1;
+    if (!displays || count < 2u) return plan;
+
+    const uint32_t builtinId = selectBuiltinDisplayId(displays, count, fallbackMainId);
+    if (builtinId == 0u) return plan;
+
+    plan.builtinDisplayId = builtinId;
+    for (size_t i = 0u; i < count && plan.slaveCount < 8u; ++i) {
+        const OnlineDisplayInfo &d = displays[i];
+        if (!isExternalOnlineDisplay(d, builtinId)) continue;
+        if (d.isInMirrorSet && d.mirrorsDisplayId == builtinId) {
+            plan.slaveDisplayIds[plan.slaveCount++] = d.displayId;
+        }
+    }
+    if (plan.slaveCount == 0u) {
+        return plan;
+    }
+
+    const uint32_t norm = normalizeDisplayRotDeg(targetBuiltinRotDeg);
+    const int32_t targetOrient = (norm == 90u || norm == 270u) ? 1 : 0;
+    if (lastStreamOrient < 0) {
+        plan.nextMirroredOrient = targetOrient;
+        return plan;
+    }
+    if (lastStreamOrient == 1) {
+        plan.nextMirroredOrient = 1;
+        return plan;
+    }
+    // lastStreamOrient == 0 (portrait stream): upgrade once when entering landscape
+    if (targetOrient == 1) {
+        plan.shouldRefresh = true;
+        plan.nextMirroredOrient = 1;
+    } else {
+        plan.nextMirroredOrient = 0;
+    }
+    return plan;
+}
+
+static inline MirrorRefreshPlan planMirroredExternalRefreshIfNeeded(
+    const OnlineDisplayInfo *displays,
+    size_t count,
+    uint32_t fallbackMainId,
+    int32_t lastStreamOrient) {
+    MirrorRefreshPlan plan = {};
+    plan.nextMirroredOrient = -1;
+    if (!displays || count < 2u) return plan;
+
+    const uint32_t builtinId = selectBuiltinDisplayId(displays, count, fallbackMainId);
+    if (builtinId == 0u) return plan;
+
+    const OnlineDisplayInfo *builtin = nullptr;
+    for (size_t i = 0u; i < count; ++i) {
+        if (displays[i].displayId == builtinId) {
+            builtin = &displays[i];
+            break;
+        }
+    }
+    if (!builtin) return plan;
+
+    return planMirroredExternalRefreshForTarget(
+        displays, count, fallbackMainId, lastStreamOrient,
+        static_cast<int32_t>(builtin->rotationDeg));
+}
+
 } // namespace opd2515_orient

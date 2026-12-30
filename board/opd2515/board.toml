@@ -155,6 +155,14 @@ timeout = 3
 #    replace `orr w3, w22, w8, lsl #12` with `mov w3, w22` so CADeviceIsVirtualized=1 does not set
 #    copy_surface flag bit 12 (0x1000), which otherwise forces HW-only M2Scaler (absent) and disables
 #    MetalContext::copy_surface GPU fallback, causing Display Mirroring to freeze.
+# 2b. QuartzCore VirtualDisplay::clone_update (26C5035r dyld_shared_cache_arm64e.03 +0x5b20454..+0x5b204a7):
+#    replace `dst->copy_iosurface(src, 0x8000, ...)` (which calls absent HW IOSurfaceAccelerator ->
+#    CA::IOSAManager::create_new_iosa_manager -> SIGABRT when AirPlay / VirtualDisplay mirrors the
+#    Built-in IOMFBDisplay, i.e. "Optimize for Built-in Display") with an autorelease-pool-scoped
+#    `IOMFBDisplay::copy_surface(masterDisplay, dst, src, 0x800, 0, NULL, NULL, NULL, 1.0f)`
+#    (`bl 0x5de2920`) + `CA::OGL::MetalContext::finish()` (`bl 0x5c8ecfc`) + `objc_autoreleasePoolPop`
+#    (`bl 0x7d08d10`), draining every autoreleased MTLCommandBuffer/MTLTexture immediately so
+#    NativeAdrenoMetal's command buffer pool never leaks or hits maxCommandBufferCount.
 # 3. QuartzCore IOMFBDisplay::use_assembly_surface() const (26C5035r
 #    dyld_shared_cache_arm64e.03 +0x5de5d24, VA 0x18e1e5d24): replace `tbnz w9, #0, 0x18e1e5d84`
 #    (09030037, CA_DISABLE_DISPLAY_SCALING) with `b 0x18e1e5d84` (18000014 -> `mov w0, #1`).
@@ -169,6 +177,33 @@ timeout = 3
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
   "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
+  "dyld_shared_cache_arm64e.03,5b20454,20020054e10300aaf00240f9f10317aa,60030054fa0300aa31a28794f90300aa",
+  "dyld_shared_cache_arm64e.03,5b20464,71e8e1f2301ac1da088e4bf800102e1e,e00316aae10317aae2031aaa03008152",
+  "dyld_shared_cache_arm64e.03,5b20474,e00317aa0200905203008052040080d2,04008052050080d2060080d2070080d2",
+  "dyld_shared_cache_arm64e.03,5b20484,050080d2060080d23054f9f210093fd7,00102e1e26090b9480000036c0ae40f9",
+  "dyld_shared_cache_arm64e.03,5b20494,6001003768bb2ed0082541f91f0500b1,000040f919ba0594e00319aa1ca28794",
+  "dyld_shared_cache_arm64e.03,5b204a4,41040054,07000014",
+  # 2d. QuartzCore CA::OGL::MetalContext::get_surface (26C5035r dyld_shared_cache_arm64e.03 +0x5ca8a34):
+  #     change read-only WindowServer::Surface texture usage from 0x11 (ShaderRead|PixelFormatView)
+  #     to 0x15 (ShaderRead|RenderTarget|PixelFormatView). get_surface() caches a single MTLTexture
+  #     at [surface+0xb0] for both source (w20=0) and destination (w20=1) roles; when mirror master
+  #     flips (e.g. AirPlay Window Mode -> Mirror Mode -> auto-promote Built-in), a VirtualDisplay
+  #     surface first cached as source (0x11) is reused as copy destination, causing NativeAdrenoMetal
+  #     to refuse renderCommandEncoder with Refused(AttachmentUsage { BGRA8Unorm }) and freeze.
+  "dyld_shared_cache_arm64e.03,5ca8a34,22028052,a2028052",
+  # 2c. SkyLight CompositorMetal::CopyIOSurfaceToIOSurface (26C5035r dyld_shared_cache_arm64e.01
+  #     +0x24e9040..+0x24e906f, +0x24e917c, +0x24e91e4): when WSScalerSupported() is false (no
+  #     Apple HW M2Scaler), Apple's untested Metal fallback path creates +1 retained src/dst
+  #     MTLTextures via newTextureWithDescriptor:iosurface:plane: and NEVER calls objc_release(),
+  #     leaking two ~32 MiB IOSurfaces every frame in AirPlay Window/App presentation mode until
+  #     WindowServer accumulates ~3.7 GiB of pinned IOSurfaces and aborts in PrepareForUse().
+  #     Skip the always-false WSScalerSupported check and repurpose its dead branch as release
+  #     trampolines that call objc_release(srcTex) + objc_release(dstTex) on both success & error.
+  "dyld_shared_cache_arm64e.01,24e9040,9cb5f997e003003457b6f997a00300b4,20000014e00315aaa2165e95e00314aa",
+  "dyld_shared_cache_arm64e.01,24e9050,55b6f997f60300aae00315aa415c5e95,a0165e957a000014e00315aa9d165e95",
+  "dyld_shared_cache_arm64e.01,24e9060,0800639ee00315aa7a465e950000639e,e00314aa9b165e95600a40f98e000014",
+  "dyld_shared_cache_arm64e.01,24e917c,550900b4340900b4,f5f6ffb4d4f6ffb4",
+  "dyld_shared_cache_arm64e.01,24e91e4,16000014,98ffff17",
   "dyld_shared_cache_arm64e.03,5de5d24,09030037,18000014",
   "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
   # CoreUI CUICreateDisplayShapeAndComputeCornerRadius (26C5035r):

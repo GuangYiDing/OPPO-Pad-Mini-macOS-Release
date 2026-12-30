@@ -465,6 +465,21 @@ static NSString *const kControlStatePath    = @"/tmp/opd2515_control_state.json"
 static NSString *const kNotifControlAction  = @"org.unixnu.opdtouch.ControlAction";
 static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
 
+// Unconstrained borderless black window positioned strictly below the primary display
+// (Cocoa y <= 0) to mask an unmirrored AirPlay/VirtualDisplay during a one-time
+// portrait -> landscape stream upgrade without ever overlapping the built-in OLED.
+@interface OPDMirrorShieldWindow : NSWindow
+@end
+
+@implementation OPDMirrorShieldWindow
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    (void)screen;
+    return frameRect;
+}
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
 @implementation OPDTouchBridge {
     IOHIDManagerRef       _hidMgr;
     IOHIDManagerRef       _touchMgr;
@@ -488,6 +503,10 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     uint32_t _displayScaleMilli;
     BOOL     _hasExternalDisplay;
     int32_t  _externalDisplayRotDeg;
+    uint32_t _lastAutoPromotedMirrorMasterId;
+    int32_t  _mirroredExternalLastOrient;
+    BOOL     _mirrorRefreshInFlight;
+    OPDMirrorShieldWindow *_mirrorShieldWindow;
     dispatch_queue_t _displaySyncQueue;
     dispatch_queue_t _hidIoQueue;
     BOOL     _rotationAnimation;
@@ -586,6 +605,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         _rotationAnimation = NO;
         _rotationHUD = NO;
         _rotationInFlight = NO;
+        _mirroredExternalLastOrient = -1;
+        _mirrorRefreshInFlight = NO;
         _cfg = opd2515_touch::defaultGestureConfig();
         _extKbdSet = [NSMutableSet set];
     }
@@ -617,6 +638,14 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self reconcileDisplayStateFromUnlockDaemon];
     [self checkKernelOrientPropertyAnimated:NO];
     _displayScaleMilli = readCurrentEffectiveScaleMilli(resolveBuiltinDisplayID());
+    auto startDisplays = collectOnlineDisplays();
+    if ([self promoteBuiltinMirrorMasterIfNeeded:startDisplays]) {
+        startDisplays = collectOnlineDisplays();
+    }
+    const auto seedPlan = opd2515_orient::planMirroredExternalRefreshIfNeeded(
+        startDisplays.data(), startDisplays.size(),
+        static_cast<uint32_t>(CGMainDisplayID()), -1);
+    _mirroredExternalLastOrient = seedPlan.nextMirroredOrient;
     [self refreshExternalDisplaySummary];
     [self syncDisplayStateToUnlockDaemon];
     [self notifyStateChanged];
@@ -635,6 +664,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self clearAllKeys];
     [self clearDirectTouchRect];
     [self setCurtainLockActive:NO];
+    [self hideMirrorShield];
+    _mirrorShieldWindow = nil;
     [_pollTimer invalidate];
     _pollTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -809,6 +840,31 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
             return;
         }
         CGDirectDisplayID d = resolveBuiltinDisplayID();
+        // If mirroring started in Portrait (VCPEnc 1440x2160) and we are rotating to
+        // Landscape for the first time in this session, detach the mirrored external(s)
+        // under an off-screen black shield *before* rotating so the TV never flashes
+        // either a tiny windowboxed landscape frame or an Extended Desktop wallpaper.
+        const auto prePlan = (!s->_mirrorRefreshInFlight)
+            ? opd2515_orient::planMirroredExternalRefreshForTarget(
+                  beforeDisplays.data(), beforeDisplays.size(),
+                  static_cast<uint32_t>(CGMainDisplayID()),
+                  s->_mirroredExternalLastOrient, norm)
+            : opd2515_orient::MirrorRefreshPlan{};
+        BOOL preDetached = NO;
+        if (prePlan.shouldRefresh && prePlan.builtinDisplayId != 0u && prePlan.slaveCount > 0u) {
+            s->_mirrorRefreshInFlight = YES;
+            s->_mirroredExternalLastOrient = prePlan.nextMirroredOrient;
+            NSLog(@"[display-mirror] upgrading portrait mirror stream to landscape before rotation (%u slave(s))",
+                  prePlan.slaveCount);
+            [s showMirrorShieldBelowPrimary];
+            if ([s detachMirroredSlavesBelowPrimaryWithPlan:prePlan]) {
+                preDetached = YES;
+            } else {
+                [s hideMirrorShield];
+                s->_mirrorRefreshInFlight = NO;
+            }
+        }
+
         CGError err = callSLSSetDisplayRotation(d, (uint32_t)norm);
         if (err == kCGErrorSuccess) {
             if (savedScale > 0.5 &&
@@ -816,7 +872,9 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
                                                                 static_cast<uint32_t>(builtinBefore))) {
                 preserveHiDPIScale(d, savedScale, savedHz);
             }
-            guardExternalDisplaysAfterRotation(static_cast<uint32_t>(norm), beforeDisplays);
+            if (!preDetached) {
+                guardExternalDisplaysAfterRotation(static_cast<uint32_t>(norm), beforeDisplays);
+            }
             s->_displayRotDeg = readCurrentDisplayRotationDeg();
             s->_displayScaleMilli = readCurrentEffectiveScaleMilli(d);
             s->_cfg.displayRotation = (uint8_t)((s->_displayRotDeg / 90) & 3);
@@ -829,6 +887,30 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
             if (s.onOrientationHUD) {
                 s.onOrientationHUD(s->_displayRotDeg, s->_cfg.rotationLocked, NO);
             }
+        }
+
+        if (preDetached) {
+            if (err != kCGErrorSuccess) {
+                s->_mirroredExternalLastOrient = 0;
+            }
+            // Re-attach mirrored slave(s) after rotation settles so AirPlayXPCHelper
+            // builds the landscape VCPEnc (2520x1680) directly under the black shield.
+            [s reattachMirroredSlavesAfterDelayMs:120 plan:prePlan completion:^{
+                OPDTouchBridge *s2 = weakSelf;
+                if (s2) s2->_rotationInFlight = NO;
+            }];
+            return;
+        }
+
+        if (err == kCGErrorSuccess) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(550 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                OPDTouchBridge *s2 = weakSelf;
+                if (s2 && !s2->_rotationInFlight && !s2->_mirrorRefreshInFlight) {
+                    const auto settled = collectOnlineDisplays();
+                    [s2 checkMirroredExternalRefreshWithDisplays:settled];
+                }
+            });
         }
         s->_rotationInFlight = NO;
     };
@@ -930,6 +1012,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)onSessionDidBecomeActive:(NSNotification *)note {
     (void)note;
     _rotationInFlight = NO;
+    _mirrorRefreshInFlight = NO;
+    [self hideMirrorShield];
     __weak __typeof__(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         OPDTouchBridge *s = weakSelf;
@@ -952,10 +1036,200 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     });
 }
 
+- (void)showMirrorShieldBelowPrimary {
+    if (!_mirrorShieldWindow) {
+        NSRect shieldRect = NSMakeRect(-2048.0, -4096.0, 8192.0, 4096.0);
+        OPDMirrorShieldWindow *w = [[OPDMirrorShieldWindow alloc]
+            initWithContentRect:shieldRect
+                      styleMask:NSWindowStyleMaskBorderless
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        w.opaque = YES;
+        w.backgroundColor = [NSColor blackColor];
+        w.ignoresMouseEvents = YES;
+        w.hasShadow = NO;
+        w.level = NSScreenSaverWindowLevel;
+        w.animationBehavior = NSWindowAnimationBehaviorNone;
+        w.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                               NSWindowCollectionBehaviorStationary |
+                               NSWindowCollectionBehaviorFullScreenAuxiliary |
+                               NSWindowCollectionBehaviorIgnoresCycle;
+        _mirrorShieldWindow = w;
+    }
+    [_mirrorShieldWindow setFrame:NSMakeRect(-2048.0, -4096.0, 8192.0, 4096.0) display:YES];
+    [_mirrorShieldWindow orderFrontRegardless];
+}
+
+- (void)hideMirrorShield {
+    if (_mirrorShieldWindow) {
+        [_mirrorShieldWindow orderOut:nil];
+    }
+}
+
+- (BOOL)detachMirroredSlavesBelowPrimaryWithPlan:(opd2515_orient::MirrorRefreshPlan)plan {
+    const CGRect primaryBounds = CGDisplayBounds(static_cast<CGDirectDisplayID>(plan.builtinDisplayId));
+    const int32_t belowY = (int32_t)llround(primaryBounds.origin.y + primaryBounds.size.height);
+    CGDisplayConfigRef cfg1 = NULL;
+    CGError rc1 = CGBeginDisplayConfiguration(&cfg1);
+    if (rc1 == kCGErrorSuccess && cfg1) {
+        int32_t nextX = (int32_t)llround(primaryBounds.origin.x);
+        for (uint32_t i = 0u; rc1 == kCGErrorSuccess && i < plan.slaveCount; ++i) {
+            const CGDirectDisplayID sid = static_cast<CGDirectDisplayID>(plan.slaveDisplayIds[i]);
+            rc1 = CGConfigureDisplayMirrorOfDisplay(cfg1, sid, kCGNullDirectDisplay);
+            if (rc1 == kCGErrorSuccess) {
+                (void)CGConfigureDisplayOrigin(cfg1, sid, nextX, belowY);
+                nextX += 1920;
+            }
+        }
+        if (rc1 == kCGErrorSuccess) {
+            rc1 = CGCompleteDisplayConfiguration(cfg1, kCGConfigureForSession);
+        } else {
+            CGCancelDisplayConfiguration(cfg1);
+        }
+    }
+    if (rc1 != kCGErrorSuccess) {
+        NSLog(@"[display-mirror] refresh detach failed: %d", (int)rc1);
+        return NO;
+    }
+    return YES;
+}
+
+- (void)reattachMirroredSlavesAfterDelayMs:(int64_t)delayMs
+                                      plan:(opd2515_orient::MirrorRefreshPlan)plan
+                                completion:(nullable void (^)(void))completion {
+    __weak __typeof__(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        OPDTouchBridge *s = weakSelf;
+        if (!s) {
+            if (completion) completion();
+            return;
+        }
+        if (!isSessionOnConsole()) {
+            [s hideMirrorShield];
+            s->_mirrorRefreshInFlight = NO;
+            if (completion) completion();
+            return;
+        }
+        // Only re-attach slaves that are still online (guards against disconnect mid-rotation).
+        const auto curList = collectOnlineDisplays();
+        uint32_t liveSlaves[8] = {};
+        uint32_t liveCount = 0u;
+        for (uint32_t i = 0u; i < plan.slaveCount && liveCount < 8u; ++i) {
+            for (const auto &d : curList) {
+                if (d.displayId == plan.slaveDisplayIds[i]) {
+                    liveSlaves[liveCount++] = plan.slaveDisplayIds[i];
+                    break;
+                }
+            }
+        }
+        if (liveCount == 0u) {
+            [s hideMirrorShield];
+            s->_mirroredExternalLastOrient = -1;
+            s->_mirrorRefreshInFlight = NO;
+            if (completion) completion();
+            return;
+        }
+        const CGDirectDisplayID builtinId = static_cast<CGDirectDisplayID>(plan.builtinDisplayId);
+        CGDisplayConfigRef cfg2 = NULL;
+        CGError rc2 = CGBeginDisplayConfiguration(&cfg2);
+        if (rc2 == kCGErrorSuccess && cfg2) {
+            for (uint32_t i = 0u; rc2 == kCGErrorSuccess && i < liveCount; ++i) {
+                rc2 = CGConfigureDisplayMirrorOfDisplay(
+                    cfg2, static_cast<CGDirectDisplayID>(liveSlaves[i]), builtinId);
+            }
+            if (rc2 == kCGErrorSuccess) {
+                rc2 = CGCompleteDisplayConfiguration(cfg2, kCGConfigurePermanently);
+            } else {
+                CGCancelDisplayConfiguration(cfg2);
+            }
+        }
+        [s hideMirrorShield];
+        NSLog(@"[display-mirror] upgraded %u mirrored external(s) to landscape stream (rc=%d)",
+              liveCount, (int)rc2);
+        [s refreshExternalDisplaySummary];
+        if (completion) completion();
+        // Hold guard briefly so trailing screen-parameter notifications from detach/re-attach
+        // cannot bounce state, then reconcile once.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            OPDTouchBridge *s2 = weakSelf;
+            if (!s2) return;
+            s2->_mirrorRefreshInFlight = NO;
+            const auto settled = collectOnlineDisplays();
+            [s2 checkMirroredExternalRefreshWithDisplays:settled];
+        });
+    });
+}
+
+- (void)checkMirroredExternalRefreshWithDisplays:(const std::vector<opd2515_orient::OnlineDisplayInfo> &)displays {
+    if (!isSessionOnConsole() || _mirrorRefreshInFlight) return;
+    const int32_t prevOrient = _mirroredExternalLastOrient;
+    const auto plan = opd2515_orient::planMirroredExternalRefreshIfNeeded(
+        displays.data(), displays.size(),
+        static_cast<uint32_t>(CGMainDisplayID()),
+        prevOrient);
+    _mirroredExternalLastOrient = plan.nextMirroredOrient;
+    if (!plan.shouldRefresh || plan.builtinDisplayId == 0u || plan.slaveCount == 0u) {
+        return;
+    }
+    NSLog(@"[display-mirror] upgrading portrait mirror stream %d -> %d (%u slave(s))",
+          prevOrient, plan.nextMirroredOrient, plan.slaveCount);
+    [self refreshMirroredExternalsWithPlan:plan];
+}
+
+- (void)refreshMirroredExternalsWithPlan:(opd2515_orient::MirrorRefreshPlan)plan {
+    if (_mirrorRefreshInFlight || !plan.shouldRefresh ||
+        plan.builtinDisplayId == 0u || plan.slaveCount == 0u || !isSessionOnConsole()) {
+        return;
+    }
+    _mirrorRefreshInFlight = YES;
+    [self showMirrorShieldBelowPrimary];
+    if (![self detachMirroredSlavesBelowPrimaryWithPlan:plan]) {
+        [self hideMirrorShield];
+        _mirrorRefreshInFlight = NO;
+        return;
+    }
+    [self reattachMirroredSlavesAfterDelayMs:160 plan:plan completion:nil];
+}
+
+- (BOOL)promoteBuiltinMirrorMasterIfNeeded:(const std::vector<opd2515_orient::OnlineDisplayInfo> &)displays {
+    if (!isSessionOnConsole() || _rotationInFlight || _mirrorRefreshInFlight) return NO;
+    const auto plan = opd2515_orient::planBuiltinMirrorMaster(
+        displays.data(), displays.size(),
+        static_cast<uint32_t>(CGMainDisplayID()),
+        _lastAutoPromotedMirrorMasterId);
+    _lastAutoPromotedMirrorMasterId = plan.nextLastPromotedMasterId;
+    if (!plan.shouldPromote || plan.builtinDisplayId == 0u || plan.slaveCount == 0u) {
+        return NO;
+    }
+
+    CGDisplayConfigRef cfg = NULL;
+    CGError rc = CGBeginDisplayConfiguration(&cfg);
+    if (rc != kCGErrorSuccess || !cfg) {
+        NSLog(@"[display-mirror] CGBeginDisplayConfiguration failed: %d", (int)rc);
+        return NO;
+    }
+    const CGDirectDisplayID builtinId = static_cast<CGDirectDisplayID>(plan.builtinDisplayId);
+    rc = CGConfigureDisplayMirrorOfDisplay(cfg, builtinId, kCGNullDirectDisplay);
+    for (uint32_t i = 0u; rc == kCGErrorSuccess && i < plan.slaveCount; ++i) {
+        rc = CGConfigureDisplayMirrorOfDisplay(cfg, static_cast<CGDirectDisplayID>(plan.slaveDisplayIds[i]), builtinId);
+    }
+    if (rc == kCGErrorSuccess) {
+        rc = CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently);
+    } else {
+        CGCancelDisplayConfiguration(cfg);
+    }
+    NSLog(@"[display-mirror] auto-promoted built-in display %u over %u (%u slave(s), rc=%d)",
+          plan.builtinDisplayId, plan.prevMasterDisplayId, plan.slaveCount, (int)rc);
+    return (rc == kCGErrorSuccess);
+}
+
 - (void)onScreenParametersChanged:(NSNotification *)note {
     (void)note;
-    if (!isSessionOnConsole()) return;
-    const auto curDisplays = collectOnlineDisplays();
+    if (!isSessionOnConsole() || _mirrorRefreshInFlight) return;
+    auto curDisplays = collectOnlineDisplays();
+    if (!_rotationInFlight && [self promoteBuiltinMirrorMasterIfNeeded:curDisplays]) {
+        curDisplays = collectOnlineDisplays();
+    }
     const CGDirectDisplayID builtinId = static_cast<CGDirectDisplayID>(
         opd2515_orient::selectBuiltinDisplayId(curDisplays.data(), curDisplays.size(),
                                                static_cast<uint32_t>(CGMainDisplayID())));
@@ -963,6 +1237,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     // Heal mirrored landscape external displays that inherited a non-zero tablet rotation on hot-plug
     if (!_rotationInFlight) {
         guardExternalDisplaysAfterRotation(static_cast<uint32_t>(nowDeg), curDisplays);
+        curDisplays = collectOnlineDisplays();
     }
     uint32_t nowScale = readCurrentEffectiveScaleMilli(builtinId);
     const BOOL prevHasExt = _hasExternalDisplay;
@@ -983,6 +1258,9 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     if (nowScale != 0u) _displayScaleMilli = nowScale;
     if (changed) {
         [self syncDisplayStateToUnlockDaemon];
+    }
+    if (!_rotationInFlight) {
+        [self checkMirroredExternalRefreshWithDisplays:curDisplays];
     }
 }
 
