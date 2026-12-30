@@ -1256,7 +1256,7 @@ def _safe_extract_archive(archive: Path, dst: Path, zstd_bin: Path | None = None
 
 
 def _space_free_tmp_root() -> str:
-    """Return a whitespace-free temp directory for Autotools/Make builds (DEFAULT_WORKSPACE has spaces)."""
+    """Return a whitespace-free temp directory for Autotools/Make builds."""
     td = tempfile.gettempdir()
     if td and not any(ch.isspace() for ch in td):
         return td
@@ -1784,7 +1784,7 @@ def bootstrap_gpu_toolchain(
 
     # 2. Bison >= 3.7 (macOS ships 2.3; Mesa IR3 parser requires >= 3.7).
     # Build inside a space-free temp dir with space-free --prefix + DESTDIR staging, then wrap
-    # with BISON_PKGDATADIR so spaces in DEFAULT_WORKSPACE (`Application Support`) never break Autotools.
+    # with BISON_PKGDATADIR so spaces in custom workspaces never break Autotools.
     bison_bin = discover_tool(workspace, "bison", min_bison=True)
     if not bison_bin:
         spec = PINNED_TOOLS["bison"]
@@ -1879,7 +1879,7 @@ def main(argv: list[str] | None = None) -> int:
     p_z.add_argument(
         "--workspace",
         type=Path,
-        default=Path("/Library/Application Support/OPDUpdater/builder"),
+        default=Path("/Library/OPDUpdater/builder"),
     )
     args = ap.parse_args(argv)
     if args.cmd == "ensure-zstd":

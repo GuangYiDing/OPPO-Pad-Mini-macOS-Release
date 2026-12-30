@@ -407,6 +407,40 @@ class OtaDefconfigCacheTests(unittest.TestCase):
         self.assertTrue(any(target_sha in c and "fetch" in c for c in git_cmds), f"expected direct commit fetch: {git_cmds}")
 
 
+class BuilderWorkspaceTests(unittest.TestCase):
+    def test_builder_cli_workspace_precedence(self) -> None:
+        for cmd, handler, args in (
+            ("check", "check_builder", []),
+            ("init", "init_builder", []),
+            ("build", "build_from_source_tarball", ["--source-tarball", "src.tar.gz", "--out-dir", "out"]),
+        ):
+            for root, flags, expected in (
+                ("", [], "/Library/OPDUpdater/builder"),
+                ("/custom/root", [], "/custom/root"),
+                ("/custom/root", ["--workspace", "/explicit/path"], "/explicit/path"),
+            ):
+                argv = ["ota_local_build.py", cmd, "--json", *args, *flags]
+                with self.subTest(cmd=cmd, root=root, flags=flags), \
+                     patch.dict(os.environ, OPD_OTA_BUILDER_ROOT=root), \
+                     patch.object(sys, "argv", argv), patch("sys.stdout", new_callable=io.StringIO), \
+                     patch.object(olb, handler, return_value={"ready": True}) as call:
+                    self.assertEqual(olb.main(), 0)
+                    workspace = call.call_args.args[0] if cmd == "check" else call.call_args.kwargs["workspace"]
+                    self.assertEqual(workspace, Path(expected))
+
+    def test_zstd_cli_workspace(self) -> None:
+        import ota_toolchain as otc
+
+        for flags, expected in (
+            ([], "/Library/OPDUpdater/builder"),
+            (["--workspace", "/custom/root"], "/custom/root"),
+        ):
+            with self.subTest(flags=flags), patch("sys.stdout", new_callable=io.StringIO), \
+                 patch.object(otc, "discover_tool", return_value=Path("/bin/zstd")) as discover:
+                self.assertEqual(otc.main(["ensure-zstd", *flags]), 0)
+                discover.assert_called_once_with(Path(expected).resolve(), "zstd")
+
+
 class BuilderImportTests(unittest.TestCase):
     def init(self, ws: Path, source: Path, kind: str) -> dict:
         with patch.object(olb, "ensure_workspace_root_policies", return_value=None), \
@@ -896,7 +930,11 @@ class SafeExtractTarballTests(unittest.TestCase):
                     for p in parts:
                         self.assertTrue(os.path.isabs(p), f"PATH must not contain relative entry: {p!r}")
                     self.assertIn(str(custom_ws.resolve() / "toolchain/bin"), parts)
-                    self.assertIn("/Library/Application Support/OPDUpdater/builder/toolchain/bin", parts)
+                    default_bin = "/Library/OPDUpdater/builder/toolchain/bin"
+                    legacy_bin = "/Library/Application Support/OPDUpdater/builder/toolchain/bin"
+                    self.assertIn(default_bin, parts)
+                    self.assertLess(parts.index(str(custom_ws.resolve() / "toolchain/bin")), parts.index(default_bin))
+                    self.assertLess(parts.index(default_bin), parts.index(legacy_bin))
                     self.assertIn("/opt/homebrew/bin", parts)
                     self.assertIn("/usr/bin", parts)
 

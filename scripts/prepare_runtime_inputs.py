@@ -2109,15 +2109,14 @@ def _ota_gpu_tar_env(
         # to fail with `unable to run program "zstd -d -qq"` on `.tar.zst` companion kits.
         ws_from_unixnu = unixnu_dir.resolve().parent.parent
         raw_env_ws = tar_env.get("OPD_OTA_BUILDER_ROOT", "").strip()
-        ws_from_env = Path(raw_env_ws).resolve() if raw_env_ws else Path("/Library/Application Support/OPDUpdater/builder")
-        extra_bins = [
-            str(ws_from_unixnu / "work/toolchain/bin"),
-            str(ws_from_unixnu / "toolchain/bin"),
-            str(ws_from_env / "work/toolchain/bin"),
-            str(ws_from_env / "toolchain/bin"),
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-        ]
+        workspaces = [ws_from_unixnu]
+        if raw_env_ws:
+            workspaces.append(Path(raw_env_ws).resolve())
+        else:
+            # Keep the old toolchain as a fallback during updater upgrades.
+            workspaces.extend((Path("/Library/OPDUpdater/builder"), Path("/Library/Application Support/OPDUpdater/builder")))
+        extra_bins = [str(ws / sub) for ws in workspaces for sub in ("work/toolchain/bin", "toolchain/bin")]
+        extra_bins.extend(("/opt/homebrew/bin", "/usr/local/bin"))
         cur_path = tar_env.get("PATH", "")
         abs_existing = [p.strip() for p in cur_path.split(":") if os.path.isabs(p.strip())]
         if not abs_existing:

@@ -11,7 +11,7 @@ kernel binaries:
   - `fetch-kernelcache`: downloads ONLY the ~30 MiB unencrypted LZFSE IM4P KernelCache
     directly from Apple's official CDN via HTTP Range requests, decompresses via macOS
     native `/usr/bin/compression_tool`, extracts the arm64 slice, and checks its SHA-256 pin.
-  - `init`: one-command initialization of `/Library/Application Support/OPDUpdater/builder`.
+  - `init`: one-command initialization of `/Library/OPDUpdater/builder`.
   - `build`: safely extracts an Ed25519-verified `opd2515-<release>-src.tar.gz`, performs an
     incremental local build, extracts the 5 ESP payload files + kernel_args into `--out-dir`,
     and emits NDJSON progress events for `opd-updater` / `OPDTouchControl`.
@@ -58,7 +58,8 @@ _add_firmware_pins_search_path(
 from firmware_pins import fingerprint_file, matches_pin, read_pins
 import ota_toolchain as otc
 
-DEFAULT_WORKSPACE = Path("/Library/Application Support/OPDUpdater/builder")
+# The kernel build needs a space-free checkout path, even after resolving symlinks.
+DEFAULT_WORKSPACE = Path("/Library/OPDUpdater/builder")
 DEFAULT_IPSW_URL = (
     "https://updates.cdn-apple.com/2026FallSeed/"
     "53df7654-4865-4259-8dae-30177b76f104/"

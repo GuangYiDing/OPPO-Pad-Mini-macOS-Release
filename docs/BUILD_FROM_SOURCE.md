@@ -310,8 +310,10 @@ clang -arch arm64e -O2 -Wall tools/tablet/opd-hotspot/opd-hotspot.c -framework v
 sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
 ```
 
+**从旧版升级**时，如果之前使用默认工作区 `/Library/Application Support/OPDUpdater/builder/`，请先更新控制中心和后台服务，再按[升级指南第 3.1 节](UPGRADE_GUIDE.md)重新初始化。旧缓存不会自动迁移或删除，更新器的状态目录保持不变。若用 `--workspace` 或 `OPD_OTA_BUILDER_ROOT` 自定义工作区，请确保初始化和后续构建使用同一目录，且解析符号链接后的完整路径不含空格。`--workspace` 仅对本次命令生效。
+
 初始化会自动：
-1. 在默认工作区 `/Library/Application Support/OPDUpdater/builder/` 克隆 `GuangYiDing/UniXNU`（`opd2515` 分支）；
+1. 在默认工作区 `/Library/OPDUpdater/builder/` 克隆 `GuangYiDing/UniXNU`（`opd2515` 分支）；
 2. 通过 HTTP Range 从 Apple 官方 CDN 拉取并校验 `26C5035r` 的 `k114cap` Erase 身份所指定的 KernelCache（当前为 `kernelcache.release.mac17j`，默认 SHA-256 锁定 `d1003b51…`；参见 [#78](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/78)）；
 3. 导入或复用 5 个构建期固件。未指定 `--repo-dir` 时，初始化仅检查固件文件是否存在，不能据此认定已通过 `.pins` 校验。
 

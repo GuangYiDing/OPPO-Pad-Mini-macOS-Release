@@ -209,6 +209,25 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
             payload = {"raw_stdout": r.stdout, "raw_stderr": r.stderr}
         return r.returncode, payload
 
+    def test_init_builder_workspace_precedence(self) -> None:
+        script = self.td / "builder_args.py"
+        script.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+        env = dict(os.environ, OPD_OTA_BUILDER_SCRIPT=str(script))
+        env.pop("OPD_OTA_BUILDER_ROOT", None)
+        env.pop("OPD_OTA_SUPPORT_DIR", None)
+        cmd = [str(self.bin_path), "init-builder", "--skip-toolchain", "--runtime-dir", str(self.td), "--json"]
+        support = {"OPD_OTA_SUPPORT_DIR": str(self.td / "support")}
+        custom = dict(support, OPD_OTA_BUILDER_ROOT=str(self.td / "custom"))
+        for overrides, flags, expected in (
+            ({}, [], "/Library/OPDUpdater/builder"),
+            (support, [], str(self.td / "support/builder")),
+            (custom, [], str(self.td / "custom")),
+            (custom, ["--workspace", str(self.td / "explicit")], str(self.td / "explicit")),
+        ):
+            with self.subTest(expected=expected):
+                args = json.loads(subprocess.check_output(cmd + flags, env={**env, **overrides}, timeout=15))
+                self.assertEqual(args[args.index("--workspace") + 1], expected)
+
     def test_init_builder_drains_both_pipes_before_exit(self) -> None:
         # A verbose clone can fill stderr before the helper closes stdout.
         # Reverse the write order on success to catch a sequential read in either order.

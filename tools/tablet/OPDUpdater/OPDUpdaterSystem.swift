@@ -1087,7 +1087,11 @@ public enum OPDLocalBuilderBridge {
         if let ov = ProcessInfo.processInfo.environment["OPD_OTA_BUILDER_ROOT"], !ov.isEmpty {
             return URL(fileURLWithPath: ov)
         }
-        return OPDSystemProbe.supportDirURL.appendingPathComponent("builder")
+        if let support = ProcessInfo.processInfo.environment["OPD_OTA_SUPPORT_DIR"], !support.isEmpty {
+            return URL(fileURLWithPath: support).appendingPathComponent("builder")
+        }
+        // Keep the kernel checkout outside Application Support. Make needs a space-free path.
+        return URL(fileURLWithPath: "/Library/OPDUpdater/builder")
     }
 
     public static func findOrBootstrapZstd(for archiveName: String) throws -> String {
@@ -1097,6 +1101,7 @@ public enum OPDLocalBuilderBridge {
             var candidates: [String] = [
                 wsURL.appendingPathComponent("work/toolchain/bin/zstd").path,
                 wsURL.appendingPathComponent("toolchain/bin/zstd").path,
+                // Existing installations may still have zstd in the old workspace.
                 "/Library/Application Support/OPDUpdater/builder/toolchain/bin/zstd",
                 "/opt/homebrew/bin/zstd",
                 "/usr/local/bin/zstd",
