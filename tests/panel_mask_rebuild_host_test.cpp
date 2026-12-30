@@ -369,6 +369,8 @@ void test_undo_during_colour(uint32_t previous, int32_t k) {
         if (off != kPccUnit[0] + 4u) return;
         started = true;
         while (!draining && !handedBack) std::this_thread::yield();
+        // A fresh flip or map must already see direct scanout as stopped.
+        CHECK(!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE));
     };
     sysctl_req req{&k, sizeof(k), -1};
     const int rc = sysctlColour(nullptr, nullptr, 0, &req);
@@ -419,8 +421,12 @@ void test_colour_reset_drain() {
     {
         const opd2515_dispgate::Use stalled(gColourGate);
         directUndoReset();
-        CHECK(!handedBack && gDir.live && !opd2515_dpu_set_colour(5100));
+        CHECK(!handedBack && !gDir.live && !opd2515_dpu_set_colour(5100));
     }
+    // Timeout during restart is terminal. No new direct access or late replay.
+    directUndoReset();
+    CHECK(!handedBack && !gDir.live);
+    boot();
     directUndoReset();
     CHECK(handedBack && !gDir.live);
 }

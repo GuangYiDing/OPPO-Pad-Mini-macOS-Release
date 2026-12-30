@@ -1879,7 +1879,7 @@ bool opd2515_dpu_direct_start(void) {
 
     uint32_t fr0 = mmioRd32(gDir.mdss, kIntf1Frame);
     mmioWr32(gDir.smmu, gDir.cbOff + 0x00u, kSctlrOn);
-    gDir.live = true;
+    __atomic_store_n(&gDir.live, true, __ATOMIC_RELEASE);
 
     // 5. Watch for 100 ms: zero faults AND panel 120 Hz frame counter must advance
     uint32_t fsr = 0;
@@ -1893,7 +1893,7 @@ bool opd2515_dpu_direct_start(void) {
         sm8845_usbcon_printf(
             "\r\n[dpu] direct FAULT/STALL after CB%u switch: FSR=0x%08x FAR=0x%08x%08x fr=%u->%u -> ROLLBACK\r\n",
             gDir.bank, fsr, mmioRd32(gDir.smmu, gDir.cbOff + 0x64u), mmioRd32(gDir.smmu, gDir.cbOff + 0x60u), fr0, fr1);
-        gDir.live = false;
+        __atomic_store_n(&gDir.live, false, __ATOMIC_RELEASE);
         restoreBank();
         return false;
     }
@@ -1914,7 +1914,7 @@ bool opd2515_dpu_direct_start(void) {
 }
 
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
-    if (!gDir.live || slot >= kSlots || count == 0u || count > (kSlotBytes / 4096u)) {
+    if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE) || slot >= kSlots || count == 0u || count > (kSlotBytes / 4096u)) {
         return 0u;
     }
     if (gCb3Lock) IOLockLock(gCb3Lock);
@@ -1951,7 +1951,7 @@ static void flipLocked(uint32_t iova, uint32_t stride) {
 
 bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
     const MdssUse use;
-    if (!gDir.live) return false;
+    if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) return false;
     const uint32_t fsr = use.ok && !flipsHeld() ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
     if (fsr & kFsrFault) {
         gDir.faultCount++;
@@ -1963,7 +1963,7 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
         return false;
     }
     if (gCb3Lock) IOLockLock(gCb3Lock);
-    const bool live = gDir.live;   // opd2515_dpu_direct_undo() may have come while this waited: the pipes are the boot picture's then
+    const bool live = __atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE);   // opd2515_dpu_direct_undo() may have come while this waited: the pipes are the boot picture's then
     if (live) flipLocked(iova, stride);
     if (gCb3Lock) IOLockUnlock(gCb3Lock);
     return live;
@@ -1973,7 +1973,7 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
 static void flipsBack(const uint32_t *seen = nullptr) {
     if (gCb3Lock) IOLockLock(gCb3Lock);
     __atomic_store_n(&gFlipHold, 0u, __ATOMIC_RELEASE);
-    if (gDir.live && gDir.lastIova && (!seen || gDir.flipCount != *seen)) flipLocked(gDir.lastIova, gDir.lastStride);
+    if (__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE) && gDir.lastIova && (!seen || gDir.flipCount != *seen)) flipLocked(gDir.lastIova, gDir.lastStride);
     if (gCb3Lock) IOLockUnlock(gCb3Lock);
 }
 
@@ -1996,14 +1996,16 @@ static void directUndo(bool resetting) {
     dpoEmergencyKill(true);
     if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) return;
     opd2515_dispgate::close(gColourGate);
+    // Stop admitting flips and maps before waiting for a colour writer.
+    // Only the caller that retired the live scanout owns the handoff.
+    if (!__atomic_exchange_n(&gDir.live, false, __ATOMIC_SEQ_CST)) return;
+    __atomic_store_n(&native_ufs_dpu_state, 0u, __ATOMIC_RELEASE);
     // Never restore the pipes or bank under an active writer. During reset
     // another CPU may already be stopped, so give up the handoff after 1 ms.
     for (uint32_t us = 0; !opd2515_dispgate::isEmpty(gColourGate); ++us) {
         if (resetting && us >= 1000u) return;
         IODelay(1);
     }
-    if (!__atomic_exchange_n(&gDir.live, false, __ATOMIC_SEQ_CST)) return;
-    __atomic_store_n(&native_ufs_dpu_state, 0u, __ATOMIC_RELEASE);
     // Also called just before every restart: a store to a display without power would keep it from happening.
     const MdssUse use;
     if (use.ok) arefEnd(); // first: the flush below is only taken over with the next transfer, and the wait for it ends after 30 ms
