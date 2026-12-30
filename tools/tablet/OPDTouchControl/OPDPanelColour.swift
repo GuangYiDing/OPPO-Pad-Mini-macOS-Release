@@ -71,7 +71,6 @@ final class OPDPanelColour: ObservableObject {
         pending = nil
         enabled = k != 0
         if enabled { kelvin = k }
-        else { defaults.set(false, forKey: Self.restore) }
         apply(retries: 3)
     }
 

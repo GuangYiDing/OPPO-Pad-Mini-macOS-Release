@@ -47,13 +47,27 @@ struct PanelColourTests {
         let legacy = make()
         legacy.start()
         precondition(!legacy.available && writes == [5100])
+        // Off failing with 4x EBUSY must keep UI, panel and persisted restore flag consistent.
         panel = 0
-        busy = 10
+        busy = 0
         let retry = make()
         retry.start()
+        retry.set(5100)
+        precondition(retry.enabled && retry.kelvin == 5100 && panel == 5100 && prefs.bool(forKey: "panelColourEnabled"))
+        writes.removeAll()
+        busy = 4
         retry.set(0)
         while let task = retry.pending { await task.value }
-        precondition(retry.failed && writes.last == 0 && writes.count < 10)
+        precondition(writes == [0, 0, 0, 0])
+        precondition(retry.failed && retry.enabled && retry.kelvin == 5100 && panel == 5100)
+        precondition(prefs.bool(forKey: "panelColourEnabled"))
+        panel = 0
+        writes.removeAll()
+        let relaunch = make()
+        relaunch.start()
+        precondition(writes == [5100] && relaunch.enabled && relaunch.kelvin == 5100 && panel == 5100)
+        relaunch.set(0)
+        precondition(!relaunch.failed && !relaunch.enabled && panel == 0 && !prefs.bool(forKey: "panelColourEnabled"))
         print("panel_colour_swift_test: ok")
     }
 }
