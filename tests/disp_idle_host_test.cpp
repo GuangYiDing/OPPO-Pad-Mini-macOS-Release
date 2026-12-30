@@ -193,23 +193,27 @@ int main() {
         const uint32_t expected60 = idlePaceDelayNs(30u, 120u, 120u, true);
         assert(expected30 > 0u && expected60 > 0u && expected60 < expected30);
         // afterMs == 0 means disabled (D2 contract).
-        assert(computeIdlePaceNs(30u, 0u, 120u, 120u, 10000ULL * ms, 0ULL, 0ULL, false, false) == 0u);
+        assert(computeIdlePaceNs(30u, 0u, 120u, 120u, 10000ULL * ms, 0ULL, 0ULL, false, false, false) == 0u);
         // Power Free mode bypasses pacing even when completely untouched (OPEN-1).
-        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 10000ULL * ms, 1000ULL * ms, 0ULL, false, true) == 0u);
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 10000ULL * ms, 1000ULL * ms, 0ULL, false, true, false) == 0u);
         // Time-advance triad on touch input (last touch at t=5000ms, window=3000ms):
-        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 4999ULL * ms, 5000ULL * ms, 0ULL, false, false) == 0u); // concurrent future input
-        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 7999ULL * ms, 5000ULL * ms, 0ULL, false, false) == 0u); // 2999ms < 3000ms -> active
-        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 8000ULL * ms, 5000ULL * ms, 0ULL, false, false) == expected30); // exact 3000ms -> paced
-        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 20000ULL * ms, 5000ULL * ms, 0ULL, false, false) == expected30); // post-burst quiet -> paced
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 4999ULL * ms, 5000ULL * ms, 0ULL, false, false, false) == 0u); // concurrent future input
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 7999ULL * ms, 5000ULL * ms, 0ULL, false, false, false) == 0u); // 2999ms < 3000ms -> active
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 8000ULL * ms, 5000ULL * ms, 0ULL, false, false, false) == expected30); // exact 3000ms -> paced
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 20000ULL * ms, 5000ULL * ms, 0ULL, false, false, false) == expected30); // post-burst quiet -> paced
         // External HID input (USB/BT mouse/trackpad) wakes immediately even while touch is stale:
-        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 20000ULL * ms, 5000ULL * ms, 19500ULL * ms, false, false) == 0u);
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 20000ULL * ms, 5000ULL * ms, 19500ULL * ms, false, false, false) == 0u);
         // Active audio/video playback raises quiet floor to 60 fps:
-        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 20000ULL * ms, 5000ULL * ms, 0ULL, true, false) == expected60);
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 20000ULL * ms, 5000ULL * ms, 0ULL, true, false, false) == expected60);
+        // a film at its own pace: never held while the video core decodes, at every ceiling that has a hold
+        for (uint32_t hz : {90u, 120u, 144u})
+            for (uint32_t fps : {24u, 30u, 60u})
+                assert(computeIdlePaceNs(fps, 3000u, hz, hz, 20000ULL * ms, 5000ULL * ms, 0ULL, true, false, true) == 0u);
         // Non-zero sub-minimum afterMs clamps to 200 ms; excessive afterMs clamps to 60000 ms:
-        assert(computeIdlePaceNs(30u, 50u, 120u, 120u, 5199ULL * ms, 5000ULL * ms, 0ULL, false, false) == 0u);
-        assert(computeIdlePaceNs(30u, 50u, 120u, 120u, 5200ULL * ms, 5000ULL * ms, 0ULL, false, false) == expected30);
-        assert(computeIdlePaceNs(30u, 120000u, 120u, 120u, 64999ULL * ms, 5000ULL * ms, 0ULL, false, false) == 0u);
-        assert(computeIdlePaceNs(30u, 120000u, 120u, 120u, 65000ULL * ms, 5000ULL * ms, 0ULL, false, false) == expected30);
+        assert(computeIdlePaceNs(30u, 50u, 120u, 120u, 5199ULL * ms, 5000ULL * ms, 0ULL, false, false, false) == 0u);
+        assert(computeIdlePaceNs(30u, 50u, 120u, 120u, 5200ULL * ms, 5000ULL * ms, 0ULL, false, false, false) == expected30);
+        assert(computeIdlePaceNs(30u, 120000u, 120u, 120u, 64999ULL * ms, 5000ULL * ms, 0ULL, false, false, false) == 0u);
+        assert(computeIdlePaceNs(30u, 120000u, 120u, 120u, 65000ULL * ms, 5000ULL * ms, 0ULL, false, false, false) == expected30);
     }
 
     // setIdleRefresh / setIdleRate resync idlePaceAfterMs across Balanced <-> Saver transitions (OPEN-3).

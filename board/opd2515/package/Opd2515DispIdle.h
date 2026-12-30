@@ -140,10 +140,12 @@ inline uint32_t inferProMotionMode(uint32_t rate, uint32_t refresh, uint32_t pac
 //   - Returns 0 (native userHz) when powerFree, fps==0, afterMs==0, or within afterMs of touch/HID input.
 //   - Non-zero afterMs is bounded to [200, 60000] ms; after quiet window, enforces 60 fps floor during mediaActive.
 inline uint32_t idlePaceDelayNs(uint32_t idleFps, uint32_t userHz, uint32_t panelHz, bool videoActive);
+// videoDecoding: a decoder session of the video core is open (a paused film counts too). No hold then: with it a film of 60 lost
+// 3-8 % of its pictures on the tablet, without it 0-3 of 2400. Sound or encoding alone keeps the 60 fps floor.
 inline uint32_t computeIdlePaceNs(uint32_t idleFps, uint32_t afterMs, uint32_t userHz, uint32_t panelHz,
                                   uint64_t nowNs, uint64_t lastTouchNs, uint64_t lastHidNs,
-                                  bool mediaActive, bool powerFree) {
-    if (powerFree || idleFps < 15u || afterMs == 0u) return 0u;
+                                  bool mediaActive, bool powerFree, bool videoDecoding) {
+    if (powerFree || videoDecoding || idleFps < 15u || afterMs == 0u) return 0u;
     const uint32_t effUserHz = userHz ? userHz : 120u;
     if (idleFps >= effUserHz) return 0u;
     uint32_t clampedMs = afterMs;

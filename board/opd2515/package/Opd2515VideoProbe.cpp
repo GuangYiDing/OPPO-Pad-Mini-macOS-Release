@@ -1434,6 +1434,7 @@ extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, 
     if (outReady) *outReady = gV.ready ? 1u : 0u;
     if (outPowered) *outPowered = gV.core.powered ? 1u : 0u;
     if (outSuspended) *outSuspended = gV.core.suspended ? 1u : 0u;
+    static volatile uint32_t lastDec = 0u, lastEnc = 0u; // written with the lock held
     uint32_t dec = 0u, enc = 0u;
     if (gV.ready && gV.lock && IOLockTryLock(gV.lock)) {
         for (unsigned i = 0u; i < QcomIrisMaxSessions; ++i) {
@@ -1443,9 +1444,13 @@ extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, 
                 else dec++;
             }
         }
+        lastDec = dec;
+        lastEnc = enc;
         IOLockUnlock(gV.lock);
-    } else if (gV.ready && gV.core.usage > 0u) {
-        dec = static_cast<uint32_t>(gV.core.usage);
+    } else if (gV.ready) { // the driver is at work: what was counted last, so that a film does not look like none for a moment
+        dec = lastDec;
+        enc = lastEnc;
+        if (dec == 0u && enc == 0u && gV.core.usage > 0u) dec = static_cast<uint32_t>(gV.core.usage);
     }
     if (outDecSessions) *outDecSessions = dec;
     if (outEncSessions) *outEncSessions = enc;

@@ -318,7 +318,7 @@ extern "C" uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs) {
     const bool mediaActive = (dec > 0u) || (enc > 0u) || (spkActive != 0u) || (opd2515_audio_dp_is_running() != 0);
     return opd2515_dispidle::computeIdlePaceNs(
         fps, afterMs, opd2515_dpu_get_fps(), opd2515_dpu_get_cur_fps(),
-        nowNs, touchNs, hidNs, mediaActive, powerFree);
+        nowNs, touchNs, hidNs, mediaActive, powerFree, dec > 0u);
 }
 extern "C" void opd2515_psci_idle_set_ui_until(uint64_t abs_deadline);
 
