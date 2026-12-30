@@ -313,20 +313,12 @@ bool ensureRptrProbedLocked() {
     const uint32_t ver  = mmioRd32(core, 0x0000u);
     const uint32_t feat = mmioRd32(core, 0x0004u);
     const bool v8 = ((ver >> 28) & 0xfu) >= 8u;
-    uint32_t maxApids = v8 ? (feat & 0x1fffu) : (feat & 0x7ffu);
-    if (maxApids == 0u || maxApids > 4096u) maxApids = 2048u;
-
-    for (uint32_t apid = 0u; apid < maxApids; ++apid) {
-        const uint32_t m = mmioRd32(cmap, apid * 4u);
-        if (m == 0u || m == 0xffffffffu) continue;
-        const uint32_t ppid = v8 ? (m & 0xfffu) : ((m >> 8) & 0xfffu);
-        if (ppid == kRepeaterPpid) {
-            gUsb.rptrApid  = static_cast<int32_t>(apid);
-            gUsb.rptrOwner = mmioRd32(own, apid * 4u);
-            gUsb.rptrWrOk  = (gUsb.rptrOwner & 7u) == 0u;
-            break;
-        }
-    }
+    const auto selected = findRepeaterChannel(v8, feat,
+        [cmap](uint32_t i) { return mmioRd32(cmap, i * 4u); },
+        [own](uint32_t i) { return mmioRd32(own, i * 4u); });
+    gUsb.rptrApid = selected.apid;
+    gUsb.rptrOwner = selected.owner;
+    gUsb.rptrWrOk = selected.writable();
 
     OSSafeReleaseNULL(mCore); OSSafeReleaseNULL(mMap); OSSafeReleaseNULL(mOwn);
     if (gUsb.rptrApid >= 0) {

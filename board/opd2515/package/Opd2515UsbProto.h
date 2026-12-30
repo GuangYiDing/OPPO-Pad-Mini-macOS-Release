@@ -110,6 +110,32 @@ constexpr uint8_t  kRptrRegEnCtl1      = 0x46u;         // bit 7 = 0x80 enable
 constexpr uint8_t  kRptrRegForceEn5    = 0xe8u;         // bit 6 = 0x40 force 19.2 MHz host clock
 constexpr uint8_t  kRptrRegForceVal5   = 0xedu;         // bit 6 = 0x40 host, 0x00 device
 
+// Bus 0, APPS EE0. SPMI v8 allows multiple APIDs for one 13-bit PPID.
+// Match the vendor arbiter: first observer fallback, last local writer.
+// See android_kernel_oppo_sm8845 bff9b447, spmi-pmic-arb.c (v8 APID map).
+struct RepeaterChannel {
+    int32_t apid = -1;
+    uint32_t owner = 0;
+    bool writable() const { return apid >= 0 && (owner & 7u) == 0u; }
+};
+
+template<class ReadMap, class ReadOwner>
+inline RepeaterChannel findRepeaterChannel(bool v8, uint32_t features, ReadMap readMap, ReadOwner readOwner) {
+    RepeaterChannel selected;
+    // Each mapped 0x8000-byte table holds 8192 entries. Never guess a v8 count.
+    uint32_t count = features & (v8 ? 0x1fffu : 0x7ffu);
+    if (!v8 && count == 0u) count = 2048u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t entry = readMap(i);
+        const uint32_t ppid = v8 ? (entry & 0x1fffu) : ((entry >> 8) & 0xfffu);
+        if (ppid != kRepeaterPpid) continue;
+        const RepeaterChannel candidate{static_cast<int32_t>(i), readOwner(i)};
+        if (selected.apid < 0 || candidate.writable()) selected = candidate;
+        if (!v8) break;
+    }
+    return selected;
+}
+
 struct RegPair8 {
     uint8_t reg;
     uint8_t val;
