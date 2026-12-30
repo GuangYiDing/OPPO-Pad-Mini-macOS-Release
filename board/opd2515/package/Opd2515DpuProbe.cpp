@@ -39,7 +39,7 @@
 #include "Opd2515DpWide.h"
 #include "Opd2515DpProto.h"
 
-extern "C" void opd2515_backlight_publish(int pct);
+extern "C" void opd2515_backlight_publish(uint32_t level);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
@@ -1132,7 +1132,7 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
         __atomic_store_n(&gBlAppliedDbv, level, __ATOMIC_RELEASE);
     }
     if (sent && level && !allowHbm && level == __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE))
-        opd2515_backlight_publish(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE));
+        opd2515_backlight_publish(level);
 }
 
 // Smooth 60 Hz (~16 ms) perceptually-uniform DBV ramp for tcs3720 auto-brightness.
@@ -1199,7 +1199,7 @@ static void alsBlRampWorker(void *, wait_result_t) {
             ++stepCount;
             if (myGen == __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE) &&
                 ((nextPct != lastPubPct && (stepCount % 10u) == 0u) || next == tgt)) {
-                opd2515_backlight_publish(nextPct);
+                opd2515_backlight_publish(next);
                 lastPubPct = nextPct;
             }
             if (next == tgt) break;
@@ -1999,24 +1999,20 @@ void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out) {
     out->faults    = gDir.faultCount;
 }
 
-static void requestBacklight(int requested, bool manual) {
+void opd2515_dpu_set_backlight_dbv(uint32_t level) {
     if (opd2515_buttons_is_screen_off()) return;
-    const uint64_t now = mach_absolute_time();
-    if (manual) {
-        uint64_t grace = 0;
-        nanoseconds_to_absolutetime(30000000000ULL, &grace);
-        __atomic_store_n(&gManualUntil, now + grace, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&gAlsRampGen, 1u, __ATOMIC_ACQ_REL);
-    } else if (now < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE)) return;
-    const int pct = static_cast<int>(opd2515_bl::clampPct(requested));
-    __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
-    __atomic_store_n(&gBlTarget, opd2515_bl::dbv(pct), __ATOMIC_RELEASE);
+    if (level < opd2515_bl::dbv(opd2515_bl::kMinPct) || level > opd2515_bl::kMaxDbv) return;
+    uint64_t grace = 0;
+    nanoseconds_to_absolutetime(30000000000ULL, &grace);
+    __atomic_store_n(&gManualUntil, mach_absolute_time() + grace, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gAlsRampGen, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&gBlCurPct, static_cast<int>(opd2515_bl::pctFromDbv(level)), __ATOMIC_RELEASE);
+    __atomic_store_n(&gBlTarget, level, __ATOMIC_RELEASE);
     launchWorker(kMaskBlSet);
 }
 void opd2515_dpu_step_backlight(int deltaPct) {
-    requestBacklight(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE) + deltaPct, true);
+    opd2515_dpu_set_backlight_dbv(opd2515_bl::dbv(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE) + deltaPct));
 }
-void opd2515_dpu_set_backlight_pct(int pct) { requestBacklight(pct, true); }
 
 void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv) {
     if (opd2515_buttons_is_screen_off()) return;
@@ -2042,6 +2038,10 @@ void opd2515_dpu_als_backlight_pct(int pct) {
 
 void opd2515_dpu_als_backlight_cancel(void) {
     __atomic_fetch_add(&gAlsRampGen, 1u, __ATOMIC_ACQ_REL);
+}
+
+uint32_t opd2515_dpu_target_backlight_dbv(void) {
+    return __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE);
 }
 
 uint32_t opd2515_dpu_get_backlight_dbv(void) {

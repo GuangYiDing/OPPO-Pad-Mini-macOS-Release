@@ -1,6 +1,7 @@
 // Gate C real shared-source host unit test for BOE XN254 OLED / DPU 13.0 / DSI0 protocol codec.
 #include <assert.h>
 #include <math.h>
+#include <initializer_list>
 #include <stdio.h>
 #include <string.h>
 #include "../board/opd2515/package/Opd2515DisplayProto.h"
@@ -124,30 +125,33 @@ static void test_dci_p3_edid_chromaticity() {
 
 static void testNativeBrightness() {
     using namespace opd2515_bl;
-    assert(pctFromFixedNits(-1) == 5 && pctFromFixedNits(0) == 5);
-    assert(pctFromFixedNits(300 << 16) == 50 && pctFromFixedNits(INT32_MAX) == 100);
+    assert(dbvFromFixedNits(-1) == dbv(5) && dbvFromFixedNits(0) == dbv(5));
+    assert(pctFromDbv(dbvFromFixedNits(300 << 16)) == 73 && dbvFromFixedNits(INT32_MAX) == kMaxDbv);
     assert(pctFromSlider(0) == 5 && pctFromSlider(65536) == 100);
     assert(pctFromSlider(UINT32_MAX) == 100 && dbv(100) == kDsiBlNormalMax);
     for (int p = 5; p <= 100; ++p) {
         assert(pctFromSlider(slider(p)) == static_cast<unsigned>(p));
-        assert(pctFromFixedNits((6 * p) << 16) == static_cast<unsigned>(p));
+        assert(dbvFromFixedNits(fixedNits(p)) == dbv(p));
         assert(dbv(p) > 0 && dbv(p) <= kDsiBlNormalMax);
         if (p > 5) assert(dbv(p) > dbv(p-1));
     }
 }
 
-// While HDR content is shown macOS asks for up to `headroom` times the nits and draws white darker by as much: white has to keep its light.
-// The light grows with the 2.2 power of the level, as measured on the panel (oledLeakMilliLux in Opd2515AuxProto.h).
-// This is about the value only. That the service publishes it, and that macOS takes it, shows on the tablet alone.
-static double whiteDuringHdr(double headroom, int pct) {
-    using namespace opd2515_bl;
-    const int32_t nits = (6 * pct) << 16, raised = static_cast<int32_t>(nits * headroom);
-    const double level = dbv(static_cast<int>(pctFromFixedNits(nits))), high = dbv(static_cast<int>(pctFromFixedNits(raised)));
-    return pow(high / level, 2.2) / headroom;
-}
+// Independent floating-point reference for the XN254 light model. Above
+// half peak the available gain is limited by normal drive, not HBM.
 static void testHdrKeepsWhite() {
-    for (int p = 5; p <= 100; ++p) assert(fabs(whiteDuringHdr(opd2515_bl::kHeadroom / 65536.0, p) - 1.0) < 0.01);
-    assert(whiteDuringHdr(2.0, 30) > 2.0);   // what macOS assumes without the value
+    using namespace opd2515_bl;
+    assert(kHeadroom == (2u << 16));
+    for (unsigned level = dbv(5); level <= kMaxDbv; ++level) {
+        const double light = pow(double(level) / kMaxDbv, 2.2);
+        assert(fabs(milliNitsFromDbv(level) / (600000.0 * light) - 1) < 0.012);
+        for (double gain : {1.0, 1.25, 1.5, 2.0}) {
+            const double actual = fmin(gain, 1.0 / light);
+            const uint32_t high = dbvFromFixedNits(int32_t(round(light * actual * 600 * 65536)));
+            assert(high <= kMaxDbv && high + 1 >= level);
+            assert(fabs(pow(double(high) / level, 2.2) / actual - 1.0) < 0.018);
+        }
+    }
 }
 
 static void testFpsSwitchBacklightGuard() {
@@ -164,22 +168,18 @@ static void testFpsSwitchBacklightGuard() {
     assert(inFpsSwitchGuard(UINT64_MAX - 1ULL, UINT64_MAX));
     assert(!inFpsSwitchGuard(UINT64_MAX, UINT64_MAX));
 
-    // Real macOS corebrightnessd transient SDR reset (~200 nits -> 33%) right after setDigitalOutMode().
-    const uint32_t resetPct = pctFromFixedNits(200 << 16);
-    assert(resetPct == 33u);
-    assert(shouldIgnoreFpsReconfig(true, resetPct, 72));
-    assert(shouldIgnoreFpsReconfig(true, resetPct, 55));
-    // Same-percentage re-assertion inside guard does not need suppression.
-    assert(!shouldIgnoreFpsReconfig(true, resetPct, 33));
-    assert(!shouldIgnoreFpsReconfig(true, 72u, 72));
-    // Once the guard window expires, normal brightness requests must pass through.
-    assert(!shouldIgnoreFpsReconfig(false, resetPct, 72));
-    assert(!shouldIgnoreFpsReconfig(false, 100u, 55));
-    // Out-of-range currentPct is clamped consistently with clampPct().
-    assert(!shouldIgnoreFpsReconfig(true, kMinPct, 0));
-    assert(shouldIgnoreFpsReconfig(true, 50u, 0));
-    assert(!shouldIgnoreFpsReconfig(true, 100u, 150));
-    assert(shouldIgnoreFpsReconfig(true, 50u, 150));
+    // Real macOS corebrightnessd transient SDR reset (~200 nits -> 61%) right after setDigitalOutMode().
+    const uint32_t reset = dbvFromFixedNits(200 << 16);
+    assert(pctFromDbv(reset) == 61u && reset != dbv(61));
+    // The two raw levels round to the same percentage but are different writes.
+    assert(shouldIgnoreFpsReconfig(true, reset, dbv(61)));
+    assert(!shouldIgnoreFpsReconfig(true, reset, reset));
+    assert(!shouldIgnoreFpsReconfig(false, reset, dbv(61)));
+    assert(shouldIgnoreFpsReconfig(true, reset, dbv(72)));
+    assert(shouldIgnoreFpsReconfig(true, reset, dbv(55)));
+    assert(!shouldIgnoreFpsReconfig(false, dbv(100), dbv(55)));
+    assert(!shouldIgnoreFpsReconfig(true, dbv(5), dbv(5)));
+    assert(!shouldIgnoreFpsReconfig(true, dbv(100), dbv(100)));
 }
 
 static void test_dpu_vblank_irq_state_machine() {
