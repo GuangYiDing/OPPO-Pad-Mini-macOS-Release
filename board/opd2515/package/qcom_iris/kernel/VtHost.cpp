@@ -33,9 +33,8 @@
 // own refuses surfaces it already holds; an IOUserClient2022's 2022 externalMethod; selector 4, IOSurface.framework's
 // IOSurfaceClientLookup: a 0xc68-byte lock result whose fields IOSurfaceClientGet* read, at the client object's offsets less
 // 0x70), which maps it into that process and reports where and how its planes lie; the copy goes through that mapping. The
-// client is the session's: a lookup of a surface it already holds is refused, and the guest's pool hands the same few surfaces
-// out again and again, so what each lookup found is kept by surface ID (the client's reference keeps the surface, and so its
-// ID, alive), and closing the client at the session's end gives every reference and mapping back. A frame to encode is the app's
+// decoder owns one lookup client per cached surface: closing an idle entry releases its mapping even when WebKit
+// replaces its pixel buffer pool without ending the session. A frame to encode is the app's
 // surface, handed to the codec process over XPC: IOSurfaceRoot lets a client look a surface up only when the client's task made
 // it, it is global, or the client knows it already, so it goes as IOSurfaceLookupFromMachPort does, through a send right made by
 // the process's own client (which knows it; found by its IOUserClientCreator) and looked up by the kernel's (selectors 0x23,
@@ -76,6 +75,7 @@ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
 volatile uint32_t vt_host_anew = 1;   // video anew: a jump after a drain gets a new device session (beginsAnew)
 volatile uint64_t vt_host_fast_until;   // mach_absolute_time up to which a session works as fast as it goes (WorkPace), for the CPU's lowest clock
+uint32_t vt_lookup_live = 0;   // across all decoder sessions
 volatile uint32_t vt_host_keep = 1;   // video keep: the pool's surfaces stay ready for the device (VtKeep.h); 0: made ready for each picture
 KeepCounts *vt_host_kept;             // allocated with the first program that decodes
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
@@ -376,6 +376,17 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
 }
 
 
+struct DecodeSurface {
+    IOUserClient *client = nullptr;
+    SurfaceView view{};
+    void close() {
+        if (!client) return;
+        client->clientClose();
+        OSSafeReleaseNULL(client);
+        __atomic_sub_fetch(&vt_lookup_live, 1u, __ATOMIC_RELAXED);
+    }
+};
+
 // --- Sessions ---------------------------------------------------------------------------------------------------------------
 struct Client;
 
@@ -592,7 +603,8 @@ struct Session {
     int64_t outstanding[MaxInputs];
     unsigned outstandingCount = 0;
 
-    // The session's IOSurfaceRootUserClient (opened at its first pixel buffer) and the surfaces it looked up, by ID.
+    DecodeLookups<DecodeSurface> decoded;
+    // Encoder input views have a separate lifetime, through Eemt.
     IOUserClient *surfaces = nullptr;
     IOUserClient *holder = nullptr;   // the process's own client (an encoder's frames are the app's)
     IOLock *surfaceLock = nullptr;
@@ -668,8 +680,7 @@ struct Session {
 
     // The host's own requests to the guest (Dbuf, Demt) and the guest's replies to them.
     uint64_t nextHostRequest = 100;
-    uint64_t awaitedRequest = 0;
-    bool replied = false;
+    GuestWait guestWait;
     int32_t replyError = 0;
     uint8_t replyUuid[16] = {};
     bool replyHasSurface = false;
@@ -977,19 +988,30 @@ __attribute__((noinline)) void replyStatus(Client *c, const Header &h, int32_t e
 // come after a false.
 bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request, bool *sent = nullptr) {
     IOLockLock(s->lock);
-    s->awaitedRequest = request;
-    s->replied = false;
+    if (!s->guestWait.begin(request, be32(buffer + 8))) {
+        // No room to track another late reply. Drain the device; queueFrame
+        // reports an invalid session until the guest replies or replaces it.
+        s->evict = true;
+        IOLockUnlock(s->lock);
+        failed(116, int32_t(request));
+        return false;
+    }
     s->replyHasSurface = false;
     IOLockUnlock(s->lock);
-    if (!sendToGuest(s->client, w, buffer)) return false;
+    if (!sendToGuest(s->client, w, buffer)) {
+        IOLockLock(s->lock);
+        s->guestWait.cancel(false);
+        IOLockUnlock(s->lock);
+        return false;
+    }
     if (sent) *sent = true;
     IOLockLock(s->lock);
     AbsoluteTime deadline;
     clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
-    while (!s->replied && !s->stopping && !s->evict)
-        if (IOLockSleepDeadline(s->lock, &s->replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
-    const bool replied = s->replied;
-    s->awaitedRequest = 0;
+    while (!s->guestWait.replied && !s->stopping && !s->evict)
+        if (IOLockSleepDeadline(s->lock, &s->guestWait.replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+    const bool replied = s->guestWait.replied;
+    s->guestWait.cancel(true);
     IOLockUnlock(s->lock);
     if (!replied) failed(30, int32_t(request));
     return replied;
@@ -1026,11 +1048,11 @@ void forgetSurfaces(Session *s, const uint8_t (*uuids)[16], unsigned count) {
     if (!count) return;
     constexpr size_t kMsgSz = 64 + 16 * MaxCaptureBuffers;
     uint8_t *message = static_cast<uint8_t *>(IOMallocData(kMsgSz));
-    if (!message) return;
+    if (!message) { failed(113, int32_t(count)); return; }
     Writer w(message, kMsgSz);
     w.header(cc("Dfub"), FlagHostRequest, s->uuid, __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED));
     w.uuids(cc(",uu+"), uuids[0], count);
-    sendToGuest(s->client, w, message);
+    if (!sendToGuest(s->client, w, message)) failed(114, int32_t(count));
     IOFreeData(message, kMsgSz);
 }
 
@@ -1078,6 +1100,12 @@ __attribute__((noinline)) IOMemoryDescriptor *surfaceMemory(Session *s, Mapped &
     return memory;
 }
 
+void putDecodeSurface(Session *s, uint32_t id) {
+    IOLockLock(s->surfaceLock);
+    s->decoded.put(id);
+    IOLockUnlock(s->surfaceLock);
+}
+
 // A pool surface for CAPTURE slot `index` (its length already the device's): Dbuf, the layout checked, its pages wired and
 // listed. False, the surface given back, when it does not fit or anything fails.
 __attribute__((noinline)) bool takeSurface(Session *s, unsigned index) {
@@ -1098,12 +1126,14 @@ __attribute__((noinline)) bool takeSurface(Session *s, unsigned index) {
                   char(view.format >> 8), char(view.format), view.planes, view.plane[0].offset, view.plane[1].offset,
                   view.plane[0].bytesPerRow, view.plane[1].bytesPerRow, view.size, view.base, s->captureWidth, s->captureHeight,
                   s->captureStride, m.length);
+        putDecodeSurface(s, view.id);
         forgetSurfaces(s, &uuid, 1);
         return false;
     }
     IOMemoryDescriptor *memory = surfaceMemory(s, m, view);
     if (!memory) {
         failed(81, 0);
+        putDecodeSurface(s, view.id);
         forgetSurfaces(s, &uuid, 1);
         return false;
     }
@@ -1128,6 +1158,7 @@ void dropSurface(Session *s, Mapped &m) {
     m.memory = nullptr;
     m.keep = -1;
     m.bytes = nullptr;
+    putDecodeSurface(s, m.surfaceId);
     m.surfaceId = 0;
 }
 
@@ -1136,7 +1167,8 @@ void dropSurface(Session *s, Mapped &m) {
 __attribute__((noinline)) void bumpSurfaceSeed(Session *s, uint32_t id) {
     if (!id || !s->surfaceLock) return;
     IOLockLock(s->surfaceLock);
-    IOUserClient *client = s->surfaces;
+    DecodeSurface *entry = s->decoded.find(id);
+    IOUserClient *client = entry ? entry->client : nullptr;
     if (client) {
         if (!s->lockResultBuf) s->lockResultBuf = static_cast<uint8_t *>(IOMallocZero(LockResultBytes));
         if (s->lockResultBuf) {
@@ -1175,7 +1207,7 @@ bool setUpDirect(Session *s) {
     // The device's P010 into a 10-bit stream's x420 surfaces, its NV12 into an 8-bit stream's 420v ones.
     if (s->captureP010 != s->tenBit || !directAllowed()) return false;
     s->keep = vt_host_keep && vt_host_kept;
-    for (unsigned i = 0; i < s->captureCount; ++i) {
+    auto query = [&](unsigned i) {
         V4l2Buffer b = {};
         b.index = i; b.type = TypeCaptureMplane; b.memory = MemoryUserPtr; b.length = 1;
         const int r = ioctl(s, IocQuerybuf, &b, sizeof b, sizeof b);
@@ -1189,14 +1221,14 @@ bool setUpDirect(Session *s) {
             m.sgCapacity = m.sg ? SgListBytes : 0;
             if (!m.sg) failed(83, int32_t(i));
         }
-        if (!takeSurface(s, i)) {
-            if (i == 0) return false;
-            giveSurfacesBack(s);
-            for (unsigned j = 0; j < i; ++j) dropSurface(s, s->capture[j]);
-            if (s->keep) s->kept.releaseAll(*vt_host_kept);   // none was queued yet, and a copying session takes none again
-            return false;
-        }
-    }
+        return true;
+    };
+    auto rollback = [&](unsigned taken) {
+        giveSurfacesBack(s);
+        for (unsigned j = 0; j < taken; ++j) dropSurface(s, s->capture[j]);
+        if (s->keep) s->kept.releaseAll(*vt_host_kept);   // not queued yet
+    };
+    if (!prepareDirectSlots(s->captureCount, query, [&](unsigned i) { return takeSurface(s, i); }, rollback)) return false;
     s->direct = true;
     IOLog("vt %u direct, %u surfaces\n", s->v4l2, s->captureCount);
     return true;
@@ -1298,9 +1330,9 @@ __attribute__((noinline)) void changeCapture(Session *s) {
     if (vt_host_kept) s->kept.releaseAll(*vt_host_kept);
     s->direct = false;
     s->captureCount = 0;
-    // The new pool's surfaces may have the old ones' IDs.
+    // The new pool may recycle IDs. No old capture slot remains.
     IOLockLock(s->surfaceLock);
-    s->knownCount = 0;
+    s->decoded.clear();
     IOLockUnlock(s->surfaceLock);
     if (setUpCapture(s, true)) return;
     failed(105, 0);
@@ -1444,6 +1476,7 @@ __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t fra
         copyFrame(s, buffer, surface);
         bumpSurfaceSeed(s, surface.id);
     }
+    putDecodeSurface(s, surface.id);
     // Demt: the frame, decoded into that pixel buffer.
     const bool sync = syncFrame(s, frame);
     const uint64_t emit = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
@@ -2309,8 +2342,7 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
         if (last) {
             // The final piece is the host's request: sent and waited for as one.
             IOLockLock(s->lock);
-            s->awaitedRequest = request;
-            s->replied = false;
+            s->guestWait.begin(request, cc("Eemt"));
             IOLockUnlock(s->lock);
             vt_host_replies = vt_host_replies + 1;
             const bool queued = s->client->send(s->client->transport, message, length);
@@ -2321,8 +2353,8 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
                 clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
                 clock_interval_to_deadline(EncodeReplyMs, kMillisecondScale, &next);
                 clock_interval_to_deadline(EncodeBlockedMs, kMillisecondScale, &blocked);
-                while (!s->replied && !s->stopping && mach_absolute_time() < deadline) {
-                    if (IOLockSleepDeadline(s->lock, &s->replied, next < deadline ? next : deadline, THREAD_UNINT) != THREAD_TIMED_OUT) continue;
+                while (!s->guestWait.replied && !s->stopping && mach_absolute_time() < deadline) {
+                    if (IOLockSleepDeadline(s->lock, &s->guestWait.replied, next < deadline ? next : deadline, THREAD_UNINT) != THREAD_TIMED_OUT) continue;
                     IOLockUnlock(s->lock);
                     releaseEncodes(s, 0, EncodeLate);
                     const unsigned most = mach_absolute_time() >= blocked ? EncodeFull : s->encOwnLock > 1 ? EncodeOwnLock : EncodeLate;
@@ -2331,11 +2363,11 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
                     IOLockLock(s->lock);
                     stood = s->heldEncodeCount != 0;
                 }
-                replied = s->replied;
+                replied = s->guestWait.replied;
                 if (replied && stood) s->encOwnLock = 0;
                 else if (soon) s->encOwnLock = replied && mach_absolute_time() < soon ? s->encOwnLock + (s->encOwnLock < 2) : 0;
             }
-            s->awaitedRequest = 0;
+            s->guestWait.cancel(queued);
             IOLockUnlock(s->lock);
             if (replied && !error) pictureOut(s);
             if (!replied) failed(83, int32_t(request));
@@ -3182,9 +3214,13 @@ void closeDevice(Session *s) {
         if (s->direct) giveSurfacesBack(s);
         for (Mapped &m : s->capture) unmapBuffer(s, m);
         if (vt_host_kept) s->kept.releaseAll(*vt_host_kept);   // after it: till then the device may write to one
+        IOLockLock(s->surfaceLock);
+        s->decoded.clear();
+        IOLockUnlock(s->surfaceLock);
         // What it still said, an error after an error, the next device session's worker would take for that one's.
         IOLockLock(s->lock);
         s->eventTail = s->eventHead;
+        s->guestWait.deviceClosed();
         IOLockUnlock(s->lock);
     }
     s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = s->streamChange = false;
@@ -3198,7 +3234,7 @@ void teardown(Session *s, bool ending) {
         IOLockLock(s->lock);
         s->stopping = true;
         IOLockWakeup(s->lock, &s->events, false);
-        IOLockWakeup(s->lock, &s->replied, false);
+        IOLockWakeup(s->lock, &s->guestWait.replied, false);
         while (s->workerRunning) IOLockSleep(s->lock, &s->workerRunning, THREAD_UNINT);
         IOLockUnlock(s->lock);
         s->stopping = false;
@@ -3684,7 +3720,7 @@ bool makeRoom(Session *self, bool force = false) {
             victim->evict = true;
             IOLockUnlock(victim->lock);
             IOLockWakeup(victim->lock, &victim->events, false);
-            IOLockWakeup(victim->lock, &victim->replied, false);
+            IOLockWakeup(victim->lock, &victim->guestWait.replied, false);
             IOLog("vt %u let go (%u open, last %llu ms)\n", victim->v4l2, open,
                   (now - victim->lastInputAt) * EvictIdleMs / idleTicks);
         }
@@ -3894,7 +3930,7 @@ __attribute__((noinline)) bool beginsAnew(Session *s, bool jump) {
     AbsoluteTime deadline;
     clock_interval_to_deadline(EvictDrainMs, kMillisecondScale, &deadline);
     IOLockLock(s->lock);
-    while (s->draining && s->workerRunning && !s->stopping && (!s->awaitedRequest || s->replied) && mach_absolute_time() < deadline) {
+    while (s->draining && s->workerRunning && !s->stopping && (!s->guestWait.request || s->guestWait.replied) && mach_absolute_time() < deadline) {
         AbsoluteTime soon;   // who else ends a drain wakes nobody
         clock_interval_to_deadline(20, kMillisecondScale, &soon);
         IOLockSleepDeadline(s->lock, &s->drained, soon < deadline ? soon : deadline, THREAD_UNINT);
@@ -3903,7 +3939,7 @@ __attribute__((noinline)) bool beginsAnew(Session *s, bool jump) {
         s->evict = true;
         s->evictDrainUntil = mach_absolute_time();   // it had its time to drain (evictNow)
         IOLockWakeup(s->lock, &s->events, false);
-        IOLockWakeup(s->lock, &s->replied, false);
+        IOLockWakeup(s->lock, &s->guestWait.replied, false);
         while (s->workerRunning) IOLockSleep(s->lock, &s->workerRunning, THREAD_UNINT);
         IOLockUnlock(s->lock);
         return true;
@@ -3928,12 +3964,14 @@ bool goesOn(const Session *s, const Atom &sbuf) {
 int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     IOLockLock(s->lock);   // the worker's idle close reads them
     s->lastInputAt = mach_absolute_time();
+    const bool invalid = s->guestWait.exhausted();
     const bool afterFinish = s->finished;
     s->finished = false;
     s->idleDrained = false;
     IOLockUnlock(s->lock);
     int64_t frame = 0;
     const bool named = paramS64(m, n, cc(",frm"), frame);
+    if (invalid) return named ? refuseFrame(s, frame, -12903) : -12903;
     Param sbf;
     Atom sbuf, sdat;
     if (!param(m, n, cc(",sbf"), sbf) || !find(sbf.value, sbf.size, cc("sbuf"), sbuf) || !find(sbuf.body, sbuf.size, cc("sdat"), sdat)) {
@@ -4170,57 +4208,73 @@ __attribute__((noinline)) void replyEncoderAvailable(Client *c, const Header &h,
     if (buffer) IOFree(buffer, 512);
 }
 
+// Called with surfaceLock held, including the handoff to replySurface.
+__attribute__((noinline)) DecodeSurface *acquireDecodeSurface(Session *s, Client *c, uint32_t id) {
+    return s->decoded.acquire(id, [&](DecodeSurface &e) {
+        e.client = openSurfaceClient(c->task);
+        if (!e.client) return false;
+        __atomic_add_fetch(&vt_lookup_live, 1u, __ATOMIC_RELAXED);
+        if (!s->holder && lookupSurface(e.client, id, e.view)) return true;
+        // WebKit may receive a pool from another process.
+        if (!s->holder) s->holder = processSurfaceClient(c->pid);
+        return s->holder && lookupSurface(e.client, id, e.view, s->holder);
+    });
+}
+
+// Guest replies run on the guest thread, independently of the request dispatch lock.
+__attribute__((noinline)) static int guestReply(Client *c, const Header &h, const uint8_t *m, uint32_t n,
+                                                const uint32_t *surfaces, unsigned surfaceCount) {
+    IOLockLock(c->listLock);
+    Session *s = findSession(c, h.uuid);
+    if (!s) { IOLockUnlock(c->listLock); return 0; }
+    int32_t error = 0;
+    paramS32(m, n, cc(",err"), error);
+    Param uuid;
+    DecodeSurface *surface = nullptr;
+    const bool dbuf = h.type == cc("Dbuf") && !s->encoder;
+    if (dbuf) IOLockLock(s->surfaceLock);
+    IOLockLock(s->lock);
+    const bool pending = s->guestWait.matches(h.request, h.type);
+    const bool wrongType = h.request && s->guestWait.request == h.request && s->guestWait.type != h.type;
+    IOLockUnlock(s->lock);
+    const bool hasBuffer = dbuf && !error && param(m, n, cc(",uui"), uuid) && uuid.size >= 16;
+    if (pending && hasBuffer && surfaceCount) {
+        surface = acquireDecodeSurface(s, c, surfaces[0]);
+        if (!surface) failed(42, int32_t(surfaces[0]));
+    }
+    IOLockLock(s->lock);
+    const auto result = s->guestWait.finish(h.request, h.type, pending, hasBuffer, surface != nullptr);
+    if (result.deliver) {
+        s->replyError = error;
+        s->replyHasSurface = surface != nullptr;
+        if (surface) { s->replySurface = surface->view; memcpy(s->replyUuid, uuid.value, 16); }
+    }
+    IOLockUnlock(s->lock);
+    if (result.unpin) s->decoded.put(surface->view.id);
+    if (dbuf) IOLockUnlock(s->surfaceLock);
+    if (result.giveBack) {
+        uint8_t unused[1][16];
+        memcpy(unused[0], uuid.value, 16);
+        forgetSurfaces(s, unused, 1);
+    }
+    if (result.deliver) IOLockWakeup(s->lock, &s->guestWait.replied, false);
+    if (wrongType) failed(115, int32_t(h.type));
+    else if (h.type == cc("Demt")) {
+        answerFrame(s, 0, 0, h.request);   // a dropped frame's sent from here (sendDemt)
+        forgetDemt(s, h.request);
+        releaseAsync(s);
+        demtDone(s);
+    }
+    IOLockUnlock(c->listLock);
+    return 0;
+}
+
 // One message from the guest, on the guest's thread, with the IDs of the IOSurfaces that came with it.
 int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
     Client *c = static_cast<Client *>(host);
     Header h;
     if (!c || !header(m, n, h)) return -1;
-    // The guest's replies to the host's requests (Dbuf, Demt).
-    if (h.flags & FlagGuestReply) {
-        IOLockLock(c->listLock);
-        Session *s = findSession(c, h.uuid);
-        if (!s) { IOLockUnlock(c->listLock); return 0; }
-        int32_t error = 0;
-        paramS32(m, n, cc(",err"), error);
-        Param uuid;
-        SurfaceView view;
-        bool surface = false;
-        if (h.type == cc("Dbuf") && !error && surfaceCount && param(m, n, cc(",uui"), uuid) && uuid.size >= 16) {
-            IOLockLock(s->surfaceLock);
-            for (unsigned i = 0; i < s->knownCount && !surface; ++i)
-                if (s->known[i].id == surfaces[0]) { view = s->known[i].view; surface = true; }
-            if (!surface) {
-                if (!s->surfaces) s->surfaces = openSurfaceClient(c->task);
-                surface = s->surfaces && !s->holder && lookupSurface(s->surfaces, surfaces[0], view);
-                // A pool another process made (WebKit's: the task may not look it up by ID, kIOReturnNotPermitted): through the
-                // process's own client, as an efrm's frame.
-                if (!surface && s->surfaces) {
-                    if (!s->holder) s->holder = processSurfaceClient(c->pid);
-                    surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);
-                }
-                if (surface && s->knownCount < 48) s->known[s->knownCount++] = {surfaces[0], view};
-            }
-            IOLockUnlock(s->surfaceLock);
-            if (!surface) failed(42, int32_t(surfaces[0]));
-        }
-        IOLockLock(s->lock);
-        if (s->awaitedRequest == h.request) {
-            s->replyError = error;
-            s->replyHasSurface = surface;
-            if (surface) { s->replySurface = view; memcpy(s->replyUuid, uuid.value, 16); }
-            s->replied = true;
-        }
-        IOLockUnlock(s->lock);
-        IOLockWakeup(s->lock, &s->replied, false);
-        if (h.type == cc("Demt")) {
-            answerFrame(s, 0, 0, h.request);   // a dropped frame's sent from here (sendDemt)
-            forgetDemt(s, h.request);
-            releaseAsync(s);
-            demtDone(s);
-        }
-        IOLockUnlock(c->listLock);
-        return 0;
-    }
+    if (h.flags & FlagGuestReply) return guestReply(c, h, m, n, surfaces, surfaceCount);
     IOLockLock(c->lock);
     Session *s = findSession(c, h.uuid);
     switch (h.type) {

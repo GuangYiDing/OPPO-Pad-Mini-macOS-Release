@@ -5,6 +5,7 @@
 // every picture were two fifths of the worker's time at 1080p. Portable: tests/video_host_test.cpp.
 #pragma once
 #include <stdint.h>
+#include "VtWire.h"
 
 namespace vtwire {
 
@@ -75,6 +76,120 @@ constexpr unsigned KeptSurfaces = 24;
 constexpr uint64_t KeptIdleBytes = 384ull << 20, KeptIdleBytesAll = 512ull << 20;
 // Idle for so many takes: the pool has let it go, or the player holds it. Twice the places, so that one in use always comes back sooner.
 constexpr uint32_t KeptAge = 2 * KeptSurfaces;
+
+// Under the session lock. A Dbuf lookup drops that lock, so distinguish
+// ownership at entry from eligibility to deliver when the lookup returns.
+struct GuestWait {
+    uint64_t request = 0;
+    uint32_t type = 0;
+    bool replied = false;
+
+    // A sent Dbuf may still return a UUID after timeout. Reserve space
+    // before sending instead of overwriting a live cancellation record.
+    static constexpr unsigned Capacity = 32;
+    uint64_t cancelled[Capacity]{};
+    unsigned count = 0;
+
+    bool exhausted() const { return count == Capacity; }
+    bool begin(uint64_t id, uint32_t kind) {
+        if (kind == cc("Dbuf") && exhausted()) return false;
+        request = id;
+        type = kind;
+        replied = false;
+        return true;
+    }
+    void cancel(bool sent) {
+        if (sent && request && !replied && type == cc("Dbuf")) cancelled[count++] = request;
+        request = 0;
+    }
+    // Device restart does not end the guest session. Preserve the duty to
+    // return each late UUID until its reply arrives or the guest is gone.
+    void deviceClosed() {
+        request = 0;
+        replied = false;
+    }
+    bool matches(uint64_t id, uint32_t kind) const {
+        return request && request == id && type == kind && !replied;
+    }
+    struct Result { bool deliver, unpin, giveBack; };
+    Result finish(uint64_t id, uint32_t kind, bool pending, bool hasBuffer, bool pinned) {
+        const bool deliver = pending && matches(id, kind);
+        if (deliver) replied = true;
+        bool owned = pending;
+        if (!deliver && kind == cc("Dbuf")) {
+            for (unsigned i = 0; i < count; ++i) {
+                if (cancelled[i] != id) continue;
+                cancelled[i] = cancelled[--count];
+                owned = true;
+                break;
+            }
+        }
+        return {deliver, pinned && !deliver, owned && hasBuffer && (!deliver || !pinned)};
+    }
+};
+
+// Do not borrow guest buffers until the whole capture layout is known.
+template <class Query, class Take, class Rollback>
+bool prepareDirectSlots(unsigned count, Query query, Take take, Rollback rollback) {
+    for (unsigned i = 0; i < count; ++i) if (!query(i)) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        if (take(i)) continue;
+        if (i) rollback(i);
+        return false;
+    }
+    return true;
+}
+
+// IOSurface lookups own task mappings independently of the wired DMA cache.
+// One client per entry makes eviction release exactly that lookup. Serialize
+// with surfaceLock; pin from Dbuf reply through the last worker/firmware use.
+template <class Owner> class DecodeLookups {
+    struct Entry {
+        Owner owner{};
+        uint64_t used = 0;
+        uint32_t id = 0;
+        bool busy = false;
+    };
+    Entry entries_[KeptSurfaces]{};
+    uint64_t clock_ = 0;
+
+public:
+    template <class Open> Owner *acquire(uint32_t id, Open open) {
+        if (!id) return nullptr;
+        Entry *slot = nullptr;
+        for (auto &e : entries_) {
+            if (e.id == id) {
+                if (e.busy) return nullptr;
+                e.busy = true;
+                e.used = ++clock_;
+                return &e.owner;
+            }
+            if (!e.busy && (!slot || e.used < slot->used)) slot = &e;
+        }
+        if (!slot) return nullptr;
+        slot->owner.close();
+        *slot = Entry{};
+        if (!open(slot->owner)) {
+            slot->owner.close();
+            return nullptr;
+        }
+        slot->id = id;
+        slot->busy = true;
+        slot->used = ++clock_;
+        return &slot->owner;
+    }
+    Owner *find(uint32_t id) {
+        for (auto &e : entries_) if (e.id && e.id == id) return &e.owner;
+        return nullptr;
+    }
+    void put(uint32_t id) {
+        for (auto &e : entries_) if (e.id == id) { e.busy = false; return; }
+    }
+    // Only after the capture queue is stopped and its mappings released.
+    void clear() {
+        for (auto &e : entries_) { e.owner.close(); e = Entry{}; }
+    }
+};
 
 // Memory: KeepDiffers differs() const, whether the guest's address still leads to this very memory; void release(). Not thread safe:
 // the session's worker's alone, or whoever tears the session down once that has ended.
