@@ -869,16 +869,10 @@ struct InteractionCoreSwiftTest {
         check(opdFormatMenuBarMetricsTitle(
             showMenuBarMetrics: true,
             kernelAvailable: true,
-            powerMw: -4250,
+            powerMw: -4200,
             shellTempValid: true,
             shellTempC: 36.2
-        ) == "4.2W · 36°C" || opdFormatMenuBarMetricsTitle(
-            showMenuBarMetrics: true,
-            kernelAvailable: true,
-            powerMw: -4250,
-            shellTempValid: true,
-            shellTempC: 36.2
-        ) == "4.3W · 36°C", "valid shell temp formats power and shell degC")
+        ) == "4.2W · 36°C", "valid shell temp formats power and shell degC")
         check(opdFormatMenuBarMetricsTitle(
             showMenuBarMetrics: true,
             kernelAvailable: true,

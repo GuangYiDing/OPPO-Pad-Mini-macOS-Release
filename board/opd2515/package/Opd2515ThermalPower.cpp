@@ -2828,7 +2828,18 @@ extern "C" void opd2515_thermal_seen(Opd2515ThermalSeen *out) {
 }
 
 extern "C" int32_t opd2515_thermal_get_shell_deci_c(void) {
-    return __atomic_load_n(&gGov.lastShellDeciC, __ATOMIC_ACQUIRE);
+    // Load timestamp before value (same ordering as opd2515_thermal_seen): a sample may be
+    // younger than its computed age, never older. Returns invalid when never measured,
+    // battery-proxy-only (gSeenAt[kSeenCase] == 0), or stale (> OPD_SHELL_TEMP_MAX_AGE_MS,
+    // e.g. after `thermal gov off`, sleep, or sensor loss) so userspace falls back to live battery.
+    const uint64_t at = __atomic_load_n(&gSeenAt[kSeenCase], __ATOMIC_ACQUIRE);
+    const int32_t val = __atomic_load_n(&gGov.lastShellDeciC, __ATOMIC_ACQUIRE);
+    if (at == 0ULL) return kTsensInvalidDeciC;
+    const uint64_t now = mach_continuous_time();
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now > at ? now - at : 0ULL, &ns);
+    const uint32_t ageMs = (ns / 1000000ULL > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(ns / 1000000ULL);
+    return opd_shell_temp_deci_is_fresh(val, ageMs) ? val : kTsensInvalidDeciC;
 }
 
 extern "C" void opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz,

@@ -529,8 +529,14 @@ static inline void opd_klog_ring_delta(uint64_t lastTotal, uint64_t curTotal,
     if (outDropped) *outDropped = dropped;
 }
 
+#define OPD_SHELL_TEMP_MAX_AGE_MS 110000u
+
 static inline int opd_shell_temp_deci_is_valid(int32_t deciC) {
     return (deciC >= 50 && deciC <= 950) ? 1 : 0;
+}
+
+static inline int opd_shell_temp_deci_is_fresh(int32_t deciC, uint32_t ageMs) {
+    return (opd_shell_temp_deci_is_valid(deciC) && ageMs <= OPD_SHELL_TEMP_MAX_AGE_MS) ? 1 : 0;
 }
 
 static inline int32_t opd_resolve_shell_temp_deci_c(uint32_t flags,

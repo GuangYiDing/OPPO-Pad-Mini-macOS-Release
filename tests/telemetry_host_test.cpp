@@ -353,6 +353,18 @@ static void test_shell_temp_telemetry() {
     CHECK(!opd_shell_temp_deci_is_valid(951), "95.1 C above shell validity ceiling");
     CHECK(!opd_shell_temp_deci_is_valid(OPD_TSENS_INVALID_DECI_C), "sentinel invalid");
 
+    // Freshness boundaries (110 s window matching Opd2515SensorList::kCaseOldMs):
+    // guards against frozen shell temp after `thermal gov off`, sleep, or NTC loss.
+    CHECK(OPD_SHELL_TEMP_MAX_AGE_MS == 110000u, "shell temp max age matches 110s case window");
+    CHECK(opd_shell_temp_deci_is_fresh(440, 0u), "fresh shell temp at age=0ms accepted");
+    CHECK(opd_shell_temp_deci_is_fresh(440, 5000u), "fresh shell temp at age=5s accepted");
+    CHECK(opd_shell_temp_deci_is_fresh(440, OPD_SHELL_TEMP_MAX_AGE_MS), "shell temp at exact 110s boundary accepted");
+    CHECK(!opd_shell_temp_deci_is_fresh(440, OPD_SHELL_TEMP_MAX_AGE_MS + 1u), "stale shell temp past 110s rejected");
+    CHECK(!opd_shell_temp_deci_is_fresh(440, UINT32_MAX), "never-measured shell temp (UINT32_MAX age) rejected");
+    CHECK(!opd_shell_temp_deci_is_fresh(49, 0u), "out-of-range low temp rejected even when fresh");
+    CHECK(!opd_shell_temp_deci_is_fresh(951, 0u), "out-of-range high temp rejected even when fresh");
+    CHECK(!opd_shell_temp_deci_is_fresh(OPD_TSENS_INVALID_DECI_C, 0u), "sentinel rejected even when fresh");
+
     // Direct kernel shell temp wins when OPD_TELEM_FLAG_SHELL_TEMP is set & valid
     int isDirect = 0;
     int32_t v = opd_resolve_shell_temp_deci_c(OPD_TELEM_FLAG_SHELL_TEMP, 362, 1u, 3300, &isDirect);
