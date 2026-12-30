@@ -8,6 +8,8 @@
 // as 0 and a write replaces what it held; CTL0_FLUSH keeps pending bits and reads them back. The RC SRAM is filled directly through RC0's
 // data port. A power loss puts RC and PCC back to their reset values, empties the SRAM and drops every pending flush; opd2515_dispcold keeps
 // no RC words.
+#include <atomic>
+#include <thread>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
@@ -123,7 +125,8 @@ static int sysctl_io_number(sysctl_req *req, int32_t old, int, int32_t *out, voi
 static void IOLockLock(IOLock *) {}
 static void IOLockUnlock(IOLock *) {}
 static void IOSleep(unsigned) { if (gModel.frames) gModel.frame(); }
-static void IODelay(unsigned) {}
+static std::atomic<bool> draining{false}, handedBack{false};
+static void IODelay(unsigned) { draining = true; std::this_thread::yield(); }
 static int sm8845_usbcon_printf(const char *, ...) { return 0; }
 static unsigned gBootMask = 1u;
 static bool PE_parse_boot_argn(const char *, void *out, int) {
@@ -131,12 +134,15 @@ static bool PE_parse_boot_argn(const char *, void *out, int) {
     return true;
 }
 static uint32_t mmioRd32(volatile uint8_t *, uint32_t off) { return gModel.rd(off); }
-static void mmioWr32(volatile uint8_t *, uint32_t off, uint32_t v) { gModel.wr(off, v); }
+static thread_local void (*onWrite)(uint32_t) = nullptr;
+static void mmioWr32(volatile uint8_t *, uint32_t off, uint32_t v) { gModel.wr(off, v); if (onWrite) onWrite(off); }
 
 constexpr uint32_t kPanelWidth = 1680u, kPanelHeight = 2520u, kCtl0FlushOff = kCtlFlush, kIntf1Frame = kFrames;
 struct DirectState {
     volatile uint8_t *mdss = nullptr;
     bool live = false;
+    volatile uint8_t *smmu = nullptr;
+    uint32_t cbOff = 0;
     uint32_t lastIova = 0, lastStride = 0, flipCount = 0;
 };
 static DirectState gDir;
@@ -165,7 +171,26 @@ static void flipLocked(uint32_t, uint32_t) {
     mmioWr32(gDir.mdss, kCtl0FlushOff, 3u);
 }
 
+using boolean_t = bool;
+constexpr bool FALSE = false;
+static bool irqEnabled = true;
+static bool ml_set_interrupts_enabled(bool enabled) {
+    const bool old = irqEnabled;
+    irqEnabled = enabled;
+    return old;
+}
+static int gVblank;
+namespace opd2515_disp { static void vblankSuspendAndDrain(int *) {} }
+static void dpoEmergencyKill(bool) {}
+static uint32_t native_ufs_dpu_state;
+static void arefEnd() {}
+static void restoreBank() {}
+static void pipesToPanel(bool);
 #include "panel_mask_rebuild.inc"
+static void pipesToPanel(bool) {
+    if (gRcOwned) restorePanelMask();
+    handedBack = true;
+}
 
 // ---- Checks --------------------------------------------------------------------------------------------------------------------------------
 namespace {
@@ -204,6 +229,8 @@ void boot(unsigned bootMask = 1u, uint32_t kelvin = 0u) {
     gAlsRampBusy = 0u;
     gFlips = 0u;
     gMdss = {};
+    gColourGate = {};
+    gColourReady = true;
     gBootMask = bootMask;
     gSaveRc = 0;
     gRestoreRc = 0;
@@ -314,6 +341,50 @@ void test_serial_colour_during_mask_flush() {
     gModel.onDsppFlush = nullptr;
     gModel.frame();
     CHECK(colourShown() && unitsOn());
+}
+
+// Pause the first PCC store until undo either waits for us or hands the panel back.
+// The latter must never allow further stores, a successful write or a stale readback.
+void test_undo_during_colour() {
+    boot();
+    wake();
+    draining = handedBack = false;
+    static std::atomic<bool> started{false};
+    static unsigned late = 0;
+    std::thread stop([] {
+        while (!started) std::this_thread::yield();
+        opd2515_dpu_direct_undo();
+    });
+    onWrite = [](uint32_t off) {
+        if (handedBack) ++late;
+        if (off != kPccUnit[0] + 4u) return;
+        started = true;
+        while (!draining && !handedBack) std::this_thread::yield();
+    };
+    int32_t k = 5100;
+    sysctl_req req{&k, sizeof(k), -1};
+    const int rc = sysctlColour(nullptr, nullptr, 0, &req);
+    stop.join();
+    onWrite = nullptr;
+    CHECK(handedBack && !gDir.live);
+    CHECK(late == 0 && rc == EBUSY && opd2515_dpu_get_colour() == 0u);
+    CHECK(!opd2515_dpu_set_colour(4500) && irqEnabled);
+}
+
+void test_colour_reset_drain() {
+    boot();
+    wake();
+    gColourReady = false;
+    CHECK(!opd2515_dpu_set_colour(5100) && irqEnabled);
+    gColourReady = true;
+    handedBack = false;
+    {
+        const opd2515_dispgate::Use stalled(gColourGate);
+        directUndoReset();
+        CHECK(!handedBack && gDir.live && !opd2515_dpu_set_colour(5100));
+    }
+    directUndoReset();
+    CHECK(handedBack && !gDir.live);
 }
 
 // Existing serial contract: off, 2610..6940 K. Issue #403 reports 5100 K on the panel.
@@ -439,6 +510,8 @@ int main() {
     test_rebuilt_at_once_then_serial_colour();
     test_serial_colour_during_mask_flush();
     test_colour_control();
+    test_undo_during_colour();
+    test_colour_reset_drain();
     test_colour_change_keeps_mask();
     test_direct_scanout_ends_during_write();
     test_nothing_lost_nothing_written();

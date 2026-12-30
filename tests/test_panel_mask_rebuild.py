@@ -31,9 +31,10 @@ class PanelMaskRebuildTests(unittest.TestCase):
             span("static volatile uint32_t gFlipHold", "MdssUse() : Use(gMdss) {}\n};\n"),
             # From the shape's header to the end of initPanelMask(), the last function before pipesToPanel().
             span('#include "Opd2515PanelMask.h"', "\n}\n\nvoid pipesToPanel(")[: -len("\nvoid pipesToPanel(")],
-            span("// ---- Colour temperature", "\n    return true;\n}\n"),
+            span("// ---- Colour temperature", "uint32_t vblankRdMdss(")[: -len("uint32_t vblankRdMdss(")],
             function("uint32_t opd2515_dpu_get_colour(void) {"),
             function("bool opd2515_dpu_set_colour(uint32_t kelvin) {"),
+            span("static void directUndo(bool resetting)", "static void directUndoReset(void) { directUndo(true); }"),
             function("static void flipsBack("),
             function("int opd2515_dpu_power_save(void) {"),
             function("static int powerBackLocked(uint32_t *bankWords) {"),
