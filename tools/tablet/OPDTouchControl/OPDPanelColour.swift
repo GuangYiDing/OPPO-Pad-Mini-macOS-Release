@@ -75,12 +75,14 @@ final class OPDPanelColour: ObservableObject {
     }
 
     private func schedule(after milliseconds: UInt64, retries: Int) {
+        let target = kelvin
         pending = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: milliseconds * 1_000_000) }
             catch { return }
-            guard !Task.isCancelled else { return }
-            self?.pending = nil
-            self?.apply(retries: retries)
+            guard !Task.isCancelled, let self else { return }
+            self.pending = nil
+            // Keep the coalescing deadline, but a different value starts fresh.
+            self.apply(retries: self.kelvin == target ? retries : 3)
         }
     }
 
@@ -91,7 +93,14 @@ final class OPDPanelColour: ObservableObject {
             return
         }
         failed = result != 0
-        if failed { refresh(); return }
+        if failed {
+            let requestedOff = !enabled
+            refresh()
+            // Cancelling a busy launch restore can leave the panel already off.
+            // Only a successful readback of zero confirms that request.
+            guard result == EBUSY, requestedOff, available, !enabled else { return }
+            failed = false
+        }
         if enabled { defaults.set(kelvin, forKey: Self.saved) }
         defaults.set(enabled, forKey: Self.restore)
     }

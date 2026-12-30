@@ -68,6 +68,31 @@ struct PanelColourTests {
         precondition(writes == [5100] && relaunch.enabled && relaunch.kelvin == 5100 && panel == 5100)
         relaunch.set(0)
         precondition(!relaunch.failed && !relaunch.enabled && panel == 0 && !prefs.bool(forKey: "panelColourEnabled"))
+        // A new slider target arriving before the last retry gets its own budget.
+        relaunch.set(4500)
+        writes.removeAll()
+        busy = 4
+        relaunch.preview(4800)
+        for _ in 0..<3 { await relaunch.pending?.value }
+        precondition(writes == [4800, 4800, 4800])
+        relaunch.preview(5100)
+        while let task = relaunch.pending { await task.value }
+        precondition(writes == [4800, 4800, 4800, 5100, 5100] && panel == 5100 && !relaunch.failed)
+
+        // Cancel a busy launch restore when the panel is already off.
+        panel = 0
+        busy = 5
+        let restoring = make()
+        restoring.start()
+        precondition(restoring.pending != nil && restoring.enabled)
+        writes.removeAll()
+        restoring.set(0)
+        while let task = restoring.pending { await task.value }
+        precondition(!restoring.enabled && !restoring.failed && panel == 0 && !prefs.bool(forKey: "panelColourEnabled"))
+        writes.removeAll()
+        let cancelled = make()
+        cancelled.start()
+        precondition(!cancelled.enabled && writes.isEmpty)
         print("panel_colour_swift_test: ok")
     }
 }
