@@ -122,8 +122,19 @@ opd2515_cdsp::Result cdspLoadState(bool on) {
 opd2515_cdsp::Result cdspSetVote(opd2515_cdsp::Vote vote, bool on) {
     using namespace opd2515_cdsp;
     if (vote == Vote::Load) return cdspLoadState(on);
-    if (vote == Vote::Rails && on) {
-        if (!opd_npu_accepting()) return Result::Skipped;
+    if (vote == Vote::Rails && !on) {
+        return gCdspStart.rails.drop(gWpssVotes.held, [] {
+            const auto &r = gCdspRes;
+            const uint32_t addr[] = {r.addr[CdspResources::Cx], r.addr[CdspResources::Nsp]};
+            const uint32_t vals[] = {0, 0};
+            IOLockLock(gRpmhLock);
+            const int rc = rpmhDirectTcs1Locked(addr, vals, 2, "cdsp rails release");
+            IOLockUnlock(gRpmhLock);
+            return rc;
+        }, [] { return opd2515_rail_need(opd2515_rails::kCdsp, 0, 0, 0); });
+    }
+    if (vote == Vote::Rails) {
+        if (gWpssVotes.held || !opd_npu_accepting()) return Result::Skipped;
         if (opd2515_rail_need(opd2515_rails::kCdsp, 0, opd2515_rails::kTurbo, 0))
             return Result::Unconfirmed;
     }
@@ -147,11 +158,11 @@ opd2515_cdsp::Result cdspSetVote(opd2515_cdsp::Vote vote, bool on) {
         rc = rpmhDirectTcs1Locked(addr, vals, 2, on ? "cdsp CO0/XO on" : "cdsp CO0/XO release");
     } else {
         const uint32_t addr[] = {r.addr[CdspResources::Cx], r.addr[CdspResources::Nsp]};
-        const uint32_t vals[] = {on ? r.level[CdspResources::Cx] : 0, on ? r.level[CdspResources::Nsp] : 0};
-        rc = rpmhDirectTcs1Locked(addr, vals, 2, on ? "cdsp rails on" : "cdsp rails release");
+        const uint32_t vals[] = {r.level[CdspResources::Cx], r.level[CdspResources::Nsp]};
+        gCdspStart.rails.pairPending = true; // even a timed-out vote may have reached hardware
+        rc = rpmhDirectTcs1Locked(addr, vals, 2, "cdsp rails on");
     }
     IOLockUnlock(gRpmhLock);
-    if (vote == Vote::Rails && !on && !rc) rc = opd2515_rail_need(opd2515_rails::kCdsp, 0, 0, 0);
     return rc ? Result::Unconfirmed : Result::Confirmed;
 }
 

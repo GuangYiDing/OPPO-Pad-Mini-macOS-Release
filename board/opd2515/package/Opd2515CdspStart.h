@@ -31,9 +31,23 @@ struct PasGate {
     }
 };
 
+struct RailRelease {
+    bool pairPending;
+    template<class Pair, class Memory>
+    Result drop(bool wpssHeld, Pair pair, Memory memory) {
+        if (pairPending) {
+            // WPSS and CDSP write the same CX vote on the rproc worker.
+            if (wpssHeld || pair()) return Result::Unconfirmed;
+            pairPending = false;
+        }
+        return memory() ? Result::Unconfirmed : Result::Confirmed;
+    }
+};
+
 struct ColdStart {
     uint32_t pending;
     bool attempted, running, ceRetry;
+    RailRelease rails;
 
     bool proxiesReleased() const { return !(pending & ~uint32_t(Vote::Load)); }
 

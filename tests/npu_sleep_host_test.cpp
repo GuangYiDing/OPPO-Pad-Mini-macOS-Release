@@ -96,6 +96,23 @@ static void testColdStart() {
         assert(boot.running && !boot.pending && !boot.ceRetry);
         assert(refs == unsigned(peer) && writes == (peer ? 1u : 2u));
     }
+    // WPSS can take CX between the two cleanup passes. Never replay a
+    // confirmed CX/NSP drop just because MXC has not acknowledged yet.
+    RailRelease rails{true};
+    unsigned pairs = 0, memoryDrops = 0;
+    auto pair = [&] { ++pairs; return 0; };
+    auto memory = [&] { return ++memoryDrops < 3 ? -60 : 0; };
+    assert(rails.drop(false, pair, memory) == Result::Unconfirmed);
+    assert(rails.drop(true, pair, memory) == Result::Unconfirmed);
+    assert(rails.drop(true, pair, memory) == Result::Confirmed);
+    assert(pairs == 1 && memoryDrops == 3);
+    rails.pairPending = true;
+    assert(rails.drop(false, [] { return -60; }, memory) == Result::Unconfirmed);
+    assert(rails.drop(true, pair, memory) == Result::Unconfirmed);
+    assert(pairs == 1 && memoryDrops == 3);
+    assert(rails.drop(false, pair, memory) == Result::Confirmed);
+    assert(pairs == 2 && memoryDrops == 4);
+
     ColdStart failed{};
     Power sleep{};
     auto stuck = [](Vote v, bool on) {
