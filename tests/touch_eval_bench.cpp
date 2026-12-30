@@ -1060,6 +1060,532 @@ static void testWidenedFingerDecisionRegression() {
     assertWidenedFingerTrace(true);
 }
 
+struct WidenedMultiTraceResult {
+    uint32_t keptFrames;
+    uint32_t scrollAfterRecovery;
+    uint32_t scrollOutputFramesAfterRecovery;
+    uint32_t leftReleaseFrame;
+    uint32_t cancelledTouches;
+    uint32_t completedClicks;
+    uint32_t threeDrags;
+};
+
+static WidenedMultiTraceResult runWidenedFingerMultiTrace(uint32_t fingerCount, bool widened) {
+    assert(fingerCount == 2u || fingerCount == 3u);
+    NewPipeline p;
+    p.init(0u);
+    TouchGestureEngine g;
+    initGestureEngine(g);
+    g.cfg.enableThreeFingerDrag = (fingerCount == 3u);
+
+    static const int32_t kFingerY[3] = {1800, 1490, 1180};
+    int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+    uint32_t originalMask = 0u;
+    uint8_t originalIdByFinger[3] = {};
+    uint32_t keptFrames = 0u;
+    uint32_t scrollAfterRecovery = 0u;
+    uint32_t scrollOutputFramesAfterRecovery = 0u;
+    bool leftHeld = false;
+    uint32_t leftReleaseFrame = 0u;
+
+    for (uint32_t f = 0u; f < 140u; ++f) {
+        SimMatrix sm;
+        sm.clear();
+        const double x = static_cast<double>(widenedFingerTraceX(f));
+        for (uint32_t i = 0u; i < fingerCount; ++i) {
+            const bool isWide = widened && i == 0u && (f == 8u || f == 9u);
+            sm.addBlobPx(x, static_cast<double>(kFingerY[i]), 240.0,
+                         isWide ? 22.0 : 10.0, isWide ? 23.0 : 11.0);
+        }
+        const uint32_t nowMs = 1000u + f * 8u;
+        const uint32_t n = p.step(sm, nowMs, ox, oy, oid);
+        assert(n == fingerCount);
+        assert(p.lastOut.cancelMask == 0u);
+
+        uint32_t seenMask = 0u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            assert(oid[i] >= 0 && oid[i] < static_cast<int32_t>(kMaxContacts));
+            const uint32_t bit = 1u << static_cast<uint32_t>(oid[i]);
+            assert((seenMask & bit) == 0u);
+            seenMask |= bit;
+        }
+        if (f == 0u) {
+            originalMask = seenMask;
+            for (uint32_t k = 0u; k < fingerCount; ++k) {
+                bool found = false;
+                for (uint32_t i = 0u; i < n; ++i) {
+                    if (iabs32(oy[i] - kFingerY[k]) < 150) {
+                        originalIdByFinger[k] = static_cast<uint8_t>(oid[i]);
+                        found = true;
+                        break;
+                    }
+                }
+                assert(found);
+            }
+        }
+        assert(seenMask == originalMask);
+        for (uint32_t k = 0u; k < fingerCount; ++k) {
+            bool found = false;
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (iabs32(oy[i] - kFingerY[k]) >= 150) continue;
+                assert(!found);
+                assert(oid[i] == static_cast<int32_t>(originalIdByFinger[k]));
+                found = true;
+            }
+            assert(found);
+        }
+        keptFrames++;
+
+        const GestureOutput out = processGestureFrame(
+            g, kModeTrackpad, n, ox, oy, oid, nowMs, p.lastOut.cancelMask);
+        if (fingerCount == 2u) {
+            assert((out.buttons & 0x03u) == 0u);
+            assert(g.heldButtons == 0u && g.pulseButton == 0u);
+            if (f >= 11u) { // 1-based frames 12..140, after recovery.
+                const uint32_t scrollMagnitude = static_cast<uint32_t>(
+                    iabs32(out.scrollV) + iabs32(out.scrollH));
+                scrollAfterRecovery += scrollMagnitude;
+                if (scrollMagnitude != 0u) scrollOutputFramesAfterRecovery++;
+            }
+        } else {
+            const bool leftDown = (g.heldButtons & 0x01u) != 0u;
+            if (leftDown) leftHeld = true;
+            if (leftHeld && !leftDown && leftReleaseFrame == 0u) {
+                leftReleaseFrame = f + 1u;
+            }
+        }
+    }
+
+    const bool heldAtEnd = (g.heldButtons & 0x01u) != 0u;
+    SimMatrix empty;
+    empty.clear();
+    const uint32_t liftMs = 1000u + 140u * 8u;
+    assert(p.step(empty, liftMs, ox, oy, oid) == 0u);
+    assert(p.lastOut.cancelMask == 0u);
+    const GestureOutput liftOut = processGestureFrame(
+        g, kModeTrackpad, 0u, nullptr, nullptr, nullptr, liftMs, p.lastOut.cancelMask);
+
+    if (fingerCount == 3u) {
+        assert(leftHeld);
+        assert(leftReleaseFrame == 0u);
+        assert(heldAtEnd);
+        assert((g.heldButtons & 0x01u) == 0u);
+        assert(liftOut.emitTrackpad && (liftOut.buttons & 0x01u) == 0u);
+        leftReleaseFrame = 141u; // 141st processed frame (1-based).
+    } else {
+        assert((liftOut.buttons & 0x03u) == 0u);
+        assert(g.heldButtons == 0u && g.pulseButton == 0u);
+    }
+
+    assert(keptFrames == 140u);
+    assert(p.obs.cancelledTouches == 0u);
+    assert(p.obs.completedClicks == 0u);
+    assert(p.obs.normalUps == fingerCount);
+    assert(p.hbp.stats.palmRejects == 0u && p.hbp.stats.palmSatRejects == 0u);
+    assert(g.stats.taps == 0u && g.stats.rclicks == 0u);
+
+    WidenedMultiTraceResult r = {};
+    r.keptFrames = keptFrames;
+    r.scrollAfterRecovery = scrollAfterRecovery;
+    r.scrollOutputFramesAfterRecovery = scrollOutputFramesAfterRecovery;
+    r.leftReleaseFrame = leftReleaseFrame;
+    r.cancelledTouches = p.obs.cancelledTouches;
+    r.completedClicks = p.obs.completedClicks;
+    r.threeDrags = g.stats.threeDrags;
+    return r;
+}
+
+static void testWidenedFingerMultiFingerRegression() {
+    for (uint32_t n = 2u; n <= 3u; ++n) {
+        const WidenedMultiTraceResult compact = runWidenedFingerMultiTrace(n, false);
+        const WidenedMultiTraceResult widened = runWidenedFingerMultiTrace(n, true);
+        assert(compact.keptFrames == 140u && widened.keptFrames == 140u);
+        assert(compact.cancelledTouches == 0u && widened.cancelledTouches == 0u);
+        assert(compact.completedClicks == 0u && widened.completedClicks == 0u);
+        if (n == 2u) {
+            assert(compact.scrollAfterRecovery > 0u);
+            assert(widened.scrollAfterRecovery == compact.scrollAfterRecovery);
+            assert(compact.scrollOutputFramesAfterRecovery > 0u);
+            assert(widened.scrollOutputFramesAfterRecovery ==
+                   compact.scrollOutputFramesAfterRecovery);
+            assert(widened.leftReleaseFrame == 0u);
+        } else {
+            assert(compact.scrollAfterRecovery == 0u && widened.scrollAfterRecovery == 0u);
+            assert(compact.leftReleaseFrame == 141u && widened.leftReleaseFrame == 141u);
+            assert(compact.threeDrags >= 1u && widened.threeDrags >= 1u);
+        }
+    }
+}
+
+static uint32_t stepFingerRow(NewPipeline &p, const int32_t *xs, const double *ws,
+                              const double *hs, uint32_t count, uint32_t nowMs,
+                              int32_t ox[5], int32_t oy[5], int32_t oid[5]) {
+    static const double kFingerY[4] = {1800.0, 1490.0, 1180.0, 870.0};
+    SimMatrix sm;
+    sm.clear();
+    for (uint32_t i = 0u; i < count; ++i) {
+        sm.addBlobPx(static_cast<double>(xs[i]), kFingerY[i], 240.0, ws[i], hs[i]);
+    }
+    return p.step(sm, nowMs, ox, oy, oid);
+}
+
+static uint32_t primeSynchronizedRow(NewPipeline &p, uint32_t count, uint32_t startMs,
+                                     int32_t ox[5], int32_t oy[5], int32_t oid[5]) {
+    assert(count >= 2u && count <= 4u);
+    uint32_t originalMask = 0u;
+    for (uint32_t f = 0u; f < 8u; ++f) {
+        const int32_t x = widenedFingerTraceX(f);
+        const int32_t xs[4] = {x, x, x, x};
+        const double ws[4] = {10.0, 10.0, 10.0, 10.0};
+        const double hs[4] = {11.0, 11.0, 11.0, 11.0};
+        const uint32_t n = stepFingerRow(p, xs, ws, hs, count,
+                                         startMs + f * 8u, ox, oy, oid);
+        assert(n == count && p.lastOut.cancelMask == 0u);
+        if (f == 0u) {
+            for (uint32_t i = 0u; i < n; ++i) {
+                originalMask |= 1u << static_cast<uint32_t>(oid[i]);
+            }
+        }
+    }
+    return originalMask;
+}
+
+static void testWidenedFingerAgeSaturationRegression() {
+    static const int32_t kFingerY[3] = {1800, 1490, 1180};
+    static const uint16_t kSeedAge[2] = {0xfffeu, 0xffffu};
+    int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+
+    for (uint32_t count = 2u; count <= 3u; ++count) {
+        for (uint32_t seedIdx = 0u; seedIdx < 2u; ++seedIdx) {
+            NewPipeline p;
+            p.init(0u);
+            const uint32_t t = 22000u + count * 1000u + seedIdx * 100u;
+            const uint32_t originalMask = primeSynchronizedRow(p, count, t, ox, oy, oid);
+            uint8_t originalIdByFinger[3] = {};
+            for (uint32_t k = 0u; k < count; ++k) {
+                bool found = false;
+                for (uint32_t i = 0u; i < count; ++i) {
+                    if (iabs32(oy[i] - kFingerY[k]) >= 150) continue;
+                    assert(!found);
+                    originalIdByFinger[k] = static_cast<uint8_t>(oid[i]);
+                    found = true;
+                }
+                assert(found);
+            }
+
+            uint32_t seeded = 0u;
+            for (uint32_t s = 0u; s < kHbpInternalSlots; ++s) {
+                if (!p.hbp.slots[s].active) continue;
+                p.hbp.slots[s].ageFrames = kSeedAge[seedIdx];
+                seeded++;
+            }
+            assert(seeded == count);
+
+            // Frames 8-9 are the widened phase; frames 10-14 verify recovery.
+            for (uint32_t f = 8u; f <= 14u; ++f) {
+                const int32_t x = widenedFingerTraceX(f);
+                const int32_t xs[4] = {x, x, x, 0};
+                double ws[4] = {10.0, 10.0, 10.0, 0.0};
+                const double hs[4] = {11.0, 11.0, 11.0, 0.0};
+                if (f < 10u) {
+                    ws[0] = 22.0;
+                }
+                assert(stepFingerRow(p, xs, ws, hs, count, t + f * 8u,
+                                     ox, oy, oid) == count);
+                assert(p.lastOut.cancelMask == 0u);
+
+                uint32_t seenMask = 0u;
+                for (uint32_t i = 0u; i < count; ++i) {
+                    const uint32_t bit = 1u << static_cast<uint32_t>(oid[i]);
+                    assert((seenMask & bit) == 0u);
+                    seenMask |= bit;
+                }
+                assert(seenMask == originalMask);
+                for (uint32_t k = 0u; k < count; ++k) {
+                    bool found = false;
+                    for (uint32_t i = 0u; i < count; ++i) {
+                        if (iabs32(oy[i] - kFingerY[k]) >= 150) continue;
+                        assert(!found);
+                        assert(oid[i] == static_cast<int32_t>(originalIdByFinger[k]));
+                        found = true;
+                    }
+                    assert(found);
+                }
+                for (uint32_t s = 0u; s < kHbpInternalSlots; ++s) {
+                    if (p.hbp.slots[s].active) {
+                        assert(p.hbp.slots[s].ageFrames == 0xffffu);
+                    }
+                }
+            }
+
+            SimMatrix empty;
+            empty.clear();
+            const uint32_t liftMs = t + 15u * 8u;
+            assert(p.step(empty, liftMs, ox, oy, oid) == 0u);
+            assert(p.lastOut.cancelMask == 0u);
+            assert(p.obs.cancelledTouches == 0u);
+            assert(p.obs.normalUps == count);
+            for (uint32_t s = 0u; s < kHbpInternalSlots; ++s) {
+                assert(!p.hbp.slots[s].active);
+                assert(p.hbp.slots[s].hidSlot == -1);
+                assert(p.hbp.slots[s].ageFrames == 0u);
+            }
+
+            // A fresh contact after lift starts again at age one, not saturated.
+            const int32_t xs[4] = {950, 950, 950, 0};
+            const double ws[4] = {10.0, 10.0, 10.0, 0.0};
+            const double hs[4] = {11.0, 11.0, 11.0, 0.0};
+            assert(stepFingerRow(p, xs, ws, hs, count, liftMs + 8u,
+                                 ox, oy, oid) == count);
+            assert(p.lastOut.cancelMask == 0u);
+            for (uint32_t s = 0u; s < kHbpInternalSlots; ++s) {
+                if (p.hbp.slots[s].active) {
+                    assert(p.hbp.slots[s].ageFrames == 1u);
+                }
+            }
+        }
+    }
+}
+
+static void testWidenedFingerMultiFingerNegativeCases() {
+    int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+
+    // A true gross palm replacing the widened finger must still reject.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 15000u;
+        const uint32_t originalMask = primeSynchronizedRow(p, 2u, t, ox, oy, oid);
+        const int32_t x = widenedFingerTraceX(8u);
+        const int32_t xs[4] = {x, x, 0, 0};
+        const double ws[4] = {32.0, 10.0, 0.0, 0.0};
+        const double hs[4] = {38.0, 11.0, 0.0, 0.0};
+        assert(stepFingerRow(p, xs, ws, hs, 2u, t + 64u, ox, oy, oid) == 1u);
+        assert(p.lastOut.cancelMask != 0u &&
+               (p.lastOut.cancelMask & (p.lastOut.cancelMask - 1u)) == 0u);
+        assert((p.lastOut.cancelMask & originalMask) != 0u);
+        assert(p.obs.cancelledTouches == 1u && p.obs.completedClicks == 0u);
+        assert(p.hbp.stats.palmRejects >= 1u);
+    }
+
+    // A nearby true palm blob also defeats the exemption (never bypass palm evidence).
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 15500u;
+        const uint32_t originalMask = primeSynchronizedRow(p, 2u, t, ox, oy, oid);
+        const int32_t x = widenedFingerTraceX(8u);
+        const int32_t xs[4] = {x, x, x, 0};
+        const double ws[4] = {22.0, 10.0, 32.0, 0.0};
+        const double hs[4] = {23.0, 11.0, 38.0, 0.0};
+        assert(stepFingerRow(p, xs, ws, hs, 3u, t + 64u, ox, oy, oid) == 1u);
+        assert(p.lastOut.cancelMask != 0u &&
+               (p.lastOut.cancelMask & (p.lastOut.cancelMask - 1u)) == 0u);
+        assert((p.lastOut.cancelMask & originalMask) != 0u);
+        assert(p.obs.cancelledTouches == 1u && p.obs.completedClicks == 0u);
+    }
+
+    // A new compact competitor is an addition, not a synchronized cohort member.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 16000u;
+        const uint32_t originalMask = primeSynchronizedRow(p, 2u, t, ox, oy, oid);
+        const int32_t x = widenedFingerTraceX(8u);
+        const int32_t xs[4] = {x, x, x, 0};
+        const double ws[4] = {22.0, 10.0, 10.0, 0.0};
+        const double hs[4] = {23.0, 11.0, 11.0, 0.0};
+        assert(stepFingerRow(p, xs, ws, hs, 3u, t + 64u, ox, oy, oid) == 2u);
+        assert(p.lastOut.cancelMask != 0u &&
+               (p.lastOut.cancelMask & (p.lastOut.cancelMask - 1u)) == 0u);
+        assert((p.lastOut.cancelMask & originalMask) != 0u);
+        assert(p.obs.cancelledTouches == 1u && p.obs.completedClicks == 0u);
+    }
+
+    // Two simultaneous wide blobs are never exempted.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 16500u;
+        const uint32_t originalMask = primeSynchronizedRow(p, 2u, t, ox, oy, oid);
+        const int32_t x = widenedFingerTraceX(8u);
+        const int32_t xs[4] = {x, x, 0, 0};
+        const double ws[4] = {22.0, 22.0, 0.0, 0.0};
+        const double hs[4] = {23.0, 23.0, 0.0, 0.0};
+        assert(stepFingerRow(p, xs, ws, hs, 2u, t + 64u, ox, oy, oid) == 0u);
+        assert(p.lastOut.cancelMask == originalMask);
+        assert(p.obs.cancelledTouches == 2u && p.obs.completedClicks == 0u);
+    }
+
+    // A wide sample beyond the exact 16 ms compact-to-wide ceiling is rejected.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 16800u;
+        const uint32_t originalMask = primeSynchronizedRow(p, 2u, t, ox, oy, oid);
+        const int32_t x = widenedFingerTraceX(8u);
+        const int32_t xs[4] = {x, x, 0, 0};
+        const double ws[4] = {22.0, 10.0, 0.0, 0.0};
+        const double hs[4] = {23.0, 11.0, 0.0, 0.0};
+        // Last compact scan was at t + 56 ms; t + 80 ms is 24 ms later.
+        assert(stepFingerRow(p, xs, ws, hs, 2u, t + 80u, ox, oy, oid) == 1u);
+        assert(p.lastOut.cancelMask != 0u &&
+               (p.lastOut.cancelMask & (p.lastOut.cancelMask - 1u)) == 0u);
+        assert((p.lastOut.cancelMask & originalMask) != 0u);
+        assert(p.obs.cancelledTouches == 1u && p.obs.completedClicks == 0u);
+    }
+
+    // Stationary and opposing second fingers fail comparable-motion/common-direction.
+    for (uint32_t mode = 0u; mode < 2u; ++mode) {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 17000u + mode * 1000u;
+        uint32_t originalMask = 0u;
+        for (uint32_t f = 0u; f < 8u; ++f) {
+            const int32_t x0 = widenedFingerTraceX(f);
+            const int32_t x1 = (mode == 0u) ? 1100 : 1100 - (x0 - 950);
+            const int32_t xs[4] = {x0, x1, 0, 0};
+            const double ws[4] = {10.0, 10.0, 0.0, 0.0};
+            const double hs[4] = {11.0, 11.0, 0.0, 0.0};
+            assert(stepFingerRow(p, xs, ws, hs, 2u, t + f * 8u, ox, oy, oid) == 2u);
+            assert(p.lastOut.cancelMask == 0u);
+            if (f == 0u) {
+                originalMask = (1u << static_cast<uint32_t>(oid[0])) |
+                               (1u << static_cast<uint32_t>(oid[1]));
+            }
+        }
+        const int32_t x0 = widenedFingerTraceX(8u);
+        const int32_t x1 = (mode == 0u) ? 1100 : 1100 - (x0 - 950);
+        const int32_t xs[4] = {x0, x1, 0, 0};
+        const double ws[4] = {22.0, 10.0, 0.0, 0.0};
+        const double hs[4] = {23.0, 11.0, 0.0, 0.0};
+        assert(stepFingerRow(p, xs, ws, hs, 2u, t + 64u, ox, oy, oid) == 1u);
+        assert(p.lastOut.cancelMask != 0u &&
+               (p.lastOut.cancelMask & (p.lastOut.cancelMask - 1u)) == 0u);
+        assert((p.lastOut.cancelMask & originalMask) != 0u);
+        assert(p.obs.cancelledTouches == 1u && p.obs.completedClicks == 0u);
+    }
+
+    // Diverging peers must cancel identically regardless of which peak sorts first.
+    uint32_t divergingCancelMask[2] = {};
+    for (uint32_t order = 0u; order < 2u; ++order) {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 19000u + order * 1000u;
+        uint32_t originalMask = 0u;
+        for (uint32_t f = 0u; f < 8u; ++f) {
+            SimMatrix sm;
+            sm.clear();
+            const int32_t x = 925 + static_cast<int32_t>(f) * 25;
+            const double yMid = 1270.0 + static_cast<double>(f) * 17.0;
+            const double yLow = 2330.0 - static_cast<double>(f) * 17.0;
+            sm.addBlobPx(static_cast<double>(x), 1800.0, 240.0, 10.0, 11.0);
+            sm.addBlobPx(static_cast<double>(x), yMid, 240.0, 10.0, 11.0);
+            sm.addBlobPx(static_cast<double>(x), yLow, 240.0, 10.0, 11.0);
+            assert(p.step(sm, t + f * 8u, ox, oy, oid) == 3u);
+            assert(p.lastOut.cancelMask == 0u);
+            if (f == 0u) {
+                for (uint32_t i = 0u; i < 3u; ++i) {
+                    originalMask |= 1u << static_cast<uint32_t>(oid[i]);
+                }
+            }
+        }
+        SimMatrix sm;
+        sm.clear();
+        sm.addBlobPx(1100.0, 1800.0, order == 0u ? 325.0 : 215.0, 10.0, 11.0);
+        sm.addBlobPx(1100.0, 1389.0, 240.0, 22.0, 23.0);
+        sm.addBlobPx(1100.0, 2211.0, order == 0u ? 215.0 : 325.0, 10.0, 11.0);
+        assert(p.step(sm, t + 64u, ox, oy, oid) == 2u);
+        assert(p.lastOut.cancelMask != 0u &&
+               (p.lastOut.cancelMask & (p.lastOut.cancelMask - 1u)) == 0u);
+        assert((p.lastOut.cancelMask & originalMask) != 0u);
+        divergingCancelMask[order] = p.lastOut.cancelMask;
+        assert(p.obs.cancelledTouches == 1u && p.obs.completedClicks == 0u);
+    }
+    assert(divergingCancelMask[0] == divergingCancelMask[1]);
+
+    // Four reported fingers are outside the bounded 2-3 finger exemption.
+    {
+        NewPipeline p;
+        p.init(0u);
+        const uint32_t t = 19000u;
+        const uint32_t originalMask = primeSynchronizedRow(p, 4u, t, ox, oy, oid);
+        const int32_t x = widenedFingerTraceX(8u);
+        const int32_t xs[4] = {x, x, x, x};
+        const double ws[4] = {22.0, 10.0, 10.0, 10.0};
+        const double hs[4] = {23.0, 11.0, 11.0, 11.0};
+        assert(stepFingerRow(p, xs, ws, hs, 4u, t + 64u, ox, oy, oid) == 3u);
+        assert(p.lastOut.cancelMask != 0u &&
+               (p.lastOut.cancelMask & (p.lastOut.cancelMask - 1u)) == 0u);
+        assert((p.lastOut.cancelMask & originalMask) != 0u);
+        assert(p.obs.cancelledTouches == 1u && p.obs.completedClicks == 0u);
+    }
+
+    // Immediate lift after one accepted wide frame cancels the pending wide contact and
+    // must not synthesize a gesture click.
+    {
+        NewPipeline p;
+        p.init(0u);
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        const uint32_t t = 20000u;
+        const uint32_t originalMask = primeSynchronizedRow(p, 2u, t, ox, oy, oid);
+        const int32_t x = widenedFingerTraceX(8u);
+        const int32_t xs[4] = {x, x, 0, 0};
+        const double ws[4] = {22.0, 10.0, 0.0, 0.0};
+        const double hs[4] = {23.0, 11.0, 0.0, 0.0};
+        assert(stepFingerRow(p, xs, ws, hs, 2u, t + 64u, ox, oy, oid) == 2u);
+        assert(p.lastOut.cancelMask == 0u);
+        processGestureFrame(g, kModeTrackpad, 2u, ox, oy, oid, t + 64u, p.lastOut.cancelMask);
+
+        SimMatrix empty;
+        empty.clear();
+        assert(p.step(empty, t + 72u, ox, oy, oid) == 0u);
+        assert(p.lastOut.cancelMask != 0u &&
+               (p.lastOut.cancelMask & (p.lastOut.cancelMask - 1u)) == 0u);
+        assert((p.lastOut.cancelMask & originalMask) != 0u);
+        assert(p.obs.cancelledTouches == 1u && p.obs.normalUps == 1u);
+        assert(p.obs.completedClicks == 0u);
+        processGestureFrame(g, kModeTrackpad, 0u, nullptr, nullptr, nullptr,
+                            t + 72u, p.lastOut.cancelMask);
+        assert(g.stats.taps == 0u && g.stats.rclicks == 0u && g.pulseButton == 0u);
+    }
+
+    // A third consecutive wide scan exceeds the exact two-frame budget and still
+    // cancels without a click on lift.
+    {
+        NewPipeline p;
+        p.init(0u);
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        const uint32_t t = 21000u;
+        const uint32_t originalMask = primeSynchronizedRow(p, 2u, t, ox, oy, oid);
+        const int32_t x = widenedFingerTraceX(8u);
+        const int32_t xs[4] = {x, x, 0, 0};
+        const double ws[4] = {22.0, 10.0, 0.0, 0.0};
+        const double hs[4] = {23.0, 11.0, 0.0, 0.0};
+        for (uint32_t f = 8u; f < 10u; ++f) {
+            assert(stepFingerRow(p, xs, ws, hs, 2u, t + f * 8u, ox, oy, oid) == 2u);
+            assert(p.lastOut.cancelMask == 0u);
+            processGestureFrame(g, kModeTrackpad, 2u, ox, oy, oid,
+                                t + f * 8u, p.lastOut.cancelMask);
+        }
+        assert(stepFingerRow(p, xs, ws, hs, 2u, t + 80u, ox, oy, oid) == 1u);
+        assert(p.lastOut.cancelMask != 0u &&
+               (p.lastOut.cancelMask & (p.lastOut.cancelMask - 1u)) == 0u);
+        assert((p.lastOut.cancelMask & originalMask) != 0u);
+        assert(p.obs.cancelledTouches == 1u && p.obs.completedClicks == 0u);
+        processGestureFrame(g, kModeTrackpad, 1u, ox, oy, oid,
+                            t + 80u, p.lastOut.cancelMask);
+        SimMatrix empty;
+        empty.clear();
+        assert(p.step(empty, t + 88u, ox, oy, oid) == 0u);
+        processGestureFrame(g, kModeTrackpad, 0u, nullptr, nullptr, nullptr,
+                            t + 88u, p.lastOut.cancelMask);
+        assert(g.stats.taps == 0u && g.stats.rclicks == 0u && g.pulseButton == 0u);
+    }
+}
+
 static uint32_t stepFinger(NewPipeline &p, int32_t x, double widthMm, double heightMm,
                            uint32_t nowMs, int32_t ox[5], int32_t oy[5], int32_t oid[5]) {
     SimMatrix sm;
@@ -1813,6 +2339,9 @@ int main(int argc, char **argv) {
 
     BenchMetrics newM = runFullSuite<NewPipeline>(true);
     testWidenedFingerDecisionRegression();
+    testWidenedFingerMultiFingerRegression();
+    testWidenedFingerAgeSaturationRegression();
+    testWidenedFingerMultiFingerNegativeCases();
     testWidenedFingerNegativeCases();
     testStationaryJitterCannotRearmWideOverride();
     testTruePalmProvenanceAndActiveCornerGuard();

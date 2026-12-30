@@ -42,6 +42,9 @@ constexpr int32_t  kHbpMarginalMaxMajor01Mm = 194;
 constexpr int32_t  kHbpMarginalMaxMinor01Mm = 185;
 constexpr int32_t  kHbpMarginalMaxAspectQ8 = 320;
 constexpr int32_t  kHbpMarginalInteriorMarginPx = 56;
+constexpr uint32_t kHbpMarginalSyncMinFingers = 2u;
+constexpr uint32_t kHbpMarginalSyncMaxFingers = 3u;
+constexpr uint32_t kHbpMarginalMaxNetTravelRatio = 2u;
 
 enum ContactRole : uint8_t {
     kRoleNone          = 0,
@@ -259,6 +262,10 @@ struct HbpEngineState {
     HbpTrackSlot   slots[kHbpInternalSlots];
     HbpPalmHistory palms[kHbpPalmHistCap];
     uint32_t       palmHistCursor;
+    // Per-frame synchronized 2-3 finger cohort state for bounded marginal-wide admission.
+    uint8_t        prevBlobCount;
+    uint8_t        syncCohortCount;
+    bool           syncCohortRestart;
     // Deferred mid-edge quick-tap replay pulse (emits 1-frame Down on lift, then clean Up next frame)
     bool           deferredTapActive;
     uint8_t        deferredTapFramesLeft;
@@ -284,6 +291,9 @@ inline void resetHbpTracks(HbpEngineState &st) {
     }
     memset(st.palms, 0, sizeof(st.palms));
     st.palmHistCursor = 0u;
+    st.prevBlobCount = 0u;
+    st.syncCohortCount = 0u;
+    st.syncCohortRestart = false;
     st.deferredTapActive = false;
     st.deferredTapFramesLeft = 0u;
     st.lineKnown = 0u;
@@ -924,6 +934,23 @@ inline void hbpLatchTruePalmProvenance(HbpEngineState &st) {
     }
 }
 
+inline bool hbpIsMarginalInterior(const HbpEngineState &st, const HbpBlob &bl) {
+    int32_t lx = 0, ly = 0, logMaxX = kPanelMaxX, logMaxY = kPanelMaxY;
+    hbpPhysToLogical(bl.px, bl.py, st.cfg.displayRotation, lx, ly, logMaxX, logMaxY);
+    const int32_t margin = (st.cfg.edgeMarginPx > 0) ? st.cfg.edgeMarginPx :
+                                                       kHbpMarginalInteriorMarginPx;
+    return lx > margin && lx < (logMaxX - margin) &&
+           ly > margin && ly < (logMaxY - margin);
+}
+
+inline bool hbpBlobIsConfident(const HbpConfig &cfg, const HbpBlob &bl) {
+    const int32_t highSnrThresh = (cfg.thresh * 3) / 2;
+    const bool clearMultiTaxelFinger = (bl.peakVal >= (cfg.thresh * 115) / 100) &&
+                                       (bl.areaTaxels >= 3u) &&
+                                       (bl.sumW >= cfg.thresh * 4);
+    return bl.peakVal >= highSnrThresh || clearMultiTaxelFinger;
+}
+
 inline bool hbpIsMarginalWidePalmBlob(const HbpBlob &bl) {
     // Only the measured marginal wide-finger area band (22..26 taxels, major <=194,
     // minor <=185, aspect <=320) is eligible; border/elongated palms are excluded.
@@ -937,50 +964,213 @@ inline bool hbpIsMarginalWidePalmBlob(const HbpBlob &bl) {
            bl.aspectQ8 <= kHbpMarginalMaxAspectQ8;
 }
 
+// A synchronized cohort must have all original reported slots matched one-to-one to
+// compact peers, with one optional marginal-wide candidate. This deliberately rejects
+// additions, drops, late fingers, nearby palms, border contacts, and uncertain matches.
+inline bool hbpIsSynchronizedReportedCohort(const HbpEngineState &st, int32_t wideBlobIdx,
+                                            uint32_t nowMs) {
+    if (st.blobCount < kHbpMarginalSyncMinFingers ||
+        st.blobCount > kHbpMarginalSyncMaxFingers) return false;
+
+    uint32_t activeCount = 0u;
+    for (uint32_t s = 0u; s < kHbpInternalSlots; ++s) {
+        if (!st.slots[s].active) continue;
+        ++activeCount;
+        const int8_t b = st.slotToBlob[s];
+        if (b < 0 || static_cast<uint32_t>(b) >= st.blobCount) return false;
+        if (st.blobToSlot[static_cast<uint32_t>(b)] != static_cast<int8_t>(s)) return false;
+    }
+    if (activeCount != st.blobCount) return false;
+
+    uint32_t cohortDownMs = 0u;
+    uint32_t seenHidSlots = 0u;
+    for (uint32_t b = 0u; b < st.blobCount; ++b) {
+        const int32_t sIdx = st.blobToSlot[b];
+        if (sIdx < 0 || static_cast<uint32_t>(sIdx) >= kHbpInternalSlots) return false;
+        if (st.slotToBlob[static_cast<uint32_t>(sIdx)] != static_cast<int8_t>(b)) return false;
+
+        const HbpTrackSlot &sl = st.slots[static_cast<uint32_t>(sIdx)];
+        const HbpBlob &bl = st.blobs[b];
+        if (!sl.active || sl.role != kRoleFinger || sl.hidSlot < 0 ||
+            sl.hidSlot >= static_cast<int8_t>(kMaxContacts) ||
+            sl.everPalm || sl.everCancelled ||
+            sl.stableFrames < 2u || sl.ageFrames < 1u) return false;
+
+        if (b == 0u) cohortDownMs = sl.downMs;
+        else if (sl.downMs != cohortDownMs) return false;
+
+        const uint32_t hidBit = 1u << static_cast<uint32_t>(sl.hidSlot);
+        if ((seenHidSlots & hidBit) != 0u) return false;
+        seenHidSlots |= hidBit;
+
+        if (bl.areaTaxels == 0u || bl.touchesBorder || bl.elongatedAlongBorder ||
+            !hbpIsMarginalInterior(st, bl) ||
+            !hbpBlobIsConfident(st.cfg, bl)) return false;
+        if (hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs) ||
+            hbpIsNearActivePalm(st, bl.px, bl.py)) return false;
+
+        if (static_cast<int32_t>(b) == wideBlobIdx) {
+            if (!hbpIsMarginalWidePalmBlob(bl)) return false;
+        } else {
+            if (bl.isPalm || bl.areaTaxels > 12u || bl.aspectQ8 >= 420) return false;
+        }
+    }
+    return true;
+}
+
+// Conservative multi-finger marginal-wide exception. All peers must have a continuous
+// compact run from the same start, comparable net travel, and a common direction; only
+// the single widening contact may consume the existing two-frame / 16 ms wide budget.
+inline bool hbpCanExemptSynchronizedMarginalWide(const HbpEngineState &st, uint32_t nowMs,
+                                                 uint32_t wideBlobIdx) {
+    if (!hbpIsSynchronizedReportedCohort(st, static_cast<int32_t>(wideBlobIdx), nowMs)) {
+        return false;
+    }
+
+    uint32_t cohortStartMs = 0u;
+    uint32_t minTravel = 0xffffffffu;
+    uint32_t maxTravel = 0u;
+    int64_t dirDx[3] = {};
+    int64_t dirDy[3] = {};
+    uint32_t dirCount = 0u;
+    for (uint32_t b = 0u; b < st.blobCount; ++b) {
+        const uint32_t sIdx = static_cast<uint32_t>(st.blobToSlot[b]);
+        const HbpTrackSlot &sl = st.slots[sIdx];
+        const HbpBlob &bl = st.blobs[b];
+        if (sl.compactRunFrames < kHbpMarginalCompactMinFrames) return false;
+
+        const uint32_t runElapsedMs = sl.lastCompactMs - sl.compactStartMs;
+        const uint32_t sampleGapMs = nowMs - sl.lastCompactMs;
+        const uint32_t motionAgeMs = nowMs - sl.lastMotionMs;
+        if (runElapsedMs < kHbpMarginalCompactMinMs ||
+            sampleGapMs > kHbpMarginalMaxSampleGapMs ||
+            motionAgeMs > kHbpMarginalRecentMotionMs ||
+            sl.compactNetTravelPx < kHbpMarginalMinNetTravelPx) return false;
+
+        if (b == 0u) cohortStartMs = sl.compactStartMs;
+        else if (sl.compactStartMs != cohortStartMs) return false;
+
+        if (b == wideBlobIdx) {
+            if (sl.marginalWideFrames >= kHbpMarginalWideMaxFrames) return false;
+        } else if (sl.marginalWideFrames != 0u) {
+            return false;
+        }
+
+        const int64_t dx = static_cast<int64_t>(bl.px) - sl.compactAnchorX;
+        const int64_t dy = static_cast<int64_t>(bl.py) - sl.compactAnchorY;
+        const int64_t stepX = static_cast<int64_t>(bl.px) - sl.rawX;
+        const int64_t stepY = static_cast<int64_t>(bl.py) - sl.rawY;
+        if (stepX * stepX + stepY * stepY >
+            static_cast<int64_t>(kHbpMarginalMaxCentroidStepPx) *
+            kHbpMarginalMaxCentroidStepPx) return false;
+
+        if (sl.compactNetTravelPx < minTravel) minTravel = sl.compactNetTravelPx;
+        if (sl.compactNetTravelPx > maxTravel) maxTravel = sl.compactNetTravelPx;
+
+        if (dirCount >= 3u) return false;
+        dirDx[dirCount] = dx;
+        dirDy[dirCount] = dy;
+        ++dirCount;
+    }
+
+    for (uint32_t i = 0u; i < dirCount; ++i) {
+        for (uint32_t j = i + 1u; j < dirCount; ++j) {
+            const int64_t dot = dirDx[i] * dirDx[j] + dirDy[i] * dirDy[j];
+            const int64_t magA2 = dirDx[i] * dirDx[i] + dirDy[i] * dirDy[i];
+            const int64_t magB2 = dirDx[j] * dirDx[j] + dirDy[j] * dirDy[j];
+            if (dot <= 0 || magA2 <= 0 || magB2 <= 0) return false;
+            // cos(theta)^2 >= 0.5 (45-degree common-direction cone), integer only.
+            if (dot * dot * 2 < magA2 * magB2) return false;
+        }
+    }
+
+    if (minTravel < kHbpMarginalMinNetTravelPx) return false;
+    if (maxTravel > minTravel * kHbpMarginalMaxNetTravelRatio) return false;
+    return true;
+}
+
 inline void hbpApplyEffectivePalmDecision(HbpEngineState &st, uint32_t nowMs) {
     for (uint32_t b = 0; b < st.blobCount; ++b) {
         st.blobs[b].effectivePalm = st.blobs[b].isPalm;
     }
-    if (!st.cfg.palmRejectEnable || st.blobCount != 1u) return;
+    st.syncCohortCount = 0u;
+    st.syncCohortRestart = false;
+    if (!st.cfg.palmRejectEnable) return;
 
-    const int32_t slot = st.blobToSlot[0];
-    if (slot < 0 || !st.slots[slot].active) return;
-    for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
-        if (st.slots[s].active && static_cast<int32_t>(s) != slot) return;
+    if (st.blobCount == 1u) {
+        if (st.prevBlobCount != 1u) return;
+
+        const int32_t slot = st.blobToSlot[0];
+        if (slot < 0 || !st.slots[slot].active) return;
+        for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
+            if (st.slots[s].active && static_cast<int32_t>(s) != slot) return;
+        }
+
+        HbpTrackSlot &sl = st.slots[slot];
+        const HbpBlob &bl = st.blobs[0];
+        if (!hbpIsMarginalWidePalmBlob(bl)) return;
+        if (sl.everPalm || sl.everCancelled || sl.role != kRoleFinger ||
+            sl.hidSlot < 0 || sl.stableFrames < 2u) return;
+
+        if (!hbpIsMarginalInterior(st, bl)) return;
+
+        if (hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs) ||
+            hbpIsNearActivePalm(st, bl.px, bl.py)) return;
+
+        const uint32_t runElapsedMs = sl.lastCompactMs - sl.compactStartMs;
+        const uint32_t sampleGapMs = nowMs - sl.lastCompactMs;
+        const uint32_t motionAgeMs = nowMs - sl.lastMotionMs;
+        if (sl.compactRunFrames < kHbpMarginalCompactMinFrames ||
+            runElapsedMs < kHbpMarginalCompactMinMs ||
+            sl.compactNetTravelPx < kHbpMarginalMinNetTravelPx ||
+            motionAgeMs > kHbpMarginalRecentMotionMs ||
+            sampleGapMs > kHbpMarginalMaxSampleGapMs ||
+            sl.marginalWideFrames >= kHbpMarginalWideMaxFrames) return;
+
+        const int32_t dx = bl.px - sl.rawX;
+        const int32_t dy = bl.py - sl.rawY;
+        if (dx * dx + dy * dy >
+            kHbpMarginalMaxCentroidStepPx * kHbpMarginalMaxCentroidStepPx) return;
+
+        st.blobs[0].effectivePalm = false;
+        return;
     }
 
-    HbpTrackSlot &sl = st.slots[slot];
-    const HbpBlob &bl = st.blobs[0];
-    if (!hbpIsMarginalWidePalmBlob(bl)) return;
-    if (sl.everPalm || sl.everCancelled || sl.role != kRoleFinger ||
-        sl.hidSlot < 0 || sl.stableFrames < 2u) return;
+    if (st.blobCount < kHbpMarginalSyncMinFingers ||
+        st.blobCount > kHbpMarginalSyncMaxFingers ||
+        st.prevBlobCount != st.blobCount) return;
 
-    int32_t lx = 0, ly = 0, logMaxX = kPanelMaxX, logMaxY = kPanelMaxY;
-    hbpPhysToLogical(bl.px, bl.py, st.cfg.displayRotation, lx, ly, logMaxX, logMaxY);
-    const int32_t margin = (st.cfg.edgeMarginPx > 0) ? st.cfg.edgeMarginPx :
-                                                       kHbpMarginalInteriorMarginPx;
-    if (lx <= margin || lx >= (logMaxX - margin) ||
-        ly <= margin || ly >= (logMaxY - margin)) return;
+    uint32_t palmCount = 0u;
+    uint32_t wideBlobIdx = 0u;
+    for (uint32_t b = 0u; b < st.blobCount; ++b) {
+        if (!st.blobs[b].isPalm) continue;
+        ++palmCount;
+        wideBlobIdx = b;
+    }
+    if (palmCount > 1u) return;
 
-    if (hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs) ||
-        hbpIsNearActivePalm(st, bl.px, bl.py)) return;
+    if (palmCount == 0u) {
+        if (!hbpIsSynchronizedReportedCohort(st, -1, nowMs)) return;
+        st.syncCohortCount = static_cast<uint8_t>(st.blobCount);
+        uint32_t runStartMs = 0u;
+        for (uint32_t b = 0u; b < st.blobCount; ++b) {
+            const uint32_t sIdx = static_cast<uint32_t>(st.blobToSlot[b]);
+            const HbpTrackSlot &sl = st.slots[sIdx];
+            if (b == 0u) runStartMs = sl.compactStartMs;
+            const bool runReady = sl.compactRunFrames > 0u &&
+                (nowMs - sl.lastCompactMs) <= kHbpMarginalMaxSampleGapMs;
+            if (!runReady || sl.compactStartMs != runStartMs ||
+                sl.marginalWideFrames != 0u) {
+                st.syncCohortRestart = true;
+            }
+        }
+        return;
+    }
 
-    const uint32_t runElapsedMs = sl.lastCompactMs - sl.compactStartMs;
-    const uint32_t sampleGapMs = nowMs - sl.lastCompactMs;
-    const uint32_t motionAgeMs = nowMs - sl.lastMotionMs;
-    if (sl.compactRunFrames < kHbpMarginalCompactMinFrames ||
-        runElapsedMs < kHbpMarginalCompactMinMs ||
-        sl.compactNetTravelPx < kHbpMarginalMinNetTravelPx ||
-        motionAgeMs > kHbpMarginalRecentMotionMs ||
-        sampleGapMs > kHbpMarginalMaxSampleGapMs ||
-        sl.marginalWideFrames >= kHbpMarginalWideMaxFrames) return;
-
-    const int32_t dx = bl.px - sl.rawX;
-    const int32_t dy = bl.py - sl.rawY;
-    if (dx * dx + dy * dy >
-        kHbpMarginalMaxCentroidStepPx * kHbpMarginalMaxCentroidStepPx) return;
-
-    st.blobs[0].effectivePalm = false;
+    if (!hbpCanExemptSynchronizedMarginalWide(st, nowMs, wideBlobIdx)) return;
+    st.blobs[wideBlobIdx].effectivePalm = false;
+    st.syncCohortCount = static_cast<uint8_t>(st.blobCount);
+    st.syncCohortRestart = false;
 }
 
 // Main per-frame entry point.
@@ -1108,7 +1298,9 @@ inline void processHbpFrame(
             sl.smoothX = bl.px;
             sl.smoothY = bl.py;
         }
-        sl.ageFrames++;
+        sl.ageFrames = (sl.ageFrames < 0xffffu)
+            ? static_cast<uint16_t>(sl.ageFrames + 1u)
+            : static_cast<uint16_t>(0xffffu);
 
         // Z-instability damping during rapid touch-down / lift-off prevents tip-roll centroid drift
         // (mirrors Apple InstabilityFilter::computeZSignalInstability: caps alpha directly so
@@ -1158,21 +1350,27 @@ inline void processHbpFrame(
         // Low-SNR debounce: high-SNR single peak OR integrated multi-taxel finger (handles a
         // real fingertip centered cleanly on the gap between 4 taxels where single-taxel peak
         // dips ~30% while total integrated energy sumW stays high!) passes on frame 1 (0 delay).
-        const bool clearMultiTaxelFinger = (bl.peakVal >= (st.cfg.thresh * 115) / 100) &&
-                                           (bl.areaTaxels >= 3u) &&
-                                           (bl.sumW >= st.cfg.thresh * 4);
-        const bool confident = bl.peakVal >= highSnrThresh || clearMultiTaxelFinger;
+        const bool confident = hbpBlobIsConfident(st.cfg, bl);
         const bool isCompactTip = (bl.areaTaxels <= 12u) && (bl.aspectQ8 < 420);
 
-        // Track a genuinely single-finger, reported, compact/confident run for the
-        // bounded marginal-wide override. Net displacement is recomputed from the
-        // raw compact centroid and run anchor; it is never accumulated.
+        // Track reported compact/confident runs for the bounded marginal-wide override.
+        // Net displacement is recomputed from the raw compact centroid and run anchor; it is
+        // never accumulated. The single-finger path remains unchanged; the synchronized
+        // 2-3 finger path shares the same fields and exact wide/sample-gap budgets.
         const bool compactScan = !bl.isPalm && isCompactTip && confident;
         const bool marginalWideScan = bl.isPalm && !bl.effectivePalm;
-        const bool cleanSingle = st.blobCount == 1u && sl.role == kRoleFinger &&
-                                 sl.hidSlot >= 0 && !sl.everPalm && !sl.everCancelled;
-        if (cleanSingle && compactScan) {
-            const bool continuous = sl.compactRunFrames > 0u &&
+        const bool cleanReported = sl.role == kRoleFinger && sl.hidSlot >= 0 &&
+                                   !sl.everPalm && !sl.everCancelled;
+        const bool cleanSingle = st.blobCount == 1u && cleanReported;
+        const bool cleanSyncCohort = st.syncCohortCount >= kHbpMarginalSyncMinFingers &&
+                                     st.syncCohortCount == st.blobCount &&
+                                     cleanReported;
+        const bool cleanRun = cleanSingle || cleanSyncCohort;
+        if (cleanRun && compactScan) {
+            const bool modeContinuous = cleanSingle
+                ? (st.prevBlobCount == 1u)
+                : (!st.syncCohortRestart && st.prevBlobCount == st.blobCount);
+            const bool continuous = modeContinuous && sl.compactRunFrames > 0u &&
                 (nowMs - sl.lastCompactMs) <= kHbpMarginalMaxSampleGapMs;
             if (sl.marginalWideFrames > 0u || !continuous) {
                 sl.compactRunFrames = 1u;
@@ -1193,7 +1391,7 @@ inline void processHbpFrame(
             }
             sl.lastCompactMs = nowMs;
             sl.marginalWideFrames = 0u;
-        } else if (cleanSingle && marginalWideScan) {
+        } else if (cleanRun && marginalWideScan) {
             sl.marginalWideFrames++;
         } else {
             sl.compactRunFrames = 0u;
@@ -1344,6 +1542,7 @@ inline void processHbpFrame(
         if (st.slots[s].active) actInt++;
     }
     out.activeInternalCount = actInt;
+    st.prevBlobCount = static_cast<uint8_t>(st.blobCount);
 }
 
 } // namespace opd2515_touch
