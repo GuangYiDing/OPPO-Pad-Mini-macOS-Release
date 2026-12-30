@@ -744,7 +744,7 @@ private struct OPDPanelColourSection: View {
                 if colour.enabled {
                     HStack {
                         Slider(value: Binding(
-                            get: { Double(colour.kelvin) },
+                            get: { Double(min(colour.kelvin, OPDPanelColour.range.upperBound)) },
                             set: { colour.preview(Int($0.rounded())) }
                         ), in: Double(OPDPanelColour.range.lowerBound)...Double(OPDPanelColour.range.upperBound), step: 10) {
                             Text(OPDL10n.s(en: "Colour temperature", zh: "屏幕色温"))
@@ -762,9 +762,15 @@ private struct OPDPanelColourSection: View {
                     Text(OPDL10n.s(en: "Couldn’t apply the setting. Please try again.", zh: "设置未生效，请重试。"))
                         .foregroundStyle(.orange)
                 }
-                Text(OPDL10n.s(en: "When enabled, the app restores this setting at launch. Add the app to Login Items to apply it at login. Turn off to restore the default.",
-                               zh: "开启后，控制中心每次启动时会恢复色温。将它加入登录项即可在登录后自动应用。关闭开关可恢复默认色温。"))
-                    .font(.caption).foregroundStyle(.secondary)
+                if colour.enabled && !colour.restoresAtLaunch {
+                    Text(OPDL10n.s(en: "Colour is on now. The app won’t restore it at next launch.",
+                                   zh: "当前色温仍开启，下次启动时不会自动恢复。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text(OPDL10n.s(en: "The app saves successful changes and restores them at launch. Add it to Login Items to apply them at login.",
+                                   zh: "设置成功后，控制中心会保存色温并在启动时恢复。将它加入登录项即可在登录后自动应用。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .onAppear { colour.refresh() }

@@ -7,7 +7,8 @@ import Foundation
 final class OPDPanelColour: ObservableObject {
     static let shared = OPDPanelColour()
     // The driver's neutral 6940 K is equivalent to the off switch.
-    static let range = 2610...6930
+    static let range = 2610...6930  // 10 K slider stops
+    private static let activeRange = 2610...6939  // serial/sysctl resolution is 1 K
     private static let node = "kern.opd2515.colour"
     private static let saved = "panelColourKelvin"
     private static let restore = "panelColourEnabled"
@@ -42,9 +43,9 @@ final class OPDPanelColour: ObservableObject {
 
     func start() {
         let last = defaults.integer(forKey: Self.saved)
-        if Self.range.contains(last) { kelvin = last }
+        if Self.activeRange.contains(last) { kelvin = last }
         refresh()
-        if available && defaults.bool(forKey: Self.restore) && Self.range.contains(last) {
+        if available && defaults.bool(forKey: Self.restore) && Self.activeRange.contains(last) {
             set(last)
         }
     }
@@ -54,12 +55,15 @@ final class OPDPanelColour: ObservableObject {
         guard let current = read() else { available = false; return }
         available = true
         enabled = current != 0
-        if enabled { kelvin = min(Self.range.upperBound, max(Self.range.lowerBound, current)) }
+        if enabled { kelvin = min(Self.activeRange.upperBound, max(Self.activeRange.lowerBound, current)) }
     }
 
-    // A busy launch can leave the panel off while the login preference is on.
+    // The panel can remain on after a failed off request. Cancelling the
+    // saved launch preference must not depend on another hardware write.
+    var restoresAtLaunch: Bool { defaults.bool(forKey: Self.restore) }
+
     var canCancelRestore: Bool {
-        !enabled && pending == nil && defaults.bool(forKey: Self.restore)
+        (!enabled || failed) && pending == nil && restoresAtLaunch
     }
 
     func cancelRestore() {
@@ -77,7 +81,7 @@ final class OPDPanelColour: ObservableObject {
     }
 
     func set(_ k: Int) {
-        guard available, k == 0 || Self.range.contains(k) else { return }
+        guard available, k == 0 || Self.activeRange.contains(k) else { return }
         pending?.cancel()
         pending = nil
         enabled = k != 0

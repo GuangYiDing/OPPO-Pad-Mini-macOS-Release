@@ -110,6 +110,32 @@ struct PanelColourTests {
         let later = make()
         later.start()
         precondition(!later.enabled && writes.isEmpty && !prefs.bool(forKey: "panelColourEnabled"))
+        // Direct scanout has stopped. Failed off keeps the old preference
+        // until the user explicitly cancels it without a hardware write.
+        later.set(5100)
+        busy = 100
+        writes.removeAll()
+        later.set(0)
+        while let task = later.pending { await task.value }
+        precondition(later.canCancelRestore && later.enabled && later.failed)
+        later.cancelRestore()
+        precondition(!later.canCancelRestore && later.enabled && panel == 5100)
+        precondition(writes == [0, 0, 0, 0] && !prefs.bool(forKey: "panelColourEnabled"))
+        writes.removeAll()
+        panel = 0
+        let afterUndo = make()
+        afterUndo.start()
+        precondition(writes.isEmpty && !afterUndo.enabled)
+        busy = 0
+        // Serial and sysctl accept individual kelvins below neutral.
+        for k in 6931...6939 {
+            panel = k
+            afterUndo.refresh()
+            precondition(afterUndo.enabled && afterUndo.kelvin == k)
+            afterUndo.set(0)
+            afterUndo.set(afterUndo.kelvin)
+            precondition(panel == k && prefs.integer(forKey: "panelColourKelvin") == k)
+        }
         print("panel_colour_swift_test: ok")
     }
 }
