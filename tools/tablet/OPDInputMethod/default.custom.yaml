@@ -2,6 +2,7 @@
 patch:
   schema_list:
     - schema: rime_ice
+    - schema: t9
   menu/page_size: 16
   switcher/hotkeys:
     - "F4"
