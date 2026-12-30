@@ -491,12 +491,16 @@ static uint32_t stageColour(uint32_t kelvin) {
 }
 
 // The new values are taken over with the next frame. After a deep sleep powerBackLocked() writes them again.
-static bool colourWriteActive(uint32_t kelvin) {
+static bool colourWriteActive(uint32_t kelvin, bool external) {
     const opd2515_dispgate::Use writer(gColourGate);
     if (!writer.ok || !__atomic_load_n(&gColourReady, __ATOMIC_ACQUIRE) ||
         !__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) return false;
     const MdssUse use;
     if (!gDir.mdss || !use.ok) return false;
+    // CTL_FLUSH (unlike DSPP_n_FLUSH) reports pending work. Do not
+    // overwrite one half while the previous frame can still latch it.
+    // Rebuild replays the same colour with scanout stopped before wake.
+    if (external && (mmioRd32(gDir.mdss, kCtl0FlushOff) & kFlushDspp)) return false;
     const uint32_t applied = stageColour(kelvin);
     if (opd2515_dispgate::isClosed(gColourGate)) {
         // The handoff can latch shadow registers, including a still-pending
@@ -512,11 +516,11 @@ static bool colourWriteActive(uint32_t kelvin) {
     return true;
 }
 
-static bool colourWrite(uint32_t kelvin) {
+static bool colourWrite(uint32_t kelvin, bool external = false) {
     // Undo can run from a flip. Keep the counted MMIO section non-preemptible
     // so a local interrupt cannot wait for the writer it interrupted.
     const boolean_t irq = ml_set_interrupts_enabled(FALSE);
-    const bool ok = colourWriteActive(kelvin);
+    const bool ok = colourWriteActive(kelvin, external);
     (void)ml_set_interrupts_enabled(irq);
     return ok;
 }
@@ -2465,7 +2469,7 @@ uint32_t opd2515_dpu_get_colour(void) {
 // for a panel transition from a sysctl callback. Rebuild already owns the lock.
 bool opd2515_dpu_set_colour(uint32_t kelvin) {
     if (!gDsiLock || !IOLockTryLock(gDsiLock)) return false;
-    const bool ok = !gPanelAsleep && colourWrite(kelvin);
+    const bool ok = !gPanelAsleep && colourWrite(kelvin, true);
     IOLockUnlock(gDsiLock);
     return ok;
 }

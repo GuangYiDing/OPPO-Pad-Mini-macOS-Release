@@ -320,14 +320,17 @@ void test_rebuilt_at_once_with_colour() {
     CHECK(colourShown() && unitsOn());
 }
 
-// After -3 and before the wake, serial `dpu colour` writes a new colour: its flush keeps the mask's pending RC update.
+// The public serial/sysctl entry rejects writes until wake after a -3 rebuild.
 void test_rebuilt_at_once_then_serial_colour() {
     boot(1u, 5000u);
     gSaveRc = -3;
     gSaveLosesPower = true;
     CHECK(opd2515_dpu_power_save() == -3);
-    CHECK(colourWrite(4000u));
+    CHECK(!opd2515_dpu_set_colour(4000u));
     wake();
+    CHECK(colourShown() && unitsOn() && gColourKelvin == 5000u);
+    CHECK(opd2515_dpu_set_colour(4000u));
+    gModel.frame();
     CHECK(colourShown() && unitsOn() && gColourKelvin == 4000u);
 }
 
@@ -378,6 +381,24 @@ void test_undo_during_colour(uint32_t previous, int32_t k) {
     CHECK(!opd2515_dpu_set_colour(4500) && irqEnabled);
 }
 
+// A previous PCC flush can latch either half mid-write. Reject the second
+// request before touching either half, including when RC is not owned.
+void test_pending_colour_without_mask() {
+    boot(0u);
+    wake();
+    CHECK(opd2515_dpu_set_colour(5100));
+    const auto pending = gModel.shadow;
+    CHECK(!opd2515_dpu_set_colour(0));
+    CHECK(gModel.shadow == pending && opd2515_dpu_get_colour() == 5100u);
+    opd2515_dpu_direct_undo();
+    gModel.frame();
+    CHECK(colourShown());
+    for (uint32_t unit : kPccUnit) {
+        for (uint32_t offset : {0x10u, 0x20u, 0x30u})
+            CHECK(gModel.active[unit + offset] == pending.at(unit + offset));
+    }
+}
+
 void test_off_then_undo_before_frame() {
     boot(1u, 5100u);
     wake();
@@ -418,7 +439,9 @@ void test_colour_control() {
     busy = false;
     CHECK(write(-1) == EINVAL && write(2609) == EINVAL && write(6941) == EINVAL);
     CHECK(write(5100, 8) == EINVAL && opd2515_dpu_get_colour() == 0u);
-    CHECK(write(2610) == 0 && write(5100) == 0);
+    CHECK(write(2610) == 0 && write(5100) == EBUSY);
+    gModel.frame();
+    CHECK(write(5100) == 0);
     gModel.frame();
     CHECK(colourShown() && unitsOn());
     sysctl_req read{nullptr, 0, -1};
@@ -427,7 +450,10 @@ void test_colour_control() {
     CHECK(write(0) == EBUSY && opd2515_dpu_get_colour() == 5100u);
     gDir.live = true;
     CHECK(write(6940) == 0 && opd2515_dpu_get_colour() == 0u);
-    CHECK(write(4500) == 0 && write(0) == 0);
+    gModel.frame();
+    CHECK(write(4500) == 0);
+    gModel.frame();
+    CHECK(write(0) == 0);
     gModel.frame();
     CHECK(!colourShown() && unitsOn() && opd2515_dpu_get_colour() == 0u);
 }
@@ -526,6 +552,7 @@ int main() {
     test_rebuilt_at_once_with_colour();
     test_rebuilt_at_once_then_serial_colour();
     test_serial_colour_during_mask_flush();
+    test_pending_colour_without_mask();
     test_colour_control();
     test_undo_during_colour(0, 5100);
     test_undo_during_colour(5100, 0);
