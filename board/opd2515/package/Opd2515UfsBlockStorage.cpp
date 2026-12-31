@@ -25,6 +25,7 @@
 #include <kern/thread.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include "Opd2515EspBlockMap.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 
@@ -230,14 +231,17 @@ static Opd2515EspBlockDevice *gOpd2515EspDev = nullptr;
 class Opd2515EspBlockDevice : public IOBlockStorageDevice {
     OSDeclareDefaultStructors(Opd2515EspBlockDevice)
     uint64_t espFirstLba = 0;
-    uint64_t totalBlocks = 0;
-    uint32_t blockBytes = kDefaultBlockBytes;
+    uint64_t totalPhysBlocks = 0;
+    uint64_t totalLogicalBlocks = 0;
+    uint32_t physBlockBytes = kDefaultBlockBytes;
+    uint32_t logicalBlockBytes = kDefaultBlockBytes;
     uint8_t *bounce = nullptr;
     IOLock *ioLock = nullptr;
     bool online = false;
 
 public:
     bool configure(uint64_t firstLba, uint64_t blocks, uint32_t blkSize);
+    uint32_t getLogicalBlockBytes() const { return logicalBlockBytes; }
     bool start(IOService *provider) override;
     void free() override;
 
@@ -248,9 +252,9 @@ public:
     char *getProductString() override { return const_cast<char *>("OPD2515 unixnu_esp (p17)"); }
     char *getRevisionString() override { return const_cast<char *>("1.0"); }
     char *getAdditionalDeviceInfoString() override { return const_cast<char *>("SM8845P lease-gated FAT32 ESP"); }
-    IOReturn reportBlockSize(UInt64 *value) override { *value = blockBytes; return kIOReturnSuccess; }
+    IOReturn reportBlockSize(UInt64 *value) override { *value = logicalBlockBytes; return kIOReturnSuccess; }
     IOReturn reportEjectability(bool *value) override { *value = false; return kIOReturnSuccess; }
-    IOReturn reportMaxValidBlock(UInt64 *value) override { *value = totalBlocks ? totalBlocks - 1 : 0; return kIOReturnSuccess; }
+    IOReturn reportMaxValidBlock(UInt64 *value) override { *value = totalLogicalBlocks ? totalLogicalBlocks - 1 : 0; return kIOReturnSuccess; }
     IOReturn reportMediaState(bool *present, bool *changed) override {
         if (present) *present = online;
         if (changed) *changed = false;
@@ -286,8 +290,20 @@ bool Opd2515EspBlockDevice::configure(uint64_t firstLba, uint64_t blocks, uint32
     bounce = static_cast<uint8_t *>(IOMallocZero(static_cast<size_t>(kChunkBlocks) * blkSize));
     if (!ioLock || !bounce) return false;
     espFirstLba = firstLba;
-    totalBlocks = blocks;
-    blockBytes = blkSize;
+    totalPhysBlocks = blocks;
+    physBlockBytes = blkSize;
+    logicalBlockBytes = blkSize;
+    // Match the FAT32 BPB sector size (512 B or 4096 B) so macOS FSKit msdos never hits
+    // IOBlockStorageDriver alignment errors on 512 B/sector ESP partitions (Issue #384).
+    if (sm8845_ufs_read_blocks(firstLba, 1u, bounce) == 0) {
+        logicalBlockBytes = opd2515_esp_detect_logical_block_bytes(bounce, blkSize, blkSize);
+    } else {
+        IOLog("OPD2515-Storage: Opd2515EspBlockDevice blk0 BPB read failed at LBA %llu, defaulting to %u B\n",
+              (unsigned long long)firstLba, blkSize);
+    }
+    const uint32_t ratio = physBlockBytes / logicalBlockBytes;
+    if (ratio == 0u || blocks > UINT64_MAX / ratio) return false;
+    totalLogicalBlocks = blocks * ratio;
     online = true;
     return true;
 }
@@ -296,13 +312,16 @@ bool Opd2515EspBlockDevice::start(IOService *provider)
 {
     if (!IOBlockStorageDevice::start(provider)) return false;
 
+    const uint64_t maxLogicalPerChunk = static_cast<uint64_t>(kChunkBlocks) * (physBlockBytes / logicalBlockBytes);
+    const uint64_t maxBytesPerChunk = static_cast<uint64_t>(kChunkBlocks) * physBlockBytes;
     setProperty("OPD2515EspDevice", kOSBooleanTrue);
     setProperty("OPD2515EspFirstLba", espFirstLba, 64);
-    setProperty("OPD2515EspBlocks", totalBlocks, 64);
-    setProperty(kIOMaximumBlockCountReadKey, static_cast<uint64_t>(kChunkBlocks), 64);
-    setProperty(kIOMaximumByteCountReadKey, static_cast<uint64_t>(kChunkBlocks) * blockBytes, 64);
-    setProperty(kIOMaximumBlockCountWriteKey, static_cast<uint64_t>(kChunkBlocks), 64);
-    setProperty(kIOMaximumByteCountWriteKey, static_cast<uint64_t>(kChunkBlocks) * blockBytes, 64);
+    setProperty("OPD2515EspBlocks", totalPhysBlocks, 64);
+    setProperty("OPD2515EspLogicalBlockSize", logicalBlockBytes, 32);
+    setProperty(kIOMaximumBlockCountReadKey, maxLogicalPerChunk, 64);
+    setProperty(kIOMaximumByteCountReadKey, maxBytesPerChunk, 64);
+    setProperty(kIOMaximumBlockCountWriteKey, maxLogicalPerChunk, 64);
+    setProperty(kIOMaximumByteCountWriteKey, maxBytesPerChunk, 64);
 
     if (OSDictionary *proto = OSDictionary::withCapacity(2)) {
         if (OSString *s = OSString::withCString(kIOPropertyInternalKey)) {
@@ -336,7 +355,7 @@ void Opd2515EspBlockDevice::free()
     if (gOpd2515EspDev == this) gOpd2515EspDev = nullptr;
     online = false;
     if (bounce) {
-        IOFree(bounce, static_cast<size_t>(kChunkBlocks) * blockBytes);
+        IOFree(bounce, static_cast<size_t>(kChunkBlocks) * physBlockBytes);
         bounce = nullptr;
     }
     if (ioLock) {
@@ -349,8 +368,9 @@ void Opd2515EspBlockDevice::free()
 IOReturn Opd2515EspBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
                                                  IOStorageAttributes *, IOStorageCompletion *completion)
 {
-    if (!buffer || !completion || !completion->action || !count || block >= totalBlocks ||
-        count > totalBlocks - block || buffer->getLength() < count * blockBytes) {
+    if (!buffer || !completion || !completion->action || !count || block >= totalLogicalBlocks ||
+        count > totalLogicalBlocks - block || count > UINT64_MAX / logicalBlockBytes ||
+        buffer->getLength() < count * logicalBlockBytes) {
         return kIOReturnBadArgument;
     }
     const IODirection dir = buffer->getDirection();
@@ -368,53 +388,57 @@ IOReturn Opd2515EspBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UIn
         return kIOReturnSuccess;
     }
 
-    uint64_t doneBlocks = 0;
-    IOReturn result = kIOReturnSuccess;
+    uint64_t doneBytes = 0;
+    Opd2515EspIoStatus st = kOpdEspIoOk;
 
     IOLockLock(ioLock);
-    while (doneBlocks < count) {
-        const uint32_t take = (count - doneBlocks > kChunkBlocks)
-            ? kChunkBlocks
-            : static_cast<uint32_t>(count - doneBlocks);
-        const uint32_t bytes = take * blockBytes;
-        if (isWrite) {
-            if (!sm8845_ufs_esp_rw_active()) {
-                __atomic_fetch_add(&opd2515_ufs_esp_write_refusals, 1, __ATOMIC_RELAXED);
-                result = kIOReturnNotWritable;
-                break;
-            }
-            if (buffer->readBytes(doneBlocks * blockBytes, bounce, bytes) != bytes) {
-                __atomic_fetch_add(&opd2515_ufs_esp_errors, 1, __ATOMIC_RELAXED);
-                result = kIOReturnIOError;
-                break;
-            }
-            if (sm8845_ufs_esp_write_blocks(block + doneBlocks, take, bounce, 0) != 0) {
-                __atomic_fetch_add(&opd2515_ufs_esp_errors, 1, __ATOMIC_RELAXED);
-                result = sm8845_ufs_esp_rw_active() ? kIOReturnIOError : kIOReturnNotWritable;
-                break;
-            }
-        } else {
-            if (sm8845_ufs_read_blocks(espFirstLba + block + doneBlocks, take, bounce) != 0) {
-                __atomic_fetch_add(&opd2515_ufs_esp_errors, 1, __ATOMIC_RELAXED);
-                result = kIOReturnIOError;
-                break;
-            }
-            if (buffer->writeBytes(doneBlocks * blockBytes, bounce, bytes) != bytes) {
-                __atomic_fetch_add(&opd2515_ufs_esp_errors, 1, __ATOMIC_RELAXED);
-                result = kIOReturnIOError;
-                break;
-            }
-        }
-        doneBlocks += take;
-    }
+    st = opd2515_esp_transfer_sectors(
+        isWrite,
+        block,
+        count,
+        totalLogicalBlocks,
+        logicalBlockBytes,
+        physBlockBytes,
+        kChunkBlocks,
+        bounce,
+        [this](uint64_t relPhysLba, uint32_t physCnt, void *dst) -> int {
+            return sm8845_ufs_read_blocks(espFirstLba + relPhysLba, physCnt, dst);
+        },
+        [](uint64_t relPhysLba, uint32_t physCnt, const void *src) -> int {
+            return sm8845_ufs_esp_write_blocks(relPhysLba, physCnt, src, 0);
+        },
+        []() -> bool {
+            return sm8845_ufs_esp_rw_active() != 0;
+        },
+        [buffer](uint64_t off, void *dst, uint32_t bytes) -> bool {
+            return buffer->readBytes(off, dst, bytes) == bytes;
+        },
+        [buffer](uint64_t off, const void *src, uint32_t bytes) -> bool {
+            return buffer->writeBytes(off, src, bytes) == bytes;
+        },
+        &doneBytes);
     IOLockUnlock(ioLock);
 
+    IOReturn result = kIOReturnSuccess;
+    if (st == kOpdEspIoNotWritable) {
+        __atomic_fetch_add(&opd2515_ufs_esp_write_refusals, 1, __ATOMIC_RELAXED);
+        result = kIOReturnNotWritable;
+    } else if (st == kOpdEspIoBadArg) {
+        __atomic_fetch_add(&opd2515_ufs_esp_errors, 1, __ATOMIC_RELAXED);
+        result = kIOReturnBadArgument;
+    } else if (st != kOpdEspIoOk) {
+        __atomic_fetch_add(&opd2515_ufs_esp_errors, 1, __ATOMIC_RELAXED);
+        result = kIOReturnIOError;
+    }
+
     if (isWrite) {
-        __atomic_fetch_add(&opd2515_ufs_esp_writes, 1, __ATOMIC_RELAXED);
+        if (st != kOpdEspIoNotWritable || doneBytes > 0) {
+            __atomic_fetch_add(&opd2515_ufs_esp_writes, 1, __ATOMIC_RELAXED);
+        }
     } else {
         __atomic_fetch_add(&opd2515_ufs_esp_reads, 1, __ATOMIC_RELAXED);
     }
-    completion->action(completion->target, completion->parameter, result, doneBlocks * blockBytes);
+    completion->action(completion->target, completion->parameter, result, doneBytes);
     return kIOReturnSuccess;
 }
 
@@ -574,12 +598,14 @@ void storageBringupWorker(void *, wait_result_t)
         Opd2515EspBlockDevice *espDev = OSDynamicCast(Opd2515EspBlockDevice, espObj);
         if (espDev && espDev->init(nullptr) && espDev->configure(espFirst, espBlocks, blkSize) &&
             espDev->attach(provider) && espDev->start(provider)) {
-            IOLog("OPD2515-Storage: Opd2515EspBlockDevice published (p17 unixnu_esp, LBA %llu..%llu, %llu MiB, default RO)\n",
+            IOLog("OPD2515-Storage: Opd2515EspBlockDevice published (p17 unixnu_esp, LBA %llu..%llu, %llu MiB, blk=%u B, default RO)\n",
                   (unsigned long long)espFirst, (unsigned long long)(espFirst + espBlocks - 1ULL),
-                  (unsigned long long)((espBlocks * blkSize) >> 20));
-            sm8845_usbcon_printf("[ufs-esp] Opd2515EspBlockDevice published (LBA %llu..%llu, %llu MiB, default RO)\r\n",
+                  (unsigned long long)((espBlocks * blkSize) >> 20),
+                  espDev->getLogicalBlockBytes());
+            sm8845_usbcon_printf("[ufs-esp] Opd2515EspBlockDevice published (LBA %llu..%llu, %llu MiB, blk=%u B, default RO)\r\n",
                                  (unsigned long long)espFirst, (unsigned long long)(espFirst + espBlocks - 1ULL),
-                                 (unsigned long long)((espBlocks * blkSize) >> 20));
+                                 (unsigned long long)((espBlocks * blkSize) >> 20),
+                                 espDev->getLogicalBlockBytes());
             espDev->release();
         } else {
             IOLog("OPD2515-Storage: Opd2515EspBlockDevice start failed\n");

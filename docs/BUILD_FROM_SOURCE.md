@@ -312,7 +312,7 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
 ```
 
 初始化会自动：
-1. 在默认工作区 `/Library/Application Support/OPDUpdater/builder/` 克隆 `GuangYiDing/UniXNU`（`opd2515` 分支）；
+1. 在无空格默认工作区 `/Library/OPDUpdater/builder/` 克隆 `GuangYiDing/UniXNU`（`opd2515` 分支）；若存量设备仍使用旧默认路径 `/Library/Application Support/OPDUpdater/builder/`，首次执行 `init-builder` 或本机在线 OTA 构建时会自动原子迁移至 `/Library/OPDUpdater/builder/`（完整保留 VerifiedRoot 签名密钥、Apple KernelCache、固件与工具链缓存并留兼容软链接，避免含空格路径导致 `AvailabilityVersions` 编译失败，参见 [#78](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/78)、[#438](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/438)）；
 2. 通过 HTTP Range 从 Apple 官方 CDN 拉取并校验 `26C5035r` 的 `k114cap` Erase 身份所指定的 KernelCache（当前为 `kernelcache.release.mac17j`，默认 SHA-256 锁定 `d1003b51…`；参见 [#78](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/78)）；
 3. 导入或复用 5 个构建期固件。未指定 `--repo-dir` 时，初始化仅检查固件文件是否存在，不能据此认定已通过 `.pins` 校验。
 

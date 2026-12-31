@@ -314,8 +314,13 @@ public final class OPDEspMountSession {
                 defer { if vDev.hasPrefix("/dev/disk") { _ = try? OPDProcessRunner.run("/usr/bin/hdiutil", ["detach", "-quiet", vDev]) } }
                 let rawDev = vDev.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
                 let fsck = try OPDProcessRunner.run("/sbin/fsck_msdos", ["-n", rawDev])
-                if fsck.exitCode != 0 {
-                    throw OPDUpdaterSysError.fsckFailed(fsck.stdout + " " + fsck.stderr)
+                switch OPDFsckMsdosEvaluator.evaluate(exitCode: fsck.exitCode, stdout: fsck.stdout, stderr: fsck.stderr) {
+                case .clean:
+                    break
+                case .benignVolumeLabelLFNWarning:
+                    fputs("[opd-updater] fsck_msdos -n: ignoring benign legacy volume-label LFN warning (exit \(fsck.exitCode))\n", stderr)
+                case .failed:
+                    throw OPDUpdaterSysError.fsckFailed((fsck.stdout + " " + fsck.stderr).trimmingCharacters(in: .whitespacesAndNewlines))
                 }
             }
             if let e = bodyErr { throw e }
@@ -398,8 +403,15 @@ public final class OPDEspMountSession {
         var fsckErr: Error? = nil
         if writable && umountErr == nil {
             let rawDev = dev.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
-            if let fsck = try? OPDProcessRunner.run("/sbin/fsck_msdos", ["-n", rawDev]), fsck.exitCode != 0 {
-                fsckErr = OPDUpdaterSysError.fsckFailed(fsck.stdout + " " + fsck.stderr)
+            if let fsck = try? OPDProcessRunner.run("/sbin/fsck_msdos", ["-n", rawDev]) {
+                switch OPDFsckMsdosEvaluator.evaluate(exitCode: fsck.exitCode, stdout: fsck.stdout, stderr: fsck.stderr) {
+                case .clean:
+                    break
+                case .benignVolumeLabelLFNWarning:
+                    fputs("[opd-updater] fsck_msdos -n: ignoring benign legacy volume-label LFN warning (exit \(fsck.exitCode))\n", stderr)
+                case .failed:
+                    fsckErr = OPDUpdaterSysError.fsckFailed((fsck.stdout + " " + fsck.stderr).trimmingCharacters(in: .whitespacesAndNewlines))
+                }
             }
         }
 
@@ -1083,11 +1095,17 @@ public enum OPDLocalBuilderBridge {
         let remediation: String?
     }
 
+    public static let defaultWorkspaceURL = URL(fileURLWithPath: "/Library/OPDUpdater/builder", isDirectory: true)
+    public static let legacyWorkspaceURL = URL(fileURLWithPath: OPDUpdaterConstants.supportDir + "/builder", isDirectory: true)
+
     public static var workspaceURL: URL {
         if let ov = ProcessInfo.processInfo.environment["OPD_OTA_BUILDER_ROOT"], !ov.isEmpty {
             return URL(fileURLWithPath: ov)
         }
-        return OPDSystemProbe.supportDirURL.appendingPathComponent("builder")
+        if let support = ProcessInfo.processInfo.environment["OPD_OTA_SUPPORT_DIR"], !support.isEmpty {
+            return URL(fileURLWithPath: support).appendingPathComponent("builder")
+        }
+        return defaultWorkspaceURL
     }
 
     public static func findOrBootstrapZstd(for archiveName: String) throws -> String {
@@ -1097,7 +1115,8 @@ public enum OPDLocalBuilderBridge {
             var candidates: [String] = [
                 wsURL.appendingPathComponent("work/toolchain/bin/zstd").path,
                 wsURL.appendingPathComponent("toolchain/bin/zstd").path,
-                "/Library/Application Support/OPDUpdater/builder/toolchain/bin/zstd",
+                legacyWorkspaceURL.appendingPathComponent("work/toolchain/bin/zstd").path,
+                legacyWorkspaceURL.appendingPathComponent("toolchain/bin/zstd").path,
                 "/opt/homebrew/bin/zstd",
                 "/usr/local/bin/zstd",
                 "/usr/bin/zstd",
@@ -1135,9 +1154,28 @@ public enum OPDLocalBuilderBridge {
                     "/Applications/OPDTouchControl.app/Contents/Resources/ota/ota_toolchain.py",
                 ])
                 if let helper = helperCandidates.first(where: { fm.fileExists(atPath: $0) }) {
+                    // Avoid seeding defaultWorkspaceURL/toolchain/ before a legacy workspace has
+                    // migrated; target legacyWorkspaceURL when it is a real unmigrated checkout.
+                    var bootWs = wsURL
+                    if bootWs.standardizedFileURL == defaultWorkspaceURL.standardizedFileURL {
+                        var isNewDir: ObjCBool = false
+                        var isOldDir: ObjCBool = false
+                        let hasNewCheckout = fm.fileExists(
+                            atPath: defaultWorkspaceURL.appendingPathComponent("work/UniXNU").path,
+                            isDirectory: &isNewDir
+                        ) && isNewDir.boolValue
+                        let legacyIsSymlink = (try? legacyWorkspaceURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+                        let hasOldCheckout = !legacyIsSymlink && fm.fileExists(
+                            atPath: legacyWorkspaceURL.appendingPathComponent("work/UniXNU").path,
+                            isDirectory: &isOldDir
+                        ) && isOldDir.boolValue
+                        if !hasNewCheckout && hasOldCheckout {
+                            bootWs = legacyWorkspaceURL
+                        }
+                    }
                     let res = try OPDProcessRunner.run(
                         preferredPythonPath(),
-                        ["-B", helper, "ensure-zstd", "--workspace", wsURL.path]
+                        ["-B", helper, "ensure-zstd", "--workspace", bootWs.path]
                     )
                     if res.exitCode == 0, let found = scan() {
                         return found
@@ -1176,6 +1214,8 @@ public enum OPDLocalBuilderBridge {
         let candidates = [
             workspace.appendingPathComponent("toolchain/python/bin/python3").path,
             workspace.appendingPathComponent("work/toolchain/python/bin/python3").path,
+            legacyWorkspaceURL.appendingPathComponent("toolchain/python/bin/python3").path,
+            legacyWorkspaceURL.appendingPathComponent("work/toolchain/python/bin/python3").path,
             "/opt/homebrew/opt/python@3.12/libexec/bin/python3",
             "/opt/homebrew/opt/python@3.13/libexec/bin/python3",
             "/opt/homebrew/opt/python@3.11/libexec/bin/python3",
@@ -1922,6 +1962,7 @@ public final class OPDUpdaterEngine {
         // Write ONLY `next` slot (and/or open-source EFI) on p17 unixnu_esp under timed RW lease
         if !effectiveComponents.isEmpty {
             onProgress?(OPDProgressEvent(stage: "esp_write", message: OPDL10n.s(en: "Requesting a temporary write lease on p17 and writing update components…", zh: "申请 p17 临时写租约并写入更新组件…"), fraction: 0.65))
+            do {
             try OPDEspMountSession.withMountedESP(writable: true) { mnt in
                 let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
                 let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
@@ -1982,6 +2023,11 @@ public final class OPDUpdaterEngine {
                         throw OPDUpdaterSysError.hashMismatch(comp.espRelpath, expected: comp.sha256, actual: actual)
                     }
                 }
+            }
+            } catch OPDUpdaterSysError.fsckFailed(let msg) {
+                throw OPDUpdaterSysError.fsckFailed(
+                    "\(msg) (p17 ESP write completed before fsck failure; companion staging was skipped — verify p17 before rebooting)"
+                )
             }
         }
 

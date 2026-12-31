@@ -81,7 +81,7 @@ PINNED_TOOLS: dict[str, dict[str, Any]] = {
         ],
         "sha256": "503de30ef90311e0b143623801b19af2250adac6d69faed65ad0051170202e3b",
         "filename": "LLVM-23.1.5-macOS-ARM64.tar.zst",
-        "size": 870744771,
+        "size": 870686518,
     },
     "cmake": {
         "urls": [
@@ -1879,11 +1879,22 @@ def main(argv: list[str] | None = None) -> int:
     p_z.add_argument(
         "--workspace",
         type=Path,
-        default=Path("/Library/Application Support/OPDUpdater/builder"),
+        default=Path("/Library/OPDUpdater/builder"),
     )
     args = ap.parse_args(argv)
     if args.cmd == "ensure-zstd":
-        ws = args.workspace.resolve()
+        ws = args.workspace
+        default_ws = Path("/Library/OPDUpdater/builder")
+        legacy_ws = Path("/Library/Application Support/OPDUpdater/builder")
+        # Do not seed default_ws/toolchain/ if an unmigrated legacy checkout still lives at legacy_ws.
+        if (
+            ws == default_ws
+            and not (default_ws / "work" / "UniXNU").is_dir()
+            and not legacy_ws.is_symlink()
+            and (legacy_ws / "work" / "UniXNU").is_dir()
+        ):
+            ws = legacy_ws
+        ws = ws.resolve()
         existing = discover_tool(ws, "zstd")
         if existing:
             print(str(existing))

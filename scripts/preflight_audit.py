@@ -68,6 +68,7 @@ ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
 OWN_PANEL_HOST_TEST_CPP = ROOT / "tests/own_panel_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
 UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
+ESP_BLOCK_MAP_HOST_TEST_CPP = ROOT / "tests/esp_block_map_host_test.cpp"
 EFISP_SWITCH_HOST_TEST_CPP = ROOT / "tests/efisp_switch_host_test.cpp"
 DISK_RING_HOST_TEST_CPP = ROOT / "tests/disk_ring_host_test.cpp"
 KEYSTORE_STATE_HOST_TEST_CPP = ROOT / "tests/keystore_state_host_test.cpp"
@@ -941,6 +942,7 @@ def gate_c_host_unit_test(
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
         ("awdl_host_test", AWDL_HOST_TEST_CPP),
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),
+        ("esp_block_map_host_test", ESP_BLOCK_MAP_HOST_TEST_CPP),
         ("efisp_switch_host_test", EFISP_SWITCH_HOST_TEST_CPP),
         ("disk_ring_host_test", DISK_RING_HOST_TEST_CPP),
         ("keystore_state_host_test", KEYSTORE_STATE_HOST_TEST_CPP),
