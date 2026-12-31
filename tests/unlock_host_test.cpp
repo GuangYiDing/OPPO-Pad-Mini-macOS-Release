@@ -2019,6 +2019,87 @@ static void testPeerRights() {
     CHECK(mayDisableAuthDb(peerRights(0u, "/bin/sh"), false), "root needs no password");
     CHECK(!peerRights(65534u, "").screenControls, "user unknown: nothing");
 
+    // Native lock-screen keyboardHost Face Unlock authorization matrix
+    const PeerRights kbdHost = peerRights(501u, app);
+    const PeerRights secHelper = peerRights(92u, helper);
+    const PeerRights rootPeer = peerRights(0u, "/bin/sh");
+    const PeerRights roguePeer = peerRights(501u, "/tmp/other");
+    CHECK(checkFaceVerifyAccess(kbdHost, false, fullMatch) == FaceVerifyAccess::Allowed,
+          "keyboard host may verify_face while foreground console is locked, on-console, UID & audit match");
+    CHECK(checkFaceVerifyAccess(kbdHost, false, unlockedMatch) == FaceVerifyAccess::LockHostInactive,
+          "keyboard host verify_face refused with LockHostInactive while desktop is unlocked");
+    CHECK(checkFaceVerifyAccess(kbdHost, false, offConsoleMatch) == FaceVerifyAccess::LockHostInactive,
+          "off-console keyboard host verify_face refused even while locked");
+    CHECK(checkFaceVerifyAccess(kbdHost, false, wrongUidMatch) == FaceVerifyAccess::LockHostInactive,
+          "wrong-UID keyboard host verify_face refused");
+    CHECK(checkFaceVerifyAccess(kbdHost, false, wrongAuditMatch) == FaceVerifyAccess::LockHostInactive,
+          "wrong-audit keyboard host verify_face refused");
+    CHECK(checkFaceVerifyAccess(kbdHost, true, emptyMatch) == FaceVerifyAccess::Allowed,
+          "verified curtain owner passes verify_face directly");
+    CHECK(checkFaceVerifyAccess(secHelper, false, emptyMatch) == FaceVerifyAccess::Allowed,
+          "SecurityAgentHelper passes verify_face directly");
+    CHECK(checkFaceVerifyAccess(rootPeer, false, emptyMatch) == FaceVerifyAccess::Allowed,
+          "root passes verify_face directly");
+    CHECK(checkFaceVerifyAccess(roguePeer, false, fullMatch) == FaceVerifyAccess::Unauthorized,
+          "unrecognised user process is rejected with Unauthorized on verify_face");
+
+    // cancel_face: keyboardHost may cancel its own active scan PID OR latch a pre-spawn cancel
+    // when no active scan belongs to another caller, but MUST NOT cancel another caller's scan.
+    CHECK(mayCancelFaceScan(kbdHost, false, 1234, 1234),
+          "keyboard host may cancel its own active face scan PID");
+    CHECK(!mayCancelFaceScan(kbdHost, false, 1234, 5678),
+          "keyboard host MUST NOT cancel another caller's active face scan");
+    CHECK(mayCancelFaceScan(kbdHost, false, 1234, -1),
+          "keyboard host may record pre-spawn cancel latch when no active scan exists yet");
+    CHECK(!mayCancelFaceScan(kbdHost, false, 0, 0),
+          "invalid PID 0 rejected for keyboard host cancel_face");
+    CHECK(mayCancelFaceScan(kbdHost, true, 1234, 5678),
+          "verified curtain owner may cancel active face scan");
+    CHECK(mayCancelFaceScan(secHelper, false, 200, -1),
+          "SecurityAgentHelper may always cancel face scan");
+    CHECK(mayCancelFaceScan(rootPeer, false, 100, -1),
+          "root may always cancel face scan");
+    CHECK(!mayCancelFaceScan(roguePeer, false, 1234, 1234),
+          "unrecognised process MUST NOT cancel face scan even if PID matches");
+
+    // scanId-scoped active worker kill guard ([OPEN-1])
+    CHECK(shouldKillActiveFaceWorker(true, 1, 1),
+          "matching scanId kills active face worker");
+    CHECK(!shouldKillActiveFaceWorker(true, 1, 2),
+          "late cancel for scanId=1 MUST NOT kill newer active scanId=2");
+    CHECK(!shouldKillActiveFaceWorker(true, 5, 0),
+          "late native cancel with scanId=5 MUST NOT kill unscoped Curtain/SecurityAgent scan (activeScanId=0)");
+    CHECK(shouldKillActiveFaceWorker(true, 0, 2),
+          "unscoped cancel (scanId=0, e.g. root/curtain/screenOff) kills active worker");
+    CHECK(shouldKillActiveFaceWorker(true, 0, 0),
+          "unscoped cancel (scanId=0) kills unscoped active worker");
+    CHECK(!shouldKillActiveFaceWorker(false, 1, 1),
+          "no active worker -> nothing to kill");
+
+    // Pre-spawn screenOff / early keyboardHost scanId cancel race guards ([OPEN-1] / [OPEN-4])
+    CHECK(checkFacePreSpawnAbort(10, 10, true, 1234, -1, 1, 0) == FacePreSpawnAbort::None,
+          "no screenOff and no matching cancel allows worker spawn");
+    CHECK(checkFacePreSpawnAbort(10, 11, true, 1234, -1, 1, 0) == FacePreSpawnAbort::ScreenOff,
+          "screenOff edge between pre-check and mutex acquisition MUST abort with ScreenOff");
+    CHECK(checkFacePreSpawnAbort(10, 10, true, 1234, 1234, 1, 1) == FacePreSpawnAbort::Cancelled,
+          "early cancel_face for scanId=1 from same keyboardHost PID MUST abort scanId=1");
+    CHECK(checkFacePreSpawnAbort(10, 10, true, 1234, 1234, 2, 1) == FacePreSpawnAbort::None,
+          "cancel_face for scanId=1 MUST NOT abort newer scanId=2 even in the same millisecond");
+    CHECK(checkFacePreSpawnAbort(10, 10, true, 1234, 5678, 1, 5) == FacePreSpawnAbort::None,
+          "cancel_face from different PID MUST NOT cancel this caller's scan");
+    CHECK(checkFacePreSpawnAbort(10, 10, false, 1234, 1234, 1, 5) == FacePreSpawnAbort::None,
+          "keyboardHost cancel latch does not abort non-keyboardHost callers");
+
+    // Post-verify screenOff / late cancel_face guards during verifyMacOSPassword() ([OPEN-2])
+    CHECK(checkFacePostVerifyAbort(10, 10, false, false) == FacePreSpawnAbort::None,
+          "screen still ON and uncancelled allows password release");
+    CHECK(checkFacePostVerifyAbort(10, 11, false, false) == FacePreSpawnAbort::ScreenOff,
+          "screenOff sequence advance during OD password check MUST withhold password");
+    CHECK(checkFacePostVerifyAbort(10, 10, true, false) == FacePreSpawnAbort::ScreenOff,
+          "live hardware screenOff during OD password check MUST withhold password");
+    CHECK(checkFacePostVerifyAbort(10, 10, false, true) == FacePreSpawnAbort::Cancelled,
+          "late cancel_face during OD password check MUST withhold password");
+
     ++gPassed;
 }
 

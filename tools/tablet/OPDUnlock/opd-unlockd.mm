@@ -55,8 +55,13 @@ HidTouchModeGuard gHidGuard;
 RamFaceSession gFaceRamSession;
 std::mutex gFaceWorkerMutex;
 pid_t gActiveFaceWorkerPid = -1;
+pid_t gActiveFaceCallerPid = -1;
+uint64_t gActiveFaceScanId = 0ULL;
+pid_t gLastKeyboardCancelPid = -1;
+uint64_t gLastKeyboardCancelledScanId = 0ULL;
 bool gFaceAuthInProgress = false;
 bool gFaceCancelRequested = false;
+std::atomic<uint64_t> gScreenOffSeq{0ULL};
 volatile sig_atomic_t gRunning = 1;
 
 // Plan B Hybrid Dual-Track Curtain Lock state + zero-polling PROC_EXIT crash watchdog.
@@ -253,6 +258,12 @@ void startScreenWaitBridge() {
             const bool hwOk = opd_idle::readHardware(hw);
             const bool off = hwOk ? hw.screenOff : ((cur & 1u) != 0u);
             const uint64_t ep = hwOk ? hw.epoch : static_cast<uint64_t>(cur >> 1);
+            if (!isInitial && off) {
+                gScreenOffSeq.fetch_add(1ULL, std::memory_order_acq_rel);
+                cancelActiveFaceWorker();
+                std::lock_guard<std::mutex> lk(gCurtainMutex);
+                gCurtainPolicy.onScreenOff();
+            }
             if (notifyTok != NOTIFY_TOKEN_INVALID) {
                 (void)notify_set_state(notifyTok, opd_curtain::packScreenNotifyState(ep, off));
                 if (!isInitial) {
@@ -260,11 +271,6 @@ void startScreenWaitBridge() {
                 }
             }
             if (!isInitial) {
-                if (off) {
-                    cancelActiveFaceWorker();
-                    std::lock_guard<std::mutex> lk(gCurtainMutex);
-                    gCurtainPolicy.onScreenOff();
-                }
                 kickIdleDisplayMonitor();
             }
         };
@@ -1030,17 +1036,55 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
     if (cmd == "cancel_face") {
         const bool curtainOk = isVerifiedCurtainOwner(peer);
-        if (!peer.may.lockScreen && !peer.may.root && !curtainOk) {
-            return errJson("unauthorized");
+        uint64_t reqScanId = 0ULL;
+        (void)json_detail::findJsonU64(req, "scanId", reqScanId);
+        {
+            std::lock_guard<std::mutex> lk(gFaceWorkerMutex);
+            if (!mayCancelFaceScan(peer.may, curtainOk,
+                                   static_cast<int32_t>(peer.pid),
+                                   static_cast<int32_t>(gActiveFaceCallerPid))) {
+                return errJson("unauthorized");
+            }
+            if (peer.may.keyboardHost && !peer.may.lockScreen && !peer.may.root && !curtainOk &&
+                reqScanId != 0ULL) {
+                if (gLastKeyboardCancelPid != peer.pid || reqScanId > gLastKeyboardCancelledScanId) {
+                    gLastKeyboardCancelPid = peer.pid;
+                    gLastKeyboardCancelledScanId = reqScanId;
+                }
+            }
+            if (shouldKillActiveFaceWorker(gFaceAuthInProgress, reqScanId, gActiveFaceScanId)) {
+                gFaceCancelRequested = true;
+                if (gActiveFaceWorkerPid > 1) {
+                    (void)kill(gActiveFaceWorkerPid, SIGTERM);
+                }
+            }
         }
-        cancelActiveFaceWorker();
         return "{\"ok\":true}";
     }
 
     if (cmd == "verify_face") {
+        const uint64_t verifyStartScreenOffSeq = gScreenOffSeq.load(std::memory_order_acquire);
+        uint64_t reqScanId = 0ULL;
+        (void)json_detail::findJsonU64(req, "scanId", reqScanId);
         const bool isCurtainCaller = isVerifiedCurtainOwner(peer);
-        if (!peer.may.lockScreen && !peer.may.root && !isCurtainCaller) {
+        const bool isKeyboardHostOnly =
+            peer.may.keyboardHost && !peer.may.lockScreen && !peer.may.root && !isCurtainCaller;
+        if (!peer.may.lockScreen && !peer.may.root && !isCurtainCaller && !peer.may.keyboardHost) {
             return errJson("unauthorized");
+        }
+        if (isKeyboardHostOnly) {
+            // Fail closed BEFORE touching face_vault.json, lockout state, or the front camera
+            // if the native Aqua lock host is unlocked, off-console, or from a non-GUI audit session.
+            const KeyboardHostSessionMatch preVaultMatch =
+                readKeyboardHostSessionMatch(peer.uid, peer.audit, static_cast<uid_t>(peer.uid));
+            if (checkFaceVerifyAccess(peer.may, false, preVaultMatch) != FaceVerifyAccess::Allowed) {
+                os_log_error(OS_LOG_DEFAULT,
+                             "[opd-unlockd] verify_face refused pre-vault: keyboardHost uid=%u audit=%u locked=%d onConsole=%d auditOk=%d",
+                             peer.uid, peer.audit,
+                             (int)preVaultMatch.consoleLocked, (int)preVaultMatch.onConsole,
+                             (int)preVaultMatch.auditMatchesConsole);
+                return errJson("lock_host_inactive");
+            }
         }
         // Iron Rule #6: Zero-wakeup passive sleep-duration & failure escalation check on wake.
         if (isCurtainCaller) {
@@ -1067,6 +1111,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         // Snapshot policy, decrypted templates, and RAM session under gStateMutex, then release
         // gStateMutex BEFORE spawning the worker so PIN/Pattern/status RPCs never block!
         std::string user;
+        uid_t ownerUid = UINT32_MAX;
         bool requireLive = true;
         std::vector<uint8_t> rawTplBlob;
         uint32_t tplCount = 0u;
@@ -1092,12 +1137,35 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             LockoutState lst = loadLockout();
             LockoutDecision pre = evaluateLockout(lst, now);
             if (!pre.allowed) {
-                return "{\"ok\":false,\"error\":\"locked_out\",\"forceNativePassword\":" +
-                       jsonBool(pre.forceNativePassword) + "}";
+                std::string r = "{\"ok\":false,\"error\":\"locked_out\"";
+                r += ",\"failCount\":" + std::to_string(pre.failCount);
+                r += ",\"cooldownRemaining\":" + std::to_string(pre.cooldownRemaining);
+                r += ",\"triesUntilNextLock\":" + std::to_string(pre.triesUntilNextLock);
+                r += ",\"forceNativePassword\":" + jsonBool(pre.forceNativePassword) + "}";
+                return r;
             }
             FaceVaultEnvelope fenv;
             if (!loadFaceVault(fenv) || !fenv.enabled || fenv.templateCount == 0u) {
                 return errJson("face_not_enabled");
+            }
+            if (isKeyboardHostOnly) {
+                KeyboardHostSessionMatch ownerMatch{};
+                struct passwd pwBuf{};
+                struct passwd *ownerPw = nullptr;
+                char strBuf[1024];
+                if (getpwnam_r(fenv.username.c_str(), &pwBuf, strBuf, sizeof(strBuf), &ownerPw) == 0 &&
+                    ownerPw != nullptr) {
+                    ownerUid = ownerPw->pw_uid;
+                    ownerMatch = readKeyboardHostSessionMatch(peer.uid, peer.audit, ownerUid);
+                }
+                if (checkFaceVerifyAccess(peer.may, false, ownerMatch) != FaceVerifyAccess::Allowed) {
+                    os_log_error(OS_LOG_DEFAULT,
+                                 "[opd-unlockd] verify_face refused: keyboardHost uid=%u audit=%u locked=%d onConsole=%d uidOk=%d auditOk=%d",
+                                 peer.uid, peer.audit,
+                                 (int)ownerMatch.consoleLocked, (int)ownerMatch.onConsole,
+                                 (int)ownerMatch.uidMatchesOwner, (int)ownerMatch.auditMatchesConsole);
+                    return errJson("lock_host_inactive");
+                }
             }
             if (!faceAssetsReady(fenv.requireLiveness)) {
                 return errJson("face_assets_missing");
@@ -1121,15 +1189,29 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return errJson("screen_off");
         }
 
-        // Prevent overlapping face scans and clear any stale cancel latch for this fresh session.
+        // Prevent overlapping face scans and check pre-spawn screenOff / early keyboardHost cancel races.
         {
             std::lock_guard<std::mutex> lk(gFaceWorkerMutex);
+            const FacePreSpawnAbort abortWhy = checkFacePreSpawnAbort(
+                verifyStartScreenOffSeq,
+                gScreenOffSeq.load(std::memory_order_acquire),
+                isKeyboardHostOnly,
+                static_cast<int32_t>(peer.pid),
+                static_cast<int32_t>(gLastKeyboardCancelPid),
+                reqScanId,
+                gLastKeyboardCancelledScanId);
+            if (abortWhy != FacePreSpawnAbort::None) {
+                if (!rawTplBlob.empty()) secureZero(rawTplBlob.data(), rawTplBlob.size());
+                return errJson(abortWhy == FacePreSpawnAbort::ScreenOff ? "screen_off" : "cancelled");
+            }
             if (gFaceAuthInProgress) {
                 if (!rawTplBlob.empty()) secureZero(rawTplBlob.data(), rawTplBlob.size());
                 return errJson("face_busy");
             }
             gFaceAuthInProgress = true;
             gFaceCancelRequested = false;
+            gActiveFaceCallerPid = peer.pid;
+            gActiveFaceScanId = reqScanId;
         }
 
         struct WorkerSessionGuard {
@@ -1139,6 +1221,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                 {
                     std::lock_guard<std::mutex> lk(gFaceWorkerMutex);
                     gActiveFaceWorkerPid = -1;
+                    gActiveFaceCallerPid = -1;
+                    gActiveFaceScanId = 0ULL;
                     gFaceAuthInProgress = false;
                     gFaceCancelRequested = false;
                 }
@@ -1174,9 +1258,12 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!rawTplBlob.empty()) secureZero(rawTplBlob.data(), rawTplBlob.size());
         if (!wOk) return errJson("tmp_template_write_failed");
 
-        // Check if cancel arrived before spawning worker (closes TOCTOU window).
+        // Check if cancel or screenOff arrived before spawning worker (closes TOCTOU window).
         {
             std::lock_guard<std::mutex> lk(gFaceWorkerMutex);
+            if (gScreenOffSeq.load(std::memory_order_acquire) != verifyStartScreenOffSeq) {
+                return errJson("screen_off");
+            }
             if (gFaceCancelRequested) return errJson("cancelled");
         }
 
@@ -1288,6 +1375,13 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         const int64_t now = static_cast<int64_t>(std::time(nullptr));
 
         if (!workerOk || verdict != "unlocked") {
+            if (isKeyboardHostOnly) {
+                const KeyboardHostSessionMatch failMatch =
+                    readKeyboardHostSessionMatch(peer.uid, peer.audit, ownerUid);
+                if (!keyboardHostSessionAuthorized(failMatch)) {
+                    return errJson("lock_host_inactive");
+                }
+            }
             bool disarmed = false;
             if (verdict == "spoof" || verdict == "mismatch") {
                 disarmed = gFaceRamSession.recordFaceFailure();
@@ -1310,6 +1404,39 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             gFaceRamSession.disarm();
             return "{\"ok\":false,\"error\":\"system_password_changed\",\"forceNativePassword\":true,\"faceRamArmed\":false}";
         }
+        // Re-verify screenOff, late cancel_face, AND active foreground console lock
+        // AFTER OpenDirectory verifyMacOSPassword() and BEFORE mutating RAM-face/lockout
+        // state or releasing the decrypted password (closes 50-300 ms OD verification window).
+        {
+            opd_idle::Hardware hwPost = {};
+            const bool hwOffPost = opd_idle::readHardware(hwPost) && hwPost.screenOff;
+            bool cancelLate = false;
+            {
+                std::lock_guard<std::mutex> lk(gFaceWorkerMutex);
+                cancelLate = gFaceCancelRequested;
+            }
+            const FacePreSpawnAbort postAbort = checkFacePostVerifyAbort(
+                verifyStartScreenOffSeq,
+                gScreenOffSeq.load(std::memory_order_acquire),
+                hwOffPost,
+                cancelLate);
+            if (postAbort != FacePreSpawnAbort::None) {
+                secureZeroString(plainPass);
+                return errJson(postAbort == FacePreSpawnAbort::ScreenOff ? "screen_off" : "cancelled");
+            }
+        }
+        const KeyboardHostSessionMatch postMatch = isKeyboardHostOnly
+            ? readKeyboardHostSessionMatch(peer.uid, peer.audit, ownerUid)
+            : KeyboardHostSessionMatch{};
+        const bool keyboardMayReceive = isKeyboardHostOnly && keyboardHostSessionAuthorized(postMatch);
+        if (isKeyboardHostOnly && !keyboardMayReceive) {
+            secureZeroString(plainPass);
+            os_log(OS_LOG_DEFAULT,
+                   "[opd-unlockd] verify_face OK but password withheld (peer=keyboardHost uid=%u audit=%u locked=%d onConsole=%d auditOk=%d)",
+                   peer.uid, peer.audit,
+                   (int)postMatch.consoleLocked, (int)postMatch.onConsole, (int)postMatch.auditMatchesConsole);
+            return errJson("lock_host_inactive");
+        }
         gFaceRamSession.recordFaceSuccess(now);
         LockoutState lst = loadLockout();
         recordSuccessfulAuth(lst, now);
@@ -1330,10 +1457,12 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                 os_log(OS_LOG_DEFAULT, "[opd-unlockd] verify_face (SecurityAgentHelper) cleared preempted curtain state");
             }
         }
-        os_log(OS_LOG_DEFAULT, "[opd-unlockd] verify_face OK for user=%{public}s", user.c_str());
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] verify_face OK for user=%{public}s (peer=%{public}s)",
+               user.c_str(),
+               peer.may.lockScreen ? "SecurityAgentHelper" : (isCurtainCaller ? "curtain" : (isKeyboardHostOnly ? "keyboardHost" : "root")));
 
         std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(user) + "\"";
-        if (peer.may.lockScreen) {
+        if (peer.may.lockScreen || keyboardMayReceive) {
             resp += ",\"password\":\"" + json_detail::escape(plainPass) + "\"";
         } else if (isCurtainCaller) {
             // Hot Curtain Lock NEVER receives the plaintext macOS password; only a one-shot

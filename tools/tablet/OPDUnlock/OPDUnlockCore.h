@@ -1248,6 +1248,121 @@ inline SecretVerifyAccess checkSecretVerifyAccess(
     return SecretVerifyAccess::HelperUnrecognised;
 }
 
+enum class FaceVerifyAccess : uint8_t {
+    Allowed = 0,
+    Unauthorized = 1,
+    LockHostInactive = 2,
+};
+
+// Peer authorization gate for `verify_face`:
+//   - root, SecurityAgentHelper (`lockScreen`), and verified Hot Curtain owner are allowed directly.
+//   - Aqua-session `keyboardHost` (native lock-screen host in OPDTouchControl) is allowed ONLY
+//     while the foreground console GUI session is verifiably locked and matches owner UID + audit.
+inline FaceVerifyAccess checkFaceVerifyAccess(
+    const PeerRights &r,
+    bool isCurtainOwner,
+    const KeyboardHostSessionMatch &session
+) {
+    if (r.root || r.lockScreen || isCurtainOwner) {
+        return FaceVerifyAccess::Allowed;
+    }
+    if (r.keyboardHost) {
+        return keyboardHostSessionAuthorized(session)
+            ? FaceVerifyAccess::Allowed
+            : FaceVerifyAccess::LockHostInactive;
+    }
+    return FaceVerifyAccess::Unauthorized;
+}
+
+// Peer authorization gate for `cancel_face`:
+//   - root, SecurityAgentHelper (`lockScreen`), and verified Hot Curtain owner may always cancel.
+//   - Aqua-session `keyboardHost` may cancel an active face scan initiated by its own PID, OR
+//     record a scanId-scoped pre-spawn cancel latch when no other caller's worker is active.
+inline bool mayCancelFaceScan(
+    const PeerRights &r,
+    bool isCurtainOwner,
+    int32_t peerPid,
+    int32_t activeFaceCallerPid
+) {
+    if (r.root || r.lockScreen || isCurtainOwner) {
+        return true;
+    }
+    if (!r.keyboardHost || peerPid <= 1) {
+        return false;
+    }
+    // Never allow one keyboardHost PID to interfere with another caller's active scan.
+    return activeFaceCallerPid <= 1 || peerPid == activeFaceCallerPid;
+}
+
+// Decides whether an authorized `cancel_face` request should kill the currently
+// running `opd-face-worker`. Only an unscoped cancel (`reqScanId == 0`, e.g.
+// root / curtain / hardware screenOff) may kill any active worker; a scoped
+// native-lock cancel (`reqScanId != 0`) MUST match `activeScanId` exactly so a
+// late native cancel can never kill a Hot Curtain or SecurityAgentHelper scan
+// whose `activeScanId == 0`.
+inline bool shouldKillActiveFaceWorker(
+    bool faceAuthInProgress,
+    uint64_t reqScanId,
+    uint64_t activeScanId
+) {
+    if (!faceAuthInProgress) return false;
+    if (reqScanId != 0ULL) {
+        return reqScanId == activeScanId;
+    }
+    return true;
+}
+
+// Pure race guard checked inside opd-unlockd right before spawning opd-face-worker:
+//   - Aborts with ScreenOff if hardware screenOff incremented since verify_face began.
+//   - Aborts with Cancelled if the same keyboardHost PID sent cancel_face for a scanId
+//     >= reqScanId (closing pre-vault -> mutex handoff races without millisecond collisions
+//     or cross-scan mis-cancellations).
+enum class FacePreSpawnAbort : uint8_t {
+    None = 0,
+    ScreenOff = 1,
+    Cancelled = 2,
+};
+
+inline FacePreSpawnAbort checkFacePreSpawnAbort(
+    uint64_t screenOffSeqAtStart,
+    uint64_t screenOffSeqNow,
+    bool isKeyboardHostOnly,
+    int32_t peerPid,
+    int32_t lastKeyboardCancelPid,
+    uint64_t reqScanId,
+    uint64_t lastKeyboardCancelledScanId
+) {
+    if (screenOffSeqNow != screenOffSeqAtStart) {
+        return FacePreSpawnAbort::ScreenOff;
+    }
+    if (isKeyboardHostOnly && peerPid > 1 &&
+        lastKeyboardCancelPid == peerPid &&
+        reqScanId != 0ULL &&
+        reqScanId <= lastKeyboardCancelledScanId) {
+        return FacePreSpawnAbort::Cancelled;
+    }
+    return FacePreSpawnAbort::None;
+}
+
+// Pure post-verify abort guard checked AFTER verifyMacOSPassword() and BEFORE
+// mutating RAM-face/lockout state or releasing the decrypted password:
+// catches hardware screenOff or cancel_face arriving during the 50-300 ms
+// OpenDirectory password verification window.
+inline FacePreSpawnAbort checkFacePostVerifyAbort(
+    uint64_t screenOffSeqAtStart,
+    uint64_t screenOffSeqNow,
+    bool hwScreenOffNow,
+    bool cancelRequested
+) {
+    if (screenOffSeqNow != screenOffSeqAtStart || hwScreenOffNow) {
+        return FacePreSpawnAbort::ScreenOff;
+    }
+    if (cancelRequested) {
+        return FacePreSpawnAbort::Cancelled;
+    }
+    return FacePreSpawnAbort::None;
+}
+
 // Taking the PIN screen away: root, or the control centre together with the password of the user.
 inline bool mayDisableAuthDb(const PeerRights &r, bool passwordOk) {
     return r.root || (r.controlCentre && passwordOk);

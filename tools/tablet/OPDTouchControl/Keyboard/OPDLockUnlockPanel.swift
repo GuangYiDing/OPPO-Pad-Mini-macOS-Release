@@ -848,3 +848,429 @@ struct OPDLockPopoverStageView: View {
         .environment(\.colorScheme, .dark)
     }
 }
+
+// MARK: - Top-Center Dynamic Face Unlock Micro-Badge (120Hz Living Face ID Droplet)
+
+@MainActor
+final class OPDLockFacePillModel: ObservableObject {
+    @Published var state: OPDNativeLockFaceVisualState = .hidden
+    @Published var reduceMotion: Bool = false
+}
+
+/// Self-drawing Apple-style checkmark stroke for the Face ID unlock bloom.
+private struct OPDLockFaceCheckmarkShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX + rect.width * 0.24, y: rect.minY + rect.height * 0.52))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.43, y: rect.minY + rect.height * 0.71))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.78, y: rect.minY + rect.height * 0.31))
+        return p
+    }
+}
+
+/// Custom 120Hz vector Face ID glyph drawn in a single GPU-backed `Canvas`:
+/// - Idle: serene Apple-style corner brackets + eyes + nose + smile.
+/// - Scanning: brackets gently breathe while the inner face performs a smooth
+///   orbital glance + occasional natural eye blink (0% CPU when paused).
+/// - Failed: gentle empathetic frown paired with the pill's horizontal shake.
+private struct OPDLockLivingFaceGlyph: View {
+    enum Expression {
+        case calm
+        case scanning
+        case frown
+    }
+
+    let expression: Expression
+    let size: CGFloat
+    let tint: Color
+    let reduceMotion: Bool
+
+    var body: some View {
+        let shouldTick = (expression == .scanning && !reduceMotion)
+        TimelineView(.animation(paused: !shouldTick)) { context in
+            let t = shouldTick ? context.date.timeIntervalSinceReferenceDate : 0.0
+            Canvas { ctx, canvasSize in
+                let s = min(canvasSize.width, canvasSize.height)
+                let cx = canvasSize.width * 0.5
+                let cy = canvasSize.height * 0.5
+                let strokeW = max(1.35, s * 0.095)
+
+                // Breathing bracket expansion & subtle organic tilt during scan
+                let breathe: CGFloat = shouldTick ? (1.0 + 0.05 * CGFloat(sin(t * 3.1))) : 1.0
+                let half = (s * 0.42) * breathe
+                let cornerR = half * 0.34
+                let leg = half * 0.44
+
+                // Draw 4 rounded Face ID corner brackets
+                var brackets = Path()
+                // Top-left
+                brackets.move(to: CGPoint(x: cx - half, y: cy - half + leg))
+                brackets.addLine(to: CGPoint(x: cx - half, y: cy - half + cornerR))
+                brackets.addQuadCurve(
+                    to: CGPoint(x: cx - half + cornerR, y: cy - half),
+                    control: CGPoint(x: cx - half, y: cy - half)
+                )
+                brackets.addLine(to: CGPoint(x: cx - half + leg, y: cy - half))
+
+                // Top-right
+                brackets.move(to: CGPoint(x: cx + half - leg, y: cy - half))
+                brackets.addLine(to: CGPoint(x: cx + half - cornerR, y: cy - half))
+                brackets.addQuadCurve(
+                    to: CGPoint(x: cx + half, y: cy - half + cornerR),
+                    control: CGPoint(x: cx + half, y: cy - half)
+                )
+                brackets.addLine(to: CGPoint(x: cx + half, y: cy - half + leg))
+
+                // Bottom-right
+                brackets.move(to: CGPoint(x: cx + half, y: cy + half - leg))
+                brackets.addLine(to: CGPoint(x: cx + half, y: cy + half - cornerR))
+                brackets.addQuadCurve(
+                    to: CGPoint(x: cx + half - cornerR, y: cy + half),
+                    control: CGPoint(x: cx + half, y: cy + half)
+                )
+                brackets.addLine(to: CGPoint(x: cx + half - leg, y: cy + half))
+
+                // Bottom-left
+                brackets.move(to: CGPoint(x: cx - half + leg, y: cy + half))
+                brackets.addLine(to: CGPoint(x: cx - half + cornerR, y: cy + half))
+                brackets.addQuadCurve(
+                    to: CGPoint(x: cx - half, y: cy + half - cornerR),
+                    control: CGPoint(x: cx - half, y: cy + half)
+                )
+                brackets.addLine(to: CGPoint(x: cx - half, y: cy + half - leg))
+
+                let style = StrokeStyle(lineWidth: strokeW, lineCap: .round, lineJoin: .round)
+                ctx.stroke(brackets, with: .color(tint), style: style)
+
+                // Inner facial features with smooth figure-8 orbital glance + rare blink
+                let gazeX: CGFloat = shouldTick ? CGFloat(sin(t * 2.35)) * (s * 0.085) : 0
+                let gazeY: CGFloat = shouldTick ? CGFloat(sin(t * 4.70 - 0.55)) * (s * 0.045) : 0
+
+                let blinkCycle = t.truncatingRemainder(dividingBy: 2.7)
+                let blinkScale: CGFloat = (shouldTick && blinkCycle > 2.48 && blinkCycle < 2.60) ? 0.25 : 1.0
+
+                let eyeOffsetX = s * 0.145
+                let eyeY = cy - s * 0.085 + gazeY
+                let eyeHalfH = max(0.7, (s * 0.055) * blinkScale)
+
+                var features = Path()
+                // Left & right eyes
+                features.move(to: CGPoint(x: cx - eyeOffsetX + gazeX, y: eyeY - eyeHalfH))
+                features.addLine(to: CGPoint(x: cx - eyeOffsetX + gazeX, y: eyeY + eyeHalfH))
+                features.move(to: CGPoint(x: cx + eyeOffsetX + gazeX, y: eyeY - eyeHalfH))
+                features.addLine(to: CGPoint(x: cx + eyeOffsetX + gazeX, y: eyeY + eyeHalfH))
+
+                // Subtle nose stroke
+                let noseX = cx + gazeX * 1.15
+                features.move(to: CGPoint(x: noseX, y: cy - s * 0.05 + gazeY))
+                features.addLine(to: CGPoint(x: noseX, y: cy + s * 0.065 + gazeY))
+                features.addLine(to: CGPoint(x: noseX - s * 0.032, y: cy + s * 0.065 + gazeY))
+
+                // Smile (or gentle frown on recognition failure)
+                let mouthW = s * 0.135
+                let mouthY = cy + s * 0.165 + gazeY
+                let curveDelta: CGFloat = (expression == .frown) ? -(s * 0.065) : (s * 0.075)
+                let mouthEndY: CGFloat = (expression == .frown) ? (mouthY + s * 0.02) : mouthY
+                features.move(to: CGPoint(x: cx - mouthW + gazeX, y: mouthEndY))
+                features.addQuadCurve(
+                    to: CGPoint(x: cx + mouthW + gazeX, y: mouthEndY),
+                    control: CGPoint(x: cx + gazeX, y: mouthEndY + curveDelta)
+                )
+
+                ctx.stroke(features, with: .color(tint), style: style)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// Delicate liquid-light orbital shimmer gliding along the scanning droplet rim.
+private struct OPDLockLiquidRimSheen: View {
+    let diameter: CGFloat
+    let active: Bool
+    let reduceMotion: Bool
+
+    var body: some View {
+        let tick = active && !reduceMotion
+        TimelineView(.animation(paused: !tick)) { context in
+            let t = tick ? context.date.timeIntervalSinceReferenceDate : 0.0
+            let angle = Angle(radians: t * 2.9)
+            Circle()
+                .strokeBorder(
+                    AngularGradient(
+                        gradient: Gradient(stops: [
+                            .init(color: .white.opacity(0.0), location: 0.0),
+                            .init(color: .white.opacity(0.08), location: 0.52),
+                            .init(color: .white.opacity(0.55), location: 0.78),
+                            .init(color: .white.opacity(0.12), location: 0.94),
+                            .init(color: .white.opacity(0.0), location: 1.0),
+                        ]),
+                        center: .center,
+                        angle: angle
+                    ),
+                    lineWidth: 1.35
+                )
+                .frame(width: diameter, height: diameter)
+        }
+    }
+}
+
+struct OPDLockFacePillView: View {
+    static let glassOuterMargin: CGFloat = 8
+    private static let idleDiameter: CGFloat = 30
+    private static let activeDiameter: CGFloat = 40
+    private static let expandedHeight: CGFloat = 34
+    private static let autoCollapseSeconds: Double = 3.5
+
+    @ObservedObject var model: OPDLockFacePillModel
+    @State private var expandedForMessage: Bool
+    @State private var shakeTrigger: CGFloat = 0
+    @State private var checkProgress: CGFloat = 0
+    @State private var unlockPopScale: CGFloat = 1.0
+    @State private var collapseTask: Task<Void, Never>?
+    @State private var unlockPopTask: Task<Void, Never>?
+
+    init(model: OPDLockFacePillModel) {
+        self.model = model
+        switch model.state {
+        case .failed(let message, _), .needPin(let message):
+            _expandedForMessage = State(initialValue: !message.isEmpty)
+        case .hidden, .idle, .scanning, .unlocking:
+            _expandedForMessage = State(initialValue: false)
+        }
+    }
+
+    private func isLivenessMessage(_ msg: String) -> Bool {
+        msg.contains("活体") || msg.localizedCaseInsensitiveContains("liveness")
+    }
+
+    private var messageText: String? {
+        switch model.state {
+        case .failed(let message, _), .needPin(let message):
+            return message.isEmpty ? nil : message
+        case .hidden, .idle, .scanning, .unlocking:
+            return nil
+        }
+    }
+
+    private var showsExpandedPill: Bool {
+        expandedForMessage && messageText != nil
+    }
+
+    private var dropletDiameter: CGFloat {
+        switch model.state {
+        case .scanning, .unlocking:
+            return Self.activeDiameter
+        case .idle, .failed, .needPin, .hidden:
+            return Self.idleDiameter
+        }
+    }
+
+    private func syncAnimations(for next: OPDNativeLockFaceVisualState, animated: Bool) {
+        collapseTask?.cancel()
+        collapseTask = nil
+        unlockPopTask?.cancel()
+        unlockPopTask = nil
+
+        let shouldExpand: Bool
+        let autoCollapse: Bool
+        let shouldShake: Bool
+        switch next {
+        case .failed(_, let canRetry):
+            shouldExpand = true
+            autoCollapse = canRetry
+            shouldShake = true
+        case .needPin:
+            shouldExpand = true
+            autoCollapse = false
+            shouldShake = false
+        case .idle, .scanning, .unlocking, .hidden:
+            shouldExpand = false
+            autoCollapse = false
+            shouldShake = false
+        }
+
+        let elastic: Animation? = (animated && !model.reduceMotion)
+            ? .spring(response: 0.36, dampingFraction: 0.66)
+            : nil
+        withAnimation(elastic) {
+            expandedForMessage = shouldExpand
+        }
+
+        if next == .unlocking {
+            checkProgress = model.reduceMotion ? 1.0 : 0.0
+            unlockPopScale = model.reduceMotion ? 1.0 : 0.88
+            if !model.reduceMotion {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.56)) {
+                    unlockPopScale = 1.10
+                }
+                withAnimation(.easeOut(duration: 0.28).delay(0.06)) {
+                    checkProgress = 1.0
+                }
+                unlockPopTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(160))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.72)) {
+                        unlockPopScale = 1.0
+                    }
+                }
+            }
+        } else {
+            checkProgress = 0
+            unlockPopScale = 1.0
+        }
+
+        if shouldShake && animated && !model.reduceMotion {
+            withAnimation(.easeOut(duration: 0.38)) {
+                shakeTrigger += 1
+            }
+        }
+
+        if autoCollapse {
+            collapseTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(Self.autoCollapseSeconds))
+                guard !Task.isCancelled else { return }
+                let melt: Animation? = model.reduceMotion
+                    ? nil
+                    : .spring(response: 0.42, dampingFraction: 0.78)
+                withAnimation(melt) {
+                    expandedForMessage = false
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var glyphView: some View {
+        let expanded = showsExpandedPill
+        switch model.state {
+        case .unlocking:
+            let mint = Color(red: 0.34, green: 0.92, blue: 0.56)
+            ZStack {
+                Circle()
+                    .strokeBorder(mint.opacity(0.85), lineWidth: 1.7)
+                    .frame(width: 22, height: 22)
+                OPDLockFaceCheckmarkShape()
+                    .trim(from: 0, to: checkProgress)
+                    .stroke(mint, style: StrokeStyle(lineWidth: 2.1, lineCap: .round, lineJoin: .round))
+                    .frame(width: 18, height: 18)
+            }
+            .shadow(color: mint.opacity(0.35), radius: 4, x: 0, y: 0)
+        case .scanning:
+            OPDLockLivingFaceGlyph(
+                expression: .scanning,
+                size: 20,
+                tint: .white,
+                reduceMotion: model.reduceMotion
+            )
+            .shadow(color: .black.opacity(0.28), radius: 2, x: 0, y: 0.5)
+        case .failed(let msg, _):
+            if isLivenessMessage(msg) {
+                Image(systemName: "exclamationmark.shield")
+                    .font(.system(size: expanded ? 14 : 13.5, weight: .medium))
+                    .foregroundStyle(Color(red: 1.0, green: 0.80, blue: 0.40))
+                    .shadow(color: .black.opacity(0.26), radius: 2, x: 0, y: 0.5)
+            } else {
+                OPDLockLivingFaceGlyph(
+                    expression: expanded ? .frown : .calm,
+                    size: expanded ? 16.5 : 15.5,
+                    tint: .white.opacity(0.90),
+                    reduceMotion: model.reduceMotion
+                )
+                .shadow(color: .black.opacity(0.26), radius: 2, x: 0, y: 0.5)
+            }
+        case .needPin:
+            Image(systemName: "lock.fill")
+                .font(.system(size: expanded ? 12.5 : 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.88))
+                .shadow(color: .black.opacity(0.26), radius: 2, x: 0, y: 0.5)
+        case .idle, .hidden:
+            OPDLockLivingFaceGlyph(
+                expression: .calm,
+                size: 15.5,
+                tint: .white.opacity(0.86),
+                reduceMotion: model.reduceMotion
+            )
+            .shadow(color: .black.opacity(0.26), radius: 2, x: 0, y: 0.5)
+        }
+    }
+
+    @ViewBuilder
+    private var badgeSurface: some View {
+        let isScanning = (model.state == .scanning)
+        let isUnlocking = (model.state == .unlocking)
+        let expanded = showsExpandedPill
+        let diameter = dropletDiameter
+
+        HStack(spacing: expanded ? 7 : 0) {
+            ZStack {
+                glyphView
+            }
+            .frame(
+                width: expanded ? 20 : diameter,
+                height: expanded ? 20 : diameter
+            )
+
+            if expanded, let text = messageText {
+                Text(text)
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.94))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                    .truncationMode(.tail)
+                    .shadow(color: .black.opacity(0.22), radius: 1.5, x: 0, y: 0.5)
+                    .transition(.opacity.combined(with: .scale(scale: 0.88, anchor: .leading)))
+            }
+        }
+        .padding(.horizontal, expanded ? 13 : 0)
+        .frame(
+            minWidth: diameter,
+            minHeight: expanded ? Self.expandedHeight : diameter,
+            maxHeight: expanded ? Self.expandedHeight : diameter
+        )
+        .glassEffect(
+            isUnlocking
+                ? .clear.tint(Color(red: 0.25, green: 0.88, blue: 0.50).opacity(0.16))
+                : (expanded ? .clear.tint(Color.black.opacity(0.22)) : .clear),
+            in: Capsule()
+        )
+        .overlay {
+            if isScanning && !expanded {
+                OPDLockLiquidRimSheen(
+                    diameter: diameter,
+                    active: isScanning,
+                    reduceMotion: model.reduceMotion
+                )
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+        .scaleEffect(unlockPopScale)
+        .animation(
+            model.reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.66),
+            value: model.state
+        )
+    }
+
+    var body: some View {
+        GlassEffectContainer(spacing: 4) {
+            badgeSurface
+                .modifier(OPDLockShakeEffect(animatableData: shakeTrigger))
+        }
+        .padding(Self.glassOuterMargin)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .environment(\.colorScheme, .dark)
+        .onAppear {
+            syncAnimations(for: model.state, animated: false)
+        }
+        .onChange(of: model.state) { _, next in
+            syncAnimations(for: next, animated: true)
+        }
+        .onDisappear {
+            collapseTask?.cancel()
+            collapseTask = nil
+            unlockPopTask?.cancel()
+            unlockPopTask = nil
+        }
+    }
+}

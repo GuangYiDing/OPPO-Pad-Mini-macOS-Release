@@ -11,6 +11,7 @@ import CoreGraphics
 import Foundation
 import QuartzCore
 import SwiftUI
+import notify
 
 /// Lightweight stdout telemetry logger (flushed immediately into /tmp/opd-touch-ui.log).
 func opdKbdPerfLog(_ msg: String) {
@@ -1486,6 +1487,18 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var lockShowingClassicKeyboard = false
     private var lockToggleWindow: NSWindow?
     private var lockToggleHost: NSHostingView<OPDEdgeCapsuleView>?
+    /// Native Aqua lock-screen 2D Face Unlock state machine & floating status pill.
+    private var lockFaceCoord = OPDNativeLockFaceCoordinator()
+    private var lockFacePillWindow: NSWindow?
+    private var lockFacePillModel: OPDLockFacePillModel?
+    private var lockFaceScreenNotifyToken: Int32 = NOTIFY_TOKEN_INVALID
+    private var lockFaceGraceTask: Task<Void, Never>?
+    private var lockFaceReadyWaitTask: Task<Void, Never>?
+    private var lockFaceReadyWaitGen: UInt64 = 0
+    private var lockFaceUnlockTimeoutTask: Task<Void, Never>?
+    private var lockFaceCooldownTask: Task<Void, Never>?
+    private var lockFaceCooldownScheduledDeadline: TimeInterval?
+    private var lockFaceOwnsInject = false
     private var desktopBeforeLock: (mode: OPDKeyboardModeState, barVisible: Bool, pinned: Bool, miniOrb: Bool)?
     private var suppressPresentationModePersistence = false
     private let containerView: NSView
@@ -1891,17 +1904,27 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     /// Escalates the controller's lock unlock status to `forceNativePassword`
     /// when a terminal auth failure occurs, keeping `preferredUnlockMode`,
     /// `lockStageModel.canSwitchToPin`, and the QWERTY toggle in lockstep.
-    private func escalateLockForceNativePassword(markVaultCorrupt: Bool = false) {
+    private func escalateLockForceNativePassword(
+        markVaultCorrupt: Bool = false,
+        systemPasswordChanged: Bool = false
+    ) {
         guard nativeLockSpaceActive else { return }
         if let status = lockUnlockStatus {
-            lockUnlockStatus = status.forcingNativePassword(vaultCorrupt: markVaultCorrupt)
+            lockUnlockStatus = status.forcingNativePassword(
+                vaultCorrupt: markVaultCorrupt,
+                systemPasswordChanged: systemPasswordChanged
+            )
         } else {
-            var fallback = OPDLockUnlockStatus()
-            fallback.forceNativePassword = true
-            fallback.vaultCorrupt = markVaultCorrupt
-            lockUnlockStatus = fallback
+            lockUnlockStatus = OPDLockUnlockStatus().forcingNativePassword(
+                vaultCorrupt: markVaultCorrupt,
+                systemPasswordChanged: systemPasswordChanged
+            )
         }
         syncLockStageModel()
+        if let updated = lockUnlockStatus {
+            let faceAct = lockFaceCoord.onStatusLoaded(updated, now: opdLockMonotonicNow())
+            applyLockFaceActions(faceAct)
+        }
     }
 
     /// Tears down the lock morph stage completely across lock cycles so SwiftUI
@@ -1964,6 +1987,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         lockInjectGeneration &+= 1
         lockPasswordInjectTask?.cancel()
         lockPasswordInjectTask = nil
+        lockFaceOwnsInject = false
         if wasInjecting {
             _ = bridge?.clearAllKeys()
         }
@@ -1996,11 +2020,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     // -------------------------------------------------------------------------
 
     /// Queries opd-unlockd for the unlock-surface status (pinEnabled,
-    /// patternEnabled, defaultMode, lockout counters) and rebuilds the unlock
-    /// panel once the snapshot lands. Off-main: the daemon round-trip must not
-    /// block UI input on the lock screen.
+    /// patternEnabled, face unlock readiness, defaultMode, lockout counters)
+    /// and updates both the unlock popover and the native Face Unlock pill.
+    /// Off-main: the daemon round-trip must not block UI input on the lock screen.
     private func queryLockUnlockStatus() {
-        guard nativeLockSpaceActive, effectiveLockPinAllowed else {
+        guard nativeLockSpaceActive, !Self.isLoginWindowSession else {
             return
         }
         let cycleGen = lockCycleGeneration
@@ -2030,17 +2054,22 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 if !status.vaultCorrupt && self.lockVerifyTask == nil {
                     self.lockSubmittedVerifySequence &+= 1
                 }
-                self.lockStageModel?.hasAppliedInitialLockout = false
-                self.ensureLockStageHost()
-                if OPDLockUnlockPanelStatePolicy.shouldAutoSwitchToQwerty(status: status),
-                   self.lockSurfaceState == .pin {
-                    self.setLockSurfaceState(.qwerty)
+                if self.effectiveLockPinAllowed || !self.usesClassicLockKeyboard {
+                    self.lockStageModel?.hasAppliedInitialLockout = false
+                    self.ensureLockStageHost()
+                    if OPDLockUnlockPanelStatePolicy.shouldAutoSwitchToQwerty(status: status),
+                       self.lockSurfaceState == .pin {
+                        self.setLockSurfaceState(.qwerty)
+                    }
+                    self.layoutContainerSubviews(in: self.panel.frame.size)
+                    self.lockStageHost?.layoutSubtreeIfNeeded()
                 }
-                self.layoutContainerSubviews(in: self.panel.frame.size)
-                self.lockStageHost?.layoutSubtreeIfNeeded()
-                opdKbdPerfLog(String(format: "[kbd-lock-space] unlock panel ready pin=%d pattern=%d mode=%@ pinLen=%d forceNat=%d%@",
+                let faceActions = self.lockFaceCoord.onStatusLoaded(status, now: opdLockMonotonicNow())
+                self.applyLockFaceActions(faceActions)
+                opdKbdPerfLog(String(format: "[kbd-lock-space] unlock panel ready pin=%d pattern=%d mode=%@ pinLen=%d forceNat=%d face=%d armed=%d%@",
                                       status.pinEnabled ? 1 : 0, status.patternEnabled ? 1 : 0,
                                       status.defaultMode, status.pinLength, status.forceNativePassword ? 1 : 0,
+                                      status.faceReady ? 1 : 0, status.faceRamArmed ? 1 : 0,
                                       status.vaultCorrupt ? " degraded=1" : ""))
             }
         }
@@ -2056,7 +2085,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             nativeLockSpaceActive: nativeLockSpaceActive,
             isLoginWindowSession: Self.isLoginWindowSession,
             sessionSnapshot: sessionLockSnapshot(),
-            secureInputEnabled: inputSources.isSecureEventInputEnabled
+            secureInputEnabled: inputSources.isSecureEventInputEnabled,
+            hardwareScreenOff: readCurrentLockHardwareScreenState().screenOff
         )
     }
 
@@ -2111,6 +2141,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     /// active console audit session only); it is injected sequentially over the
     /// kernel HID bridge into the native Aqua password field and never persisted.
     private func verifyLockSecret(cmd: String, secret: String, done: @escaping OPDLockVerifyDone) {
+        let faceActions = lockFaceCoord.onManualSecretSubmitted(now: opdLockMonotonicNow())
+        applyLockFaceActions(faceActions)
         let cycleGen = lockCycleGeneration
         lockVerifyGeneration &+= 1
         let verifyGen = lockVerifyGeneration
@@ -2162,8 +2194,28 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                         model.lockoutTriesUntilNextLock = triesLeft
                         model.lockoutGeneration &+= 1
                     }
+                    if effects.bumpLockoutGeneration, var st = self.lockUnlockStatus {
+                        st.failCount = max(0, failCnt)
+                        st.cooldownRemaining = max(0, cdRem)
+                        st.triesUntilNextLock = max(0, triesLeft)
+                        if forceNat {
+                            st.forceNativePassword = true
+                            st.daemonForceNativePassword = true
+                        }
+                        self.lockUnlockStatus = st
+                        if !effects.escalateForceNative {
+                            self.applyLockFaceActions(self.lockFaceCoord.onLockoutUpdate(
+                                cooldownRemaining: st.cooldownRemaining,
+                                daemonForceNativePassword: st.daemonForceNativePassword,
+                                now: opdLockMonotonicNow()
+                            ))
+                        }
+                    }
                     if effects.escalateForceNative {
-                        self.escalateLockForceNativePassword(markVaultCorrupt: effects.markVaultCorrupt)
+                        self.escalateLockForceNativePassword(
+                            markVaultCorrupt: effects.markVaultCorrupt,
+                            systemPasswordChanged: outcome.errorCode == "system_password_changed"
+                        )
                     }
                     done(false, "cancelled", 0, 0, 0, false)
                     return
@@ -2176,6 +2228,29 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                             ? opdLockMonotonicNow() + TimeInterval(cdRem)
                             : nil
                         model.lockoutTriesUntilNextLock = triesLeft
+                    }
+                    if outcome.errorCode == "system_password_changed", var st = self.lockUnlockStatus {
+                        st.systemPasswordChanged = true
+                        st.faceRamArmed = false
+                        self.lockUnlockStatus = st
+                        self.applyLockFaceActions(self.lockFaceCoord.onStatusLoaded(st, now: opdLockMonotonicNow()))
+                    }
+                    if hasLockoutFields, var st = self.lockUnlockStatus {
+                        st.failCount = max(0, failCnt)
+                        st.cooldownRemaining = max(0, cdRem)
+                        st.triesUntilNextLock = max(0, triesLeft)
+                        if forceNat {
+                            st.forceNativePassword = true
+                            st.daemonForceNativePassword = true
+                        }
+                        self.lockUnlockStatus = st
+                        if outcome.errorCode != "system_password_changed" {
+                            self.applyLockFaceActions(self.lockFaceCoord.onLockoutUpdate(
+                                cooldownRemaining: st.cooldownRemaining,
+                                daemonForceNativePassword: st.daemonForceNativePassword,
+                                now: opdLockMonotonicNow()
+                            ))
+                        }
                     }
                     done(false, outcome.errorCode, failCnt, cdRem, triesLeft, forceNat)
                     return
@@ -2190,6 +2265,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 case .started:
                     done(true, nil, failCnt, cdRem, triesLeft, forceNat)
                 case .nonAscii:
+                    self.lockFaceCoord.onInjectFailed(nonAscii: true)
+                    self.syncLockFacePill()
                     done(false, "non_ascii_password", failCnt, cdRem, triesLeft, forceNat)
                 case .sessionNotLocked:
                     done(false, "lock_host_inactive", failCnt, cdRem, triesLeft, forceNat)
@@ -2231,6 +2308,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             defer {
                 if self.lockInjectGeneration == injectGen {
                     self.lockPasswordInjectTask = nil
+                    self.lockFaceOwnsInject = false
                 }
             }
             // Let SwiftUI finish the unlocking card transition before pulsing HID.
@@ -2292,6 +2370,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if resolved == .collapsed {
             if isVisible { hide(animated: true, manual: true) }
             updateBackdrop()
+            syncLockFacePill()
             syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
             updateLockToggleAppearance()
             return
@@ -2406,6 +2485,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             updateBackdrop()
             syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
         }
+        syncLockFacePill()
         updateLockToggleAppearance()
     }
 
@@ -2586,6 +2666,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 }
                 if self.nativeLockSpaceActive {
                     self.repositionLockToggle()
+                    self.repositionLockFacePill()
                 }
                 self.repositionEdgeCapsule()
             }
@@ -2665,6 +2746,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             hide(animated: false, manual: false)
         }
         hideLockToggle()
+        cancelLockFaceCooldownTimer()
+        hideLockFacePill()
+        stopObservingLockHardwareScreenState()
         imeIPC?.send(.keyboardState(visible: false, isDocked: false))
         imeIPC?.stop()
         imeIPC = nil
@@ -3084,8 +3168,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         leaveStaleNativeLockHostIfUnlocked()
         guard !nativeLockSpaceActive else {
             // Repeated lock notifications must not collapse a keyboard the user
-            // already expanded; only make sure the toggle entry exists.
+            // already expanded; only make sure the toggle & face pill entries exist.
             if lockToggleWindow == nil { showLockToggle() }
+            syncLockFacePill()
             // A repeat notification is also the recovery path when the earlier
             // status query failed (daemon restarted mid-lock): re-ask so the
             // three-mode panel can replace the PIN-only fallback. A degraded
@@ -3169,9 +3254,20 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             host.frame = NSRect(origin: .zero, size: stageFrame.size)
             host.layoutSubtreeIfNeeded()
         }
+        // Arm low-power hardware screen-state observation for native lock-screen
+        // 2D Face Unlock BEFORE querying daemon status so power-key lock-to-sleep
+        // triggers 0 camera wakeups and hardware wake triggers <= 1 scan/epoch.
+        startObservingLockHardwareScreenState()
+        let hwState = readCurrentLockHardwareScreenState()
+        let faceEnterActions = lockFaceCoord.onEnterNativeLock(
+            isLoginWindowSession: Self.isLoginWindowSession,
+            screenOff: hwState.screenOff,
+            hwEpoch: hwState.epoch
+        )
+        applyLockFaceActions(faceEnterActions)
+
         // Ask opd-unlockd what unlock surfaces exist (PIN/pattern vault config,
-        // lockout counters); the three-mode panel replaces the PIN-only pad
-        // once the status lands. Skipped when PIN is disabled.
+        // Face Unlock readiness, lockout counters); skipped in cold-boot root LoginWindow.
         queryLockUnlockStatus()
         // The flag flip changes the capsule gate: re-evaluate so the desktop
         // capsule is orderOut'd (it cannot render above the lock screen).
@@ -3197,6 +3293,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         lockCycleGeneration &+= 1
         lockStatusQueryGeneration &+= 1
         lockSubmittedVerifySequence &+= 1
+        let faceLeaveActions = lockFaceCoord.onLeaveNativeLock()
+        applyLockFaceActions(faceLeaveActions)
+        cancelLockFaceCooldownTimer()
+        hideLockFacePill()
         cancelInFlightLockVerify()
         cancelLockHidQueue()
         cancelInFlightLockPasswordInject()
@@ -3359,6 +3459,431 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private func updateLockToggleAppearance() {
         guard lockToggleWindow != nil else { return }
         lockToggleHost?.rootView = OPDEdgeCapsuleView(isKeyboardVisible: isVisible, isDark: effectiveDark)
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Aqua lock-screen 2D Face Unlock (Iron Rules #1 & #2):
+    //   - Subscribes to opd-unlockd's zero-polling org.unixnu.opdunlock.screen-state
+    //     Darwin notify (backed by kernel kern.opd2515.screen_wait).
+    //   - Displays a compact top-center Liquid Glass Face ID micro-badge above
+    //     the native lock-screen clock; tapping retries or summons PIN/QWERTY.
+    //   - On verified match, opd-unlockd returns the decrypted macOS password
+    //     ONLY while the foreground console GUI session is verifiably locked
+    //     for the owner UID/audit session, and we inject it via the verified
+    //     kernel HID bridge into the native password field.
+    // -------------------------------------------------------------------------
+
+    private func startObservingLockHardwareScreenState() {
+        guard !Self.isLoginWindowSession else { return }
+        guard lockFaceScreenNotifyToken == NOTIFY_TOKEN_INVALID else { return }
+        let status = notify_register_dispatch(
+            "org.unixnu.opdunlock.screen-state",
+            &lockFaceScreenNotifyToken,
+            DispatchQueue.main
+        ) { [weak self] token in
+            var packed: UInt64 = 0
+            guard notify_get_state(token, &packed) == NOTIFY_STATUS_OK else { return }
+            let screenOff = (packed & 1) != 0
+            let hwEpoch = packed >> 1
+            MainActor.assumeIsolated {
+                self?.handleLockHardwareScreenEdge(hwEpoch: hwEpoch, screenOff: screenOff)
+            }
+        }
+        if status != NOTIFY_STATUS_OK {
+            lockFaceScreenNotifyToken = NOTIFY_TOKEN_INVALID
+        }
+    }
+
+    private func stopObservingLockHardwareScreenState() {
+        if lockFaceScreenNotifyToken != NOTIFY_TOKEN_INVALID {
+            notify_cancel(lockFaceScreenNotifyToken)
+            lockFaceScreenNotifyToken = NOTIFY_TOKEN_INVALID
+        }
+    }
+
+    private func readCurrentLockHardwareScreenState() -> (epoch: UInt64, screenOff: Bool) {
+        if lockFaceScreenNotifyToken != NOTIFY_TOKEN_INVALID {
+            var packed: UInt64 = 0
+            if notify_get_state(lockFaceScreenNotifyToken, &packed) == NOTIFY_STATUS_OK && packed != 0 {
+                return (packed >> 1, (packed & 1) != 0)
+            }
+        }
+        return (0, false)
+    }
+
+    private func handleLockHardwareScreenEdge(hwEpoch: UInt64, screenOff: Bool) {
+        guard nativeLockSpaceActive, !Self.isLoginWindowSession else { return }
+        let actions: OPDNativeLockFaceActions
+        if screenOff {
+            actions = lockFaceCoord.onHardwareScreenOff(hwEpoch: hwEpoch)
+            opdKbdPerfLog("[kbd-lock-face] screen_off epoch=\(hwEpoch) cancelScan=\(actions.cancelInFlightScan ? 1 : 0)")
+        } else {
+            actions = lockFaceCoord.onHardwareWake(hwEpoch: hwEpoch, now: opdLockMonotonicNow())
+            opdKbdPerfLog("[kbd-lock-face] screen_wake epoch=\(hwEpoch) autoScan=\(actions.startScan != nil ? 1 : 0)")
+        }
+        applyLockFaceActions(actions)
+    }
+
+    private func applyLockFaceActions(_ actions: OPDNativeLockFaceActions) {
+        if actions.cancelGraceScan {
+            lockFaceGraceTask?.cancel()
+            lockFaceGraceTask = nil
+        }
+        if actions.cancelUnlockPulse {
+            lockFaceReadyWaitGen &+= 1
+            lockFaceReadyWaitTask?.cancel()
+            lockFaceReadyWaitTask = nil
+            lockFaceUnlockTimeoutTask?.cancel()
+            lockFaceUnlockTimeoutTask = nil
+            if lockFaceOwnsInject {
+                lockFaceOwnsInject = false
+                cancelInFlightLockPasswordInject()
+            }
+        }
+        if actions.cancelInFlightScan {
+            cancelNativeLockFaceScanAsync(scanId: actions.cancelScanId)
+        }
+        if actions.scheduleGraceScan {
+            lockFaceGraceTask?.cancel()
+            let cycleGen = lockCycleGeneration
+            lockFaceGraceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(380))
+                guard let self, !Task.isCancelled,
+                      self.nativeLockSpaceActive,
+                      self.lockCycleGeneration == cycleGen else { return }
+                self.lockFaceGraceTask = nil
+                let hw = self.readCurrentLockHardwareScreenState()
+                if hw.screenOff {
+                    let offAct = self.lockFaceCoord.onHardwareScreenOff(hwEpoch: hw.epoch)
+                    self.applyLockFaceActions(offAct)
+                    return
+                }
+                let graceAct = self.lockFaceCoord.onGraceElapsed()
+                self.applyLockFaceActions(graceAct)
+            }
+        }
+        if let ticket = actions.startScan {
+            startNativeLockFaceScan(ticket: ticket)
+        }
+        if let target = actions.summonSurface {
+            switch target {
+            case .preferred:
+                setLockSurfaceState(preferredLockSurface)
+            case .qwerty:
+                setLockSurfaceState(.qwerty)
+            }
+        }
+        syncLockFacePill()
+    }
+
+    private func startNativeLockFaceScan(ticket: OPDNativeLockFaceScanTicket) {
+        cancelInFlightLockVerify()
+        let builtinId = CGDirectDisplayID(bridge?.builtinDisplayID ?? 0)
+        let resolvedId = (builtinId != kCGNullDirectDisplay) ? builtinId : opdResolveBuiltinDisplayID()
+        let dispRot = OPDFaceCameraPillarbox.normalizeDeg(Int(CGDisplayRotation(resolvedId).rounded()))
+        opdKbdPerfLog("[kbd-lock-face] scan_start id=\(ticket.scanId) rot=\(dispRot)")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // 8 s timeout > daemon's 4.8 s + 0.5 s reap deadline so real verdicts are never dropped.
+            let resp = OPDUnlockDaemonClient.send([
+                "cmd": "verify_face",
+                "displayRotDeg": dispRot,
+                "scanId": ticket.scanId,
+            ], timeoutSec: 8)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let replyAction = self.lockFaceCoord.onScanReply(
+                    ticket: ticket,
+                    reply: resp,
+                    now: opdLockMonotonicNow()
+                )
+                if !self.lockFaceCoord.faceRamArmed {
+                    self.lockUnlockStatus?.faceRamArmed = false
+                }
+                switch replyAction {
+                case .none:
+                    self.syncLockFacePill()
+                case .startWakeRetry(let retryTicket):
+                    self.syncLockFacePill()
+                    self.startNativeLockFaceScan(ticket: retryTicket)
+                case .escalateForceNative(let pwChanged):
+                    self.escalateLockForceNativePassword(
+                        markVaultCorrupt: false,
+                        systemPasswordChanged: pwChanged
+                    )
+                    self.syncLockFacePill()
+                case .injectPassword(let pass):
+                    opdKbdPerfLog("[kbd-lock-face] verified_ok id=\(ticket.scanId) -> injecting password")
+                    self.syncLockFacePill()
+                    self.beginFacePasswordInjection(pass)
+                }
+            }
+        }
+    }
+
+    private func cancelNativeLockFaceScanAsync(scanId: UInt64?) {
+        var req: [String: Any] = ["cmd": "cancel_face"]
+        if let scanId, scanId != 0 {
+            req["scanId"] = scanId
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = OPDUnlockDaemonClient.send(req, timeoutSec: 2)
+        }
+    }
+
+    private func beginFacePasswordInjection(_ pass: String) {
+        let hwInit = readCurrentLockHardwareScreenState()
+        if hwInit.screenOff {
+            let offAct = lockFaceCoord.onHardwareScreenOff(hwEpoch: hwInit.epoch)
+            applyLockFaceActions(offAct)
+            return
+        }
+        let cycleGen = lockCycleGeneration
+        lockFaceReadyWaitGen &+= 1
+        let waitGen = lockFaceReadyWaitGen
+        lockFaceReadyWaitTask?.cancel()
+        lockFaceUnlockTimeoutTask?.cancel()
+
+        lockFaceUnlockTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, !Task.isCancelled,
+                  self.nativeLockSpaceActive,
+                  self.lockCycleGeneration == cycleGen else { return }
+            self.lockFaceUnlockTimeoutTask = nil
+            if self.lockFaceOwnsInject {
+                self.cancelInFlightLockPasswordInject()
+            } else {
+                self.lockFaceOwnsInject = false
+            }
+            self.lockFaceCoord.onUnlockPulseTimeout()
+            self.syncLockFacePill()
+            opdKbdPerfLog("[kbd-lock-face] unlock_pulse_timeout")
+        }
+
+        lockFaceReadyWaitTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.lockFaceReadyWaitGen == waitGen {
+                    self.lockFaceReadyWaitTask = nil
+                }
+            }
+            // Wait up to 500 ms for macOS LockScreen's Secure Event Input to settle right after
+            // display wake; NEVER inject if hardware screenOff == true or lock session ended!
+            for _ in 0..<10 {
+                guard !Task.isCancelled, self.nativeLockSpaceActive,
+                      self.lockCycleGeneration == cycleGen,
+                      self.lockFaceReadyWaitGen == waitGen,
+                      self.lockFaceCoord.unlockPulseActive else { return }
+                let hwLoop = self.readCurrentLockHardwareScreenState()
+                if hwLoop.screenOff {
+                    let offAct = self.lockFaceCoord.onHardwareScreenOff(hwEpoch: hwLoop.epoch)
+                    self.applyLockFaceActions(offAct)
+                    return
+                }
+                if self.isLiveLockScreenReadyForInjection() { break }
+                if case .valid(let onConsole, let locked) = self.sessionLockSnapshot(),
+                   !(onConsole && locked) {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            guard !Task.isCancelled, self.nativeLockSpaceActive,
+                  self.lockCycleGeneration == cycleGen,
+                  self.lockFaceReadyWaitGen == waitGen,
+                  self.lockFaceCoord.unlockPulseActive else { return }
+            let hwPre = self.readCurrentLockHardwareScreenState()
+            if hwPre.screenOff {
+                let offAct = self.lockFaceCoord.onHardwareScreenOff(hwEpoch: hwPre.epoch)
+                self.applyLockFaceActions(offAct)
+                return
+            }
+
+            switch self.injectLockPasswordAndSubmit(pass) {
+            case .started:
+                self.lockFaceOwnsInject = true
+            case .nonAscii:
+                self.lockFaceOwnsInject = false
+                self.lockFaceUnlockTimeoutTask?.cancel()
+                self.lockFaceUnlockTimeoutTask = nil
+                self.lockFaceCoord.onInjectFailed(nonAscii: true)
+                self.syncLockFacePill()
+                self.setLockSurfaceState(.qwerty)
+            case .sessionNotLocked:
+                self.lockFaceOwnsInject = false
+                self.lockFaceUnlockTimeoutTask?.cancel()
+                self.lockFaceUnlockTimeoutTask = nil
+                self.lockFaceCoord.onInjectFailed(nonAscii: false)
+                self.syncLockFacePill()
+            }
+        }
+    }
+
+    private func lockFacePillRect() -> NSRect {
+        let builtinId = CGDirectDisplayID(bridge?.builtinDisplayID ?? 0)
+        let resolvedId = (builtinId != kCGNullDirectDisplay) ? builtinId : opdResolveBuiltinDisplayID()
+        let scr = opdBuiltinNSScreen(displayID: resolvedId)
+        let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
+        let visual = OPDLockUnlockSurfaceGeometry.facePillFrame(in: sf)
+        let margin = OPDLockFacePillView.glassOuterMargin
+        return visual.insetBy(dx: -margin, dy: -margin)
+    }
+
+    private func lockFacePillTouchRect() -> CGRect? {
+        guard let w = lockFacePillWindow else { return nil }
+        let margin = OPDLockFacePillView.glassOuterMargin
+        return w.frame.insetBy(dx: margin, dy: margin)
+    }
+
+    private func repositionLockFacePill() {
+        guard nativeLockSpaceActive else { return }
+        syncLockFacePill()
+        guard let w = lockFacePillWindow else { return }
+        let rect = lockFacePillRect()
+        if w.frame != rect { w.setFrame(rect, display: true) }
+        syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
+    }
+
+    private func shouldShowLockFacePillNow() -> Bool {
+        guard nativeLockSpaceActive else { return false }
+        let builtinId = CGDirectDisplayID(bridge?.builtinDisplayID ?? 0)
+        let resolvedId = (builtinId != kCGNullDirectDisplay) ? builtinId : opdResolveBuiltinDisplayID()
+        let scr = opdBuiltinNSScreen(displayID: resolvedId)
+        let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
+        let visualPill = OPDLockUnlockSurfaceGeometry.facePillFrame(in: sf)
+        let showingClassic = usesClassicLockKeyboard || lockShowingClassicKeyboard
+        let cardFrame: CGRect? = (isVisible && !showingClassic) ? activeLockCardFrame(in: sf) : nil
+        return OPDLockUnlockSurfaceGeometry.shouldMountFacePill(
+            visualStateVisible: lockFaceCoord.visualState.isVisible,
+            isPopoverVisible: isVisible,
+            showingClassicKeyboard: showingClassic,
+            pillFrame: visualPill,
+            activeCardFrame: cardFrame
+        )
+    }
+
+    private func cancelLockFaceCooldownTimer() {
+        lockFaceCooldownTask?.cancel()
+        lockFaceCooldownTask = nil
+        lockFaceCooldownScheduledDeadline = nil
+    }
+
+    /// Arms a single one-shot Task while the screen is ON to reconcile an
+    /// active lockout cooldown deadline right when it expires (0 polling,
+    /// cancelled immediately on screenOff / leaveNativeLockScreen / stop).
+    private func syncLockFaceCooldownTimer() {
+        let now = opdLockMonotonicNow()
+        guard nativeLockSpaceActive,
+              let remaining = lockFaceCoord.activeScreenOnCooldownRemaining(now: now),
+              let deadline = lockFaceCoord.cooldownDeadline else {
+            cancelLockFaceCooldownTimer()
+            return
+        }
+        if remaining <= 0 {
+            cancelLockFaceCooldownTimer()
+            _ = lockFaceCoord.reconcileCooldownExpiry(now: now)
+            return
+        }
+        if lockFaceCooldownTask != nil, lockFaceCooldownScheduledDeadline == deadline {
+            return
+        }
+        cancelLockFaceCooldownTimer()
+        lockFaceCooldownScheduledDeadline = deadline
+        let cycleGen = lockCycleGeneration
+        // Small 50 ms cushion guarantees opdLockMonotonicNow() >= deadline on wakeup;
+        // clamped to 24 h to avoid UInt64 nanosecond overflow on malformed inputs.
+        let clampedSec = min(remaining + 0.05, 86_400.0)
+        let delayNs = UInt64(clampedSec * 1_000_000_000.0)
+        lockFaceCooldownTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard let self, !Task.isCancelled,
+                  self.nativeLockSpaceActive,
+                  self.lockCycleGeneration == cycleGen else { return }
+            self.lockFaceCooldownTask = nil
+            self.lockFaceCooldownScheduledDeadline = nil
+            guard !self.lockFaceCoord.screenOff else { return }
+            let wakeNow = opdLockMonotonicNow()
+            if let stillRem = self.lockFaceCoord.activeScreenOnCooldownRemaining(now: wakeNow),
+               stillRem > 0 {
+                self.syncLockFaceCooldownTimer()
+                return
+            }
+            _ = self.lockFaceCoord.reconcileCooldownExpiry(now: wakeNow)
+            self.syncLockFacePill()
+        }
+    }
+
+    private func syncLockFacePill() {
+        syncLockFaceCooldownTimer()
+        guard shouldShowLockFacePillNow() else {
+            hideLockFacePill()
+            return
+        }
+        showOrUpdateLockFacePill()
+    }
+
+    private func showOrUpdateLockFacePill() {
+        guard nativeLockSpaceActive, let lockSpace else { return }
+        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if let model = lockFacePillModel, let w = lockFacePillWindow {
+            model.reduceMotion = reduce
+            model.state = lockFaceCoord.visualState
+            w.orderFrontRegardless()
+            syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
+            return
+        }
+        let rect = lockFacePillRect()
+        guard let w = lockSpace.makeWindow(withContentRect: rect) else {
+            opdKbdPerfLog("[kbd-lock-face] pill window unavailable")
+            return
+        }
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.hasShadow = false
+        w.level = NSWindow.Level(rawValue: Self.keyboardBaseLevel.rawValue + 2)
+        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        w.ignoresMouseEvents = false
+        w.alphaValue = 1.0
+        w.setFrame(rect, display: false)
+
+        let model = OPDLockFacePillModel()
+        model.reduceMotion = reduce
+        model.state = lockFaceCoord.visualState
+        let host = NSHostingView(rootView: OPDLockFacePillView(model: model))
+        host.sizingOptions = []
+        host.frame = NSRect(origin: .zero, size: rect.size)
+        host.autoresizingMask = [.width, .height]
+        let tapView = OPDEdgeCapsuleDragView(frame: NSRect(origin: .zero, size: rect.size))
+        tapView.autoresizingMask = [.width, .height]
+        tapView.addSubview(host)
+        tapView.onTap = { [weak self] in
+            self?.handleLockFacePillTap()
+        }
+        w.contentView = tapView
+        guard lockSpace.opdAttachPanel(w) else {
+            opdKbdPerfLog("[kbd-lock-face] pill attach failed")
+            w.orderOut(nil)
+            return
+        }
+        lockFacePillModel = model
+        lockFacePillWindow = w
+        w.orderFrontRegardless()
+        syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
+    }
+
+    private func hideLockFacePill() {
+        guard let w = lockFacePillWindow else { return }
+        lockSpace?.opdDetachPanel(w)
+        w.orderOut(nil)
+        lockFacePillWindow = nil
+        lockFacePillModel = nil
+        if nativeLockSpaceActive {
+            syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
+        }
+    }
+
+    private func handleLockFacePillTap() {
+        guard nativeLockSpaceActive else { return }
+        let actions = lockFaceCoord.onPillTap(now: opdLockMonotonicNow())
+        applyLockFaceActions(actions)
     }
 
     /// Resets the PIN entry dots (called after a wrong-PIN shake or when the
@@ -3617,6 +4142,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             isVisible = true
             updateLockToggleAppearance()
             onVisibilityChanged?(true)
+            syncLockFacePill()
             syncDirectTouchRectToKernel(panelFrame: target, force: true)
 
             let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -3698,7 +4224,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         finishTransition()
         cancelInFlightLockVerify()
         cancelLockHidQueue()
-        cancelInFlightLockPasswordInject()
+        if !lockFaceOwnsInject {
+            cancelInFlightLockPasswordInject()
+        }
         let wasClassic = lockShowingClassicKeyboard
         if wasClassic {
             dismissPopover()
@@ -3708,6 +4236,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         guard isVisible else {
             lockSurfaceState = .collapsed
             lockShowingClassicKeyboard = false
+            syncLockFacePill()
             syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
             updateLockToggleAppearance()
             return
@@ -3721,6 +4250,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         updateLockToggleAppearance()
         onVisibilityChanged?(false)
         if manual { onManualDismiss?() }
+        syncLockFacePill()
         syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
 
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -3911,6 +4441,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         leaveStaleNativeLockHostIfUnlocked()
         // Must mirror the kernel direct-touch rects exactly (see syncDirectTouchRectToKernel).
         if nativeLockSpaceActive {
+            let faceRect = lockFacePillTouchRect()
             if isVisible {
                 let rects: OPDDirectTouchRects
                 if usesClassicLockKeyboard || lockShowingClassicKeyboard {
@@ -3927,11 +4458,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                     let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
                     let activeRect = activeLockCardFrame(in: sf)
                     rects = OPDLockUnlockSurfaceGeometry.floatingDirectTouchRects(
-                        surfaceFrame: activeRect, toggleFrame: lockToggleWindow?.frame)
+                        surfaceFrame: activeRect,
+                        toggleFrame: lockToggleWindow?.frame,
+                        facePillFrame: faceRect
+                    )
                 }
                 if rects.primary.contains(pt) || rects.secondary.contains(pt) { return true }
             } else {
-                let rects = OPDLockScreenKeyboardGeometry.hiddenDirectTouchRects(toggleFrame: lockToggleWindow?.frame)
+                let rects = OPDLockScreenKeyboardGeometry.hiddenDirectTouchRects(
+                    toggleFrame: lockToggleWindow?.frame,
+                    facePillFrame: faceRect
+                )
                 if rects.primary.contains(pt) || rects.secondary.contains(pt) { return true }
             }
         } else if isVisible && currentPanelFrame.contains(pt) {
@@ -3942,6 +4479,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if let p = popoverPanel, p.isVisible && p.frame.contains(pt) { return true }
         if let c = edgeCapsulePanel, c.isVisible && c.frame.contains(pt) { return true }
         if let lt = lockToggleWindow, lt.frame.contains(pt) { return true }
+        if let fp = lockFacePillTouchRect(), fp.contains(pt) { return true }
         return false
     }
 
@@ -4104,6 +4642,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             targetFrame = panelFrame
         } else if nativeLockSpaceActive, let lt = lockToggleWindow {
             targetFrame = lt.frame
+        } else if nativeLockSpaceActive, let fp = lockFacePillWindow {
+            targetFrame = fp.frame
         } else if !nativeLockSpaceActive, showEdgeCapsule, let cp = edgeCapsulePanel, cp.isVisible {
             // Keep the tiny 48x48 pt floating edge capsule tappable even in Trackpad Mode!
             // Never on the lock screen: the capsule panel does not exist there, so a
@@ -4124,6 +4664,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let rot = Int32(CGDisplayRotation(resolvedId).rounded())
         let lockPopoverFrame: NSRect? = popoverLockAttached ? popoverPanel?.frame : nil
         if nativeLockSpaceActive {
+            let faceRect = lockFacePillTouchRect()
             let rects: OPDDirectTouchRects
             if isVisible {
                 if usesClassicLockKeyboard || lockShowingClassicKeyboard {
@@ -4138,11 +4679,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 } else {
                     rects = OPDLockUnlockSurfaceGeometry.floatingDirectTouchRects(
                         surfaceFrame: activeLockCardFrame(in: sf),
-                        toggleFrame: lockToggleWindow?.frame
+                        toggleFrame: lockToggleWindow?.frame,
+                        facePillFrame: faceRect
                     )
                 }
             } else {
-                rects = OPDLockScreenKeyboardGeometry.hiddenDirectTouchRects(toggleFrame: lockToggleWindow?.frame)
+                rects = OPDLockScreenKeyboardGeometry.hiddenDirectTouchRects(
+                    toggleFrame: lockToggleWindow?.frame,
+                    facePillFrame: faceRect
+                )
             }
             let merged = lockPopoverFrame.map {
                 OPDLockScreenKeyboardGeometry.mergingPopover(into: rects, popoverFrame: $0)
