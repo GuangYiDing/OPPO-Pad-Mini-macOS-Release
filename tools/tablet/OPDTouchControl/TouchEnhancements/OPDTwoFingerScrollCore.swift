@@ -20,7 +20,7 @@ enum OPDTwoFingerScrollPolicy {
     /// Conservative default allowlist of cross-platform apps (Avalonia / Qt)
     /// that do not consume macOS direct-touch pan events natively.
     static let defaultAllowlist: [String] = [
-        "net.2dust.v2rayN",
+        "2dust.v2rayN",
         "com.tencent.xinWeChat",
         "org.telegram.desktop",
         "com.blizzard.bna",

@@ -52,13 +52,13 @@ struct TwoFingerScrollSwiftTest {
 
     private static func testAllowlistPolicy() {
         let defaults = OPDTwoFingerScrollPolicy.defaultAllowlist
-        check(defaults.contains("net.2dust.v2rayN"), "default allowlist includes v2rayN")
+        check(defaults.contains("2dust.v2rayN"), "default allowlist includes v2rayN")
 
         check(!OPDTwoFingerScrollPolicy.shouldHandleApp(
-            scope: .off, bundleID: "net.2dust.v2rayN", allowlist: defaults),
+            scope: .off, bundleID: "2dust.v2rayN", allowlist: defaults),
             "off scope never handles any app")
         check(OPDTwoFingerScrollPolicy.shouldHandleApp(
-            scope: .allowlist, bundleID: "net.2dust.v2rayn", allowlist: defaults),
+            scope: .allowlist, bundleID: "2dust.v2rayn", allowlist: defaults),
             "allowlist matches case-insensitively")
         check(!OPDTwoFingerScrollPolicy.shouldHandleApp(
             scope: .allowlist, bundleID: "com.apple.finder", allowlist: defaults),
@@ -76,16 +76,16 @@ struct TwoFingerScrollSwiftTest {
             scope: .allApps, bundleID: "com.apple.Safari", allowlist: defaults),
             "allApps allows third-party and system apps other than self")
 
-        let wild = ["net.2dust.*", "*"]
+        let wild = ["2dust.*", "*"]
         check(OPDTwoFingerScrollPolicy.shouldHandleApp(
-            scope: .allowlist, bundleID: "net.2dust.v2rayN.helper", allowlist: wild),
+            scope: .allowlist, bundleID: "2dust.v2rayN.helper", allowlist: wild),
             "prefix wildcard matches sub-bundle")
         check(!OPDTwoFingerScrollPolicy.shouldHandleApp(
             scope: .allowlist, bundleID: "com.apple.Notes", allowlist: wild),
             "bare wildcard '*' is ignored in allowlist mode")
 
-        let parsed = OPDTwoFingerScrollPolicy.normalizeAllowlist(" net.2dust.v2rayN, com.tencent.xinWeChat;\nNET.2DUST.V2RAYN  org.telegram.desktop ")
-        check(parsed == ["net.2dust.v2rayN", "com.tencent.xinWeChat", "org.telegram.desktop"],
+        let parsed = OPDTwoFingerScrollPolicy.normalizeAllowlist(" 2dust.v2rayN, com.tencent.xinWeChat;\n2DUST.V2RAYN  org.telegram.desktop ")
+        check(parsed == ["2dust.v2rayN", "com.tencent.xinWeChat", "org.telegram.desktop"],
               "normalizeAllowlist splits separators, trims, and deduplicates case-insensitively")
     }
 

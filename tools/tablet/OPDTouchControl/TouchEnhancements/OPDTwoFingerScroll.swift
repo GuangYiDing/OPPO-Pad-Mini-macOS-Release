@@ -303,7 +303,7 @@ struct OPDTwoFingerScrollSettings: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     TextField(
-                        "net.2dust.v2rayN, com.tencent.xinWeChat",
+                        "2dust.v2rayN, com.tencent.xinWeChat",
                         text: $enhancements.allowlistText,
                         axis: .vertical
                     )
