@@ -82,7 +82,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  
  	/* Route UTMI clock as PIPE clock (high-speed USB2 CDC-ACM, no QMP PHY needed). */
  	set_bits(QS(QS_GENERAL), 0, 1u << 8);
-@@ -1989,7 +2025,33 @@
+@@ -1989,7 +2025,36 @@
  
  static uint64_t usbcon_quiet_until;
  static uint32_t usbcon_sysctl_req; /* 1=reboot gbl, 2=reboot plain, 3=soft reconnect */
@@ -95,12 +95,15 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
 +{
 +	const uint32_t link = (dsts >> 18) & 0xfu;
 +
-+	/* USB2 high-speed (CONNECTSPD=0): link state 4 is Disconnected.
-+	 * Early Suspend (5), Reset (6), suspended/transitional/U0 states, and a
-+	 * halted controller are not confirmed unplug. */
++	/* USB2 high-speed (CONNECTSPD=0): after a real cable pull QSCRATCH may
++	 * keep VBUS_VALID=1 while DWC3 remains in USB2 HS Suspend/L2 (3) instead
++	 * of reaching Disconnected (4). This predicate is consumed only after a
++	 * matching UCSI present=0 detach request for the configured session, so a
++	 * normal host Suspend cannot trigger a reset. Early Suspend (5), Reset (6),
++	 * U0 (0), non-USB2-high-speed, and a halted controller remain excluded. */
 +	return (dsts & 0x7u) == 0u &&
 +	    (dsts & DEVCTRLHLT) == 0u &&
-+	    link == 4u;
++	    (link == 3u || link == 4u);
 +}
 +
 +static uint32_t
@@ -116,7 +119,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  void
  sm8845_usbcon_set_quiet(uint32_t sec)
  {
-@@ -2008,6 +2070,8 @@
+@@ -2008,6 +2073,8 @@
  }
  
  int sm8845_usbcon_is_configured(void);
@@ -125,7 +128,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  int sm8845_usbcon_suspend_for_host(void);
  int sm8845_usbcon_resume_from_host(void);
  
-@@ -2015,6 +2079,33 @@
+@@ -2015,6 +2082,33 @@
  sm8845_usbcon_is_configured(void)
  {
  	return (os_atomic_load(&u.state, acquire) == S_RUN && u.configured) ? 1 : 0;
@@ -159,7 +162,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  }
  
  int
-@@ -2039,10 +2130,13 @@
+@@ -2039,10 +2133,13 @@
  		os_atomic_store(&u.state, S_RUN, release);
  		return -16;
  	}
@@ -173,7 +176,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  	dsb();
  	return 0;
  }
-@@ -2059,12 +2153,14 @@
+@@ -2059,12 +2156,14 @@
  	bzero(u.ep, sizeof(u.ep));
  	u.phase = PH_IDLE;
  	u.configured = 0;
@@ -188,7 +191,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  	os_atomic_store(&u.state, ok ? S_RUN : S_FAIL, release);
  	return ok ? 0 : -5;
  }
-@@ -2263,10 +2359,16 @@
+@@ -2263,10 +2362,16 @@
  	uint64_t last_reconn_us = 0;
  	uint32_t reconn_vain = 0, reconn_setups = 0;
  	uint32_t last_soffn = 0;
@@ -205,7 +208,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  			uint32_t sreq = os_atomic_xchg(&usbcon_sysctl_req, 0u, acq_rel);
  			if (sreq == 1u) {
  				delay_for_interval(80, NSEC_PER_MSEC);
-@@ -2289,7 +2391,85 @@
+@@ -2289,7 +2394,85 @@
  			delay_for_interval(20, NSEC_PER_MSEC);
  			continue;
  		}
@@ -292,7 +295,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  		uint32_t n = poll_events();
  		ep0_watchdog();
  		uint32_t moved = pump();
-@@ -2328,19 +2508,27 @@
+@@ -2328,19 +2511,27 @@
  		uint32_t ms = (n || moved) ? 1u : usbcon_idle_ms();
  		usbcon_rounds++;
  		if (n || moved) {

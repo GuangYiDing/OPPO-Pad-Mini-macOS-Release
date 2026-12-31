@@ -1514,8 +1514,8 @@ int main(void) {
         inactive = extract_func("\nstatic bool\nusbcon_detach_link_inactive(uint32_t dsts)\n{")
         self.assertIn("(dsts & 0x7u) == 0u", inactive)
         self.assertIn("(dsts & DEVCTRLHLT) == 0u", inactive)
-        self.assertIn("link == 4u", inactive)
-        for link in (0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
+        self.assertIn("(link == 3u || link == 4u)", inactive)
+        for link in (0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
             self.assertNotIn(f"link == {link}u", inactive)
 
         delay_cap = extract_func(
@@ -2060,10 +2060,10 @@ int main(void) {
     CHECK(usbcon_quiet_until == 0x1234u && usbcon_detach_req == 0u);
     CHECK(seen_uncfg == 111u && seen_susp == 222u && seen_still == 333u);
 
-    /* Non-Disconnected USB2 link states never reset; the bounded watch keeps
-     * normal polling and timer state unchanged. */
+    /* USB2 link states other than Suspend/L2 (3) and Disconnected (4) never
+     * reset; the bounded watch keeps normal polling and timer state unchanged. */
     for (uint32_t link = 0u; link < 16u; link++) {
-        if (link == 4u) continue;
+        if (link == 3u || link == 4u) continue;
         reset_state();
         u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
         usbcon_commit_configuration(1u);
@@ -2134,6 +2134,33 @@ int main(void) {
     CHECK(seen_uncfg == 0u && seen_susp == 0u && seen_still == 0u);
     CHECK(sm8845_usbcon_configured_session() == 0u && u.configured == 0u);
     CHECK(in_op == 0u);
+
+    /* Real-device cable-detach DSTS samples stay in USB2 HS Suspend/L2 (3)
+     * while QSCRATCH keeps VBUS_VALID=1. A matching UCSI detach_session must
+     * therefore reset for each observed vector. */
+    {
+        const uint32_t real_dsts[] = {
+            0x008ffb58u, 0x008e13e8u, 0x008eed40u, 0x000f0518u,
+        };
+        for (size_t i = 0; i < sizeof(real_dsts) / sizeof(real_dsts[0]); i++) {
+            reset_state();
+            u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+            usbcon_commit_configuration(1u);
+            uint64_t matching_suspend = sm8845_usbcon_configured_session();
+            sm8845_usbcon_notify_detach(matching_suspend);
+            regs[DSTS] = real_dsts[i];
+            usbcon_quiet_until = 0x1234u;
+            exit_after_one = true;
+            run_loop();
+            CHECK(bus_resets == 1 && poll_calls == 1);
+            CHECK(reset_saw_in_op && poll_saw_in_op);
+            CHECK(reset_seq > 0 && reset_seq < poll_seq);
+            CHECK(poll_configured == 0);
+            CHECK(usbcon_detach_req == 0u && usbcon_quiet_until == 0u);
+            CHECK(sm8845_usbcon_configured_session() == 0u && u.configured == 0u);
+            CHECK(in_op == 0u);
+        }
+    }
 
     /* An older publisher must not overwrite a newer pending request. */
     reset_state();
@@ -2472,11 +2499,13 @@ int main(void) {
     CHECK(usbcon_detach_req == 0u && usbcon_quiet_until == 0u);
     CHECK(sm8845_usbcon_configured_session() == 0u && u.configured == 0u);
 
-    /* Explicit predicate matrix: only high-speed USB2 Disconnected (4), not halted. */
+    /* Explicit predicate matrix: only high-speed USB2 Suspend/L2 (3) or
+     * Disconnected (4), and never a halted controller. */
+    CHECK(usbcon_detach_link_inactive(3u << 18));
     CHECK(usbcon_detach_link_inactive(4u << 18));
     CHECK(usbcon_detach_link_inactive((4u << 18) | (0x1234u << 3)));
     for (uint32_t link = 0u; link < 16u; link++) {
-        if (link == 4u) continue;
+        if (link == 3u || link == 4u) continue;
         CHECK(!usbcon_detach_link_inactive(link << 18));
     }
     CHECK(!usbcon_detach_link_inactive((4u << 18) | DEVCTRLHLT));
