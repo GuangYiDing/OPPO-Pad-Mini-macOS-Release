@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host-side real-source Swift unit tests for OPDLockScreenPolicyCore.swift:
+// Host-side real-source Swift unit tests for OPDLockScreenPolicyCore.swift + OPDL10n.swift:
 //   1. Default-off preference & UserDefaults toggle round-trip
 //   2. CGSession dictionary snapshot parsing (.valid vs .unknown)
 //   3. Lock-screen routing matrix (default Path 2B vs opt-in Native Aqua, active & passive)
@@ -360,6 +360,20 @@ struct LockScreenPolicySwiftTest {
     }
 
     private static func testUnlockCardPresentation() {
+        let defaults = UserDefaults.standard
+        let oldLanguage = defaults.string(forKey: OPDL10n.defaultsKey)
+        defer {
+            defaults.set(oldLanguage, forKey: OPDL10n.defaultsKey)
+            OPDL10n.resetCacheForTesting()
+        }
+        for language in OPDLanguage.allCases {
+            defaults.set(language.rawValue, forKey: OPDL10n.defaultsKey)
+            OPDL10n.resetCacheForTesting()
+            checkUnlockCardPresentation(english: language == .english)
+        }
+    }
+
+    private static func checkUnlockCardPresentation(english: Bool) {
         // 1. daemonReachable == false: NEVER display "原生 Aqua 锁屏" and ALWAYS hide toggle
         for authdb in [false, true] {
             for preferNative in [false, true] {
@@ -372,7 +386,7 @@ struct LockScreenPolicySwiftTest {
                     pinLength: 4,
                     preferNativeAquaLockScreen: preferNative
                 )
-                check(p.subtitleText == "后台服务未连接",
+                check(p.subtitleText == (english ? "Unlock service unavailable" : "后台服务未连接"),
                       "offline daemon must show offline subtitle (authdb=\(authdb), preferNative=\(preferNative)), got '\(p.subtitleText)'")
                 check(!p.showsNativeAquaLockToggle,
                       "offline daemon must hide native Aqua toggle (authdb=\(authdb), preferNative=\(preferNative))")
@@ -391,7 +405,7 @@ struct LockScreenPolicySwiftTest {
                 pinLength: 4,
                 preferNativeAquaLockScreen: preferNative
             )
-            check(unconfigured.subtitleText == "未配置",
+            check(unconfigured.subtitleText == (english ? "Not configured" : "未配置"),
                   "unconfigured authdb=false must show '未配置' (preferNative=\(preferNative)), got '\(unconfigured.subtitleText)'")
             check(!unconfigured.showsNativeAquaLockToggle,
                   "authdb=false unconfigured must hide native Aqua toggle")
@@ -405,7 +419,7 @@ struct LockScreenPolicySwiftTest {
                 pinLength: 6,
                 preferNativeAquaLockScreen: preferNative
             )
-            check(configuredPin.subtitleText == "已配置 · 未启用",
+            check(configuredPin.subtitleText == (english ? "Configured · Disabled" : "已配置 · 未启用"),
                   "configured pin authdb=false must show '已配置 · 未启用' (preferNative=\(preferNative)), got '\(configuredPin.subtitleText)'")
             check(!configuredPin.showsNativeAquaLockToggle,
                   "authdb=false configured pin must hide native Aqua toggle")
@@ -419,7 +433,7 @@ struct LockScreenPolicySwiftTest {
                 pinLength: 4,
                 preferNativeAquaLockScreen: preferNative
             )
-            check(configuredPattern.subtitleText == "已配置 · 未启用",
+            check(configuredPattern.subtitleText == (english ? "Configured · Disabled" : "已配置 · 未启用"),
                   "configured pattern authdb=false must show '已配置 · 未启用' (preferNative=\(preferNative)), got '\(configuredPattern.subtitleText)'")
             check(!configuredPattern.showsNativeAquaLockToggle,
                   "authdb=false configured pattern must hide native Aqua toggle")
@@ -435,7 +449,8 @@ struct LockScreenPolicySwiftTest {
             pinLength: 4,
             preferNativeAquaLockScreen: false
         )
-        check(enabledPin4.subtitleText == "已启用 · 4 位 PIN" && enabledPin4.showsNativeAquaLockToggle,
+        check(enabledPin4.subtitleText == (english ? "Enabled · 4-digit PIN" : "已启用 · 4 位 PIN")
+              && enabledPin4.showsNativeAquaLockToggle,
               "enabled 4-digit PIN presentation mismatch: \(enabledPin4)")
 
         let enabledPin6 = OPDUnlockCardPresentation.resolve(
@@ -447,7 +462,8 @@ struct LockScreenPolicySwiftTest {
             pinLength: 6,
             preferNativeAquaLockScreen: false
         )
-        check(enabledPin6.subtitleText == "已启用 · 6 位 PIN" && enabledPin6.showsNativeAquaLockToggle,
+        check(enabledPin6.subtitleText == (english ? "Enabled · 6-digit PIN" : "已启用 · 6 位 PIN")
+              && enabledPin6.showsNativeAquaLockToggle,
               "enabled 6-digit PIN presentation mismatch: \(enabledPin6)")
 
         let enabledPattern = OPDUnlockCardPresentation.resolve(
@@ -459,7 +475,8 @@ struct LockScreenPolicySwiftTest {
             pinLength: 4,
             preferNativeAquaLockScreen: false
         )
-        check(enabledPattern.subtitleText == "已启用 · 九宫格手势" && enabledPattern.showsNativeAquaLockToggle,
+        check(enabledPattern.subtitleText == (english ? "Enabled · 3×3 pattern" : "已启用 · 九宫格手势")
+              && enabledPattern.showsNativeAquaLockToggle,
               "enabled pattern presentation mismatch: \(enabledPattern)")
 
         let enabledNativeAqua = OPDUnlockCardPresentation.resolve(
@@ -471,7 +488,8 @@ struct LockScreenPolicySwiftTest {
             pinLength: 4,
             preferNativeAquaLockScreen: true
         )
-        check(enabledNativeAqua.subtitleText == "原生 Aqua 锁屏" && enabledNativeAqua.showsNativeAquaLockToggle,
+        check(enabledNativeAqua.subtitleText == (english ? "Native Aqua Lock Screen" : "原生 Aqua 锁屏")
+              && enabledNativeAqua.showsNativeAquaLockToggle,
               "enabled native Aqua opt-in presentation mismatch: \(enabledNativeAqua)")
     }
 }

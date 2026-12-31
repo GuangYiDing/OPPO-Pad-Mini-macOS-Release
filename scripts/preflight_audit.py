@@ -1589,7 +1589,9 @@ def gate_c_host_unit_test(
     swift_lock_policy = ROOT / "tools/tablet/OPDTouchControl/OPDLockScreenPolicyCore.swift"
     swift_lock_policy_test = ROOT / "tests/lock_screen_policy_swift_test.swift"
     if run_macos and swift_lock_policy.is_file() and swift_lock_policy_test.is_file():
-        jobs.append(lambda: _run_swift("lock_screen_policy_swift_test", [swift_lock_policy, swift_lock_policy_test]))
+        jobs.append(
+            lambda: _run_swift("lock_screen_policy_swift_test", [swift_l10n, swift_lock_policy, swift_lock_policy_test])
+        )
 
     swift_lock_kbd = ROOT / "tools/tablet/OPDTouchControl/Keyboard/OPDLockScreenKeyboardCore.swift"
     swift_lock_kbd_test = ROOT / "tests/lock_screen_keyboard_swift_test.swift"
@@ -1597,7 +1599,7 @@ def gate_c_host_unit_test(
         jobs.append(
             lambda: _run_swift(
                 "lock_screen_keyboard_swift_test",
-                [swift_lock_policy, swift_lock_kbd, swift_lock_kbd_test],
+                [swift_l10n, swift_lock_policy, swift_lock_kbd, swift_lock_kbd_test],
                 frameworks=["CoreGraphics", "Foundation"],
             )
         )

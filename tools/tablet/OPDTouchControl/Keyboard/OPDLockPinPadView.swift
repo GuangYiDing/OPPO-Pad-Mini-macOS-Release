@@ -352,7 +352,8 @@ struct OPDLockPinPadView: View {
 
     @ViewBuilder
     private var headerRow: some View {
-        HStack(spacing: 6) {
+        // The two flexible spacers already reserve a gap next to each button.
+        HStack(spacing: 0) {
             if let onSwitchToPattern {
                 Button(action: onSwitchToPattern) {
                     Image(systemName: "point.3.connected.trianglepath.dotted")
@@ -377,6 +378,7 @@ struct OPDLockPinPadView: View {
                     Text(bannerMessage)
                         .font(.system(size: 10.5, weight: .medium, design: .rounded))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .truncationMode(.tail)
                 }
                 .foregroundStyle(.white)
