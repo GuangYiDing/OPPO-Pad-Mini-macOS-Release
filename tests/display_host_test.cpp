@@ -1,12 +1,11 @@
 // Gate C real shared-source host unit test for BOE XN254 OLED / DPU 13.0 / DSI0 protocol codec.
 #include <assert.h>
-#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include "../board/opd2515/package/Opd2515DisplayProto.h"
 
-#include "host_shims/IOKit/IOLocks.h"
 #include "../board/opd2515/package/Opd2515Backlight.h"
 #include "idle_display_cases.h"
 using namespace opd2515_disp;
@@ -147,13 +146,18 @@ struct BacklightFramebuffer {
 template <typename ScreenOff, typename Inactive, typename Sleep>
 static void runBacklightStartup(ScreenOff screenOff, Inactive inactive, Sleep sleep) {
     using namespace opd2515_bl;
-    IOLock lock;
     BacklightFramebuffer fb;
-    Registration<BacklightFramebuffer> registration{&fb, false};
+    Registration<BacklightFramebuffer> registration{};
+    registration.attach(&fb, [] {}, [] { return true; });
     assert(waitForScanout([] { return true; }, sleep));
     fb.inactive = inactive();
-    registration.handle(&lock, Event::StartupReady, screenOff, [](auto *) { assert(false); });
-    assert(registration.pending == &fb);
+    registration.handle(Event::StartupReady, screenOff, [](auto *) { assert(false); });
+    unsigned published = 0;
+    registration.handle(Event::Wake, [] { return false; }, [&](auto *owner) {
+        assert(owner == &fb);
+        ++published;
+    });
+    assert(published == 1);
 }
 
 static void testBacklightRegistrationWaitsForWake() {
@@ -183,23 +187,25 @@ static void testBacklightRegistrationWaitsForWake() {
         {86400000u, UINT32_MAX, true},
     };
     for (const auto &scenario : scenarios) {
-        IOLock lock;
         BacklightFramebuffer fb;
-        Registration<BacklightFramebuffer> registration{&fb, false};
+        Registration<BacklightFramebuffer> registration{};
+        registration.attach(&fb, [] {}, [] { return true; });
         unsigned published = 0;
         uint32_t elapsedMs = 0;
         auto send = [&](Event event) {
             // Inactivity can first become visible while processing the wake.
-            registration.handle(&lock, event, [&] {
+            registration.handle(event, [&] {
                     fb.inactive = elapsedMs >= scenario.inactiveMs;
                     return elapsedMs < scenario.wakeMs;
                 },
                 [&](BacklightFramebuffer *owner) {
                     assert(owner == &fb && !fb.inactive && !fb.stopped);
                     assert(elapsedMs == scenario.wakeMs);
-                    // Owner cancellation cannot take the lock mid-publication.
-                    assert(pthread_mutex_trylock(&lock.mutex) == EBUSY);
                     ++published;
+                    // registerService can synchronously re-enter after commitment.
+                    auto unexpected = [](auto *) { assert(false); };
+                    registration.wake([] { assert(false); return false; }, [] { return false; }, unexpected);
+                    registration.handle(Event::Cancel, [] { return false; }, unexpected);
                 });
         };
         send(Event::Wake);  // before guard expiry
@@ -216,11 +222,11 @@ static void testBacklightRegistrationWaitsForWake() {
     }
 
     for (bool duringGuard : {true, false}) {
-        IOLock lock;
         BacklightFramebuffer fb;
-        Registration<BacklightFramebuffer> registration{&fb, false};
+        Registration<BacklightFramebuffer> registration{};
+        registration.attach(&fb, [] {}, [] { return true; });
         auto send = [&](Event event, bool off) {
-            registration.handle(&lock, event, [=] { return off; }, [](auto *) { assert(false); });
+            registration.handle(event, [=] { return off; }, [](auto *) { assert(false); });
         };
         if (!duringGuard) send(Event::StartupReady, true);
         send(Event::Cancel, true);
@@ -228,7 +234,46 @@ static void testBacklightRegistrationWaitsForWake() {
         send(Event::StartupReady, false);
         send(Event::Wake, false);
     }
+    // Cancellation while sampling eligibility must beat the publication claim.
+    BacklightFramebuffer fb;
+    Registration<BacklightFramebuffer> registration{};
+    registration.attach(&fb, [] {}, [] { return true; });
+    auto unexpected = [](auto *) { assert(false); };
+    registration.handle(Event::StartupReady, [&] {
+        registration.handle(Event::Cancel, [] { return false; }, unexpected);
+        return false;
+    }, unexpected);
+    registration.handle(Event::Wake, [] { return false; }, unexpected);
     puts("backlight registration: bounded startup, late wake and teardown ordering passed");
+}
+
+static void testBacklightStartRetry() {
+    using namespace opd2515_bl;
+    for (bool retryOnWake : {true, false}) {
+        BacklightFramebuffer fb;
+        Registration<BacklightFramebuffer> registration{};
+        unsigned commands = 0, attempts = 0, published = 0;
+        auto command = [&] { ++commands; };
+        auto start = [&] { return ++attempts == 2; };
+        auto wake = [&] {
+            registration.wake(start, [] { return false; }, [&](auto *) { ++published; });
+        };
+        wake(); // no display yet
+        assert(!attempts);
+        registration.attach(&fb, command, start);
+        assert(attempts == 1 && commands == 1);
+        if (retryOnWake) wake();
+        else registration.attach(&fb, command, start);
+        wake();
+        assert(attempts == 2 && commands == 1 && !published);
+        registration.handle(Event::StartupReady, [] { return false; }, [&](auto *owner) {
+            assert(owner == &fb);
+            ++published;
+        });
+        registration.attach(&fb, command, start);
+        wake();
+        assert(attempts == 2 && commands == 1 && published == 1);
+    }
 }
 
 // While HDR content is shown macOS asks for up to `headroom` times the nits and draws white darker by as much: white has to keep its light.
@@ -897,7 +942,10 @@ static void test_subrect_letterbox_swaps() {
 
 int main() {
     testNativeBrightness();
+    alarm(5); // Fail a deadlocked callback instead of hanging the host suite.
     testBacklightRegistrationWaitsForWake();
+    testBacklightStartRetry();
+    alarm(0);
     testHdrKeepsWhite();
     testFpsSwitchBacklightGuard();
     test_fps_modes_and_batches();

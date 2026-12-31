@@ -46,35 +46,61 @@ bool waitForScanout(Scanout scanout, Sleep sleep) {
 
 enum class Event { StartupReady, Wake, Cancel };
 
-// The display owner lends its boot-lifetime reference and cancels before
-// stop/detach. Keep the same lock from the final check through publication.
+// The phase-4 display owner keeps the framebuffer alive for the entire boot.
+// Zero initialization is sufficient even before the backlight classes load.
 template <typename Framebuffer>
 struct Registration {
-    Framebuffer *pending;
-    bool armed;
+    template <typename RegisterCommand, typename Start>
+    void attach(Framebuffer *fb, RegisterCommand registerCommand, Start start) {
+        if (!fb) return;
+        Framebuffer *empty = nullptr;
+        if (__atomic_compare_exchange_n(&owner, &empty, fb, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            registerCommand();
+        tryStart(start);
+    }
 
-    template <typename Lock, typename ScreenOff, typename Publish>
-    void handle(Lock *lock, Event event, ScreenOff screenOff, Publish publish) {
-        IOLockLock(lock);
-        if (Framebuffer *fb = take(event, screenOff)) publish(fb);
-        IOLockUnlock(lock);
+    template <typename Start, typename ScreenOff, typename Publish>
+    void wake(Start start, ScreenOff screenOff, Publish publish) {
+        tryStart(start);
+        handle(Event::Wake, screenOff, publish);
+    }
+
+    template <typename ScreenOff, typename Publish>
+    void handle(Event event, ScreenOff screenOff, Publish publish) {
+        if (event == Event::Cancel) {
+            __atomic_store_n(&phase, Done, __ATOMIC_RELEASE);
+            return;
+        }
+        if (event == Event::StartupReady && !change(Waiting, Armed)) return;
+        // Order a wake against arming. If the wake comes first, the worker
+        // acquires the screen update before it samples screenOff().
+        const unsigned current = __atomic_fetch_or(&phase, 0u, __ATOMIC_ACQ_REL);
+        if (current == Idle || current == Done) return;
+        Framebuffer *fb = __atomic_load_n(&owner, __ATOMIC_ACQUIRE);
+        const bool awake = current == Armed && !screenOff();
+        if (fb->isInactive()) {
+            __atomic_store_n(&phase, Done, __ATOMIC_RELEASE);
+            return;
+        }
+        // Cancellation and publication compete for the same commitment point.
+        // The callback can synchronously re-enter and will already see Done.
+        if (awake && change(Armed, Done)) publish(fb);
     }
 
 private:
-    template <typename ScreenOff>
-    Framebuffer *take(Event event, ScreenOff screenOff) {
-        if (!pending) return nullptr;
-        if (event == Event::StartupReady) armed = true;
-        // Sample after arming so a wake on either side of the guard is seen.
-        const bool awake = event != Event::Cancel && armed && !screenOff();
-        if (event == Event::Cancel || pending->isInactive()) {
-            pending = nullptr;
-            return nullptr;
-        }
-        if (!awake) return nullptr;
-        Framebuffer *fb = pending;
-        pending = nullptr;
-        return fb;
+    enum { Idle, Waiting, Armed, Done };
+    Framebuffer *owner;
+    unsigned phase;
+
+    bool change(unsigned from, unsigned to) {
+        return __atomic_compare_exchange_n(&phase, &from, to, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+
+    template <typename Start>
+    void tryStart(Start start) {
+        if (!__atomic_load_n(&owner, __ATOMIC_ACQUIRE) || !change(Idle, Waiting)) return;
+        // A failed start creates no worker. Retry only on another attach or wake.
+        if (!start()) change(Waiting, Idle);
     }
 };
 }

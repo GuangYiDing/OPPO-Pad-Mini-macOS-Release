@@ -36,7 +36,6 @@ extern "C" void opd2515_touch_probe(void);
 extern "C" void opd2515_dpu_probe_init(void);
 extern "C" void opd2515_dpout_start(void);
 extern "C" void opd2515_backlight_attach(IOService *);
-extern "C" void opd2515_backlight_cancel(void);
 extern "C" void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 extern "C" volatile uint32_t native_legacy_scan_return[3];
 extern "C" volatile uint32_t native_legacy_frame_lag[8];
@@ -1470,11 +1469,7 @@ void native_legacy_display_late_probe(void) {
         }
         native_legacy_stage = 6;
         finishUnitScalePolicy(false);
-        // Probe unwind only. A successful phase-4 display returns above.
-        if (started) {
-            opd2515_backlight_cancel();
-            display->stop(nub);
-        }
+        if (started) display->stop(nub);
         if (attached) display->detach(nub);
         if (dtAttached) nub->detachFromParent(displayTreeParent, gIODTPlane);
         if (nubStarted) nub->stop(parent);
