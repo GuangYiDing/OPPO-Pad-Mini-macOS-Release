@@ -449,16 +449,114 @@ final class OPDAudioSettingsStore: ObservableObject {
     }
 }
 
-// A real vertical AppKit control, rather than rotating a horizontal
-// SwiftUI Slider. AppKit owns the complete mouse tracking sequence; the
-// outer Form can scroll elsewhere without fighting a nested ScrollView.
+// Direct-touch swipes can reach the enclosing Form without producing a
+// mouse drag. Claim the sequence only on the slider where it began.
+private final class OPDEQTouchRecognizer: NSGestureRecognizer {
+    private var slider: OPDVerticalEQControl? { view as? OPDVerticalEQControl }
+
+    override func touchesBegan(with event: NSEvent) {
+        guard state == .possible, let slider,
+              let finger = event.touches(matching: .began, in: slider).first,
+              finger.type == .direct,
+              slider.beginFinger(finger.identity, at: finger.location(in: slider))
+        else {
+            if state == .possible { state = .failed }
+            return
+        }
+        state = .began
+    }
+
+    override func touchesMoved(with event: NSEvent) {
+        guard let slider, state == .began || state == .changed else { return }
+        for finger in event.touches(matching: .moved, in: slider) where slider.owns(finger.identity) {
+            slider.moveFinger(finger.identity, to: finger.location(in: slider))
+            state = .changed
+            break
+        }
+    }
+
+    override func touchesEnded(with event: NSEvent) {
+        guard let slider, state == .began || state == .changed else { return }
+        for finger in event.touches(matching: .ended, in: slider) where slider.owns(finger.identity) {
+            slider.endFinger(finger.identity)
+            state = .ended
+            break
+        }
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        slider?.cancelFinger()
+        state = state == .possible ? .failed : .cancelled
+    }
+
+    override func reset() {
+        slider?.cancelFinger()
+        super.reset()
+    }
+}
+
 final class OPDVerticalEQControl: NSSlider {
     private var trackingEQ = false
+    private var fingerID: (any NSObjectProtocol & NSCopying)?
+    private var pendingTap: NSPoint?
+    private var ignoreMouseUntil: TimeInterval = 0
 
-    // Compute the value from the vertical track's actual local coordinates.
-    // Avoid a rotated hitbox or the cell's implicit horizontal event mapping.
-    private func applyPosition(_ event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        trackingEQ = false
+        cancelFinger()
+        guard window != nil, !gestureRecognizers.contains(where: { $0 is OPDEQTouchRecognizer }) else { return }
+        allowedTouchTypes = [.direct]
+        let gesture = OPDEQTouchRecognizer(target: nil, action: nil)
+        gesture.allowedTouchTypes = [.direct]
+        gesture.delaysPrimaryMouseButtonEvents = false
+        addGestureRecognizer(gesture)
+    }
+
+    override var isEnabled: Bool {
+        didSet {
+            if !isEnabled {
+                trackingEQ = false
+                cancelFinger()
+            }
+        }
+    }
+
+    func owns(_ id: any NSObjectProtocol & NSCopying) -> Bool {
+        fingerID?.isEqual(id) == true
+    }
+
+    func beginFinger(_ id: any NSObjectProtocol & NSCopying, at point: NSPoint) -> Bool {
+        guard isEnabled, !trackingEQ, fingerID == nil, bounds.contains(point) else { return false }
+        fingerID = id
+        pendingTap = point
+        return true
+    }
+
+    func moveFinger(_ id: any NSObjectProtocol & NSCopying, to point: NSPoint) {
+        guard owns(id), isEnabled, point.y.isFinite else { return }
+        pendingTap = nil
+        applyPosition(point)
+    }
+
+    func endFinger(_ id: any NSObjectProtocol & NSCopying) {
+        guard owns(id) else { return }
+        // A lift can carry stale coordinates. Commit taps at touchdown and
+        // keep the last actual move for a drag.
+        let tap = pendingTap
+        cancelFinger()
+        if let tap, isEnabled { applyPosition(tap) }
+    }
+
+    func cancelFinger() {
+        guard fingerID != nil else { return }
+        fingerID = nil
+        pendingTap = nil
+        // WindowServer may synthesize a click immediately after lifting.
+        ignoreMouseUntil = ProcessInfo.processInfo.systemUptime + 0.12
+    }
+
+    private func applyPosition(_ point: NSPoint) {
         let inset = max(1, (cell as? NSSliderCell)?.knobThickness ?? 16) / 2
         let span = max(1, bounds.height - 2 * inset)
         let y = isFlipped ? bounds.maxY - point.y : point.y - bounds.minY
@@ -470,22 +568,22 @@ final class OPDVerticalEQControl: NSSlider {
         }
     }
     override func mouseDown(with event: NSEvent) {
-        guard isEnabled else { return }
+        guard isEnabled, fingerID == nil, event.timestamp >= ignoreMouseUntil else { return }
         trackingEQ = true
         window?.makeFirstResponder(self)
-        applyPosition(event)
+        applyPosition(convert(event.locationInWindow, from: nil))
     }
     override func mouseDragged(with event: NSEvent) {
-        if trackingEQ && isEnabled { applyPosition(event) }
+        if trackingEQ && isEnabled { applyPosition(convert(event.locationInWindow, from: nil)) }
     }
     override func mouseUp(with event: NSEvent) {
-        if trackingEQ && isEnabled { applyPosition(event) }
+        if trackingEQ && isEnabled { applyPosition(convert(event.locationInWindow, from: nil)) }
         trackingEQ = false
     }
     override func scrollWheel(with event: NSEvent) {
         // Scrolling outside an active drag still scrolls the enclosing Form.
         // Never let scroll events adjust the EQ or scroll the page mid-drag.
-        if !trackingEQ { nextResponder?.scrollWheel(with: event) }
+        if !trackingEQ && fingerID == nil { nextResponder?.scrollWheel(with: event) }
     }
 }
 
@@ -713,7 +811,7 @@ struct OPDAudioSettingsView: View {
                                             }
                                         }
                                     ), enabled: canControlDaemon, label: "\(OPDAudioEQConfig.frequencies[i]) Hz")
-                                    .frame(width: 24, height: 132)
+                                    .frame(width: min(36, bandWidth), height: 132)
                                     Text(OPDAudioEQConfig.frequencies[i])
                                         .font(.caption.monospaced()).foregroundStyle(.secondary)
                                 }.frame(width: bandWidth)
