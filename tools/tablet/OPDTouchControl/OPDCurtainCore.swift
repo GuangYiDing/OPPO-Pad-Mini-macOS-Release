@@ -955,3 +955,20 @@ public enum OPDCurtainMetricsCalc {
         )
     }
 }
+
+// A sleep-time lock notification alone is not a LoginWindow handoff.
+// Require both a foreground session change and release by opd-unlockd.
+enum OPDCurtainHandoff {
+    static func canDismiss(onConsole: Bool?, markerAbsent: Bool,
+                           generation: UInt64, current: UInt64) -> Bool {
+        onConsole == false && markerAbsent && generation == current
+    }
+}
+
+// A delayed activation must never carry across an unlock, a new lock or a panel edge.
+enum OPDCurtainFocus {
+    static func shouldRestore(sameLock: Bool, sameWake: Bool, lit: Bool, locked: Bool,
+                              desktopConfirmed: Bool, keyAndActive: Bool) -> Bool {
+        sameLock && sameWake && lit && locked && desktopConfirmed && !keyAndActive
+    }
+}

@@ -19,6 +19,22 @@ struct CurtainHostTest {
     }
 
     static func main() {
+        for flags in 0..<64 {
+            let restore = OPDCurtainFocus.shouldRestore(
+                sameLock: flags & 1 != 0, sameWake: flags & 2 != 0,
+                lit: flags & 4 != 0, locked: flags & 8 != 0,
+                desktopConfirmed: flags & 16 != 0, keyAndActive: flags & 32 != 0)
+            check(restore == (flags == 31), "focus only on current lit curtain in confirmed desktop")
+        }
+        for console: Bool? in [true, false, nil] {
+            for absent in [false, true] {
+                for gen: UInt64 in [36, 37] {
+                    let result = OPDCurtainHandoff.canDismiss(onConsole: console, markerAbsent: absent,
+                                                             generation: gen, current: 36)
+                    check(result == (console == false && absent && gen == 36), "handoff requires all evidence")
+                }
+            }
+        }
         // 1. Velocity tracker over trailing 55ms window
         var vt = OPDCurtainVelocityTracker(windowSec: 0.055)
         vt.addSample(timeSec: 1.000, y: 0.0)

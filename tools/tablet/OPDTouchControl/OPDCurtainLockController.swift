@@ -1313,9 +1313,34 @@ final class OPDCurtainLockController: NSObject {
         return true
     }
 
-    /// Tear down Hot Curtain cleanly if the system transitions externally to LoginWindow / Hard Lock.
-    func forceTeardownOnExternalHardLock() {
+    // During deep sleep the Aqua session can signal "locked" without
+    // SecurityAgent taking ownership. Keep the opaque curtain in that case.
+    func reconcileExternalHardLock() {
         guard isLocked else { return }
+        checkHandoff(generation: lockGeneration, attempt: 0)
+    }
+
+    private func checkHandoff(generation: UInt64, attempt: Int) {
+        guard isLocked, generation == lockGeneration else { return }
+        let session = OPDSessionLockSnapshot.fromCGSessionDictionary(
+            CGSessionCopyCurrentDictionary() as? [String: Any])
+        guard case .valid(false, _) = session else {
+            if attempt == 0 { logMetric("curtain_retained_no_handoff") }
+            return
+        }
+        var info = stat()
+        let absent = lstat("/var/run/opd-unlock-curtain.state", &info) == -1 && errno == ENOENT
+        guard OPDCurtainHandoff.canDismiss(onConsole: false, markerAbsent: absent,
+                                           generation: generation, current: lockGeneration) else {
+            // SecurityAgent's touch_acquire can follow the session switch.
+            // Bounded retries only on an actual switch, never on routine sleep.
+            if attempt < 6 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50 << attempt)) { [weak self] in
+                    self?.checkHandoff(generation: generation, attempt: attempt + 1)
+                }
+            }
+            return
+        }
         lockGeneration &+= 1
         faceScanCoord.invalidateActiveScan()
         unlockCommitCoord.reset()
@@ -1326,6 +1351,30 @@ final class OPDCurtainLockController: NSObject {
         ui.phase = .hidden
         applyPowerOutput(out)
         logMetric("curtain_torn_down_external_hard_lock")
+    }
+
+    // A retained overlay can stay above Finder while SwiftUI drags go to an
+    // inactive window. Recheck after loginwindow finishes restoring the desktop.
+    func restoreCurtainFocus() {
+        guard isLocked, !powerState.screenOff else { return }
+        let generation = lockGeneration
+        let epoch = powerState.lastHwEpoch
+        for delay in [0, 200, 650, 1400] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+                guard let self, let win = self.window, win.isVisible,
+                      self.powerState.phase != .animatingOut else { return }
+                let session = OPDSessionLockSnapshot.fromCGSessionDictionary(
+                    CGSessionCopyCurrentDictionary() as? [String: Any])
+                guard OPDCurtainFocus.shouldRestore(
+                    sameLock: generation == self.lockGeneration, sameWake: epoch == self.powerState.lastHwEpoch,
+                    lit: !self.powerState.screenOff, locked: self.isLocked,
+                    desktopConfirmed: session == .valid(onConsole: true, screenIsLocked: false),
+                    keyAndActive: NSApp.isActive && win.isKeyWindow) else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                win.makeKeyAndOrderFront(nil)
+                self.logMetric("curtain_focus_requested epoch=\(epoch) delay=\(delay)")
+            }
+        }
     }
 
     private func handleHardwareScreenEdge(hwEpoch: UInt64, screenOff: Bool) {
@@ -1368,6 +1417,7 @@ final class OPDCurtainLockController: NSObject {
                 ui.showPinDrawer = true
             }
             applyPowerOutput(out)
+            restoreCurtainFocus()
             logMetric("screen_wake epoch=\(hwEpoch) autoScan=\(out.shouldStartFaceScan ? 1 : 0) rot=\(currentBuiltinRotationDeg())")
         }
     }

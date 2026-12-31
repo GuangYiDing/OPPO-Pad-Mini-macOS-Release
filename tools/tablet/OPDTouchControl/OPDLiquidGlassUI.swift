@@ -756,7 +756,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         focus.onScreenLockedDetected = { [weak self] in
             if OPDCurtainLockController.shared.isLocked {
-                OPDCurtainLockController.shared.forceTeardownOnExternalHardLock()
+                OPDCurtainLockController.shared.reconcileExternalHardLock()
             }
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
         }
@@ -962,6 +962,11 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         sleepObservers = [
             NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
+            ) { _ in
+                MainActor.assumeIsolated { OPDCurtainLockController.shared.reconcileExternalHardLock() }
+            },
+            NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated { self?.sleepHold.willSleep(now: ProcessInfo.processInfo.systemUptime) }
@@ -1074,7 +1079,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func handleScreenIsLockedNotification(_ note: Notification) {
         Task { @MainActor [weak self] in
             if OPDCurtainLockController.shared.isLocked {
-                OPDCurtainLockController.shared.forceTeardownOnExternalHardLock()
+                OPDCurtainLockController.shared.reconcileExternalHardLock()
             }
             self?.store.enhancements.updateProtection(true)
             self?.redirectNativeLockToOPDUnlock(source: "dist_screenIsLocked")
@@ -1092,6 +1097,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             self.sleepHold.unlocked()
+            OPDCurtainLockController.shared.restoreCurtainFocus()
             self.noteLockCycleEnded()
             self.kbdController?.leaveNativeLockScreen()
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")
