@@ -281,11 +281,15 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertEqual(ok_s["deltas"]["cpulock_waited_delta"], 18)
         self.assertEqual(ok_s["deltas"]["gpu_lost_delta"], 0)
 
+        # Healthy SM8845P SMMU500 CB0_FSR=0x00000400 (bit 10 FORMAT only, outside kFsrAll=0xc00001fe) must PASS
+        self.assertTrue(vmp.evaluate_serial_invariants(before_s, dict(after_s, cb0_fsr=0x00000400))["ok"])
+
         # Fail closed on SMMU error, GPU restart (lost/back), CB0_FSR fault/missing, missing gpu status, thermal limit
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, smmu_err=1))["ok"])
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, gpu_lost=1))["ok"])
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, gpu_back=1))["ok"])
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, cb0_fsr=0x40000002))["ok"])
+        self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, cb0_fsr=0x00000402))["ok"])
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, cb0_fsr=None))["ok"])
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, gpu_lost=None))["ok"])
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, tsens_max_c=95.5))["ok"])
@@ -349,6 +353,16 @@ class MetalParityHostTests(unittest.TestCase):
         b_missing_ser_chk.pop("serial_check")
         self.assertEqual(vmp.compare_reports(a, b_missing_ser_chk)["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, b_missing_ser_chk, allow_no_serial=True)["verdict"], "GO")
+
+        # Healthy SM8845P SMMU500 CB0_FSR=0x400 (bit 10 FORMAT only, outside kFsrAll=0xc00001fe) must PASS GO
+        b_fsr_fmt = _make_report("NMAdrenoMetal", companions=comp_b_ok)
+        b_fsr_fmt["serial_after"]["cb0_fsr"] = 0x00000400
+        self.assertEqual(vmp.compare_reports(a, b_fsr_fmt)["verdict"], "GO")
+
+        # Fault bits set alongside bit 10 (0x402 = FORMAT + TF) or bit 30 (0x40000002) must block NO_GO
+        b_fsr_fault_tf = _make_report("NMAdrenoMetal", companions=comp_b_ok)
+        b_fsr_fault_tf["serial_after"]["cb0_fsr"] = 0x00000402
+        self.assertEqual(vmp.compare_reports(a, b_fsr_fault_tf)["verdict"], "NO_GO")
 
         b_fsr_fault = _make_report("NMAdrenoMetal", companions=comp_b_ok)
         b_fsr_fault["serial_after"]["cb0_fsr"] = 0x40000002

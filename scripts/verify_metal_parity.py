@@ -460,6 +460,11 @@ def parse_serial_snapshot(text: str) -> dict[str, Any]:
     }
 
 
+# Real GPU SMMU CB_FSR fault bitmask from Opd2515GpuProbe.cpp:258 (`kFsrAll = 0xc00001feu`).
+# Bit 10 (0x400, FORMAT) is normally set on healthy SM8845P SMMU500 context banks.
+SMMU_FSR_FAULT_MASK = 0xC00001FE
+
+
 def evaluate_serial_invariants(
     before: dict[str, Any],
     after: dict[str, Any],
@@ -497,8 +502,8 @@ def evaluate_serial_invariants(
         failures.append("missing post-run gpu status CB0_FSR")
     else:
         deltas["cb0_fsr"] = fsr_a
-        if fsr_a != 0:
-            failures.append(f"GPU SMMU CB0_FSR non-zero: {fsr_a:#x}")
+        if (fsr_a & SMMU_FSR_FAULT_MASK) != 0:
+            failures.append(f"GPU SMMU CB0_FSR fault bits non-zero: {fsr_a:#x} (fault={fsr_a & SMMU_FSR_FAULT_MASK:#x})")
 
     wb, wa = before.get("cpulock_waited"), after.get("cpulock_waited")
     if wb is not None and wa is not None:
@@ -988,7 +993,7 @@ def compare_reports(
     if isinstance(serial_after_b, dict):
         if serial_after_b.get("smmu_err") not in (None, 0):
             blockers.append(f"candidate B smmu_err={serial_after_b.get('smmu_err')} != 0")
-        if serial_after_b.get("cb0_fsr") not in (None, 0):
+        if serial_after_b.get("cb0_fsr") is not None and (serial_after_b.get("cb0_fsr") & SMMU_FSR_FAULT_MASK) != 0:
             blockers.append(f"candidate B cb0_fsr={serial_after_b.get('cb0_fsr'):#x} != 0")
         if is_tablet_b and not allow_no_serial and serial_after_b.get("smmu_err") is None:
             blockers.append("candidate B tablet run missing serial smmu_err verification (ran with --no-serial?)")
