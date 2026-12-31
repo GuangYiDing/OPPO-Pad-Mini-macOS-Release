@@ -2687,6 +2687,8 @@ static void tuneBg(uint32_t v) {   // 1 = no limit for background work
 }
 static void tuneUiGuard(uint32_t v) { __atomic_store_n(&opd2515_prime_ui_guard, v <= 2u ? v : 1u, __ATOMIC_RELEASE); }
 extern "C" void opd2515_dp_set_wide(uint32_t level);   // Opd2515Dp.cpp
+extern "C" void opd2515_dpu_colour(uint32_t kelvin);   // Opd2515DpuProbe.cpp
+extern "C" void opd2515_sensors_set_tone(uint32_t on);   // Opd2515Sensors.cpp
 extern "C" void opd2515_sensor_hid_init(void);         // Opd2515SensorHid.cpp
 extern "C" void opd2515_sensor_hid_set(uint32_t on);
 extern "C" void opd2515_sensor_hid_print(void);
@@ -2718,6 +2720,8 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "gpu.mem",    1u,    2u,     nullptr,       opd2515_gpu_tune_mem },   // memory clock with the GPU: 1 less, 2 stock also in the saver mode
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
     { "display.wide", 1u,  1u,     nullptr,       opd2515_dp_set_wide },   // an external screen may be wider than 2560, up to 4K at 60 Hz (Opd2515DpWide.h)
+    { "screen.kelvin", 2610u, 6940u, nullptr,     opd2515_dpu_colour },    // K, a warmer white (Opd2515Colour.h), 0 = the panel's own
+    { "screen.tone", 1u,   1u,     nullptr,       opd2515_sensors_set_tone },   // 1 = the white follows the colour of the light in the room (Opd2515Tone.h)
     { "camera.af",  1u,    1u,     nullptr,       opd2515_camera_set_af },   // the rear camera focuses by itself (it does without the setting), 0 = no autofocus
     { "sensors.macos", 1u, 1u,     nullptr,       opd2515_sensor_hid_set },    // 1 = programs can read temperatures, currents and voltages as on a Mac
     { "touch.wake", 1u,    2u,     &opd2515_touch_tap_wake, nullptr },   // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen and ends a sleep

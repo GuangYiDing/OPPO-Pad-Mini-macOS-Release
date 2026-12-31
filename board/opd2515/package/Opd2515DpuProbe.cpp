@@ -35,6 +35,7 @@
 #include "Opd2515Backlight.h"
 #include "Opd2515AuxProto.h"
 #include "Opd2515Colour.h"
+#include "Opd2515Tone.h"
 #include "Opd2515Dp.h"
 #include "Opd2515DpWide.h"
 #include "Opd2515DpProto.h"
@@ -464,7 +465,7 @@ static opd2515_disp::DsiCmdBatch gFpsBatch;
 static opd2515_disp::DpuVblankState gVblank;
 static volatile uint32_t gVblankOptIn = 0u; // Hot-Toggle First: default OFF unless dpu-hw-vblank=1
 
-// ---- Colour temperature (`dpu colour`), default off ----
+// ---- Colour temperature (`dpu colour`, screen.kelvin), default off ----
 // One PCC block per half of the picture, behind each of the two mixers. Registers: Linux drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.c (PCC v4 and up).
 constexpr uint32_t kPcc0Off          = 0x107700u;
 constexpr uint32_t kPccStep          = 0x8000u;
@@ -486,12 +487,34 @@ static bool colourWrite(uint32_t kelvin) {
             mmioWr32(gDir.mdss, pcc + o, o == kPccRed ? g.r : o == kPccGreen ? g.g : o == kPccBlue ? g.b : 0u);
         mmioWr32(gDir.mdss, pcc, on);
     }
-    // Serial `dpu colour` comes here without gDsiLock. Set before the flush, so a mask flush written meanwhile names PCC as well.
+    // Under gDsiLock, but the end of direct scan-out takes no lock. Set before the flush, so a mask flush written meanwhile names PCC as well.
     gColourKelvin = on ? kelvin : 0u;
     for (uint32_t d = 0u; d < 2u; ++d) mmioWr32(gDir.mdss, kCtl0DsppFlushOff + 4u * d, kDsppFlushPcc | (gRcOwned ? kDsppFlushRc : 0u));
     __asm__ volatile("dsb sy" ::: "memory");
     mmioWr32(gDir.mdss, kCtl0FlushOff, kFlushDspp);
     return true;
+}
+
+// What was asked for, 0 = the panel's own white: the user's setting and True Tone. Guarded by gDsiLock.
+static uint32_t gColourUser = 0u, gColourTone = 0u;
+// While the display has no power the white is only noted, and powerBackLocked() writes it: the panel's own as well, because a sleep that lost
+// nothing brings the old colour back.
+bool colourSet(uint32_t *asked, uint32_t kelvin) {
+    if (gDsiLock) IOLockLock(gDsiLock);
+    *asked = kelvin;
+    const uint32_t white = opd2515_tone::whiteOf(gColourUser, gColourTone);
+    const bool dark = opd2515_dispgate::isClosed(gMdss);
+    if (dark) gColourKelvin = white != 0u ? white : opd2515_colour::kNeutralK;
+    const bool ok = dark || white == gColourKelvin || colourWrite(white);
+    if (gDsiLock) IOLockUnlock(gDsiLock);
+    return ok;
+}
+// Direct scan-out has just begun: what was asked for before that could not be written.
+void colourStart() {
+    if (gDsiLock) IOLockLock(gDsiLock);
+    const uint32_t white = opd2515_tone::whiteOf(gColourUser, gColourTone);
+    if (white != 0u) (void)colourWrite(white);
+    if (gDsiLock) IOLockUnlock(gDsiLock);
 }
 
 uint32_t vblankRdMdss(void *, uint32_t off) {
@@ -1572,8 +1595,8 @@ int opd2515DpuUsbconCmd(const char *line) {
                 sm8845_usbcon_printf("\r\n[dpu] usage: dpu colour <2610..6940>|off\r\n");
                 return 1;
             }
-            if (!colourWrite(k)) {
-                sm8845_usbcon_printf("\r\n[dpu] colour: direct scanout is not running, or the display is off\r\n");
+            if (!colourSet(&gColourUser, k)) {
+                sm8845_usbcon_printf("\r\n[dpu] colour: noted, direct scanout is not running\r\n");
                 return 1;
             }
         }
@@ -1865,6 +1888,7 @@ bool opd2515_dpu_direct_start(void) {
                                    mmioRd32(gDir.smmu, gDir.cb0Off + 0x20u) == gDir.ufsBefore[3]));
     __atomic_store_n(&native_ufs_dpu_state, (1u << 31) | gDir.bank, __ATOMIC_RELEASE);
     initPanelMask();
+    colourStart();
     initDpuHwVblankLocked();
     sm8845_usbcon_printf(
         "\r\n[dpu] DIRECT SCANOUT LIVE! CB%u (SMR%u, VA64=%u) 4x32MiB@0x%08x fr=%u->%u(+%u/100ms) UFS_CB0=%s\r\n",
@@ -2054,6 +2078,9 @@ int opd2515_dpu_get_backlight_pct(void) {
     if (pct > 100) pct = 100;
     return pct;
 }
+
+void opd2515_dpu_colour(uint32_t kelvin) { (void)colourSet(&gColourUser, kelvin); }   // screen.kelvin
+void opd2515_dpu_tone(uint32_t kelvin) { (void)colourSet(&gColourTone, kelvin); }     // screen.tone, from Opd2515Sensors.cpp
 
 void opd2515_dpu_panel_result(OpdPanelResult *out) {
     *out = {};

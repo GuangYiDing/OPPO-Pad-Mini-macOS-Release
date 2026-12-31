@@ -3596,6 +3596,7 @@ sources = [
     dp_src,
     KITS / 'Opd2515Sensors.h',
     KITS / 'Opd2515Colour.h',
+    KITS / 'Opd2515Tone.h',
     *qcom_srcs,
     KITS / 'Opd2515FwSlot.h',
     fw_src,

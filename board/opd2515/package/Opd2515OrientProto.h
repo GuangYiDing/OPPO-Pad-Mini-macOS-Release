@@ -684,6 +684,15 @@ static inline bool wiseRgbMilliLux(const SnsParsedMeas &meas, int32_t *outMilliL
     return true;
 }
 
+// The colour temperature in kelvin. With too little light for a colour (on the tablet: below about 2900 counts of red, some 40 lux) the sensor
+// always says exactly 5300 K, whatever the light is: that is no answer.
+static constexpr int32_t kWiseRgbNoColourMilliK = 5300000;
+static inline bool wiseRgbKelvin(const SnsParsedMeas &meas, int32_t *outKelvin) {
+    if (!outKelvin || meas.count <= kWiseRgbLuxIndex || meas.milli[0] == kWiseRgbNoColourMilliK) return false;
+    *outKelvin = meas.milli[0] / 1000;
+    return true;
+}
+
 // Parse SNS_CLIENT_SVC QMI indication (0x0021 small / 0x0022 large)
 static inline uint32_t parseSnsQmiIndication(const uint8_t *qmi, uint32_t len,
                                              uint64_t *outSuidLow, uint64_t *outSuidHigh,
