@@ -734,8 +734,9 @@ class UniXnuKernelPatchTests(unittest.TestCase):
 
         # 2. Validate every text_fixups entry against XNU native-text-fixup.patch constraints
         entries = tomllib.loads(board_toml)["payload"]["text_fixups"]
-        # 41 base + 3 WiFi/audio (#250) + 36 fractional HiDPI (#450) + 12 AirPlay mirror (#447) = 92/128.
-        self.assertEqual(len(entries), 92)
+        # 41 base + 3 WiFi/audio (#250) + 36 fractional HiDPI (#450)
+        # + 12 AirPlay mirror (#447) + 1 VideoProcessing (#298) = 93/128.
+        self.assertEqual(len(entries), 93)
         self.assertLessEqual(len(entries), 128)
         self.assertEqual(len(set(entries)), len(entries))
         limit_patch = "0038-opd2515-text-fixup-max-64.patch"
@@ -802,9 +803,16 @@ class UniXnuKernelPatchTests(unittest.TestCase):
 
         # AppKit -[NSCGSWindow _updateLayer]: FMOV D0, #2.0 -> #2.625.
         appkit_offset = 0x18B0E675C - 0x188400000
-        self.assertEqual(entries[-1], "dyld_shared_cache_arm64e.03,2ce675c,0010601e,00b0601e")
+        self.assertIn("dyld_shared_cache_arm64e.03,2ce675c,0010601e,00b0601e", entries)
         self.assertEqual(parsed["dyld_shared_cache_arm64e.03", appkit_offset],
                          (struct.pack("<I", 0x1E601000), struct.pack("<I", 0x1E60B000)))
+
+        # VCPDecompressionSessionCreate (26C5035r): NOP only the BL setting RequireHardware.
+        vcp = ("dyld_shared_cache_arm64e.19", 0x39BA26C)
+        self.assertIn(vcp, parsed)
+        orig, repl = parsed[vcp]
+        self.assertEqual(orig, bytes.fromhex("e00315aae10313aa93d60c95a4a301d1"))
+        self.assertEqual(repl, orig[:8] + bytes.fromhex("1f2003d5") + orig[12:])
 
         # 3. Required rounded-corner, orientation-aware Menu Bar height, ATLM cursor & DP mirroring fixups (26C5035r)
         # QuartzCore IOMFBDisplay::clone_update: allow MetalContext::copy_surface GPU fallback for Display Mirroring

@@ -401,6 +401,11 @@ text_fixups = [
   # Otherwise QuartzCore collect_surfaces stops at that surface (bit 2 at +0x9c),
   # cutting off cross-window Liquid Glass / BentoBackdrop capture.
   "dyld_shared_cache_arm64e.03,2ce675c,0010601e,00b0601e",
+  # VideoProcessing VCPDecompressionSessionCreate (26C5035r, VA 0x1cbdba26c).
+  # NOP only the CFDictionarySetValue call for RequireHardwareAcceleratedVideoDecoder.
+  # Keep EnableHardwareAcceleratedVideoDecoder set so Iris 4 can decode H.264 and
+  # HEVC 4:2:0 while AirPlay / Screen Sharing can fall back to software for HEVC 4:4:4.
+  "dyld_shared_cache_arm64e.19,39ba26c,e00315aae10313aa93d60c95a4a301d1,e00315aae10313aa1f2003d5a4a301d1",
 ]
 # Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
 # owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,
