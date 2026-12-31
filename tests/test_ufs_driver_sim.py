@@ -264,5 +264,26 @@ class EspBlockDeviceTests(unittest.TestCase):
         self.assertNotIn('"Content Hint"', body)
 
 
+class RootWindowProtocolTests(unittest.TestCase):
+    def test_root_window_identifies_as_internal_ufs_not_virtual(self) -> None:
+        # Setting kIOPropertyPhysicalInterconnectTypeVirtual makes IOStorageFamily set
+        # minor->isVirtual = true (DKIOCISVIRTUAL), which makes XNU vfs_init_io_attributes()
+        # set MNTK_VIRTUALDEV | MNT_REMOVABLE on SystemOS (/) and AppCryptex, triggering
+        # kTCCServiceSystemPolicyRemovableVolumes denials and XPC sandbox crashes.
+        text = (PKG / "Opd2515RootWindows.cpp").read_text(encoding="utf-8")
+        match = re.search(
+            r"^bool Opd2515RootWindow::configure\(.*?\)\n\{\n(.*?)^\}\n",
+            text,
+            re.S | re.M,
+        )
+        self.assertIsNotNone(match)
+        body = match.group(1)
+        self.assertIn("kIOPropertyInternalKey", body)
+        self.assertIn('OSString::withCString("UFS")', body)
+        self.assertIn("kIOPropertyMediumTypeSolidStateKey", body)
+        self.assertNotIn("kIOPropertyPhysicalInterconnectTypeVirtual", body)
+        self.assertNotIn('"Virtual Interface"', body)
+
+
 if __name__ == "__main__":
     unittest.main()
