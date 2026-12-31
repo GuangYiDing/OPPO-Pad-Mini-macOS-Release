@@ -133,7 +133,7 @@ def make_gpu_build_metadata(revision: str, target: str = "macos27") -> bytes:
 
 
 def validate_gpu_build_metadata(raw: bytes, expected_revision: str | None = None) -> dict:
-    """Validate NativeMetal Contents/Resources/gpu-build.json content (fail-closed)."""
+    """Validate NativeMetal sidecar GPUBundles/NMAdrenoMetal.gpu-build.json content (fail-closed)."""
     try:
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:

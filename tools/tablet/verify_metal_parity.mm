@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -265,6 +266,10 @@ static void testP01_CoreImageRuntimeKernel(id<MTLDevice> dev, id<MTLCommandQueue
     }
 
     IOSurfaceRef surf = createBgraIOSurface(W, H);
+    if (!surf) {
+        recordCase(kId, "FAIL", msSince(t0), "IOSurfaceCreate returned NULL");
+        return;
+    }
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                   width:W
                                                                                  height:H
@@ -423,16 +428,15 @@ static void testP03_SharedEventAdvance(id<MTLDevice> dev, id<MTLCommandQueue> q)
     MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:lq];
     dispatch_semaphore_t sem1 = dispatch_semaphore_create(0);
     dispatch_semaphore_t sem3 = dispatch_semaphore_create(0);
-    std::atomic<uint64_t> seen1{0}, seen3{0};
-    auto *pSeen1 = &seen1;
-    auto *pSeen3 = &seen3;
+    auto seen1 = std::make_shared<std::atomic<uint64_t>>(0);
+    auto seen3 = std::make_shared<std::atomic<uint64_t>>(0);
 
     [ev notifyListener:listener atValue:1 block:^(id<MTLSharedEvent>, uint64_t v) {
-        pSeen1->store(v);
+        seen1->store(v, std::memory_order_release);
         dispatch_semaphore_signal(sem1);
     }];
     [ev notifyListener:listener atValue:3 block:^(id<MTLSharedEvent>, uint64_t v) {
-        pSeen3->store(v);
+        seen3->store(v, std::memory_order_release);
         dispatch_semaphore_signal(sem3);
     }];
 
@@ -456,14 +460,15 @@ static void testP03_SharedEventAdvance(id<MTLDevice> dev, id<MTLCommandQueue> q)
     dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC);
     bool got1 = (dispatch_semaphore_wait(sem1, dl) == 0);
     bool got3 = (dispatch_semaphore_wait(sem3, dl) == 0);
-    [cb3 waitUntilCompleted];
+    if (got3) [cb3 waitUntilCompleted];
     uint64_t finalVal = ev.signaledValue;
 
-    bool ok = got1 && got3 && seen1.load() >= 1 && seen3.load() >= 3 && finalVal >= 3;
+    bool ok = got1 && got3 && seen1->load(std::memory_order_acquire) >= 1 &&
+              seen3->load(std::memory_order_acquire) >= 3 && finalVal >= 3;
     char buf[192];
     snprintf(buf, sizeof(buf), "got1=%d(%llu) got3=%d(%llu) final=%llu",
-             got1 ? 1 : 0, (unsigned long long)seen1.load(),
-             got3 ? 1 : 0, (unsigned long long)seen3.load(),
+             got1 ? 1 : 0, (unsigned long long)seen1->load(std::memory_order_acquire),
+             got3 ? 1 : 0, (unsigned long long)seen3->load(std::memory_order_acquire),
              (unsigned long long)finalVal);
     recordCase(kId, ok ? "PASS" : "FAIL", msSince(t0), buf);
 }
@@ -710,7 +715,7 @@ static void testP05_ArgumentEncoderAndImageIO(id<MTLDevice> dev, id<MTLCommandQu
     if (cgCtx) CGContextRelease(cgCtx);
     if (cs) CGColorSpaceRelease(cs);
 
-    bool ok = argExecOk && descEncOk && imageIOOk;
+    bool ok = argExecOk && descEncOk && gpuResIdOk && imageIOOk;
     char buf[256];
     snprintf(buf, sizeof(buf), "argOut=(%.3f,%.3f,%.3f,%.3f) descEnc=%d gpuResID=%d imageIO=%d",
              got[0], got[1], got[2], got[3], descEncOk ? 1 : 0, gpuResIdOk ? 1 : 0, imageIOOk ? 1 : 0);
@@ -808,7 +813,7 @@ static void testP06_XR10WideColor(id<MTLDevice> dev, id<MTLCommandQueue> q) {
 
     _Float16 px[4] = {};
     if (cb.status == MTLCommandBufferStatusCompleted) {
-        [halfTex getBytes:px bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(W / 2, H / 2, 1, 1) mipmapLevel:0];
+        [halfTex getBytes:px bytesPerRow:sizeof(px) fromRegion:MTLRegionMake2D(W / 2, H / 2, 1, 1) mipmapLevel:0];
     }
     float r = float(px[0]), g = float(px[1]), b = float(px[2]), a = float(px[3]);
     bool ok = (cb.status == MTLCommandBufferStatusCompleted) &&
@@ -846,6 +851,10 @@ static void testP07_FamilyAndSwapchainSequence(id<MTLDevice> dev, id<MTLCommandQ
     // Exercise 8-frame IOSurface-backed BGRA8 + sRGB blend sequence (Flutter/WeatherUI compositor shape)
     const size_t W = 64, H = 64;
     IOSurfaceRef surf = createBgraIOSurface(W, H);
+    if (!surf) {
+        recordCase(kId, "FAIL", msSince(t0), "IOSurfaceCreate returned NULL");
+        return;
+    }
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                   width:W
                                                                                  height:H
@@ -926,6 +935,10 @@ static void testP08_IOSurfaceLockWaitsAndSeed(id<MTLDevice> dev, id<MTLCommandQu
 
     const size_t W = 128, H = 128;
     IOSurfaceRef surf = createBgraIOSurface(W, H);
+    if (!surf) {
+        recordCase(kId, "FAIL", msSince(t0), "IOSurfaceCreate returned NULL");
+        return;
+    }
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                   width:W
                                                                                  height:H
@@ -1004,6 +1017,10 @@ static void testP09_SkyLightCaptureSync(id<MTLDevice> dev, id<MTLCommandQueue> q
     int badFrames = 0;
     for (int f = 0; f < 10; ++f) {
         IOSurfaceRef surf = createBgraIOSurface(W, H);
+        if (!surf) {
+            badFrames++;
+            continue;
+        }
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                       width:W
                                                                                      height:H
@@ -1127,6 +1144,7 @@ static void testP10_GlassBlurMultiSurfaceManifestFlex(id<MTLDevice> dev, id<MTLC
     double expR = 0.0, expG = 0.0;
     for (int k = 0; k < kCount; ++k) {
         surfs[k] = createBgraIOSurface(W, H);
+        if (!surfs[k]) continue;
         const uint8_t r = uint8_t(k * 5);
         const uint8_t g = uint8_t((kCount - 1 - k) * 5);
         const uint8_t b = 128;
@@ -1368,62 +1386,108 @@ static void testP12_ViewportDepthClamp(id<MTLDevice> dev, id<MTLCommandQueue> q)
     dsd.depthWriteEnabled = YES;
     id<MTLDepthStencilState> dss = [dev newDepthStencilStateWithDescriptor:dsd];
 
+    MTLDepthStencilDescriptor *dsdGt = [MTLDepthStencilDescriptor new];
+    dsdGt.depthCompareFunction = MTLCompareFunctionGreater;
+    dsdGt.depthWriteEnabled = YES;
+    id<MTLDepthStencilState> dssGt = [dev newDepthStencilStateWithDescriptor:dsdGt];
+
     const NSUInteger W = 32, H = 32;
     MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
     cd.storageMode = MTLStorageModePrivate; cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     id<MTLTexture> cTex = [dev newTextureWithDescriptor:cd];
+    id<MTLTexture> cTexRev = [dev newTextureWithDescriptor:cd];
     MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
     dd.storageMode = MTLStorageModePrivate; dd.usage = MTLTextureUsageRenderTarget;
     id<MTLTexture> dTex = [dev newTextureWithDescriptor:dd];
 
-    if (!pso || !cTex || !dTex) {
+    if (!pso || !dss || !dssGt || !cTex || !cTexRev || !dTex) {
         recordCase(kId, "FAIL", msSince(t0), "setup failed");
         return;
     }
 
-    // Pass with out-of-range finite viewport [-0.5, 1.5] then standard [0, 1]
+    // Pass 1: out-of-range finite viewport [-0.5, 1.5] with z=0.0 (clamped depth <= 0.0 -> 0.0) writes green;
+    // then standard [0, 1] draw at z=0.25 with LessEqual must fail depth test and keep green.
     id<MTLCommandBuffer> cb = [q commandBuffer];
-    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp.colorAttachments[0].texture = cTex;
-    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    rp.depthAttachment.texture = dTex;
-    rp.depthAttachment.loadAction = MTLLoadActionClear;
-    rp.depthAttachment.clearDepth = 1.0;
-    rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+    {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = cTex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.depthAttachment.texture = dTex;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.clearDepth = 1.0;
+        rp.depthAttachment.storeAction = MTLStoreActionDontCare;
 
-    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-    [enc setRenderPipelineState:pso];
-    [enc setDepthStencilState:dss];
-    MTLViewport vpOut = {0.0, 0.0, double(W), double(H), -0.5, 1.5};
-    [enc setViewport:vpOut];
-    float z = 0.5f;
-    float col1[4] = {0.0f, 1.0f, 0.0f, 1.0f};
-    [enc setVertexBytes:&z length:sizeof(z) atIndex:0];
-    [enc setFragmentBytes:col1 length:sizeof(col1) atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:pso];
+        [enc setDepthStencilState:dss];
+        MTLViewport vpOut = {0.0, 0.0, double(W), double(H), -0.5, 1.5};
+        [enc setViewport:vpOut];
+        float z0 = 0.0f;
+        float colGreen[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+        [enc setVertexBytes:&z0 length:sizeof(z0) atIndex:0];
+        [enc setFragmentBytes:colGreen length:sizeof(colGreen) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-    MTLViewport vpStd = {0.0, 0.0, double(W), double(H), 0.0, 1.0};
-    [enc setViewport:vpStd];
-    float zNear = 0.25f;
-    float col2[4] = {0.0f, 0.5f, 1.0f, 1.0f};
-    [enc setVertexBytes:&zNear length:sizeof(zNear) atIndex:0];
-    [enc setFragmentBytes:col2 length:sizeof(col2) atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [enc endEncoding];
+        MTLViewport vpStd = {0.0, 0.0, double(W), double(H), 0.0, 1.0};
+        [enc setViewport:vpStd];
+        float zFar = 0.25f;
+        float colBlue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        [enc setVertexBytes:&zFar length:sizeof(zFar) atIndex:0];
+        [enc setFragmentBytes:colBlue length:sizeof(colBlue) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+    }
+    // Pass 2: reversed-Z viewport [1.0, 0.0] with MTLCompareFunctionGreater (clearDepth=0.0):
+    // near z=0.2 maps to depth 0.8 (wins), far z=0.8 maps to depth 0.2 (rejected).
+    {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = cTexRev;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.depthAttachment.texture = dTex;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.clearDepth = 0.0;
+        rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:pso];
+        [enc setDepthStencilState:dssGt];
+        MTLViewport vpRev = {0.0, 0.0, double(W), double(H), 1.0, 0.0};
+        [enc setViewport:vpRev];
+        float zNear = 0.2f;
+        float colCyan[4] = {0.0f, 0.5f, 1.0f, 1.0f};
+        [enc setVertexBytes:&zNear length:sizeof(zNear) atIndex:0];
+        [enc setFragmentBytes:colCyan length:sizeof(colCyan) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+        float zBack = 0.8f;
+        float colRed[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+        [enc setVertexBytes:&zBack length:sizeof(zBack) atIndex:0];
+        [enc setFragmentBytes:colRed length:sizeof(colRed) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+    }
     [cb commit];
     [cb waitUntilCompleted];
 
-    std::vector<uint8_t> px;
-    bool rbOk = (cb.status == MTLCommandBufferStatusCompleted) && readbackTextureBGRA8(dev, q, cTex, px);
+    std::vector<uint8_t> px, pxRev;
+    bool rbOk = (cb.status == MTLCommandBufferStatusCompleted) &&
+                readbackTextureBGRA8(dev, q, cTex, px) &&
+                readbackTextureBGRA8(dev, q, cTexRev, pxRev);
     uint8_t r = 0, g = 0, b = 0, a = 0;
+    uint8_t rr = 0, rg = 0, rb = 0, ra = 0;
     if (rbOk) {
         b = px[0]; g = px[1]; r = px[2]; a = px[3];
+        rb = pxRev[0]; rg = pxRev[1]; rr = pxRev[2]; ra = pxRev[3];
     }
-    bool ok = rbOk && r == 0 && std::abs(int(g) - 128) <= 2 && b == 255 && a == 255;
-    char buf[160];
-    snprintf(buf, sizeof(buf), "pixel=(%u,%u,%u,%u) expected=(0,128,255,255)", r, g, b, a);
+    bool clampOk = rbOk && r == 0 && g == 255 && b == 0 && a == 255;
+    bool revOk = rbOk && rr == 0 && std::abs(int(rg) - 128) <= 2 && rb == 255 && ra == 255;
+    bool ok = clampOk && revOk;
+    char buf[224];
+    snprintf(buf, sizeof(buf), "clamp=(%u,%u,%u,%u) revZ=(%u,%u,%u,%u)", r, g, b, a, rr, rg, rb, ra);
     recordCase(kId, ok ? "PASS" : "FAIL", msSince(t0), buf);
 }
 
@@ -1675,6 +1739,10 @@ static void testP15_MpsMatrixAccuracy(id<MTLDevice> dev, id<MTLCommandQueue> q) 
     id<MTLBuffer> bufA = [dev newBufferWithBytes:a32.data() length:N * N * sizeof(float) options:MTLResourceStorageModeShared];
     id<MTLBuffer> bufB = [dev newBufferWithBytes:b32.data() length:N * N * sizeof(float) options:MTLResourceStorageModeShared];
     id<MTLBuffer> bufC = [dev newBufferWithLength:N * N * sizeof(float) options:MTLResourceStorageModeShared];
+    if (!bufA || !bufB || !bufC) {
+        recordCase(kId, "FAIL", msSince(t0), "FP32 buffer allocation failed");
+        return;
+    }
     MPSMatrixDescriptor *desc32 = [MPSMatrixDescriptor matrixDescriptorWithRows:N columns:N rowBytes:N * sizeof(float) dataType:MPSDataTypeFloat32];
     MPSMatrix *mA = [[MPSMatrix alloc] initWithBuffer:bufA descriptor:desc32];
     MPSMatrix *mB = [[MPSMatrix alloc] initWithBuffer:bufB descriptor:desc32];
@@ -1687,13 +1755,17 @@ static void testP15_MpsMatrixAccuracy(id<MTLDevice> dev, id<MTLCommandQueue> q) 
                                                                     interiorColumns:N
                                                                               alpha:1.0
                                                                                beta:0.0];
+    if (!mA || !mB || !mC || !mm32) {
+        recordCase(kId, "FAIL", msSince(t0), "MPSMatrixMultiplication setup failed");
+        return;
+    }
     id<MTLCommandBuffer> cb32 = [q commandBuffer];
     [mm32 encodeToCommandBuffer:cb32 leftMatrix:mA rightMatrix:mB resultMatrix:mC];
     [cb32 commit];
     [cb32 waitUntilCompleted];
 
     double maxErr32 = 999.0;
-    if (cb32.status == MTLCommandBufferStatusCompleted) {
+    if (cb32.status == MTLCommandBufferStatusCompleted && bufC.contents) {
         maxErr32 = 0.0;
         const float *got = static_cast<const float *>(bufC.contents);
         for (NSUInteger idx = 0; idx < N * N; ++idx) {
@@ -1711,17 +1783,25 @@ static void testP15_MpsMatrixAccuracy(id<MTLDevice> dev, id<MTLCommandQueue> q) 
     id<MTLBuffer> bufA16 = [dev newBufferWithBytes:a16.data() length:N * N * sizeof(_Float16) options:MTLResourceStorageModeShared];
     id<MTLBuffer> bufB16 = [dev newBufferWithBytes:b16.data() length:N * N * sizeof(_Float16) options:MTLResourceStorageModeShared];
     id<MTLBuffer> bufC16 = [dev newBufferWithLength:N * N * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    if (!bufA16 || !bufB16 || !bufC16) {
+        recordCase(kId, "FAIL", msSince(t0), "FP16 buffer allocation failed");
+        return;
+    }
     MPSMatrixDescriptor *desc16 = [MPSMatrixDescriptor matrixDescriptorWithRows:N columns:N rowBytes:N * sizeof(_Float16) dataType:MPSDataTypeFloat16];
     MPSMatrix *mA16 = [[MPSMatrix alloc] initWithBuffer:bufA16 descriptor:desc16];
     MPSMatrix *mB16 = [[MPSMatrix alloc] initWithBuffer:bufB16 descriptor:desc16];
     MPSMatrix *mC16 = [[MPSMatrix alloc] initWithBuffer:bufC16 descriptor:desc16];
+    if (!mA16 || !mB16 || !mC16) {
+        recordCase(kId, "FAIL", msSince(t0), "FP16 MPSMatrix setup failed");
+        return;
+    }
     id<MTLCommandBuffer> cb16 = [q commandBuffer];
     [mm32 encodeToCommandBuffer:cb16 leftMatrix:mA16 rightMatrix:mB16 resultMatrix:mC16];
     [cb16 commit];
     [cb16 waitUntilCompleted];
 
     double maxErr16 = 999.0;
-    if (cb16.status == MTLCommandBufferStatusCompleted) {
+    if (cb16.status == MTLCommandBufferStatusCompleted && bufC16.contents) {
         maxErr16 = 0.0;
         const _Float16 *got16 = static_cast<const _Float16 *>(bufC16.contents);
         for (NSUInteger idx = 0; idx < N * N; ++idx) {
@@ -1788,6 +1868,10 @@ static void testP16_SerialOrderBarrierAndFuncConst(id<MTLDevice> dev, id<MTLComm
     std::vector<uint32_t> init(kElems);
     for (NSUInteger i = 0; i < kElems; ++i) init[i] = uint32_t(i);
     id<MTLBuffer> buf = [dev newBufferWithBytes:init.data() length:kElems * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    if (!buf) {
+        recordCase(kId, "FAIL", msSince(t0), "serial buffer allocation failed");
+        return;
+    }
     id<MTLCommandBuffer> cbA = [q commandBuffer];
     id<MTLComputeCommandEncoder> encA = [cbA computeCommandEncoder];
     [encA setComputePipelineState:pStep];
@@ -1799,12 +1883,14 @@ static void testP16_SerialOrderBarrierAndFuncConst(id<MTLDevice> dev, id<MTLComm
     [encA endEncoding];
     [cbA commit];
     [cbA waitUntilCompleted];
-    int serialErrs = 0;
-    const uint32_t *gotA = static_cast<const uint32_t *>(buf.contents);
-    for (NSUInteger i = 0; i < kElems; ++i) {
-        uint32_t exp = uint32_t(i);
-        for (int s = 0; s < 8; ++s) exp = exp * 3u + 1u;
-        if (gotA[i] != exp) serialErrs++;
+    int serialErrs = (cbA.status == MTLCommandBufferStatusCompleted && buf.contents) ? 0 : int(kElems);
+    if (serialErrs == 0) {
+        const uint32_t *gotA = static_cast<const uint32_t *>(buf.contents);
+        for (NSUInteger i = 0; i < kElems; ++i) {
+            uint32_t exp = uint32_t(i);
+            for (int s = 0; s < 8; ++s) exp = exp * 3u + 1u;
+            if (gotA[i] != exp) serialErrs++;
+        }
     }
 
     // Subtest B: write texture A -> read -> overwrite texture B -> texture barrier -> read B
@@ -1812,12 +1898,12 @@ static void testP16_SerialOrderBarrierAndFuncConst(id<MTLDevice> dev, id<MTLComm
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
-    if (!tex) {
-        recordCase(kId, "FAIL", msSince(t0), "barrier texture allocation failed");
-        return;
-    }
     id<MTLBuffer> out1 = [dev newBufferWithLength:sizeof(float) * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> out2 = [dev newBufferWithLength:sizeof(float) * 4 options:MTLResourceStorageModeShared];
+    if (!tex || !out1 || !out2) {
+        recordCase(kId, "FAIL", msSince(t0), "barrier texture or output buffer allocation failed");
+        return;
+    }
     const float valA[4] = {1.0f, 0.0f, 0.0f, 1.0f};
     const float valB[4] = {0.0f, 1.0f, 0.5f, 1.0f};
 
@@ -1849,11 +1935,15 @@ static void testP16_SerialOrderBarrierAndFuncConst(id<MTLDevice> dev, id<MTLComm
     [cbB commit];
     [cbB waitUntilCompleted];
 
-    const float *r1 = static_cast<const float *>(out1.contents);
-    const float *r2 = static_cast<const float *>(out2.contents);
-    bool barrierOk = (std::fabs(r1[0] - 1.0f) < 0.02f && std::fabs(r1[1] - 0.0f) < 0.02f &&
-                      std::fabs(r2[0] - 0.0f) < 0.02f && std::fabs(r2[1] - 1.0f) < 0.02f &&
-                      std::fabs(r2[2] - 0.5f) < 0.02f);
+    float r1[4] = {}, r2[4] = {};
+    bool barrierOk = false;
+    if (cbB.status == MTLCommandBufferStatusCompleted && out1.contents && out2.contents) {
+        memcpy(r1, out1.contents, sizeof(r1));
+        memcpy(r2, out2.contents, sizeof(r2));
+        barrierOk = (std::fabs(r1[0] - 1.0f) < 0.02f && std::fabs(r1[1] - 0.0f) < 0.02f &&
+                     std::fabs(r2[0] - 0.0f) < 0.02f && std::fabs(r2[1] - 1.0f) < 0.02f &&
+                     std::fabs(r2[2] - 0.5f) < 0.02f);
+    }
 
     // Subtest C: Function constant specialization (k=17 vs k=93) without cache aliasing
     auto runFc = [&](uint32_t kVal, uint32_t &outVal) -> bool {
@@ -1866,6 +1956,7 @@ static void testP16_SerialOrderBarrierAndFuncConst(id<MTLDevice> dev, id<MTLComm
         uint32_t inVal = 100u;
         id<MTLBuffer> bi = [dev newBufferWithBytes:&inVal length:4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> bo = [dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        if (!bi || !bo) return false;
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:pso];
@@ -1875,8 +1966,9 @@ static void testP16_SerialOrderBarrierAndFuncConst(id<MTLDevice> dev, id<MTLComm
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || !bo.contents) return false;
         outVal = *static_cast<const uint32_t *>(bo.contents);
-        return cb.status == MTLCommandBufferStatusCompleted;
+        return true;
     };
     uint32_t fc17 = 0, fc93 = 0;
     bool fcOk = runFc(17u, fc17) && runFc(93u, fc93) && fc17 == 117u && fc93 == 193u;
@@ -1994,6 +2086,7 @@ int main(int argc, char **argv) {
         }
         printf("=== SUMMARY: %d passed, %d failed, %d skipped ===\n", passed, failed, skipped);
 
+        bool jsonWriteOk = true;
         if (!gJsonOutPath.empty()) {
             NSDictionary *doc = @{
                 @"schema_version" : @"1.0",
@@ -2007,10 +2100,12 @@ int main(int argc, char **argv) {
             };
             NSError *jerr = nil;
             NSData *jd = [NSJSONSerialization dataWithJSONObject:doc options:NSJSONWritingPrettyPrinted error:&jerr];
-            if (jd) {
-                [jd writeToFile:[NSString stringWithUTF8String:gJsonOutPath.c_str()] atomically:YES];
+            if (!jd || ![jd writeToFile:[NSString stringWithUTF8String:gJsonOutPath.c_str()] atomically:YES]) {
+                fprintf(stderr, "ERROR: failed to write JSON report to %s (%s)\n",
+                        gJsonOutPath.c_str(), jerr ? jerr.localizedDescription.UTF8String : "write failed");
+                jsonWriteOk = false;
             }
         }
-        return (failed == 0 && passed > 0) ? 0 : 1;
+        return (jsonWriteOk && failed == 0 && passed > 0) ? 0 : 1;
     }
 }

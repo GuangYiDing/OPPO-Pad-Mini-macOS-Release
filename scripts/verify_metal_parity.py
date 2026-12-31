@@ -146,8 +146,9 @@ RE_SUMMARY = re.compile(r"^=== SUMMARY:\s+(\d+)\s+passed,\s+(\d+)\s+failed,\s+(\
 RE_DEVICE = re.compile(r"^Device:\s*(.*?)\s*\|\s*Plugin:\s*(\S+)\s+\(([^)]*)\)\s*\|\s*Cores:\s*(\S+)")
 RE_SYS_SNAP = re.compile(r"\[sys\]\s+snap:.*?\btsens_max_c=([0-9.]+).*?\bsmmu_err=(\d+)")
 RE_SYS_SNAP_SMMU_ONLY = re.compile(r"\[sys\]\s+snap:.*?\bsmmu_err=(\d+)")
-RE_GPU_FAULTS = re.compile(r"\bfaults?=(\d+)")
-RE_GPU_CPULOCK = re.compile(r"\bcpulock(?:_waits)?=(\d+)")
+RE_GPU_STATUS_RESTARTS = re.compile(r"\[gpu\].*?\blost=(\d+)\s+back=(\d+)")
+RE_GPU_CB0_FSR = re.compile(r"\[gpu\].*?\bCB0_FSR=0x([0-9a-fA-F]+)")
+RE_AGX_CPULOCK = re.compile(r"\[agx\]\s+cpulock=(\d+).*?\bwaited=(\d+)\s+late=(\d+)")
 RE_AGX_FLAG_LINE = re.compile(
     r"\b(kAGXParams[A-Za-z0-9_]+)\s*=\s*((?:1u?\s*<<\s*\d+)|(?:0x[0-9a-fA-F]+u?)|(?:\d+u?))"
 )
@@ -252,13 +253,28 @@ def audit_abi_contracts(
 
     # 5. L-18 boot-arg byte budget check on board/opd2515/board.toml
     toml_text = board_toml.read_text(encoding="utf-8")
-    m_args = re.search(r"kernel_args\s*=\s*\[(.*?)\]", toml_text, re.DOTALL)
-    if not m_args:
+    tokens: list[str] | None = None
+    try:
+        import tomllib  # type: ignore[import-not-found]
+        parsed_toml = tomllib.loads(toml_text)
+        raw_args = (parsed_toml.get("payload") or {}).get("kernel_args")
+        if raw_args is None:
+            raw_args = parsed_toml.get("kernel_args")
+        if isinstance(raw_args, list) and all(isinstance(x, str) for x in raw_args):
+            tokens = list(raw_args)
+    except Exception:
+        tokens = None
+    if tokens is None:
+        # Python 3.9 fallback: strip '#' comments outside quotes before scanning kernel_args = [...]
+        cleaned_lines = [re.sub(r'(?m)#.*$', '', ln) for ln in toml_text.splitlines()]
+        m_args = re.search(r"kernel_args\s*=\s*\[(.*?)\]", "\n".join(cleaned_lines), re.DOTALL)
+        if m_args:
+            tokens = re.findall(r'"([^"]+)"', m_args.group(1))
+    if not tokens:
         errors.append(f"could not locate kernel_args array in {board_toml}")
         base_bytes = 0
         nm_bytes = 0
     else:
-        tokens = re.findall(r'"([^"]+)"', m_args.group(1))
         base_line = " ".join(tokens)
         base_bytes = len(base_line.encode("utf-8"))
         nm_bytes = len((base_line + NM_SELECTOR_SUFFIX).encode("utf-8"))
@@ -293,18 +309,26 @@ def strip_mtlb_extended_header(data: bytes) -> bytes:
     if len(data) < 88 or data[:4] != b"MTLB":
         raise ValueError("invalid MTLB header")
     fn_off, fn_sz, pub_off, pub_sz, priv_off, priv_sz, bc_off, bc_sz = struct.unpack_from("<8Q", data, 24)
+    if fn_off < 88 or fn_off > len(data):
+        raise ValueError(f"invalid MTLB function-list offset: fn_off={fn_off}, len={len(data)}")
     entries_end = fn_off + 4 + fn_sz
     if entries_end > pub_off or pub_off > len(data):
         raise ValueError(
             f"unexpected MTLB section layout: entries_end={entries_end}, pub_off={pub_off}, len={len(data)}"
+        )
+    if (priv_off != 0 and (priv_off < pub_off or priv_off > len(data))) or (
+        bc_off != 0 and (bc_off < pub_off or bc_off > len(data))
+    ):
+        raise ValueError(
+            f"invalid MTLB section offsets: pub_off={pub_off}, priv_off={priv_off}, bc_off={bc_off}, len={len(data)}"
         )
     gap = pub_off - entries_end
     out = bytearray(data[:entries_end] + data[pub_off:])
     struct.pack_into("<HH", out, 6, 2, 2)  # version 2.2
     struct.pack_into("<Q", out, 16, len(out))  # file_size
     struct.pack_into("<QQ", out, 40, pub_off - gap, pub_sz)
-    struct.pack_into("<QQ", out, 56, priv_off - gap, priv_sz)
-    struct.pack_into("<QQ", out, 72, bc_off - gap, bc_sz)
+    struct.pack_into("<QQ", out, 56, priv_off - gap if priv_off else 0, priv_sz)
+    struct.pack_into("<QQ", out, 72, bc_off - gap if bc_off else 0, bc_sz)
     return bytes(out)
 
 
@@ -366,11 +390,15 @@ def parse_parity_stdout(text: str) -> dict[str, Any]:
 
 
 def parse_serial_snapshot(text: str) -> dict[str, Any]:
-    """Extract SMMU errors, thermal max, GPU faults, and cpulock counters from serial output."""
+    """Extract SMMU errors, thermal max, GPU restart/fault counters, and AGX cpulock stats from real serial output."""
     smmu_err: int | None = None
     tsens_max_c: float | None = None
-    gpu_faults: int | None = None
-    cpulock_waits: int | None = None
+    gpu_lost: int | None = None
+    gpu_back: int | None = None
+    cb0_fsr: int | None = None
+    cpulock_enabled: int | None = None
+    cpulock_waited: int | None = None
+    cpulock_late: int | None = None
 
     for raw in text.splitlines():
         line = raw.strip()
@@ -382,18 +410,27 @@ def parse_serial_snapshot(text: str) -> dict[str, Any]:
             ms2 = RE_SYS_SNAP_SMMU_ONLY.search(line)
             if ms2:
                 smmu_err = int(ms2.group(1))
-        if "[gpu]" in line or "agx:" in line:
-            mf = RE_GPU_FAULTS.search(line)
-            if mf:
-                gpu_faults = int(mf.group(1))
-            mc = RE_GPU_CPULOCK.search(line)
-            if mc:
-                cpulock_waits = int(mc.group(1))
+        mr = RE_GPU_STATUS_RESTARTS.search(line)
+        if mr:
+            gpu_lost = int(mr.group(1))
+            gpu_back = int(mr.group(2))
+        mf = RE_GPU_CB0_FSR.search(line)
+        if mf:
+            cb0_fsr = int(mf.group(1), 16)
+        mc = RE_AGX_CPULOCK.search(line)
+        if mc:
+            cpulock_enabled = int(mc.group(1))
+            cpulock_waited = int(mc.group(2))
+            cpulock_late = int(mc.group(3))
     return {
         "smmu_err": smmu_err,
         "tsens_max_c": tsens_max_c,
-        "gpu_faults": gpu_faults,
-        "cpulock_waits": cpulock_waits,
+        "gpu_lost": gpu_lost,
+        "gpu_back": gpu_back,
+        "cb0_fsr": cb0_fsr,
+        "cpulock_enabled": cpulock_enabled,
+        "cpulock_waited": cpulock_waited,
+        "cpulock_late": cpulock_late,
     }
 
 
@@ -417,18 +454,30 @@ def evaluate_serial_invariants(
         if tsens >= max_tsens_c:
             failures.append(f"thermal limit exceeded: tsens_max_c={tsens} >= {max_tsens_c}")
 
-    fb = before.get("gpu_faults")
-    fa = after.get("gpu_faults")
-    if fa is not None:
-        delta_f = fa - (fb if fb is not None else 0)
-        deltas["gpu_faults_delta"] = delta_f
-        if delta_f > 0:
-            failures.append(f"GPU faults increased by {delta_f} (before={fb}, after={fa})")
+    lost_b, lost_a = before.get("gpu_lost"), after.get("gpu_lost")
+    back_b, back_a = before.get("gpu_back"), after.get("gpu_back")
+    if lost_a is None or back_a is None:
+        failures.append("missing post-run gpu status lost/back counters")
+    else:
+        d_lost = lost_a - (lost_b if lost_b is not None else 0)
+        d_back = back_a - (back_b if back_b is not None else 0)
+        deltas["gpu_lost_delta"] = d_lost
+        deltas["gpu_back_delta"] = d_back
+        if d_lost > 0 or d_back > 0:
+            failures.append(f"GPU hang/restart occurred (lost_delta={d_lost}, back_delta={d_back})")
 
-    cb = before.get("cpulock_waits")
-    ca = after.get("cpulock_waits")
-    if cb is not None and ca is not None:
-        deltas["cpulock_waits_delta"] = ca - cb
+    fsr_a = after.get("cb0_fsr")
+    if fsr_a is not None:
+        deltas["cb0_fsr"] = fsr_a
+        if fsr_a != 0:
+            failures.append(f"GPU SMMU CB0_FSR non-zero: {fsr_a:#x}")
+
+    wb, wa = before.get("cpulock_waited"), after.get("cpulock_waited")
+    if wb is not None and wa is not None:
+        deltas["cpulock_waited_delta"] = wa - wb
+    lb, la = before.get("cpulock_late"), after.get("cpulock_late")
+    if lb is not None and la is not None:
+        deltas["cpulock_late_delta"] = la - lb
 
     return {"ok": len(failures) == 0, "failures": failures, "deltas": deltas}
 
@@ -483,26 +532,61 @@ def evaluate_system_health(before: dict[str, Any], after: dict[str, Any]) -> dic
 
 
 def extract_opdmark_summary(doc: dict[str, Any]) -> dict[str, Any]:
-    """Normalize an OPDMark JSON report into module scores and pass flags."""
+    """Normalize a real OPDMarkReport JSON (`summary` + `results`) into category scores and pass status."""
+    if doc.get("ok") is False and "summary" not in doc and "results" not in doc and "modules" not in doc:
+        return {"ok": False, "overall_score": None, "modules": {}, "error": doc.get("error") or "opdmark failed"}
     modules: dict[str, dict[str, Any]] = {}
-    for mod in doc.get("modules", []):
-        name = str(mod.get("id") or mod.get("category") or mod.get("name") or "")
-        if not name:
-            continue
-        score = mod.get("score")
-        status = str(mod.get("status") or ("PASS" if mod.get("ok") else "FAIL")).upper()
-        modules[name] = {
-            "status": status,
-            "score": float(score) if isinstance(score, (int, float)) else None,
+    summary = doc.get("summary") if isinstance(doc.get("summary"), dict) else {}
+    cat_scores = summary.get("category_scores") if isinstance(summary.get("category_scores"), dict) else {}
+    # Real OPDMarkReport schema (BenchmarkModels.swift): summary.category_scores + results[]
+    if cat_scores or isinstance(doc.get("results"), list):
+        cat_status: dict[str, str] = {}
+        for item in doc.get("results") or []:
+            if not isinstance(item, dict):
+                continue
+            cat = str(item.get("category") or item.get("id") or "")
+            if not cat:
+                continue
+            st = str(item.get("status") or "FAIL").upper()
+            prev = cat_status.get(cat)
+            if st == "FAIL" or prev is None:
+                cat_status[cat] = st
+            elif prev != "FAIL" and st != "PASS" and prev == "PASS":
+                cat_status[cat] = st
+        for cat in sorted(set(cat_scores.keys()) | set(cat_status.keys())):
+            sc = cat_scores.get(cat)
+            modules[str(cat)] = {
+                "status": cat_status.get(cat, "PASS"),
+                "score": float(sc) if isinstance(sc, (int, float)) else None,
+            }
+        overall = summary.get("overall_score")
+        fail_count = int(summary.get("fail_count") or 0)
+        cert = summary.get("certification") if isinstance(summary.get("certification"), dict) else {}
+        cert_ok = cert.get("verdict") != "FAIL" and cert.get("zero_smmu_errors") is not False
+        ok = fail_count == 0 and cert_ok and bool(modules)
+        return {
+            "ok": ok,
+            "overall_score": float(overall) if isinstance(overall, (int, float)) else None,
+            "fail_count": fail_count,
+            "modules": modules,
         }
-    return {
-        "overall_score": float(doc["overall_score"]) if isinstance(doc.get("overall_score"), (int, float)) else None,
-        "modules": modules,
-    }
+    # Pre-normalized dict passthrough
+    if isinstance(doc.get("modules"), dict):
+        return {
+            "ok": bool(doc.get("ok", True)) and bool(doc["modules"]),
+            "overall_score": doc.get("overall_score"),
+            "modules": doc["modules"],
+        }
+    return {"ok": False, "overall_score": None, "modules": {}, "error": "unrecognized OPDMark schema"}
 
 
 def extract_gpubench_summary(doc: dict[str, Any]) -> dict[str, Any]:
     """Normalize an nm-gpubench JSON report into per-scenario pass flags and median latencies."""
+    if isinstance(doc.get("scenarios"), dict):
+        return {
+            "all_pass": bool(doc.get("all_pass")),
+            "scenarios": doc["scenarios"],
+        }
     scenarios: dict[str, dict[str, Any]] = {}
     for sc in doc.get("scenarios", []):
         name = str(sc.get("name") or "")
@@ -517,17 +601,18 @@ def extract_gpubench_summary(doc: dict[str, Any]) -> dict[str, Any]:
             "gpu_p50_ms": float(gpu_p50) if isinstance(gpu_p50, (int, float)) else None,
         }
     return {
-        "all_pass": bool(doc.get("all_pass")),
+        "all_pass": bool(doc.get("all_pass")) and bool(scenarios),
         "scenarios": scenarios,
     }
 
 
 def extract_glcheck_summary(text_or_doc: Any) -> dict[str, Any]:
-    """Normalize nm-glcheck stdout or dict summary into passed/failed counts."""
+    """Normalize nm-glcheck stdout or dict summary into passed/failed counts (fail-closed on 0 passed)."""
     if isinstance(text_or_doc, dict):
         passed = int(text_or_doc.get("passed", 0))
         failed = int(text_or_doc.get("failed", 0))
-        return {"passed": passed, "failed": failed, "ok": failed == 0 and passed > 0}
+        ok = bool(text_or_doc.get("ok", True)) and failed == 0 and passed > 0
+        return {"passed": passed, "failed": failed, "ok": ok}
     passed = 0
     failed = 0
     for raw in str(text_or_doc).splitlines():
@@ -540,19 +625,104 @@ def extract_glcheck_summary(text_or_doc: Any) -> dict[str, Any]:
 
 
 def extract_low_fps_summary(doc: dict[str, Any]) -> dict[str, Any]:
-    """Normalize bench_low_fps.py summary JSON into per-scenario FPS metrics."""
+    """Normalize real bench_low_fps.py JSON (`results: [{label, scenario, app.avg_fps, fb_perf.distinct_fps}]`)."""
+    if doc.get("ok") is False and "results" not in doc and "scenarios" not in doc:
+        return {"ok": False, "scenarios": {}, "error": doc.get("error") or "bench_low_fps failed"}
     scenarios: dict[str, float] = {}
+    if isinstance(doc.get("results"), list):
+        for entry in doc["results"]:
+            if not isinstance(entry, dict):
+                continue
+            key = str(entry.get("label") or entry.get("scenario") or "")
+            if not key:
+                continue
+            app = entry.get("app") if isinstance(entry.get("app"), dict) else {}
+            fbp = entry.get("fb_perf") if isinstance(entry.get("fb_perf"), dict) else {}
+            fps = app.get("avg_fps") if isinstance(app.get("avg_fps"), (int, float)) else fbp.get("distinct_fps")
+            if isinstance(fps, (int, float)):
+                scenarios[key] = float(fps)
+        return {"ok": bool(scenarios), "scenarios": scenarios}
+    # Pre-normalized dict passthrough
     items = doc.get("scenarios")
     if isinstance(items, dict):
         for k, v in items.items():
             fps = v.get("fps") if isinstance(v, dict) else v
             if isinstance(fps, (int, float)):
                 scenarios[str(k)] = float(fps)
-    elif isinstance(items, list):
-        for item in items:
-            if isinstance(item, dict) and item.get("name") and isinstance(item.get("fps"), (int, float)):
-                scenarios[str(item["name"])] = float(item["fps"])
-    return {"scenarios": scenarios}
+        return {"ok": bool(doc.get("ok", True)) and bool(scenarios), "scenarios": scenarios}
+    return {"ok": False, "scenarios": {}, "error": "unrecognized bench_low_fps schema"}
+
+
+def extract_daily_workload_summary(doc: dict[str, Any]) -> dict[str, Any]:
+    """Normalize real daily_workload.py report.json (`phases`, `slo_result`) into steady power W & max die temp C."""
+    if doc.get("ok") is False and "phases" not in doc and "steady_power_w" not in doc:
+        return {"ok": False, "steady_power_w": None, "tsens_max_c": None, "smmu_err_max": None}
+    if isinstance(doc.get("phases"), list):
+        max_power_w: float | None = None
+        max_temp_c: float | None = None
+        smmu_max = 0
+        for ph in doc["phases"]:
+            if not isinstance(ph, dict):
+                continue
+            ts = ph.get("tsens_max_c")
+            tval = ts.get("max") if isinstance(ts, dict) else ts
+            if isinstance(tval, (int, float)):
+                max_temp_c = float(tval) if max_temp_c is None else max(max_temp_c, float(tval))
+            pw_obj = ph.get("bat_sys_mw") if isinstance(ph.get("bat_sys_mw"), dict) and ph["bat_sys_mw"].get("mean") is not None else ph.get("est_total_mw")
+            pval_mw = pw_obj.get("mean") if isinstance(pw_obj, dict) else None
+            if isinstance(pval_mw, (int, float)):
+                pw_w = float(pval_mw) / 1000.0
+                max_power_w = pw_w if max_power_w is None else max(max_power_w, pw_w)
+            sm = ph.get("smmu_err_max")
+            if isinstance(sm, int):
+                smmu_max = max(smmu_max, sm)
+        slo = doc.get("slo_result") if isinstance(doc.get("slo_result"), dict) else {}
+        slo_ok = slo.get("passed", True) is not False
+        return {
+            "ok": slo_ok and smmu_max == 0,
+            "steady_power_w": round(max_power_w, 3) if max_power_w is not None else None,
+            "tsens_max_c": round(max_temp_c, 2) if max_temp_c is not None else None,
+            "smmu_err_max": smmu_max,
+            "slo_passed": slo_ok,
+        }
+    # Pre-normalized dict passthrough
+    return {
+        "ok": bool(doc.get("ok", True)) and doc.get("smmu_err_max", 0) == 0,
+        "steady_power_w": doc.get("steady_power_w"),
+        "tsens_max_c": doc.get("tsens_max_c"),
+        "smmu_err_max": doc.get("smmu_err_max", 0),
+        "slo_passed": doc.get("slo_passed", True),
+    }
+
+
+def need_exclusive_lease(args: argparse.Namespace) -> bool:
+    """Return True whenever serial console or GUI/benchmark workload requires an exclusive-ui lease."""
+    return (
+        not getattr(args, "no_serial", False)
+        or bool(getattr(args, "with_opdmark", False))
+        or bool(getattr(args, "with_low_fps", False))
+        or bool(getattr(args, "with_daily_workload", None))
+    )
+
+
+def compute_lease_ttl(args: argparse.Namespace) -> int:
+    """Compute a safe device_lease TTL covering parity + all requested companion suites."""
+    ttl = 300
+    if getattr(args, "with_macos_apis", False):
+        ttl += 360
+    if getattr(args, "with_opdmark", False):
+        ttl += 360
+    if getattr(args, "with_gpubench", None):
+        ttl += 360
+    if getattr(args, "with_glcheck", None):
+        ttl += 360
+    if getattr(args, "with_low_fps", False):
+        ttl += 360
+    dw = getattr(args, "with_daily_workload", None)
+    if dw:
+        n_sc = len([s for s in str(dw).split(",") if s.strip()])
+        ttl += 660 * max(1, n_sc)
+    return max(600, ttl)
 
 
 def compare_reports(
@@ -562,12 +732,13 @@ def compare_reports(
     max_perf_regression: float = 0.03,
     max_steady_power_w: float = 4.6,
     max_steady_temp_c: float = 62.0,
+    allow_no_serial: bool = False,
     opdmark_a: dict[str, Any] | None = None,
     opdmark_b: dict[str, Any] | None = None,
     gpubench_a: dict[str, Any] | None = None,
     gpubench_b: dict[str, Any] | None = None,
-    glcheck_a: dict[str, Any] | None = None,
-    glcheck_b: dict[str, Any] | None = None,
+    glcheck_a: Any | None = None,
+    glcheck_b: Any | None = None,
     low_fps_a: dict[str, Any] | None = None,
     low_fps_b: dict[str, Any] | None = None,
     daily_a: dict[str, Any] | None = None,
@@ -590,6 +761,9 @@ def compare_reports(
     if not cases_b:
         blocked_reasons.append("candidate B has no parity cases")
 
+    if candidate_b.get("exit_code") not in (None, 0):
+        blockers.append(f"candidate B exited with non-zero status: {candidate_b.get('exit_code')}")
+
     case_diffs: list[dict[str, Any]] = []
     regressions: list[str] = []
     improvements: list[str] = []
@@ -606,12 +780,15 @@ def compare_reports(
         elif sb == "FAIL":
             outcome = "FAIL"
             blockers.append(f"candidate B failed {cid}: {cb.get('detail', '') if cb else ''}")
+        elif sb == "MISSING":
+            outcome = "INCOMPLETE"
+            blockers.append(f"{cid} missing in candidate B" + (" (and A)" if sa == "MISSING" else ""))
         elif sa != "PASS" and sb == "PASS":
             outcome = "IMPROVED"
             improvements.append(f"{cid}: {sa} -> {sb}")
-        elif sa == "MISSING" or sb == "MISSING":
+        elif sa == "MISSING":
             outcome = "INCOMPLETE"
-            warnings.append(f"{cid} missing in {'A' if sa == 'MISSING' else 'B'}")
+            warnings.append(f"{cid} missing in A")
         case_diffs.append({
             "id": cid,
             "baseline_a": sa,
@@ -622,14 +799,21 @@ def compare_reports(
             "b_detail": cb.get("detail") if cb else "",
         })
 
-    # Candidate B hard stability gates (when present on tablet runs)
+    # Candidate B hard stability gates (fail-closed on tablet runs unless --allow-no-serial)
     serial_b = candidate_b.get("serial_check")
+    serial_after_b = candidate_b.get("serial_after")
     if isinstance(serial_b, dict) and not serial_b.get("ok", False):
         for f in serial_b.get("failures") or ["serial_check failed"]:
             blockers.append(f"candidate B serial invariant: {f}")
-    serial_after_b = candidate_b.get("serial_after")
-    if isinstance(serial_after_b, dict) and serial_after_b.get("smmu_err") not in (None, 0):
-        blockers.append(f"candidate B smmu_err={serial_after_b.get('smmu_err')} != 0")
+    if isinstance(serial_after_b, dict):
+        if serial_after_b.get("smmu_err") not in (None, 0):
+            blockers.append(f"candidate B smmu_err={serial_after_b.get('smmu_err')} != 0")
+        if (
+            candidate_b.get("mode") == "tablet"
+            and not allow_no_serial
+            and serial_after_b.get("smmu_err") is None
+        ):
+            blockers.append("candidate B tablet run missing serial smmu_err verification (ran with --no-serial?)")
 
     health_b = candidate_b.get("health_check")
     if isinstance(health_b, dict) and not health_b.get("ok", False):
@@ -640,9 +824,11 @@ def compare_reports(
     opdmark_diff: dict[str, Any] | None = None
     om_a = opdmark_a or (baseline_a.get("companions") or {}).get("opdmark")
     om_b = opdmark_b or (candidate_b.get("companions") or {}).get("opdmark")
-    if isinstance(om_a, dict) and isinstance(om_b, dict):
-        sa_norm = extract_opdmark_summary(om_a) if "modules" in om_a and isinstance(om_a["modules"], list) else om_a
-        sb_norm = extract_opdmark_summary(om_b) if "modules" in om_b and isinstance(om_b["modules"], list) else om_b
+    if isinstance(om_b, dict):
+        sb_norm = extract_opdmark_summary(om_b)
+        sa_norm = extract_opdmark_summary(om_a) if isinstance(om_a, dict) else {"modules": {}}
+        if not sb_norm.get("ok", False):
+            blockers.append(f"OPDMark candidate B failed ({sb_norm.get('error') or 'fail_count/cert'})")
         mod_diffs: dict[str, Any] = {}
         mods_a = sa_norm.get("modules") or {}
         mods_b = sb_norm.get("modules") or {}
@@ -664,9 +850,9 @@ def compare_reports(
     gpubench_diff: dict[str, Any] | None = None
     gb_a = gpubench_a or (baseline_a.get("companions") or {}).get("gpubench")
     gb_b = gpubench_b or (candidate_b.get("companions") or {}).get("gpubench")
-    if isinstance(gb_a, dict) and isinstance(gb_b, dict):
-        ga_norm = extract_gpubench_summary(gb_a) if isinstance(gb_a.get("scenarios"), list) else gb_a
-        gb_norm = extract_gpubench_summary(gb_b) if isinstance(gb_b.get("scenarios"), list) else gb_b
+    if isinstance(gb_b, dict):
+        gb_norm = extract_gpubench_summary(gb_b)
+        ga_norm = extract_gpubench_summary(gb_a) if isinstance(gb_a, dict) else {"scenarios": {}}
         if not gb_norm.get("all_pass", False):
             blockers.append("nm-gpubench candidate B all_pass == false")
         sc_diffs: dict[str, Any] = {}
@@ -688,15 +874,17 @@ def compare_reports(
             sc_diffs[sname] = {"a_wall_p50_ms": ta, "b_wall_p50_ms": tb, "ratio": ratio, "b_pass": xb.get("pass")}
         gpubench_diff = {"scenarios": sc_diffs}
 
-    # Optional L2 nm-glcheck comparison
+    # Optional L2 nm-glcheck comparison (fail-closed on ok == False or 0 passed)
     glcheck_diff: dict[str, Any] | None = None
-    gl_a = glcheck_a or (baseline_a.get("companions") or {}).get("glcheck")
-    gl_b = glcheck_b or (candidate_b.get("companions") or {}).get("glcheck")
+    gl_a = glcheck_a if glcheck_a is not None else (baseline_a.get("companions") or {}).get("glcheck")
+    gl_b = glcheck_b if glcheck_b is not None else (candidate_b.get("companions") or {}).get("glcheck")
     if gl_b is not None:
         gb_norm_gl = extract_glcheck_summary(gl_b)
         ga_norm_gl = extract_glcheck_summary(gl_a) if gl_a is not None else None
-        if gb_norm_gl["failed"] > 0:
-            blockers.append(f"nm-glcheck candidate B failed {gb_norm_gl['failed']} cases")
+        if not gb_norm_gl["ok"]:
+            blockers.append(
+                f"nm-glcheck candidate B failed (passed={gb_norm_gl['passed']}, failed={gb_norm_gl['failed']})"
+            )
         if ga_norm_gl and gb_norm_gl["passed"] < ga_norm_gl["passed"]:
             blockers.append(
                 f"nm-glcheck passed regression: B={gb_norm_gl['passed']} < A={ga_norm_gl['passed']}"
@@ -707,9 +895,13 @@ def compare_reports(
     low_fps_diff: dict[str, Any] | None = None
     lf_a = low_fps_a or (baseline_a.get("companions") or {}).get("bench_low_fps")
     lf_b = low_fps_b or (candidate_b.get("companions") or {}).get("bench_low_fps")
-    if isinstance(lf_a, dict) and isinstance(lf_b, dict):
-        la_sc = extract_low_fps_summary(lf_a)["scenarios"]
-        lb_sc = extract_low_fps_summary(lf_b)["scenarios"]
+    if isinstance(lf_b, dict):
+        lb_norm = extract_low_fps_summary(lf_b)
+        la_norm = extract_low_fps_summary(lf_a) if isinstance(lf_a, dict) else {"scenarios": {}}
+        if not lb_norm.get("ok", False):
+            blockers.append(f"bench_low_fps candidate B failed ({lb_norm.get('error') or 'no scenarios'})")
+        la_sc = la_norm["scenarios"]
+        lb_sc = lb_norm["scenarios"]
         lf_rows: dict[str, Any] = {}
         for sname in sorted(set(la_sc) | set(lb_sc)):
             fa, fb = la_sc.get(sname), lb_sc.get(sname)
@@ -725,9 +917,15 @@ def compare_reports(
 
     # Optional L4 daily_workload power / thermal SLO check
     daily_diff: dict[str, Any] | None = None
-    dw_b = daily_b or (candidate_b.get("companions") or {}).get("daily_workload")
-    dw_a = daily_a or (baseline_a.get("companions") or {}).get("daily_workload")
-    if isinstance(dw_b, dict):
+    dw_b_raw = daily_b or (candidate_b.get("companions") or {}).get("daily_workload")
+    dw_a_raw = daily_a or (baseline_a.get("companions") or {}).get("daily_workload")
+    if isinstance(dw_b_raw, dict):
+        dw_b = extract_daily_workload_summary(dw_b_raw)
+        dw_a = extract_daily_workload_summary(dw_a_raw) if isinstance(dw_a_raw, dict) else None
+        if not dw_b.get("ok", False):
+            blockers.append(
+                f"daily_workload candidate B failed (slo_passed={dw_b.get('slo_passed')}, smmu_err_max={dw_b.get('smmu_err_max')})"
+            )
         pw = dw_b.get("steady_power_w")
         tc = dw_b.get("tsens_max_c")
         if isinstance(pw, (int, float)) and pw > max_steady_power_w:
@@ -887,8 +1085,8 @@ def _read_serial_snapshot() -> dict[str, Any]:
         sys.executable,
         str(ROOT / "scripts" / "usb_console.py"),
         "--no-lease",
-        "--step", r"exec:gpu status::\[gpu\]::6",
-        "--step", r"exec:gpu agx::agx|\[gpu\]::6",
+        "--step", r"exec:gpu status::\[gpu\].*CB0_FSR=::6",
+        "--step", r"exec:gpu cpulock::\[agx\] cpulock=::6",
         "--step", r"exec:sys snap::\[sys\] snap:.*::6",
         "--seconds", "0.5",
     ]
@@ -996,7 +1194,7 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
     if args.no_window:
         remote_args.append("--no-window")
     remote_cmd = (
-        f"{shlex.join(remote_args)}; rc=$?; "
+        f"rm -f {remote_json}; {shlex.join(remote_args)}; rc=$?; "
         f"rm -f {REMOTE_BIN} {REMOTE_MTLB22}; exit $rc"
     )
 
@@ -1028,12 +1226,12 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
         try:
             companions["verify_macos_apis"] = json.loads(api_res.stdout)
         except ValueError:
-            companions["verify_macos_apis"] = {"ok": api_res.returncode == 0, "exit_code": api_res.returncode}
+            companions["verify_macos_apis"] = {"ok": False, "exit_code": api_res.returncode}
 
     if args.with_opdmark:
         om_remote_json = "/tmp/opdmark-parity.json"
         om_cmd = (
-            f"{shlex.quote(args.opdmark_bin)} --cli --mode standard "
+            f"rm -f {om_remote_json}; {shlex.quote(args.opdmark_bin)} --cli --mode standard "
             f"--only gpu,memory,display,ai_vision,web,media --json {om_remote_json}"
         )
         om_res = subprocess.run(["ssh", *_ssh_opts(), target, om_cmd], capture_output=True, text=True, timeout=300)
@@ -1043,12 +1241,14 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
         )
         try:
             companions["opdmark"] = extract_opdmark_summary(json.loads(om_cat.stdout))
+            if om_res.returncode != 0:
+                companions["opdmark"]["ok"] = False
         except ValueError:
-            companions["opdmark"] = {"ok": om_res.returncode == 0, "exit_code": om_res.returncode}
+            companions["opdmark"] = {"ok": False, "exit_code": om_res.returncode, "modules": {}}
 
     if args.with_gpubench:
         gb_remote_json = "/tmp/nm-gpubench-parity.json"
-        gb_cmd = f"{shlex.quote(args.with_gpubench)} --iters 60 --warmup 5 --json {gb_remote_json}"
+        gb_cmd = f"rm -f {gb_remote_json}; {shlex.quote(args.with_gpubench)} --iters 60 --warmup 5 --json {gb_remote_json}"
         gb_res = subprocess.run(["ssh", *_ssh_opts(), target, gb_cmd], capture_output=True, text=True, timeout=300)
         gb_cat = subprocess.run(
             ["ssh", *_ssh_opts(), target, f"cat {gb_remote_json} 2>/dev/null; rm -f {gb_remote_json}"],
@@ -1056,34 +1256,73 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
         )
         try:
             companions["gpubench"] = extract_gpubench_summary(json.loads(gb_cat.stdout))
+            if gb_res.returncode != 0:
+                companions["gpubench"]["all_pass"] = False
         except ValueError:
-            companions["gpubench"] = {"all_pass": gb_res.returncode == 0, "exit_code": gb_res.returncode}
+            companions["gpubench"] = {"all_pass": False, "exit_code": gb_res.returncode, "scenarios": {}}
 
     if args.with_glcheck:
         gl_res = subprocess.run(
             ["ssh", *_ssh_opts(), target, shlex.quote(args.with_glcheck)],
             capture_output=True, text=True, timeout=300,
         )
-        companions["glcheck"] = extract_glcheck_summary(gl_res.stdout)
+        gl_sum = extract_glcheck_summary(gl_res.stdout)
+        if gl_res.returncode != 0:
+            gl_sum["ok"] = False
+        companions["glcheck"] = gl_sum
 
     if args.with_low_fps:
+        lf_tag = f"{args.tag}-lowfps"
+        lf_json = out_dir / f"{lf_tag}.json"
+        lf_json.unlink(missing_ok=True)
         lf_res = subprocess.run(
-            [sys.executable, str(ROOT / "scripts" / "bench_low_fps.py"), "--tag", f"{args.tag}-lowfps"],
+            [sys.executable, str(ROOT / "scripts" / "bench_low_fps.py"),
+             "--tag", lf_tag, "--out-dir", str(out_dir)],
             capture_output=True, text=True, timeout=300,
         )
-        companions["bench_low_fps"] = {"exit_code": lf_res.returncode, "ok": lf_res.returncode == 0}
+        if lf_res.returncode == 0 and lf_json.is_file():
+            companions["bench_low_fps"] = extract_low_fps_summary(json.loads(lf_json.read_text(encoding="utf-8")))
+        else:
+            companions["bench_low_fps"] = {"ok": False, "exit_code": lf_res.returncode, "scenarios": {}}
 
     if args.with_daily_workload:
-        dw_runs: dict[str, Any] = {}
+        dw_scenarios: dict[str, Any] = {}
+        max_pw: float | None = None
+        max_tc: float | None = None
+        max_smmu = 0
+        all_dw_ok = True
         for sc in [s.strip() for s in args.with_daily_workload.split(",") if s.strip()]:
             dw_tag = f"{args.tag}-{sc}"
-            dw_res = subprocess.run(
-                [sys.executable, str(ROOT / "scripts" / "daily_workload.py"),
-                 "run", sc, "--tag", dw_tag, "--no-lease"],
-                capture_output=True, text=True, timeout=600,
-            )
-            dw_runs[sc] = {"exit_code": dw_res.returncode, "tag": dw_tag}
-        companions["daily_workload_runs"] = dw_runs
+            dw_dir = out_dir / f"daily-{dw_tag}"
+            dw_cmd = [
+                sys.executable, str(ROOT / "scripts" / "daily_workload.py"),
+                "run", sc, "--tag", dw_tag, "--out-dir", str(dw_dir), "--no-lease",
+            ]
+            if args.host:
+                dw_cmd.extend(["--host", args.host])
+            dw_res = subprocess.run(dw_cmd, capture_output=True, text=True, timeout=600)
+            rep_file = dw_dir / "report.json"
+            if dw_res.returncode == 0 and rep_file.is_file():
+                s_sum = extract_daily_workload_summary(json.loads(rep_file.read_text(encoding="utf-8")))
+                dw_scenarios[sc] = s_sum
+                if not s_sum.get("ok"):
+                    all_dw_ok = False
+                if isinstance(s_sum.get("steady_power_w"), (int, float)):
+                    max_pw = s_sum["steady_power_w"] if max_pw is None else max(max_pw, s_sum["steady_power_w"])
+                if isinstance(s_sum.get("tsens_max_c"), (int, float)):
+                    max_tc = s_sum["tsens_max_c"] if max_tc is None else max(max_tc, s_sum["tsens_max_c"])
+                max_smmu = max(max_smmu, int(s_sum.get("smmu_err_max") or 0))
+            else:
+                all_dw_ok = False
+                dw_scenarios[sc] = {"ok": False, "exit_code": dw_res.returncode}
+        companions["daily_workload"] = {
+            "ok": all_dw_ok and max_smmu == 0,
+            "steady_power_w": max_pw,
+            "tsens_max_c": max_tc,
+            "smmu_err_max": max_smmu,
+            "slo_passed": all_dw_ok,
+            "scenarios": dw_scenarios,
+        }
 
     after_serial = _read_serial_snapshot() if not args.no_serial else {}
     after_health = _read_remote_health(target)
@@ -1159,6 +1398,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--no-serial", action="store_true")
     p_run.add_argument("--no-window", action="store_true")
     p_run.add_argument("--no-lease", action="store_true")
+    p_run.add_argument("--skip-build", action="store_true", help="Reuse prebuilt binary/MTLB22 under --out-dir (never compile under lease)")
     p_run.add_argument("--lease-wait", type=float, default=180.0)
     p_run.add_argument("--with-macos-apis", action="store_true")
     p_run.add_argument("--with-opdmark", action="store_true")
@@ -1185,6 +1425,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--max-perf-regression", type=float, default=0.03)
     p_cmp.add_argument("--max-steady-power-w", type=float, default=4.6)
     p_cmp.add_argument("--max-steady-temp-c", type=float, default=62.0)
+    p_cmp.add_argument("--allow-no-serial", action="store_true", help="Allow tablet Candidate B without serial smmu_err verification")
     p_cmp.add_argument("--json-out", type=Path)
     p_cmp.add_argument("--md-out", type=Path)
     p_cmp.add_argument("--json", action="store_true")
@@ -1225,18 +1466,29 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "compare":
         load_opt = lambda p: json.loads(p.read_text(encoding="utf-8")) if p else None  # noqa: E731
+
+        def load_gl(p: Path | None) -> Any:
+            if not p:
+                return None
+            raw = p.read_text(encoding="utf-8")
+            try:
+                return json.loads(raw)
+            except ValueError:
+                return raw
+
         diff = compare_reports(
             json.loads(args.baseline_a.read_text(encoding="utf-8")),
             json.loads(args.candidate_b.read_text(encoding="utf-8")),
             max_perf_regression=args.max_perf_regression,
             max_steady_power_w=args.max_steady_power_w,
             max_steady_temp_c=args.max_steady_temp_c,
+            allow_no_serial=args.allow_no_serial,
             opdmark_a=load_opt(args.opdmark_a),
             opdmark_b=load_opt(args.opdmark_b),
             gpubench_a=load_opt(args.gpubench_a),
             gpubench_b=load_opt(args.gpubench_b),
-            glcheck_a=load_opt(args.glcheck_a),
-            glcheck_b=load_opt(args.glcheck_b),
+            glcheck_a=load_gl(args.glcheck_a),
+            glcheck_b=load_gl(args.glcheck_b),
             low_fps_a=load_opt(args.low_fps_a),
             low_fps_b=load_opt(args.low_fps_b),
             daily_a=load_opt(args.daily_a),
@@ -1252,13 +1504,21 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(diff, ensure_ascii=False, indent=2) if args.json else md)
         return 0 if diff["verdict"] == "GO" else 1
 
-    # cmd == "run": compile on host BEFORE acquiring device lease
-    bin_p = compile_parity_suite(args.out_dir / "verify_metal_parity", arch=args.arch)
-    mtlb_p = build_mtlb22_fixture(args.out_dir / "parity_v22.metallib")
+    # cmd == "run": compile on host BEFORE acquiring device lease (never compile while holding lease)
+    bin_p = args.out_dir / "verify_metal_parity"
+    mtlb_p_cand = args.out_dir / "parity_v22.metallib"
+    if args.skip_build:
+        if not bin_p.is_file():
+            raise SystemExit(f"ERROR: --skip-build requires prebuilt binary at {bin_p}")
+        mtlb_p = mtlb_p_cand if mtlb_p_cand.is_file() else None
+    else:
+        bin_p = compile_parity_suite(bin_p, arch=args.arch)
+        mtlb_p = build_mtlb22_fixture(mtlb_p_cand)
     if args.no_lease:
         return _run_on_device(args, bin_p, mtlb_p)
 
-    lease_mode = "shared-ro" if args.no_serial else "exclusive-ui"
+    lease_mode = "exclusive-ui" if need_exclusive_lease(args) else "shared-ro"
+    lease_ttl = compute_lease_ttl(args)
     cmd = [
         sys.executable,
         str(ROOT / "scripts" / "device_lease.py"),
@@ -1266,12 +1526,13 @@ def main(argv: list[str] | None = None) -> int:
         "--mode", lease_mode,
         "--owner", f"verify-metal-parity:{args.tag}",
         "--wait", str(args.lease_wait),
-        "--ttl", "600",
+        "--ttl", str(lease_ttl),
         "--",
         sys.executable,
         str(Path(__file__).resolve()),
         "run",
         "--no-lease",
+        "--skip-build",
         "--tag", args.tag,
         "--out-dir", str(args.out_dir),
         "--arch", args.arch,

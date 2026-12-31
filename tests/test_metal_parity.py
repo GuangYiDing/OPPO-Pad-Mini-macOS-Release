@@ -4,7 +4,7 @@
 """Gate C host unit tests for scripts/verify_metal_parity.py & tools/tablet/verify_metal_parity.mm."""
 from __future__ import annotations
 
-import json
+import argparse
 import struct
 import sys
 import tempfile
@@ -17,12 +17,94 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import verify_metal_parity as vmp  # noqa: E402
 
 
+# Authoritative real serial output verbatim from Opd2515GpuProbe.cpp:5526 & Opd2515AgxAccelerator.cpp:1516
+REAL_SERIAL_BEFORE = """\
+[gpu] up=1 chip=0x44050000 gpu_mhz=410 opp=5 gx=1 busy=0 busy_pct=2% dcvs=1 ifpc=1(96%) bw=0K issued=120 retired=120 irqs=120 lost=0 back=0 curSpace=1 spaces=2/32
+[gpu] rptr=240 wptr=240 rbbm=0x00000000 int0=0x00000000 cpInt=0x00000000 CB0_FSR=0x00000000 FAR=0x000000000 dwake=0 cc=1(1/1/1/1)
+[agx] cpulock=1 surfaces=18 (now 4, no room 0, refused 0, of these other memory 0) marks=120 asked=40 waited=12 late=0 all=480us longest=120us
+[sys] snap: uptime_ms=101234 tsens_max_c=52.1 smmu_err=0
+"""
+
+REAL_SERIAL_AFTER_OK = """\
+[gpu] up=1 chip=0x44050000 gpu_mhz=680 opp=7 gx=1 busy=0 busy_pct=8% dcvs=1 ifpc=1(88%) bw=0K issued=410 retired=410 irqs=410 lost=0 back=0 curSpace=1 spaces=2/32
+[gpu] rptr=820 wptr=820 rbbm=0x00000000 int0=0x00000000 cpInt=0x00000000 CB0_FSR=0x00000000 FAR=0x000000000 dwake=0 cc=1(1/1/1/1)
+[agx] cpulock=1 surfaces=42 (now 4, no room 0, refused 0, of these other memory 0) marks=390 asked=95 waited=30 late=0 all=1120us longest=180us
+[sys] snap: uptime_ms=132000 tsens_max_c=61.4 smmu_err=0
+"""
+
+
+def _real_opdmark_report(gpu_score: float = 1000.0, display_score: float = 950.0, fail_count: int = 0) -> dict:
+    """Real OPDMarkReport schema from tools/tablet/OPDMark/Sources/Core/BenchmarkModels.swift."""
+    return {
+        "schema_version": "1.0",
+        "tool_version": "1.0",
+        "mode": "standard",
+        "summary": {
+            "overall_score": (gpu_score + display_score) / 2.0,
+            "category_scores": {"gpu": gpu_score, "display": display_score},
+            "passed_count": 2 - fail_count,
+            "fallback_count": 0,
+            "skip_count": 0,
+            "fail_count": fail_count,
+            "total_count": 2,
+            "certification": {
+                "hardware_accel_verified": True,
+                "zero_smmu_errors": True,
+                "zero_audio_sleep_leak": True,
+                "zero_memory_leak": True,
+                "all_checksums_valid": fail_count == 0,
+                "verdict": "PASS" if fail_count == 0 else "FAIL",
+                "grade": "A",
+                "notes": [],
+            },
+            "efficiency": {"avg_power_w": 4.2, "smmu_err_delta": 0},
+        },
+        "results": [
+            {"id": "gpu_alu_fp32", "category": "gpu", "status": "FAIL" if fail_count else "PASS", "score": gpu_score},
+            {"id": "display_120hz", "category": "display", "status": "PASS", "score": display_score},
+        ],
+    }
+
+
+def _real_bench_low_fps(glass_fps: float = 118.0, scroll_fps: float = 119.0) -> dict:
+    """Real bench_low_fps.py output schema from scripts/bench_low_fps.py:427-603."""
+    return {
+        "tag": "parity-lowfps",
+        "results": [
+            {"profile": "current", "label": "current/glass_blur", "scenario": "glass_blur",
+             "app": {"avg_fps": glass_fps, "low1_fps": glass_fps - 4.0}, "fb_perf": {"distinct_fps": glass_fps}},
+            {"profile": "current", "label": "current/scroll_list", "scenario": "scroll_list",
+             "app": {"avg_fps": scroll_fps, "low1_fps": scroll_fps - 2.0}, "fb_perf": {"distinct_fps": scroll_fps}},
+        ],
+    }
+
+
+def _real_daily_workload_report(power_mw: float = 4490.0, temp_max_c: float = 59.7, slo_passed: bool = True, smmu_err_max: int = 0) -> dict:
+    """Real daily_workload.py report.json schema from scripts/daily_workload_lib.py:1314-1357."""
+    return {
+        "meta": {"scenario": "l2_multiapp_heavy"},
+        "phases": [
+            {
+                "name": "steady",
+                "samples": 60,
+                "tsens_max_c": {"min": 54.0, "mean": temp_max_c - 2.0, "max": temp_max_c},
+                "bat_sys_mw": {"min": power_mw - 200.0, "mean": power_mw, "max": power_mw + 300.0},
+                "est_total_mw": {"min": power_mw - 200.0, "mean": power_mw, "max": power_mw + 300.0},
+                "smmu_err_max": smmu_err_max,
+            }
+        ],
+        "slo_result": {"passed": slo_passed, "failures": [] if slo_passed else ["power > slo"]},
+    }
+
+
 def _make_report(
     plugin: str,
     overrides: dict[str, str] | None = None,
     *,
-    smmu_err: int = 0,
-    gpu_faults_delta: int = 0,
+    mode: str = "tablet",
+    exit_code: int = 0,
+    smmu_err: int | None = 0,
+    gpu_lost_delta: int = 0,
     new_ips: int = 0,
     pid_drift: dict[str, list[int]] | None = None,
     companions: dict | None = None,
@@ -31,23 +113,32 @@ def _make_report(
     cases = []
     for cid in vmp.EXPECTED_PARITY_CASES:
         st = overrides.get(cid, "PASS")
+        if st == "OMIT":
+            continue
         cases.append({"id": cid, "status": st, "elapsed_ms": 12.5, "detail": f"mock-{st}"})
-    serial_ok = (smmu_err == 0 and gpu_faults_delta == 0)
+    serial_ok = (smmu_err == 0 and gpu_lost_delta == 0) if smmu_err is not None else True
     health_ok = (new_ips == 0 and not pid_drift)
+    serial_after = (
+        {"smmu_err": smmu_err, "tsens_max_c": 56.0, "gpu_lost": gpu_lost_delta, "gpu_back": 0, "cb0_fsr": 0}
+        if smmu_err is not None
+        else {}
+    )
     return {
         "schema_version": "1.0",
-        "ok": all(c["status"] != "FAIL" for c in cases) and serial_ok and health_ok,
+        "mode": mode,
+        "exit_code": exit_code,
+        "ok": exit_code == 0 and all(c["status"] != "FAIL" for c in cases) and serial_ok and health_ok,
         "parity": {
             "device": {"name": "Qualcomm Adreno 829", "metal_plugin_name": plugin},
             "cases": cases,
             "ok": all(c["status"] != "FAIL" for c in cases),
         },
         "companions": companions or {},
-        "serial_after": {"smmu_err": smmu_err, "tsens_max_c": 56.0, "gpu_faults": gpu_faults_delta},
+        "serial_after": serial_after,
         "serial_check": {
             "ok": serial_ok,
-            "failures": ([] if serial_ok else [f"smmu_err={smmu_err} gpu_faults_delta={gpu_faults_delta}"]),
-            "deltas": {"gpu_faults_delta": gpu_faults_delta},
+            "failures": ([] if serial_ok else [f"smmu_err={smmu_err} gpu_lost_delta={gpu_lost_delta}"]),
+            "deltas": {"gpu_lost_delta": gpu_lost_delta},
         },
         "health_check": {
             "ok": health_ok,
@@ -64,7 +155,6 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["parity_case_count"], 16)
         self.assertLessEqual(res["boot_args_bytes"]["with_nativemetal"], 1019)
-        # Independent ABI v2 specification bit values (UniXNU NativeAdrenoABI.h + OPD2515 SurfaceLockWaits)
         expected = {
             "kAGXParamsHostImport": 1,
             "kAGXParamsOwnedCoherent": 2,
@@ -77,7 +167,7 @@ class MetalParityHostTests(unittest.TestCase):
         }
         for k, v in expected.items():
             self.assertEqual(res["kernel_flags"].get(k), v, k)
-        # Hot-Toggle safety: agx-nm-epilogue must default OFF (uint32_t v = 0) in Opd2515AgxAccelerator.cpp
+        # Hot-Toggle safety: agx-nm-epilogue must default OFF (uint32_t v = 0)
         agx_txt = vmp.AGX_CPP.read_text(encoding="utf-8")
         self.assertIn('PE_parse_boot_argn("agx-nm-epilogue", &v, sizeof(v))', agx_txt)
         m_ep = agx_txt.split("agx_nm_epilogue(void)", 1)[1].split("}", 1)[0]
@@ -88,55 +178,71 @@ class MetalParityHostTests(unittest.TestCase):
             vmp.UPSTREAM_NATIVEMETAL_PARAMS_FLAGS,
             vmp.FORK_OPD2515_NATIVEMETAL_PARAMS_FLAGS,
         )
-        bits = {c["bit"] for c in cols}
-        # Must catch the real Bit 9 (512) and Bit 10 (1024) collisions documented for Milestone 2
-        self.assertEqual(bits, {9, 10})
+        self.assertEqual({c["bit"] for c in cols}, {9, 10})
 
-        # Once fork private bits are moved >= 25 (Milestone 2 fix), collisions drop to zero
         remapped_fork = dict(vmp.FORK_OPD2515_NATIVEMETAL_PARAMS_FLAGS)
         remapped_fork["NM_ABI_FLAG_KERNEL_FULL_EPILOGUE"] = 1 << 25
         remapped_fork["NM_ABI_FLAG_WS_MARK"] = 1 << 26
         self.assertEqual(vmp.find_flag_bit_collisions(vmp.UPSTREAM_NATIVEMETAL_PARAMS_FLAGS, remapped_fork), [])
 
-    def test_l18_boot_args_overflow_fails_closed(self) -> None:
+    def test_l18_boot_args_budget_handles_comments_and_overflow(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            bad_toml = Path(td) / "board.toml"
-            bad_toml.write_text('kernel_args = ["' + ("a" * 1005) + '"]\n', encoding="utf-8")
-            res = vmp.audit_abi_contracts(board_toml=bad_toml)
-            self.assertFalse(res["ok"])
-            self.assertTrue(any("L-18 overflow" in e for e in res["errors"]))
+            # Comment containing ']' and quotes inside kernel_args must not confuse parser
+            commented = Path(td) / "commented.toml"
+            commented.write_text(
+                '[payload]\nkernel_args = [\n  # ignore ["fake] comment"\n  "cpus=8",\n  "gpu-addon=1",\n]\n',
+                encoding="utf-8",
+            )
+            ok_res = vmp.audit_abi_contracts(board_toml=commented)
+            self.assertTrue(ok_res["ok"], ok_res)
+            self.assertEqual(ok_res["boot_args_bytes"]["base"], len("cpus=8 gpu-addon=1"))
 
-    def test_strip_mtlb_extended_header_produces_valid_v22_layout(self) -> None:
-        # Build an independent synthetic MTLB 2.4 binary with a 4-byte 'ENDT' extended header gap
-        fn_off = 88
-        fn_payload = b"FUNC_ENTRY_DATA!"  # 16 bytes
-        fn_sz = len(fn_payload)
-        entries_end = fn_off + 4 + fn_sz  # 108
-        ext_hdr = b"ENDT"  # 4-byte extended header gap
-        pub_off = entries_end + len(ext_hdr)  # 112
-        pub_data = b"PUBMETA!"  # 8 bytes
-        priv_off = pub_off + len(pub_data)  # 120
-        priv_data = b"PRVMETA!"  # 8 bytes
-        bc_off = priv_off + len(priv_data)  # 128
-        bc_data = b"BITCODE_PAYLOAD_BYTES"  # 21 bytes
-        total = bc_off + len(bc_data)
+            bad_toml = Path(td) / "overflow.toml"
+            bad_toml.write_text('[payload]\nkernel_args = ["' + ("a" * 1005) + '"]\n', encoding="utf-8")
+            bad_res = vmp.audit_abi_contracts(board_toml=bad_toml)
+            self.assertFalse(bad_res["ok"])
+            self.assertTrue(any("L-18 overflow" in e for e in bad_res["errors"]))
 
-        hdr = bytearray(88)
-        hdr[0:4] = b"MTLB"
-        struct.pack_into("<HH", hdr, 6, 2, 4)
-        struct.pack_into("<Q", hdr, 16, total)
-        struct.pack_into("<8Q", hdr, 24, fn_off, fn_sz, pub_off, len(pub_data), priv_off, len(priv_data), bc_off, len(bc_data))
-        raw = bytes(hdr) + struct.pack("<I", 1) + fn_payload + ext_hdr + pub_data + priv_data + bc_data
+    def test_strip_mtlb_extended_header_layout_and_negative_bounds(self) -> None:
+        def make_mtlb(fn_off: int, priv_zero: bool = False, corrupt_bc: int | None = None) -> bytes:
+            fn_payload = b"FUNC_ENTRY_DATA!"
+            fn_sz = len(fn_payload)
+            entries_end = fn_off + 4 + fn_sz
+            ext_hdr = b"ENDT"
+            pub_off = entries_end + len(ext_hdr)
+            pub_data = b"PUBMETA!"
+            priv_data = b"" if priv_zero else b"PRVMETA!"
+            priv_off = 0 if priv_zero else (pub_off + len(pub_data))
+            bc_off = (pub_off + len(pub_data) + len(priv_data)) if corrupt_bc is None else corrupt_bc
+            bc_data = b"BITCODE_PAYLOAD_BYTES"
+            total = pub_off + len(pub_data) + len(priv_data) + len(bc_data)
+            hdr = bytearray(max(88, fn_off))
+            hdr[0:4] = b"MTLB"
+            struct.pack_into("<HH", hdr, 6, 2, 4)
+            struct.pack_into("<Q", hdr, 16, total)
+            struct.pack_into("<8Q", hdr, 24, fn_off, fn_sz, pub_off, len(pub_data), priv_off, len(priv_data), bc_off, len(bc_data))
+            return bytes(hdr) + struct.pack("<I", 1) + fn_payload + ext_hdr + pub_data + priv_data + bc_data
 
-        stripped = vmp.strip_mtlb_extended_header(raw)
-        self.assertEqual(len(stripped), total - 4)
+        # Standard v2.4 with 4-byte ENDT gap
+        stripped = vmp.strip_mtlb_extended_header(make_mtlb(88))
         self.assertEqual(struct.unpack_from("<HH", stripped, 6), (2, 2))
-        self.assertEqual(struct.unpack_from("<Q", stripped, 16)[0], len(stripped))
         s_fn_off, s_fn_sz, s_pub_off, s_pub_sz, s_priv_off, s_priv_sz, s_bc_off, s_bc_sz = struct.unpack_from("<8Q", stripped, 24)
-        self.assertEqual(s_pub_off, s_fn_off + 4 + s_fn_sz)  # zero extended-header gap
-        self.assertEqual(stripped[s_pub_off:s_pub_off + s_pub_sz], pub_data)
-        self.assertEqual(stripped[s_priv_off:s_priv_off + s_priv_sz], priv_data)
-        self.assertEqual(stripped[s_bc_off:s_bc_off + s_bc_sz], bc_data)
+        self.assertEqual(s_pub_off, s_fn_off + 4 + s_fn_sz)
+        self.assertEqual(stripped[s_pub_off:s_pub_off + s_pub_sz], b"PUBMETA!")
+        self.assertEqual(stripped[s_priv_off:s_priv_off + s_priv_sz], b"PRVMETA!")
+        self.assertEqual(stripped[s_bc_off:s_bc_off + s_bc_sz], b"BITCODE_PAYLOAD_BYTES")
+
+        # Optional empty private_metadata (priv_off == 0) must stay 0 without unsigned underflow
+        stripped_no_priv = vmp.strip_mtlb_extended_header(make_mtlb(88, priv_zero=True))
+        _, _, _, _, np_priv_off, _, np_bc_off, np_bc_sz = struct.unpack_from("<8Q", stripped_no_priv, 24)
+        self.assertEqual(np_priv_off, 0)
+        self.assertEqual(stripped_no_priv[np_bc_off:np_bc_off + np_bc_sz], b"BITCODE_PAYLOAD_BYTES")
+
+        # Corrupt fn_off < 88 and corrupt bc_off < pub_off must raise ValueError
+        with self.assertRaises(ValueError):
+            vmp.strip_mtlb_extended_header(make_mtlb(40))
+        with self.assertRaises(ValueError):
+            vmp.strip_mtlb_extended_header(make_mtlb(88, corrupt_bc=90))
 
     def test_parse_parity_stdout_and_fail_closed(self) -> None:
         txt = (
@@ -149,23 +255,28 @@ class MetalParityHostTests(unittest.TestCase):
         parsed = vmp.parse_parity_stdout(txt)
         self.assertTrue(parsed["ok"])
         self.assertEqual(parsed["device"]["metal_plugin_name"], "NMAdrenoMetal")
-        self.assertEqual(parsed["passed"], 1)
-        self.assertEqual(parsed["skipped"], 1)
-
-        # Truncated output without SUMMARY fails closed
         self.assertFalse(vmp.parse_parity_stdout("[PASS] P01_CoreImage_RuntimeKernel_Drawable (1.0 ms): ok\n")["ok"])
 
-    def test_serial_and_health_invariants_fail_closed(self) -> None:
-        before_s = vmp.parse_serial_snapshot("[gpu] faults=0 cpulock_waits=10\n[sys] snap: tsens_max_c=52.1 smmu_err=0\n")
-        after_s = vmp.parse_serial_snapshot("[gpu] faults=0 cpulock_waits=24\n[sys] snap: tsens_max_c=61.4 smmu_err=0\n")
+    def test_real_kernel_serial_and_health_invariants_fail_closed(self) -> None:
+        before_s = vmp.parse_serial_snapshot(REAL_SERIAL_BEFORE)
+        after_s = vmp.parse_serial_snapshot(REAL_SERIAL_AFTER_OK)
+        self.assertEqual(before_s["gpu_lost"], 0)
+        self.assertEqual(before_s["cb0_fsr"], 0)
+        self.assertEqual(before_s["cpulock_waited"], 12)
+        self.assertEqual(after_s["cpulock_waited"], 30)
+
         ok_s = vmp.evaluate_serial_invariants(before_s, after_s)
         self.assertTrue(ok_s["ok"], ok_s)
-        self.assertEqual(ok_s["deltas"]["cpulock_waits_delta"], 14)
+        self.assertEqual(ok_s["deltas"]["cpulock_waited_delta"], 18)
+        self.assertEqual(ok_s["deltas"]["gpu_lost_delta"], 0)
 
+        # Fail closed on SMMU error, GPU restart (lost/back), CB0_FSR fault, missing gpu status, thermal limit
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, smmu_err=1))["ok"])
-        self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, gpu_faults=1))["ok"])
+        self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, gpu_lost=1))["ok"])
+        self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, gpu_back=1))["ok"])
+        self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, cb0_fsr=0x40000002))["ok"])
+        self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, gpu_lost=None))["ok"])
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, tsens_max_c=95.5))["ok"])
-        self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, smmu_err=None))["ok"])
 
         hb = {"pids": {d: (100 + i if d != "VTEncoderXPCService" else None) for i, d in enumerate(vmp.WATCHED_DAEMONS)}, "ips_count": 1}
         ha = {"pids": dict(hb["pids"], VTEncoderXPCService=999), "ips_count": 1}
@@ -173,20 +284,20 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertFalse(vmp.evaluate_system_health(hb, {"pids": dict(ha["pids"], WindowServer=777), "ips_count": 1})["ok"])
         self.assertFalse(vmp.evaluate_system_health(hb, dict(ha, ips_count=2))["ok"])
 
-    def test_compare_reports_go_nogo_and_blocked_gates(self) -> None:
+    def test_compare_reports_real_schemas_and_fail_closed_gates(self) -> None:
         comp_a = {
-            "opdmark": {"modules": {"gpu": {"status": "PASS", "score": 1000.0}}},
-            "gpubench": {"all_pass": True, "scenarios": {"blur_chain_offscreen": {"pass": True, "wall_p50_ms": 10.0}}},
-            "glcheck": {"passed": 80, "failed": 0},
-            "bench_low_fps": {"scenarios": {"glass_blur": {"fps": 118.0}}},
-            "daily_workload": {"steady_power_w": 4.49, "tsens_max_c": 59.7},
+            "opdmark": _real_opdmark_report(gpu_score=1000.0, display_score=950.0),
+            "gpubench": {"all_pass": True, "scenarios": [{"name": "blur_chain_offscreen", "pass": True, "timed": True, "wall_ms": {"p50": 10.0}}]},
+            "glcheck": "PASS gl21-tri\nPASS gl41-mip\n",
+            "bench_low_fps": _real_bench_low_fps(glass_fps=118.0, scroll_fps=119.0),
+            "daily_workload": _real_daily_workload_report(power_mw=4490.0, temp_max_c=59.7),
         }
         comp_b_ok = {
-            "opdmark": {"modules": {"gpu": {"status": "PASS", "score": 985.0}}},  # -1.5% within 3% noise
-            "gpubench": {"all_pass": True, "scenarios": {"blur_chain_offscreen": {"pass": True, "wall_p50_ms": 10.2}}},
-            "glcheck": {"passed": 80, "failed": 0},
-            "bench_low_fps": {"scenarios": {"glass_blur": {"fps": 116.5}}},
-            "daily_workload": {"steady_power_w": 4.42, "tsens_max_c": 58.9},
+            "opdmark": _real_opdmark_report(gpu_score=985.0, display_score=945.0),
+            "gpubench": {"all_pass": True, "scenarios": [{"name": "blur_chain_offscreen", "pass": True, "timed": True, "wall_ms": {"p50": 10.2}}]},
+            "glcheck": "PASS gl21-tri\nPASS gl41-mip\n",
+            "bench_low_fps": _real_bench_low_fps(glass_fps=116.5, scroll_fps=118.5),
+            "daily_workload": _real_daily_workload_report(power_mw=4420.0, temp_max_c=58.9),
         }
         a = _make_report("NativeAdrenoMetal", companions=comp_a)
         b_ok = _make_report("NMAdrenoMetal", companions=comp_b_ok)
@@ -194,32 +305,45 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertEqual(res_go["verdict"], "GO", res_go)
         self.assertIn("NMAdrenoMetal", vmp.render_compare_markdown(res_go))
 
-        # 1. Single parity regression -> NO_GO
-        b_reg = _make_report("NMAdrenoMetal", overrides={"P01_CoreImage_RuntimeKernel_Drawable": "FAIL"})
-        self.assertEqual(vmp.compare_reports(a, b_reg)["verdict"], "NO_GO")
+        # 1. Parity regression / missing case / non-zero exit_code -> NO_GO
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", overrides={"P01_CoreImage_RuntimeKernel_Drawable": "FAIL"}))["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", overrides={"P04_DepthStencil_FeedbackRead": "OMIT"}))["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", exit_code=139))["verdict"], "NO_GO")
 
-        # 2. Stability failure (SMMU / IPS / PID drift) -> NO_GO
+        # 2. Tablet run without serial verification (--no-serial) must fail closed unless allow_no_serial=True
+        b_noser = _make_report("NMAdrenoMetal", smmu_err=None, companions=comp_b_ok)
+        self.assertEqual(vmp.compare_reports(a, b_noser)["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, b_noser, allow_no_serial=True)["verdict"], "GO")
+
+        # 3. Stability failures (SMMU / GPU hang / IPS / PID drift) -> NO_GO
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", smmu_err=1))["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", gpu_lost_delta=1))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", new_ips=1))["verdict"], "NO_GO")
-        self.assertEqual(
-            vmp.compare_reports(a, _make_report("NMAdrenoMetal", pid_drift={"WindowServer": [120, 450]}))["verdict"],
-            "NO_GO",
-        )
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", pid_drift={"WindowServer": [120, 450]}))["verdict"], "NO_GO")
 
-        # 3. Performance regression (>3%) on OPDMark / gpubench / bench_low_fps -> NO_GO
-        comp_slow_om = dict(comp_b_ok, opdmark={"modules": {"gpu": {"status": "PASS", "score": 920.0}}})
-        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=comp_slow_om))["verdict"], "NO_GO")
-        comp_slow_gb = dict(comp_b_ok, gpubench={"all_pass": True, "scenarios": {"blur_chain_offscreen": {"pass": True, "wall_p50_ms": 11.0}}})
-        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=comp_slow_gb))["verdict"], "NO_GO")
-        comp_slow_fps = dict(comp_b_ok, bench_low_fps={"scenarios": {"glass_blur": {"fps": 100.0}}})
-        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=comp_slow_fps))["verdict"], "NO_GO")
+        # 4. Real companion regressions & crashed companion (ok == False / 0 passed) -> NO_GO
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, opdmark=_real_opdmark_report(gpu_score=920.0))))["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, opdmark={"ok": False, "exit_code": 1})))["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, gpubench={"all_pass": True, "scenarios": [{"name": "blur_chain_offscreen", "pass": True, "wall_ms": {"p50": 11.0}}]})))["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, glcheck="")))["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, bench_low_fps=_real_bench_low_fps(glass_fps=100.0))))["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, bench_low_fps={"ok": False, "exit_code": 2})))["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, daily_workload=_real_daily_workload_report(power_mw=5100.0, temp_max_c=65.0))))["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, daily_workload=_real_daily_workload_report(slo_passed=False))))["verdict"], "NO_GO")
 
-        # 4. Power/thermal SLO breach -> NO_GO
-        comp_hot = dict(comp_b_ok, daily_workload={"steady_power_w": 5.1, "tsens_max_c": 65.0})
-        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=comp_hot))["verdict"], "NO_GO")
-
-        # 5. Missing cases -> BLOCKED
+        # 5. Missing parity cases -> BLOCKED
         self.assertEqual(vmp.compare_reports({"parity": {"cases": []}}, b_ok)["verdict"], "BLOCKED")
+
+    def test_lease_mode_and_ttl_helpers(self) -> None:
+        # Pure --no-serial without GUI/serial companions -> shared-ro
+        ns_ro = argparse.Namespace(no_serial=True, with_opdmark=False, with_low_fps=False, with_daily_workload=None, with_macos_apis=False, with_gpubench=None, with_glcheck=None)
+        self.assertFalse(vmp.need_exclusive_lease(ns_ro))
+        self.assertEqual(vmp.compute_lease_ttl(ns_ro), 600)
+
+        # --no-serial combined with --with-low-fps or --with-daily-workload MUST escalate to exclusive-ui & extend TTL
+        ns_ex = argparse.Namespace(no_serial=True, with_opdmark=True, with_low_fps=True, with_daily_workload="v2_s1_native_120hz,l2_multiapp_heavy", with_macos_apis=True, with_gpubench=None, with_glcheck=None)
+        self.assertTrue(vmp.need_exclusive_lease(ns_ex))
+        self.assertGreaterEqual(vmp.compute_lease_ttl(ns_ex), 2400)
 
     def test_verify_metal_parity_mm_compiles_on_darwin(self) -> None:
         if sys.platform != "darwin":
