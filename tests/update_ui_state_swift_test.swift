@@ -72,6 +72,17 @@ private func testPrimaryActionsAndBlockers() {
            "clean check must yield installUpdate action")
     expect(snapOk.diffSummary.contains("已跳过 3 项"), "diff summary must report skipped count")
 
+    // An identical local package is still a manual install, even with no update.
+    let local = OPDCheckResult(
+        source: "local_opdpkg", releaseTag: stEsp.buildInfo.release,
+        signatureVerified: true, updateAvailable: false, canInstall: true,
+        manifest: OPDOtaManifest(release: stEsp.buildInfo.release, gitSha: stEsp.buildInfo.git),
+        blockers: [], diffPlan: plan
+    )
+    let snapLocal = OPDUpdateUIStateMachine.deriveSnapshot(status: stEsp, checkResult: local, phase: .available)
+    expect(snapLocal.primaryAction == .installUpdate(release: stEsp.buildInfo.release, downloadBytes: plan.downloadBytes, isLocal: true),
+           "matching local package must keep the manual install action")
+
     // 2. Blocked by ramdisk + missing firmware + efi + root vroot
     let blockers = [
         OPDGateBlocker(code: .ramdiskBoot, title: "RAMDisk", detail: "d", remediation: "r"),
