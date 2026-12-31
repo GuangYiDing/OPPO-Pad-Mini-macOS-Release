@@ -2006,6 +2006,16 @@ def gate_c_host_unit_test(
             ["scripts/verify_macos_apis.py", "tools/tablet/verify_macos_apis.mm"],
         ),
         (
+            "test_metal_parity",
+            "tests/test_metal_parity.py",
+            [
+                "scripts/verify_metal_parity.py",
+                "tools/tablet/verify_metal_parity.mm",
+                "board/opd2515/package/Opd2515AgxAccelerator.cpp",
+                "board/opd2515/board.toml",
+            ],
+        ),
+        (
             "test_audit_oppo_dts_specs",
             "tests/test_audit_oppo_dts_specs.py",
             [
