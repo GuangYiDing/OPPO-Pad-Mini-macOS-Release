@@ -19,8 +19,12 @@ max_failures = 2
 boot_guard_platform = "qcom-sm8845"
 
 [ui]
-# Portrait 1680x2520 defaults to scale=7 (~341 px/card, showing only 2 truncated entries).
-# scale = 4 reduces each card to ~188 px so all menu entries fit on one screen cleanly.
+# Minimalist dark bilingual (ZH/EN) graphical picker adapted for portrait 1680x2520 & landscape.
+# rotate = "auto" syncs the pre-shutdown macOS display orientation via PMK8550 sdam@71b4 (or set 0/90/180/270).
+# Set theme = "oc-like" or "default" to fall back to legacy ASCII rendering (scale = 4).
+theme = "picker"
+lang = "zh"
+rotate = "auto"
 scale = 4
 
 [kits]
@@ -47,8 +51,14 @@ initrd = "Payloads/scratch-data.img"
 args = "@KERNEL_ARGS@"
 
 [[entry]]
+id = "android"
+title = "ColorOS (Android)"
+type = "action"
+action = "android"
+
+[[entry]]
 id = "reset"
-title = "Restart to Android (ABL_normal)"
+title = "Restart"
 type = "action"
 action = "reset"
 
@@ -59,7 +69,7 @@ type = "action"
 action = "shutdown"
 
 [[entry]]
-id = "tools"
-title = "UEFI Tools"
+id = "fastboot"
+title = "Fastboot"
 type = "action"
-action = "tools"
+action = "fastboot"

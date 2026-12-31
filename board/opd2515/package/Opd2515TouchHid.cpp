@@ -69,7 +69,8 @@ extern volatile uint32_t opd2515_touch_cancel_mask;
 extern volatile uint32_t opd2515_touch_rotation;
 volatile uint32_t opd2515_touch_pointer_first = 1u;   // kern.opd2515.touch_pointer_first
 extern volatile uint64_t opd2515_touch_capture_abs;
-void opd2515_touch_set_sink(void (*sink)(void *), void *ctx);
+extern void opd2515_touch_set_sink(void (*sink)(void *), void *ctx);
+extern void opd2515_boot_guard_save_rotation(uint32_t rot);
 void opd2515_touch_hid_tick(void);
 void opd2515_touch_hid_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515TouchHid.cpp");
 }
@@ -767,6 +768,7 @@ public:
                     __atomic_store_n(&opd2515_touch_rotation, dec.cfg.displayRotation & 3u, __ATOMIC_RELEASE);
                     opd2515_buttons_set_display_rotation(dec.cfg.displayRotation, dec.cfg.dynamicVolumeKeys ? 1 : 0);
                     opd2515_rproc_notify_display_rotation(dec.cfg.displayRotation);
+                    opd2515_boot_guard_save_rotation(dec.cfg.displayRotation & 3u);
                 }
             }
             if ((dec.applyMask & opd2515_touch::kCtrlApplyMode) != 0u) {

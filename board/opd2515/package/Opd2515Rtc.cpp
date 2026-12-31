@@ -394,7 +394,7 @@ extern "C" int opd2515_rtc_sync(uint64_t unixSec) {
 // ============================================================================
 extern "C" int opd2515_sdam71_read_u32(uint8_t off, uint32_t *outVal,
                                        uint8_t *outSizeByte, uint8_t *outWrOk) {
-    if (!outVal || (off != 0xb8u && off != kSdamRtcOffCell)) return -1;
+    if (!outVal || (off != 0xb4u && off != 0xb8u && off != kSdamRtcOffCell)) return -1;
     rtcLock();
     const bool ok = ensureProbedLocked();
     if (outWrOk) *outWrOk = (ok && gRtc.sdamWrOk) ? 1u : 0u;
@@ -413,7 +413,8 @@ extern "C" int opd2515_sdam71_read_u32(uint8_t off, uint32_t *outVal,
     return 0;
 }
 
-extern "C" int opd2515_sdam71_write_u32_bg(uint32_t newVal, uint32_t *outReadback) {
+static int sdam71WriteU32(uint8_t off, uint32_t newVal, uint32_t *outReadback) {
+    if (off != 0xb4u && off != 0xb8u) return -1;
     rtcLock();
     if (!ensureProbedLocked() || !gRtc.sdamWrOk || !gRtc.sdamObsVa || !gRtc.sdamChnVa) {
         rtcUnlock();
@@ -425,7 +426,7 @@ extern "C" int opd2515_sdam71_write_u32_bg(uint32_t newVal, uint32_t *outReadbac
         return -2;
     }
     mmioWr32(gRtc.sdamChnVa, 0x10u, newVal); // WDATA0
-    const uint32_t cmd = (0xb8u << 4) | 3u;  // EXT_WRITEL (0), offset 0xb8, bc=3 (4B)
+    const uint32_t cmd = (static_cast<uint32_t>(off) << 4) | 3u; // EXT_WRITEL (0), bc=3 (4B)
     mmioWr32(gRtc.sdamChnVa, 0x00u, cmd);
     int wrc = -4;
     for (uint32_t i = 0u; i < 20000u; ++i) {
@@ -436,11 +437,19 @@ extern "C" int opd2515_sdam71_write_u32_bg(uint32_t newVal, uint32_t *outReadbac
         }
     }
     uint32_t rb = 0u;
-    int rrc = (wrc == 0) ? obsRead(gRtc.sdamObsVa, 0xb8u, 4u, &rb) : -1;
+    int rrc = (wrc == 0) ? obsRead(gRtc.sdamObsVa, off, 4u, &rb) : -1;
     rtcUnlock();
     if (outReadback) *outReadback = rb;
     if (wrc != 0 || rrc != 0 || rb != newVal) return -5;
     return 0;
+}
+
+extern "C" int opd2515_sdam71_write_u32_bg(uint32_t newVal, uint32_t *outReadback) {
+    return sdam71WriteU32(0xb8u, newVal, outReadback);
+}
+
+extern "C" int opd2515_sdam71_write_u32_orient(uint32_t newVal, uint32_t *outReadback) {
+    return sdam71WriteU32(0xb4u, newVal, outReadback);
 }
 
 // ============================================================================

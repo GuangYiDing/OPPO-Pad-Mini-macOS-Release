@@ -274,3 +274,4 @@ source (`docs/BUILD_FROM_SOURCE.md`) or builds optional companion tools:
   - **OpenCV Zoo YuNet** (`face_detection_yunet_2023mar`, `MIT`) — `yunet.mnn`
   - **OpenCV Zoo SFace** (`face_recognition_sface_2021dec`, `Apache-2.0`) — `sface.mnn`
   - **Silent-Face-Anti-Spoofing MiniFASNetV2** (`Apache-2.0`) — `minifasnet.mnn`
+- **Noto Sans CJK SC** (`https://github.com/notofonts/noto-cjk`, `OFL-1.1` / SIL Open Font License 1.1, Copyright 2014-2024 Adobe & Google Inc.; full license text in [`LICENSES/OFL-1.1.txt`](LICENSES/OFL-1.1.txt) and [`releases/efi/LICENSE`](releases/efi/LICENSE)) — minimal 44 px bitmap glyph subset embedded in `releases/efi/UniXNU.efi` for the bilingual ZH/EN UEFI boot menu (`PickerAssets.h`).

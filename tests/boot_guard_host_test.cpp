@@ -318,6 +318,44 @@ static void testLookRounds() {
     assert(bgLookGoesOn(&round, wrapped));
 }
 
+static void testOrientSdamPersistence() {
+    // Exact wire-protocol vectors shared with UniXNU UEFI PickerLogic.h (sdam@71b4..71b7).
+    const uint32_t expected[4] = {
+        0x18001052u, // 0 deg
+        0x19001152u, // 90 deg
+        0x1a001252u, // 180 deg
+        0x1b001352u, // 270 deg
+    };
+    assert(orientClassify(0u) == kBgCellEmpty);
+    assert(orientClassify(0xdeadbeefu) == kBgCellForeign);
+
+    uint32_t newRaw = 0u;
+    for (uint8_t rot = 0u; rot < 4u; ++rot) {
+        const uint32_t raw = orientPack(rot);
+        assert(raw == expected[rot]);
+        assert(orientClassify(raw) == kBgCellValid);
+        uint8_t outRot = 0xffu;
+        assert(orientUnpack(raw, &outRot) && outRot == rot);
+
+        // Single-bit corruption anywhere must fail closed as foreign.
+        for (unsigned bit = 0u; bit < 32u; ++bit) {
+            assert(orientClassify(raw ^ (1u << bit)) == kBgCellForeign);
+            assert(!orientUnpack(raw ^ (1u << bit), &outRot));
+            assert(!orientComputeWrite(raw ^ (1u << bit), rot, &newRaw));
+        }
+    }
+
+    // Empty cell -> writes packed orientation.
+    assert(orientComputeWrite(0u, 1u, &newRaw) && newRaw == expected[1]);
+    // Same orientation already stored -> no-op (zero redundant SPMI writes).
+    assert(!orientComputeWrite(expected[1], 1u, &newRaw));
+    // Rotation changed -> updates cell cleanly.
+    assert(orientComputeWrite(expected[1], 3u, &newRaw) && newRaw == expected[3]);
+    // Foreign cell -> NEVER overwritten.
+    assert(!orientComputeWrite(0x12345678u, 0u, &newRaw));
+    assert(!orientComputeWrite(0u, 0u, nullptr));
+}
+
 } // namespace
 
 int main() {
@@ -327,6 +365,7 @@ int main() {
     testWatchdogStateMachine();
     testLookRounds();
     testHilAutoResetWatchdog();
-    std::printf("PASS: boot_guard_host_test (6/6 suites: cell-guard, crash-loop fallback, crash after the desktop, WS watchdog, rounds of the look, HIL autoreset + ASan/UBSan)\n");
+    testOrientSdamPersistence();
+    std::printf("PASS: boot_guard_host_test (7/7 suites: cell-guard, crash-loop fallback, crash after the desktop, WS watchdog, rounds of the look, HIL autoreset, orient SDAM 0xB4 + ASan/UBSan)\n");
     return 0;
 }

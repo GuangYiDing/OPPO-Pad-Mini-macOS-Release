@@ -26,9 +26,13 @@
 
 namespace opd2515_bootguard {
 
+constexpr uint8_t  kSdamOrientOffCell  = 0xb4u;
 constexpr uint8_t  kSdamBgOffCell      = 0xb8u;
 constexpr uint8_t  kSdamBgMemSizeReg   = 0x44u;
 constexpr uint8_t  kSdamBgExpectedSize = 0x04u; // 4 * 32 = 128 bytes
+constexpr uint8_t  kOrientMagic        = 0x52u; // 'R'
+constexpr uint8_t  kOrientVersion      = 1u;
+constexpr uint8_t  kOrientChecksumSalt = 0x5au;
 constexpr uint8_t  kBgMagic            = 0x47u; // 'G'
 constexpr uint8_t  kBgVersion          = 1u;
 constexpr uint8_t  kBgChecksumSalt     = 0xa5u;
@@ -111,6 +115,60 @@ static inline bool bgUnpack(uint32_t raw, BgRecord *out) {
     out->pending = (b1 & 0x02u) != 0u;
     out->fallbackTripped = (b1 & 0x01u) != 0u;
     out->failCount = b2;
+    return true;
+}
+
+// Persisted display orientation cell at PMK8550 sdam@7100@0xb4..0xb7
+// (wire-compatible with UniXNU UEFI PickerLogic.h & BootGuard.c):
+//   byte 0 (0xb4): magic = 0x52 ('R')
+//   byte 1 (0xb5): [7:4] version (1) | [3:2] reserved (0) | [1:0] rot (0..3 CW)
+//   byte 2 (0xb6): flags = 0x00
+//   byte 3 (0xb7): checksum = (byte0 ^ byte1 ^ byte2 ^ 0x5A)
+static inline uint8_t orientComputeChecksum(uint8_t b0, uint8_t b1, uint8_t b2) {
+    return static_cast<uint8_t>((b0 ^ b1 ^ b2 ^ kOrientChecksumSalt) & 0xffu);
+}
+
+static inline uint32_t orientPack(uint8_t rot) {
+    const uint8_t b0 = kOrientMagic;
+    const uint8_t b1 = static_cast<uint8_t>(((kOrientVersion & 0x0fu) << 4) | (rot & 0x03u));
+    const uint8_t b2 = 0u;
+    const uint8_t b3 = orientComputeChecksum(b0, b1, b2);
+    return static_cast<uint32_t>(b0) |
+           (static_cast<uint32_t>(b1) << 8) |
+           (static_cast<uint32_t>(b2) << 16) |
+           (static_cast<uint32_t>(b3) << 24);
+}
+
+static inline BgCellState orientClassify(uint32_t raw) {
+    if (raw == 0u) return kBgCellEmpty;
+    const uint8_t b0 = static_cast<uint8_t>(raw & 0xffu);
+    const uint8_t b1 = static_cast<uint8_t>((raw >> 8) & 0xffu);
+    const uint8_t b2 = static_cast<uint8_t>((raw >> 16) & 0xffu);
+    const uint8_t b3 = static_cast<uint8_t>((raw >> 24) & 0xffu);
+    if (b0 != kOrientMagic) return kBgCellForeign;
+    if (((b1 >> 4) & 0x0fu) != kOrientVersion) return kBgCellForeign;
+    if ((b1 & 0x0cu) != 0u) return kBgCellForeign;
+    if (b2 != 0u) return kBgCellForeign;
+    if (b3 != orientComputeChecksum(b0, b1, b2)) return kBgCellForeign;
+    return kBgCellValid;
+}
+
+static inline bool orientUnpack(uint32_t raw, uint8_t *outRot) {
+    if (!outRot) return false;
+    if (orientClassify(raw) != kBgCellValid) return false;
+    *outRot = static_cast<uint8_t>((raw >> 8) & 0x03u);
+    return true;
+}
+
+// Compute next SDAM cell value for persisting display orientation `wantRot`.
+// Returns false if the cell is foreign (never overwrite) or already holds `wantRot`.
+static inline bool orientComputeWrite(uint32_t curRaw, uint8_t wantRot, uint32_t *outNewRaw) {
+    if (!outNewRaw) return false;
+    const BgCellState st = orientClassify(curRaw);
+    if (st == kBgCellForeign) return false;
+    const uint32_t packed = orientPack(static_cast<uint8_t>(wantRot & 0x03u));
+    if (st == kBgCellValid && curRaw == packed) return false;
+    *outNewRaw = packed;
     return true;
 }
 
