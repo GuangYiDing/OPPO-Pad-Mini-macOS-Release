@@ -1183,6 +1183,7 @@ static void alsBlRampWorker(void *, wait_result_t) {
         int32_t lastPubPct = __atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE);
         uint32_t stepCount = 0u;
         uint64_t failedRequest = 0u;
+        unsigned retries = 0u;
 
         for (;;) {
             if (opd2515_buttons_is_screen_off() ||
@@ -1203,6 +1204,7 @@ static void alsBlRampWorker(void *, wait_result_t) {
                 0x51u | (hi << 8) | (lo << 16),
             };
 
+            bool attempted = false;
             bool sent = false;
             int32_t nextPct = lastPubPct;
             // Strict lock order: gDsiLock -> MdssUse (matches opd2515_dpu_power_save).
@@ -1212,6 +1214,7 @@ static void alsBlRampWorker(void *, wait_result_t) {
                 if (use.ok && !gPanelAsleep &&
                     !opd2515_buttons_is_screen_off() &&
                     myGen == __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE)) {
+                    attempted = true;
                     sent = dsi0SendDma(dsi, pkt, pktWords, 2u, 8u, "DCS_BL(0x51)", true);
                     if (sent && myGen == __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE)) {
                         __atomic_store_n(&gBlAppliedDbv, next, __ATOMIC_RELEASE);
@@ -1225,9 +1228,19 @@ static void alsBlRampWorker(void *, wait_result_t) {
             }
             if (gDsiLock) IOLockUnlock(gDsiLock);
             if (!sent) {
+                // An on-change sensor may never reissue this target. Retry a
+                // transient DMA failure at most twice, outside the DSI lock.
+                // Each pass rechecks ownership, screen state and power.
+                if (attempted && retries < 2u) {
+                    IOSleep(16u << retries);
+                    ++retries;
+                    continue;
+                }
                 failedRequest = opd2515_aux::alsRampRequest(myGen, tgt);
                 break;
             }
+
+            retries = 0u;
 
             // Throttle IORegistry publishes during ramp (~6 Hz max) and always publish final value.
             ++stepCount;
