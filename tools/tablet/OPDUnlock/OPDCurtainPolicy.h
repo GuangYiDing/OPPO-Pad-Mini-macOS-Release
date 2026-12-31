@@ -221,7 +221,7 @@ inline bool parseCurtainStateFile(const std::string &text,
 
 // Single authoritative lockscreen auto-screen-off decision unified across:
 //   - Plan B Hot Curtain Lock (default 12s when userLockIdleSec == 0; overridden to 5/10/15/30s otherwise)
-//   - Non-curtain lockscreens (LoginWindow / Native Aqua): inactive when userLockIdleSec == 0
+//   - Non-curtain lockscreens (LoginWindow / Native Aqua): use the finite system timeout when userLockIdleSec == 0
 //     (follows macOS Lock Screen Display Sleep Timer); active at 5/10/15/30s otherwise.
 // Unlocked desktop (sessionLocked == false && curtainLocked == false) ALWAYS returns inactive/false.
 struct LockAutoOffDecision {
@@ -229,6 +229,17 @@ struct LockAutoOffDecision {
     bool     shouldOff   = false;
     uint64_t secondsLeft = UINT64_MAX;
 };
+
+// A confirmed lock owns the panel timeout. Desktop power assertions remain
+// effective everywhere else, including unlocked grace-period wakes.
+struct DisplayEligibility {
+    bool desktop, locked;
+};
+
+inline DisplayEligibility displayEligibility(const LockAutoOffDecision &lock,
+                                              bool valid, bool assertionsClear) {
+    return {valid && !lock.active && assertionsClear, valid && lock.active && lock.shouldOff};
+}
 
 inline LockAutoOffDecision evaluateLockScreenAutoOff(bool sessionLocked,
                                                      bool curtainLocked,
@@ -239,7 +250,8 @@ inline LockAutoOffDecision evaluateLockScreenAutoOff(bool sessionLocked,
                                                      bool hwClear,
                                                      uint64_t wakeAgeSec,
                                                      uint64_t hidIdleSec,
-                                                     uint64_t inputAgeSec) {
+                                                     uint64_t inputAgeSec,
+                                                     uint64_t systemTimeout = UINT64_MAX) {
     LockAutoOffDecision d;
     if (curtainLocked) {
         d.active      = (curtainSecondsLeft != UINT64_MAX);
@@ -250,10 +262,11 @@ inline LockAutoOffDecision evaluateLockScreenAutoOff(bool sessionLocked,
         d.secondsLeft = curtainSecondsLeft;
         return d;
     }
-    if (!sessionLocked || userLockIdleSec == 0u || !isValidLockIdleAutoOffSec(userLockIdleSec)) {
+    if (!sessionLocked || !isValidLockIdleAutoOffSec(userLockIdleSec)) {
         return d;
     }
-    const uint64_t targetSec = static_cast<uint64_t>(userLockIdleSec);
+    const uint64_t targetSec = userLockIdleSec ? userLockIdleSec : systemTimeout;
+    if (!targetSec || targetSec == UINT64_MAX) return d;
     uint64_t minIdle = wakeAgeSec;
     if (hidIdleSec < minIdle) minIdle = hidIdleSec;
     if (inputAgeSec < minIdle) minIdle = inputAgeSec;

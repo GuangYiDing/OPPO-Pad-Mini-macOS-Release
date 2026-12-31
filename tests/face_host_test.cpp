@@ -609,6 +609,40 @@ static void testLockScreenAutoOffUnifiedPolicy() {
               "non-curtain lockscreen with 0 (System) stays inactive");
     }
 
+    // Playback keeps an unlocked desktop lit, but cannot extend a confirmed lock.
+    {
+        const auto desktop = evaluateLockScreenAutoOff(false, false, false, UINT64_MAX,
+                                                       5, false, true, 350, 350, 350, 300);
+        CHECK(!desktop.active && !desktop.shouldOff, "desktop never uses lock timeout");
+        CHECK(!displayEligibility(desktop, true, false).desktop && displayEligibility(desktop, true, true).desktop,
+              "desktop display assertions still veto normal idle");
+        const auto native = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                                      0, false, true, 300, 300, 300, 300);
+        CHECK(displayEligibility(native, true, false).locked,
+              "native System follows the finite macOS timeout during playback");
+        const auto curtain = evaluateLockScreenAutoOff(true, true, true, 0,
+                                                       5, false, true, 5, 5, 5, 300);
+        CHECK(displayEligibility(curtain, true, false).locked,
+              "curtain lock uses its own deadline during playback");
+        CHECK(!displayEligibility(curtain, false, false).locked, "invalid samples never turn off the panel");
+        for (uint64_t changed : {0ULL, 600ULL, ~0ULL}) {
+            const auto fresh = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                                          0, false, true, 300, 300, 300, changed);
+            CHECK(!lockSubmissionValid(0, 0, false, false, fresh.shouldOff),
+                  "rechecking changed system timeout cancels stale submission");
+        }
+        const auto waiting = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                                       30, false, true, 10, 10, 10, 10);
+        CHECK(!waiting.shouldOff && !displayEligibility(waiting, true, true).desktop,
+              "desktop timeout never preempts a longer lock preset");
+        CHECK(!evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                          0, false, true, 300, 300, 300, 0).active,
+              "native System respects never");
+        CHECK(!evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                          5, false, false, 300, 300, 300, 300).shouldOff,
+              "playback cannot bypass DP, camera or invalid input");
+    }
+
     // 3. Non-curtain lockscreen with userLockIdleSec == 5/30s obeys wakeAge/hidIdle/inputAge & hwClear.
     {
         const auto dWait = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
@@ -624,7 +658,7 @@ static void testLockScreenAutoOffUnifiedPolicy() {
         const auto dBlockedHw = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
                                                           5u, false, /*hwClear=*/false, 30ULL, 30ULL, 30ULL);
         CHECK(dBlockedHw.active && !dBlockedHw.shouldOff,
-              "hwClear=false (DP/camera/assertions/inputBusy) vetoes non-curtain auto-off");
+              "hwClear=false (DP/camera/inputBusy) vetoes non-curtain auto-off");
 
         const auto dScreenOff = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
                                                           5u, /*screenOff=*/true, true, 30ULL, 30ULL, 30ULL);
