@@ -20,6 +20,7 @@ CORE_SH = ROOT / "tools" / "android" / "opd-switch" / "opd_switch_core.sh"
 BUILD_KSU_SH = ROOT / "tools" / "android" / "build_ksu_module.sh"
 BUILD_APK_SH = ROOT / "tools" / "android" / "build_companion_apk.sh"
 APP_CORE_JAVA = ROOT / "tools" / "android" / "opd-switch-app" / "src" / "org" / "opd2515" / "osswitch" / "OpdSwitchCore.java"
+MAIN_ACTIVITY_JAVA = ROOT / "tools" / "android" / "opd-switch-app" / "src" / "org" / "opd2515" / "osswitch" / "MainActivity.java"
 APP_HOST_TEST_JAVA = ROOT / "tests" / "OpdSwitchCoreHostTest.java"
 REBOOT_MACOS_SH = ROOT / "scripts" / "reboot_to_macos.sh"
 
@@ -209,6 +210,22 @@ class AndroidOsSwitchTests(unittest.TestCase):
         # qcom-reboot-reason unbound and sdam@7148 bits[7:1] cleared while preserving bit 0!
         self.assertIn("reboot_reason", self.m.unbind_file.read_text(encoding="utf-8"))
         self.assertEqual(self.m.sdam_file.read_bytes()[72], 0x01)
+
+    def test_primary_macos_cta_explains_default_segment_is_optional(self) -> None:
+        source = MAIN_ACTIVITY_JAVA.read_text(encoding="utf-8")
+        self.assertIn(
+            "无需先选择下方默认系统，一键直接切换",
+            source,
+            "The primary CTA must tell users that the default-system segment is optional",
+        )
+        self.assertIn(
+            'btnSwitchMacos.setOnClickListener(v -> showSwitchMacosDialog());',
+            source,
+        )
+        self.assertIn(
+            'segMacos.setOnClickListener(v -> runSetDefault("macos"));',
+            source,
+        )
 
     def test_custom_cased_bootentries_preserved_verbatim(self) -> None:
         self.m.write_efi("EFI/unixnu.efi")
