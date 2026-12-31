@@ -1589,6 +1589,1419 @@ int main(void) {
             r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
             self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
 
+    def test_dlil_compat_rx_stats_same_source_host_behavior(self) -> None:
+        """Compile and run all patched code paths of patch 0091 verbatim on the host.
+
+        Covers Issue #459: push-TX IONetworkInterface drivers (en0, awdl0, en1, ap1)
+        receive IFCAP_SKYWALK from the compat netif nexus without attaching a
+        flowswitch. Splitting fsw_host_sendup() onto dlil_input_skywalk_handler()
+        attributes RX stats and LPW strictly by actual receive path with zero
+        races across concurrent Skywalk attach/detach transitions.
+        """
+        import re
+        import shutil
+        import tempfile
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available for same-source dlil_input test")
+
+        patch_name = "0091-opd2515-dlil-compat-rx-stats.patch"
+        series = _parse_series(SERIES_FILE)
+        self.assertIn(patch_name, series)
+        patch_text = (XNU_DIR / patch_name).read_text(encoding="utf-8")
+
+        # Verify all 3 patched files and the fsw_host_sendup -> dlil_input_skywalk_handler wiring.
+        self.assertIn("+++ b/bsd/net/dlil.h", patch_text)
+        self.assertIn("+++ b/bsd/net/dlil_input.c", patch_text)
+        self.assertIn("+++ b/bsd/skywalk/nexus/flowswitch/fsw_dp.c", patch_text)
+        self.assertIn("+extern errno_t dlil_input_skywalk_handler(", patch_text)
+        self.assertIn("-\tdlil_input_handler(ifp, mbufq_first(host_mq), mbufq_last(host_mq), &s, FALSE, NULL);", patch_text)
+        self.assertIn("+\tdlil_input_skywalk_handler(ifp, mbufq_first(host_mq), mbufq_last(host_mq), &s, FALSE, NULL);", patch_text)
+
+        # Slice the bsd/net/dlil_input.c diff section and reconstruct each hunk's post-patch text.
+        in_section = patch_text.split("diff --git a/bsd/net/dlil_input.c b/bsd/net/dlil_input.c\n", 1)[1]
+        in_section = in_section.split("diff --git ", 1)[0]
+        raw_hunks = re.split(r"(?m)^@@ [^\n]+ @@[^\n]*\n", in_section)[1:]
+        self.assertEqual(len(raw_hunks), 11, f"Expected 11 dlil_input.c hunks in {patch_name}, found {len(raw_hunks)}")
+
+        hunks: list[str] = []
+        for raw in raw_hunks:
+            post_lines: list[str] = []
+            for ln in raw.splitlines():
+                if ln.startswith("-"):
+                    continue
+                if ln.startswith("+") or ln.startswith(" "):
+                    post_lines.append(ln[1:])
+            hunks.append("\n".join(post_lines))
+
+        # Hunks 1+2: dlil_input_stats_pending + dlil_input_handler_common + dlil_input_handler + dlil_input_skywalk_handler
+        m_h1 = re.search(
+            r"(#if SKYWALK\nstatic inline boolean_t\ndlil_input_stats_pending\(.*?dlil_threading_info_ref_t inp = ifp->if_inp;)",
+            hunks[1],
+            re.DOTALL,
+        )
+        m_h2 = re.search(
+            r"(#if \(DEVELOPMENT \|\| DEBUG\).*?dlil_input_skywalk_handler\(.*?#endif /\* SKYWALK \*/)",
+            hunks[2],
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_h1, "Failed to extract dlil_input_stats_pending/handler header from hunk 1")
+        self.assertIsNotNone(m_h2, "Failed to extract handler bodies from hunk 2")
+        handlers_src = (
+            m_h1.group(1)
+            + "\n\tif (__improbable(inp == NULL)) { inp = dlil_main_input_thread; }\n"
+            + m_h2.group(1)
+        )
+
+        # Hunks 3+4+5+6: dlil_input_async wrapper, trim capture, stats+LPW+trim_dropped add block & main-thread sync block
+        m_async_wrap = re.search(
+            r"(return dlil_input_async_common\([^\n]+\);)",
+            hunks[3],
+        )
+        m_async_trim = re.search(
+            r"(\t\t\ttrim_dropped = dlil_trim_overcomitted_queue_locked\(input_queue, &freeq, &s_adj\);)",
+            hunks[4],
+        )
+        m_async_add = re.search(
+            r"(/\* NOTE: use the adjusted parameter, vs the original one \*/\n\tif \(count_stats\) \{.*?\n\t\} else if \(__improbable\(trim_dropped != 0\)\) \{.*?\n\t\})",
+            hunks[5],
+            re.DOTALL,
+        )
+        m_async_main = re.search(
+            r"(\tif \(inp == dlil_main_input_thread\) \{.*?\n\t\})",
+            hunks[6],
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_async_wrap, "Failed to extract dlil_input_async wrapper from hunk 3")
+        self.assertIsNotNone(m_async_trim, "Failed to extract dlil_input_async_common trim_dropped capture from hunk 4")
+        self.assertIsNotNone(m_async_add, "Failed to extract dlil_input_async_common add block from hunk 5")
+        self.assertIsNotNone(m_async_main, "Failed to extract dlil_input_async_common main-thread sync from hunk 6")
+        async_wrap_src = m_async_wrap.group(1)
+        async_body_src = (
+            "\tif (g_trim_drop > 0) {\n" + m_async_trim.group(1) + "\n\t}\n"
+            + m_async_add.group(1) + "\n" + m_async_main.group(1)
+        )
+
+        # Hunks 7+8+9: dlil_input_sync wrapper, trim capture + stats/LPW/trim_dropped + sync block
+        m_sync_wrap = re.search(
+            r"(return dlil_input_sync_common\([^\n]+\);)",
+            hunks[7],
+        )
+        m_sync_trim = re.search(
+            r"(\t\ttrim_dropped = dlil_trim_overcomitted_queue_locked\(&inp->dlth_pkts, &freeq, &s_adj\);)",
+            hunks[8],
+        )
+        m_sync = re.search(
+            r"(/\* NOTE: use the adjusted parameter, vs the original one \*/\n\tif \(count_stats\) \{.*?"
+            r"notify = dlil_input_stats_sync\(ifp, inp\);)",
+            hunks[9],
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_sync_wrap, "Failed to extract dlil_input_sync wrapper from hunk 7")
+        self.assertIsNotNone(m_sync_trim, "Failed to extract dlil_input_sync_common trim_dropped capture from hunk 8")
+        self.assertIsNotNone(m_sync, "Failed to extract dlil_input_sync_common block from hunk 9")
+        sync_wrap_src = m_sync_wrap.group(1)
+        sync_body_src = (
+            "\tif (g_trim_drop > 0) {\n" + m_sync_trim.group(1) + "\n\t}\n"
+            + m_sync.group(1)
+        )
+
+        # Hunk 10: dlil_input_thread_cont sync block
+        m_thr = re.search(
+            r"(#if SKYWALK\n.*?notify = dlil_input_stats_sync\(ifp, inp\);)",
+            hunks[10],
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_thr, "Failed to extract dlil_input_thread_cont block from hunk 10")
+        thr_sync_src = m_thr.group(1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int boolean_t;
+typedef int errno_t;
+typedef uint32_t u_int32_t;
+#define TRUE 1
+#define FALSE 0
+#define DEVELOPMENT 1
+#define NET_THREAD_SYNC_RX 1
+#define __improbable(x) (x)
+/* Match XNU bsd/net/if.h and bsd/net/if_var_private.h bit values */
+#define IFCAP_SKYWALK        0x00000400u
+#define IFEF_SKYWALK_NATIVE  0x04000000u
+#define os_atomic_add(p, v, order) (*(p) += (v))
+
+struct ifnet;
+struct mbuf { int dummy; };
+struct thread { int dummy; };
+struct dlil_threading_info;
+
+struct ifnet_stat_increment_param {
+    uint64_t packets_in, bytes_in, errors_in;
+    uint64_t packets_out, bytes_out, errors_out;
+    uint64_t collisions, dropped;
+};
+struct ifnet_stats {
+    uint64_t ifi_ipackets;
+    uint64_t ifi_ibytes;
+    uint64_t ifi_ierrors;
+    uint64_t ifi_opackets;
+    uint64_t ifi_obytes;
+    uint64_t ifi_oerrors;
+    uint64_t ifi_collisions;
+    uint64_t ifi_iqdrops;
+    uint64_t ifi_lpw_ipackets;
+};
+typedef errno_t (*dlil_input_func)(struct ifnet *, struct mbuf *, struct mbuf *,
+    const struct ifnet_stat_increment_param *, boolean_t, struct thread *);
+typedef errno_t (*dlil_strategy_func)(struct dlil_threading_info *, struct ifnet *,
+    struct mbuf *, struct mbuf *, const struct ifnet_stat_increment_param *,
+    boolean_t, struct thread *);
+
+struct dlil_threading_info {
+    dlil_strategy_func dlth_strategy;
+    struct ifnet_stat_increment_param dlth_stats;
+    int dlth_pkts;
+};
+typedef struct dlil_threading_info *dlil_threading_info_ref_t;
+
+struct ifnet {
+    uint32_t if_capabilities;
+    uint32_t if_eflags;
+    dlil_threading_info_ref_t if_inp;
+    volatile dlil_input_func if_input_dlil;
+    struct ifnet_stats if_data;
+};
+
+static struct { uint64_t ifpu_lpw_rx_packets; } if_ports_used_stats;
+static struct dlil_threading_info main_inp_obj;
+static struct dlil_threading_info *dlil_main_input_thread = &main_inp_obj;
+#if SKYWALK
+static int g_lpw_mode = 0;
+#endif
+static int g_sync_rx_thread = 0;
+static uint32_t g_sync_calls = 0;
+static uint32_t g_trim_drop = 0;
+static uint32_t g_trim_drop_bytes = 0;
+#ifndef bzero
+#define bzero(p, n) memset((p), 0, (n))
+#endif
+
+static uint32_t dlil_trim_overcomitted_queue_locked(int *input_queue, int *freeq,
+    struct ifnet_stat_increment_param *stat_delta) {
+    (void)freeq;
+    uint32_t d = g_trim_drop;
+    if ((int)d > *input_queue) d = (uint32_t)*input_queue;
+    *input_queue -= (int)d;
+    uint32_t db = g_trim_drop_bytes;
+    stat_delta->dropped += d;
+    if (d < stat_delta->packets_in) stat_delta->packets_in -= d;
+    else stat_delta->packets_in = 0;
+    if (db < stat_delta->bytes_in) stat_delta->bytes_in -= db;
+    else stat_delta->bytes_in = 0;
+    return d;
+}
+
+#if SKYWALK
+static int is_net_lpw_mode(void) { return g_lpw_mode; }
+#endif
+static int net_thread_is_marked(int flag) { (void)flag; return g_sync_rx_thread; }
+static uint32_t qlen(int *q) { (void)q; return 0; }
+static void _getq_all(int *q, void *h, void *a, void *b, void *c) {
+    (void)q; (void)h; (void)a; (void)b; (void)c;
+}
+
+static void dlil_input_stats_add(const struct ifnet_stat_increment_param *s,
+    struct dlil_threading_info *inp, struct ifnet *ifp, boolean_t poll) {
+    (void)ifp; (void)poll;
+    inp->dlth_stats.packets_in += s->packets_in;
+    inp->dlth_stats.bytes_in += s->bytes_in;
+    inp->dlth_stats.errors_in += s->errors_in;
+    inp->dlth_stats.packets_out += s->packets_out;
+    inp->dlth_stats.bytes_out += s->bytes_out;
+    inp->dlth_stats.errors_out += s->errors_out;
+    inp->dlth_stats.collisions += s->collisions;
+    inp->dlth_stats.dropped += s->dropped;
+}
+
+static boolean_t dlil_input_stats_sync(struct ifnet *ifp, struct dlil_threading_info *inp) {
+    g_sync_calls++;
+    ifp->if_data.ifi_ipackets += inp->dlth_stats.packets_in;
+    ifp->if_data.ifi_ibytes += inp->dlth_stats.bytes_in;
+    ifp->if_data.ifi_ierrors += inp->dlth_stats.errors_in;
+    ifp->if_data.ifi_opackets += inp->dlth_stats.packets_out;
+    ifp->if_data.ifi_obytes += inp->dlth_stats.bytes_out;
+    ifp->if_data.ifi_oerrors += inp->dlth_stats.errors_out;
+    ifp->if_data.ifi_collisions += inp->dlth_stats.collisions;
+    ifp->if_data.ifi_iqdrops += inp->dlth_stats.dropped;
+    memset(&inp->dlth_stats, 0, sizeof(inp->dlth_stats));
+    return TRUE;
+}
+
+static errno_t dlil_input_async_common(struct dlil_threading_info *inp, struct ifnet *ifp,
+    struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s,
+    boolean_t poll, struct thread *tp, boolean_t count_stats);
+static errno_t dlil_input_async(struct dlil_threading_info *inp, struct ifnet *ifp,
+    struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s,
+    boolean_t poll, struct thread *tp);
+static errno_t dlil_input_sync_common(struct dlil_threading_info *inp, struct ifnet *ifp,
+    struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s,
+    boolean_t poll, struct thread *tp, boolean_t count_stats);
+static errno_t dlil_input_sync(struct dlil_threading_info *inp, struct ifnet *ifp,
+    struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s,
+    boolean_t poll, struct thread *tp);
+
+@HANDLERS@
+
+static errno_t dlil_input_async(struct dlil_threading_info *inp, struct ifnet *ifp,
+    struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s,
+    boolean_t poll, struct thread *tp) {
+    @ASYNC_WRAP@
+}
+
+static errno_t dlil_input_async_common(struct dlil_threading_info *inp, struct ifnet *ifp,
+    struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s,
+    boolean_t poll, struct thread *tp, boolean_t count_stats) {
+    (void)m_head; (void)m_tail; (void)tp;
+    u_int32_t trim_dropped = 0;
+    int *input_queue = &inp->dlth_pkts;
+    int freeq = 0;
+    struct ifnet_stat_increment_param s_adj = *s;
+    boolean_t notify = FALSE;
+    inp->dlth_pkts += (int)s->packets_in;
+@ASYNC_BODY@
+    (void)notify; (void)input_queue; (void)freeq;
+    return 0;
+}
+
+static errno_t dlil_input_sync(struct dlil_threading_info *inp, struct ifnet *ifp,
+    struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s,
+    boolean_t poll, struct thread *tp) {
+    @SYNC_WRAP@
+}
+
+static errno_t dlil_input_sync_common(struct dlil_threading_info *inp, struct ifnet *ifp,
+    struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s,
+    boolean_t poll, struct thread *tp, boolean_t count_stats) {
+    (void)m_head; (void)m_tail; (void)tp;
+    u_int32_t trim_dropped = 0;
+    int freeq = 0;
+    struct ifnet_stat_increment_param s_adj = *s;
+    boolean_t notify = FALSE;
+    uint32_t m_cnt = 0;
+    int head = 0;
+    inp->dlth_pkts += (int)s->packets_in;
+@SYNC_BODY@
+    (void)m_cnt; (void)head; (void)notify; (void)freeq;
+    return 0;
+}
+
+static boolean_t sim_thread_cont_dequeue(struct dlil_threading_info *inp, struct ifnet *ifp) {
+    boolean_t notify = FALSE;
+    inp->dlth_pkts = 0;
+@THR_SYNC@
+    return notify;
+}
+
+#if SKYWALK
+static errno_t nx_netif_compat_receive(struct ifnet *ifp, struct mbuf *m_head,
+    struct mbuf *m_tail, const struct ifnet_stat_increment_param *s,
+    boolean_t poll, struct thread *tp) {
+    (void)m_head; (void)m_tail; (void)poll; (void)tp;
+    ifp->if_data.ifi_ipackets += s->packets_in;
+    ifp->if_data.ifi_ibytes += s->bytes_in;
+    if (g_lpw_mode) {
+        ifp->if_data.ifi_lpw_ipackets += s->packets_in;
+        if_ports_used_stats.ifpu_lpw_rx_packets += s->packets_in;
+    }
+    return 0;
+}
+#endif
+
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); return 1; } } while (0)
+
+int main(void) {
+    struct dlil_threading_info inp;
+    struct ifnet ifp;
+    struct mbuf mb = {0};
+    struct ifnet_stat_increment_param s;
+
+    /* 1. Legacy non-Skywalk interface: 1x async/sync; LPW left to dlil_input_packet_list_common. */
+    memset(&ifp, 0, sizeof(ifp));
+    memset(&inp, 0, sizeof(inp));
+    memset(&if_ports_used_stats, 0, sizeof(if_ports_used_stats));
+    inp.dlth_strategy = dlil_input_async;
+    ifp.if_inp = &inp;
+    ifp.if_input_dlil = dlil_input_handler;
+#if SKYWALK
+    g_lpw_mode = 1;
+#endif
+    g_sync_rx_thread = 0; g_sync_calls = 0;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 3, .bytes_in = 450, .dropped = 1 };
+    CHECK(dlil_input_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(inp.dlth_stats.packets_in == 3 && ifp.if_data.ifi_ipackets == 0);
+    CHECK(sim_thread_cont_dequeue(&inp, &ifp) == TRUE);
+    CHECK(ifp.if_data.ifi_ipackets == 3 && ifp.if_data.ifi_ibytes == 450 && ifp.if_data.ifi_iqdrops == 1);
+    /* Legacy IFCAP_SKYWALK==0 must NOT increment LPW in async/sync (dlil_input_packet_list_common does). */
+    CHECK(ifp.if_data.ifi_lpw_ipackets == 0 && if_ports_used_stats.ifpu_lpw_rx_packets == 0);
+    inp.dlth_strategy = dlil_input_sync;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 2, .bytes_in = 200 };
+    CHECK(dlil_input_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(g_sync_calls == 2 && ifp.if_data.ifi_ipackets == 5 && ifp.if_data.ifi_ibytes == 650 && ifp.if_data.ifi_lpw_ipackets == 0);
+
+    /* 1b. Direct calls to dlil_input_async()/dlil_input_sync() wrappers (hunks 3 & 7) MUST count_stats=TRUE. */
+    s = (struct ifnet_stat_increment_param){ .packets_in = 1, .bytes_in = 64 };
+    CHECK(dlil_input_async(&inp, &ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(sim_thread_cont_dequeue(&inp, &ifp) == TRUE);
+    CHECK(dlil_input_sync(&inp, &ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(ifp.if_data.ifi_ipackets == 7 && ifp.if_data.ifi_ibytes == 778);
+
+    /* 2. Compat netif WITHOUT flowswitch (en0, awdl0, en1, ap1): Issue #459 regression case. */
+    memset(&ifp, 0, sizeof(ifp));
+    memset(&inp, 0, sizeof(inp));
+    memset(&if_ports_used_stats, 0, sizeof(if_ports_used_stats));
+    inp.dlth_strategy = dlil_input_async;
+    ifp.if_inp = &inp;
+    ifp.if_capabilities = IFCAP_SKYWALK;
+    ifp.if_eflags = 0;
+    ifp.if_input_dlil = dlil_input_handler;
+#if SKYWALK
+    g_lpw_mode = 1;
+#endif
+    g_sync_rx_thread = 0; g_sync_calls = 0;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 10, .bytes_in = 15000 };
+    CHECK(dlil_input_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(sim_thread_cont_dequeue(&inp, &ifp) == TRUE);
+    inp.dlth_strategy = dlil_input_sync;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 2, .bytes_in = 128 };
+    CHECK(dlil_input_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(g_sync_calls == 2 && ifp.if_data.ifi_ipackets == 12 && ifp.if_data.ifi_ibytes == 15128 && ifp.if_data.ifi_iqdrops == 0);
+    CHECK(inp.dlth_stats.packets_in == 0 && inp.dlth_stats.bytes_in == 0);
+#if SKYWALK
+    CHECK(ifp.if_data.ifi_lpw_ipackets == 12 && if_ports_used_stats.ifpu_lpw_rx_packets == 12);
+
+    /* 3. Compat netif WITH flowswitch active (fsw_host_sendup -> dlil_input_skywalk_handler). */
+    memset(&ifp, 0, sizeof(ifp));
+    memset(&inp, 0, sizeof(inp));
+    memset(&if_ports_used_stats, 0, sizeof(if_ports_used_stats));
+    inp.dlth_strategy = dlil_input_async;
+    ifp.if_inp = &inp;
+    ifp.if_capabilities = IFCAP_SKYWALK;
+    ifp.if_eflags = 0;
+    ifp.if_input_dlil = nx_netif_compat_receive;
+    g_lpw_mode = 1; g_sync_rx_thread = 0; g_sync_calls = 0;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 100, .bytes_in = 120000 };
+    CHECK(nx_netif_compat_receive(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(dlil_input_skywalk_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(inp.dlth_stats.packets_in == 0 && inp.dlth_stats.bytes_in == 0);
+    CHECK(sim_thread_cont_dequeue(&inp, &ifp) == FALSE);
+    inp.dlth_strategy = dlil_input_sync;
+    CHECK(dlil_input_skywalk_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(g_sync_calls == 0);
+    CHECK(ifp.if_data.ifi_ipackets == 100 && ifp.if_data.ifi_ibytes == 120000);
+    CHECK(ifp.if_data.ifi_lpw_ipackets == 100 && if_ports_used_stats.ifpu_lpw_rx_packets == 100);
+
+    /* 3b. Mid-flight attach race at dlil.c:2105 (both async & sync): input_func selected as
+     * dlil_input_handler, then Skywalk flips if_input_dlil BEFORE input_func runs -> MUST still
+     * count 1x packets, bytes, AND LPW, and drain promptly on dequeue! */
+    inp.dlth_strategy = dlil_input_async;
+    ifp.if_input_dlil = dlil_input_handler;
+    dlil_input_func selected = ifp.if_input_dlil;
+    ifp.if_input_dlil = nx_netif_compat_receive; /* concurrent attach! */
+    s = (struct ifnet_stat_increment_param){ .packets_in = 5, .bytes_in = 500 };
+    CHECK(selected(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(inp.dlth_stats.packets_in == 5);
+    CHECK(sim_thread_cont_dequeue(&inp, &ifp) == TRUE);
+    CHECK(g_sync_calls == 1 && ifp.if_data.ifi_ipackets == 105 && ifp.if_data.ifi_ibytes == 120500);
+    CHECK(ifp.if_data.ifi_lpw_ipackets == 105);
+    /* Same race under NET_THREAD_SYNC_RX: */
+    g_sync_rx_thread = 1;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 3, .bytes_in = 300 };
+    CHECK(selected(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(ifp.if_data.ifi_ipackets == 108 && ifp.if_data.ifi_ibytes == 120800 && ifp.if_data.ifi_lpw_ipackets == 108);
+    g_sync_rx_thread = 0;
+
+    /* 3c. Mid-flight detach race: flowswitch detaches (if_input_dlil reset to dlil_input_handler)
+     * BEFORE fsw_host_sendup() calls dlil_input_skywalk_handler() -> MUST NOT double-count! */
+    ifp.if_input_dlil = dlil_input_handler;
+    g_sync_calls = 0;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 7, .bytes_in = 700 };
+    CHECK(dlil_input_skywalk_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(sim_thread_cont_dequeue(&inp, &ifp) == FALSE);
+    CHECK(g_sync_calls == 0 && ifp.if_data.ifi_ipackets == 108 && ifp.if_data.ifi_lpw_ipackets == 108);
+
+    /* 4. Native Skywalk interface: never counted in DLIL via either handler. */
+    memset(&ifp, 0, sizeof(ifp));
+    memset(&inp, 0, sizeof(inp));
+    memset(&if_ports_used_stats, 0, sizeof(if_ports_used_stats));
+    inp.dlth_strategy = dlil_input_async;
+    ifp.if_inp = &inp;
+    ifp.if_capabilities = IFCAP_SKYWALK;
+    ifp.if_eflags = IFEF_SKYWALK_NATIVE;
+    ifp.if_input_dlil = dlil_input_handler;
+    g_sync_calls = 0;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 4, .bytes_in = 400 };
+    CHECK(dlil_input_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(sim_thread_cont_dequeue(&inp, &ifp) == FALSE);
+    inp.dlth_strategy = dlil_input_sync;
+    CHECK(dlil_input_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(g_sync_calls == 0 && ifp.if_data.ifi_ipackets == 0 && ifp.if_data.ifi_lpw_ipackets == 0);
+
+    /* 5. Every single field in dlil_input_stats_pending() triggers sync when non-zero. */
+    const struct ifnet_stat_increment_param field_cases[8] = {
+        { .packets_in = 1 }, { .bytes_in = 1 }, { .errors_in = 1 },
+        { .packets_out = 1 }, { .bytes_out = 1 }, { .errors_out = 1 },
+        { .collisions = 1 }, { .dropped = 1 },
+    };
+    for (int i = 0; i < 8; ++i) {
+        memset(&inp, 0, sizeof(inp));
+        CHECK(dlil_input_stats_pending(&inp) == FALSE);
+        inp.dlth_stats = field_cases[i];
+        CHECK(dlil_input_stats_pending(&inp) == TRUE);
+    }
+
+    /* 6. dlil_main_input_thread: direct compat counts 1x, skywalk_handler does not double-count. */
+    memset(&ifp, 0, sizeof(ifp));
+    memset(dlil_main_input_thread, 0, sizeof(*dlil_main_input_thread));
+    dlil_main_input_thread->dlth_strategy = dlil_input_async;
+    ifp.if_inp = NULL;
+    ifp.if_capabilities = IFCAP_SKYWALK;
+    g_sync_calls = 0;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 2, .bytes_in = 200 };
+    CHECK(dlil_input_skywalk_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(g_sync_calls == 0 && ifp.if_data.ifi_ipackets == 0);
+    CHECK(dlil_input_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(g_sync_calls == 1 && ifp.if_data.ifi_ipackets == 2 && ifp.if_data.ifi_ibytes == 200);
+
+    /* 7. LPW disabled negative case: compat netif counts Ipkts/Ibytes but 0 LPW packets. */
+    memset(&ifp, 0, sizeof(ifp));
+    memset(&inp, 0, sizeof(inp));
+    memset(&if_ports_used_stats, 0, sizeof(if_ports_used_stats));
+    inp.dlth_strategy = dlil_input_sync;
+    ifp.if_inp = &inp;
+    ifp.if_capabilities = IFCAP_SKYWALK;
+    g_lpw_mode = 0; g_sync_calls = 0; g_trim_drop = 0; g_trim_drop_bytes = 0;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 6, .bytes_in = 600 };
+    CHECK(dlil_input_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(ifp.if_data.ifi_ipackets == 6 && ifp.if_data.ifi_ibytes == 600);
+    CHECK(ifp.if_data.ifi_lpw_ipackets == 0 && if_ports_used_stats.ifpu_lpw_rx_packets == 0);
+
+    /* 8. DLIL local burst-limit queue trimming under count_stats==FALSE (skywalk_handler):
+     * MUST record newly trimmed drops into ifi_iqdrops without double-counting upstream packets/bytes. */
+    memset(&ifp, 0, sizeof(ifp));
+    memset(&inp, 0, sizeof(inp));
+    inp.dlth_strategy = dlil_input_async;
+    ifp.if_inp = &inp;
+    ifp.if_capabilities = IFCAP_SKYWALK;
+    g_sync_calls = 0; g_trim_drop = 4; g_trim_drop_bytes = 400;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 10, .bytes_in = 1000 };
+    CHECK(dlil_input_skywalk_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(inp.dlth_stats.packets_in == 0 && inp.dlth_stats.bytes_in == 0 && inp.dlth_stats.dropped == 4);
+    CHECK(sim_thread_cont_dequeue(&inp, &ifp) == TRUE);
+    CHECK(g_sync_calls == 1 && ifp.if_data.ifi_ipackets == 0 && ifp.if_data.ifi_ibytes == 0 && ifp.if_data.ifi_iqdrops == 4);
+    /* Same trim case on dlil_input_sync_common: */
+    inp.dlth_strategy = dlil_input_sync;
+    g_trim_drop = 3; g_trim_drop_bytes = 300;
+    CHECK(dlil_input_skywalk_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(g_sync_calls == 2 && ifp.if_data.ifi_ipackets == 0 && ifp.if_data.ifi_ibytes == 0 && ifp.if_data.ifi_iqdrops == 7);
+    /* Same trim case on dlil_main_input_thread: */
+    memset(dlil_main_input_thread, 0, sizeof(*dlil_main_input_thread));
+    dlil_main_input_thread->dlth_strategy = dlil_input_async;
+    ifp.if_inp = NULL;
+    g_trim_drop = 2; g_trim_drop_bytes = 200;
+    CHECK(dlil_input_skywalk_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(g_sync_calls == 3 && ifp.if_data.ifi_ipackets == 0 && ifp.if_data.ifi_ibytes == 0 && ifp.if_data.ifi_iqdrops == 9);
+    g_trim_drop = 0; g_trim_drop_bytes = 0;
+
+    /* 8b. Mixed-source queue trimming checks:
+     * (i) Skywalk (5x100B) -> Direct (2x100B), trim 2 oldest (200B):
+     *     delivered remaining == 5, ifi_ipackets == 5, ifi_iqdrops == 2 (delivered + dropped == 7). */
+    memset(&ifp, 0, sizeof(ifp));
+    memset(&inp, 0, sizeof(inp));
+    inp.dlth_strategy = dlil_input_async;
+    ifp.if_inp = &inp;
+    ifp.if_capabilities = IFCAP_SKYWALK;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 5, .bytes_in = 500 };
+    CHECK(nx_netif_compat_receive(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(dlil_input_skywalk_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(inp.dlth_pkts == 5 && ifp.if_data.ifi_ipackets == 5);
+    g_trim_drop = 2; g_trim_drop_bytes = 200;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 2, .bytes_in = 200 };
+    CHECK(dlil_input_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(inp.dlth_pkts == 5);
+    CHECK(sim_thread_cont_dequeue(&inp, &ifp) == TRUE);
+    CHECK(inp.dlth_pkts == 0 && ifp.if_data.ifi_ipackets == 5 && ifp.if_data.ifi_iqdrops == 2);
+    CHECK(ifp.if_data.ifi_ipackets + ifp.if_data.ifi_iqdrops == 7);
+    /* (ii) Reverse order Direct (5x1500B unsynced) -> Skywalk (2x64B already ingress-counted),
+     *      trim 2 oldest (3000B): matches stock XNU monotonic non-decrementing dlth_stats/if_data
+     *      semantics (records trim drops without subtracting prior batches or double-counting Skywalk). */
+    memset(&ifp, 0, sizeof(ifp));
+    memset(&inp, 0, sizeof(inp));
+    inp.dlth_strategy = dlil_input_async;
+    ifp.if_inp = &inp;
+    ifp.if_capabilities = IFCAP_SKYWALK;
+    g_trim_drop = 0; g_trim_drop_bytes = 0;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 5, .bytes_in = 7500 };
+    CHECK(dlil_input_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(inp.dlth_pkts == 5 && inp.dlth_stats.packets_in == 5 && inp.dlth_stats.bytes_in == 7500);
+    g_trim_drop = 2; g_trim_drop_bytes = 3000;
+    s = (struct ifnet_stat_increment_param){ .packets_in = 2, .bytes_in = 128 };
+    CHECK(nx_netif_compat_receive(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(dlil_input_skywalk_handler(&ifp, &mb, &mb, &s, FALSE, NULL) == 0);
+    CHECK(inp.dlth_pkts == 5 && inp.dlth_stats.packets_in == 5 && inp.dlth_stats.dropped == 2);
+    CHECK(sim_thread_cont_dequeue(&inp, &ifp) == TRUE);
+    CHECK(inp.dlth_pkts == 0 && ifp.if_data.ifi_ipackets == 7 && ifp.if_data.ifi_ibytes == 7628 && ifp.if_data.ifi_iqdrops == 2);
+    g_trim_drop = 0; g_trim_drop_bytes = 0;
+#endif
+    return 0;
+}
+'''
+            harness = (
+                harness.replace("@HANDLERS@", handlers_src)
+                .replace("@ASYNC_WRAP@", async_wrap_src)
+                .replace("@ASYNC_BODY@", async_body_src)
+                .replace("@SYNC_WRAP@", sync_wrap_src)
+                .replace("@SYNC_BODY@", sync_body_src)
+                .replace("@THR_SYNC@", thr_sync_src)
+            )
+            c_file = tmp_dir / "dlil_compat_rx_stats.c"
+            c_file.write_text(harness, encoding="utf-8")
+            for skywalk_val in (1, 0):
+                bin_file = tmp_dir / f"dlil_compat_rx_stats_sw{skywalk_val}"
+                c_res = subprocess.run(
+                    [cc, "-std=c11", f"-DSKYWALK={skywalk_val}", "-Wall", "-Wextra", "-Werror",
+                     "-fsanitize=address,undefined", str(c_file), "-o", str(bin_file)],
+                    capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(c_res.returncode, 0, f"Compile SKYWALK={skywalk_val} failed:\n{c_res.stderr}")
+                r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
+                self.assertEqual(r_res.returncode, 0, f"Host test SKYWALK={skywalk_val} failed:\n{r_res.stdout}\n{r_res.stderr}")
+
+    def test_usbnet_output_packet_same_source_tx_stats(self) -> None:
+        """Verify Opd2515UsbNet::outputPacket() increments Opkts/Oerrs without double-counting Obytes."""
+        import re
+        import shutil
+        import tempfile
+
+        cxx = shutil.which("clang++") or shutil.which("c++")
+        if not cxx:
+            self.skipTest("No C++ compiler available for same-source UsbNet TX stats test")
+
+        usbnet_src = (RELEASE_ROOT / "board/opd2515/package/Opd2515UsbNet.cpp").read_text(encoding="utf-8")
+        m_cap = re.search(r"constexpr\s+(?:uint32_t|size_t)\s+kUsbNetFrameCap\s*=\s*(\d+u?)\s*;", usbnet_src)
+        self.assertIsNotNone(m_cap, "Failed to extract kUsbNetFrameCap from Opd2515UsbNet.cpp")
+        frame_cap = int(m_cap.group(1).rstrip("u"))
+        self.assertEqual(frame_cap, 1536, f"Unexpected kUsbNetFrameCap={frame_cap}")
+
+        m = re.search(
+            r"(UInt32 outputPacket\(mbuf_t packet, void \*\) override \{.*?\n    \})",
+            usbnet_src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m, "Failed to extract Opd2515UsbNet::outputPacket()")
+        method_src = m.group(1).replace(" override", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            harness = r'''
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+using UInt32 = uint32_t;
+struct FakeMbuf { size_t len; uint8_t data[2048]; };
+using mbuf_t = FakeMbuf *;
+struct FakeIfnet { uint64_t opkts = 0, obytes = 0, oerrs = 0; };
+using ifnet_t = FakeIfnet *;
+struct FakeIface {
+    ifnet_t ifp = nullptr;
+    ifnet_t getIfnet() const { return ifp; }
+};
+using IOEthernetInterface = FakeIface;
+
+static int gActive = 1, gTxRet = 1, gCopyRc = 0, gFreed = 0;
+static int sm8845_usbnet_active() { return gActive; }
+static int sm8845_usbnet_tx(const void *, uint32_t) { return gTxRet; }
+static size_t mbuf_pkthdr_len(mbuf_t m) { return m->len; }
+static int mbuf_copydata(mbuf_t m, size_t off, size_t len, void *dst) {
+    if (gCopyRc != 0) return gCopyRc;
+    memcpy(dst, m->data + off, len);
+    return 0;
+}
+static void IOLockLock(void *) {}
+static void IOLockUnlock(void *) {}
+static void ifnet_stat_increment_out(ifnet_t ifp, uint32_t pkts, uint32_t bytes, uint32_t errs) {
+    ifp->opkts += pkts;
+    ifp->obytes += bytes;
+    ifp->oerrs += errs;
+}
+
+struct MockUsbNet {
+    static constexpr size_t kUsbNetFrameCap = @FRAME_CAP@u;
+    IOEthernetInterface *fInterface = nullptr;
+    uint8_t fTxBufArr[2048] = {};
+    uint8_t *fTxBuf = fTxBufArr;
+    int fLockDummy = 0;
+    void *fTxLock = &fLockDummy;
+    volatile uint32_t fEnabled = 1u;
+    volatile uint32_t fStopping = 0u;
+    uint64_t fTxCalls = 0u;
+    uint16_t fLastTxEth = 0u;
+    void freePacket(mbuf_t) { gFreed++; }
+
+    @METHOD@
+};
+
+// Model IONetworkInterface::if_output() under the push output model (counts Obytes once).
+static UInt32 push_if_output(MockUsbNet &nic, FakeIfnet &ifp, mbuf_t pkt) {
+    if (pkt) ifp.obytes += pkt->len;
+    return nic.outputPacket(pkt, nullptr);
+}
+
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); return 1; } } while (0)
+
+int main() {
+    FakeIfnet ifp;
+    FakeIface iface{&ifp};
+    MockUsbNet nic;
+    nic.fInterface = &iface;
+    FakeMbuf pkt{};
+    pkt.len = 64u;
+    pkt.data[12] = 0x86u; pkt.data[13] = 0xddu;
+
+    /* 1. Normal TX: 1x Opkts, 1x Obytes (not 2x), 0 Oerrs. */
+    gActive = 1; gTxRet = 1; gCopyRc = 0; gFreed = 0;
+    CHECK(push_if_output(nic, ifp, &pkt) == 0u);
+    CHECK(ifp.opkts == 1u && ifp.obytes == 64u && ifp.oerrs == 0u && gFreed == 1);
+
+    /* 2. Ring busy drop: 0 extra Opkts, +64B from if_output() only (0 from outputPacket), +1 Oerrs. */
+    gTxRet = 0;
+    CHECK(push_if_output(nic, ifp, &pkt) == static_cast<UInt32>(ENOBUFS));
+    CHECK(ifp.opkts == 1u && ifp.obytes == 128u && ifp.oerrs == 1u && gFreed == 2);
+
+    /* 3. mbuf_copydata failure: returns ENOBUFS, 0 extra Opkts, +1 Oerrs. */
+    gTxRet = 1; gCopyRc = EINVAL;
+    CHECK(push_if_output(nic, ifp, &pkt) == static_cast<UInt32>(ENOBUFS));
+    CHECK(ifp.opkts == 1u && ifp.obytes == 192u && ifp.oerrs == 2u && gFreed == 3);
+    gCopyRc = 0;
+
+    /* 4. Disabled NIC: returns ENOBUFS, +1 Oerrs. */
+    nic.fEnabled = 0u; gTxRet = 1;
+    CHECK(push_if_output(nic, ifp, &pkt) == static_cast<UInt32>(ENOBUFS));
+    CHECK(ifp.opkts == 1u && ifp.oerrs == 3u && gFreed == 4);
+    nic.fEnabled = 1u;
+
+    /* 5. Exact min (14 B) and cap (@FRAME_CAP@ B) accepted; 13 B and @FRAME_CAP@+1 B rejected. */
+    pkt.len = 14u;
+    CHECK(push_if_output(nic, ifp, &pkt) == 0u);
+    CHECK(ifp.opkts == 2u && ifp.oerrs == 3u && gFreed == 5);
+    pkt.len = @FRAME_CAP@u;
+    CHECK(push_if_output(nic, ifp, &pkt) == 0u);
+    CHECK(ifp.opkts == 3u && ifp.oerrs == 3u && gFreed == 6);
+    pkt.len = 13u;
+    CHECK(push_if_output(nic, ifp, &pkt) == static_cast<UInt32>(EINVAL));
+    pkt.len = @FRAME_CAP@u + 1u;
+    CHECK(push_if_output(nic, ifp, &pkt) == static_cast<UInt32>(EINVAL));
+    CHECK(ifp.opkts == 3u && ifp.oerrs == 5u && gFreed == 8);
+
+    /* 6. Stopping NIC: returns ENOBUFS without touching ifp; null ifnet no crash; null interface returns ENOBUFS. */
+    pkt.len = 64u;
+    nic.fStopping = 1u;
+    CHECK(nic.outputPacket(&pkt, nullptr) == static_cast<UInt32>(ENOBUFS));
+    CHECK(ifp.opkts == 3u && ifp.oerrs == 5u && gFreed == 9);
+    nic.fStopping = 0u;
+    iface.ifp = nullptr;
+    CHECK(nic.outputPacket(&pkt, nullptr) == 0u);
+    nic.fInterface = nullptr;
+    CHECK(nic.outputPacket(&pkt, nullptr) == static_cast<UInt32>(ENOBUFS));
+
+    /* 7. Null packet: returns EINVAL without touching stats. */
+    CHECK(nic.outputPacket(nullptr, nullptr) == static_cast<UInt32>(EINVAL));
+    return 0;
+}
+'''.replace("@FRAME_CAP@", str(frame_cap)).replace("@METHOD@", method_src)
+            cpp_file = tmp_dir / "usbnet_tx_stats.cpp"
+            bin_file = tmp_dir / "usbnet_tx_stats"
+            cpp_file.write_text(harness, encoding="utf-8")
+            c_res = subprocess.run(
+                [cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                 str(cpp_file), "-o", str(bin_file)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
+            r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+
+    def test_usbnet_rx_loop_same_source_queued_flush_avoids_iqdrops_poison(self) -> None:
+        """Verify Opd2515UsbNet::rxLoop() queues + flushes instead of pushInputPacket().
+
+        On macOS 27.3 26C5035r IONetworkingFamily, IONetworkInterface::pushInputPacket()
+        leaves stack inputDeltas.dropped uninitialized (0xaaaaaaaa). Once patch 0091
+        enables DLIL RX stat sync on en1, unqueued inputPacket() poisons ifi_iqdrops.
+        Queuing with kInputOptionQueuePacket and calling flushInputQueue() routes through
+        pushInputQueue() with zero-initialized _inputDeltas, including on early break.
+        """
+        import re
+        import shutil
+        import tempfile
+
+        cxx = shutil.which("clang++") or shutil.which("c++")
+        if not cxx:
+            self.skipTest("No C++ compiler available for same-source UsbNet RX queue test")
+
+        usbnet_src = (RELEASE_ROOT / "board/opd2515/package/Opd2515UsbNet.cpp").read_text(encoding="utf-8")
+        m_entry = re.search(r"(static void rxWorkerEntry\(void \*arg, wait_result_t\) \{.*?\n    \})", usbnet_src, re.DOTALL)
+        m_loop = re.search(r"(void rxLoop\(\) \{.*?\n    \})", usbnet_src, re.DOTALL)
+        m_en = re.search(r"(IOReturn enable\(IONetworkInterface \*\) override \{.*?\n    \})", usbnet_src, re.DOTALL)
+        m_dis = re.search(r"(IOReturn disable\(IONetworkInterface \*\) override \{.*?\n    \})", usbnet_src, re.DOTALL)
+        m_out = re.search(r"(UInt32 outputPacket\(mbuf_t packet, void \*\) override \{.*?\n    \})", usbnet_src, re.DOTALL)
+        m_stat = re.search(r"(void beginStatusRead\(\).*?void waitStatusReadersDrain\(\) \{.*?\n    \})", usbnet_src, re.DOTALL)
+        m_ctrl = re.search(
+            r"(static IOLock \*volatile gUsbNetCtrlLock = nullptr;.*?static void unpublishUsbNetController\(Opd2515UsbNet \*c\) \{.*?\n\})",
+            usbnet_src, re.DOTALL,
+        )
+        m_start = re.search(r"(bool Opd2515UsbNet::start\(IOService \*provider\) \{.*?\n\})", usbnet_src, re.DOTALL)
+        m_stop = re.search(r"(void Opd2515UsbNet::stop\(IOService \*provider\) \{.*?\n\})", usbnet_src, re.DOTALL)
+        for label, mm in (
+            ("rxWorkerEntry", m_entry), ("rxLoop", m_loop), ("enable", m_en), ("disable", m_dis),
+            ("outputPacket", m_out), ("status helpers", m_stat), ("ctrl helpers", m_ctrl),
+            ("start", m_start), ("stop", m_stop),
+        ):
+            self.assertIsNotNone(mm, f"Failed to extract Opd2515UsbNet {label}")
+        rx_entry_src = m_entry.group(1)
+        rx_loop_src = m_loop.group(1)
+        en_src = m_en.group(1).replace(" override", "")
+        dis_src = m_dis.group(1).replace(" override", "")
+        out_src = m_out.group(1).replace(" override", "")
+        stat_src = m_stat.group(1)
+        ctrl_src = m_ctrl.group(1)
+        start_src = m_start.group(1)
+        stop_src = m_stop.group(1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            harness = r'''
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+using UInt32 = uint32_t;
+using UInt64 = uint64_t;
+using IOReturn = int;
+using IOMediumType = uint32_t;
+enum {
+    kIOReturnSuccess = 0,
+    kIOReturnOffline = -536870185,
+    KERN_SUCCESS = 0,
+    KERN_FAILURE = 5,
+    MBUF_DONTWAIT = 1,
+    kIOMediumEthernetAuto = 1,
+    kIOMediumOptionFullDuplex = 2,
+    kIONetworkLinkValid = 1,
+    kIONetworkLinkActive = 2,
+};
+
+struct FakeMbuf { uint32_t len; uint8_t data[2048]; };
+using mbuf_t = FakeMbuf *;
+using wait_result_t = int;
+struct IOService {};
+struct FakeIfnet { uint64_t opkts = 0, obytes = 0, oerrs = 0; };
+using ifnet_t = FakeIfnet *;
+struct IOLock { std::mutex mtx; };
+static IOLock *IOLockAlloc() { return new IOLock(); }
+static void IOLockFree(IOLock *l) { delete l; }
+static void IOLockLock(IOLock *l) { l->mtx.lock(); }
+static void IOLockUnlock(IOLock *l) { l->mtx.unlock(); }
+static void *IOMallocData(size_t n) { return calloc(1, n); }
+static void IOFreeData(void *p, size_t) { free(p); }
+
+static std::atomic<bool> gPauseBeforeFlush{false};
+static std::atomic<bool> gInMidBatch{false};
+static std::atomic<bool> gReleaseMidBatch{false};
+static std::atomic<bool> gDetachedBeforeFlush{false};
+static std::atomic<bool> gPauseInTx{false};
+static std::atomic<bool> gInTx{false};
+static std::atomic<bool> gReleaseTx{false};
+static std::atomic<bool> gPauseInLinkStatus{false};
+static std::atomic<bool> gPauseInLinkDown{false};
+static std::atomic<bool> gInLinkStatus{false};
+static std::atomic<bool> gReleaseLinkStatus{false};
+static std::atomic<bool> gLinkActiveAfterStop{false};
+static std::atomic<uint32_t> gLinkStatusCalls{0u};
+static std::atomic<bool> gDetachSeen{false};
+static std::atomic<bool> gStopEnteredRxWait{false};
+static std::atomic<bool> gStopEnteredStatusWait{false};
+static std::atomic<bool> gStopEnteredLinkWait{false};
+static std::thread::id gStopThreadId{};
+static std::atomic<bool> gTrackStopSleep{false};
+static std::atomic<bool> gFailThreadStart{false};
+static std::vector<std::thread> gKernelThreads;
+struct FakeThreadHandle { size_t idx; };
+using thread_t = FakeThreadHandle *;
+
+struct IONetworkInterface {
+    static constexpr uint32_t kInputOptionQueuePacket = 1u;
+    FakeIfnet ifnetObj{};
+    uint64_t ipackets = 0, ibytes = 0, iqdrops = 0;
+    uint32_t queuedPkts = 0;
+    uint64_t queuedBytes = 0;
+    uint32_t flushCalls = 0;
+    std::atomic<bool> alive{true};
+    bool registered = false;
+
+    ifnet_t getIfnet() {
+        if (!alive.load(std::memory_order_acquire)) gDetachedBeforeFlush.store(true);
+        return &ifnetObj;
+    }
+    void setProperty(const char *, bool) {}
+    void setProperty(const char *, const char *) {}
+    void registerService() { registered = true; }
+
+    void inputPacket(mbuf_t, uint32_t len, uint32_t options = 0u) {
+        if (!alive.load(std::memory_order_acquire)) gDetachedBeforeFlush.store(true);
+        if (options & kInputOptionQueuePacket) {
+            queuedPkts++;
+            queuedBytes += len;
+            if (gPauseBeforeFlush.exchange(false)) {
+                gInMidBatch.store(true, std::memory_order_release);
+                while (!gReleaseMidBatch.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+        } else {
+            /* Model 26C5035r pushInputPacket(): uninitialized stack inputDeltas.dropped = 0xaaaaaaaa. */
+            ipackets += 1u;
+            ibytes += len;
+            iqdrops += 0xaaaaaaaau;
+        }
+    }
+    uint32_t flushInputQueue() {
+        if (!alive.load(std::memory_order_acquire)) gDetachedBeforeFlush.store(true);
+        flushCalls++;
+        uint32_t n = queuedPkts;
+        __atomic_add_fetch(&ipackets, queuedPkts, __ATOMIC_RELEASE);
+        ibytes += queuedBytes;
+        queuedPkts = 0u;
+        queuedBytes = 0u;
+        return n;
+    }
+};
+using IOEthernetInterface = IONetworkInterface;
+
+struct OSDictionary { static OSDictionary *withCapacity(int) { return new OSDictionary(); } };
+struct IONetworkMedium {
+    IOMediumType t = 1;
+    static IONetworkMedium *medium(IOMediumType t, UInt64) { auto *m = new IONetworkMedium(); m->t = t; return m; }
+    static bool addMedium(OSDictionary *, IONetworkMedium *) { return true; }
+    static const IONetworkMedium *getMediumWithType(OSDictionary *, IOMediumType) { static IONetworkMedium k; return &k; }
+    IOMediumType getType() const { return t; }
+};
+struct OSData {
+    static OSData *withBytes(const void *, size_t) { return new OSData(); }
+    void release() { delete this; }
+};
+
+static int opd2515_usb_idle = 0;
+static uint64_t opd2515_usbnet_rounds = 0;
+static int opd2515_lpm_is_sleeping() { return 0; }
+static uint32_t opd2515_quiet_delay_ms(uint32_t) { return 0u; }
+static int sm8845_usbnet_active() { return 1; }
+static void *current_thread() { return nullptr; }
+static void thread_terminate(void *) {}
+static void sm8845_usbcon_register_cmd(int (*)(const char *)) {}
+static void sm8845_usbcon_printf(const char *, ...) {}
+static void IOLog(const char *, ...) {}
+static int opd2515UsbNetCmd(const char *) { return 0; }
+static size_t mbuf_pkthdr_len(mbuf_t m) { return m->len; }
+static int mbuf_copydata(mbuf_t m, size_t off, size_t len, void *dst) { memcpy(dst, m->data + off, len); return 0; }
+static void ifnet_stat_increment_out(ifnet_t ifp, uint32_t pkts, uint32_t bytes, uint32_t errs) {
+    ifp->opkts += pkts;
+    ifp->obytes += bytes;
+    ifp->oerrs += errs;
+}
+static int sm8845_usbnet_tx(const void *, uint32_t) {
+    if (gPauseInTx.exchange(false)) {
+        gInTx.store(true, std::memory_order_release);
+        while (!gReleaseTx.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    return 1;
+}
+
+static int kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thread_t *out) {
+    if (gFailThreadStart.load(std::memory_order_acquire)) return KERN_FAILURE;
+    gKernelThreads.emplace_back([fn, arg] { fn(arg, 0); });
+    *out = new FakeThreadHandle{gKernelThreads.size() - 1u};
+    return KERN_SUCCESS;
+}
+static void thread_deallocate(thread_t t) { delete t; }
+
+struct RxScenario {
+    uint32_t framesLeft;
+    uint32_t failAllocOn;
+    uint32_t failCopyOn;
+    uint32_t seen;
+    uint32_t sleeps;
+    bool stopOnSleep;
+};
+static RxScenario gScen{};
+static volatile uint32_t *gStoppingPtr = nullptr;
+
+static uint32_t sm8845_usbnet_rx(void *buf, uint32_t cap) {
+    if (gScen.framesLeft == 0u || cap < 64u) return 0u;
+    gScen.framesLeft--;
+    gScen.seen++;
+    memset(buf, 0, 64u);
+    static_cast<uint8_t *>(buf)[12] = 0x86u;
+    static_cast<uint8_t *>(buf)[13] = 0xddu;
+    return 64u;
+}
+static int mbuf_copyback(mbuf_t, int, uint32_t, const void *, int) {
+    if (gScen.failCopyOn != 0u && gScen.seen == gScen.failCopyOn) return -1;
+    return 0;
+}
+static void IOSleep(uint32_t ms) {
+    if (gTrackStopSleep.load(std::memory_order_acquire) && std::this_thread::get_id() == gStopThreadId) {
+        if (ms == 1u) gStopEnteredStatusWait.store(true, std::memory_order_release);
+        else if (ms == 3u) gStopEnteredLinkWait.store(true, std::memory_order_release);
+        else gStopEnteredRxWait.store(true, std::memory_order_release);
+    }
+    if (gScen.stopOnSleep) {
+        gScen.sleeps++;
+        if (gStoppingPtr) *gStoppingPtr = 1u;
+    } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms > 2u ? 2u : ms));
+    }
+}
+
+static IONetworkInterface *gNextAttachIface = nullptr;
+static uint32_t gDetachCount = 0u;
+static uint32_t gSuperStartCount = 0u;
+static uint32_t gSuperStopCount = 0u;
+static std::atomic<uint32_t> gLastLinkStatus{0u};
+
+struct IOEthernetController {
+    bool start(IOService *) { gSuperStartCount++; return true; }
+    void stop(IOService *) { gSuperStopCount++; }
+    bool publishMediumDictionary(OSDictionary *) { return true; }
+    OSDictionary *getMediumDictionary() { return nullptr; }
+    bool setSelectedMedium(const IONetworkMedium *) { return true; }
+    void setLinkStatus(UInt32 st, const IONetworkMedium *, UInt64 = 0) {
+        gLinkStatusCalls.fetch_add(1u, std::memory_order_acq_rel);
+        if ((st & kIONetworkLinkActive) && gPauseInLinkStatus.exchange(false)) {
+            gInLinkStatus.store(true, std::memory_order_release);
+            while (!gReleaseLinkStatus.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        } else if (!(st & kIONetworkLinkActive) && gPauseInLinkDown.exchange(false)) {
+            gInLinkStatus.store(true, std::memory_order_release);
+            while (!gReleaseLinkStatus.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        if ((st & kIONetworkLinkActive) && gDetachSeen.load(std::memory_order_acquire)) {
+            gLinkActiveAfterStop.store(true, std::memory_order_release);
+        }
+        gLastLinkStatus.store(st, std::memory_order_release);
+    }
+    void setProperty(const char *, bool) {}
+    void setProperty(const char *, OSData *) {}
+    bool attachInterface(IONetworkInterface **out, bool) {
+        if (!gNextAttachIface) return false;
+        gDetachSeen.store(false, std::memory_order_release);
+        gNextAttachIface->alive.store(true, std::memory_order_release);
+        *out = gNextAttachIface;
+        return true;
+    }
+    void detachInterface(IONetworkInterface *iface) {
+        gDetachCount++;
+        gDetachSeen.store(true, std::memory_order_release);
+        if (iface) iface->alive.store(false, std::memory_order_release);
+    }
+};
+
+static inline void releaseObj(OSDictionary *&p) { delete p; p = nullptr; }
+static inline void releaseObj(IONetworkMedium *&p) { delete p; p = nullptr; }
+static inline void releaseObj(IONetworkInterface *&p) {
+    if (p) { p->alive.store(false, std::memory_order_release); p = nullptr; }
+}
+#define OSSafeReleaseNULL(p) releaseObj(p)
+
+constexpr UInt64 kUsbNetLinkSpeedBps = 480ULL * 1000 * 1000;
+constexpr uint32_t kUsbNetFrameCap = 1536u;
+constexpr uint8_t kUsbNetMac[6] = { 0x02, 0x4f, 0x50, 0x44, 0x25, 0x17 };
+
+class Opd2515UsbNet : public IOEthernetController {
+public:
+    IOEthernetInterface *fInterface = nullptr;
+    const IONetworkMedium *fMedium = nullptr;
+    IOLock *fTxLock = nullptr;
+    uint8_t *fTxBuf = nullptr;
+    uint8_t *fRxBuf = nullptr;
+    uint8_t fAddress[6] = {};
+    volatile uint32_t fEnabled = 0u;
+    volatile uint32_t fStopping = 0u;
+    volatile uint32_t fRxRunning = 0u;
+    volatile uint32_t fStatusUsers = 0u;
+    volatile uint32_t fLinkOps = 0u;
+    uint64_t fTxCalls = 0u;
+    uint64_t fRxDelivered = 0u;
+    uint64_t fRxErrs = 0u;
+    uint16_t fLastTxEth = 0u;
+    uint16_t fLastRxEth = 0u;
+    uint32_t fLastRxLen = 0u;
+    FakeMbuf pool[32]{};
+    uint32_t poolIdx = 0u;
+
+    mbuf_t allocatePacket(uint32_t len) {
+        if (gScen.failAllocOn != 0u && gScen.seen == gScen.failAllocOn) return nullptr;
+        FakeMbuf *m = &pool[poolIdx++ & 31u];
+        m->len = len;
+        return m;
+    }
+    void freePacket(mbuf_t) {}
+
+    @RX_ENTRY@
+    @RX_LOOP@
+    @ENABLE@
+    @DISABLE@
+    @OUTPUT@
+    @STATUS_HELPERS@
+    bool start(IOService *provider);
+    void stop(IOService *provider);
+    ~Opd2515UsbNet() {
+        if (fTxBuf) { IOFreeData(fTxBuf, kUsbNetFrameCap); fTxBuf = nullptr; }
+        if (fRxBuf) { IOFreeData(fRxBuf, kUsbNetFrameCap); fRxBuf = nullptr; }
+        if (fTxLock) { IOLockFree(fTxLock); fTxLock = nullptr; }
+    }
+};
+
+@CTRL_HELPERS@
+@START@
+@STOP@
+
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); _Exit(1); } } while (0)
+
+static void joinKernelThreads() {
+    for (auto &t : gKernelThreads) {
+        if (t.joinable()) t.join();
+    }
+    gKernelThreads.clear();
+}
+
+static bool isControllerPublished() {
+    IOLock *l = __atomic_load_n(&gUsbNetCtrlLock, __ATOMIC_ACQUIRE);
+    if (!l) return false;
+    IOLockLock(l);
+    bool pub = (gUsbNetController != nullptr);
+    IOLockUnlock(l);
+    return pub;
+}
+
+int main() {
+    uint8_t localRx[2048] = {};
+
+    /* 1. Normal 3-frame batch: flushed with 0 iqdrops (never hits 0xaaaaaaaa pushInputPacket). */
+    IONetworkInterface iface1;
+    Opd2515UsbNet nic1;
+    nic1.fInterface = &iface1; nic1.fRxBuf = localRx; nic1.fEnabled = 1u;
+    gStoppingPtr = &nic1.fStopping;
+    gScen = { 3u, 0u, 0u, 0u, 0u, true };
+    nic1.rxLoop();
+    nic1.fRxBuf = nullptr;
+    CHECK(iface1.ipackets == 3u && iface1.ibytes == 192u && iface1.iqdrops == 0u);
+    CHECK(iface1.queuedPkts == 0u && iface1.flushCalls == 1u && nic1.fRxDelivered == 3u);
+
+    /* 2. Mid-batch allocatePacket failure on frame #3: first 2 frames MUST still flush with 0 iqdrops. */
+    IONetworkInterface iface2;
+    Opd2515UsbNet nic2;
+    nic2.fInterface = &iface2; nic2.fRxBuf = localRx; nic2.fEnabled = 1u;
+    gStoppingPtr = &nic2.fStopping;
+    gScen = { 4u, 3u, 0u, 0u, 0u, true };
+    nic2.rxLoop();
+    nic2.fRxBuf = nullptr;
+    CHECK(iface2.ipackets == 2u && iface2.ibytes == 128u && iface2.iqdrops == 0u);
+    CHECK(iface2.queuedPkts == 0u && iface2.flushCalls == 1u && nic2.fRxErrs == 1u);
+
+    /* 3. Mid-batch mbuf_copyback failure on frame #2: frame #1 MUST still flush with 0 iqdrops. */
+    IONetworkInterface iface3;
+    Opd2515UsbNet nic3;
+    nic3.fInterface = &iface3; nic3.fRxBuf = localRx; nic3.fEnabled = 1u;
+    gStoppingPtr = &nic3.fStopping;
+    gScen = { 3u, 0u, 2u, 0u, 0u, true };
+    nic3.rxLoop();
+    nic3.fRxBuf = nullptr;
+    CHECK(iface3.ipackets == 1u && iface3.ibytes == 64u && iface3.iqdrops == 0u);
+    CHECK(iface3.queuedPkts == 0u && iface3.flushCalls == 1u && nic3.fRxErrs == 1u);
+
+    /* 4. Empty batch: zero flush calls, zero iqdrops. */
+    IONetworkInterface iface4;
+    Opd2515UsbNet nic4;
+    nic4.fInterface = &iface4; nic4.fRxBuf = localRx; nic4.fEnabled = 1u;
+    gStoppingPtr = &nic4.fStopping;
+    gScen = { 0u, 0u, 0u, 0u, 0u, true };
+    nic4.rxLoop();
+    nic4.fRxBuf = nullptr;
+    CHECK(iface4.ipackets == 0u && iface4.iqdrops == 0u && iface4.flushCalls == 0u);
+
+    /* 5. Real start() + concurrent stop() mid-batch: proves start() arms fRxRunning=1 & fStopping=0,
+     * and stop() deterministically blocks in the RX barrier until flushInputQueue() finishes. */
+    IONetworkInterface iface5;
+    Opd2515UsbNet nic5;
+    gNextAttachIface = &iface5;
+    gFailThreadStart.store(false);
+    gScen = { 2u, 0u, 0u, 0u, 0u, false };
+    gPauseBeforeFlush.store(true);
+    gInMidBatch.store(false);
+    gReleaseMidBatch.store(false);
+    gDetachedBeforeFlush.store(false);
+    CHECK(nic5.start(nullptr));
+    CHECK(nic5.fInterface == &iface5 && iface5.registered && gUsbNetController == &nic5);
+    CHECK(nic5.enable(&iface5) == kIOReturnSuccess);
+    while (!gInMidBatch.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::atomic<bool> stopFinished{false};
+    gStopEnteredRxWait.store(false);
+    std::thread stopTh5([&] {
+        gStopThreadId = std::this_thread::get_id();
+        gTrackStopSleep.store(true, std::memory_order_release);
+        nic5.stop(nullptr);
+        gTrackStopSleep.store(false, std::memory_order_release);
+        stopFinished.store(true, std::memory_order_release);
+    });
+    while (!gStopEnteredRxWait.load(std::memory_order_acquire) && !stopFinished.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(gStopEnteredRxWait.load(std::memory_order_acquire));
+    CHECK(!stopFinished.load(std::memory_order_acquire));
+    CHECK(nic5.fInterface == &iface5 && iface5.alive.load(std::memory_order_acquire));
+    CHECK(nic5.enable(&iface5) == kIOReturnOffline);
+    gReleaseMidBatch.store(true, std::memory_order_release);
+    stopTh5.join();
+    joinKernelThreads();
+    CHECK(stopFinished.load(std::memory_order_acquire));
+    CHECK(!gDetachedBeforeFlush.load());
+    CHECK(nic5.fInterface == nullptr && nic5.fRxRunning == 0u && gUsbNetController == nullptr);
+    CHECK(iface5.ipackets == 1u && iface5.ibytes == 64u && iface5.iqdrops == 0u && iface5.flushCalls == 1u);
+
+    /* 6. Warm restart (stop -> start -> enable -> RX -> stop) on the SAME controller instance:
+     * catches missing fStopping=0 reset in start() and verifies lock/buffer reuse. */
+    IOLock *savedLock = nic5.fTxLock;
+    uint8_t *savedTxBuf = nic5.fTxBuf;
+    uint8_t *savedRxBuf = nic5.fRxBuf;
+    IONetworkInterface iface6;
+    gNextAttachIface = &iface6;
+    gScen = { 2u, 0u, 0u, 0u, 0u, false };
+    gPauseBeforeFlush.store(false);
+    gDetachedBeforeFlush.store(false);
+    CHECK(nic5.start(nullptr));
+    CHECK(nic5.fTxLock == savedLock && nic5.fTxBuf == savedTxBuf && nic5.fRxBuf == savedRxBuf);
+    CHECK(nic5.enable(&iface6) == kIOReturnSuccess);
+    for (int w = 0; w < 500 && __atomic_load_n(&iface6.ipackets, __ATOMIC_ACQUIRE) < 2u; ++w) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(__atomic_load_n(&iface6.ipackets, __ATOMIC_ACQUIRE) == 2u);
+    nic5.stop(nullptr);
+    joinKernelThreads();
+    CHECK(iface6.ipackets == 2u && iface6.ibytes == 128u && iface6.iqdrops == 0u);
+    CHECK(nic5.fInterface == nullptr && nic5.fRxRunning == 0u && gUsbNetController == nullptr);
+
+    /* 7. kernel_thread_start() failure in start(): MUST return false, roll back fInterface, fRxRunning=0,
+     * and call IOEthernetController::stop(provider), never publish gUsbNetController, and not hang stop(). */
+    IONetworkInterface iface7;
+    gNextAttachIface = &iface7;
+    gFailThreadStart.store(true);
+    uint32_t detBefore = gDetachCount;
+    uint32_t supStartBefore = gSuperStartCount;
+    uint32_t supStopBefore = gSuperStopCount;
+    CHECK(!nic5.start(nullptr));
+    CHECK(nic5.fInterface == nullptr && nic5.fRxRunning == 0u && !isControllerPublished());
+    CHECK(gSuperStartCount == supStartBefore + 1u && gSuperStopCount == supStopBefore + 1u);
+    CHECK(!iface7.registered && !iface7.alive.load(std::memory_order_acquire) && gDetachCount == detBefore + 1u);
+    nic5.stop(nullptr);
+    gFailThreadStart.store(false);
+
+    /* 8. Concurrent TX outputPacket() holding fTxLock during stop():
+     * stop() MUST wait for TX + ifnet_stat_increment_out() before detaching/releasing fInterface. */
+    IONetworkInterface iface8;
+    gNextAttachIface = &iface8;
+    gScen = { 0u, 0u, 0u, 0u, 0u, false };
+    gDetachedBeforeFlush.store(false);
+    CHECK(nic5.start(nullptr));
+    CHECK(nic5.enable(&iface8) == kIOReturnSuccess);
+    FakeMbuf txPkt{};
+    txPkt.len = 64u;
+    gPauseInTx.store(true);
+    gInTx.store(false);
+    gReleaseTx.store(false);
+    UInt32 txRc = 99u;
+    std::thread txTh([&] { txRc = nic5.outputPacket(&txPkt, nullptr); });
+    while (!gInTx.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::atomic<bool> stop8Done{false};
+    std::thread stopTh8([&] {
+        nic5.stop(nullptr);
+        stop8Done.store(true, std::memory_order_release);
+    });
+    for (int w = 0; w < 500 && (__atomic_load_n(&nic5.fRxRunning, __ATOMIC_ACQUIRE) != 0u || isControllerPublished()); ++w) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(__atomic_load_n(&nic5.fRxRunning, __ATOMIC_ACQUIRE) == 0u && !isControllerPublished());
+    CHECK(!stop8Done.load(std::memory_order_acquire));
+    CHECK(nic5.fInterface == &iface8 && iface8.alive.load(std::memory_order_acquire));
+    gReleaseTx.store(true, std::memory_order_release);
+    txTh.join();
+    stopTh8.join();
+    joinKernelThreads();
+    CHECK(txRc == 0u && iface8.ifnetObj.opkts == 1u && iface8.ifnetObj.oerrs == 0u);
+    CHECK(!gDetachedBeforeFlush.load() && nic5.fInterface == nullptr);
+    CHECK(nic5.outputPacket(&txPkt, nullptr) == static_cast<UInt32>(ENOBUFS));
+
+    /* 9. Concurrent status reader during stop(): stop() MUST unpublish gUsbNetController and
+     * block in waitStatusReadersDrain() until the active reader finishes. */
+    IONetworkInterface iface9;
+    gNextAttachIface = &iface9;
+    CHECK(nic5.start(nullptr));
+    Opd2515UsbNet *reader = acquireUsbNetController();
+    CHECK(reader == &nic5 && nic5.fStatusUsers == 1u);
+    std::atomic<bool> stop9Done{false};
+    gStopEnteredStatusWait.store(false);
+    std::thread stopTh9([&] {
+        gStopThreadId = std::this_thread::get_id();
+        gTrackStopSleep.store(true, std::memory_order_release);
+        nic5.stop(nullptr);
+        gTrackStopSleep.store(false, std::memory_order_release);
+        stop9Done.store(true, std::memory_order_release);
+    });
+    while (!gStopEnteredStatusWait.load(std::memory_order_acquire) && !stop9Done.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(gStopEnteredStatusWait.load(std::memory_order_acquire));
+    CHECK(!stop9Done.load(std::memory_order_acquire));
+    CHECK(acquireUsbNetController() == nullptr);
+    CHECK(nic5.fInterface == &iface9 && iface9.alive.load(std::memory_order_acquire));
+    releaseUsbNetController(reader);
+    stopTh9.join();
+    joinKernelThreads();
+    CHECK(stop9Done.load(std::memory_order_acquire));
+    CHECK(nic5.fInterface == nullptr && nic5.fStatusUsers == 0u && !isControllerPublished());
+
+    /* 10. Concurrent enable() mid-setLinkStatus() during stop(): stop() MUST wait for in-flight
+     * fLinkOps before publishing link-down and detaching iface, so Active never fires post-detach. */
+    IONetworkInterface iface10;
+    gNextAttachIface = &iface10;
+    CHECK(nic5.start(nullptr));
+    gPauseInLinkStatus.store(true);
+    gInLinkStatus.store(false);
+    gReleaseLinkStatus.store(false);
+    gLinkActiveAfterStop.store(false);
+    IOReturn enRc = -1;
+    std::thread enTh([&] { enRc = nic5.enable(&iface10); });
+    while (!gInLinkStatus.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::atomic<bool> stop10Done{false};
+    gStopEnteredLinkWait.store(false);
+    std::thread stopTh10([&] {
+        gStopThreadId = std::this_thread::get_id();
+        gTrackStopSleep.store(true, std::memory_order_release);
+        nic5.stop(nullptr);
+        gTrackStopSleep.store(false, std::memory_order_release);
+        stop10Done.store(true, std::memory_order_release);
+    });
+    while (!gStopEnteredLinkWait.load(std::memory_order_acquire) && !stop10Done.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(gStopEnteredLinkWait.load(std::memory_order_acquire));
+    CHECK(!stop10Done.load(std::memory_order_acquire));
+    CHECK(iface10.alive.load(std::memory_order_acquire));
+    gReleaseLinkStatus.store(true, std::memory_order_release);
+    enTh.join();
+    stopTh10.join();
+    joinKernelThreads();
+    CHECK(enRc == kIOReturnSuccess);
+    CHECK(!gLinkActiveAfterStop.load(std::memory_order_acquire));
+    CHECK(gLastLinkStatus.load(std::memory_order_acquire) == kIONetworkLinkValid);
+    CHECK(nic5.fLinkOps == 0u && nic5.fInterface == nullptr);
+
+    /* 11. disable() lifecycle & concurrency:
+     * (a) normal disable() clears fEnabled and publishes link-down;
+     * (b) concurrent disable() mid-setLinkStatus() blocks stop() via fLinkOps before detach;
+     * (c) post-stop disable() skips setLinkStatus() entirely. */
+    IONetworkInterface iface11;
+    gNextAttachIface = &iface11;
+    CHECK(nic5.start(nullptr));
+    CHECK(nic5.enable(&iface11) == kIOReturnSuccess);
+    CHECK(__atomic_load_n(&nic5.fEnabled, __ATOMIC_ACQUIRE) == 1u);
+    uint32_t callsBeforeDis = gLinkStatusCalls.load(std::memory_order_acquire);
+    CHECK(nic5.disable(&iface11) == kIOReturnSuccess);
+    CHECK(__atomic_load_n(&nic5.fEnabled, __ATOMIC_ACQUIRE) == 0u);
+    CHECK(gLinkStatusCalls.load(std::memory_order_acquire) == callsBeforeDis + 1u);
+    CHECK(gLastLinkStatus.load(std::memory_order_acquire) == kIONetworkLinkValid);
+
+    CHECK(nic5.enable(&iface11) == kIOReturnSuccess);
+    gPauseInLinkDown.store(true);
+    gInLinkStatus.store(false);
+    gReleaseLinkStatus.store(false);
+    IOReturn disRc = -1;
+    std::thread disTh([&] { disRc = nic5.disable(&iface11); });
+    while (!gInLinkStatus.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::atomic<bool> stop11Done{false};
+    gStopEnteredLinkWait.store(false);
+    std::thread stopTh11([&] {
+        gStopThreadId = std::this_thread::get_id();
+        gTrackStopSleep.store(true, std::memory_order_release);
+        nic5.stop(nullptr);
+        gTrackStopSleep.store(false, std::memory_order_release);
+        stop11Done.store(true, std::memory_order_release);
+    });
+    while (!gStopEnteredLinkWait.load(std::memory_order_acquire) && !stop11Done.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(gStopEnteredLinkWait.load(std::memory_order_acquire));
+    CHECK(!stop11Done.load(std::memory_order_acquire));
+    CHECK(iface11.alive.load(std::memory_order_acquire));
+    gReleaseLinkStatus.store(true, std::memory_order_release);
+    disTh.join();
+    stopTh11.join();
+    joinKernelThreads();
+    CHECK(disRc == kIOReturnSuccess && nic5.fLinkOps == 0u && nic5.fInterface == nullptr);
+    uint32_t callsAfterStop = gLinkStatusCalls.load(std::memory_order_acquire);
+    CHECK(nic5.disable(&iface11) == kIOReturnSuccess);
+    CHECK(gLinkStatusCalls.load(std::memory_order_acquire) == callsAfterStop);
+    return 0;
+}
+'''.replace("@RX_ENTRY@", rx_entry_src).replace("@RX_LOOP@", rx_loop_src).replace("@ENABLE@", en_src).replace("@DISABLE@", dis_src).replace("@OUTPUT@", out_src).replace("@STATUS_HELPERS@", stat_src).replace("@CTRL_HELPERS@", ctrl_src).replace("@START@", start_src).replace("@STOP@", stop_src)
+            cpp_file = tmp_dir / "usbnet_rx_queue.cpp"
+            bin_file = tmp_dir / "usbnet_rx_queue"
+            cpp_file.write_text(harness, encoding="utf-8")
+            c_res = subprocess.run(
+                [cxx, "-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                 str(cpp_file), "-o", str(bin_file)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
+            r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

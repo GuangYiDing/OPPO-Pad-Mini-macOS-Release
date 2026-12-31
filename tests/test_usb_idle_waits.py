@@ -173,9 +173,13 @@ static int opd2515_lpm_is_sleeping() { return sleeping; }
 static uint32_t opd2515_quiet_delay_ms(uint32_t mult) { return quiet ? 16u * mult : 0u; }
 static int mbuf_copyback(mbuf_t, int, uint32_t, const void *, int) { return 0; }
 static void IOSleep(uint32_t ms) { pass(ms); }
-struct Interface { void inputPacket(mbuf_t, uint32_t) {} };
+struct IONetworkInterface {
+    static constexpr uint32_t kInputOptionQueuePacket = 1u;
+    void inputPacket(mbuf_t, uint32_t, uint32_t = 0u) {}
+    uint32_t flushInputQueue() { return 0u; }
+};
 struct Opd2515UsbNet {
-    Interface card, *fInterface = &card;
+    IONetworkInterface card, *fInterface = &card;
     uint8_t buffer[kUsbNetFrameCap] = {}, *fRxBuf = buffer;
     volatile uint32_t fEnabled = 1u, fStopping = 0u;
     uint64_t fRxDelivered = 0, fRxErrs = 0;
