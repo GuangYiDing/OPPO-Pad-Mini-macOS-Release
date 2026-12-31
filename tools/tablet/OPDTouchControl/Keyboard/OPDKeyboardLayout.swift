@@ -21,6 +21,38 @@ enum OPDKeyboardLayer: Int {
     case symbols = 2
 }
 
+enum OPDT9PresentationPolicy {
+    /// T9 needs one compact, contiguous nine-key plane. Split and shortcut-bar
+    /// presentations have no such plane in either orientation, while docked is
+    /// suitable in portrait and must float in landscape.
+    static func targetMode(for current: OPDKeyboardPresentationMode,
+                           isLockScreen: Bool,
+                           isPortrait: Bool) -> OPDKeyboardPresentationMode {
+        guard !isLockScreen else { return current }
+        switch current {
+        case .floating:
+            return .floating
+        case .split, .bar:
+            return .floating
+        case .docked:
+            return isPortrait ? .docked : .floating
+        }
+    }
+
+    static func restoredMode(
+        saved: OPDKeyboardPresentationMode?,
+        fallback: OPDKeyboardPresentationMode
+    ) -> OPDKeyboardPresentationMode {
+        saved ?? fallback
+    }
+
+    static func allowsAutoRestore(isVisible: Bool,
+                                  presentationMode: OPDKeyboardPresentationMode,
+                                  t9Available: Bool) -> Bool {
+        isVisible && t9Available && presentationMode != .bar
+    }
+}
+
 enum OPDLandscapeLayoutStyle: Int, CaseIterable {
     case comfort = 0
     case pro = 1
@@ -1097,6 +1129,8 @@ enum OPDKeyboardLayoutBuilder {
             functions = [
                 OPDKeySpec(id: "t9_num", role: .layerSwitch(target: .numbers, label: "123"), style: .function, weight: 1.15),
                 zero, delete, space, enter,
+                OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.0,
+                           sfSymbol: "keyboard.chevron.compact.down"),
             ]
         } else {
             functions = [

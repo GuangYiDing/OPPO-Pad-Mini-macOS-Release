@@ -1020,6 +1020,8 @@ private final class OPDKeyboardMorph: NSView {
         bar.contextKind = toolbar.contextKind
         bar.quickTypeCandidates = toolbar.quickTypeCandidates
         bar.candidateState = toolbar.candidateState
+        bar.t9Available = toolbar.t9Available
+        bar.t9Enabled = toolbar.t9Enabled
         bar.isFloating = fromFloating
         addSubview(bar)
         stage.addSubview(self)
@@ -2603,6 +2605,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.floatingOrigin = nil
+                if let sf = opdBuiltinNSScreen(displayID: self.bridge?.builtinDisplayID ?? 0)?.frame {
+                    self.keyView.isPortrait = sf.height >= sf.width
+                }
+                if self.t9Enabled && !self.nativeLockSpaceActive && !self.keyView.isPortrait,
+                   self.presentationMode == .docked {
+                    // Keep the active T9 plane compact after a portrait -> landscape rotation.
+                    // t9SavedPresentationMode remains .docked so exiting T9 restores the user's mode.
+                    self.setPresentationModeTemporarily(.floating)
+                }
                 if self.isVisible {
                     self.relayoutPanel(animated: false)
                 }
@@ -4289,6 +4300,20 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             return
         }
         if modeState.shouldCollapseToBarOnDismiss(collapseToBar: collapseToBar, isLockScreen: nativeLockSpaceActive) {
+            let hadT9 = t9Enabled || t9PendingSchemaID == OPDT9Policy.schemaID || t9SavedLayer != nil
+            t9AutoEligible = false
+            t9AutoRestoreSuppressed = true
+            if hadT9 {
+                exitT9Presentation(sendSchema: true)
+                t9Available = false
+                topBarView.t9Available = false
+                keyView.resetAllInputState(sendClear: true)
+                clearSystemCandidates()
+                quickType.clear()
+                imeIPC?.send(.clearComposition)
+                handleCandidateSnapshot(.empty)
+                topBarView.quickTypeCandidates = []
+            }
             isSyncingModeState = true
             presentationMode = .bar
             isSyncingModeState = false
@@ -4702,23 +4727,32 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.clearOneShotModifiers()
         keyView.currentLayer = .letters
         keyView.isT9Mode = true
-        if presentationMode == .bar || presentationMode == .split {
-            setPresentationModeTemporarily(.docked)
-        }
         t9Enabled = true
         topBarView.t9Enabled = true
+        let t9Mode = OPDT9PresentationPolicy.targetMode(
+            for: presentationMode,
+            isLockScreen: nativeLockSpaceActive,
+            isPortrait: keyView.isPortrait
+        )
+        if t9Mode != presentationMode {
+            setPresentationModeTemporarily(t9Mode)
+        }
     }
 
-    private func restoreT9Presentation() {
-        keyView.currentLayer = t9SavedLayer ?? keyView.currentLayer
+    private func restoreT9Presentation(targetLayer: OPDKeyboardLayer? = nil) {
+        keyView.currentLayer = targetLayer ?? t9SavedLayer ?? keyView.currentLayer
         keyView.isT9Mode = false
-        if let previousMode = t9SavedPresentationMode {
-            setPresentationModeTemporarily(previousMode)
+        t9Enabled = false
+        topBarView.t9Enabled = false
+        let restoredMode = OPDT9PresentationPolicy.restoredMode(
+            saved: t9SavedPresentationMode,
+            fallback: presentationMode
+        )
+        if restoredMode != presentationMode {
+            setPresentationModeTemporarily(restoredMode)
         }
         t9SavedPresentationMode = nil
         t9SavedLayer = nil
-        t9Enabled = false
-        topBarView.t9Enabled = false
     }
 
     private func rememberT9Preference(_ preferred: Bool) {
@@ -4786,7 +4820,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     private func maybeAutoRestoreT9(from snap: OPDCandidateSnapshot) {
-        let eligible = isVisible && t9Allowed(t9Available: snap.t9Available)
+        let eligible = OPDT9PresentationPolicy.allowsAutoRestore(
+            isVisible: isVisible,
+            presentationMode: presentationMode,
+            t9Available: snap.t9Available
+        ) && t9Allowed(t9Available: snap.t9Available)
         updateT9AutoEligibility(eligible)
         guard eligible,
               snap.t9Available,
@@ -5089,8 +5127,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                         t9PendingSchemaGeneration = nil
                         let requestedLayer = t9PendingLayer
                         t9PendingLayer = nil
-                        restoreT9Presentation()
-                        if let requestedLayer { keyView.currentLayer = requestedLayer }
+                        restoreT9Presentation(targetLayer: requestedLayer)
                     } else if t9PendingSchemaID != OPDT9Policy.baseSchemaID {
                         restoreT9Presentation()
                     }

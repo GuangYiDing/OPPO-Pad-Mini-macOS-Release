@@ -56,9 +56,10 @@ final class OPDTouchBridge {
 final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
     var callouts: [(text: String, isFlick: Bool)] = []
     var bulkDeleteCount: Int = 0
+    var dismissCount: Int = 0
     var typedUnicode: [String] = []
     var requestedLayers: [OPDKeyboardLayer] = []
-    func keyboardViewDidRequestDismiss() {}
+    func keyboardViewDidRequestDismiss() { dismissCount += 1 }
     func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {}
     func keyboardViewDidRequestGlobeTap() {}
     func keyboardViewDidRequestGlobePicker(anchorRectInScreen: NSRect) {}
@@ -85,12 +86,15 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
 @MainActor
 final class MockTopBarDelegate: OPDTopBarDelegate {
     var t9Selections: [(syllable: String, generation: UInt64)] = []
+    var candidateSelections: [(index: Int, generation: UInt64)] = []
     var actions: [OPDTopBarAction] = []
 
     func topBarDidTriggerAction(_ action: OPDTopBarAction, anchorRectInScreen: NSRect) {
         actions.append(action)
     }
-    func topBarDidSelectCandidate(index: Int, generation: UInt64) {}
+    func topBarDidSelectCandidate(index: Int, generation: UInt64) {
+        candidateSelections.append((index, generation))
+    }
     func topBarDidSelectT9Alternative(syllable: String, generation: UInt64) {
         t9Selections.append((syllable, generation))
     }
@@ -292,7 +296,64 @@ func runT9HostChecks() {
     let compactT9Rows = OPDKeyboardLayoutBuilder.mainRows(
         layer: .letters, isChinese: true, compact: true, isT9Mode: true
     )
-    check(compactT9Rows[3].contains { $0.id == "t9_num" }, "Compact T9 did not expose 123")
+    check(compactT9Rows[3].contains { $0.id == "t9_num" } &&
+          compactT9Rows[3].contains { $0.role == .dismiss },
+          "Compact T9 did not expose 123 and an exit control")
+    check(OPDT9PresentationPolicy.targetMode(for: .docked, isLockScreen: false, isPortrait: true) == .docked,
+          "Portrait docked T9 presentation changed mode")
+    for mode in OPDKeyboardPresentationMode.allCases {
+        let portraitTarget = OPDT9PresentationPolicy.targetMode(
+            for: mode, isLockScreen: false, isPortrait: true
+        )
+        let landscapeTarget = OPDT9PresentationPolicy.targetMode(
+            for: mode, isLockScreen: false, isPortrait: false
+        )
+        let expectedPortrait: OPDKeyboardPresentationMode = (mode == .docked) ? .docked : .floating
+        check(portraitTarget == expectedPortrait,
+              "Portrait T9 target for \(mode) was \(portraitTarget)")
+        check(landscapeTarget == .floating,
+              "Landscape T9 did not compact \(mode) into floating mode")
+        check(OPDT9PresentationPolicy.targetMode(for: mode, isLockScreen: true, isPortrait: true) == mode,
+              "T9 changed portrait lock-screen presentation mode \(mode)")
+        check(OPDT9PresentationPolicy.targetMode(for: mode, isLockScreen: true, isPortrait: false) == mode,
+              "T9 changed landscape lock-screen presentation mode \(mode)")
+        check(OPDT9PresentationPolicy.restoredMode(saved: mode, fallback: landscapeTarget) == mode,
+              "T9 did not restore presentation mode \(mode)")
+    }
+    check(OPDT9PresentationPolicy.targetMode(for: .floating, isLockScreen: false, isPortrait: true) == .floating,
+          "T9 did not preserve an existing floating mode")
+
+    let landscapeScreen = CGRect(x: 0, y: 0, width: 1180, height: 820)
+    let landscapeFloatSize = OPDKeyboardGeometry.floatingSize(in: landscapeScreen)
+    check(landscapeFloatSize == CGSize(width: 334, height: 334),
+          "Landscape T9 floating size was not compact")
+    let rightFloat = OPDKeyboardGeometry.floatingFrame(
+        CGRect(x: landscapeScreen.maxX - landscapeFloatSize.width, y: landscapeScreen.minY + 40,
+               width: landscapeFloatSize.width, height: landscapeFloatSize.height),
+        in: landscapeScreen, snap: true)
+    let leftFloat = OPDKeyboardGeometry.floatingFrame(
+        CGRect(x: landscapeScreen.minX, y: landscapeScreen.minY + 40,
+               width: landscapeFloatSize.width, height: landscapeFloatSize.height),
+        in: landscapeScreen, snap: true)
+    check(rightFloat.maxX == landscapeScreen.maxX && leftFloat.minX == landscapeScreen.minX,
+          "Landscape T9 floating frame did not support both edge docking positions")
+
+    let compactKeyView = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 334, height: 278))
+    let compactKeyboardDelegate = MockKeyboardDelegate()
+    compactKeyView.delegate = compactKeyboardDelegate
+    compactKeyView.isChineseActive = true
+    compactKeyView.isCompactFloating = true
+    compactKeyView.isT9Mode = true
+    let compactDigits = compactKeyView.cells.filter { $0.spec.id.hasPrefix("t9_") && $0.spec.id != "t9_num" }
+    check(compactDigits.count == 10 && compactDigits.allSatisfy { $0.frame.width < 110 && $0.frame.maxX <= 334 },
+          "Compact T9 digits were stretched or clipped")
+    guard let compactDismiss = compactKeyView.cells.first(where: { $0.spec.id == "dismiss" && $0.frame.width > 0 }) else {
+        fatalError("Compact T9 exit control was missing")
+    }
+    let compactDismissPoint = NSPoint(x: compactDismiss.frame.midX, y: compactDismiss.frame.midY)
+    compactKeyView.injectSyntheticTouchDown(id: 9, point: compactDismissPoint)
+    compactKeyView.injectSyntheticTouchUp(id: 9, point: compactDismissPoint)
+    check(compactKeyboardDelegate.dismissCount == 1, "Compact T9 exit control was not clickable")
 
     let passwordItems = OPDKeyboardLayoutBuilder.topBarItems(
         context: .password, isChinese: true, quickTypeCandidates: [], compact: false,
@@ -429,6 +490,73 @@ func runT9HostChecks() {
     idleTopBar.injectSyntheticPointerTap(at: NSPoint(x: t9Item.frame.midX, y: t9Item.frame.midY))
     check(idleDelegate.actions.contains { $0 == .toggleT9 }, "Top-bar T9 switch was not clickable")
 
+    let compactTopBar = OPDTopBarView(frame: NSRect(x: 0, y: 0, width: 334, height: 56))
+    let compactTopBarDelegate = MockTopBarDelegate()
+    compactTopBar.delegate = compactTopBarDelegate
+    compactTopBar.isFloating = true
+    compactTopBar.contextKind = .normal
+    compactTopBar.isChineseActive = true
+    compactTopBar.t9Available = true
+    guard let compactT9Item = compactTopBar.debugItemSnapshots().first(where: { $0.id == "tb_t9" }) else {
+        fatalError("Compact eligible top bar did not render the T9 switch")
+    }
+    check(compactT9Item.frame.width >= 40 && compactT9Item.frame.maxX <= compactTopBar.bounds.maxX,
+          "Compact top-bar T9 switch was clipped")
+    compactTopBar.injectSyntheticPointerTap(at: NSPoint(x: compactT9Item.frame.midX, y: compactT9Item.frame.midY))
+    check(compactTopBarDelegate.actions.contains { $0 == .toggleT9 },
+          "Compact top-bar T9 switch was not clickable")
+
+    let compactComposition = OPDCandidateSnapshot(
+        isComposing: true, isAsciiMode: false, preedit: "ni hao", caretIndex: 6,
+        candidates: ["你好", "拟好", "泥嚎", "你号"], highlightedIndex: 0,
+        page: 0, isLastPage: true, generation: 77,
+        t9Alternatives: ["ni", "hao", "nihao", "nǐ hǎo"],
+        t9FilterSyllable: "ni", t9Available: true
+    )
+    compactTopBar.t9Enabled = true
+    compactTopBar.candidateState = compactComposition
+    compactTopBar.syncLayerNow()
+    let compactAlternatives = compactTopBar.debugT9AlternativeSnapshots()
+    let compactCandidatesBefore = compactTopBar.debugCandidateSnapshots()
+    let compactCandidateClip = compactTopBar.debugCandidateClipSnapshot()
+    let compactScrollBefore = compactTopBar.debugCandidateScrollOffset
+    check(compactAlternatives.count == 4,
+          "Compact T9 top bar did not render four syllable alternatives")
+    check(compactCandidatesBefore.count == 4 &&
+          compactCandidatesBefore.allSatisfy { $0.frame.width >= 44 },
+          "Compact T9 candidate chips lost their minimum tap width")
+    guard let dragAlternative = compactAlternatives.first(where: {
+        compactCandidateClip.contains(NSPoint(x: $0.frame.midX, y: $0.frame.midY))
+    }) else {
+        fatalError("Compact T9 candidate strip had no visible syllable to drag")
+    }
+    compactTopBar.injectSyntheticPointerDrag(
+        from: NSPoint(x: dragAlternative.frame.midX, y: dragAlternative.frame.midY),
+        to: NSPoint(x: dragAlternative.frame.midX - 160, y: dragAlternative.frame.midY)
+    )
+    let compactCandidatesAfter = compactTopBar.debugCandidateSnapshots()
+    check(compactTopBar.debugCandidateScrollOffset > compactScrollBefore &&
+          compactCandidatesAfter[0].frame.minX < compactCandidatesBefore[0].frame.minX,
+          "Compact T9 candidate strip did not scroll after an overflow drag")
+    guard let visibleCandidate = compactCandidatesAfter.last(where: {
+        compactCandidateClip.contains(NSPoint(x: $0.frame.midX, y: $0.frame.midY))
+    }) else {
+        fatalError("Compact T9 candidate strip had no visible chip after scrolling")
+    }
+    drainRunLoop(timeout: 0.09) { false }
+    compactTopBar.injectSyntheticPointerTap(at: NSPoint(x: visibleCandidate.frame.midX, y: visibleCandidate.frame.midY))
+    check(compactTopBarDelegate.candidateSelections.count == 1,
+          "Compact T9 drag followed by a tap must select exactly one candidate")
+    guard let selectedCandidate = compactTopBarDelegate.candidateSelections.last,
+          selectedCandidate.index >= 0,
+          selectedCandidate.index < compactComposition.candidates.count else {
+        fatalError("Compact T9 candidate chip did not report a valid selection")
+    }
+    check(selectedCandidate.generation == compactComposition.generation &&
+          selectedCandidate.index == visibleCandidate.index &&
+          compactComposition.candidates[selectedCandidate.index] == visibleCandidate.text,
+          "Compact T9 candidate chip selected the wrong index or text after scrolling")
+
     // Separate T9 alternative chips and current-generation callback.
     let topBar = OPDTopBarView(frame: NSRect(x: 0, y: 0, width: 668, height: 44))
     let topBarDelegate = MockTopBarDelegate()
@@ -456,11 +584,22 @@ func runT9HostChecks() {
     pendingSchema = nil
     check(OPDT9Policy.acceptsSchemaRequest(schemaID: OPDT9Policy.schemaID, generation: 56, current: 56),
           "T9 could not be re-entered after a failed schema response")
+    check(!OPDT9PresentationPolicy.allowsAutoRestore(
+        isVisible: true, presentationMode: .bar, t9Available: true
+    ) && OPDT9PresentationPolicy.allowsAutoRestore(
+        isVisible: true, presentationMode: .floating, t9Available: true
+    ), "Shortcut-bar collapse could auto-restore T9")
+    check(OPDT9PresentationPolicy.targetMode(
+        for: .docked, isLockScreen: false, isPortrait: false
+    ) == .floating, "Landscape rotation left docked T9 full-width")
     topBar.t9Enabled = true
+    topBar.isFloating = true
+    topBar.frame.size = NSSize(width: 334, height: 56)
     topBar.candidateState = snapshot
     topBar.syncLayerNow()
     let alternatives = topBar.debugT9AlternativeSnapshots()
-    check(alternatives.count == 2, "T9 alternatives were not rendered as separate chips")
+    check(alternatives.count == 2 && alternatives.allSatisfy { $0.frame.minX >= 0 && $0.frame.maxX <= topBar.bounds.maxX },
+          "Compact T9 alternatives were not rendered as visible chips")
     topBar.injectSyntheticPointerTap(at: NSPoint(x: alternatives[1].frame.midX,
                                                   y: alternatives[1].frame.midY))
     check(topBarDelegate.t9Selections.count == 1 &&
@@ -933,6 +1072,10 @@ func runAll() {
           "Transition-only controls must fade across the middle of the pinch")
     let mini = keyView.transitionEndpoint(size: CGSize(width: 334, height: 278), floating: true)
     let full = keyView.transitionEndpoint(size: CGSize(width: 1260, height: 366), floating: false)
+    keyView.isT9Mode = true
+    let t9Endpoint = keyView.transitionEndpoint(size: CGSize(width: 334, height: 278), floating: true)
+    check(t9Endpoint.isT9Mode, "Transition endpoint dropped isT9Mode")
+    keyView.isT9Mode = false
     let transition = OPDKeyplaneTransition(small: mini.transitionPlane()!, full: full.transitionPlane()!)
     CATransaction.begin()
     CATransaction.setDisableActions(true)

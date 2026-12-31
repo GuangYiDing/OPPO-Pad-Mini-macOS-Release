@@ -2763,6 +2763,7 @@ final class OPDMultiTouchKeyView: NSView {
         other.japaneseMode = japaneseMode
         other.smallKana = smallKana
         other.currentLayer = currentLayer
+        other.isT9Mode = isT9Mode
         other.modifierTracker = modifierTracker
         other.isCapsLockOn = isCapsLockOn
         other.isCompactFloating = floating
@@ -2870,7 +2871,8 @@ final class OPDMultiTouchKeyView: NSView {
             }
             return nil
         }
-        if isCompactFloating && [.globe, .dictation, .dismiss].contains(cell.spec.role) { return nil }
+        if isCompactFloating && [.globe, .dictation].contains(cell.spec.role) { return nil }
+        if isCompactFloating && cell.spec.role == .dismiss && !isT9Mode { return nil }
         if cursorTrackpadActive { return CGColor(gray: 1, alpha: isDarkAppearance ? 0.08 : 0.32) }
         if usesAccent(cell) {
             return nsColor(pressed ? palette.accentKeyPressedBg : palette.accentKeyBg).cgColor

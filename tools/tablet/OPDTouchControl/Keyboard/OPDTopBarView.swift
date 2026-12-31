@@ -326,6 +326,10 @@ final class OPDTopBarView: NSView {
         }
     }
 
+    func debugCandidateClipSnapshot() -> NSRect { candidateClipRect }
+
+    var debugCandidateScrollOffset: CGFloat { scrollOffsetX }
+
     private var pressedID: String?
     private var pressedCandidateIdx: Int?
     private var pressedT9Alternative: String?
@@ -606,6 +610,12 @@ final class OPDTopBarView: NSView {
     func injectSyntheticPointerTap(at pt: NSPoint) {
         handlePointerDown(at: pt)
         handlePointerUp(at: pt, cancelled: false)
+    }
+
+    func injectSyntheticPointerDrag(from start: NSPoint, to end: NSPoint) {
+        handlePointerDown(at: start)
+        handlePointerMove(to: end)
+        handlePointerUp(at: end, cancelled: false)
     }
 
     // MARK: - Pure Sublayer Rendering (Per-Chip Native BGRA8 Cache, Zero 1 MB Full-Bar Upload!)
