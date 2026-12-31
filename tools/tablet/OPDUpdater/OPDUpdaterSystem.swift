@@ -1651,37 +1651,48 @@ public final class OPDUpdaterEngine {
         }
     }
 
+    private static func checkLocalPackage(_ pkg: OPDLocalPackage) -> OPDCheckResult {
+        let st = status()
+        let state = OPDSystemProbe.loadState()
+        let blockers = OPDBreakingGate.evaluate(
+            manifest: pkg.manifest,
+            buildInfo: st.buildInfo,
+            efiVersion: st.efiVersion,
+            firmwareVerifier: verifyFirmware,
+            rootContentDigestProvider: {
+                resolveLiveRootContentSha256(buildInfo: st.buildInfo, currentSlot: st.currentSlot)
+            }
+        )
+        let diff = OPDDiffPlanner.plan(
+            manifest: pkg.manifest,
+            installedEspHashes: st.installedComponentSha256,
+            installedCompanionHashes: state.installedCompanionSha256
+        )
+        // Bare images have a synthetic release name. Signed packages follow the
+        // online comparison, while explicit installs still depend on blockers alone.
+        let available = pkg.source == "local_bootimg" || pkg.manifest.hasUpdate(
+            for: st.buildInfo, diff: diff, installedCompanionHashes: state.installedCompanionSha256
+        )
+        return OPDCheckResult(
+            source: pkg.source,
+            releaseTag: pkg.manifest.release,
+            signatureVerified: pkg.signatureVerified,
+            updateAvailable: available,
+            canInstall: blockers.isEmpty,
+            manifest: pkg.manifest,
+            blockers: blockers,
+            diffPlan: diff
+        )
+    }
+
     public static func check(channel: OPDOtaChannel, localPath: String? = nil, exactTag: String? = nil, ossOnly: Bool = false) throws -> OPDCheckResult {
+        if let lp = localPath, !lp.isEmpty {
+            return checkLocalPackage(try OPDLocalPackage.load(from: lp))
+        }
         let st = status()
         let state = OPDSystemProbe.loadState()
         let rootContentProvider: () -> String? = {
             resolveLiveRootContentSha256(buildInfo: st.buildInfo, currentSlot: st.currentSlot)
-        }
-
-        if let lp = localPath, !lp.isEmpty {
-            let pkg = try OPDLocalPackage.load(from: lp)
-            let blockers = OPDBreakingGate.evaluate(
-                manifest: pkg.manifest,
-                buildInfo: st.buildInfo,
-                efiVersion: st.efiVersion,
-                firmwareVerifier: verifyFirmware,
-                rootContentDigestProvider: rootContentProvider
-            )
-            let diff = OPDDiffPlanner.plan(
-                manifest: pkg.manifest,
-                installedEspHashes: st.installedComponentSha256,
-                installedCompanionHashes: state.installedCompanionSha256
-            )
-            return OPDCheckResult(
-                source: pkg.source,
-                releaseTag: pkg.manifest.release,
-                signatureVerified: pkg.signatureVerified,
-                updateAvailable: true,
-                canInstall: blockers.isEmpty,
-                manifest: pkg.manifest,
-                blockers: blockers,
-                diffPlan: diff
-            )
         }
 
         if channel == .prerelease, let gitRef = OPDGitMainHelper.normalizeGitMainRef(exactTag) {
@@ -1805,19 +1816,7 @@ public final class OPDUpdaterEngine {
         let localPkg: OPDLocalPackage? = (localPath != nil && !localPath!.isEmpty) ? try OPDLocalPackage.load(from: localPath!) : nil
         let checkRes: OPDCheckResult
         if let pkg = localPkg {
-            let st = status()
-            let state = OPDSystemProbe.loadState()
-            let blockers = OPDBreakingGate.evaluate(
-                manifest: pkg.manifest,
-                buildInfo: st.buildInfo,
-                efiVersion: st.efiVersion,
-                firmwareVerifier: verifyFirmware,
-                rootContentDigestProvider: {
-                    resolveLiveRootContentSha256(buildInfo: st.buildInfo, currentSlot: st.currentSlot)
-                }
-            )
-            let diff = OPDDiffPlanner.plan(manifest: pkg.manifest, installedEspHashes: st.installedComponentSha256, installedCompanionHashes: state.installedCompanionSha256)
-            checkRes = OPDCheckResult(source: pkg.source, releaseTag: pkg.manifest.release, signatureVerified: pkg.signatureVerified, updateAvailable: true, canInstall: blockers.isEmpty, manifest: pkg.manifest, blockers: blockers, diffPlan: diff)
+            checkRes = checkLocalPackage(pkg)
         } else {
             checkRes = try check(channel: channel, localPath: nil, exactTag: releaseTag, ossOnly: ossOnly)
         }
