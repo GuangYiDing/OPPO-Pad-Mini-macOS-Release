@@ -790,6 +790,97 @@ def safe_extract_tarball(tar_path: Path, dst_dir: Path) -> None:
                     os.chmod(dest, m.mode & 0o755)
 
 
+_NM_ROUTE_KEYS = ("agx-nmone", "agx-nmv2")
+_NM_ROUTE_ON = ["agx-nmone=0", "agx-nmv2=/"]
+_NM_BINARY_ENTRY = "GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal"
+_NM_INFO_PLIST_ENTRY = "GPUBundles/NMAdrenoMetal.bundle/Contents/Info.plist"
+_NM_MAX_BOOT_ARGS = 1019
+
+
+def _apply_nm_route_args(kernel_args: str, on: bool) -> str:
+    """Pure Python 3.9+ helper: add (on=True) or strip (on=False) NativeMetal selectors."""
+    words = [w for w in kernel_args.split() if w.split("=", 1)[0] not in _NM_ROUTE_KEYS]
+    out = " ".join(words + (_NM_ROUTE_ON if on else []))
+    if len(out.encode("utf-8")) > _NM_MAX_BOOT_ARGS:
+        raise ValueError(f"boot-args too long after NativeMetal routing: {len(out.encode('utf-8'))} B > {_NM_MAX_BOOT_ARGS} B")
+    return out
+
+
+def _load_pri_module(scripts_dir: Path | None):
+    """Load prepare_runtime_inputs.py strictly preferring scripts_dir over the bundled copy."""
+    import importlib.util
+
+    candidates: list[Path] = []
+    if scripts_dir is not None:
+        candidates.append(scripts_dir / "prepare_runtime_inputs.py")
+    candidates.append(Path(__file__).resolve().parent / "prepare_runtime_inputs.py")
+    for cand in candidates:
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("_opd_ota_pri", str(cand))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    return None
+
+
+def resolve_ota_kernel_args(
+    kernel_args: str,
+    gpuaddon: Path,
+    trustcache: Path,
+    scripts_dir: Path | None = None,
+) -> str:
+    """Route on-device OTA boots to NativeMetal iff gpuaddon+trustcache verify its exact CDHash.
+
+    Python 3.9+ compatible (no tomllib/nativemetal import). Extracts and hashes ONLY the
+    NMAdrenoMetal Mach-O executable (and verifies Contents/Info.plist presence), matching its
+    CDHash against every module in kernel.macho.trustcache (supporting both nativemetal's
+    dedicated module and prepare_ota_gpu's owner trust module). Fail-closed: strips stale
+    agx-nmone/agx-nmv2 selectors whenever NativeMetal is absent or untrusted.
+    """
+    fallback = _apply_nm_route_args(kernel_args, on=False)
+    if not (gpuaddon.is_file() and trustcache.is_file()):
+        return fallback
+    try:
+        pri = _load_pri_module(scripts_dir)
+        if pri is None:
+            print("[ota_local_build] WARN: prepare_runtime_inputs.py not found; keeping Turnip args", file=sys.stderr)
+            return fallback
+        meta = pri.validate_gpu_addon(gpuaddon)
+        entries = meta.get("entries", [])
+        if not (
+            meta.get("has_native_adreno_metal")
+            and meta.get("has_nativemetal")
+            and bool(meta.get("nativemetal_component"))
+            and "GPUBundles/NativeAdrenoMetal.primelist" in entries
+            and _NM_INFO_PLIST_ENTRY in entries
+        ):
+            return fallback
+        trusted_set = pri.trust_bundle_cdhashes(trustcache)
+        nm_body: bytes | None = None
+        for name, _, body in pri._addon_records(gpuaddon):
+            if name == _NM_BINARY_ENTRY:
+                nm_body = body
+                break
+        if nm_body is None:
+            return fallback
+        with tempfile.TemporaryDirectory(prefix="opd-ota-nm-cdhash-") as td:
+            tmp_bin = Path(td) / "NMAdrenoMetal"
+            tmp_bin.write_bytes(nm_body)
+            nm_cdhash = pri._codesign_cdhash(tmp_bin)
+        if nm_cdhash and nm_cdhash in trusted_set:
+            return _apply_nm_route_args(kernel_args, on=True)
+        print(
+            f"[ota_local_build] WARN: NMAdrenoMetal present in {gpuaddon.name} but CDHash "
+            f"{nm_cdhash or '<missing>'} is not in {trustcache.name}; falling back to Turnip",
+            file=sys.stderr,
+        )
+        return fallback
+    except Exception as exc:
+        print(f"[ota_local_build] WARN: NativeMetal OTA verification failed ({exc}); falling back to Turnip", file=sys.stderr)
+        return fallback
+
+
 def extract_payloads_from_fat32(payload_img: Path, out_dir: Path, scripts_dir: Path | None = None) -> tuple[str, list[dict[str, Any]]]:
     """Extract the 5 ESP payload files + kernel_args directly from UniXNU's FAT32 payload.img."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1362,6 +1453,12 @@ def build_from_source_tarball(
 
         emit_progress(progress, "local_build", "提取本机编译的 5 项内核载荷并计算 SHA-256…", 0.60)
         kernel_args, components = extract_payloads_from_fat32(payload_img, out_dir, src_root / "scripts")
+        kernel_args = resolve_ota_kernel_args(
+            kernel_args,
+            out_dir / "kernel.macho.gpuaddon",
+            out_dir / "kernel.macho.trustcache",
+            src_root / "scripts",
+        )
         if norm_cam_cdhash:
             helper = _load_runtime_helper(runtime_helper_dirs)
             if helper is None:

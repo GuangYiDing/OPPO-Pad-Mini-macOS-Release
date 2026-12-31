@@ -172,11 +172,11 @@ class MetalParityHostTests(unittest.TestCase):
         }
         for k, v in expected.items():
             self.assertEqual(res["kernel_flags"].get(k), v, k)
-        # Hot-Toggle safety: agx-nm-epilogue must default OFF (uint32_t v = 0)
+        # Phase B mainline default ON: agx-nm-epilogue defaults to 1 with agx-nm-epilogue=0 hot-fallback
         agx_txt = vmp.AGX_CPP.read_text(encoding="utf-8")
         self.assertIn('PE_parse_boot_argn("agx-nm-epilogue", &v, sizeof(v))', agx_txt)
         m_ep = agx_txt.split("agx_nm_epilogue(void)", 1)[1].split("}", 1)[0]
-        self.assertIn("uint32_t v = 0;", m_ep)
+        self.assertIn("uint32_t v = 1;", m_ep)
 
     def test_upstream_vs_fork_abi_bit_collision_detection(self) -> None:
         # Synced Fork PR #2 (342da753) must have zero bit collisions with upstream 2ff51c48

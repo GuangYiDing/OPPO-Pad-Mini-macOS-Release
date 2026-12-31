@@ -12,7 +12,7 @@
 #   bash scripts/build_and_audit.sh --skip-gate-c        # skip Gate C in [3/3] audit (used when Gate C already passed)
 #   bash scripts/build_and_audit.sh --skip-companion-sync # skip automatic stale companion kit repack check
 #   bash scripts/build_and_audit.sh --prebuilt auto|<dir> # hydrate verified unlinked prebuilt .o/.a before local link
-#   bash scripts/build_and_audit.sh --gpu-backend nativemetal  # RAM image on NativeMetal; default: turnip
+#   bash scripts/build_and_audit.sh --gpu-backend turnip       # Fallback RAM image on AdrenoMetal/Turnip; default: nativemetal
 #   bash scripts/build_and_audit.sh --output out/foo.img
 set -euo pipefail
 
@@ -30,7 +30,8 @@ SKIP_COMPANION_SYNC="${OPD_SKIP_COMPANION_SYNC:-0}"
 PREBUILT_SPEC="${OPD_PREBUILT_DIR:-}"
 OUTPUT_IMG="out/opd2515-stage6b.img"
 OUTPUT_IMG_EXPLICIT=0
-GPU_BACKEND=turnip
+GPU_BACKEND=nativemetal
+GPU_BACKEND_EXPLICIT=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -49,7 +50,7 @@ while [[ $# -gt 0 ]]; do
       PREBUILT_SPEC="$2"; shift 2 ;;
     --gpu-backend)
       case "${2:-}" in
-        turnip|nativemetal) GPU_BACKEND="$2"; shift 2 ;;
+        turnip|nativemetal) GPU_BACKEND="$2"; GPU_BACKEND_EXPLICIT=1; shift 2 ;;
         *) echo "ERROR: --gpu-backend expects turnip or nativemetal" >&2; exit 2 ;;
       esac ;;
     --output)              OUTPUT_IMG="$2"; OUTPUT_IMG_EXPLICIT=1; shift 2 ;;
@@ -70,8 +71,8 @@ if [[ "$MODE_COUNT" -gt 1 ]]; then
   exit 2
 fi
 
-if [[ "$GPU_BACKEND" == nativemetal && ( "$BUILD_ONLY" -eq 1 || "$AUDIT_ONLY" -eq 1 ) ]]; then
-  echo "ERROR: --gpu-backend nativemetal requires packing a RAM image" >&2
+if [[ "$GPU_BACKEND_EXPLICIT" -eq 1 && "$AUDIT_ONLY" -eq 1 ]]; then
+  echo "ERROR: --gpu-backend $GPU_BACKEND cannot be combined with --audit-only" >&2
   exit 2
 fi
 
@@ -84,8 +85,8 @@ if [[ -f "$ROOT/scripts/setup_worktree.sh" ]]; then
   fi
 fi
 
-if [[ "$GPU_BACKEND" == nativemetal && "$OUTPUT_IMG_EXPLICIT" -eq 0 ]]; then
-  OUTPUT_IMG="${OUTPUT_IMG%.img}-nativemetal.img"
+if [[ "$GPU_BACKEND" == turnip && "$OUTPUT_IMG_EXPLICIT" -eq 0 ]]; then
+  OUTPUT_IMG="${OUTPUT_IMG%.img}-turnip.img"
 fi
 
 # Serialize concurrent builds targeting the same work/UniXNU tree WITHOUT holding the tablet device lease.
@@ -140,7 +141,11 @@ T_START=$SECONDS
 if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 && "$SKIP_COMPANION_SYNC" -eq 0 && -f "$ROOT/scripts/companion_freshness.py" ]]; then
   echo "==> [Pre] Checking companion kit freshness (auto-repack if stale on Developer ID host)..."
   T_COMP=$SECONDS
-  python3 "$ROOT/scripts/companion_freshness.py" sync --if-developer-id --refresh-trust
+  COMP_SYNC_ARGS=(sync --if-developer-id --refresh-trust)
+  if [[ "$GPU_BACKEND" == turnip ]]; then
+    COMP_SYNC_ARGS+=(--without-nativemetal)
+  fi
+  python3 "$ROOT/scripts/companion_freshness.py" "${COMP_SYNC_ARGS[@]}"
   echo "    done in $((SECONDS - T_COMP))s"
 fi
 
@@ -240,6 +245,11 @@ if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 ]]; then
     PAYLOAD_LC_ALL="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import ota_toolchain as otc; print(otc.mtools_subprocess_env({"LC_ALL": "C"}).get("LC_ALL", "C"))' "$ROOT/scripts" 2>/dev/null || echo "C")"
     LC_ALL="$PAYLOAD_LC_ALL" LANG="$PAYLOAD_LC_ALL" UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu payload
   )
+  if [[ "$GPU_BACKEND" == nativemetal ]]; then
+    # Pre-warm pinned NMAdrenoMetal.bundle offline in Stage 1 (outside any dev_cycle.sh device lease),
+    # skipping immediately when runtime/ already stages a matching or --checkout trusted bundle.
+    python3 "$ROOT/scripts/nativemetal.py" warm
+  fi
   echo "    done in $((SECONDS - T1))s"
 fi
 

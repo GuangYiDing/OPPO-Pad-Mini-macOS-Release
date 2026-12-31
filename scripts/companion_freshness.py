@@ -395,6 +395,7 @@ def sync_companions(
     *,
     all_if_stale: bool = False,
     refresh_trust: bool = False,
+    without_nativemetal: bool = False,
     if_developer_id: bool = False,
     dry_run: bool = False,
     only_kits: set[str] | None = None,
@@ -439,6 +440,8 @@ def sync_companions(
         inputs_dir = repo_root / "inputs"
         if prep_script.is_file() and inputs_dir.is_dir():
             trust_cmd = [sys.executable, str(prep_script), "build-gpu-and-trust"]
+            if without_nativemetal:
+                trust_cmd.append("--without-nativemetal")
             if dry_run:
                 print(f"[dry-run] Would run: {' '.join(trust_cmd)}")
             else:
@@ -516,6 +519,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Also run prepare_runtime_inputs.py build-gpu-and-trust if OPDCamera was rebuilt",
     )
     p_sync.add_argument(
+        "--without-nativemetal",
+        action="store_true",
+        help="Forward --without-nativemetal to build-gpu-and-trust during --refresh-trust",
+    )
+    p_sync.add_argument(
         "--if-developer-id",
         action="store_true",
         help="Auto-repack only when a Developer ID Application cert is present (or OPD_AUTO_SYNC_COMPANIONS=1)",
@@ -563,6 +571,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             root,
             all_if_stale=args.all_if_stale,
             refresh_trust=args.refresh_trust,
+            without_nativemetal=args.without_nativemetal,
             if_developer_id=args.if_developer_id,
             dry_run=args.dry_run,
             only_kits=only_kits,
