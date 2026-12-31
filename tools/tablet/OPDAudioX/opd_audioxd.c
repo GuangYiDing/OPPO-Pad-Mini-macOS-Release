@@ -505,6 +505,7 @@ static void write_status_file(DaemonCtx *ctx, int vol_idx) {
             ctx->config.responsive ? "responsive" : "stock", ctx->eq_preamp_db);
     fprintf(fp,"eq_gains=");
     for(unsigned i=0;i<PEQ_N;i++) fprintf(fp,"%s%.6g",i?",":"",ctx->config.gains[i]);
+    fprintf(fp,"\neq_scene_error=%d",ctx->engine_config_error);
     fprintf(fp,"\neq_config_error=%d\neq_native_supported=%d\n",ctx->rejected_valid || ctx->engine_config_error,
             audiox_engine_native_geq_supported(ctx->eng));
     fclose(fp);
@@ -542,7 +543,8 @@ int main(int argc, char **argv) {
     ctx.want_bypass = 0;
     ctx.config=audiox_config_default(tuning);
     AudioxTuningConfig saved;
-    if(audiox_config_read(AUDIOX_TUNING_CONFIG,&saved)==0)ctx.config=saved;
+    struct timespec last_revision={0};
+    if(audiox_config_read_revision(AUDIOX_TUNING_CONFIG,&saved,&last_revision)==0)ctx.config=saved;
     PersonalEq initial_eq;
     if(audiox_config_prepare(&ctx.config,&initial_eq)!=0) {
         fprintf(stderr,"[opd-audioxd] optional tuning initialization failed; using stock\n");
@@ -635,7 +637,10 @@ int main(int argc, char **argv) {
         if(now-last_tuning_us>=100000ull) {
             last_tuning_us=now;
             AudioxTuningConfig requested;
-            if(audiox_config_read(AUDIOX_TUNING_CONFIG,&requested)==0) {
+            struct timespec revision;
+            if(audiox_config_read_revision(AUDIOX_TUNING_CONFIG,&requested,&revision)==0) {
+                if(!audiox_same_revision(last_revision,revision)) ctx.rejected_valid=0;
+                last_revision=revision;
                 if(audiox_config_equal(&requested,&ctx.config)) ctx.rejected_valid=0;
                 else if(!ctx.rejected_valid || !audiox_config_equal(&requested,&ctx.rejected_config)) {
                     const int eq_changed=requested.profile!=ctx.config.profile ||
@@ -647,8 +652,7 @@ int main(int argc, char **argv) {
                         if(audiox_config_prepare(&requested,&prepared)!=0) {
                             ctx.rejected_config=requested;ctx.rejected_valid=1;
                         } else {
-                            const int native_transition=eq_changed &&
-                                (requested.profile==AUDIOX_TUNING_NATIVE || ctx.config.profile==AUDIOX_TUNING_NATIVE);
+                            const int native_transition=eq_changed && audiox_update_vendor(requested.profile);
                             const double next_preamp=tuning_preamp(&requested,&prepared);
                             int rc=0;
                             if(native_transition) {
@@ -676,6 +680,7 @@ int main(int argc, char **argv) {
                             } else if(!local_changed || audiox_mailbox_publish(&ctx.eq_mailbox,render_profile(requested.profile),&prepared)) {
                                 ctx.rejected_valid=0;
                                 ctx.config=requested;ctx.eq_preamp_db=next_preamp;
+                                if(!audiox_update_vendor(requested.profile))ctx.engine_config_error=0;
                             }
                         }
                     }
@@ -696,7 +701,8 @@ int main(int argc, char **argv) {
         }
 
         // 3. Reconfigure OplusAudioX when scene or volume level changes
-        if (ctx.want_scene != applied_scene || vol_idx != applied_vol_idx) {
+        if (audiox_update_vendor(ctx.config.profile) &&
+            (ctx.want_scene != applied_scene || vol_idx != applied_vol_idx)) {
             pthread_mutex_lock(&ctx.eng_lock);
             int rc = configure_for_tuning(&ctx,ctx.want_scene,vol_idx,&ctx.config,ctx.eq_preamp_db);
             pthread_mutex_unlock(&ctx.eng_lock);

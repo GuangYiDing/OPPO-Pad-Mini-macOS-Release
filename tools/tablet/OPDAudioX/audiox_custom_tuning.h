@@ -109,11 +109,31 @@ static inline int audiox_config_open(const char *path,int flags,int lock) {
     }
     return fd;
 }
-static inline int audiox_config_read(const char *path,AudioxTuningConfig *c) {
+static inline int audiox_config_read_revision(const char *path,AudioxTuningConfig *c,struct timespec *revision) {
     int fd=audiox_config_open(path,O_RDONLY,LOCK_SH);if(fd<0)return -1;
+    if(revision) {
+        struct stat st;
+        if(fstat(fd,&st)!=0){close(fd);return -1;}
+#ifdef __APPLE__
+        *revision=st.st_mtimespec;
+#else
+        *revision=st.st_mtim;
+#endif
+    }
     char buf[AUDIOX_CONFIG_BYTES];ssize_t n=read(fd,buf,sizeof(buf));close(fd);
     if(n<=0 || n>=(ssize_t)sizeof(buf) || memchr(buf,'\0',(size_t)n))return -1;
     buf[n]='\0';return audiox_config_parse(buf,c);
+}
+static inline int audiox_config_read(const char *path,AudioxTuningConfig *c) {
+    return audiox_config_read_revision(path,c,NULL);
+}
+static inline int audiox_same_revision(struct timespec a,struct timespec b) {
+    return a.tv_sec==b.tv_sec && a.tv_nsec==b.tv_nsec;
+}
+// Keep the current vendor endpoint intact while blending into the local EQ.
+// Returning to stock must explicitly clear any GEQ still held by the engine.
+static inline int audiox_update_vendor(AudioxTuning next) {
+    return next==AUDIOX_TUNING_NATIVE || next==AUDIOX_TUNING_STOCK;
 }
 static inline int audiox_store_record(int fd,const char *buf,ssize_t length) {
     ssize_t done=0;

@@ -131,6 +131,11 @@ static void test_custom_config(void) {
     char path[]="/tmp/opd-audiox-config-test.XXXXXX";
     int fd=mkstemp(path);assert(fd>=0);close(fd);
     assert(audiox_config_write(path,&c)==0 && audiox_config_read(path,&round)==0 && audiox_config_equal(&c,&round));
+    struct timespec revision;
+    assert(audiox_config_read_revision(path,&round,&revision)==0);
+    assert(audiox_same_revision(revision,revision));
+    struct timespec retry=revision;retry.tv_sec++;
+    assert(!audiox_same_revision(revision,retry));
     fail_sync=1;
     AudioxTuningConfig replacement=audiox_config_default(AUDIOX_TUNING_STOCK);
     assert(audiox_config_write(path,&replacement)!=0);
@@ -164,6 +169,13 @@ static void test_live_transition(void) {
     assert(audiox_mailbox_publish(&m,AUDIOX_TUNING_CUSTOM,&eq)==1);
     assert(audiox_mailbox_publish(&m,AUDIOX_TUNING_WARM,&eq)==0);
     audiox_live_eq_accept(&rt,&m,0);assert(rt.fading && audiox_live_eq_needs_stock(&rt));
+    assert(!audiox_update_vendor(AUDIOX_TUNING_CUSTOM));
+    assert(audiox_update_vendor(AUDIOX_TUNING_STOCK) && audiox_update_vendor(AUDIOX_TUNING_NATIVE));
+    AudioxLiveEq endpoint=rt;
+    stock[0]=.1f;
+    audiox_live_eq_render(&endpoint,in,stock,out,480);
+    assert(fabsf(out[0]-.1f)<.001f);
+    stock[0]=.4f;
     AudioxLiveEq failed=rt;
     failed.next.preamp=.5;
     audiox_live_eq_render(&failed,in,NULL,out,480);

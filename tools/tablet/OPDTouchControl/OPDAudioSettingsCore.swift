@@ -124,6 +124,7 @@ public struct OPDAudioXStatus: Equatable {
     public var equalizer: OPDAudioEQConfig? = nil
     public var eqPreampDB: Double? = nil
     public var eqConfigError: Bool = false
+    public var sceneConfigError: Bool? = nil
     public var nativeEQSupported: Bool = false
     public var effectiveVolumeMapping: String? = nil
 
@@ -196,6 +197,7 @@ public struct OPDAudioXStatus: Equatable {
             result.eqPreampDB = preamp
         }
         result.eqConfigError = eqFields["eq_config_error"] == "1"
+        result.sceneConfigError = eqFields["eq_scene_error"].map { $0 != "0" }
         result.nativeEQSupported = eqFields["eq_native_supported"] == "1"
         return recognized > 0 ? result : nil
     }
@@ -274,7 +276,7 @@ public struct OPDAudioXControlExpectation: Equatable, Sendable {
     public func matches(status: OPDAudioXStatus?, route: OPDAudioXOutputRoute) -> Bool {
         if scene != nil || bypass != nil {
             guard let status, status.alive else { return false }
-            if let scene, status.scene != scene || status.eqConfigError { return false }
+            if let scene, status.scene != scene || (status.sceneConfigError ?? status.eqConfigError) { return false }
             if let bypass, status.bypass != bypass { return false }
         }
         if let useAudioX {

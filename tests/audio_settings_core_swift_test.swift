@@ -172,6 +172,10 @@ private func testEqualizer() {
     var failed = OPDAudioXStatus(alive: true, scene: .movie)
     failed.eqConfigError = true
     check(!OPDAudioXControlExpectation(scene: .movie).matches(status: failed, route: .audiox), "failed scene must not be acknowledged")
+    let fallback = OPDAudioXStatus.parse("alive=1\nscene=music\neq_config_error=1\neq_scene_error=0")
+    check(OPDAudioXControlExpectation(scene: .music).matches(status: fallback, route: .audiox), "stock scene despite unsupported GEQ")
+    failed.sceneConfigError = true
+    check(!OPDAudioXControlExpectation(scene: .movie).matches(status: failed, route: .audiox), "explicit scene failure")
     check(!OPDAudioEQPreset(name: "a" + String(repeating: "\u{301}", count: 8192), gains: custom.gains).isValid, "bound grapheme bytes")
     let data=try? JSONEncoder().encode([preset,preset,OPDAudioEQPreset(name:"",gains:custom.gains)])
     check(OPDAudioEQPresetLibrary.decode(data)==[preset],"deduplicate and discard invalid presets")
