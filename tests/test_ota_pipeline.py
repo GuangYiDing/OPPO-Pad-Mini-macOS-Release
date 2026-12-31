@@ -1306,7 +1306,7 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         # Create a REAL FAT32 image with an LFN entry attached to the volume label:
         # first try LC_ALL=C mformat (reproduces Homebrew mtools 4.0.51 directly), and if
         # host mtools is clean, inject a real LFN directory entry immediately before the
-        # root volume-label entry (0x08 attr) so real /sbin/fsck_msdos -n reproduces rc=206.
+        # root volume-label entry so real /sbin/fsck_msdos -n reproduces rc=206.
         mformat_bin = shutil.which("mformat")
         created_lfn = False
         if mformat_bin and shutil.which("mmd") and shutil.which("mcopy"):
@@ -1341,11 +1341,12 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
             fatsz = struct.unpack_from("<I", raw, 36)[0]
             root_clus = struct.unpack_from("<I", raw, 44)[0]
             root_off = (rsvd + nfats * fatsz + (root_clus - 2) * spc) * bps
-            # Shift existing root directory entries down by 32 bytes and insert an LFN entry
-            # directly before the 0x08 volume label entry at slot 0.
+            # Insert the LFN before the label. macOS newfs_msdos can also set
+            # ATTR_ARCHIVE (0x20) on the ATTR_VOLUME_ID (0x08) entry.
             root_cluster = bytearray(raw[root_off : root_off + bps * spc])
             vol_entry = bytes(root_cluster[0:32])
-            self.assertEqual(vol_entry[11], 0x08, "expected FAT32 volume label at root entry 0")
+            self.assertEqual(vol_entry[:11], b"UNIXNU_ESP ", "expected test volume name at root entry 0")
+            self.assertIn(vol_entry[11], (0x08, 0x28), "expected FAT32 volume label at root entry 0")
             chk = 0
             for b in vol_entry[:11]:
                 chk = (((chk & 1) << 7) + (chk >> 1) + b) & 0xFF
