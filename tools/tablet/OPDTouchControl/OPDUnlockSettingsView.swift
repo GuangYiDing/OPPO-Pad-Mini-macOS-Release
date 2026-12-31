@@ -1056,7 +1056,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
         let err = (resp?["error"] as? String) ?? fallback
         if let detail = (resp?["detail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !detail.isEmpty, detail != err {
-            return "\(err)（\(detail)）"
+            return OPDL10n.s(en: "\(err) (\(detail))", zh: "\(err)（\(detail)）")
         }
         return err
     }
@@ -1080,8 +1080,14 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     self.feedbackText = OPDL10n.s(en: "Native login screen restored", zh: "已安全还原原生登录界面")
                     completion(true, self.feedbackText)
                 } else {
-                    let err = (resp?["error"] as? String) ?? "服务未响应"
-                    let msg = (err == "invalid_macos_password") ? "系统登录密码不正确" : "停用失败：\(Self.formatDaemonError(resp, fallback: "服务未响应"))"
+                    let msg: String
+                    if resp?["error"] as? String == "invalid_macos_password" {
+                        msg = OPDL10n.s(en: "Incorrect macOS login password", zh: "系统登录密码不正确")
+                    } else {
+                        let fallback = OPDL10n.s(en: "Unlock service did not respond", zh: "服务未响应")
+                        let reason = Self.formatDaemonError(resp, fallback: fallback)
+                        msg = OPDL10n.s(en: "Could not disable the login plugin. \(reason)", zh: "停用失败：\(reason)")
+                    }
                     self.feedbackIsError = true
                     self.feedbackText = msg
                     completion(false, msg)
@@ -1863,7 +1869,7 @@ struct OPDUnlockControlCard: View {
                             .foregroundStyle(.white.opacity(0.60))
                     }
                     .buttonStyle(.plain)
-                    .help("清空已输入密码")
+                    .help(OPDL10n.s(en: "Clear password", zh: "清空已输入密码"))
                 }
 
                 if let onRequestKeyboard {
@@ -1878,7 +1884,7 @@ struct OPDUnlockControlCard: View {
                             .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .help("呼出虚拟键盘")
+                    .help(OPDL10n.s(en: "Show virtual keyboard", zh: "呼出虚拟键盘"))
                 }
             }
             .padding(.horizontal, 10)
@@ -1927,7 +1933,7 @@ struct OPDUnlockControlCard: View {
                                 .foregroundStyle(.white.opacity(0.60))
                         }
                         .buttonStyle(.plain)
-                        .help("清空已输入 PIN")
+                        .help(OPDL10n.s(en: "Clear PIN", zh: "清空已输入 PIN"))
                     }
                 }
                 .padding(.horizontal, 10)

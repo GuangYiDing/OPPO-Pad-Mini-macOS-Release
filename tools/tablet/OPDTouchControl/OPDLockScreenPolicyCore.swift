@@ -40,12 +40,14 @@ public struct OPDUnlockCardPresentation: Equatable, Sendable {
     ) -> OPDUnlockCardPresentation {
         guard daemonReachable else {
             return OPDUnlockCardPresentation(
-                subtitleText: "后台服务未连接",
+                subtitleText: OPDL10n.s(en: "Unlock service unavailable", zh: "后台服务未连接"),
                 showsNativeAquaLockToggle: false
             )
         }
         guard authdbEnabled else {
-            let subtitle = (pinEnabled || patternEnabled) ? "已配置 · 未启用" : "未配置"
+            let subtitle = (pinEnabled || patternEnabled)
+                ? OPDL10n.s(en: "Configured · Disabled", zh: "已配置 · 未启用")
+                : OPDL10n.s(en: "Not configured", zh: "未配置")
             return OPDUnlockCardPresentation(
                 subtitleText: subtitle,
                 showsNativeAquaLockToggle: false
@@ -53,13 +55,15 @@ public struct OPDUnlockCardPresentation: Equatable, Sendable {
         }
         if preferNativeAquaLockScreen {
             return OPDUnlockCardPresentation(
-                subtitleText: "原生 Aqua 锁屏",
+                subtitleText: OPDL10n.s(en: "Native Aqua Lock Screen", zh: "原生 Aqua 锁屏"),
                 showsNativeAquaLockToggle: true
             )
         }
-        let modeName = defaultMode == "pattern" ? "九宫格手势" : "\(pinLength) 位 PIN"
+        let subtitle = defaultMode == "pattern"
+            ? OPDL10n.s(en: "Enabled · 3×3 pattern", zh: "已启用 · 九宫格手势")
+            : OPDL10n.s(en: "Enabled · \(pinLength)-digit PIN", zh: "已启用 · \(pinLength) 位 PIN")
         return OPDUnlockCardPresentation(
-            subtitleText: "已启用 · \(modeName)",
+            subtitleText: subtitle,
             showsNativeAquaLockToggle: true
         )
     }
