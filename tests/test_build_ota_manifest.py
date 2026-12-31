@@ -310,6 +310,153 @@ class SourceArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Forbidden binary extension"):
             bom.pack_compliant_source_tarball(self.repo, self.root / "source.tar.gz")
 
+    def test_normalize_cdhash_and_camera_trust_binding(self) -> None:
+        cd = "a1" * 20
+        self.assertEqual(bom.normalize_cdhash(cd.upper()), cd)
+        with self.assertRaises(ValueError):
+            bom.normalize_cdhash("short")
+        with self.assertRaises(ValueError):
+            bom.normalize_cdhash("zz" * 20)
+
+        cam_app = self.root / "OPDCamera.app"
+        (cam_app / "Contents/MacOS").mkdir(parents=True)
+        (cam_app / "Contents/MacOS/OPDCamera").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        out_dir = self.root / "ota-cam"
+        key_path = self.root / "test.key"
+        key_path.write_text(("11" * 32) + "\n", encoding="utf-8")
+
+        with patch.object(bom, "extract_camera_kit_cdhash", return_value=cd), \
+             patch.object(bom.shutil, "which", return_value="/usr/bin/codesign"):
+            manifest_path, _, _ = bom.build_compliant_ota_release(
+                repo_root=self.repo,
+                mode="oss-only",
+                release="v0.6.1-cam",
+                channel="stable",
+                git_sha="12345678",
+                abi_epoch=1,
+                breaking_level="none",
+                min_updater_version="2.3.0",
+                min_efi_version="0x3d,0x3e-74ed59f",
+                required_vroot_sha256="1" * 64,
+                required_root_content_sha256="2" * 64,
+                required_firmware=[],
+                changelog_md="test",
+                unixnu_efi=None,
+                darwinboot_efi=None,
+                companions=[("OPDCamera", "org.unixnu.OPDCamera", "/Applications/OPDCamera.app", cam_app)],
+                signing_key_path=key_path,
+                out_dir=out_dir,
+                camera_cdhash=cd,
+            )
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest.get("companion_trust_bindings"), {"OPDCamera": cd})
+
+            # Mismatched --camera-cdhash vs archive CDHash MUST fail closed
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                bom.build_compliant_ota_release(
+                    repo_root=self.repo,
+                    mode="oss-only",
+                    release="v0.6.1-cam-bad",
+                    channel="stable",
+                    git_sha="12345678",
+                    abi_epoch=1,
+                    breaking_level="none",
+                    min_updater_version="2.3.0",
+                    min_efi_version="0x3d,0x3e-74ed59f",
+                    required_vroot_sha256="1" * 64,
+                    required_root_content_sha256="2" * 64,
+                    required_firmware=[],
+                    changelog_md="test",
+                    unixnu_efi=None,
+                    darwinboot_efi=None,
+                    companions=[("OPDCamera", "org.unixnu.OPDCamera", "/Applications/OPDCamera.app", cam_app)],
+                    signing_key_path=key_path,
+                    out_dir=self.root / "ota-cam-bad",
+                    camera_cdhash="b2" * 20,
+                )
+
+    def test_extract_camera_kit_cdhash_from_repo_kit(self) -> None:
+        import shutil
+        kit = ROOT / "releases/companion/OPDCamera-kit.tar.zst"
+        if not kit.is_file() or not shutil.which("codesign") or not shutil.which("zstd"):
+            self.skipTest("OPDCamera-kit.tar.zst, codesign, or zstd unavailable")
+        cd = bom.extract_camera_kit_cdhash(kit)
+        self.assertEqual(len(cd), 40)
+        self.assertEqual(cd, bom.normalize_cdhash(cd))
+
+    def test_safe_extract_tar_rejects_symlink_chain_and_hardlinks(self) -> None:
+        import io
+        import tarfile
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            d = tarfile.TarInfo("sub")
+            d.type = tarfile.DIRTYPE
+            tf.addfile(d)
+            l1 = tarfile.TarInfo("sub/l1")
+            l1.type = tarfile.SYMTYPE
+            l1.linkname = ".."
+            tf.addfile(l1)
+            l2 = tarfile.TarInfo("sub/l1/l2")
+            l2.type = tarfile.SYMTYPE
+            l2.linkname = ".."
+            tf.addfile(l2)
+        buf.seek(0)
+        with tarfile.open(fileobj=buf, mode="r:") as tf:
+            with self.assertRaisesRegex(ValueError, "link/device/FIFO"):
+                bom._safe_extract_tar(tf, self.root / "extract-sym")
+
+        buf2 = io.BytesIO()
+        with tarfile.open(fileobj=buf2, mode="w") as tf:
+            h = tarfile.TarInfo("hardlink")
+            h.type = tarfile.LNKTYPE
+            h.linkname = "target"
+            tf.addfile(h)
+        buf2.seek(0)
+        with tarfile.open(fileobj=buf2, mode="r:") as tf:
+            with self.assertRaisesRegex(ValueError, "link/device/FIFO"):
+                bom._safe_extract_tar(tf, self.root / "extract-lnk")
+
+    def test_standard_camera_kit_extract_failure_fails_closed_even_with_camera_cdhash(self) -> None:
+        import shutil
+        import tarfile
+        if not shutil.which("zstd"):
+            self.skipTest("zstd unavailable")
+        cd = "c3" * 20
+        dummy = self.root / "dummy.txt"
+        dummy.write_text("placeholder", encoding="utf-8")
+        raw_tar = self.root / "OPDCamera-kit.tar"
+        with tarfile.open(raw_tar, "w") as tf:
+            tf.add(dummy, arcname="dummy.txt")
+        bad_kit = self.root / "OPDCamera-kit.tar.zst"
+        subprocess.run(["zstd", "-qf", str(raw_tar), "-o", str(bad_kit)], check=True)
+        key_path = self.root / "test.key"
+        key_path.write_text(("11" * 32) + "\n", encoding="utf-8")
+        with patch.object(bom, "extract_camera_kit_cdhash", side_effect=RuntimeError("corrupt kit")), \
+             patch.object(bom.shutil, "which", return_value="/usr/bin/codesign"):
+            with self.assertRaisesRegex(ValueError, "Failed to bind OPDCamera CDHash"):
+                bom.build_compliant_ota_release(
+                    repo_root=self.repo,
+                    mode="oss-only",
+                    release="v0.6.1-badkit",
+                    channel="stable",
+                    git_sha="12345678",
+                    abi_epoch=1,
+                    breaking_level="none",
+                    min_updater_version="2.3.0",
+                    min_efi_version="0x3d,0x3e-74ed59f",
+                    required_vroot_sha256="1" * 64,
+                    required_root_content_sha256="2" * 64,
+                    required_firmware=[],
+                    changelog_md="test",
+                    unixnu_efi=None,
+                    darwinboot_efi=None,
+                    companions=[("OPDCamera", "org.unixnu.opd-camera", "~/Library/OPDCamera/OPDCamera.systemextension", bad_kit)],
+                    signing_key_path=key_path,
+                    out_dir=self.root / "ota-badkit",
+                    camera_cdhash=cd,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

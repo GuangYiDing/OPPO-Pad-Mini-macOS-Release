@@ -901,10 +901,99 @@ def drop_localized_version_stamp(unixnu_dir: Path) -> None:
             path.unlink()
 
 
+def normalize_cdhash(raw: str) -> str:
+    h = raw.strip().lower()
+    if len(h) != 40 or any(c not in "0123456789abcdef" for c in h):
+        raise ValueError(f"Invalid 40-char hex CDHash: {raw!r}")
+    return h
+
+
+def _safe_extract_tar_obj(tf: tarfile.TarFile, dst_dir: Path) -> None:
+    """Strictly extract only regular files and directories (no symlinks/hardlinks/SUID)."""
+    dst_root = dst_dir.resolve()
+    validated: list[tuple[tarfile.TarInfo, Path]] = []
+    for m in tf.getmembers():
+        if m.isdev() or m.isfifo() or m.issym() or m.islnk():
+            raise ValueError(f"Unsupported tar entry type (link/device/FIFO) rejected: {m.name}")
+        if not (m.isdir() or m.isfile()):
+            raise ValueError(f"Unsupported tar entry type rejected: {m.name}")
+        if "\\" in m.name or m.name.startswith("/") or ".." in Path(m.name).parts:
+            raise ValueError(f"Unsafe tar member path: {m.name}")
+        out_p = (dst_root / m.name).resolve()
+        if dst_root not in out_p.parents and out_p != dst_root:
+            raise ValueError(f"Escaping tar member path: {m.name}")
+        validated.append((m, out_p))
+    for m, out_p in validated:
+        if m.isdir():
+            out_p.mkdir(parents=True, exist_ok=True)
+            continue
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        src = tf.extractfile(m)
+        if src is None:
+            raise ValueError(f"Unable to read tar member: {m.name}")
+        with src, out_p.open("wb") as dst:
+            shutil.copyfileobj(src, dst, length=1 << 20)
+        os.chmod(out_p, (m.mode or 0o644) & 0o755)
+
+
+def verify_camera_kit_cdhash(
+    camera_kit: Path,
+    expected_cdhash: str,
+    helper: Any,
+    *,
+    zstd_bin: str | Path | None = None,
+    workspace: Path | None = None,
+) -> str:
+    """Verify that `camera_kit` contains an OPDCamera binary matching `expected_cdhash`."""
+    want = normalize_cdhash(expected_cdhash)
+    if not camera_kit.is_file():
+        raise RuntimeError(f"OPDCamera kit not found for CDHash verification: {camera_kit}")
+    with tempfile.TemporaryDirectory(prefix="opd-cam-verify-") as td:
+        td_p = Path(td)
+        if camera_kit.name.lower().endswith((".tar.zst", ".zst")):
+            resolved_zstd: str | None = str(zstd_bin) if zstd_bin else None
+            if not resolved_zstd and workspace is not None:
+                found = otc.discover_tool(workspace, "zstd")
+                resolved_zstd = str(found) if found is not None else None
+            if not resolved_zstd:
+                resolved_zstd = shutil.which("zstd")
+            if not resolved_zstd:
+                raise RuntimeError("zstd executable required to verify .tar.zst OPDCamera kit")
+            raw = subprocess.check_output([resolved_zstd, "-dc", str(camera_kit)])
+            import io
+            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+                _safe_extract_tar_obj(tf, td_p)
+        else:
+            with tarfile.open(camera_kit, mode="r:*") as tf:
+                _safe_extract_tar_obj(tf, td_p)
+        binary = helper.opd_camera_executable(td_p)
+        if binary is None:
+            raise RuntimeError(f"No OPDCamera executable found in {camera_kit.name}")
+        actual = normalize_cdhash(helper._codesign_cdhash(binary))
+        if actual != want:
+            raise RuntimeError(
+                f"OPDCamera kit CDHash mismatch for {camera_kit.name}: expected {want}, got {actual}"
+            )
+        return actual
+
+
+def verify_camera_trustcache_binding(trustcache_path: Path, expected_cdhash: str, helper: Any) -> None:
+    """Fail-closed check that generated kernel.macho.trustcache contains `expected_cdhash`."""
+    want = normalize_cdhash(expected_cdhash)
+    if not trustcache_path.is_file():
+        raise RuntimeError(f"Generated trustcache missing for CDHash verification: {trustcache_path}")
+    trusted = {h.lower() for h in helper.trust_bundle_cdhashes(trustcache_path)}
+    if want not in trusted:
+        raise RuntimeError(
+            f"OPDCamera TrustCache binding failed: signed CDHash {want} is missing from {trustcache_path.name}"
+        )
+
+
 def build_from_source_tarball(
     *,
     source_tarball: Path,
     camera_kit: Path | None = None,
+    expected_camera_cdhash: str = "",
     workspace: Path,
     out_dir: Path,
     unixnu_commit: str = "",
@@ -993,9 +1082,20 @@ def build_from_source_tarball(
             workspace=workspace,
         )
 
+    norm_cam_cdhash = normalize_cdhash(expected_camera_cdhash) if expected_camera_cdhash.strip() else ""
+    runtime_helper_dirs = [
+        Path(__file__).resolve().parent,
+        src_root / "scripts",
+        Path("/Applications/OPDTouchControl.app/Contents/Resources/ota"),
+    ]
     hydrated_prebuilt: dict[str, Any] | None = None
     mock_cmd = os.environ.get("OPD_OTA_BUILDER_MOCK_CMD", "").strip()
     if mock_cmd:
+        if norm_cam_cdhash and camera_kit is not None and shutil.which("codesign"):
+            helper = _load_runtime_helper(runtime_helper_dirs)
+            if helper is None:
+                raise RuntimeError("prepare_runtime_inputs.py missing; cannot verify OPDCamera kit CDHash")
+            verify_camera_kit_cdhash(camera_kit, norm_cam_cdhash, helper, workspace=workspace)
         hydrated_prebuilt = _validate_and_hydrate_prebuilt(None)
         emit_progress(
             progress,
@@ -1019,6 +1119,11 @@ def build_from_source_tarball(
         emit_progress(progress, "local_build", "解包本机构建内核与载荷并校验 SHA-256…", 0.58)
         kernel_args, components = extract_payloads_from_bootimg(mock_img, out_dir, src_root / "scripts")
         mock_img.unlink(missing_ok=True)
+        if norm_cam_cdhash:
+            helper = _load_runtime_helper(runtime_helper_dirs)
+            if helper is None:
+                raise RuntimeError("prepare_runtime_inputs.py missing; cannot verify OPDCamera TrustCache binding")
+            verify_camera_trustcache_binding(out_dir / "kernel.macho.trustcache", norm_cam_cdhash, helper)
     else:
         # Symlink shared work/, inputs/, out/ into extracted source tree so incremental caches persist
         for sub in ("work", "inputs", "out"):
@@ -1163,6 +1268,11 @@ def build_from_source_tarball(
         emit_progress(progress, "local_build", "核对图形驱动版本，按需重建 AdrenoMetal 与信任缓存…", 0.41)
         gpu_stage = out_dir.resolve() / "runtime"
         gpu_stage.mkdir(exist_ok=True)
+        if norm_cam_cdhash and camera_kit is not None and shutil.which("codesign"):
+            helper = _load_runtime_helper(runtime_helper_dirs)
+            if helper is None:
+                raise RuntimeError("prepare_runtime_inputs.py missing; cannot verify OPDCamera kit CDHash")
+            verify_camera_kit_cdhash(camera_kit, norm_cam_cdhash, helper, workspace=workspace)
         gpu_args = [py_exec, "-B", str(Path(__file__).with_name("prepare_runtime_inputs.py")),
                     "--unixnu", str(unixnu_dir), "ota-gpu", "--stage", str(gpu_stage),
                     "--board", str(src_root / "board/opd2515")]
@@ -1248,6 +1358,11 @@ def build_from_source_tarball(
 
         emit_progress(progress, "local_build", "提取本机编译的 5 项内核载荷并计算 SHA-256…", 0.60)
         kernel_args, components = extract_payloads_from_fat32(payload_img, out_dir, src_root / "scripts")
+        if norm_cam_cdhash:
+            helper = _load_runtime_helper(runtime_helper_dirs)
+            if helper is None:
+                raise RuntimeError("prepare_runtime_inputs.py missing; cannot verify OPDCamera TrustCache binding")
+            verify_camera_trustcache_binding(out_dir / "kernel.macho.trustcache", norm_cam_cdhash, helper)
 
     result = {
         "ok": True,
@@ -1554,6 +1669,7 @@ def main() -> int:
 
     p_bld = sub.add_parser("build", help="Extract verified source tarball and build local ESP kernel payloads")
     p_bld.add_argument("--camera-kit", type=Path)
+    p_bld.add_argument("--expected-camera-cdhash", default="")
     p_bld.add_argument("--source-tarball", type=Path, required=True)
     p_bld.add_argument("--workspace", type=Path, default=Path(os.environ.get("OPD_OTA_BUILDER_ROOT") or str(DEFAULT_WORKSPACE)))
     p_bld.add_argument("--out-dir", type=Path, required=True)
@@ -1565,6 +1681,7 @@ def main() -> int:
 
     p_pre = sub.add_parser("link-prebuilt", help="Audit & hydrate verified unlinked prebuilt objects and run local XnuPrelink")
     p_pre.add_argument("--camera-kit", type=Path)
+    p_pre.add_argument("--expected-camera-cdhash", default="")
     p_pre.add_argument("--source-tarball", type=Path, required=True)
     p_pre.add_argument("--prebuilt-kernel-objs", type=Path, required=True)
     p_pre.add_argument("--prebuilt-manifest", type=Path, default=None)
@@ -1618,6 +1735,7 @@ def main() -> int:
         res = build_from_source_tarball(
             source_tarball=args.source_tarball,
             camera_kit=args.camera_kit,
+            expected_camera_cdhash=args.expected_camera_cdhash,
             workspace=args.workspace,
             out_dir=args.out_dir,
             unixnu_commit=args.unixnu_commit,
@@ -1633,6 +1751,7 @@ def main() -> int:
         res = build_from_source_tarball(
             source_tarball=args.source_tarball,
             camera_kit=args.camera_kit,
+            expected_camera_cdhash=args.expected_camera_cdhash,
             workspace=args.workspace,
             out_dir=args.out_dir,
             unixnu_commit=args.unixnu_commit,

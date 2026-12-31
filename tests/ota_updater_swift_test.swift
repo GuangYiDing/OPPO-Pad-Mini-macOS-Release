@@ -1327,6 +1327,197 @@ func testPrebuiltUnlinkedManifestGateAndDiff() {
     expect(emptySrcBlocked.contains(where: { $0.code == .builderNotReady }), "prebuilt_unlinked with empty source_tarball_asset must be blocked")
 }
 
+// MARK: - Suite 17: TrustCache v2 Parser, Companion Trust Bindings & Rollback Snapshot Codable
+
+private func buildSyntheticTrustCacheV2Module(cdhashes: [[UInt8]], version: UInt32 = 2, hashType: UInt8 = 2) -> Data {
+    var out = Data()
+    var ver = version.littleEndian
+    withUnsafeBytes(of: &ver) { out.append(contentsOf: $0) }
+    out.append(contentsOf: [UInt8](repeating: 0xAB, count: 16)) // UUID
+    var cnt = UInt32(cdhashes.count).littleEndian
+    withUnsafeBytes(of: &cnt) { out.append(contentsOf: $0) }
+    for h in cdhashes {
+        out.append(contentsOf: h)
+        out.append(hashType)
+        out.append(0)
+        out.append(0)
+        out.append(0)
+    }
+    return out
+}
+
+private func buildSyntheticTrustCacheBundle(modules: [Data]) -> Data {
+    var out = Data()
+    var count = UInt32(modules.count).littleEndian
+    withUnsafeBytes(of: &count) { out.append(contentsOf: $0) }
+    var off = UInt32(4 + 4 * modules.count)
+    for m in modules {
+        var o = off.littleEndian
+        withUnsafeBytes(of: &o) { out.append(contentsOf: $0) }
+        off += UInt32(m.count)
+    }
+    for m in modules {
+        out.append(m)
+    }
+    return out
+}
+
+private func testTrustCacheParserAndCompanionTrustBindings() {
+    let h1 = [UInt8](repeating: 0x11, count: 20)
+    let h2 = [UInt8](repeating: 0x22, count: 20)
+    let h3 = [UInt8](repeating: 0x33, count: 20)
+    let h1Hex = String(repeating: "11", count: 20)
+    let h2Hex = String(repeating: "22", count: 20)
+    let h3Hex = String(repeating: "33", count: 20)
+    let missingHex = String(repeating: "ff", count: 20)
+
+    // 1. Valid single-module TrustCache v2 bundle
+    let mod1 = buildSyntheticTrustCacheV2Module(cdhashes: [h1, h2])
+    let bundle1 = buildSyntheticTrustCacheBundle(modules: [mod1])
+    let parsed1 = try! OPDTrustCacheParser.extractCDHashes(from: bundle1)
+    expect(parsed1 == Set([h1Hex, h2Hex]), "single-module trustcache must extract both CDHashes")
+
+    // 2. Valid multi-module TrustCache v2 bundle
+    let mod2 = buildSyntheticTrustCacheV2Module(cdhashes: [h3])
+    let bundle = buildSyntheticTrustCacheBundle(modules: [mod1, mod2])
+    let parsedBundle = try! OPDTrustCacheParser.extractCDHashes(from: bundle)
+    expect(parsedBundle == Set([h1Hex, h2Hex, h3Hex]), "multi-module trustcache must extract all 3 CDHashes")
+
+    // 3. Fail-closed checks: empty, truncated, bad version, bad hashType, unsorted, duplicate
+    var threw = false
+    do { _ = try OPDTrustCacheParser.extractCDHashes(from: Data()) } catch { threw = true }
+    expect(threw, "empty trustcache must throw")
+
+    threw = false
+    do { _ = try OPDTrustCacheParser.extractCDHashes(from: bundle1.prefix(16)) } catch { threw = true }
+    expect(threw, "truncated header trustcache must throw")
+
+    threw = false
+    do { _ = try OPDTrustCacheParser.extractCDHashes(from: bundle1.dropLast(4)) } catch { threw = true }
+    expect(threw, "truncated entries trustcache must throw")
+
+    threw = false
+    do { _ = try OPDTrustCacheParser.extractCDHashes(from: buildSyntheticTrustCacheBundle(modules: [buildSyntheticTrustCacheV2Module(cdhashes: [h1], version: 1)])) } catch { threw = true }
+    expect(threw, "unsupported trustcache version=1 must throw")
+
+    threw = false
+    do { _ = try OPDTrustCacheParser.extractCDHashes(from: buildSyntheticTrustCacheBundle(modules: [buildSyntheticTrustCacheV2Module(cdhashes: [h1], hashType: 0)])) } catch { threw = true }
+    expect(threw, "invalid hash_type=0 must throw")
+
+    threw = false
+    do { _ = try OPDTrustCacheParser.extractCDHashes(from: buildSyntheticTrustCacheBundle(modules: [buildSyntheticTrustCacheV2Module(cdhashes: [h2, h1])])) } catch { threw = true }
+    expect(threw, "unsorted CDHashes must throw")
+
+    threw = false
+    do { _ = try OPDTrustCacheParser.extractCDHashes(from: buildSyntheticTrustCacheBundle(modules: [buildSyntheticTrustCacheV2Module(cdhashes: [h1, h1])])) } catch { threw = true }
+    expect(threw, "duplicate CDHashes must throw")
+
+    // 4. OPDTrustBindingValidator
+    let okErrs = OPDTrustBindingValidator.verifyBindings(
+        ["OPDCamera": h3Hex.uppercased()],
+        activeCompanionIds: ["OPDTouchControl", "OPDCamera"],
+        trustCacheData: bundle
+    )
+    expect(okErrs.isEmpty, "matching active OPDCamera CDHash must validate cleanly")
+
+    let missErrs = OPDTrustBindingValidator.verifyBindings(
+        ["OPDCamera": missingHex],
+        activeCompanionIds: ["OPDCamera"],
+        trustCacheData: bundle
+    )
+    expect(!missErrs.isEmpty && missErrs[0].contains("OPDCamera"), "missing CDHash for active OPDCamera must fail closed")
+
+    let skipErrs = OPDTrustBindingValidator.verifyBindings(
+        ["OPDCamera": missingHex],
+        activeCompanionIds: ["OPDTouchControl"],
+        trustCacheData: bundle
+    )
+    expect(skipErrs.isEmpty, "inactive optional OPDCamera must be skipped")
+
+    let badHexErrs = OPDTrustBindingValidator.verifyBindings(
+        ["OPDCamera": "not-a-cdhash"],
+        activeCompanionIds: ["OPDCamera"],
+        trustCacheData: bundle
+    )
+    expect(!badHexErrs.isEmpty, "malformed CDHash must fail closed")
+
+    // 5. Codable round-trip & legacy compatibility for manifest + pendingCommit + rollbackSnapshot
+    let manifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "prebuilt_unlinked",
+        release: "v0.6.1",
+        gitSha: "deadbeef",
+        minUpdaterVersion: "2.3.0",
+        minEfiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+        requiredRootContentSha256: OPDUpdaterConstants.pinned26C5035rRootContentSha256,
+        companionTrustBindings: ["OPDCamera": h3Hex]
+    )
+    let encodedM = try! JSONEncoder().encode(manifest)
+    let decodedM = try! JSONDecoder().decode(OPDOtaManifest.self, from: encodedM)
+    expect(decodedM.companionTrustBindings["OPDCamera"] == h3Hex, "manifest companion_trust_bindings must round-trip")
+
+    var legacyObj = try! JSONSerialization.jsonObject(with: encodedM) as! [String: Any]
+    legacyObj.removeValue(forKey: "companion_trust_bindings")
+    let legacyData = try! JSONSerialization.data(withJSONObject: legacyObj)
+    let decodedLegacy = try! JSONDecoder().decode(OPDOtaManifest.self, from: legacyData)
+    expect(decodedLegacy.companionTrustBindings.isEmpty, "legacy manifest without companion_trust_bindings must decode empty")
+
+    let pending = OPDPendingCommitRecord(
+        release: "v0.6.1",
+        gitSha: "deadbeef",
+        stagedAt: "2026-12-31T00:00:00Z",
+        pendingDir: "/tmp/pending",
+        companions: [],
+        companionTrustBindings: ["OPDCamera": h3Hex]
+    )
+    let pendingRT = try! JSONDecoder().decode(OPDPendingCommitRecord.self, from: try! JSONEncoder().encode(pending))
+    expect(pendingRT.companionTrustBindings["OPDCamera"] == h3Hex, "pendingCommit companion_trust_bindings must round-trip")
+
+    let snap = OPDCompanionRollbackSnapshot(
+        previousRelease: "v0.6.0",
+        previousGitSha: "aaaa1111",
+        targetRelease: "v0.6.1",
+        capturedAt: "2026-12-31T00:00:00Z",
+        snapshotDir: "/tmp/support/companion-rollback",
+        members: [
+            OPDCompanionRollbackMember(companionId: "OPDCamera", snapshotRelpath: "00_OPDCamera_OPDCamera.app", targetPath: "/Applications/OPDCamera.app")
+        ],
+        previousCompanionSha256: ["OPDCamera": String(repeating: "a", count: 64)]
+    )
+    var st = OPDUpdaterPersistentState()
+    st.companionRollbackSnapshot = snap
+    let stRT = try! JSONDecoder().decode(OPDUpdaterPersistentState.self, from: try! JSONEncoder().encode(st))
+    expect(stRT.companionRollbackSnapshot?.previousRelease == "v0.6.0", "state rollback snapshot previousRelease must round-trip")
+    expect(stRT.companionRollbackSnapshot?.members.count == 1, "state rollback snapshot members must round-trip")
+
+    // 6. Single-canary auto-rollback & UEFI stable fallback when pendingCommit == nil && rollbackSnapshot != nil
+    let espStableBuild = OPDBuildInfo(release: "v0.6.0", git: "aaaa1111", boot: "esp", espFound: true)
+    let ramBuild = OPDBuildInfo(release: "v0.6.0", git: "aaaa1111", boot: "ramdisk", espFound: true)
+    let bgTripped = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "stable", pending: false, fails: 2, tripped: true)
+    let bgStable = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "stable", pending: false, fails: 0, tripped: false)
+    let bgNext = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "next", pending: false, fails: 0, tripped: false, confirmed: true)
+
+    let dTrip = OPDCommitDecision.evaluate(pending: nil, buildInfo: espStableBuild, bootGuard: bgTripped, rollbackSnapshot: snap)
+    if case .restoreSnapshotOnStableRollback(let r) = dTrip {
+        expect(r.contains("v0.6.1"), "tripped rollback reason must name targetRelease")
+    } else {
+        expect(false, "single-canary Boot Guard trip with pending==nil MUST restore rollback snapshot, got \(dTrip)")
+    }
+
+    let dManualStable = OPDCommitDecision.evaluate(pending: nil, buildInfo: espStableBuild, bootGuard: bgStable, rollbackSnapshot: snap)
+    if case .restoreSnapshotOnStableRollback = dManualStable {
+        // expected
+    } else {
+        expect(false, "UEFI boot back to macos-stable with pending==nil MUST restore rollback snapshot, got \(dManualStable)")
+    }
+
+    let dStillNext = OPDCommitDecision.evaluate(pending: nil, buildInfo: espStableBuild, bootGuard: bgNext, rollbackSnapshot: snap)
+    expect(dStillNext == .noPending, "remaining on macos-next must NOT restore rollback snapshot")
+
+    let dRamdisk = OPDCommitDecision.evaluate(pending: nil, buildInfo: ramBuild, bootGuard: bgTripped, rollbackSnapshot: snap)
+    expect(dRamdisk == .noPending, "ramdisk boot must NOT restore ESP rollback snapshot")
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -1346,6 +1537,7 @@ struct OtaUpdaterSwiftTestMain {
         testSleepdBundleSymlinkValidation()
         testUnlockKitFaceWorkerAndDirectoryEnsure()
         testPrebuiltUnlinkedManifestGateAndDiff()
-        print("PASS: ota_updater_swift_test (16/16 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory, Git main early-adopter channel, kit ownership normalization, recursive kit-owner assignment, sleepd symlink/TOCTOU validation, OPDUnlock face-worker & leaf dir ensure, prebuilt_unlinked manifest/gate/diff 100% GREEN)")
+        testTrustCacheParserAndCompanionTrustBindings()
+        print("PASS: ota_updater_swift_test (17/17 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory, Git main early-adopter channel, kit ownership normalization, recursive kit-owner assignment, sleepd symlink/TOCTOU validation, OPDUnlock face-worker & leaf dir ensure, prebuilt_unlinked manifest/gate/diff, trustcache v2 parser & companion trust bindings 100% GREEN)")
     }
 }

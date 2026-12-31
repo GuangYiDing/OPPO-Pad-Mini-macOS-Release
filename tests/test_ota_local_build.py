@@ -1798,6 +1798,132 @@ class OtaToolchainSelfContainedTests(unittest.TestCase):
             self.assertEqual(dl_called, ["mtools 4.0.48"])
             self.assertEqual(built_mf, (ws / "toolchain/bin/mformat").resolve())
 
+    def test_camera_cdhash_and_trustcache_binding_verification(self) -> None:
+        """W3: verify_camera_kit_cdhash and verify_camera_trustcache_binding fail closed on mismatch."""
+        import prepare_runtime_inputs as pri  # noqa: E402
+        import struct
+        import tarfile
+
+        def make_tc_bundle(hashes_hex: list[str]) -> bytes:
+            entries = sorted(bytes.fromhex(h) for h in hashes_hex)
+            mod = bytearray(struct.pack("<I16sI", 2, b"\xab" * 16, len(entries)))
+            for h in entries:
+                mod.extend(h + bytes([2, 0, 0, 0]))
+            return struct.pack("<II", 1, 8) + bytes(mod)
+
+        cd_good = "12" * 20
+        cd_other = "34" * 20
+        with tempfile.TemporaryDirectory(prefix="opd-w3-tc-") as td:
+            root = Path(td)
+            tc_path = root / "kernel.macho.trustcache"
+            tc_path.write_bytes(make_tc_bundle([cd_good]))
+
+            # Matching CDHash passes
+            olb.verify_camera_trustcache_binding(tc_path, cd_good.upper(), pri)
+
+            # Missing CDHash fails closed
+            with self.assertRaisesRegex(RuntimeError, "TrustCache binding failed"):
+                olb.verify_camera_trustcache_binding(tc_path, cd_other, pri)
+
+            # Missing trustcache file fails closed
+            with self.assertRaisesRegex(RuntimeError, "missing"):
+                olb.verify_camera_trustcache_binding(root / "no.trustcache", cd_good, pri)
+
+            # Malformed CDHash raises ValueError
+            with self.assertRaises(ValueError):
+                olb.verify_camera_trustcache_binding(tc_path, "bad-hex", pri)
+
+            # verify_camera_kit_cdhash checks extracted executable CDHash
+            cam_src = root / "cam_src"
+            exe = cam_src / "OPDCamera.systemextension/Contents/MacOS/OPDCamera"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"synthetic")
+            cam_tar = root / "OPDCamera-kit.tar.gz"
+            with tarfile.open(cam_tar, "w:gz") as tf:
+                tf.add(cam_src / "OPDCamera.systemextension", arcname="OPDCamera.systemextension")
+
+            with patch.object(pri, "_codesign_cdhash", return_value=cd_good):
+                self.assertEqual(olb.verify_camera_kit_cdhash(cam_tar, cd_good.upper(), pri), cd_good)
+                with self.assertRaisesRegex(RuntimeError, "CDHash mismatch"):
+                    olb.verify_camera_kit_cdhash(cam_tar, cd_other, pri)
+
+            # _safe_extract_tar_obj MUST reject symlink chains
+            import io
+            sym_buf = io.BytesIO()
+            with tarfile.open(fileobj=sym_buf, mode="w") as tf:
+                s = tarfile.TarInfo("escape")
+                s.type = tarfile.SYMTYPE
+                s.linkname = ".."
+                tf.addfile(s)
+            sym_buf.seek(0)
+            with tarfile.open(fileobj=sym_buf, mode="r:") as tf:
+                with self.assertRaisesRegex(ValueError, "link/device/FIFO"):
+                    olb._safe_extract_tar_obj(tf, root / "sym-out")
+
+            # verify_camera_kit_cdhash resolves zstd via workspace toolchain even under minimal launchd PATH
+            zstd_real = shutil.which("zstd")
+            if zstd_real:
+                ws_z = root / "ws-launchd"
+                (ws_z / "toolchain/bin").mkdir(parents=True)
+                (ws_z / "toolchain/bin/zstd").symlink_to(zstd_real)
+                raw_tar = root / "OPDCamera-kit.tar"
+                with tarfile.open(raw_tar, "w") as tf:
+                    tf.add(cam_src / "OPDCamera.systemextension", arcname="OPDCamera.systemextension")
+                cam_zst = root / "OPDCamera-kit.tar.zst"
+                subprocess.run([zstd_real, "-qf", str(raw_tar), "-o", str(cam_zst)], check=True)
+                with patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}), \
+                     patch.object(pri, "_codesign_cdhash", return_value=cd_good):
+                    self.assertEqual(
+                        olb.verify_camera_kit_cdhash(cam_zst, cd_good, pri, workspace=ws_z),
+                        cd_good,
+                    )
+
+            # Integration test through build_from_source_tarball(expected_camera_cdhash=...)
+            # Exercises _load_runtime_helper + verify_camera_trustcache_binding end-to-end!
+            src_stage = root / "src_stage" / "opd2515-src"
+            (src_stage / "scripts").mkdir(parents=True)
+            shutil.copy2(ROOT / "scripts/prepare_runtime_inputs.py", src_stage / "scripts/prepare_runtime_inputs.py")
+            shutil.copy2(ROOT / "scripts/prepare_esp_upgrade.py", src_stage / "scripts/prepare_esp_upgrade.py")
+            src_tar = root / "source.tar.gz"
+            with tarfile.open(src_tar, "w:gz") as tf:
+                tf.add(src_stage, arcname="opd2515-src")
+
+            ws_int = root / "ws-int"
+            ws_int.mkdir()
+            tc_good_bytes = make_tc_bundle([cd_good])
+            tc_bad_bytes = make_tc_bundle([cd_other])
+
+            def _fake_extract(_img, dst_dir, _scripts):
+                for fname, blob in (
+                    ("kernel.macho", b"K"),
+                    ("kernel.macho.adt", b"A"),
+                    ("kernel.macho.vroot", b"V"),
+                    ("kernel.macho.gpuaddon", b"G"),
+                    ("kernel.macho.trustcache", tc_holder[0]),
+                ):
+                    (dst_dir / fname).write_bytes(blob)
+                return "cpus=8", [{"id": "kernel.macho"}]
+
+            tc_holder = [tc_good_bytes]
+            with patch.dict(os.environ, {"OPD_OTA_BUILDER_MOCK_CMD": "touch \"$OPD_OTA_OUT_IMG\""}), \
+                 patch.object(olb, "extract_payloads_from_bootimg", side_effect=_fake_extract):
+                res_ok = olb.build_from_source_tarball(
+                    source_tarball=src_tar,
+                    expected_camera_cdhash=cd_good,
+                    workspace=ws_int,
+                    out_dir=root / "out-ok",
+                )
+                self.assertTrue(res_ok["ok"])
+
+                tc_holder[0] = tc_bad_bytes
+                with self.assertRaisesRegex(RuntimeError, "TrustCache binding failed"):
+                    olb.build_from_source_tarball(
+                        source_tarball=src_tar,
+                        expected_camera_cdhash=cd_good,
+                        workspace=ws_int,
+                        out_dir=root / "out-bad",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
