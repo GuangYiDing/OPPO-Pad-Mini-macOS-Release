@@ -1338,6 +1338,20 @@ GPU_METADATA = "GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build
 GPU_PREFIXES = ("GPUBundles/NativeAdrenoMetal.bundle/", "Applications/Shader Cache.app/")
 GPU_FILES = {"GPUBundles/NativeAdrenoMetal.publish", "GPUBundles/NativeAdrenoMetal.primelist",
              "Library/LaunchAgents/org.unixnu.ShaderCache.register.plist"}
+MUSIC_FILES = {
+    "lib/libunixnu_music_bridge.dylib",
+    "Library/LaunchAgents/org.unixnu.music-sidecar.plist",
+    "bin/unixnu-corefp-helper",
+    "Library/LaunchDaemons/org.unixnu.corefp-helper.plist",
+}
+
+
+def strip_addon_entries(original: Path, names: set[str], output: Path) -> None:
+    """Copy an NGPUADD2 addon while dropping entries in `names` (byte-preserving all other records)."""
+    records = [raw for name, raw, _ in _addon_records(original) if name not in names]
+    body = b"".join(records)
+    output.write_bytes(struct.pack("<8sIIQ", b"NGPUADD2", len(records), 0, len(body) + 24) + body)
+    validate_gpu_addon(output)
 
 
 def gpu_component(path: Path) -> str:
@@ -1566,7 +1580,40 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
         addon = merged
         if gpu_component(addon) != revision:
             raise RuntimeError("Packed GPU revision mismatch")
-    # Register the actual packed binaries, including preserved boot shims and universal sim dylibs.
+    # Compile & 4K-sign MusicBridge + unixnu-corefp-helper from the target board tree so OTA
+    # builds always ship matching dylib/daemon binaries AND register their CDHashes in trustcache
+    # (preventing AMFI Library Validation rejection of persistent /usr/lib/libunixnu_music_bridge.dylib).
+    music_build = board / "tools/music-bridge/build.py"
+    corefp_build = board / "tools/corefp-helper/build.py"
+    if sys.platform == "darwin" and music_build.is_file() and corefp_build.is_file():
+        music_out = destination / "music-bridge"
+        corefp_out = destination / "corefp-helper"
+        subprocess.run(
+            [sys.executable, str(music_build), str(music_out), "macos27", "--pagesize", "4096"],
+            check=True,
+        )
+        subprocess.run(
+            [sys.executable, str(corefp_build), str(corefp_out), "macos27", "--pagesize", "4096"],
+            check=True,
+        )
+        stripped = destination / "addon-no-music.bin"
+        strip_addon_entries(addon, MUSIC_FILES, stripped)
+        with_music = destination / "addon-with-music.bin"
+        music_add_args = [
+            sys.executable, str(unixnu / "scripts/addon-add-dir.py"),
+            str(stripped), str(with_music),
+            "lib", str(music_out / "lib"),
+            "Library/LaunchAgents", str(music_out / "agents"),
+            "bin", str(corefp_out / "bin"),
+            "Library/LaunchDaemons", str(corefp_out / "daemons"),
+        ]
+        local_corefp_dir = os.environ.get("UNIXNU_COREFP_LOCAL_DIR")
+        if local_corefp_dir and (Path(local_corefp_dir) / "libCoreFP.so").is_file():
+            music_add_args.extend(["lib/corefp", local_corefp_dir])
+        subprocess.run(music_add_args, check=True)
+        validate_gpu_addon(with_music)
+        addon = with_music
+    # Register the actual packed binaries, including preserved boot shims, universal sim dylibs, and MusicBridge/CoreFP.
     hashes.update(_extract_addon_macho_cdhashes(addon, destination).values())
     hashes.update(_extract_addon_fat_arm64_cdhashes(addon, destination))
     if hashes:
