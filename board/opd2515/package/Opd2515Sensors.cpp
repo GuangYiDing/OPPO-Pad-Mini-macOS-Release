@@ -18,6 +18,7 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 
@@ -27,9 +28,10 @@ extern "C" int  opd2515_vfs_fw_open(const char *path, void **handle, uint64_t *s
 extern "C" int  opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 extern "C" void opd2515_vfs_fw_close(void *handle);
 extern "C" void opd2515_flash_put_out(const char *why);   // Opd2515Flash.cpp
-extern "C" void opd2515_dpu_als_backlight_pct(int pct);
-extern "C" void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv);
+extern "C" uint32_t opd2515_dpu_als_generation(void);
+extern "C" void opd2515_dpu_als_submit(uint32_t targetDbv, uint32_t generation);
 extern "C" void opd2515_dpu_als_backlight_cancel(void);
+extern "C" int  opd2515_sensors_set_als_enable(int enable);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
 extern "C" uint32_t opd2515_dpu_get_backlight_dbv(void);
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
@@ -295,6 +297,8 @@ struct SensorState {
 
     // A2.3 Auto-brightness (tcs3720 under-OLED pad_als / pad_wise_rgb / wise_rgb)
     opd2515_aux::AutoBrightnessState alsState;
+    uint32_t alsGeneration; // DPU generation at sample time, protected by gSnsLock
+    bool alsStopped; // ignore late indications after 'sns stop'
     int32_t activeAlsKind; // -1 if none found, else kKindLight / kKindPadWiseRgb / kKindWiseRgb
 
     // A2.4 Hall magnetic cover (bu52053nvx msgId=770)
@@ -308,6 +312,8 @@ struct SensorState {
 
 static SensorState *gSns = nullptr;
 static IOLock *gSnsLock = nullptr;
+// Like gSns, this one-shot call lives for the lifetime of the kernel.
+static thread_call_t gAlsCall = nullptr;
 
 // Async worker for Hall cover screen-off / screen-on so GLINK RX never blocks in IOSleep.
 static void hallActionWorker(void *, wait_result_t) {
@@ -340,29 +346,84 @@ static void dispatchHallScreenAction(int wantOff) {
     }
 }
 
+// gSnsLock serializes pending state, timer rearming and dispatch to the DPU.
+// Never wait on a running callback under the lock. It rechecks the deadline.
+static void cancelAlsLocked() {
+    opd2515_aux::autoBrightnessCancelPending(gSns->alsState);
+    if (gAlsCall) thread_call_cancel(gAlsCall);
+}
+
+static void pauseAlsLocked() {
+    opd2515_aux::autoBrightnessPause(gSns->alsState);
+    if (gAlsCall) thread_call_cancel(gAlsCall);
+    opd2515_dpu_als_backlight_cancel();
+}
+
+static bool alsPausedLocked(bool injected = false) {
+    return (gSns->alsStopped && !injected) || __atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) ||
+           opd2515_buttons_is_screen_off();
+}
+
+static void armAlsLocked(uint64_t dueMs) {
+    uint64_t deadline = 0;
+    nanoseconds_to_absolutetime(dueMs * 1000000ULL, &deadline);
+    thread_call_enter_delayed(gAlsCall, deadline);
+}
+
+static void alsDeadline(thread_call_param_t, thread_call_param_t) {
+    IOLockLock(gSnsLock);
+    auto &st = gSns->alsState;
+    uint32_t dbv = 0u;
+    if (alsPausedLocked()) {
+        pauseAlsLocked();
+    } else if (gSns->alsGeneration != opd2515_dpu_als_generation()) {
+        cancelAlsLocked(); // manual adjustment during dwell
+    } else if (opd2515_aux::autoBrightnessPoll(st, nowMs(), &dbv)) {
+        opd2515_dpu_als_submit(dbv, gSns->alsGeneration);
+    } else if (st.pendingUntilMs) {
+        armAlsLocked(st.pendingUntilMs);
+    }
+    IOLockUnlock(gSnsLock);
+}
+
 __attribute__((noinline))
-static void processAlsReading(int32_t rawMilliLux, uint64_t tMs, const char *srcTag) {
-    if (!gSns) return;
-    if (opd2515_buttons_is_screen_off()) {
-        if (gSnsLock) IOLockLock(gSnsLock);
-        gSns->alsState.lastRawMilliLux = rawMilliLux;
-        if (gSnsLock) IOLockUnlock(gSnsLock);
+static void processAlsReading(int32_t rawMilliLux, uint64_t tMs, const char *srcTag,
+                              bool injected = false) {
+    if (!gSns || !gSnsLock) return;
+    IOLockLock(gSnsLock);
+    auto &st = gSns->alsState;
+    if (injected) {
+        cancelAlsLocked();
+        st.anchorMilliLux = -1;
+    }
+    if (alsPausedLocked(injected)) {
+        if (st.hasReading || st.pendingUntilMs) pauseAlsLocked();
+        IOLockUnlock(gSnsLock);
         return;
     }
+    const uint32_t gen = opd2515_dpu_als_generation();
+    if (st.pendingUntilMs && gSns->alsGeneration != gen) cancelAlsLocked();
+    gSns->alsGeneration = gen;
     const uint32_t liveDbv = opd2515_dpu_get_backlight_dbv();
+    const uint64_t previous = st.pendingUntilMs;
     uint32_t targetDbv = 0u;
-    int32_t compMlux = 0;
-    uint32_t targetPct = 0u;
-    bool changed = false;
-    if (gSnsLock) IOLockLock(gSnsLock);
-    changed = opd2515_aux::autoBrightnessSmoothTarget(gSns->alsState, rawMilliLux, liveDbv, tMs, &targetDbv);
-    if (changed) {
-        compMlux = gSns->alsState.compMilliLux;
-        targetPct = gSns->alsState.targetPct;
+    bool changed = opd2515_aux::autoBrightnessSmoothTarget(st, rawMilliLux, liveDbv, tMs, &targetDbv);
+    if (previous != st.pendingUntilMs) {
+        if (!gAlsCall) {
+            // If allocation failed, fall back to immediate retargeting.
+            if (st.pendingUntilMs) changed = opd2515_aux::autoBrightnessCommit(st, tMs, &targetDbv);
+        } else if (st.pendingUntilMs) {
+            armAlsLocked(st.pendingUntilMs);
+        } else {
+            thread_call_cancel(gAlsCall);
+        }
     }
-    if (gSnsLock) IOLockUnlock(gSnsLock);
+    const int32_t compMlux = st.compMilliLux;
+    const uint32_t targetPct = st.targetPct;
+    if (injected) st.hasReading = false; // never seed a later enable from a fake sample
+    if (changed) opd2515_dpu_als_submit(targetDbv, gen);
+    IOLockUnlock(gSnsLock);
     if (changed) {
-        opd2515_dpu_als_backlight_dbv(targetDbv);
         sm8845_usbcon_printf("[sns] ALS(%s): raw=%d comp=%d mlux -> ramp dbv=%u->%u (target=%u%%)\r\n",
                              srcTag, rawMilliLux, compMlux, liveDbv, targetDbv, targetPct);
     }
@@ -2055,7 +2116,11 @@ static void snsStartDefault(uint32_t hz) {
     if (gSns->slots[kKindLight].found)           alsKind = kKindLight;
     else if (gSns->slots[kKindPadWiseRgb].found) alsKind = kKindPadWiseRgb;
     else if (gSns->slots[kKindWiseRgb].found)    alsKind = kKindWiseRgb;
+    IOLockLock(gSnsLock);
+    pauseAlsLocked();
+    gSns->alsStopped = false;
     gSns->activeAlsKind = alsKind;
+    IOLockUnlock(gSnsLock);
     bool okAls = (alsKind >= 0) ? snsSetStream(static_cast<uint32_t>(alsKind), true, 0u) : false;
     bool okHall = snsSetStream(kKindHall, true, 0u);
     sm8845_usbcon_printf("[sns] start(%u Hz): device_orient=%d accel=%d als=%d(%s) hall=%d\r\n",
@@ -2064,6 +2129,10 @@ static void snsStartDefault(uint32_t hz) {
 }
 
 static void snsStopAll() {
+    IOLockLock(gSnsLock);
+    gSns->alsStopped = true;
+    pauseAlsLocked();
+    IOLockUnlock(gSnsLock);
     for (uint32_t k = 0u; k < kKindCount; ++k) {
         if (gSns->slots[k].active) (void)snsSetStream(k, false, 0u);
     }
@@ -2189,6 +2258,8 @@ extern "C" void opd2515_sensors_init(void) {
 
     orientFilterInit(gSns->orientFilter);
     opd2515_aux::autoBrightnessInit(gSns->alsState, 55u);
+    gAlsCall = thread_call_allocate(alsDeadline, nullptr);
+    if (!gAlsCall) sm8845_usbcon_printf("[sns] ALS timer unavailable, using immediate targets\r\n");
     opd2515_aux::hallCoverInit(gSns->hallState, true);
     gSns->activeAlsKind = -1;
     gSns->hallPendingOff = -1;
@@ -2221,7 +2292,7 @@ extern "C" void opd2515_sensors_init(void) {
 }
 
 extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
-    if (!gSns || !arg) return 0;
+    if (!gSns || !gSnsLock || !arg) return 0;
     if (strcmp(arg, "sns") != 0 && strncmp(arg, "sns ", 4) != 0) return 0;
     const char *sub = (arg[3] == ' ') ? (arg + 4) : "status";
     while (*sub == ' ') ++sub;
@@ -2291,25 +2362,22 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
     } else if (strcmp(sub, "als") == 0 || strncmp(sub, "als ", 4) == 0) {
         const char *m = (sub[3] == ' ') ? (sub + 4) : "status";
         while (*m == ' ') ++m;
-        if (strcmp(m, "on") == 0) {
-            gSns->alsState.enabled = true;
-            gSns->alsState.anchorMilliLux = -1;
-        } else if (strcmp(m, "off") == 0) {
-            gSns->alsState.enabled = false;
+        if (strcmp(m, "on") == 0 || strcmp(m, "off") == 0) {
+            (void)opd2515_sensors_set_als_enable(strcmp(m, "on") == 0);
         } else if (strncmp(m, "fake ", 5) == 0) {
             const char *p = m + 5;
             int32_t lux = 0;
             while (*p >= '0' && *p <= '9') { lux = lux * 10 + (*p - '0'); ++p; }
-            gSns->alsState.lastStepMs = 0u; // allow immediate step in test
-            gSns->alsState.anchorMilliLux = -1;
-            processAlsReading(lux * 1000, nowMs(), "fake");
+            processAlsReading(lux * 1000, nowMs(), "fake", true);
         }
+        IOLockLock(gSnsLock);
+        const auto st = gSns->alsState;
+        const int32_t kind = gSns->activeAlsKind;
+        IOLockUnlock(gSnsLock);
         sm8845_usbcon_printf(
             "\r\n[sns] als: en=%u kind=%s raw=%d comp=%d mlux bl=%u%%->%u%% updates=%u\r\n",
-            gSns->alsState.enabled ? 1u : 0u,
-            gSns->activeAlsKind >= 0 ? kKindNames[gSns->activeAlsKind] : "none",
-            gSns->alsState.lastRawMilliLux, gSns->alsState.compMilliLux,
-            gSns->alsState.currentPct, gSns->alsState.targetPct, gSns->alsState.updates);
+            st.enabled ? 1u : 0u, kind >= 0 ? kKindNames[kind] : "none",
+            st.lastRawMilliLux, st.compMilliLux, st.currentPct, st.targetPct, st.updates);
     } else if (strcmp(sub, "hall") == 0 || strncmp(sub, "hall ", 5) == 0) {
         const char *m = (sub[4] == ' ') ? (sub + 5) : "status";
         while (*m == ' ') ++m;
@@ -2351,9 +2419,12 @@ extern "C" int32_t opd2515_sensors_get_orient(uint32_t *out_seq) {
 }
 
 extern "C" void opd2515_sensors_set_sleep(int sleeping) {
-    if (!gSns) return;
+    if (!gSns || !gSnsLock) return;
     if (sleeping) {
         if (__atomic_exchange_n(&gSns->sleeping, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            IOLockLock(gSnsLock);
+            pauseAlsLocked();
+            IOLockUnlock(gSnsLock);
             gSns->wasAccelActiveBeforeSleep = gSns->slots[kKindAccel].active;
             gSns->wasDoActiveBeforeSleep    = gSns->slots[kKindDevOrient].active;
             gSns->wasLightActiveBeforeSleep = (gSns->activeAlsKind >= 0 && gSns->slots[gSns->activeAlsKind].active);
@@ -2489,35 +2560,38 @@ extern "C" int opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3],
         int32_t o = __atomic_load_n(&gSns->pubOrient, __ATOMIC_ACQUIRE);
         *outOrient = (o >= 0 && o <= 3) ? static_cast<int8_t>(o) : static_cast<int8_t>(-1);
     }
+    if ((outAlsOn || outAlsLux) && gSnsLock) IOLockLock(gSnsLock);
     if (outAlsOn) *outAlsOn = gSns->alsState.enabled ? 1u : 0u;
     if (outAlsLux) {
         int32_t mlux = gSns->alsState.compMilliLux > 0 ? gSns->alsState.compMilliLux : gSns->alsState.lastRawMilliLux;
         *outAlsLux = (gSns->alsState.updates > 0u || mlux > 0) ? (mlux / 1000) : -1;
     }
+    if ((outAlsOn || outAlsLux) && gSnsLock) IOLockUnlock(gSnsLock);
     if (outHallOn) *outHallOn = gSns->hallState.enabled ? 1u : 0u;
     if (outHallClosed) *outHallClosed = (gSns->hallState.initialized && gSns->hallState.closed) ? 1u : 0u;
     return 1;
 }
 
 extern "C" int opd2515_sensors_set_als_enable(int enable) {
-    if (!gSns) return 0;
-    bool haveSeed = false;
-    int32_t seedRaw = 0;
-    if (gSnsLock) IOLockLock(gSnsLock);
-    gSns->alsState.enabled = (enable != 0);
-    if (enable != 0) {
-        gSns->alsState.anchorMilliLux = -1;
-        if (gSns->activeAlsKind >= 0 && gSns->slots[gSns->activeAlsKind].samples > 0u) {
-            haveSeed = true;
-            seedRaw = gSns->alsState.lastRawMilliLux;
+    if (!gSns || !gSnsLock) return 0;
+    IOLockLock(gSnsLock);
+    auto &st = gSns->alsState;
+    cancelAlsLocked();
+    st.enabled = (enable != 0);
+    if (st.enabled) {
+        st.anchorMilliLux = -1;
+        if (st.hasReading && !alsPausedLocked()) {
+            uint32_t dbv = 0u;
+            const uint32_t gen = opd2515_dpu_als_generation();
+            if (opd2515_aux::autoBrightnessSmoothTarget(st, st.lastRawMilliLux,
+                    opd2515_dpu_get_backlight_dbv(), nowMs(), &dbv)) {
+                opd2515_dpu_als_submit(dbv, gen);
+            }
         }
-    }
-    if (gSnsLock) IOLockUnlock(gSnsLock);
-    if (haveSeed) {
-        processAlsReading(seedRaw, nowMs(), "enable");
-    } else if (enable == 0) {
+    } else {
         opd2515_dpu_als_backlight_cancel();
     }
+    IOLockUnlock(gSnsLock);
     return 1;
 }
 
