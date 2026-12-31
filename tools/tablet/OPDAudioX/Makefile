@@ -42,6 +42,14 @@ $(BUILD)/audiox_mnn.o: audiox_mnn.cpp $(MNN_LIB)
 $(BUILD)/audiox_host_test: ../../../tests/audiox_host_test.c $(DSP_DEPS)
 	$(CC) $(CFLAGS) -DOPD_AUDIOX_HOST_TEST -I. $< $(DSP_LINK) -lm -lpthread -o $@
 
+$(BUILD)/audiox_native_geq_test: ../../../tests/audiox_native_geq_test.c audiox_custom_tuning.h audiox_tuning.h $(DSP_DEPS)
+	$(CC) $(CFLAGS) -I. $< $(DSP_LINK) -lm -lpthread -o $@
+
+.PHONY: test-native-geq
+test-native-geq: $(BUILD)/audiox_native_geq_test
+	@test -n "$(FW_DIR)" || { echo "Set FW_DIR to the extracted audiox directory"; exit 1; }
+	$< "$(FW_DIR)" music-treble-cut.conf
+
 .PHONY: test-runtime
 test-runtime: $(BUILD)/audiox_host_test
 	@test -n "$(FW_DIR)" || { echo "Set FW_DIR to the extracted audiox directory"; exit 1; }
@@ -56,7 +64,7 @@ $(BUILD)/OPDAudioX.driver/Contents/MacOS/OPDAudioX: audiox_hal_plugin.c audiox_s
 		-o $@
 	codesign -f -s - $(BUILD)/OPDAudioX.driver
 
-$(BUILD)/opd-audioxd: opd_audioxd.c audiox_shm.h audiox_tuning.h $(DSP_DEPS)
+$(BUILD)/opd-audioxd: opd_audioxd.c audiox_shm.h audiox_tuning.h audiox_custom_tuning.h $(DSP_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) opd_audioxd.c $(DSP_LINK) \
 		-framework CoreFoundation -framework CoreAudio -framework AudioToolbox -lm -lpthread \
@@ -68,9 +76,9 @@ $(BUILD)/opd-audiox-cli: opd_audiox_cli.c $(DSP_DEPS)
 	$(CC) $(CFLAGS) opd_audiox_cli.c $(DSP_LINK) -lm -lpthread -o $@
 	codesign -f -s - $@
 
-$(BUILD)/opd-audiox-ctl: opd_audiox_ctl.c audiox_shm.h audiox_engine.h
+$(BUILD)/opd-audiox-ctl: opd_audiox_ctl.c audiox_shm.h audiox_engine.h audiox_tuning.h audiox_custom_tuning.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) opd_audiox_ctl.c -framework CoreFoundation -framework CoreAudio -o $@
+	$(CC) $(CFLAGS) opd_audiox_ctl.c -framework CoreFoundation -framework CoreAudio -lm -o $@
 	codesign -f -s - $@
 
 clean:

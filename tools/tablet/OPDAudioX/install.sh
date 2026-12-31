@@ -25,6 +25,14 @@ if [[ ! -d "${BUILD_DIR}/OPDAudioX.driver" ]]; then
     exit 1
 fi
 
+# Dedicated persistent file: owner root, staff can update validated values
+# in place; no permission to replace the file or write elsewhere.
+TUNING_DIR="/Library/Application Support/OPDAudioX"
+sudo install -d -o root -g wheel -m 755 "$TUNING_DIR"
+if [[ ! -e "$TUNING_DIR/tuning.conf" && ! -L "$TUNING_DIR/tuning.conf" ]]; then
+    sudo install -o root -g staff -m 664 /dev/null "$TUNING_DIR/tuning.conf"
+fi
+
 sudo mkdir -p /usr/local/bin /Library/Audio/Plug-Ins/HAL
 sudo rm -rf /Library/Audio/Plug-Ins/HAL/OPDAudioX.driver
 sudo cp -R "${BUILD_DIR}/OPDAudioX.driver" /Library/Audio/Plug-Ins/HAL/

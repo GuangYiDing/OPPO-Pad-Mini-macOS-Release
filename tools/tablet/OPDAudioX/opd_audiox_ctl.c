@@ -5,6 +5,7 @@
 // switch macOS default output between AudioX and raw Speaker, and inspect status.
 
 #include "audiox_shm.h"
+#include "audiox_custom_tuning.h"
 
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -107,6 +108,7 @@ static void usage(const char *prog) {
             "  status                     Show live opd-audioxd status & metrics\n"
             "  scene <music|movie|common|game1|game2|voice>\n"
             "  bypass <on|off>            Instant A/B bypass toggle\n"
+            "  tuning <stock|warm|custom|native> responsive [10 gains in dB for custom/native] (legacy stock curve maps to responsive, warm to native)\n"
             "  select-audiox              Route macOS audio through OplusAudioX\n"
             "  select-raw                 Route macOS audio directly to raw Speaker\n",
             prog);
@@ -125,6 +127,23 @@ int main(int argc, char **argv) {
         buf[n] = '\0';
         fclose(fp);
         fputs(buf, stdout);
+        return 0;
+    }
+    if (!strcmp(argv[1],"tuning")) {
+        if(argc!=4 && argc!=14){usage(argv[0]);return 2;}
+        char record[AUDIOX_CONFIG_BYTES]="1";
+        size_t used=1;
+        for(int i=2;i<argc;i++) {
+            int n=snprintf(record+used,sizeof(record)-used," %s",argv[i]);
+            if(n<0 || (size_t)n>=sizeof(record)-used)return 2;
+            used+=(size_t)n;
+        }
+        AudioxTuningConfig config;
+        if(audiox_config_parse(record,&config)!=0){fprintf(stderr,"Invalid tuning profile, curve or ten band gains (-12...+12 dB)\n");return 2;}
+        if(audiox_config_write(AUDIOX_TUNING_CONFIG,&config)!=0){
+            fprintf(stderr,"Unable to save tuning: invalid/non-convergent EQ or missing/unwritable tuning.conf; update AudioX with install.sh\n");return 1;
+        }
+        printf("Saved tuning %s / %s\n",audiox_profile_name(config.profile),config.responsive?"responsive":"stock");
         return 0;
     }
     if (strcmp(argv[1], "scene") == 0 && argc >= 3) {

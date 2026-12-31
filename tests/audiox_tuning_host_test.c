@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#include "audiox_tuning.h"
+#define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
+#include "audiox_custom_tuning.h"
+#include <pthread.h>
+#include <sched.h>
 #include <assert.h>
 #include <stdio.h>
 
@@ -61,7 +69,130 @@ static void test_start_prefill(void) {
     }
 }
 
+static void test_custom_config(void) {
+    AudioxTuningConfig c=audiox_config_default(AUDIOX_TUNING_STOCK), round;
+    assert(audiox_config_parse("1 warm stock", &c)==0);
+    assert(c.profile==AUDIOX_TUNING_NATIVE && c.responsive && !memcmp(c.gains,eq_db,sizeof(eq_db)));
+    assert(audiox_config_parse("1 custom stock 0 1 2 3 4 5 6 7 8 9",&c)==0);
+    assert(c.profile==AUDIOX_TUNING_CUSTOM && c.responsive && c.gains[9]==9);
+    assert(audiox_config_parse("1 native stock 0 1 2 3 4 5 6 7 8 9",&c)==0);
+    assert(c.profile==AUDIOX_TUNING_NATIVE && c.responsive && c.gains[7]==7);
+    c=audiox_config_default(AUDIOX_TUNING_NATIVE);
+    const double measured[]={0,0,0,0,0,0,0,-10,-6,-3};
+    assert(c.responsive && !memcmp(c.gains,measured,sizeof(measured)));
+    assert(audiox_config_parse("1 stock responsive", &c)==0);
+    assert(c.profile==AUDIOX_TUNING_STOCK && c.responsive && c.gains[0]==0);
+    const char *valid="1 custom responsive 12 -12 6 -6 4 -4 1 -1 0 0.5";
+    assert(audiox_config_parse(valid,&c)==0);
+    assert(c.profile==AUDIOX_TUNING_CUSTOM && c.gains[9]==0.5);
+    char text[AUDIOX_CONFIG_BYTES];
+    assert(audiox_config_format(&c,text,sizeof(text))>0);
+    assert(audiox_config_parse(text,&round)==0 && audiox_config_equal(&c,&round));
+    const char *invalid[]={"2 stock stock","1 other stock","1 warm other",
+        "1 stock stock extra","1 custom stock 1 2 3","1 custom stock 0 0 0 0 0 0 0 0 0 NaN",
+        "1 custom stock 0 0 0 0 0 0 0 0 0 inf","1 custom stock 0 0 0 0 0 0 0 0 0 13",
+        "1 custom stock 0 0 0 0 0 0 0 0 0 -13",
+        "1 custom stock 0 0 0 0 0 0 0 0 0 0 extra","1 custom stock 0 0 0 0 0 0 0 0 0 1x"};
+    for(size_t i=0;i<sizeof(invalid)/sizeof(invalid[0]);i++) {
+        assert(audiox_config_parse(invalid[i],&round)!=0);
+        assert(audiox_config_equal(&c,&round)); // invalid parse is transactional
+    }
+    PersonalEq eq;
+    assert(audiox_config_prepare(&c,&eq)==0);
+    for(unsigned band=0;band<PEQ_N;band++) {
+        double in_e=0,out_e=0;
+        peq_reset(&eq);
+        for(unsigned j=0;j<144000;j++) {
+            double x=.05*sin(2*PEQ_PI*eq_hz[band]*j/PEQ_FS);
+            double y=peq_sample(&eq,0,x);
+            if(j>=96000){in_e+=x*x;out_e+=y*y;}
+        }
+        assert(fabs(10*log10(out_e/in_e)-20*log10(eq.preamp)-c.gains[band])<0.12);
+    }
+    double eps=0;
+    for(unsigned j=0;j<=4096;j++){
+        double hz=10*pow(2399.0,(double)j/4096.0);
+        eps=fmax(eps,peq_response(&eq,hz)+20*log10(eq.preamp));
+    }
+    assert(eps<0.01); // automatic headroom is nonpositive on dense independent grid
+    for(unsigned i=0;i<100;i++) {
+        for(unsigned j=0;j<PEQ_N;j++)c.gains[j]=(double)((int)((i*17+j*31)%49)-24)*0.5;
+        assert(audiox_config_prepare(&c,&eq)==0);
+        for(unsigned j=0;j<PEQ_N;j++)assert(fabs(peq_response(&eq,eq_hz[j])-c.gains[j])<0.02);
+    }
+    char path[]="/tmp/opd-audiox-config-test.XXXXXX";
+    int fd=mkstemp(path);assert(fd>=0);close(fd);
+    assert(audiox_config_write(path,&c)==0 && audiox_config_read(path,&round)==0 && audiox_config_equal(&c,&round));
+    int locked=audiox_config_open(path,O_RDWR,LOCK_EX);assert(locked>=0);
+    assert(audiox_config_read(path,&round)!=0);close(locked);
+    char linkpath[128];snprintf(linkpath,sizeof(linkpath),"%s.link",path);
+    assert(symlink(path,linkpath)==0);
+    assert(audiox_config_read(linkpath,&round)!=0 && audiox_config_write(linkpath,&c)!=0);
+    unlink(linkpath);unlink(path);
+}
+typedef struct { AudioxEqMailbox *mailbox; } StressArg;
+static void *mail_producer(void *opaque) {
+    StressArg *a=opaque;
+    for(unsigned i=1;i<=10000;i++){
+        PersonalEq eq={0};eq.preamp=i;
+        for(unsigned j=0;j<PEQ_N;j++)eq.b[j].b0=i+j;
+        while(!audiox_mailbox_publish(a->mailbox,AUDIOX_TUNING_CUSTOM,&eq))sched_yield();
+    } return NULL;
+}
+static void test_live_transition(void) {
+    AudioxEqMailbox m;audiox_mailbox_init(&m);
+    PersonalEq zero={0};AudioxLiveEq rt;
+    audiox_live_eq_init(&rt,AUDIOX_TUNING_STOCK,&zero);
+    float in[960], stock[960],out[960];
+    for(unsigned i=0;i<960;i++)in[i]=stock[i]=.4f;
+    audiox_live_eq_render(&rt,in,stock,out,480);
+    assert(!memcmp(stock,out,sizeof(out)));
+    AudioxTuningConfig custom=audiox_config_default(AUDIOX_TUNING_CUSTOM);
+    PersonalEq eq;assert(audiox_config_prepare(&custom,&eq)==0);
+    assert(audiox_mailbox_publish(&m,AUDIOX_TUNING_CUSTOM,&eq)==1);
+    assert(audiox_mailbox_publish(&m,AUDIOX_TUNING_WARM,&eq)==0);
+    audiox_live_eq_accept(&rt,&m,0);assert(rt.fading && audiox_live_eq_needs_stock(&rt));
+    float previous=.4f;
+    for(unsigned block=0;block<4;block++){
+        audiox_live_eq_render(&rt,in,stock,out,480);
+        for(unsigned i=0;i<960;i+=2){
+            assert(isfinite(out[i]) && fabsf(out[i]-previous)<.002f && out[i]==out[i+1]);
+            previous=out[i];
+        }
+    }
+    assert(!rt.fading && rt.profile==AUDIOX_TUNING_CUSTOM && !audiox_live_eq_needs_stock(&rt));
+    assert(fabsf(previous-.4f*(float)eq.preamp)<.001f);
+    assert(audiox_mailbox_publish(&m,AUDIOX_TUNING_STOCK,&zero)==1);
+    audiox_live_eq_accept(&rt,&m,0);assert(rt.fading);
+    audiox_live_eq_reset(&rt);assert(rt.profile==AUDIOX_TUNING_STOCK && !rt.fading);
+    audiox_live_eq_render(&rt,in,stock,out,480);assert(!memcmp(stock,out,sizeof(out)));
+    // Stress producer/consumer ownership; prove every immutable frame arrives
+    // intact and in order without a mutex or unbounded queue in the callback.
+    pthread_t thread;StressArg a={&m};assert(pthread_create(&thread,NULL,mail_producer,&a)==0);
+    for(unsigned i=1;i<=10000;i++){
+        AudioxTuning p;PersonalEq next;
+        while(!audiox_mailbox_take(&m,&p,&next))sched_yield();
+        assert(p==AUDIOX_TUNING_CUSTOM && next.preamp==i);
+        for(unsigned j=0;j<PEQ_N;j++)assert(next.b[j].b0==i+j);
+    }
+    assert(pthread_join(thread,NULL)==0);
+}
 int main(void) {
+    test_custom_config();
+    AudioxTuningConfig native, native_round;
+    PersonalEq native_eq;
+    char native_buf[AUDIOX_CONFIG_BYTES];
+    assert(audiox_config_parse("1 native responsive 0.5 2 0 -0.5 1 -3 -5.5 -8.5 -9 -8",&native)==0);
+    assert(native.profile==AUDIOX_TUNING_NATIVE && native.responsive);
+    assert(audiox_config_prepare(&native,&native_eq)==0);
+    assert(fabs(20*log10(native_eq.preamp)+2)<1e-9);
+    assert(audiox_config_format(&native,native_buf,sizeof(native_buf))>0);
+    assert(audiox_config_parse(native_buf,&native_round)==0 && audiox_config_equal(&native,&native_round));
+    assert(audiox_render_mode(AUDIOX_TUNING_NATIVE,0)==AUDIOX_RENDER_STOCK);
+    assert(audiox_render_mode(AUDIOX_TUNING_NATIVE,1)==AUDIOX_RENDER_BYPASS);
+    assert(audiox_config_parse("1 native stock 1 2 3 4 5 6 7 8 9 13",&native_round)!=0);
+    assert(audiox_config_parse("1 native stock 0 0 0",&native_round)!=0);
+    test_live_transition();
     test_start_prefill();
     test_map();
     // Independent expected values: opt-in profile specification and the
@@ -141,6 +272,6 @@ int main(void) {
     memset(in,0,sizeof(in));
     assert(audiox_process_tuning(&eq,AUDIOX_RENDER_WARM,in,out,480)==1);
     for(unsigned i=0;i<960;i++)assert(out[i]==0);
-    puts("PASS: optional profile routing, volume anchors/monotonicity, measured ten-band gain, stereo isolation, reset and bounds");
+    puts("PASS: stock/warm regression, custom response/headroom, versioned config I/O, 40ms crossfade, 10000 lock-free mailbox exchanges, volume mapping, stereo isolation and reset");
     return 0;
 }

@@ -14,7 +14,7 @@
 
 #include "audiox_engine.h"
 #include "audiox_shm.h"
-#include "audiox_tuning.h"
+#include "audiox_custom_tuning.h"
 
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
@@ -57,10 +57,16 @@ typedef struct {
 
     AudioxScene want_scene;
     int         want_bypass;
-    AudioxTuning tuning; // immutable after startup
-    _Atomic int render_mode;
-    int previous_render_mode; // render-thread owned while AU is running
-    PersonalEq user_eq;
+    AudioxTuningConfig config; // main thread; published desired configuration
+    AudioxTuningConfig rejected_config;
+    int rejected_valid;
+    int engine_config_error;
+    _Atomic int render_bypass;
+    int previous_bypass; // render-thread owned while AU is running
+    AudioxEqMailbox eq_mailbox;
+    AudioxLiveEq live_eq; // render-thread owned while AU is running
+    double eq_preamp_db;
+    float stock_block[AUDIOX_BLOCK_FRAMES * OPD_AUDIOX_CHANNELS];
     AudioxVolumeMap volume_map;
     uint32_t render_io_gen; // render-thread owned while AU is running
     OSStatus last_stop_error;
@@ -81,6 +87,21 @@ typedef struct {
     _Atomic uint64_t underruns;
     _Atomic uint64_t total_proc_us;
 } DaemonCtx;
+
+// Native GEQ travels through the existing vendor renderer, not the local
+// PEQ. The mailbox never publishes a new DSP object or native coefficient.
+static AudioxTuning render_profile(AudioxTuning p) {
+    return p == AUDIOX_TUNING_NATIVE ? AUDIOX_TUNING_STOCK : p;
+}
+static double tuning_preamp(const AudioxTuningConfig *c, const PersonalEq *eq) {
+    return c->profile == AUDIOX_TUNING_STOCK ? 0.0 : 20*log10(eq->preamp);
+}
+static int configure_for_tuning(DaemonCtx *ctx, AudioxScene scene, int idx,
+                                const AudioxTuningConfig *c, double preamp) {
+    return audiox_engine_configure_geq(ctx->eng, scene, idx,
+        c->profile == AUDIOX_TUNING_NATIVE ? (float)preamp : 0.0f,
+        c->profile == AUDIOX_TUNING_NATIVE ? c->gains : NULL);
+}
 
 static void on_sig(int s) { (void)s; g_quit = 1; }
 
@@ -208,8 +229,10 @@ static int native_db_converter(void *opaque, float db, float *scalar) {
 }
 
 static void reset_warm_stream(DaemonCtx *ctx,uint64_t pos,uint32_t gen) {
-    audiox_reset_warm_stream(&ctx->user_eq,&ctx->rd_pos,&ctx->in_accum_frames,
+    audiox_live_eq_reset(&ctx->live_eq);
+    audiox_reset_warm_stream(&ctx->live_eq.eq,&ctx->rd_pos,&ctx->in_accum_frames,
                              &ctx->out_rd,&ctx->out_wr,pos);
+    audiox_live_eq_accept(&ctx->live_eq,&ctx->eq_mailbox,1);
     ctx->render_io_gen=gen;
 }
 
@@ -254,12 +277,15 @@ static OSStatus render_callback(void *inRefCon, AudioUnitRenderActionFlags *ioAc
     // Drain SHM ring into 480-frame DSP blocks until out_fifo has enough frames
     uint32_t gen=atomic_load_explicit(&ctx->shm->io_gen,memory_order_acquire);
     uint64_t wr = atomic_load_explicit(&ctx->shm->write_frames, memory_order_acquire);
-    if (ctx->tuning==AUDIOX_TUNING_WARM && gen!=ctx->render_io_gen)
-        reset_warm_stream(ctx,wr,gen);
+    if (gen!=ctx->render_io_gen) {
+        if (ctx->live_eq.profile!=AUDIOX_TUNING_STOCK || ctx->live_eq.fading)
+            reset_warm_stream(ctx,wr,gen);
+        else ctx->render_io_gen=gen;
+    }
     if (wr < ctx->rd_pos || (wr - ctx->rd_pos) > MAX_DRIFT_FRAMES) {
         ctx->rd_pos = (wr > TARGET_PREFILL_FRAMES) ? (wr - TARGET_PREFILL_FRAMES) : 0;
         ctx->in_accum_frames = 0;
-        if (ctx->tuning==AUDIOX_TUNING_WARM)
+        if (ctx->live_eq.profile!=AUDIOX_TUNING_STOCK || ctx->live_eq.fading)
             reset_warm_stream(ctx,ctx->rd_pos,gen);
     }
 
@@ -284,21 +310,32 @@ static OSStatus render_callback(void *inRefCon, AudioUnitRenderActionFlags *ioAc
         if (ctx->in_accum_frames == AUDIOX_BLOCK_FRAMES) {
             uint64_t t0 = now_us();
             int rc = -1;
-            const int mode=atomic_load_explicit(&ctx->render_mode,memory_order_relaxed);
-            if (mode!=ctx->previous_render_mode) {
-                if (ctx->tuning == AUDIOX_TUNING_WARM) peq_reset(&ctx->user_eq);
-                ctx->previous_render_mode=mode;
+            const int bypass=atomic_load_explicit(&ctx->render_bypass,memory_order_relaxed);
+            if (bypass!=ctx->previous_bypass) {
+                audiox_live_eq_reset(&ctx->live_eq);
+                ctx->previous_bypass=bypass;
             }
-            if (audiox_process_tuning(&ctx->user_eq,(AudioxRenderMode)mode,
-                                       ctx->in_accum,ctx->out_block,AUDIOX_BLOCK_FRAMES)) {
+            audiox_live_eq_accept(&ctx->live_eq,&ctx->eq_mailbox,bypass);
+            if (bypass) {
+                // Keep the existing exact A/B bypass contract.
+                memcpy(ctx->out_block,ctx->in_accum,sizeof(ctx->out_block));
                 rc=0;
-            } else if (pthread_mutex_trylock(&ctx->eng_lock) == 0) {
-                rc = audiox_engine_process_f32_480(ctx->eng, ctx->in_accum, ctx->out_block);
-                pthread_mutex_unlock(&ctx->eng_lock);
             } else {
-                // Config reload in progress: clean transparent pass-through for this 10 ms block
-                memcpy(ctx->out_block, ctx->in_accum, sizeof(ctx->out_block));
-                rc = 0;
+                // Only invoke vendor DSP if at least one of the two crossfade
+                // endpoints is stock. Preserve its existing trylock fallback.
+                const int stock_only=ctx->live_eq.profile==AUDIOX_TUNING_STOCK && !ctx->live_eq.fading;
+                if(audiox_live_eq_needs_stock(&ctx->live_eq)) {
+                    float *stock=stock_only?ctx->out_block:ctx->stock_block;
+                    if (pthread_mutex_trylock(&ctx->eng_lock)==0) {
+                        rc=audiox_engine_process_f32_480(ctx->eng,ctx->in_accum,stock);
+                        pthread_mutex_unlock(&ctx->eng_lock);
+                    } else {
+                        memcpy(stock,ctx->in_accum,sizeof(ctx->out_block));rc=0;
+                    }
+                    if(rc!=0 && !stock_only)memcpy(stock,ctx->in_accum,sizeof(ctx->out_block));
+                } else rc=0;
+                if(!stock_only)audiox_live_eq_render(&ctx->live_eq,ctx->in_accum,
+                    ctx->stock_block,ctx->out_block,AUDIOX_BLOCK_FRAMES);
             }
             uint64_t dt = now_us() - t0;
             if (rc == 0) {
@@ -320,7 +357,7 @@ static OSStatus render_callback(void *inRefCon, AudioUnitRenderActionFlags *ioAc
     }
     // If a new epoch began during this callback, discard queued old output
     // instead of allowing it into the new stream. Next callback starts clean.
-    if (ctx->tuning==AUDIOX_TUNING_WARM) {
+    if (ctx->live_eq.profile!=AUDIOX_TUNING_STOCK || ctx->live_eq.fading) {
         uint32_t latest=atomic_load_explicit(&ctx->shm->io_gen,memory_order_acquire);
         if(latest!=ctx->render_io_gen)
             reset_warm_stream(ctx,atomic_load_explicit(&ctx->shm->write_frames,memory_order_acquire),latest);
@@ -462,9 +499,15 @@ static void write_status_file(DaemonCtx *ctx, int vol_idx) {
             (unsigned long long)ur,
             avg_us);
     fprintf(fp,"volume_mapping=%s\n",ctx->volume_map.warm?"warm":"stock");
-    fprintf(fp,"tuning_profile=%s\ncustom_eq=%s\n",
-            ctx->tuning == AUDIOX_TUNING_WARM ? "warm" : "stock",
-            atomic_load_explicit(&ctx->render_mode,memory_order_relaxed)==AUDIOX_RENDER_WARM ? "on" : "off");
+    fprintf(fp,"tuning_profile=%s\ncustom_eq=%s\neq_config_version=1\neq_profile=%s\neq_volume_curve=%s\neq_preamp_db=%.2f\n",
+            audiox_profile_name(ctx->config.profile),
+            ctx->config.profile!=AUDIOX_TUNING_STOCK && !ctx->want_bypass ? "on" : "off",
+            audiox_profile_name(ctx->config.profile),
+            ctx->config.responsive ? "responsive" : "stock", ctx->eq_preamp_db);
+    fprintf(fp,"eq_gains=");
+    for(unsigned i=0;i<PEQ_N;i++) fprintf(fp,"%s%.6g",i?",":"",ctx->config.gains[i]);
+    fprintf(fp,"\neq_config_error=%d\neq_native_supported=%d\n",ctx->rejected_valid || ctx->engine_config_error,
+            audiox_engine_native_geq_supported(ctx->eng));
     fclose(fp);
     rename(OPD_AUDIOX_STATUS_PATH ".tmp", OPD_AUDIOX_STATUS_PATH);
     chmod(OPD_AUDIOX_STATUS_PATH, 0644);
@@ -473,7 +516,7 @@ static void write_status_file(DaemonCtx *ctx, int vol_idx) {
 int main(int argc, char **argv) {
     const char *fw_dir = "/Users/macos/Library/Firmware/audiox";
     AudioxScene init_scene = AUDIOX_SCENE_MUSIC;
-    AudioxTuning tuning=AUDIOX_TUNING_STOCK;
+    AudioxTuning tuning=AUDIOX_TUNING_NATIVE;
     int verbose = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -498,14 +541,20 @@ int main(int argc, char **argv) {
     pthread_mutex_init(&ctx.eng_lock, NULL);
     ctx.want_scene = init_scene;
     ctx.want_bypass = 0;
-    ctx.tuning=tuning;
-    // Opt-in only. A failed optional EQ must not prevent stock audio startup.
-    if (ctx.tuning == AUDIOX_TUNING_WARM && peq_init(&ctx.user_eq)!=0) {
-        fprintf(stderr,"[opd-audioxd] warm tuning initialization failed; using stock tuning\n");
-        ctx.tuning=AUDIOX_TUNING_STOCK;
+    ctx.config=audiox_config_default(tuning);
+    AudioxTuningConfig saved;
+    if(audiox_config_read(AUDIOX_TUNING_CONFIG,&saved)==0)ctx.config=saved;
+    PersonalEq initial_eq;
+    if(audiox_config_prepare(&ctx.config,&initial_eq)!=0) {
+        fprintf(stderr,"[opd-audioxd] optional tuning initialization failed; using stock\n");
+        ctx.config=audiox_config_default(AUDIOX_TUNING_STOCK);
+        (void)audiox_config_prepare(&ctx.config,&initial_eq);
     }
-    atomic_init(&ctx.render_mode,audiox_render_mode(ctx.tuning,ctx.want_bypass));
-    ctx.previous_render_mode=-1;
+    ctx.eq_preamp_db=tuning_preamp(&ctx.config,&initial_eq);
+    audiox_mailbox_init(&ctx.eq_mailbox);
+    audiox_live_eq_init(&ctx.live_eq,render_profile(ctx.config.profile),&initial_eq);
+    atomic_init(&ctx.render_bypass,ctx.want_bypass);
+    ctx.previous_bypass=-1;
 
     ctx.shm = open_shm();
     if (!ctx.shm) {
@@ -521,8 +570,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[opd-audioxd] FATAL: hardware 'OPPO Pad Mini Speakers' not found\n");
         return 1;
     }
-    audiox_volume_map_init(&ctx.volume_map,ctx.tuning,native_db_converter,&ctx.hw_dev);
-    if(ctx.tuning==AUDIOX_TUNING_WARM && !ctx.volume_map.warm)
+    audiox_volume_map_init(&ctx.volume_map,ctx.config.responsive?AUDIOX_TUNING_WARM:AUDIOX_TUNING_STOCK,native_db_converter,&ctx.hw_dev);
+    if(ctx.config.responsive && !ctx.volume_map.warm)
         fprintf(stderr,"[opd-audioxd] native dB conversion unavailable or nonmonotonic; using stock volume mapping\n");
     float hw_scalar=audiox_volume_map_scalar(&ctx.volume_map,ctx.cur_vol_scalar);
     int vol_idx=(int)lroundf(hw_scalar*16.0f);
@@ -533,6 +582,19 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (ctx.config.profile == AUDIOX_TUNING_NATIVE &&
+        configure_for_tuning(&ctx, init_scene, vol_idx, &ctx.config, ctx.eq_preamp_db) != 0) {
+        ctx.rejected_config=ctx.config;ctx.rejected_valid=1;
+        ctx.config=audiox_config_default(AUDIOX_TUNING_STOCK);
+        ctx.config.responsive=ctx.rejected_config.responsive;
+        (void)audiox_config_prepare(&ctx.config,&initial_eq);
+        ctx.eq_preamp_db=0;
+        audiox_live_eq_init(&ctx.live_eq,AUDIOX_TUNING_STOCK,&initial_eq);
+        if(audiox_engine_configure(ctx.eng,init_scene,vol_idx,0)!=0) {
+            audiox_engine_destroy(ctx.eng);return 1;
+        }
+        fprintf(stderr,"[opd-audioxd] native EQ unavailable; retained stock DSP\n");
+    }
     if (setup_audio_unit(&ctx) != 0) {
         audiox_engine_destroy(ctx.eng);
         return 1;
@@ -549,7 +611,7 @@ int main(int argc, char **argv) {
     }
 
     poll_control_file(&ctx);
-    atomic_store_explicit(&ctx.render_mode,audiox_render_mode(ctx.tuning,ctx.want_bypass),memory_order_relaxed);
+    atomic_store_explicit(&ctx.render_bypass,ctx.want_bypass,memory_order_relaxed);
     mirror_hw_volume(ctx.hw_dev, hw_scalar, ctx.cur_muted);
     ctx.last_vol_seq = atomic_load(&ctx.shm->vol_seq);
 
@@ -557,7 +619,7 @@ int main(int argc, char **argv) {
             audiox_engine_version(ctx.eng), ctx.hw_name, (unsigned)ctx.hw_dev,
             audiox_scene_name(init_scene), vol_idx, audiox_vol_index_to_level(vol_idx));
 
-    uint64_t last_status_us = 0;
+    uint64_t last_status_us = 0, last_tuning_us=0;
     AudioxScene applied_scene = init_scene;
     int applied_vol_idx = vol_idx;
 
@@ -567,7 +629,61 @@ int main(int argc, char **argv) {
 
         // 1. Poll live control file (scene & bypass)
         poll_control_file(&ctx);
-        atomic_store_explicit(&ctx.render_mode,audiox_render_mode(ctx.tuning,ctx.want_bypass),memory_order_relaxed);
+        atomic_store_explicit(&ctx.render_bypass,ctx.want_bypass,memory_order_relaxed);
+
+        // Read the dedicated persistent file separately from scene/bypass.
+        // Invalid content never replaces the last known-good live settings.
+        if(now-last_tuning_us>=100000ull) {
+            last_tuning_us=now;
+            AudioxTuningConfig requested;
+            if(audiox_config_read(AUDIOX_TUNING_CONFIG,&requested)==0) {
+                if(audiox_config_equal(&requested,&ctx.config)) ctx.rejected_valid=0;
+                else if(!ctx.rejected_valid || !audiox_config_equal(&requested,&ctx.rejected_config)) {
+                    const int eq_changed=requested.profile!=ctx.config.profile ||
+                        memcmp(requested.gains,ctx.config.gains,sizeof(requested.gains))!=0;
+                    // A busy mailbox means the previous update is still owned
+                    // by RT; leave the file intact and coalesce to newest later.
+                    if(!eq_changed || !atomic_load_explicit(&ctx.eq_mailbox.ready,memory_order_acquire)) {
+                        PersonalEq prepared;
+                        if(audiox_config_prepare(&requested,&prepared)!=0) {
+                            ctx.rejected_config=requested;ctx.rejected_valid=1;
+                        } else {
+                            const int native_transition=eq_changed &&
+                                (requested.profile==AUDIOX_TUNING_NATIVE || ctx.config.profile==AUDIOX_TUNING_NATIVE);
+                            const double next_preamp=tuning_preamp(&requested,&prepared);
+                            int rc=0;
+                            if(native_transition) {
+                                pthread_mutex_lock(&ctx.eng_lock);
+                                rc=configure_for_tuning(&ctx,ctx.want_scene,vol_idx,&requested,next_preamp);
+                                if(rc) {
+                                    // Restore the prior known-good config. Invalidated objects
+                                    // cannot render; the normal preset retry handles recovery.
+                                    int restore=configure_for_tuning(&ctx,ctx.want_scene,vol_idx,
+                                                                     &ctx.config,ctx.eq_preamp_db);
+                                    ctx.engine_config_error=restore!=0;
+                                    if(restore)applied_vol_idx=-1;
+                                } else {
+                                    ctx.engine_config_error=0;
+                                    applied_scene=ctx.want_scene;applied_vol_idx=vol_idx;
+                                }
+                                pthread_mutex_unlock(&ctx.eng_lock);
+                            }
+                            const int local_changed=eq_changed &&
+                                (render_profile(requested.profile)!=AUDIOX_TUNING_STOCK ||
+                                 render_profile(ctx.config.profile)!=AUDIOX_TUNING_STOCK);
+                            if(rc) {
+                                ctx.rejected_config=requested;ctx.rejected_valid=1;
+                                fprintf(stderr,"[opd-audioxd] native EQ update rejected rc=%d\n",rc);
+                            } else if(!local_changed || audiox_mailbox_publish(&ctx.eq_mailbox,render_profile(requested.profile),&prepared)) {
+                                ctx.rejected_valid=0;
+                                ctx.config=requested;ctx.eq_preamp_db=next_preamp;
+                            }
+                        }
+                    }
+                }
+            }
+            if(!ctx.au_started)audiox_live_eq_accept(&ctx.live_eq,&ctx.eq_mailbox,1);
+        }
 
         // 2. Poll volume / mute updates from OPDAudioX.driver
         uint32_t vseq = atomic_load_explicit(&ctx.shm->vol_seq, memory_order_acquire);
@@ -583,8 +699,9 @@ int main(int argc, char **argv) {
         // 3. Reconfigure OplusAudioX when scene or volume level changes
         if (ctx.want_scene != applied_scene || vol_idx != applied_vol_idx) {
             pthread_mutex_lock(&ctx.eng_lock);
-            int rc = audiox_engine_configure(ctx.eng, ctx.want_scene, vol_idx, 0.0f);
+            int rc = configure_for_tuning(&ctx,ctx.want_scene,vol_idx,&ctx.config,ctx.eq_preamp_db);
             pthread_mutex_unlock(&ctx.eng_lock);
+            ctx.engine_config_error=rc!=0;
             if (rc == 0) {
                 applied_scene = ctx.want_scene;
                 applied_vol_idx = vol_idx;
@@ -599,10 +716,13 @@ int main(int argc, char **argv) {
         uint32_t gen = atomic_load_explicit(&ctx.shm->io_gen, memory_order_acquire);
         if (running && !ctx.au_started) {
             uint64_t wr = atomic_load_explicit(&ctx.shm->write_frames, memory_order_acquire);
-            audiox_prepare_stream_start(ctx.tuning, &ctx.user_eq, &ctx.rd_pos,
+            // Only this stopped-AU path may access callback-owned state.
+            audiox_live_eq_accept(&ctx.live_eq,&ctx.eq_mailbox,1);
+            audiox_live_eq_reset(&ctx.live_eq);
+            audiox_prepare_stream_start(ctx.live_eq.profile, &ctx.live_eq.eq, &ctx.rd_pos,
                 &ctx.in_accum_frames, &ctx.out_rd, &ctx.out_wr, wr, TARGET_PREFILL_FRAMES);
-            if (ctx.tuning == AUDIOX_TUNING_WARM) ctx.render_io_gen = gen;
-            ctx.previous_render_mode=-1;
+            ctx.render_io_gen=gen;
+            ctx.previous_bypass=-1;
             ctx.last_io_gen = gen;
             mirror_hw_volume(ctx.hw_dev, hw_scalar, ctx.cur_muted);
             if (AudioOutputUnitStart(ctx.au) == noErr) {

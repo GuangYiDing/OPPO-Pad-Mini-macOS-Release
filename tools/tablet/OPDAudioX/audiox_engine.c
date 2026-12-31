@@ -35,6 +35,7 @@ typedef int (*fn_spat_update_obj)(void *spat_obj, int dev, int serv_type, int vo
 typedef int (*fn_audiox_set_dev)(void *audiox_hdl, int dev);
 typedef int (*fn_audiox_set_type)(void *audiox_hdl, int serv_type);
 typedef int (*fn_spat_set_paras)(void *spat_obj, const void *para_buf, int para_bytes);
+typedef int (*fn_audiox_update_geq)(void *spat_obj, const int32_t *words, int count);
 typedef int (*fn_spat_reinit_obj)(void *spat_obj);
 typedef int (*fn_spat_roommodel_set)(void *spat_obj, const void *rm_buf, int rm_bytes);
 typedef int (*fn_spat_process_stereo)(void *spat_obj, const int32_t *in_q31, int32_t *out_q31,
@@ -65,6 +66,7 @@ struct AudioxEngine {
     fn_audiox_set_type             p_set_type;
     fn_spat_set_paras              p_set_paras;
     fn_spat_reinit_obj             p_reinit_obj;
+    fn_audiox_update_geq           p_update_geq;
     fn_spat_roommodel_set          p_roommodel_set;
     fn_spat_process_stereo         p_process_stereo;
 
@@ -87,6 +89,8 @@ struct AudioxEngine {
     int vol_level;
     float gain_db;
     int configured;
+    int geq_active;
+    int32_t geq_words[11];
 
     int32_t in_q31[AUDIOX_BLOCK_FRAMES * AUDIOX_CHANNELS];
     int32_t out_q31[AUDIOX_BLOCK_FRAMES * AUDIOX_CHANNELS];
@@ -176,8 +180,41 @@ static void close_model(AudioxEngine *eng) {
     if (aide) eng->p_ncnn_close(aide);
 }
 
+int audiox_engine_native_geq_supported(const AudioxEngine *eng) {
+    return eng && eng->version == 0x25122401u && eng->p_update_geq != NULL;
+}
+
+// This firmware's exported update path accepts 11 signed words. Word 0
+// is the vendor format tag (10); each gain is dB * 2^22, verified against
+// all six scenes using independent flat and adjusted DSP instances.
+// Only GEQ is reinitialized by this API; no private object offsets are used.
+static int native_geq_apply(AudioxEngine *eng, const int32_t words[11]) {
+    if (eng->geq_active && !memcmp(eng->geq_words, words, sizeof(eng->geq_words))) return 0;
+    int rc = eng->p_update_geq(eng->spat_obj, words, 11);
+    if (rc) {
+        eng->configured = 0; // do not render a potentially partially updated object
+        return rc;
+    }
+    eng->geq_active = 1;
+    memcpy(eng->geq_words, words, sizeof(eng->geq_words));
+    return 0;
+}
+
 int audiox_engine_configure(AudioxEngine *eng, AudioxScene scene, int vol_idx, float gain_db) {
+    return audiox_engine_configure_geq(eng, scene, vol_idx, gain_db, NULL);
+}
+
+int audiox_engine_configure_geq(AudioxEngine *eng, AudioxScene scene, int vol_idx,
+                               float gain_db, const double *gains) {
     if (!eng) return -1;
+    int32_t words[11] = {10};
+    if (gains) {
+        if (!audiox_engine_native_geq_supported(eng)) return -6;
+        for (unsigned i = 0; i < 10; i++) {
+            if (!isfinite(gains[i]) || gains[i] < -12.0 || gains[i] > 12.0) return -7;
+            words[i + 1] = (int32_t)lround(gains[i] * 4194304.0);
+        }
+    }
     if ((int)scene < 0 || scene >= AUDIOX_SCENE_COUNT) scene = AUDIOX_SCENE_MUSIC;
     if (vol_idx < 0) vol_idx = 0;
     if (vol_idx > 16) vol_idx = 16;
@@ -185,7 +222,12 @@ int audiox_engine_configure(AudioxEngine *eng, AudioxScene scene, int vol_idx, f
     if (gain_db < -758.0f) gain_db = -758.0f;
 
     int lvl = audiox_vol_index_to_level(vol_idx);
-    if (audiox_can_reuse_preset(eng->configured, eng->scene, eng->vol_level, scene, vol_idx)) {
+    if (audiox_can_reuse_preset(eng->configured, eng->scene, eng->vol_level, scene, vol_idx) &&
+        (gains || !eng->geq_active)) {
+        if (gains) {
+            int rc = native_geq_apply(eng, words);
+            if (rc) return rc;
+        }
         eng->vol_idx = vol_idx;
         eng->gain_db = gain_db;
         return 0;
@@ -212,6 +254,7 @@ int audiox_engine_configure(AudioxEngine *eng, AudioxScene scene, int vol_idx, f
     // Reinit alone cannot reopen a closed AIDE session (game2 lvl4 -> lvl5).
     // Invalidate before mutating the object. A failed load must never reach DSP.
     eng->configured = 0;
+    eng->geq_active = 0;
     close_model(eng);
     memset(eng->obj_mem, 0, eng->obj_sz);
     memset(eng->ws_mem, 0, eng->ws_sz);
@@ -271,6 +314,10 @@ int audiox_engine_configure(AudioxEngine *eng, AudioxScene scene, int vol_idx, f
         return rc;
     }
 
+    if (gains) {
+        rc = native_geq_apply(eng, words);
+        if (rc) return rc;
+    }
     eng->vol_idx = vol_idx;
     eng->gain_db = gain_db;
     eng->scene = scene;
@@ -338,6 +385,8 @@ AudioxEngine *audiox_engine_create(const char *fw_dir, AudioxScene scene, int vo
     #undef RESOLVE_FN
 
     eng->version = eng->p_get_version();
+    eng->p_update_geq = (fn_audiox_update_geq)audiox_elf_sym(
+        eng->audiox_mod, "oplus_algo_audiox_update_geq_paras");
     // Argument to *_stereo size/create functions is dev_id (0 = SPEAKER), verified at
     // libOplusAudioxAidl.so::prepareForProfileBuffers @0x105240..0x1052b4 ([this+0x408]).
     int obj_sz = eng->p_get_objsize(AUDIOX_DEV_SPEAKER);

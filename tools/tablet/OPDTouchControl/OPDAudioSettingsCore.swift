@@ -15,7 +15,7 @@ public enum OPDAudioXConstants {
     public static let rawSpeakerName = "OPPO Pad Mini Speakers"
 }
 
-public enum OPDAudioXScene: String, CaseIterable, Identifiable, Equatable {
+public enum OPDAudioXScene: String, CaseIterable, Identifiable, Equatable, Sendable {
     case music
     case movie
     case common
@@ -121,6 +121,11 @@ public struct OPDAudioXStatus: Equatable {
     public var scene: OPDAudioXScene? = nil
     public var bypass: Bool = false
     public var volLevel: Int? = nil
+    public var equalizer: OPDAudioEQConfig? = nil
+    public var eqPreampDB: Double? = nil
+    public var eqConfigError: Bool = false
+    public var nativeEQSupported: Bool = false
+    public var effectiveVolumeMapping: String? = nil
 
     public init(
         alive: Bool = false,
@@ -145,6 +150,7 @@ public struct OPDAudioXStatus: Equatable {
     public static func parse(_ text: String) -> OPDAudioXStatus? {
         var result = OPDAudioXStatus()
         var recognized = 0
+        var eqFields: [String: String] = [:]
 
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -152,7 +158,10 @@ public struct OPDAudioXStatus: Equatable {
             let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
             let val = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
 
+            if key.hasPrefix("eq_") { eqFields[key] = val }
             switch key {
+            case "volume_mapping":
+                result.effectiveVolumeMapping = val
             case "alive":
                 result.alive = (val == "1" || val.lowercased() == "true")
                 recognized += 1
@@ -182,6 +191,12 @@ public struct OPDAudioXStatus: Equatable {
                 break
             }
         }
+        result.equalizer = OPDAudioEQConfig.fromStatus(eqFields)
+        if let preamp = eqFields["eq_preamp_db"].flatMap(Double.init), preamp.isFinite {
+            result.eqPreampDB = preamp
+        }
+        result.eqConfigError = eqFields["eq_config_error"] == "1"
+        result.nativeEQSupported = eqFields["eq_native_supported"] == "1"
         return recognized > 0 ? result : nil
     }
 }
@@ -243,6 +258,32 @@ public enum OPDAudioXAvailability: Equatable {
     }
 }
 
+/// Match daemon-reported state, not the desired control file. A successful
+/// ctl exit only means the request was written; the backend polls separately.
+public struct OPDAudioXControlExpectation: Equatable, Sendable {
+    public var scene: OPDAudioXScene?
+    public var bypass: Bool?
+    public var useAudioX: Bool?
+
+    public init(scene: OPDAudioXScene? = nil, bypass: Bool? = nil, useAudioX: Bool? = nil) {
+        self.scene = scene
+        self.bypass = bypass
+        self.useAudioX = useAudioX
+    }
+
+    public func matches(status: OPDAudioXStatus?, route: OPDAudioXOutputRoute) -> Bool {
+        if scene != nil || bypass != nil {
+            guard let status, status.alive else { return false }
+            if let scene, status.scene != scene { return false }
+            if let bypass, status.bypass != bypass { return false }
+        }
+        if let useAudioX {
+            if useAudioX ? !route.isAudioX : !route.isRawSpeaker { return false }
+        }
+        return true
+    }
+}
+
 public enum OPDAudioXCommandBuilder {
     /// Matches `OplusAudioX音效切换.command`: selecting a scene when currently bypassed
     /// automatically turns bypass off before switching scene.
@@ -286,5 +327,141 @@ public struct OPDSmartPAKernelStatus: Equatable {
     public var modeLabel: String {
         if !available { return "当前内核未暴露" }
         return enabled ? "闭环 Smart PA（SpeakerBoost 7.0）" : "开环直推（默认）"
+    }
+}
+
+// MARK: - Versioned live equalizer and local user presets
+public enum OPDAudioEQProfile: String, Codable, CaseIterable, Identifiable, Sendable {
+    case stock, warm, custom, native
+    public var id: String { rawValue }
+    public var usesVendorDSP: Bool { self == .stock || self == .native }
+    public var hasUserGains: Bool { self == .custom || self == .native }
+    public var title: String {
+        switch self {
+        case .stock: return "原厂"
+        case .warm: return "暖声"
+        case .custom: return "独立 EQ"
+        case .native: return "场景＋EQ"
+        }
+    }
+}
+public enum OPDAudioVolumeCurve: String, Codable, Sendable {
+    case stock, responsive
+}
+public struct OPDAudioEQConfig: Codable, Equatable, Sendable {
+    public static let frequencies = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
+    public static let measuredGains: [Double] = [0, 0, 0, 0, 0, 0, 0, -10, -6, -3]
+    public static let warmGains: [Double] = [0.5, 2, 0, -0.5, 1, -3, -5.5, -8.5, -9, -8]
+    public static let flatGains = Array(repeating: 0.0, count: 10)
+    public var profile: OPDAudioEQProfile
+    public var curve: OPDAudioVolumeCurve
+    public var gains: [Double]
+
+    public init() {
+        self.init(profile: .native, gains: Self.measuredGains)
+    }
+    public init(profile: OPDAudioEQProfile, curve: OPDAudioVolumeCurve = .responsive,
+                gains: [Double] = OPDAudioEQConfig.flatGains) {
+        self.profile = profile; self.curve = curve; self.gains = gains
+    }
+    public static func validGains(_ gains: [Double]) -> Bool {
+        gains.count == frequencies.count && gains.allSatisfy { $0.isFinite && (-12...12).contains($0) }
+    }
+    public var isValid: Bool { Self.validGains(gains) }
+    public var displayGains: [Double] {
+        switch profile {
+        case .stock: return Self.flatGains
+        case .warm: return Self.warmGains
+        case .custom, .native: return isValid ? gains : Self.flatGains
+        }
+    }
+    // Keep reported state literal for acknowledgements. Normalize only requests.
+    public var migrated: Self {
+        Self(profile: profile == .warm ? .native : profile, gains: displayGains)
+    }
+    public func selecting(_ profile: OPDAudioEQProfile) -> Self {
+        var next = self
+        next.gains = profile == .warm ? Self.warmGains : profile == .stock ? Self.flatGains : displayGains
+        next.profile = profile
+        return next.migrated
+    }
+    public func adjusting(band: Int, gain: Double) -> Self? {
+        guard (0..<Self.frequencies.count).contains(band), gain.isFinite, (-12...12).contains(gain) else { return nil }
+        var next = selecting(migrated.profile == .native ? .native : .custom); next.gains[band] = gain
+        return next
+    }
+    public var command: [String]? {
+        guard isValid else { return nil }
+        let config = migrated
+        var args = ["tuning", config.profile.rawValue, config.curve.rawValue]
+        if config.profile.hasUserGains {
+            args += config.gains.map { String(format: "%.6g", locale: Locale(identifier: "en_US_POSIX"), $0) }
+        }
+        return args
+    }
+    public static func fromStatus(_ fields: [String: String]) -> Self? {
+        guard fields["eq_config_version"] == "1",
+              let profile = fields["eq_profile"].flatMap(OPDAudioEQProfile.init(rawValue:)),
+              let curve = fields["eq_volume_curve"].flatMap(OPDAudioVolumeCurve.init(rawValue:)),
+              let raw = fields["eq_gains"] else { return nil }
+        let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
+        let gains = parts.compactMap { Double($0) }
+        guard parts.count == 10, validGains(gains) else { return nil }
+        let expected = profile == .stock ? flatGains : warmGains
+        guard profile.hasUserGains || gains == expected else { return nil }
+        return Self(profile: profile, curve: curve, gains: gains)
+    }
+}
+public enum OPDAudioBuiltInPreset: String, CaseIterable {
+    // The original beta used the displayed name as its identifier.
+    case measured = "ColorOS 调音校准（实测）"
+    case warm = "暖声"
+    public var title: String { self == .measured ? "ColorOS 调音校准" : rawValue }
+    public var configuration: OPDAudioEQConfig {
+        self == .measured ? OPDAudioEQConfig() : OPDAudioEQConfig().selecting(.warm)
+    }
+}
+public struct OPDAudioEQPreset: Codable, Identifiable, Equatable {
+    public var id: UUID
+    public var name: String
+    public var gains: [Double]
+    public init(id: UUID = UUID(), name: String, gains: [Double]) {
+        self.id = id; self.name = name; self.gains = gains
+    }
+    public var isValid: Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed == name && name.count <= 64 &&
+            !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) &&
+            OPDAudioEQConfig.validGains(gains)
+    }
+}
+public struct OPDAudioEQExport: Codable, Equatable {
+    public var version: Int = 1
+    public var name: String
+    public var configuration: OPDAudioEQConfig
+    public static let maxSize = 64 * 1024
+    public var isValid: Bool {
+        version == 1 && OPDAudioEQPreset(name: name, gains: configuration.gains).isValid &&
+            configuration.isValid
+    }
+    public static func decode(_ data: Data) -> Self? {
+        guard data.count <= maxSize, let v = try? JSONDecoder().decode(Self.self, from: data), v.isValid else { return nil }
+        return v
+    }
+    public func encode() -> Data? {
+        guard isValid else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        var document = self
+        document.configuration = configuration.migrated
+        return try? encoder.encode(document)
+    }
+}
+public enum OPDAudioEQPresetLibrary {
+    public static func decode(_ data: Data?) -> [OPDAudioEQPreset] {
+        guard let data, data.count <= 512 * 1024,
+              let values = try? JSONDecoder().decode([OPDAudioEQPreset].self, from: data) else { return [] }
+        var seen = Set<UUID>()
+        return Array(values.filter { $0.isValid && seen.insert($0.id).inserted }.prefix(100))
     }
 }
