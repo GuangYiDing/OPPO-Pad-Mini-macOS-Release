@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "Opd2515TouchProto.h"
+#include "Opd2515TouchBase.h"
 #include "Opd2515TouchHbp.h"
 #include "Opd2515TouchTap.h"
 #include "Opd2515StylusProto.h"
@@ -697,11 +698,9 @@ struct GoodixSession {
     static constexpr uint32_t kFrameMaxReadLen = 4096u; // for stylus/tail diagnostic dump
     uint8_t  frameTx[kFrameMaxReadLen + 16] = {};
     uint8_t  frameRx[kFrameMaxReadLen + 16] = {};
-    int32_t  baseFp[kMaxTaxels] = {};   // Q4 fixed-point baseline (val << 4)
+    opd2515_touch::PanelBaseline<kMaxTaxels> base;     // what the panel reads while nobody touches it
     int32_t  delta[kMaxTaxels] = {};    // signed/active touch signal per taxel
     uint8_t  claimed[kMaxTaxels] = {};
-    bool     baseReady = false;
-    uint32_t baseCount = 0;
     uint32_t lastFrameTag = ~0u;
     uint64_t frameAckAbs = 0;
     int32_t  smoothX[5] = {};
@@ -2165,6 +2164,23 @@ static void syncAndRunHbpCmr(GoodixSession *s, uint32_t rows, uint32_t cols) {
     opd2515_touch::hbpApplyMaskedCmr(s->hbp, s->delta, rows, cols);
 }
 
+static uint32_t msOf(uint64_t abs) {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(abs, &ns);
+    return static_cast<uint32_t>(ns / 1000000ULL);
+}
+
+// One frame for a baseline that is being measured (Opd2515TouchBase.h): 40 to settle, then 16, and what a finger does meanwhile is left out.
+__attribute__((noinline))
+static void measureBase(GoodixSession &s, const uint8_t *mat, uint32_t rows, uint32_t cols, uint32_t tag, uint32_t nowMs) {
+    s.hbp.cfg.thresh = gThresh;
+    s.hbp.cfg.cmrMode = gCmrMode;
+    if (!s.base.frame(mat, gSign != 0 ? gSign : gHbpAutoSign, s.hbp, s.delta, rows, cols, nowMs)) return;
+    gPeakEverPos = 0; gPeakEverNeg = 0; gHbpAutoSign = 0;
+    IOLog("OPD2515-TOUCH: HBP 32x48 baseline ready (t0=%d t768=%d seq=%u), begun again %u times, ended early %u\n",
+          s.base.fp[0] >> 4, s.base.fp[768] >> 4, tag & 0xffffu, s.base.left, s.base.came);
+}
+
 __attribute__((noinline))
 static void runHbpProcessStep(GoodixSession *s, uint32_t rows, uint32_t cols, uint32_t nowMs) {
     opd2515_touch::processHbpFrame(s->hbp, s->delta, rows, cols, nowMs, s->hbpOut);
@@ -2269,13 +2285,11 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
         const bool hadStylus = gStylusFilter.active || gStylusLastInR != 0u || gStylusLastTip != 0u;
         const uint16_t lastPenX = static_cast<uint16_t>(gStylusLastX);
         const uint16_t lastPenY = static_cast<uint16_t>(gStylusLastY);
-        s->baseReady = false;
-        s->baseCount = 0u;
+        s->base.measure();
         s->downStreak = 0u;
         s->lastFrameTag = ~0u;
         s->hbpProto = opd2515_touch::kHbpProtoAuto;
         gHbpProtoVer = 0u;
-        memset(s->baseFp, 0, sizeof(s->baseFp));
         opd2515_touch::resetHbpTracks(s->hbp);
         gStylusFilter.reset();
         gStylusLastInR = 0u;
@@ -2711,20 +2725,16 @@ void touchBringupThread(void *, wait_result_t) {
         // from boot-text ~400 counts to +-8 counts once the desktop framebuffer is live).
         if (!desktopRecalDone && native_legacy_retirement_calls > 0) {
             desktopRecalDone = true;
-            s->baseReady = false;
-            s->baseCount = 0;
+            s->base.measure();
             s->downStreak = 0;
             prevCount = 0;
-            memset(s->baseFp, 0, sizeof(s->baseFp));
             opd2515_touch::resetHbpTracks(s->hbp);
             IOLog("OPD2515-TOUCH: desktop active (retire=%u) -> auto-recalibrating 32x48 baseline\n",
                   native_legacy_retirement_calls);
         }
 
         if (__atomic_exchange_n(&gRecalReq, 0u, __ATOMIC_ACQ_REL) != 0) {
-            s->baseReady = false;
-            s->baseCount = 0;
-            memset(s->baseFp, 0, sizeof(s->baseFp));
+            s->base.measure();
             opd2515_touch::resetHbpTracks(s->hbp);
             sm8845_usbcon_printf("[touch] recalibrating 32x48 baseline...\r\n");
         }
@@ -3002,42 +3012,21 @@ void touchBringupThread(void *, wait_result_t) {
         if (s->tap.wasReset) {
             if (opd2515_touch::pictureUnwritten(mat, kN)) continue;
             s->tap.wasReset = false;
-            if (!s->baseReady && s->baseCount != 0u) {   // half measured: from the beginning, a reset has to settle first
-                memset(s->baseFp, 0, sizeof(s->baseFp));
-                s->baseCount = 0u;
-            }
-        }
-
-        if (!s->baseReady) {
-            // Discard first 40 warm-up frames after reset/recal so AFE settles completely (~0.4s),
-            // then average 16 clean frames into Q4 baseline.
-            if (s->baseCount < 40u) {
-                ++s->baseCount;
-                IOSleep(8);
-                continue;
-            }
-            for (uint32_t i = 0; i < kN; ++i) {
-                s->baseFp[i] += static_cast<int32_t>(le16(mat + i * 2u));
-            }
-            if (++s->baseCount >= 56u) {
-                for (uint32_t i = 0; i < kN; ++i) {
-                    s->baseFp[i] = (s->baseFp[i] / 16) << 4;
-                }
-                s->baseReady = true;
-                gPeakEverPos = 0; gPeakEverNeg = 0; gHbpAutoSign = 0;
-                IOLog("OPD2515-TOUCH: HBP 32x48 baseline ready (t0=%d t768=%d seq=%u)\n",
-                      s->baseFp[0] >> 4, s->baseFp[768] >> 4, tag & 0xffffu);
-            }
-            IOSleep(8);
-            continue;
+            if (!s->base.ready) s->base.measure();   // half measured: from the beginning, a reset has to settle first
         }
 
         const uint32_t rows = gLayout ? 48u : 32u;
         const uint32_t cols = gLayout ? 32u : 48u;
+        if (!s->base.ready) {
+            measureBase(*s, mat, rows, cols, tag, msOf(captureAbs));
+            IOSleep(8);
+            continue;
+        }
+
         const bool wantRecord = (__atomic_load_n(&gRecordFramesLeft, __ATOMIC_ACQUIRE) > 0u);
         for (uint32_t i = 0; i < kN; ++i) {
             int32_t raw = static_cast<int32_t>(le16(mat + i * 2u));
-            int32_t d = raw - (s->baseFp[i] >> 4);
+            int32_t d = raw - (s->base.fp[i] >> 4);
             s->delta[i] = d;
             if (wantRecord) s->recBuf[i] = d;
         }
@@ -3098,7 +3087,7 @@ void touchBringupThread(void *, wait_result_t) {
                 sm8845_usbcon_printf("  #%u (r=%2u,c=%2u): raw=%5u base=%5d d=%+5d\r\n",
                                      k, bi / cols, bi % cols,
                                      static_cast<unsigned>(le16(mat + bi * 2u)),
-                                     s->baseFp[bi] >> 4, s->delta[bi]);
+                                     s->base.fp[bi] >> 4, s->delta[bi]);
             }
         }
 
@@ -3107,18 +3096,15 @@ void touchBringupThread(void *, wait_result_t) {
             for (uint32_t i = 0; i < kN; ++i) s->delta[i] = -s->delta[i];
         }
 
-        const int32_t thresh = gThresh;
-        // Slowly adapt baseline when screen is untouched (tracks thermal drift cleanly)
-        if (peakVal < (thresh / 2) && maxPos < (thresh / 2) && maxNeg < (thresh / 2)) {
-            for (uint32_t i = 0; i < kN; ++i) {
-                int32_t rawFp = static_cast<int32_t>(le16(mat + i * 2u)) << 4;
-                s->baseFp[i] += (rawFp - s->baseFp[i]) >> 6;
-            }
+        const uint32_t nowMs = msOf(captureAbs);
+        const int32_t otherVal = (effSign > 0) ? maxNeg : maxPos;
+        const uint32_t healed = s->base.healed, back = s->base.back;
+        // Slowly after the calm panel, as it gets warm; quickly where a finger lay while the baseline was measured (Opd2515TouchBase.h).
+        s->base.follow(mat, signCfg, prevCount != 0u, gStylusFilter.active || gStylusLastInR != 0u, peakVal, otherVal, s->hbp, rows, cols, nowMs);
+        if (s->base.healed != healed) {
+            IOLog("OPD2515-TOUCH: cell %u was measured with a finger on it (%d), taken over\n", effSign > 0 ? negIdx : posIdx, otherVal);
         }
-
-        uint64_t capNs = 0ULL;
-        absolutetime_to_nanoseconds(captureAbs, &capNs);
-        const uint32_t nowMs = static_cast<uint32_t>(capNs / 1000000ULL);
+        if (s->base.back != back) IOLog("OPD2515-TOUCH: the panel is as it was before that, taken back\n");
 
         if (wantRecord) {
             uint32_t left = __atomic_load_n(&gRecordFramesLeft, __ATOMIC_ACQUIRE);

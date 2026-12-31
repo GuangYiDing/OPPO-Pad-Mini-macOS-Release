@@ -61,6 +61,7 @@ VT_HIDDEN_HOST_TEST_CPP = ROOT / "tests/vt_hidden_host_test.cpp"
 TOUCH_LINE_HOST_TEST_CPP = ROOT / "tests/touch_line_host_test.cpp"
 TOUCH_HOST_TEST_CPP = ROOT / "tests/touch_host_test.cpp"
 TOUCH_EVAL_BENCH_CPP = ROOT / "tests/touch_eval_bench.cpp"
+TOUCH_BASE_HOST_TEST_CPP = ROOT / "tests/touch_base_host_test.cpp"
 KBD_HOST_TEST_CPP = ROOT / "tests/kbd_host_test.cpp"
 UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
 FACE_HOST_TEST_CPP = ROOT / "tests/face_host_test.cpp"
@@ -923,6 +924,7 @@ def gate_c_host_unit_test(
         ("touch_line_host_test", TOUCH_LINE_HOST_TEST_CPP),
         ("touch_host_test", TOUCH_HOST_TEST_CPP),
         ("touch_eval_bench", TOUCH_EVAL_BENCH_CPP),
+        ("touch_base_host_test", TOUCH_BASE_HOST_TEST_CPP),
         ("kbd_host_test", KBD_HOST_TEST_CPP),
         ("unlock_host_test", UNLOCK_HOST_TEST_CPP),
         ("face_host_test", FACE_HOST_TEST_CPP),
