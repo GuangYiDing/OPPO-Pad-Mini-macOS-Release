@@ -15,6 +15,7 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void opd2515_bl_init_classes() __asm__("__GLOBAL__sub_I_Opd2515Backlight.cpp");
 extern "C" int opd2515_dpu_get_backlight_pct();
 extern "C" void opd2515_dpu_set_backlight_pct(int);
+extern "C" void opd2515_sensors_native_hold(void);
 extern "C" bool opd2515_dpu_in_fps_switch_guard(void);
 extern "C" int opd2515_buttons_is_screen_off();
 extern "C" volatile uint32_t native_legacy_retirement_calls;
@@ -61,6 +62,7 @@ bool publish(IOService *service, int pct) {
 }
 IOService *gBacklight;
 uint32_t gRequests;
+uint32_t gNativeChanges;
 uint32_t gMetadata;
 uint32_t gFpsGuardIgnored;
 bool gScheduled;
@@ -131,14 +133,22 @@ public:
             (void)publish(this, curPct);
             return kIOReturnSuccess;
         }
+        if (pct != static_cast<uint32_t>(curPct))
+            __atomic_add_fetch(&gNativeChanges, 1u, __ATOMIC_RELAXED);
         const uint32_t count = __atomic_add_fetch(&gRequests, 1u, __ATOMIC_RELAXED);
         if (count <= 4 || count % 64 == 0)
             sm8845_usbcon_printf("[bl] native request=%u nits=%u pct=%u\r\n",count,nits?1u:0u,pct);
         opd2515_dpu_set_backlight_pct(static_cast<int>(pct));
+        opd2515_sensors_native_hold();
         return kIOReturnSuccess;
     }
 };
 OSDefineMetaClassAndStructors(Opd2515Backlight, AppleARMBacklight)
+
+// The companion also requires a Control Center drag before learning.
+extern "C" uint32_t opd2515_native_brightness_changes() {
+    return __atomic_load_n(&gNativeChanges, __ATOMIC_RELAXED);
+}
 
 extern "C" void opd2515_backlight_publish(int pct) {
     IOService *bl = __atomic_load_n(&gBacklight, __ATOMIC_ACQUIRE);

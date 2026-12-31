@@ -2115,6 +2115,13 @@ void opd2515_dpu_step_backlight(int deltaPct) {
 }
 void opd2515_dpu_set_backlight_pct(int pct) { requestBacklight(pct, true); }
 
+// Round up so a millisecond timer cannot run before the manual hold expires.
+uint64_t opd2515_dpu_manual_until_ms(void) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(__atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE), &ns);
+    return ns ? ns / 1000000ULL + 1u : 0u;
+}
+
 void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv) {
     if (opd2515_buttons_is_screen_off()) return;
     if (mach_absolute_time() < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE)) return;
