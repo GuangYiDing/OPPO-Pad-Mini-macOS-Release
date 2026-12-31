@@ -1527,6 +1527,12 @@ def gate_c_host_unit_test(
             )
         )
 
+    if run_macos:
+        jobs.append(lambda: _run_swift("panel_colour_swift_test", [
+            ROOT / "tools/tablet/OPDTouchControl/OPDPanelColour.swift",
+            ROOT / "tests/panel_colour_swift_test.swift",
+        ]))
+
     swift_display_scale = ROOT / "tools/tablet/OPDTouchControl/OPDDisplayScaleCore.swift"
     swift_display_scale_test = ROOT / "tests/display_scale_swift_test.swift"
     if run_macos and swift_display_scale.is_file() and swift_display_scale_test.is_file():
@@ -2034,6 +2040,7 @@ def gate_c_host_unit_test(
                 "board/opd2515/package/Opd2515DpuProbe.cpp",
                 "board/opd2515/package/Opd2515DispGate.h",
                 "board/opd2515/package/Opd2515Colour.h",
+                "board/opd2515/package/Opd2515HwMon.cpp",
                 "board/opd2515/package/panel_mask.py",
                 "tests/panel_mask_rebuild_host_test.cpp",
             ],

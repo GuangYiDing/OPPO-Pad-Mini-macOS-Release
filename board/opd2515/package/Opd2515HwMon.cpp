@@ -26,6 +26,7 @@ extern "C" {
 }
 
 #include "Opd2515HwMon.h"
+#include "Opd2515Colour.h"
 #include "Opd2515IdleDisplay.h"
 #include "Opd2515AodFace.h"
 #include "Opd2515Flash.h"
@@ -69,6 +70,8 @@ void     opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64
 void     opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out);
 void     opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 uint32_t opd2515_dpu_get_fps(void);
+uint32_t opd2515_dpu_get_colour(void);
+bool     opd2515_dpu_set_colour(uint32_t kelvin);
 uint32_t opd2515_fb_perf_get_snapshot(uint16_t *outFpsX10, uint16_t *outDistinctFpsX10,
                                       uint32_t *outP50Us, uint32_t *outP99Us,
                                       uint32_t *outIn2p95Us, uint32_t *outScanOvl);
@@ -166,6 +169,7 @@ static struct sysctl_oid       gOidSwitchStatus = {};
 static struct sysctl_oid       gOidTelemetry = {};
 static struct sysctl_oid       gOidSubsystems = {};
 static struct sysctl_oid       gOidAlsEnable = {};
+static struct sysctl_oid       gOidColour = {};
 static struct sysctl_oid       gOidChargeLimit = {};
 static struct sysctl_oid       gOidChargeGap = {};
 static struct sysctl_oid       gOidChargeBypass = {};
@@ -784,6 +788,16 @@ static int sysctlAlsEnable(struct sysctl_oid *, void *, int, struct sysctl_req *
     return err;
 }
 
+static int sysctlColour(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_dpu_get_colour());
+    if (req->newptr != USER_ADDR_NULL && req->newlen != sizeof(val)) return EINVAL;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    const uint32_t k = static_cast<uint32_t>(val);
+    if (k && (k < opd2515_colour::kWarmestK || k > opd2515_colour::kNeutralK)) return EINVAL;
+    return opd2515_dpu_set_colour(k) ? 0 : EBUSY;
+}
+
 static int sysctlChargeLimit(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     uint8_t on = 0u, pct = OPD_CHG_LIMIT_DEFAULT_PCT;
     opd2515_battery_get_charge_limit(&on, &pct, nullptr);
@@ -1307,6 +1321,7 @@ static void registerSysctls() {
     regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
     regChild(&gOidAlsEnable,   "als_enable",   kRwInt,    sysctlAlsEnable,   "I", "tcs3720 auto-brightness enable (0/1)");
+    regChild(&gOidColour,      "colour",       kRwInt,    sysctlColour, "I", "Panel colour temperature (0=off, 2610..6940 K, 6940=off)");
     regChild(&gOidChargeLimit, "charge_limit", kRwInt,    sysctlChargeLimit, "I", "Battery charge limit (0=off, 60..95)");
     regChild(&gOidChargeGap,   "charge_limit_gap", kRwInt, sysctlChargeGap,  "I", "A limited charge starts again so many percent below the limit (2..30)");
     regChild(&gOidChargeBypass, "charge_bypass", kRwIntRoot, sysctlChargeBypass, "I", "1 = the charger feeds the tablet, the battery rests above 20 percent");

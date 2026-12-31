@@ -8,6 +8,9 @@
 // as 0 and a write replaces what it held; CTL0_FLUSH keeps pending bits and reads them back. The RC SRAM is filled directly through RC0's
 // data port. A power loss puts RC and PCC back to their reset values, empties the SRAM and drops every pending flush; opd2515_dispcold keeps
 // no RC words.
+#include <atomic>
+#include <thread>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -108,10 +111,22 @@ Model gModel;
 
 // ---- What the driver's code calls ------------------------------------------------------------------------------------------------------
 struct IOLock {};
+static bool busy = false;
+static bool IOLockTryLock(IOLock *) { return !busy; }
+struct sysctl_oid {};
+struct sysctl_req { const int32_t *newptr; size_t newlen; int32_t old; };
+#undef USER_ADDR_NULL
+#define USER_ADDR_NULL nullptr
+static int sysctl_io_number(sysctl_req *req, int32_t old, int, int32_t *out, void *) {
+    req->old = old;
+    if (req->newptr) *out = *req->newptr;
+    return 0;
+}
 static void IOLockLock(IOLock *) {}
 static void IOLockUnlock(IOLock *) {}
 static void IOSleep(unsigned) { if (gModel.frames) gModel.frame(); }
-static void IODelay(unsigned) {}
+static std::atomic<bool> draining{false}, handedBack{false};
+static void IODelay(unsigned) { draining = true; std::this_thread::yield(); }
 static int sm8845_usbcon_printf(const char *, ...) { return 0; }
 static unsigned gBootMask = 1u;
 static bool PE_parse_boot_argn(const char *, void *out, int) {
@@ -119,12 +134,15 @@ static bool PE_parse_boot_argn(const char *, void *out, int) {
     return true;
 }
 static uint32_t mmioRd32(volatile uint8_t *, uint32_t off) { return gModel.rd(off); }
-static void mmioWr32(volatile uint8_t *, uint32_t off, uint32_t v) { gModel.wr(off, v); }
+static thread_local void (*onWrite)(uint32_t) = nullptr;
+static void mmioWr32(volatile uint8_t *, uint32_t off, uint32_t v) { gModel.wr(off, v); if (onWrite) onWrite(off); }
 
 constexpr uint32_t kPanelWidth = 1680u, kPanelHeight = 2520u, kCtl0FlushOff = kCtlFlush, kIntf1Frame = kFrames;
 struct DirectState {
     volatile uint8_t *mdss = nullptr;
     bool live = false;
+    volatile uint8_t *smmu = nullptr;
+    uint32_t cbOff = 0;
     uint32_t lastIova = 0, lastStride = 0, flipCount = 0;
 };
 static DirectState gDir;
@@ -153,7 +171,29 @@ static void flipLocked(uint32_t, uint32_t) {
     mmioWr32(gDir.mdss, kCtl0FlushOff, 3u);
 }
 
+using boolean_t = bool;
+constexpr bool FALSE = false;
+static bool irqEnabled = true;
+static bool ml_set_interrupts_enabled(bool enabled) {
+    const bool old = irqEnabled;
+    irqEnabled = enabled;
+    return old;
+}
+static int gVblank;
+namespace opd2515_disp { static void vblankSuspendAndDrain(int *) {} }
+static void dpoEmergencyKill(bool) {}
+static uint32_t native_ufs_dpu_state;
+static void arefEnd() {}
+static void restoreBank() {}
+static void pipesToPanel(bool);
 #include "panel_mask_rebuild.inc"
+static void pipesToPanel(bool) {
+    if (__atomic_load_n(&gRcOwned, __ATOMIC_ACQUIRE)) {
+        restorePanelMask();
+        mmioWr32(gDir.mdss, kCtlFlush, kCtlDspp);
+    }
+    handedBack = true;
+}
 
 // ---- Checks --------------------------------------------------------------------------------------------------------------------------------
 namespace {
@@ -192,6 +232,9 @@ void boot(unsigned bootMask = 1u, uint32_t kelvin = 0u) {
     gAlsRampBusy = 0u;
     gFlips = 0u;
     gMdss = {};
+    gPccStaged = false;
+    gColourGate = {};
+    gColourReady = true;
     gBootMask = bootMask;
     gSaveRc = 0;
     gRestoreRc = 0;
@@ -277,14 +320,17 @@ void test_rebuilt_at_once_with_colour() {
     CHECK(colourShown() && unitsOn());
 }
 
-// After -3 and before the wake, serial `dpu colour` writes a new colour: its flush keeps the mask's pending RC update.
+// The public serial/sysctl entry rejects writes until wake after a -3 rebuild.
 void test_rebuilt_at_once_then_serial_colour() {
     boot(1u, 5000u);
     gSaveRc = -3;
     gSaveLosesPower = true;
     CHECK(opd2515_dpu_power_save() == -3);
-    CHECK(colourWrite(4000u));
+    CHECK(!opd2515_dpu_set_colour(4000u));
     wake();
+    CHECK(colourShown() && unitsOn() && gColourKelvin == 5000u);
+    CHECK(opd2515_dpu_set_colour(4000u));
+    gModel.frame();
     CHECK(colourShown() && unitsOn() && gColourKelvin == 4000u);
 }
 
@@ -302,6 +348,122 @@ void test_serial_colour_during_mask_flush() {
     gModel.onDsppFlush = nullptr;
     gModel.frame();
     CHECK(colourShown() && unitsOn());
+}
+
+// Pause the first PCC store until undo either waits for us or hands the panel back.
+// The latter must never allow further stores, a successful write or a stale readback.
+void test_undo_during_colour(uint32_t previous, int32_t k) {
+    boot(1u, previous);
+    wake();
+    draining = handedBack = false;
+    static std::atomic<bool> started{false};
+    static unsigned late = 0;
+    started = false;
+    late = 0;
+    std::thread stop([] {
+        while (!started) std::this_thread::yield();
+        opd2515_dpu_direct_undo();
+    });
+    onWrite = [](uint32_t off) {
+        if (handedBack) ++late;
+        if (off != kPccUnit[0] + 4u) return;
+        started = true;
+        while (!draining && !handedBack) std::this_thread::yield();
+        // A fresh flip or map must already see direct scanout as stopped.
+        CHECK(!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE));
+    };
+    sysctl_req req{&k, sizeof(k), -1};
+    const int rc = sysctlColour(nullptr, nullptr, 0, &req);
+    stop.join();
+    onWrite = nullptr;
+    CHECK(handedBack && !gDir.live);
+    CHECK(late == 0 && rc == EBUSY && opd2515_dpu_get_colour() == previous);
+    gModel.frame();
+    for (uint32_t unit : kPccUnit) CHECK(gModel.active[unit] == (previous ? 1u : 0u));
+    CHECK(!opd2515_dpu_set_colour(4500) && irqEnabled);
+}
+
+// A previous PCC flush can latch either half mid-write. Reject the second
+// request before touching either half, including when RC is not owned.
+void test_pending_colour_without_mask() {
+    boot(0u);
+    wake();
+    CHECK(opd2515_dpu_set_colour(5100));
+    const auto pending = gModel.shadow;
+    CHECK(!opd2515_dpu_set_colour(0));
+    CHECK(gModel.shadow == pending && opd2515_dpu_get_colour() == 5100u);
+    opd2515_dpu_direct_undo();
+    gModel.frame();
+    CHECK(colourShown());
+    for (uint32_t unit : kPccUnit) {
+        for (uint32_t offset : {0x10u, 0x20u, 0x30u})
+            CHECK(gModel.active[unit + offset] == pending.at(unit + offset));
+    }
+}
+
+void test_off_then_undo_before_frame() {
+    boot(1u, 5100u);
+    wake();
+    CHECK(colourShown() && opd2515_dpu_set_colour(0));
+    CHECK(colourShown() && !opd2515_dpu_get_colour());
+    opd2515_dpu_direct_undo();
+    gModel.frame();
+    CHECK(!gModel.active[kPccUnit[0]] && !gModel.active[kPccUnit[1]] && unitsOff());
+}
+
+void test_colour_reset_drain() {
+    boot();
+    wake();
+    gColourReady = false;
+    CHECK(!opd2515_dpu_set_colour(5100) && irqEnabled);
+    gColourReady = true;
+    handedBack = false;
+    {
+        const opd2515_dispgate::Use stalled(gColourGate);
+        directUndoReset();
+        CHECK(!handedBack && !gDir.live && !opd2515_dpu_set_colour(5100));
+    }
+    // Timeout during restart is terminal. No new direct access or late replay.
+    directUndoReset();
+    CHECK(!handedBack && !gDir.live);
+    boot();
+    directUndoReset();
+    CHECK(handedBack && !gDir.live);
+}
+
+// Existing serial contract: off, 2610..6940 K. Issue #403 reports 5100 K on the panel.
+void test_colour_control() {
+    boot(1u, 0u);
+    auto write = [](int32_t k, size_t len = sizeof(int32_t)) {
+        sysctl_req req{&k, len, -1};
+        return sysctlColour(nullptr, nullptr, 0, &req);
+    };
+    CHECK(write(5100) == EBUSY); // asleep
+    wake();
+    busy = true;
+    CHECK(write(5100) == EBUSY);
+    busy = false;
+    CHECK(write(-1) == EINVAL && write(2609) == EINVAL && write(6941) == EINVAL);
+    CHECK(write(5100, 8) == EINVAL && opd2515_dpu_get_colour() == 0u);
+    CHECK(!opd2515_dpu_set_colour(1000u) && !opd2515_dpu_set_colour(2609u) && !opd2515_dpu_set_colour(6941u));
+    CHECK(opd2515_dpu_get_colour() == 0u);
+    CHECK(write(2610) == 0 && write(5100) == EBUSY);
+    gModel.frame();
+    CHECK(write(5100) == 0);
+    gModel.frame();
+    CHECK(colourShown() && unitsOn());
+    sysctl_req read{nullptr, 0, -1};
+    CHECK(sysctlColour(nullptr, nullptr, 0, &read) == 0 && read.old == 5100);
+    gDir.live = false;
+    CHECK(write(0) == EBUSY && opd2515_dpu_get_colour() == 5100u);
+    gDir.live = true;
+    CHECK(write(6940) == 0 && opd2515_dpu_get_colour() == 0u);
+    gModel.frame();
+    CHECK(write(4500) == 0);
+    gModel.frame();
+    CHECK(write(0) == 0);
+    gModel.frame();
+    CHECK(!colourShown() && unitsOn() && opd2515_dpu_get_colour() == 0u);
 }
 
 // A colour change on a running panel keeps the mask.
@@ -380,6 +542,81 @@ void test_direct_scanout_ended() {
     CHECK(gModel.sramLoads == 1u && unitsOff());
 }
 
+// Direct scan-out ended while power was off: hardware PCC reset to bypassed on rebuild,
+// so the reported kelvin must drop to 0 rather than staying stale forever.
+void test_undo_during_deep_sleep_clears_colour() {
+    boot(1u, 5100u);
+    gSaveRc = 0;
+    gSaveLosesPower = true;
+    CHECK(opd2515_dpu_power_save() == 0);
+    opd2515_dpu_direct_undo();
+    gRestoreRc = 1;
+    gRestoreLosesPower = false;
+    uint32_t bank = 0;
+    CHECK(powerBackLocked(&bank) == 1);
+    wake();
+    CHECK(!colourShown() && opd2515_dpu_get_colour() == 0u);
+
+    // Same when power_save() rebuilt at once (-3) after undo closed direct scan-out.
+    boot(1u, 5100u);
+    gSaveRc = -3;
+    gSaveLosesPower = true;
+    opd2515_dispgate::close(gColourGate);
+    CHECK(opd2515_dpu_power_save() == -3);
+    wake();
+    CHECK(!colourShown() && opd2515_dpu_get_colour() == 0u);
+
+    // When power was NOT lost (rc == 0), hardware still holds the active colour.
+    boot(1u, 5100u);
+    opd2515_dpu_direct_undo();
+    gRestoreRc = 0;
+    gRestoreLosesPower = false;
+    CHECK(powerBackLocked(&bank) == 0);
+    CHECK(colourShown() && opd2515_dpu_get_colour() == 5100u);
+}
+
+// Concurrent directUndo() while colourRestoreAfterPower(true) is staging PCC
+// after power loss must roll shadow back to bypassed (0) so pipesToPanel()
+// cannot latch a stale warm colour while gColourKelvin drops to 0.
+void test_undo_during_power_rebuild_colour(bool viaSave) {
+    boot(1u, 5100u);
+    draining = handedBack = false;
+    static std::atomic<bool> started{false};
+    started = false;
+    if (!viaSave) {
+        gSaveRc = 0;
+        gSaveLosesPower = true;
+        CHECK(opd2515_dpu_power_save() == 0);
+        gRestoreRc = 1;
+        gRestoreLosesPower = false;
+    } else {
+        gSaveRc = -3;
+        gSaveLosesPower = true;
+    }
+    std::thread stop([] {
+        while (!started) std::this_thread::yield();
+        opd2515_dpu_direct_undo();
+    });
+    onWrite = [](uint32_t off) {
+        if (off != kPccUnit[0] + 4u) return;
+        draining = false;
+        started = true;
+        while (!draining && !handedBack) std::this_thread::yield();
+        CHECK(!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE));
+    };
+    if (!viaSave) {
+        uint32_t bank = 0;
+        CHECK(powerBackLocked(&bank) == 1);
+    } else {
+        CHECK(opd2515_dpu_power_save() == -3);
+    }
+    stop.join();
+    onWrite = nullptr;
+    wake();
+    CHECK(handedBack && !gDir.live);
+    CHECK(!colourShown() && opd2515_dpu_get_colour() == 0u);
+}
+
 void test_mask_off_at_boot() {
     boot(0u);
     CHECK(!gRcOwned && unitsOff());
@@ -398,6 +635,12 @@ int main() {
     test_rebuilt_at_once_with_colour();
     test_rebuilt_at_once_then_serial_colour();
     test_serial_colour_during_mask_flush();
+    test_pending_colour_without_mask();
+    test_colour_control();
+    test_undo_during_colour(0, 5100);
+    test_undo_during_colour(5100, 0);
+    test_off_then_undo_before_frame();
+    test_colour_reset_drain();
     test_colour_change_keeps_mask();
     test_direct_scanout_ends_during_write();
     test_nothing_lost_nothing_written();
@@ -405,6 +648,9 @@ int main() {
     test_save_rebuilt_at_once();
     test_save_refused_keeps_mask();
     test_direct_scanout_ended();
+    test_undo_during_deep_sleep_clears_colour();
+    test_undo_during_power_rebuild_colour(false);
+    test_undo_during_power_rebuild_colour(true);
     test_mask_off_at_boot();
     std::printf("panel_mask_rebuild_host_test: all passed\n");
     return 0;

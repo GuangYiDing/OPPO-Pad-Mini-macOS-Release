@@ -31,11 +31,16 @@ class PanelMaskRebuildTests(unittest.TestCase):
             span("static volatile uint32_t gFlipHold", "MdssUse() : Use(gMdss) {}\n};\n"),
             # From the shape's header to the end of initPanelMask(), the last function before pipesToPanel().
             span('#include "Opd2515PanelMask.h"', "\n}\n\nvoid pipesToPanel(")[: -len("\nvoid pipesToPanel(")],
-            span("// ---- Colour temperature", "\n    return true;\n}\n"),
+            span("// ---- Colour temperature", "uint32_t vblankRdMdss(")[: -len("uint32_t vblankRdMdss(")],
+            function("uint32_t opd2515_dpu_get_colour(void) {"),
+            function("bool opd2515_dpu_set_colour(uint32_t kelvin) {"),
+            span("static void directUndo(bool resetting)", "static void directUndoReset(void) { directUndo(true); }"),
             function("static void flipsBack("),
             function("int opd2515_dpu_power_save(void) {"),
             function("static int powerBackLocked(uint32_t *bankWords) {"),
         ]
+        probe = (PACKAGE / "Opd2515HwMon.cpp").read_text(encoding="utf-8")
+        parts.append(function("static int sysctlColour("))
         # The driver's barrier is an arm64 instruction; on the host a compiler barrier keeps the order of the model's accesses.
         source = "\n".join(parts).replace('__asm__ volatile("dsb sy" ::: "memory");', '__asm__ volatile("" ::: "memory");')
         cxx = "/usr/bin/clang++" if Path("/usr/bin/clang++").is_file() else shutil.which("clang++") or shutil.which("g++")
@@ -45,7 +50,7 @@ class PanelMaskRebuildTests(unittest.TestCase):
             (Path(td) / "panel_mask_rebuild.inc").write_text(source, encoding="utf-8")
             exe = Path(td) / "panel_mask_rebuild_host_test"
             build = subprocess.run(
-                [cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined",
+                [cxx, "-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined",
                  "-I", td, "-I", str(PACKAGE), str(ROOT / "tests/panel_mask_rebuild_host_test.cpp"), "-o", str(exe)],
                 capture_output=True, text=True,
             )

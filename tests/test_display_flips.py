@@ -58,7 +58,8 @@ template <class T> static T exchanged(volatile T *p, T v) { const T was = *p; *p
 constexpr uint32_t kFsrFault = 0x1feu, kPanelStride = 6720u, kFlushMask = 3u, kCtl0FlushOff = 0x20018u, kRecAddr = 0x4cu, kRecStride = 0x5cu, kVigRec0[2] = {0x2d000u, 0x36000u};
 struct Direct { volatile uint8_t *mdss, *smmu; bool live; uint32_t flipCount, lastIova, lastStride, cbOff, bank, faultCount; };
 static Direct gDir;
-static volatile uint32_t gFlipHold, gColourKelvin;
+static volatile uint32_t gFlipHold;
+COLOUR_STATE
 static opd2515_dispgate::Gate gMdss;
 struct MdssUse : opd2515_dispgate::Use { MdssUse() : Use(gMdss) {} };
 static uint32_t gStaged[2], gShown[2], gFault, gWrites;
@@ -74,7 +75,7 @@ static void arefSet(bool) { point(); }
 [[maybe_unused]] static void noteFlip() {}   // a driver that counts the pictures for the refresh rate calls it here
 static int sm8845_usbcon_printf(const char *, ...) { return 0; }
 static void opd2515_dpu_direct_undo(void) { CHECK(!gLockMemory.held); gDir.live = false; }
-static bool colourWrite(uint32_t) { point(); return true; }
+static void colourRestoreAfterPower(bool) { if (colourOn()) point(); }
 static void panelMaskBack(void) { point(); }
 static bool gPanelAsleep = true;
 static volatile uint32_t gUlpsActive = 31u;
@@ -187,6 +188,7 @@ class DisplayFlipTests(unittest.TestCase):
         source = PANEL
         for name, text in {
             "FLIP\n": cut(driver, "    return kSlotBase + slot * kSlotBytes;\n}\n", "bool opd2515_dpu_flushed(void)", after=True),
+            "COLOUR_STATE\n": cut(driver, "static volatile uint32_t gColourKelvin", "static uint32_t stageColour("),
             "SAVE\n": cut(driver, "int opd2515_dpu_power_save(void) {", "// The translation setup of the display's own bank."),
             "POWER_BACK\n": cut(driver, "static int powerBackLocked(uint32_t *bankWords) {", "int opd2515_dpu_power_back(void) {"),
         }.items():

@@ -64,6 +64,8 @@ bool     opd2515_dpu_flip(uint32_t iova, uint32_t stride);
 bool     opd2515_dpu_flushed(void);
 void     opd2515_dpu_direct_undo(void);
 bool     opd2515_dpu_set_fps(uint32_t hz);
+bool     opd2515_dpu_set_colour(uint32_t kelvin);
+uint32_t opd2515_dpu_get_colour(void);
 bool     opd2515_dpu_in_fps_switch_guard(void);
 uint32_t opd2515_dpu_get_fps(void);
 void     opd2515_dpu_idle_tick(uint32_t nowMs, uint32_t inputAgoMs, int off);
@@ -289,10 +291,12 @@ static bool gRcOwned = false;
 constexpr uint32_t kCtl0DsppFlushOff = 0x2013cu;
 constexpr uint32_t kDsppFlushPcc     = 1u << 4;
 constexpr uint32_t kDsppFlushRc      = 1u << 10;
-static bool colourOn(void);   // further down
+// After the first PCC commit keep naming it, even when the pending
+// frame switches it off. DSPP_FLUSH is write-only and replaces both bits.
+static bool gPccStaged = false;
 
 void stagePanelMaskFlush() {
-    const uint32_t bits = kDsppFlushRc | (colourOn() ? kDsppFlushPcc : 0u);
+    const uint32_t bits = kDsppFlushRc | (__atomic_load_n(&gPccStaged, __ATOMIC_ACQUIRE) ? kDsppFlushPcc : 0u);
     for (uint32_t d = 0u; d < 2u; ++d) mmioWr32(gDir.mdss, kCtl0DsppFlushOff + 4u * d, bits);
 }
 
@@ -302,7 +306,7 @@ void restorePanelMask() {
             mmioWr32(gDir.mdss, kRcBase[i] + kRcRegisters[j], gRcSaved[i][j]);
     }
     stagePanelMaskFlush();
-    gRcOwned = false;
+    __atomic_store_n(&gRcOwned, false, __ATOMIC_RELEASE);
 }
 
 constexpr uint32_t kMaskWords = sizeof(kMaskData) / sizeof(kMaskData[0]);
@@ -339,7 +343,7 @@ void writePanelMask() {
 // rebuild, while the panel still sleeps: the flush is taken over with the first frame after its wake.
 // opd2515_dpu_direct_undo() does not take gDsiLock: if direct scan-out ended during the write, its configuration goes back.
 void panelMaskBack() {
-    if (!gRcOwned || !gDir.live || !gDir.mdss) return;
+    if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE) || !__atomic_load_n(&gRcOwned, __ATOMIC_ACQUIRE) || !gDir.mdss) return;
     writePanelMask();
     if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) restorePanelMask();
     mmioWr32(gDir.mdss, kCtl0FlushOff, kRcFlush);
@@ -376,7 +380,7 @@ void initPanelMask() {
         if (mmioRd32(mdss, kIntf1Frame) == frame || (mmioRd32(mdss, kCtl0FlushOff) & kRcFlush))
             continue;
         if (mmioRd32(mdss, kRcBase[0] + 4) == kRcEnable && mmioRd32(mdss, kRcBase[1] + 4) == kRcEnable) {
-            gRcOwned = true;
+            __atomic_store_n(&gRcOwned, true, __ATOMIC_RELEASE);
             sm8845_usbcon_printf("[dpu] RC panel mask active (%u words)\r\n", kMaskWords);
             return;
         }
@@ -392,7 +396,7 @@ void pipesToPanel(bool waitFlush) {
         mmioWr32(gDir.mdss, kVigRec0[p] + kRecStride, kPanelStride);
     }
     uint32_t flush = kFlushMask;
-    if (gRcOwned) {
+    if (__atomic_load_n(&gRcOwned, __ATOMIC_ACQUIRE)) {
         restorePanelMask();
         flush |= kRcFlush;
     }
@@ -465,6 +469,10 @@ static opd2515_disp::DpuVblankState gVblank;
 static volatile uint32_t gVblankOptIn = 0u; // Hot-Toggle First: default OFF unless dpu-hw-vblank=1
 
 // ---- Colour temperature (`dpu colour`), default off ----
+// Direct start is one-shot. Publish readiness only after the fault check and RC
+// setup. Undo closes this gate permanently, independently of display sleep.
+static opd2515_dispgate::Gate gColourGate = {};
+static bool gColourReady = false;
 // One PCC block per half of the picture, behind each of the two mixers. Registers: Linux drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.c (PCC v4 and up).
 constexpr uint32_t kPcc0Off          = 0x107700u;
 constexpr uint32_t kPccStep          = 0x8000u;
@@ -472,12 +480,10 @@ constexpr uint32_t kPccCoeffFirst    = 0x04u, kPccCoeffLast = 0x7cu;
 constexpr uint32_t kPccRed           = 0x10u, kPccGreen = 0x20u, kPccBlue = 0x30u;
 constexpr uint32_t kFlushDspp        = 1u << 29;
 static volatile uint32_t gColourKelvin = 0u;       // 0 = off, the blocks stay bypassed
-static bool colourOn(void) { return gColourKelvin != 0u; }
+static uint32_t colourKelvin() { return __atomic_load_n(&gColourKelvin, __ATOMIC_ACQUIRE); }
+static bool colourOn(void) { return colourKelvin() != 0u; }
 
-// The new values are taken over with the next frame. After a deep sleep powerBackLocked() writes them again.
-static bool colourWrite(uint32_t kelvin) {
-    const MdssUse use;
-    if (!gDir.live || !gDir.mdss || !use.ok) return false;
+static uint32_t stageColour(uint32_t kelvin) {
     const opd2515_colour::Gains g = opd2515_colour::fromKelvin(kelvin);
     const uint32_t on = opd2515_colour::neutral(g) ? 0u : 1u;
     for (uint32_t d = 0u; d < 2u; ++d) {
@@ -486,12 +492,51 @@ static bool colourWrite(uint32_t kelvin) {
             mmioWr32(gDir.mdss, pcc + o, o == kPccRed ? g.r : o == kPccGreen ? g.g : o == kPccBlue ? g.b : 0u);
         mmioWr32(gDir.mdss, pcc, on);
     }
-    // Serial `dpu colour` comes here without gDsiLock. Set before the flush, so a mask flush written meanwhile names PCC as well.
-    gColourKelvin = on ? kelvin : 0u;
-    for (uint32_t d = 0u; d < 2u; ++d) mmioWr32(gDir.mdss, kCtl0DsppFlushOff + 4u * d, kDsppFlushPcc | (gRcOwned ? kDsppFlushRc : 0u));
+    return on ? kelvin : 0u;
+}
+
+// The new values are taken over with the next frame. After a deep sleep powerBackLocked() writes them again.
+static bool colourWriteActive(uint32_t kelvin, bool external, uint32_t fallbackKelvin) {
+    const opd2515_dispgate::Use writer(gColourGate);
+    if (!writer.ok || !__atomic_load_n(&gColourReady, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) return false;
+    const MdssUse use;
+    if (!gDir.mdss || !use.ok) return false;
+    // CTL_FLUSH (unlike DSPP_n_FLUSH) reports pending work. Do not
+    // overwrite one half while the previous frame can still latch it.
+    // Rebuild replays the same colour with scanout stopped before wake.
+    if (external && (mmioRd32(gDir.mdss, kCtl0FlushOff) & kFlushDspp)) return false;
+    const uint32_t applied = stageColour(kelvin);
+    if (opd2515_dispgate::isClosed(gColourGate)) {
+        // The handoff can latch shadow registers, including a still-pending
+        // previous commit. Never leave a cancelled value in either half.
+        stageColour(fallbackKelvin);
+        return false;
+    }
+    __atomic_store_n(&gPccStaged, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&gColourKelvin, applied, __ATOMIC_RELEASE);
+    const uint32_t dsppBits = kDsppFlushPcc | (__atomic_load_n(&gRcOwned, __ATOMIC_ACQUIRE) ? kDsppFlushRc : 0u);
+    for (uint32_t d = 0u; d < 2u; ++d) mmioWr32(gDir.mdss, kCtl0DsppFlushOff + 4u * d, dsppBits);
     __asm__ volatile("dsb sy" ::: "memory");
     mmioWr32(gDir.mdss, kCtl0FlushOff, kFlushDspp);
     return true;
+}
+
+static bool colourWrite(uint32_t kelvin, bool external = false, bool powerLost = false) {
+    // Undo can run from a flip. Keep the counted MMIO section non-preemptible
+    // so a local interrupt cannot wait for the writer it interrupted.
+    const boolean_t irq = ml_set_interrupts_enabled(FALSE);
+    const bool ok = colourWriteActive(kelvin, external, powerLost ? 0u : colourKelvin());
+    (void)ml_set_interrupts_enabled(irq);
+    return ok;
+}
+
+static void colourRestoreAfterPower(bool powerLost) {
+    if (!colourOn()) return;
+    if (colourWrite(colourKelvin(), false, powerLost)) return;
+    if (powerLost && (opd2515_dispgate::isClosed(gColourGate) || !__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE))) {
+        __atomic_store_n(&gColourKelvin, 0u, __ATOMIC_RELEASE);
+    }
 }
 
 uint32_t vblankRdMdss(void *, uint32_t off) {
@@ -629,7 +674,7 @@ void dumpMdssAndPipes(volatile uint8_t *mdss) {
         }
     }
 
-    if (gRcOwned) {
+    if (__atomic_load_n(&gRcOwned, __ATOMIC_ACQUIRE)) {
         sm8845_usbcon_printf("[dpu] RC panel mask: op=%x,%x rows=%x,%x\r\n",
             mmioRd32(mdss, kRcBase[0] + 4), mmioRd32(mdss, kRcBase[1] + 4),
             mmioRd32(mdss, kRcBase[0] + 8), mmioRd32(mdss, kRcBase[1] + 8));
@@ -1572,16 +1617,16 @@ int opd2515DpuUsbconCmd(const char *line) {
                 sm8845_usbcon_printf("\r\n[dpu] usage: dpu colour <2610..6940>|off\r\n");
                 return 1;
             }
-            if (!colourWrite(k)) {
-                sm8845_usbcon_printf("\r\n[dpu] colour: direct scanout is not running, or the display is off\r\n");
+            if (!opd2515_dpu_set_colour(k)) {
+                sm8845_usbcon_printf("\r\n[dpu] colour: display is busy, off or not scanning out\r\n");
                 return 1;
             }
         }
         const MdssUse use;
-        const bool up = gDir.live && gDir.mdss && use.ok;
+        const bool up = __atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE) && gDir.mdss && use.ok;
         for (uint32_t d = 0u; d < 2u && up; ++d) {
             const uint32_t pcc = kPcc0Off + d * kPccStep;
-            sm8845_usbcon_printf("\r\n[dpu] colour: %u K, block %u: on=%u r=0x%04x g=0x%04x b=0x%04x\r\n", gColourKelvin, d, mmioRd32(gDir.mdss, pcc),
+            sm8845_usbcon_printf("\r\n[dpu] colour: %u K, block %u: on=%u r=0x%04x g=0x%04x b=0x%04x\r\n", colourKelvin(), d, mmioRd32(gDir.mdss, pcc),
                                  mmioRd32(gDir.mdss, pcc + kPccRed), mmioRd32(gDir.mdss, pcc + kPccGreen), mmioRd32(gDir.mdss, pcc + kPccBlue));
         }
         return 1;
@@ -1839,7 +1884,7 @@ bool opd2515_dpu_direct_start(void) {
 
     uint32_t fr0 = mmioRd32(gDir.mdss, kIntf1Frame);
     mmioWr32(gDir.smmu, gDir.cbOff + 0x00u, kSctlrOn);
-    gDir.live = true;
+    __atomic_store_n(&gDir.live, true, __ATOMIC_RELEASE);
 
     // 5. Watch for 100 ms: zero faults AND panel 120 Hz frame counter must advance
     uint32_t fsr = 0;
@@ -1853,7 +1898,7 @@ bool opd2515_dpu_direct_start(void) {
         sm8845_usbcon_printf(
             "\r\n[dpu] direct FAULT/STALL after CB%u switch: FSR=0x%08x FAR=0x%08x%08x fr=%u->%u -> ROLLBACK\r\n",
             gDir.bank, fsr, mmioRd32(gDir.smmu, gDir.cbOff + 0x64u), mmioRd32(gDir.smmu, gDir.cbOff + 0x60u), fr0, fr1);
-        gDir.live = false;
+        __atomic_store_n(&gDir.live, false, __ATOMIC_RELEASE);
         restoreBank();
         return false;
     }
@@ -1865,6 +1910,7 @@ bool opd2515_dpu_direct_start(void) {
                                    mmioRd32(gDir.smmu, gDir.cb0Off + 0x20u) == gDir.ufsBefore[3]));
     __atomic_store_n(&native_ufs_dpu_state, (1u << 31) | gDir.bank, __ATOMIC_RELEASE);
     initPanelMask();
+    __atomic_store_n(&gColourReady, true, __ATOMIC_RELEASE);
     initDpuHwVblankLocked();
     sm8845_usbcon_printf(
         "\r\n[dpu] DIRECT SCANOUT LIVE! CB%u (SMR%u, VA64=%u) 4x32MiB@0x%08x fr=%u->%u(+%u/100ms) UFS_CB0=%s\r\n",
@@ -1873,7 +1919,7 @@ bool opd2515_dpu_direct_start(void) {
 }
 
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
-    if (!gDir.live || slot >= kSlots || count == 0u || count > (kSlotBytes / 4096u)) {
+    if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE) || slot >= kSlots || count == 0u || count > (kSlotBytes / 4096u)) {
         return 0u;
     }
     if (gCb3Lock) IOLockLock(gCb3Lock);
@@ -1910,7 +1956,7 @@ static void flipLocked(uint32_t iova, uint32_t stride) {
 
 bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
     const MdssUse use;
-    if (!gDir.live) return false;
+    if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) return false;
     const uint32_t fsr = use.ok && !flipsHeld() ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
     if (fsr & kFsrFault) {
         gDir.faultCount++;
@@ -1922,7 +1968,7 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
         return false;
     }
     if (gCb3Lock) IOLockLock(gCb3Lock);
-    const bool live = gDir.live;   // opd2515_dpu_direct_undo() may have come while this waited: the pipes are the boot picture's then
+    const bool live = __atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE);   // opd2515_dpu_direct_undo() may have come while this waited: the pipes are the boot picture's then
     if (live) flipLocked(iova, stride);
     if (gCb3Lock) IOLockUnlock(gCb3Lock);
     return live;
@@ -1932,7 +1978,7 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
 static void flipsBack(const uint32_t *seen = nullptr) {
     if (gCb3Lock) IOLockLock(gCb3Lock);
     __atomic_store_n(&gFlipHold, 0u, __ATOMIC_RELEASE);
-    if (gDir.live && gDir.lastIova && (!seen || gDir.flipCount != *seen)) flipLocked(gDir.lastIova, gDir.lastStride);
+    if (__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE) && gDir.lastIova && (!seen || gDir.flipCount != *seen)) flipLocked(gDir.lastIova, gDir.lastStride);
     if (gCb3Lock) IOLockUnlock(gCb3Lock);
 }
 
@@ -1950,18 +1996,29 @@ bool opd2515_dpu_flushed(void) {
 
 void dpoEmergencyKill(bool quiet);
 
-void opd2515_dpu_direct_undo(void) {
+static void directUndo(bool resetting) {
     (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
     dpoEmergencyKill(true);
-    if (!gDir.live) return;
-    __atomic_store_n(&gDir.live, false, __ATOMIC_SEQ_CST);   // before the RC words go back: panelMaskBack() looks at it after its write
+    // Stop admitting flips, maps and rebuild work before closing the colour gate.
+    // Only the caller that retired the live scanout owns the handoff.
+    if (!__atomic_exchange_n(&gDir.live, false, __ATOMIC_SEQ_CST)) return;
+    opd2515_dispgate::close(gColourGate);
     __atomic_store_n(&native_ufs_dpu_state, 0u, __ATOMIC_RELEASE);
+    // Never restore the pipes or bank under an active writer. During reset
+    // another CPU may already be stopped, so give up the handoff after 1 ms.
+    for (uint32_t us = 0; !opd2515_dispgate::isEmpty(gColourGate); ++us) {
+        if (resetting && us >= 1000u) return;
+        IODelay(1);
+    }
     // Also called just before every restart: a store to a display without power would keep it from happening.
     const MdssUse use;
     if (use.ok) arefEnd(); // first: the flush below is only taken over with the next transfer, and the wait for it ends after 30 ms
     if (gDir.mdss && use.ok) pipesToPanel(true);
     if (gDir.smmu && gDir.cbOff && use.ok) restoreBank();
 }
+
+void opd2515_dpu_direct_undo(void) { directUndo(false); }
+static void directUndoReset(void) { directUndo(true); }
 
 int opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx) {
     return opd2515_disp::vblankRegister(&gVblank, cb, ctx);
@@ -2089,7 +2146,7 @@ int opd2515_dpu_power_save(void) {
     }
     if (gDsiLock) IOLockLock(gDsiLock);
     int rc = opd2515_dispgate::isClosed(gMdss) ? -4 : -3;   // still off: the last rebuild failed
-    if (rc == -3 && gPanelAsleep && gUlpsActive && gDir.live) {
+    if (rc == -3 && gPanelAsleep && gUlpsActive && __atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) {
         const uint32_t seen = gDir.flipCount;
         const uint32_t hold = __atomic_exchange_n(&gFlipHold, 1u, __ATOMIC_ACQ_REL);
         opd2515_dispgate::close(gMdss);
@@ -2103,7 +2160,7 @@ int opd2515_dpu_power_save(void) {
         if (rc != 0) {
             opd2515_dispgate::open(gMdss);
             if (rc == -3) {   // switched off part of the way and rebuilt at once: the colour blocks came back bypassed, the RC units empty
-                if (gColourKelvin != 0u) (void)colourWrite(gColourKelvin);
+                colourRestoreAfterPower(true);
                 panelMaskBack();
             }
             if (hold == 0u) flipsBack(&seen);   // a picture that came meanwhile was only remembered; the wake does not look after it
@@ -2153,7 +2210,7 @@ static int powerBackLocked(uint32_t *bankWords) {
     }
     if (rc >= 0) opd2515_dispgate::open(gMdss);
     if (rc >= 0) {
-        if (gColourKelvin != 0u) (void)colourWrite(gColourKelvin);   // the blocks came back bypassed
+        colourRestoreAfterPower(rc > 0);   // the blocks came back bypassed after power loss
         if (rc > 0) panelMaskBack();
         flipsBack();   // the newest picture, not the stored one
     }
@@ -2410,6 +2467,20 @@ bool opd2515_dpu_in_fps_switch_guard(void) {
     return opd2515_bl::inFpsSwitchGuard(mach_absolute_time(), until);
 }
 
+uint32_t opd2515_dpu_get_colour(void) {
+    return colourKelvin();
+}
+
+// Serial and sysctl share the panel lock with sleep and rebuild. Never wait
+// for a panel transition from a sysctl callback. Rebuild already owns the lock.
+bool opd2515_dpu_set_colour(uint32_t kelvin) {
+    if (kelvin != 0u && (kelvin < opd2515_colour::kWarmestK || kelvin > opd2515_colour::kNeutralK)) return false;
+    if (!gDsiLock || !IOLockTryLock(gDsiLock)) return false;
+    const bool ok = !gPanelAsleep && colourWrite(kelvin, true);
+    IOLockUnlock(gDsiLock);
+    return ok;
+}
+
 bool opd2515_dpu_set_fps(uint32_t hz) {
     if (!opd2515_disp::findModeByHz(hz)) return false;
     uint64_t guard = 0ULL;
@@ -2569,7 +2640,7 @@ void opd2515_dpu_probe_init(void) {
     if (gProMotionLock) IOLockUnlock(gProMotionLock);
     opd2515_aod_init();
     sm8845_usbcon_register_cmd(opd2515DpuUsbconCmd);
-    sm8845_usbcon_register_reset_hook(opd2515_dpu_direct_undo);
+    sm8845_usbcon_register_reset_hook(directUndoReset);
     uint32_t level = 0;
     if (PE_parse_boot_argn("dpuprobe", &level, sizeof(level)) && level >= 1) {
         launchWorker(kMaskAll);
