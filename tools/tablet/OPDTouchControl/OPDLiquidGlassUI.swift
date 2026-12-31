@@ -756,7 +756,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         focus.onScreenLockedDetected = { [weak self] in
             if OPDCurtainLockController.shared.isLocked {
-                OPDCurtainLockController.shared.forceTeardownOnExternalHardLock()
+                OPDCurtainLockController.shared.reconcileExternalHardLock()
             }
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
         }
@@ -953,6 +953,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                OPDCurtainLockController.shared.reconcileExternalHardLock()
                 // Back on the console: any lock-cycle reply still in flight is
                 // stale, so end the cycle before the session state can change.
                 self?.noteLockCycleEnded()
@@ -961,6 +962,11 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "session_active")
         }
         sleepObservers = [
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
+            ) { _ in
+                MainActor.assumeIsolated { OPDCurtainLockController.shared.reconcileExternalHardLock() }
+            },
             NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
             ) { [weak self] _ in
@@ -1074,7 +1080,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func handleScreenIsLockedNotification(_ note: Notification) {
         Task { @MainActor [weak self] in
             if OPDCurtainLockController.shared.isLocked {
-                OPDCurtainLockController.shared.forceTeardownOnExternalHardLock()
+                OPDCurtainLockController.shared.reconcileExternalHardLock()
             }
             self?.store.enhancements.updateProtection(true)
             self?.redirectNativeLockToOPDUnlock(source: "dist_screenIsLocked")
@@ -1092,6 +1098,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             self.sleepHold.unlocked()
+            OPDCurtainLockController.shared.reconcileExternalHardLock()
+            OPDCurtainLockController.shared.restoreCurtainFocus()
             self.noteLockCycleEnded()
             self.kbdController?.leaveNativeLockScreen()
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")

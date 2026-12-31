@@ -567,6 +567,163 @@ static void testCurtainPolicyAndIronRules() {
     CHECK(!pol.isActive(), "deactivate clears state");
 }
 
+static void testLockScreenAutoOffUnifiedPolicy() {
+    using namespace opd_curtain;
+
+    CHECK(lockDiscoveryMs(0, false, false) == UINT32_MAX, "no extra desktop timer by default");
+    CHECK(lockDiscoveryMs(5, false, false) == 4000, "lit desktop detects native lock without panel edge");
+    CHECK(lockDiscoveryMs(5, true, false) == 500, "retry during console handoff");
+    CHECK(lockDiscoveryMs(5, false, true) == UINT32_MAX, "locked uses actual deadline");
+    CHECK(lockSubmissionValid(5, 5, true, true, true), "same lock still due");
+    CHECK(!lockSubmissionValid(5, 30, true, true, true), "preset changed during assertion read");
+    CHECK(!lockSubmissionValid(5, 5, true, false, true), "curtain dismissed during assertion read");
+    CHECK(!lockSubmissionValid(5, 5, false, false, false), "native unlock cancels pending request");
+
+    // Option validation & Curtain effective timeout mapping (0 -> default 12s, else 5/10/15/30s)
+    CHECK(isValidLockIdleAutoOffSec(0u) && isValidLockIdleAutoOffSec(5u) &&
+          isValidLockIdleAutoOffSec(10u) && isValidLockIdleAutoOffSec(15u) &&
+          isValidLockIdleAutoOffSec(30u), "valid lock idle presets accepted");
+    CHECK(!isValidLockIdleAutoOffSec(1u) && !isValidLockIdleAutoOffSec(12u) &&
+          !isValidLockIdleAutoOffSec(60u), "unsupported lock idle presets rejected");
+    CHECK(effectiveCurtainAutoScreenOffSec(0u) == 12ULL, "0 maps Hot Curtain to default 12s");
+    CHECK(effectiveCurtainAutoScreenOffSec(5u) == 5ULL, "5 overrides Hot Curtain to 5s");
+    CHECK(effectiveCurtainAutoScreenOffSec(30u) == 30ULL, "30 extends Hot Curtain from 12s to 30s");
+    CHECK(effectiveCurtainAutoScreenOffSec(99u) == 12ULL, "invalid value falls back to 12s");
+
+    // 1. Unlocked desktop MUST NEVER trigger short auto-screen-off (fixes desktop 5s sleep-loop bug),
+    //    even after tap-to-wake with Lock Screen grace period or no password.
+    {
+        const auto d = evaluateLockScreenAutoOff(/*sessionLocked=*/false, /*curtainLocked=*/false,
+                                                 /*curtainShouldOff=*/false, UINT64_MAX,
+                                                 /*userLockIdleSec=*/5u, /*screenOff=*/false,
+                                                 /*hwClear=*/true, 60ULL, 60ULL, 60ULL);
+        CHECK(!d.active && !d.shouldOff && d.secondsLeft == UINT64_MAX,
+              "unlocked desktop never arms short lockscreen auto-off");
+    }
+
+    // 2. Non-curtain lockscreen (LoginWindow / Native Aqua) with userLockIdleSec == 0 follows system timer.
+    {
+        const auto d = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                                 0u, false, true, 60ULL, 60ULL, 60ULL);
+        CHECK(!d.active && !d.shouldOff && d.secondsLeft == UINT64_MAX,
+              "non-curtain lockscreen with 0 (System) stays inactive");
+    }
+
+    // Playback keeps an unlocked desktop lit, but cannot extend a confirmed lock.
+    {
+        const auto desktop = evaluateLockScreenAutoOff(false, false, false, UINT64_MAX,
+                                                       5, false, true, 350, 350, 350, 300);
+        CHECK(!desktop.active && !desktop.shouldOff, "desktop never uses lock timeout");
+        CHECK(!displayEligibility(desktop, true, false).desktop && displayEligibility(desktop, true, true).desktop,
+              "desktop display assertions still veto normal idle");
+        const auto native = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                                      0, false, true, 300, 300, 300, 300);
+        CHECK(displayEligibility(native, true, false).locked,
+              "native System follows the finite macOS timeout during playback");
+        const auto curtain = evaluateLockScreenAutoOff(true, true, true, 0,
+                                                       5, false, true, 5, 5, 5, 300);
+        CHECK(displayEligibility(curtain, true, false).locked,
+              "curtain lock uses its own deadline during playback");
+        CHECK(!displayEligibility(curtain, false, false).locked, "invalid samples never turn off the panel");
+        for (uint64_t changed : {0ULL, 600ULL, ~0ULL}) {
+            const auto fresh = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                                          0, false, true, 300, 300, 300, changed);
+            CHECK(!lockSubmissionValid(0, 0, false, false, fresh.shouldOff),
+                  "rechecking changed system timeout cancels stale submission");
+        }
+        const auto waiting = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                                       30, false, true, 10, 10, 10, 10);
+        CHECK(!waiting.shouldOff && !displayEligibility(waiting, true, true).desktop,
+              "desktop timeout never preempts a longer lock preset");
+        CHECK(!evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                          0, false, true, 300, 300, 300, 0).active,
+              "native System respects never");
+        CHECK(!evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                          5, false, false, 300, 300, 300, 300).shouldOff,
+              "playback cannot bypass DP, camera or invalid input");
+    }
+
+    // 3. Non-curtain lockscreen with userLockIdleSec == 5/30s obeys wakeAge/hidIdle/inputAge & hwClear.
+    {
+        const auto dWait = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                                     5u, false, true, 10ULL, 4ULL, 10ULL);
+        CHECK(dWait.active && !dWait.shouldOff && dWait.secondsLeft == 1ULL,
+              "non-curtain 5s timer respects min(wake, hid, input) at 4s");
+
+        const auto dFire = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                                     5u, false, true, 5ULL, 5ULL, 5ULL);
+        CHECK(dFire.active && dFire.shouldOff && dFire.secondsLeft == 0ULL,
+              "non-curtain 5s timer fires at 5s when locked & hwClear");
+
+        const auto dBlockedHw = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                                          5u, false, /*hwClear=*/false, 30ULL, 30ULL, 30ULL);
+        CHECK(dBlockedHw.active && !dBlockedHw.shouldOff,
+              "hwClear=false (DP/camera/inputBusy) vetoes non-curtain auto-off");
+
+        const auto dScreenOff = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                                          5u, /*screenOff=*/true, true, 30ULL, 30ULL, 30ULL);
+        CHECK(dScreenOff.active && !dScreenOff.shouldOff,
+              "already screenOff never re-submits");
+
+        const auto dInputReset = evaluateLockScreenAutoOff(true, false, false, UINT64_MAX,
+                                                           15u, false, true, 20ULL, 20ULL, 3ULL);
+        CHECK(dInputReset.active && !dInputReset.shouldOff && dInputReset.secondsLeft == 12ULL,
+              "recent kernel input resets non-curtain lockscreen timer");
+    }
+
+    // 4. Unified Hot Curtain single-timer: overriding 12s -> 30s does NOT fire at 12s; overriding 12s -> 5s fires at 5s.
+    {
+        CurtainPolicy pol;
+        pol.activate(4321, 501u, 111222ULL, 10000ULL, 1ULL);
+
+        pol.setAutoScreenOffSec(effectiveCurtainAutoScreenOffSec(30u));
+        const bool shouldAt12 = pol.shouldAutoScreenOff(false, true, 12ULL, 12ULL, 12ULL, 22000ULL);
+        const uint64_t leftAt12 = pol.secondsUntilAutoScreenOff(12ULL, 12ULL, 12ULL, 22000ULL);
+        const auto d12 = evaluateLockScreenAutoOff(true, true, shouldAt12, leftAt12,
+                                                   30u, false, true, 12ULL, 12ULL, 12ULL);
+        CHECK(d12.active && !d12.shouldOff && d12.secondsLeft == 18ULL,
+              "30s setting extends Hot Curtain past default 12s (no dual-timer fight)");
+
+        const bool shouldAt30 = pol.shouldAutoScreenOff(false, true, 30ULL, 30ULL, 30ULL, 40000ULL);
+        const uint64_t leftAt30 = pol.secondsUntilAutoScreenOff(30ULL, 30ULL, 30ULL, 40000ULL);
+        const auto d30 = evaluateLockScreenAutoOff(true, true, shouldAt30, leftAt30,
+                                                   30u, false, true, 30ULL, 30ULL, 30ULL);
+        CHECK(d30.active && d30.shouldOff && d30.secondsLeft == 0ULL,
+              "30s setting fires Hot Curtain at exact 30s");
+
+        pol.setAutoScreenOffSec(effectiveCurtainAutoScreenOffSec(5u));
+        const bool shouldAt5 = pol.shouldAutoScreenOff(false, true, 5ULL, 5ULL, 5ULL, 15000ULL);
+        const uint64_t leftAt5 = pol.secondsUntilAutoScreenOff(5ULL, 5ULL, 5ULL, 15000ULL);
+        const auto d5 = evaluateLockScreenAutoOff(true, true, shouldAt5, leftAt5,
+                                                  5u, false, true, 5ULL, 5ULL, 5ULL);
+        CHECK(d5.active && d5.shouldOff && d5.secondsLeft == 0ULL,
+              "5s setting shortens Hot Curtain to 5s");
+
+        const auto stale = evaluateLockScreenAutoOff(true, true, shouldAt5, leftAt5,
+                                                       30u, false, true, 6ULL, 6ULL, 6ULL);
+        CHECK(!lockSubmissionValid(30, 30, true, true, stale.shouldOff),
+              "two 30s reads must reject a stale 5s curtain decision at 6s");
+
+        // Session transition / non-locked console vetoes even if curtain flag was set
+        const auto dTransition = evaluateLockScreenAutoOff(/*sessionLocked=*/false, true, true, 0ULL,
+                                                           5u, false, true, 20ULL, 20ULL, 20ULL);
+        CHECK(dTransition.active && !dTransition.shouldOff,
+              "non-locked console vetoes curtain auto-off");
+    }
+
+    // 5. Strict JSON persistence round-trip & fail-closed parsing
+    for (uint32_t v : {0u, 5u, 10u, 15u, 30u}) {
+        CHECK(parseLockIdleJson(serializeLockIdleJson(v)) == v, "lock_idle.json round-trips valid preset");
+    }
+    CHECK(serializeLockIdleJson(99u) == "{\"lockIdleAutoOffSec\":0}\n", "invalid preset serializes as 0");
+    CHECK(parseLockIdleJson("") == 0u, "empty lock_idle.json falls back to 0");
+    CHECK(parseLockIdleJson("{\"lockIdleAutoOffSec\":05}\n") == 0u, "leading zero rejected");
+    CHECK(parseLockIdleJson("{\"lockIdleAutoOffSec\":12}\n") == 0u, "unsupported value 12 rejected");
+    CHECK(parseLockIdleJson("{\"lockIdleAutoOffSec\":5,\"extra\":1}\n") == 0u, "extra key rejected");
+    CHECK(parseLockIdleJson("{\"lockIdleAutoOffSec\":5") == 0u, "truncated JSON rejected");
+    CHECK(parseLockIdleJson("{\"lockIdleAutoOffSec\":\"5\"}\n") == 0u, "string value rejected");
+}
+
 int main() {
     testUmeyamaSimilarityTransform();
     testYuNetDecodeAndNms();
@@ -579,6 +736,7 @@ int main() {
     testTemplateFileValidation();
     testFaceVaultAndRamSession();
     testCurtainPolicyAndIronRules();
+    testLockScreenAutoOffUnifiedPolicy();
 
     // [D2] NaN / Inf rejection in decodeYuNetOutputs & estimateSimilarityTransform5 (prevents std::sort UB!)
     {

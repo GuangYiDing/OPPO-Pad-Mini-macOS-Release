@@ -21,3 +21,7 @@ void evaluateCurtainForIdle(uint32_t expectedUid,
                             bool &outCurtainLocked,
                             bool &outShouldAutoOff,
                             uint64_t &outSecondsLeft);
+
+// Implemented in opd-unlockd.mm: returns current user lockscreen short auto-off preference
+// (0 = System/default, or 5/10/15/30s).
+uint32_t currentLockIdleAutoOffSec();

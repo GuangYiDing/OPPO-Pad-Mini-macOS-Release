@@ -446,3 +446,20 @@ public struct OPDLockScreenCycleState: Sendable {
         return prev
     }
 }
+
+// Only publish values confirmed by the daemon. A failed write is never a rollback target.
+struct OPDLockIdleSelection {
+    static let choices = [0, 5, 10, 15, 30]
+    private(set) var seconds = 0
+    private(set) var available = false
+    private(set) var enabled = false
+
+    mutating func accept(_ response: [String: Any]?) {
+        guard response?["ok"] as? Bool == true,
+              let value = response?["lockIdleAutoOffSec"] as? Int,
+              Self.choices.contains(value) else { return }
+        seconds = value
+        available = response?["idleDisplayAvailable"] as? Bool == true
+        enabled = response?["idleDisplayEnabled"] as? Bool == true
+    }
+}

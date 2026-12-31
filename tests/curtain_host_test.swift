@@ -19,6 +19,30 @@ struct CurtainHostTest {
     }
 
     static func main() {
+        for flags in 0..<64 {
+            let restore = OPDCurtainFocus.shouldRestore(
+                sameLock: flags & 1 != 0, sameWake: flags & 2 != 0,
+                lit: flags & 4 != 0, locked: flags & 8 != 0,
+                desktopConfirmed: flags & 16 != 0, keyAndActive: flags & 32 != 0)
+            check(restore == (flags == 31), "focus only on current lit curtain in confirmed desktop")
+        }
+        var handoff = OPDCurtainHandoff()
+        func release(_ console: Bool?, _ absent: Bool, _ generation: UInt64 = 36, _ current: UInt64 = 36) -> Bool {
+            handoff.observe(onConsole: console, markerAbsent: absent, generation: generation, current: current)
+        }
+        check(!release(true, true), "ordinary sleep without marker is insufficient")
+        check(!release(nil, true), "unknown session must not dismiss")
+        check(!release(false, false), "off console before SecurityAgent acquired touch")
+        for _ in 0..<8 { check(!release(false, false), "slow takeover keeps overlay") }
+        check(!release(nil, true), "transition is not proof of return")
+        check(release(true, true), "late release reconciles on return")
+        check(!release(true, true), "handoff consumed only once")
+        check(!release(false, false) && !release(true, false), "return while daemon owns lock")
+        check(!release(true, true), "later marker loss on same desktop is not takeover")
+        check(!release(true, true, 37, 37), "next lock cannot inherit a transition")
+        check(!release(false, true, 36, 37), "stale callback")
+        check(release(false, true, 37, 37), "immediate takeover")
+        check(!release(false, false, 38, 38) && release(true, true, 38, 38), "rapid return")
         // 1. Velocity tracker over trailing 55ms window
         var vt = OPDCurtainVelocityTracker(windowSec: 0.055)
         vt.addSample(timeSec: 1.000, y: 0.0)

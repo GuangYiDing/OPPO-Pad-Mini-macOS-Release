@@ -136,6 +136,18 @@ sys.exit(0)
 """
 
 
+@unittest.skipUnless(sys.platform == "darwin", "requires macOS power assertions")
+class SleepdMediaTests(unittest.TestCase):
+    def test_coremedia_display_assertion(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "sleepd_media"
+            subprocess.run(["xcrun", "clang", "-Wall", "-Wextra", "-Werror",
+                            "-fsanitize=address,undefined", str(ROOT / "tests/opd_sleepd_media_test.c"),
+                            "-framework", "CoreFoundation", "-framework", "IOKit", "-o", str(exe)],
+                           check=True)
+            subprocess.run([str(exe)], check=True)
+
+
 class OpdSleepdInstallTests(unittest.TestCase):
     def setUp(self):
         if os.geteuid() == 0:

@@ -61,11 +61,33 @@ volatile sig_atomic_t gRunning = 1;
 
 // Plan B Hybrid Dual-Track Curtain Lock state + zero-polling PROC_EXIT crash watchdog.
 // Lock ordering invariant: NEVER dispatch_sync onto gCurtainWatchdogQueue while holding gStateMutex!
+// Lock ordering invariant: gLockIdleMutex -> gCurtainMutex (never nested inside gStateMutex).
 std::mutex gCurtainMutex;
 opd_curtain::CurtainPolicy gCurtainPolicy;
+std::mutex gLockIdleMutex;
+std::atomic<uint32_t> gLockIdleAutoOffSec{opd_curtain::kDefaultLockIdleAutoOffSec};
 dispatch_queue_t gCurtainWatchdogQueue = nullptr;
 dispatch_source_t gCurtainWatchdogSrc = nullptr;
 std::atomic<uint64_t> gCurtainWatchdogGen{0ULL};
+
+void applyLockIdleAutoOffSecLocked(uint32_t sec) {
+    const uint32_t safe = opd_curtain::isValidLockIdleAutoOffSec(sec)
+                              ? sec
+                              : opd_curtain::kDefaultLockIdleAutoOffSec;
+    std::lock_guard<std::mutex> lk(gCurtainMutex);
+    gCurtainPolicy.setAutoScreenOffSec(opd_curtain::effectiveCurtainAutoScreenOffSec(safe));
+    // Publish only after the matching curtain threshold is installed under the same lock.
+    gLockIdleAutoOffSec.store(safe, std::memory_order_release);
+}
+
+void loadAndSyncLockIdleAutoOffSec() {
+    std::lock_guard<std::mutex> lk(gLockIdleMutex);
+    std::string json;
+    const uint32_t sec = readTextFile(kLockIdlePath, json)
+                             ? opd_curtain::parseLockIdleJson(json)
+                             : opd_curtain::kDefaultLockIdleAutoOffSec;
+    applyLockIdleAutoOffSecLocked(sec);
+}
 
 inline uint64_t monoRawMs() {
     return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000ULL;
@@ -696,6 +718,20 @@ bool parseDisplayStateUpdate(const std::string &req, DisplayStateUpdate &update)
     }
 }
 
+int requestedLockIdleSec(const std::string &req) {
+    NSData *data = [NSData dataWithBytes:req.data() length:req.size()];
+    NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![dict isKindOfClass:NSDictionary.class] ||
+        ![dict[@"cmd"] isEqual:@"set_lock_idle"]) return -1;
+    NSNumber *sec = dict[@"lockIdleAutoOffSec"];
+    if (![sec isKindOfClass:NSNumber.class] ||
+        CFGetTypeID((__bridge CFTypeRef)sec) != CFNumberGetTypeID() ||
+        CFNumberIsFloatType((__bridge CFNumberRef)sec) ||
+        sec.longLongValue < 0 || sec.unsignedLongLongValue > UINT32_MAX) return -1;
+    const uint32_t v = sec.unsignedIntValue;
+    return opd_curtain::isValidLockIdleAutoOffSec(v) ? static_cast<int>(v) : -1;
+}
+
 std::string buildStatusJson() {
     VaultEnvelope env;
     bool vaultExists = (access(kVaultPath, F_OK) == 0);
@@ -750,6 +786,7 @@ std::string buildStatusJson() {
     resp += ",\"autoRotateEnable\":" + jsonBool(dstPresent ? dst.autoRotateEnable : true);
     resp += ",\"rotationLocked\":" + jsonBool(dstPresent ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(dstPresent ? dst.dynamicVolumeKeys : true);
+    resp += ",\"lockIdleAutoOffSec\":" + std::to_string(gLockIdleAutoOffSec.load(std::memory_order_acquire));
     resp += idleDisplayFields();
     resp += "}";
     return resp;
@@ -1392,6 +1429,27 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         }
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] install_face_models PASS (3 MNN models verified, pid=%d)", peer.pid);
         std::lock_guard<std::mutex> stLock(gStateMutex);
+        return buildStatusJson();
+    }
+    if (cmd == "set_lock_idle") {
+        @autoreleasepool {
+            if (!peer.may.root && !idleDisplayPeerAllowed(peer.uid, peer.pid, peer.audit, peer.path))
+                return errJson("unauthorized");
+            const int sec = requestedLockIdleSec(req);
+            if (sec < 0) return errJson("bad_request", "expected lockIdleAutoOffSec in {0, 5, 10, 15, 30}");
+            {
+                std::lock_guard<std::mutex> lk(gLockIdleMutex);
+                if (!writeTextFileAtomic(kLockIdlePath,
+                                         opd_curtain::serializeLockIdleJson(static_cast<uint32_t>(sec)),
+                                         0600)) {
+                    return errJson("lock_idle_save_failed");
+                }
+                applyLockIdleAutoOffSecLocked(static_cast<uint32_t>(sec));
+            }
+            kickIdleDisplayMonitor();
+            os_log(OS_LOG_DEFAULT, "[opd-unlockd] set_lock_idle sec=%d (pid=%d)", sec, peer.pid);
+        }
+        std::lock_guard<std::mutex> lock(gStateMutex);
         return buildStatusJson();
     }
     std::lock_guard<std::mutex> lock(gStateMutex);
@@ -2174,6 +2232,9 @@ int main() {
     writeCurtainStateFile(false, -1, 0u, 0ULL);
     gCurtainWatchdogQueue = dispatch_queue_create("org.unixnu.opdunlock.curtain-watchdog", DISPATCH_QUEUE_SERIAL);
 
+    // Always synchronize lockscreen auto-off preference (including 0 = System/default) before
+    // starting the monitor so no stale state survives across daemon restarts.
+    loadAndSyncLockIdleAutoOffSec();
     startIdleDisplayMonitor();
     startScreenWaitBridge();
     while (gRunning) {
@@ -2231,4 +2292,8 @@ void evaluateCurtainForIdle(uint32_t expectedUid,
     outCurtainLocked = true;
     outShouldAutoOff = shouldOff;
     outSecondsLeft = leftSec;
+}
+
+uint32_t currentLockIdleAutoOffSec() {
+    return gLockIdleAutoOffSec.load(std::memory_order_acquire);
 }

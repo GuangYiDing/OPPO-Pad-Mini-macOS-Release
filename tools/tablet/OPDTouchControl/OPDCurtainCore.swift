@@ -955,3 +955,28 @@ public enum OPDCurtainMetricsCalc {
         )
     }
 }
+
+// A sleep-time lock notification alone is not a LoginWindow handoff.
+// Require both a foreground session change and release by opd-unlockd.
+struct OPDCurtainHandoff {
+    private var awayGeneration: UInt64?
+
+    mutating func observe(onConsole: Bool?, markerAbsent: Bool,
+                           generation: UInt64, current: UInt64) -> Bool {
+        guard generation == current, let onConsole else { return false }
+        if !onConsole { awayGeneration = generation }
+        guard awayGeneration == generation else { return false }
+        // End this transition on return even if the daemon still owns the
+        // curtain. A later daemon restart must not reuse stale evidence.
+        if onConsole || markerAbsent { awayGeneration = nil }
+        return markerAbsent
+    }
+}
+
+// A delayed activation must never carry across an unlock, a new lock or a panel edge.
+enum OPDCurtainFocus {
+    static func shouldRestore(sameLock: Bool, sameWake: Bool, lit: Bool, locked: Bool,
+                              desktopConfirmed: Bool, keyAndActive: Bool) -> Bool {
+        sameLock && sameWake && lit && locked && desktopConfirmed && !keyAndActive
+    }
+}

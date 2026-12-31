@@ -13,6 +13,7 @@
 #include <notify.h>
 #include <os/log.h>
 
+#include "OPDCurtainPolicy.h"
 #include "OPDIdleDisplayMonitor.h"
 #include "OPDIdleDisplayStatus.h"
 #include "OPDIdleDisplayPreferences.h"
@@ -291,7 +292,7 @@ struct Monitor {
     Policy policy;
     Owner owner{};
     AwakeJob job{};
-    uint64_t lastCurtainOffSubmitMs = 0ULL;
+    uint64_t lastLockOffSubmitMs = 0ULL;
 
     // One fresh sample per timer fire, including the final post-confirmation pass.
     PollInterval poll() {
@@ -306,7 +307,8 @@ struct Monitor {
         const bool pending = policy.confirming();
         const bool trackingGrace = policy.graceArmed;
         if (!pending) job = {};
-        s.nowMs = uptimeMs();
+        const uint64_t sampleStartMs = uptimeMs();
+        s.nowMs = sampleStartMs;
         const bool hwOk = readHardware(s.hw);
         if (!hwOk || s.hw.mode() != static_cast<unsigned>(mode)) {
             if (pending) publish({});
@@ -324,21 +326,19 @@ struct Monitor {
         bool curtainLocked = false;
         bool curtainShouldAutoOff = false;
         uint64_t curtainLeftSec = UINT64_MAX;
+        const uint32_t preset = currentLockIdleAutoOffSec();
+        opd_curtain::LockAutoOffDecision lockAutoOff{};
         if (!s.hw.screenOff || trackingGrace || pending) {
             s.graceSec = readGracePeriodSec();
             if (!s.hw.screenOff) {
                 s.timeout = readTimeout(s.supply);
                 s.clear = readIdle(s.hidIdle);
-                if (s.clear && s.timeout && s.timeout != UINT64_MAX && s.idleSeconds() >= s.timeout &&
-                    guardHardware(s.hw) == Reject::None) {
-                    s.clear = readAssertions(job);
-                }
             }
             s.session = readConsole((pending || trackingGrace) ? owner : Owner{}, current);
             // Plan B Hot Curtain Lock: evaluate via shared OPDCurtainPolicy (same-source Gate C),
             // including dark-screen GRACE_LOCK_PENDING confirmation. Never match unknown console.
+            const bool hwClear = !s.hw.screenOff && s.clear && (guardHardware(s.hw) == Reject::None);
             if (current.uid != 0u) {
-                const bool hwClear = !s.hw.screenOff && s.clear && (guardHardware(s.hw) == Reject::None);
                 evaluateCurtainForIdle(current.uid, s.hw.screenOff, hwClear,
                                        s.hw.wakeAge, s.hidIdle, s.hw.inputAge,
                                        curtainLocked, curtainShouldAutoOff, curtainLeftSec);
@@ -346,21 +346,35 @@ struct Monitor {
                     s.session = Session::Locked;
                 }
             }
+            lockAutoOff = opd_curtain::evaluateLockScreenAutoOff(
+                s.session == Session::Locked, curtainLocked, curtainShouldAutoOff, curtainLeftSec,
+                preset, s.hw.screenOff, hwClear,
+                s.hw.wakeAge, s.hidIdle, s.hw.inputAge, s.timeout);
             if (pending) {
                 Identity ui = claimant();
                 s.uiClaimed = ui.birth != 0;
                 if (s.uiClaimed && !sameJob(ui, process(ui.pid, owner.uid, kUI))) s.clear = false;
             }
         }
+        // Keep assertion I/O on the ordinary desktop path. Only the independently
+        // revalidated lock path below may turn the panel off during playback.
+        bool assertionsClear = true;
+        if (s.clear && s.timeout && s.timeout != UINT64_MAX && s.idleSeconds() >= s.timeout &&
+            guardHardware(s.hw) == Reject::None) {
+            if (!lockAutoOff.active) assertionsClear = readAssertions(job);
+        }
         const uint64_t now = uptimeMs();
         // Bound sample staleness independently of the kernel queue TTL.
-        if (now - s.nowMs >= 500) {
+        if (now - sampleStartMs >= 500) {
             s.clear = false;
-            curtainShouldAutoOff = false;
+            lockAutoOff.shouldOff = false;
         }
         s.nowMs = now;
         s.continuousMs = continuousMs();
-        const Action action = policy.step(s);
+        const auto eligible = opd_curtain::displayEligibility(lockAutoOff, s.clear, assertionsClear);
+        Sample desktop = s;
+        desktop.clear = eligible.desktop;
+        const Action action = policy.step(desktop);
         if (pending && !policy.confirming()) publish({});
         if (action == Action::WouldOff) {
             os_log(OS_LOG_DEFAULT, "[idle] WOULD_OFF epoch=%llu idle=%llu wake=%llu timeout=%llu supply=%d",
@@ -380,21 +394,41 @@ struct Monitor {
                 os_log(OS_LOG_DEFAULT, "[idle] enqueued seq=%llu epoch=%llu graceArmed=%d",
                        policy.pending.seq, policy.pending.epoch, policy.graceArmed ? 1 : 0);
             }
-        } else if (curtainLocked && curtainShouldAutoOff && s.clear &&
+        } else if (!policy.confirming() && policy.state != State::OFF_PENDING &&
+                   eligible.locked &&
                    s.session == Session::Locked && mode == 2 &&
                    !s.hw.screenOff && guardHardware(s.hw) == Reject::None) {
-            // Iron Rule #4: iOS-style ~12s auto-screen-off while Hot Curtain lockscreen is lit & idle
-            // (after normal policy.step has cleaned up any pending intent).
-            if (now - lastCurtainOffSubmitMs >= 2000ULL) {
-                Request req{s.hw.epoch, s.hw.activity, s.hw.modeToken, now, now, 500u, 1u};
+            // Never pause the player or change its power assertions. Re-check
+            // the console, owner and preset before submitting a panel-only request.
+            Supply source{};
+            const uint64_t timeout = !curtainLocked && preset == 0 ? readTimeout(source) : s.timeout;
+            Owner fresh{};
+            const Session session = readConsole(current, fresh);
+            bool curtain = false, due = false;
+            uint64_t left = UINT64_MAX;
+            if (s.clear && current.uid && fresh.uid == current.uid && fresh.audit == current.audit) {
+                evaluateCurtainForIdle(fresh.uid, false, true, s.hw.wakeAge, s.hidIdle,
+                                       s.hw.inputAge, curtain, due, left);
+                const bool locked = session == Session::Locked || (curtain && session == Session::Desktop);
+                const uint32_t latest = currentLockIdleAutoOffSec();
+                const auto decision = opd_curtain::evaluateLockScreenAutoOff(
+                    locked, curtain, due, left, latest, false, true, s.hw.wakeAge, s.hidIdle, s.hw.inputAge, timeout);
+                s.clear = opd_curtain::lockSubmissionValid(preset, latest, curtainLocked, curtain, decision.shouldOff);
+            } else {
+                s.clear = false;
+            }
+            const uint64_t submitNow = uptimeMs();
+            if (submitNow - sampleStartMs >= 500) s.clear = false;
+            if (s.clear && submitNow - lastLockOffSubmitMs >= 2000ULL) {
+                Request req{s.hw.epoch, s.hw.activity, s.hw.modeToken, submitNow, submitNow, 500u, 1u};
                 if (sysctlbyname("kern.opd2515.idle_display_request", nullptr, nullptr,
                                  &req, sizeof(req)) == 0) {
-                    lastCurtainOffSubmitMs = now;
+                    lastLockOffSubmitMs = submitNow;
                     os_log(OS_LOG_DEFAULT,
-                           "[idle] curtain auto screen-off submitted seq=%llu epoch=%llu",
-                           req.seq, req.epoch);
+                           "[idle] lockscreen auto screen-off submitted seq=%llu epoch=%llu curtain=%d",
+                           req.seq, req.epoch, curtainLocked ? 1 : 0);
                 } else {
-                    report("curtain auto screen-off rejected", s);
+                    report("lockscreen auto screen-off rejected", s);
                 }
             }
         } else if (pending && !policy.confirming()) {
@@ -403,21 +437,31 @@ struct Monitor {
             } else {
                 report("lock not confirmed or policy changed, cancelled", s);
             }
-        } else if (!s.hw.screenOff && (!s.clear || s.timeout == UINT64_MAX)) {
+        } else if (!s.hw.screenOff && (!s.clear || !assertionsClear || s.timeout == UINT64_MAX)) {
             report("display assertion or unavailable sample", s);
         }
         PollInterval iv = nextPollForPolicy(policy, s);
-        // Schedule accurate ~12s curtain auto-screen-off while lit:
-        // - If hw is clear, wake cleanly right at the 12s deadline.
+        if (mode == 2 && !s.hw.screenOff && guardHardware(s.hw) == Reject::None) {
+            const auto delay = opd_curtain::lockDiscoveryMs(preset, s.session == Session::Transition,
+                                                            s.session == Session::Locked);
+            if (delay < iv.delayMs) iv = {delay, delay / 10u};
+        }
+        // Schedule accurate lockscreen auto-screen-off while lit:
+        // - Recheck missing or stale samples without spinning.
         // - If transiently blocked by Camera (3s face scan) or Input, re-check in 2s instead of 60s.
         // - If blocked by external DP, keep standard slow poll (0 spin).
-        if (curtainLocked && !s.hw.screenOff && mode == 2 && curtainLeftSec != UINT64_MAX) {
+        if (lockAutoOff.active && !s.hw.screenOff && mode == 2 && lockAutoOff.secondsLeft != UINT64_MAX) {
             const Reject hwRej = guardHardware(s.hw);
             if (hwRej == Reject::None) {
-                const uint32_t curtainDelayMs = static_cast<uint32_t>(
-                    curtainLeftSec == 0ULL ? 1500ULL : (curtainLeftSec <= 2ULL ? 1000ULL : (curtainLeftSec * 500ULL)));
-                if (curtainDelayMs < iv.delayMs) {
-                    iv = {curtainDelayMs, curtainDelayMs / 10u};
+                const uint64_t left = lockAutoOff.secondsLeft;
+                uint32_t lockDelayMs = 5000;
+                if (s.clear) {
+                    if (!left) lockDelayMs = 1500;
+                    else if (left <= 2) lockDelayMs = 1000;
+                    else lockDelayMs = left >= 30 ? 15000 : static_cast<uint32_t>(left * 500);
+                }
+                if (lockDelayMs < iv.delayMs) {
+                    iv = {lockDelayMs, lockDelayMs / 10u};
                 }
             } else if (hwRej == Reject::Camera || hwRej == Reject::Input) {
                 if (2000u < iv.delayMs) {

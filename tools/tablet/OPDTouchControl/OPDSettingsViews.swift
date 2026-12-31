@@ -1120,6 +1120,8 @@ struct OPDUnlockMainSettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 2)
 
+                OPDLockIdlePicker(unlockStore: unlockStore)
+
                 if isAuthEditorActive {
                     inlineEditorDrawer
                 }
