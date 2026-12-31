@@ -57,8 +57,13 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
     var callouts: [(text: String, isFlick: Bool)] = []
     var bulkDeleteCount: Int = 0
     var typedUnicode: [String] = []
-    func keyboardViewDidRequestDismiss() {}
-    func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {}
+    var dismissCount: Int = 0
+    var modeMenuCount: Int = 0
+    var switchPreviousCount: Int = 0
+    var dragFloatingEvents: [(delta: NSPoint, ended: Bool, cancelled: Bool)] = []
+    func keyboardViewDidRequestDismiss() { dismissCount += 1 }
+    func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) { modeMenuCount += 1 }
+    func keyboardViewDidRequestSwitchPreviousKeyboard() { switchPreviousCount += 1 }
     func keyboardViewDidRequestGlobeTap() {}
     func keyboardViewDidRequestGlobePicker(anchorRectInScreen: NSRect) {}
     func keyboardViewDidRequestEmoji() {}
@@ -77,7 +82,9 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
         callouts.append((text, isFlick))
     }
     func keyboardViewDidHideCallout() {}
-    func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool, cancelled: Bool) {}
+    func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool, cancelled: Bool) {
+        dragFloatingEvents.append((deltaScreen, ended, cancelled))
+    }
 }
 
 func check(_ cond: Bool, _ msg: String) {
@@ -330,6 +337,30 @@ func runAll() {
     topBar.isDarkAppearance = true
     renderSnapshot(topBar: topBar, keyView: keyView, size: NSSize(width: 334, height: 334), isDark: true, isFloating: true, backdropColor: .white, outPath: "\(outDir)/floating-dark-over-white-url.png")
     check(keyView.grabberRect.height >= 20.0, "Floating grabber rect height \(keyView.grabberRect.height) < 20 pt")
+
+    // Floating keyboard icon interaction: tap -> switch previous keyboard, long-press -> mode menu, drag -> move.
+    let grabberCenter = NSPoint(x: keyView.grabberRect.midX, y: keyView.grabberRect.midY)
+    mockDelegate.dismissCount = 0
+    mockDelegate.modeMenuCount = 0
+    mockDelegate.switchPreviousCount = 0
+    mockDelegate.dragFloatingEvents.removeAll()
+    keyView.injectSyntheticTouchDown(id: 901, point: grabberCenter)
+    keyView.injectSyntheticTouchUp(id: 901)
+    check(mockDelegate.switchPreviousCount == 1 && mockDelegate.dismissCount == 0 && mockDelegate.modeMenuCount == 0,
+          "Floating keyboard icon tap must switch to previous keyboard (switch=\(mockDelegate.switchPreviousCount) dismiss=\(mockDelegate.dismissCount) menu=\(mockDelegate.modeMenuCount))")
+
+    keyView.injectSyntheticTouchDown(id: 902, point: grabberCenter)
+    drainRunLoop(timeout: 0.55) { mockDelegate.modeMenuCount >= 1 }
+    keyView.injectSyntheticTouchUp(id: 902)
+    check(mockDelegate.modeMenuCount == 1 && mockDelegate.switchPreviousCount == 1,
+          "Floating keyboard icon long-press must open mode menu without triggering tap switch")
+
+    keyView.injectSyntheticTouchDown(id: 903, point: grabberCenter)
+    keyView.injectSyntheticTouchMove(id: 903, point: NSPoint(x: grabberCenter.x + 24, y: grabberCenter.y))
+    keyView.injectSyntheticTouchUp(id: 903)
+    check(mockDelegate.dragFloatingEvents.contains(where: { !$0.ended }) && mockDelegate.dragFloatingEvents.last?.ended == true
+          && mockDelegate.switchPreviousCount == 1 && mockDelegate.modeMenuCount == 1,
+          "Floating keyboard icon drag must move floating panel without switching or opening menu")
 
     // iPad mini, 24B8117: the compact plane moves delete and return into lower rows.
     for layer in [OPDKeyboardLayer.letters, .numbers, .symbols] {

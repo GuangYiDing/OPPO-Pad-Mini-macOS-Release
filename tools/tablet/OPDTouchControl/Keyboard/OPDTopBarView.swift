@@ -101,6 +101,8 @@ final class OPDTopBarView: NSView {
         }
     }
     var isChineseActive: Bool = false { didSet { if oldValue != isChineseActive { rebuildItems() } } }
+    var usesExternalChineseCandidates: Bool = false { didSet { if oldValue != usesExternalChineseCandidates { rebuildItems() } } }
+    var externalCandidateCount: Int = 5 { didSet { if oldValue != externalCandidateCount { rebuildItems() } } }
     var contextKind: OPDInputContextKind = .normal { didSet { if oldValue != contextKind { rebuildItems() } } }
     var isGridExpanded: Bool = false { didSet { if oldValue != isGridExpanded { needsDisplay = true } } }
     var highlightUndo: Bool = false { didSet { if oldValue != highlightUndo { rebuildItems() } } }
@@ -231,7 +233,7 @@ final class OPDTopBarView: NSView {
         l.isHidden = true
         return l
     }
-    private let contextItemLayers: [CALayer] = (0..<12).map { _ in
+    private let contextItemLayers: [CALayer] = (0..<18).map { _ in
         let l = CALayer()
         l.actions = noImplicitActions
         l.contentsGravity = .resize
@@ -342,14 +344,42 @@ final class OPDTopBarView: NSView {
             isChinese: isChineseActive,
             quickTypeCandidates: quickTypeCandidates,
             compact: isFloating,
-            highlightUndo: highlightUndo
+            highlightUndo: highlightUndo,
+            externalChineseCandidates: usesExternalChineseCandidates,
+            externalCandidateCount: externalCandidateCount
         )
         laidOutItems.removeAll(keepingCapacity: true)
         if isSplitLayout {
             let wings = OPDKeyboardGeometry.wings(in: bounds)
-            let split = specs.firstIndex(where: { $0.isFlexible }) ?? ((specs.count + 1) / 2)
-            layoutItems(Array(specs.prefix(split)), in: wings.left)
-            layoutItems(Array(specs.dropFirst(split)), in: wings.right)
+            if usesExternalChineseCandidates && (contextKind == .normal || contextKind == .messaging || contextKind == .search) {
+                let allDigits: [(String, UInt8)] = [
+                    ("1", OPDHidKey.num1), ("2", OPDHidKey.num2), ("3", OPDHidKey.num3),
+                    ("4", OPDHidKey.num4), ("5", OPDHidKey.num5), ("6", OPDHidKey.num6),
+                    ("7", OPDHidKey.num7), ("8", OPDHidKey.num8), ("9", OPDHidKey.num9),
+                ]
+                let count = min(max(externalCandidateCount, 5), 9)
+                let leftCount = count / 2
+                let digitW: CGFloat = count >= 8 ? 34 : 40
+                var leftWing: [OPDTopBarItem] = [
+                    OPDTopBarItem(id: "tb_undo", symbol: "arrow.uturn.backward", action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.z), isEmphasized: highlightUndo, minWidth: 38),
+                    OPDTopBarItem(id: "ime_page_prev", symbol: "chevron.left", action: .combo(mods: 0, usage: OPDHidKey.minus), minWidth: 32),
+                ]
+                for pair in allDigits.prefix(leftCount) {
+                    leftWing.append(OPDTopBarItem(id: "ime_num_\(pair.0)", label: pair.0, action: .combo(mods: 0, usage: pair.1), isFlexible: true, minWidth: digitW))
+                }
+                var rightWing: [OPDTopBarItem] = []
+                for pair in allDigits[leftCount..<count] {
+                    rightWing.append(OPDTopBarItem(id: "ime_num_\(pair.0)", label: pair.0, action: .combo(mods: 0, usage: pair.1), isFlexible: true, minWidth: digitW))
+                }
+                rightWing.append(OPDTopBarItem(id: "ime_page_next", symbol: "chevron.right", action: .combo(mods: 0, usage: OPDHidKey.equal), minWidth: 32))
+                rightWing.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 38))
+                layoutItems(leftWing, in: wings.left)
+                layoutItems(rightWing, in: wings.right)
+            } else {
+                let split = specs.firstIndex(where: { $0.isFlexible }) ?? ((specs.count + 1) / 2)
+                layoutItems(Array(specs.prefix(split)), in: wings.left)
+                layoutItems(Array(specs.dropFirst(split)), in: wings.right)
+            }
         } else {
             layoutItems(specs, in: bounds)
         }
@@ -358,8 +388,8 @@ final class OPDTopBarView: NSView {
 
     private func layoutItems(_ specs: [OPDTopBarItem], in area: CGRect) {
         let padX: CGFloat = isFloating ? 7 : 10
-        let gap: CGFloat = 2
-        let h = max(24, bounds.height - 6)
+        let gap: CGFloat = usesExternalChineseCandidates ? (isFloating ? 3 : 5) : 2
+        let h = max(24, bounds.height - (isFloating ? 8 : 6))
         let y = (bounds.height - h) * 0.5
         let availW = max(0, area.width - padX * 2 - gap * CGFloat(max(0, specs.count - 1)))
 
@@ -477,6 +507,14 @@ final class OPDTopBarView: NSView {
         } else {
             if let hit = laidOutItems.first(where: { $0.frame.contains(pt) }) {
                 pressedID = hit.item.id
+            } else {
+                // Absorb taps that land in the narrow gap or top/bottom margin around top-bar items.
+                let nearest = laidOutItems
+                    .filter { $0.frame.insetBy(dx: -6, dy: -8).contains(pt) }
+                    .min(by: { hypot(pt.x - $0.frame.midX, pt.y - $0.frame.midY) < hypot(pt.x - $1.frame.midX, pt.y - $1.frame.midY) })
+                if let nearest {
+                    pressedID = nearest.item.id
+                }
             }
         }
         if pressedID != oldID || pressedCandidateIdx != oldCand || pressedPreedit != oldPre || pressedExpand != oldExp {
@@ -531,7 +569,7 @@ final class OPDTopBarView: NSView {
                 guard sinceRefresh >= 0.070 || idx == 0 else { return }
                 delegate?.topBarDidSelectCandidate(index: idx, generation: candidateState.generation)
             }
-        } else if let pid = pressedID, let hit = laidOutItems.first(where: { $0.item.id == pid && $0.frame.insetBy(dx: -4, dy: -4).contains(pt) }) {
+        } else if let pid = pressedID, let hit = laidOutItems.first(where: { $0.item.id == pid && $0.frame.insetBy(dx: -10, dy: -16).contains(pt) }) {
             let screenRect = window.map { $0.convertToScreen(convert(hit.frame, to: nil)) } ?? hit.frame
             delegate?.topBarDidTriggerAction(hit.item.action, anchorRectInScreen: screenRect)
         }
@@ -727,10 +765,15 @@ final class OPDTopBarView: NSView {
             let bg: OPDRGBA
             let fg: OPDRGBA
             let bgTag: Int
+            let isImeNum = lo.item.id.hasPrefix("ime_num_")
             if isPressed || isEmph {
                 bg = isPressed ? pal.accentKeyPressedBg : pal.accentKeyBg
                 fg = pal.accentFg
                 bgTag = isPressed ? 3 : 2
+            } else if isImeNum {
+                bg = isDarkAppearance ? OPDRGBA(1, 1, 1, 0.075) : OPDRGBA(0, 0, 0, 0.05)
+                fg = pal.primaryFg
+                bgTag = 4
             } else if case .quickType = lo.item.action {
                 bg = OPDRGBA(0, 0, 0, 0)
                 fg = pal.primaryFg
@@ -747,8 +790,9 @@ final class OPDTopBarView: NSView {
                 let key = "is|\(sym)|\(lo.item.label)|\(bgTag)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(lo.frame.width))x\(Int(lo.frame.height))@\(scaleTag)"
                 img = cachedSymbolChipImage(cacheKey: key, size: lo.frame.size, bg: bg, symbol: sym, symSize: symSize, label: lo.item.label, font: font, fontTag: fontTag, fg: fg, scale: scale)
             } else if let sym = lo.item.symbol {
-                let symSize: CGFloat = isFloating ? 16 : 18
-                let key = "so|\(sym)|\(bgTag)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(lo.frame.width))x\(Int(lo.frame.height))@\(scaleTag)"
+                let isPageChevron = lo.item.id == "ime_page_prev" || lo.item.id == "ime_page_next"
+                let symSize: CGFloat = isPageChevron ? (isFloating ? 12.5 : 13.5) : (isFloating ? 16 : 18)
+                let key = "so|\(sym)|\(Int(symSize * 10))|\(bgTag)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(lo.frame.width))x\(Int(lo.frame.height))@\(scaleTag)"
                 img = cachedSymbolChipImage(cacheKey: key, size: lo.frame.size, bg: bg, symbol: sym, symSize: symSize, label: nil, font: font, fontTag: fontTag, fg: fg, scale: scale)
             } else {
                 let key = "tx|\(lo.item.label)|\(bgTag)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(lo.frame.width))x\(Int(lo.frame.height))@\(scaleTag)"

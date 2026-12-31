@@ -861,7 +861,9 @@ enum OPDKeyboardLayoutBuilder {
         isChinese: Bool,
         quickTypeCandidates: [String],
         compact: Bool,
-        highlightUndo: Bool = false
+        highlightUndo: Bool = false,
+        externalChineseCandidates: Bool = false,
+        externalCandidateCount: Int = 5
     ) -> [OPDTopBarItem] {
         switch context {
         case .password:
@@ -941,7 +943,8 @@ enum OPDKeyboardLayoutBuilder {
             }
 
             let showQT = !isChinese && !quickTypeCandidates.isEmpty
-            if compact && showQT { items.removeAll() }
+            let showExtZh = isChinese && externalChineseCandidates
+            if compact && (showQT || showExtZh) { items.removeAll() }
             if showQT {
                 for (idx, cand) in quickTypeCandidates.prefix(3).enumerated() {
                     let display = (idx == 0 && quickTypeCandidates.count > 1) ? "\"\(cand)\"" : cand
@@ -953,6 +956,42 @@ enum OPDKeyboardLayoutBuilder {
                         minWidth: 48
                     ))
                 }
+            } else if showExtZh {
+                let extCount = compact ? 5 : min(max(externalCandidateCount, 5), 9)
+                let digitW: CGFloat = compact ? 36 : (extCount >= 8 ? 36 : 44)
+                let pageW: CGFloat = compact ? 30 : 36
+                items.append(OPDTopBarItem(
+                    id: "ime_page_prev",
+                    symbol: "chevron.left",
+                    action: .combo(mods: 0, usage: OPDHidKey.minus),
+                    minWidth: pageW
+                ))
+                let allDigits: [(String, UInt8)] = [
+                    ("1", OPDHidKey.num1),
+                    ("2", OPDHidKey.num2),
+                    ("3", OPDHidKey.num3),
+                    ("4", OPDHidKey.num4),
+                    ("5", OPDHidKey.num5),
+                    ("6", OPDHidKey.num6),
+                    ("7", OPDHidKey.num7),
+                    ("8", OPDHidKey.num8),
+                    ("9", OPDHidKey.num9),
+                ]
+                for pair in allDigits.prefix(extCount) {
+                    items.append(OPDTopBarItem(
+                        id: "ime_num_\(pair.0)",
+                        label: pair.0,
+                        action: .combo(mods: 0, usage: pair.1),
+                        isFlexible: true,
+                        minWidth: digitW
+                    ))
+                }
+                items.append(OPDTopBarItem(
+                    id: "ime_page_next",
+                    symbol: "chevron.right",
+                    action: .combo(mods: 0, usage: OPDHidKey.equal),
+                    minWidth: pageW
+                ))
             } else {
                 items.append(OPDTopBarItem(id: "tb_sp", action: .spacer, isFlexible: true, minWidth: 16))
             }
@@ -961,14 +1000,16 @@ enum OPDKeyboardLayoutBuilder {
                 items.append(OPDTopBarItem(id: "tb_clear", symbol: "xmark.circle", action: .clearField, minWidth: 44))
             }
             if compact && showQT { return items }
-            items.insert(OPDTopBarItem(
-                id: "tb_paste",
-                label: compact ? "" : OPDL10n.s(en: "Paste", zh: "粘贴"),
-                symbol: "doc.on.clipboard",
-                action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v),
-                minWidth: 44
-            ), at: compact ? 1 : 2)
-            items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
+            if !(compact && showExtZh) {
+                items.insert(OPDTopBarItem(
+                    id: "tb_paste",
+                    label: compact ? "" : OPDL10n.s(en: "Paste", zh: "粘贴"),
+                    symbol: "doc.on.clipboard",
+                    action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v),
+                    minWidth: 44
+                ), at: compact ? 1 : 2)
+            }
+            items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: compact ? 36 : 44))
             return items
         }
     }

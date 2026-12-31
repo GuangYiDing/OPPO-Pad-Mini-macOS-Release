@@ -1674,6 +1674,11 @@ static void syncGestureConfigIfNeeded() {
 
 static opd2515_touch::PointerFirst gPointerFirst = {};
 
+extern "C" void opd2515_touch_get_direct_rects(uint64_t *r1, uint64_t *r2) {
+    if (r1) *r1 = __atomic_load_n(&gKbdDirectRectPacked, __ATOMIC_ACQUIRE);
+    if (r2) *r2 = __atomic_load_n(&gKbdDirectRect2Packed, __ATOMIC_ACQUIRE);
+}
+
 static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const int32_t *ys,
                                        const int32_t *ids, const int32_t *ws, uint32_t nowMs,
                                        uint64_t captureAbs = 0ULL,
@@ -1703,8 +1708,24 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
             applyGestureOutput(go);
         }
     } else if (mode == opd2515_touch::kModeTouch) {
+        const opd2515_kbd::KbdDirectRect rect1 = opd2515_kbd::unpackDirectRect(
+            __atomic_load_n(&gKbdDirectRectPacked, __ATOMIC_ACQUIRE));
+        const opd2515_kbd::KbdDirectRect rect2 = opd2515_kbd::unpackDirectRect(
+            __atomic_load_n(&gKbdDirectRect2Packed, __ATOMIC_ACQUIRE));
+        uint32_t edgeExemptMask = 0u;
+        if ((opd2515_kbd::isDirectRectEnabled(rect1) || opd2515_kbd::isDirectRectEnabled(rect2)) &&
+            xs && ys && ids) {
+            for (uint32_t i = 0; i < count && i < opd2515_touch::kMaxContacts; ++i) {
+                const int32_t sid = ids[i];
+                if (sid < 0 || sid >= 32) continue;
+                if (opd2515_kbd::directRectContains(rect1, xs[i], ys[i]) ||
+                    opd2515_kbd::directRectContains(rect2, xs[i], ys[i])) {
+                    edgeExemptMask |= (1u << static_cast<uint32_t>(sid));
+                }
+            }
+        }
         opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
-            gGesture, mode, count, xs, ys, ids, nowMs, cancelMask);
+            gGesture, mode, count, xs, ys, ids, nowMs, cancelMask, edgeExemptMask);
         if (opd2515_touch::pointerFirst(gPointerFirst, count, !go.cancelDirectTouch && !go.suppressDirectTouch && go.edgeDropMask == 0u) &&
             __atomic_load_n(&opd2515_touch_pointer_first, __ATOMIC_RELAXED) != 0u) {
             if (Opd2515TouchHid *m = __atomic_load_n(&gMouseDev, __ATOMIC_ACQUIRE)) m->sendMouseReport(0u, xs[0], ys[0]);

@@ -463,6 +463,9 @@ private struct OPDComboDeckItem: Identifiable {
 @available(macOS 26.0, *)
 private struct OPDComboDeckPopoverView: View {
     let isDark: Bool
+    let showCandidateCount: Bool
+    @State var candidateCount: Int
+    let onCandidateCountChange: (Int) -> Void
     let onFire: (UInt8, UInt8) -> Void
     let onClose: () -> Void
 
@@ -536,6 +539,38 @@ private struct OPDComboDeckPopoverView: View {
                 .buttonStyle(.plain)
             }
 
+            if showCandidateCount {
+                HStack(spacing: 6) {
+                    Image(systemName: "number.square")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(subFg)
+                    Text(OPDL10n.s(en: "IME Candidate Keys", zh: "第三方输入法选字数"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(subFg)
+                    Spacer()
+                    HStack(spacing: 4) {
+                        ForEach([5, 7, 9], id: \.self) { count in
+                            let selected = candidateCount == count
+                            Button {
+                                candidateCount = count
+                                onCandidateCountChange(count)
+                            } label: {
+                                Text("\(count)")
+                                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium, design: .rounded))
+                                    .foregroundStyle(selected ? Color.white : fg)
+                                    .frame(width: 34, height: 22)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(selected ? Color(red: 0.04, green: 0.52, blue: 1.0) : tileBg)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
             ForEach(Array(Self.sections.enumerated()), id: \.offset) { _, sec in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 4) {
@@ -588,28 +623,38 @@ private struct OPDDockFloatMenuView: View {
     /// Lock screen only offers split + floating; the full-width docked keyboard is excluded.
     let lockScreenOnly: Bool
     let onChoose: (OPDKeyboardPresentationMode) -> Void
+    let onCollapseToOrb: (() -> Void)?
     let onDismiss: () -> Void
 
     var body: some View {
         let tint = isDark ? Color.black.opacity(0.36) : Color.white.opacity(0.72)
         VStack(alignment: .leading, spacing: 3) {
             if !lockScreenOnly {
-                menuRow(icon: "rectangle.bottomhalf.inset.filled", title: OPDL10n.s(en: "Docked Bottom Full Width", zh: "停靠底部全宽"), selected: currentMode == .docked) {
+                menuRow(icon: "rectangle.bottomhalf.inset.filled", title: OPDL10n.s(en: "Docked Keyboard", zh: "停靠键盘"), selected: currentMode == .docked) {
                     onChoose(.docked)
                 }
             }
-            menuRow(icon: "macwindow.on.rectangle", title: OPDL10n.s(en: "Floating mini keyboard", zh: "悬浮迷你键盘"), selected: currentMode == .floating) {
-                onChoose(.floating)
-            }
-            menuRow(icon: "rectangle.split.2x1", title: OPDL10n.s(en: "Split Thumb Keyboard", zh: "分裂拇指键盘"), selected: currentMode == .split) {
+            menuRow(icon: "rectangle.split.2x1", title: OPDL10n.s(en: "Split Keyboard", zh: "分裂键盘"), selected: currentMode == .split) {
                 onChoose(.split)
             }
+            menuRow(icon: "macwindow.on.rectangle", title: OPDL10n.s(en: "Floating Keyboard", zh: "悬浮键盘"), selected: currentMode == .floating) {
+                onChoose(.floating)
+            }
             if !lockScreenOnly {
-                menuRow(icon: "capsule", title: OPDL10n.s(en: "Shortcut bar", zh: "快捷条"), selected: currentMode == .bar) {
+                menuRow(icon: "capsule", title: OPDL10n.s(en: "Shortcut Bar", zh: "快捷条"), selected: currentMode == .bar) {
                     onChoose(.bar)
                 }
             }
-            menuRow(icon: "keyboard.chevron.compact.down", title: OPDL10n.s(en: "Hide Keyboard", zh: "收起键盘"), selected: false) {
+            Divider()
+                .opacity(isDark ? 0.25 : 0.18)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 2)
+            if !lockScreenOnly, currentMode == .bar, let onCollapseToOrb {
+                menuRow(icon: "circle.inset.filled", title: OPDL10n.s(en: "Floating Orb", zh: "悬浮球"), selected: false) {
+                    onCollapseToOrb()
+                }
+            }
+            menuRow(icon: "keyboard.chevron.compact.down", title: OPDL10n.s(en: "Hide Keyboard", zh: "隐藏键盘"), selected: false) {
                 onDismiss()
             }
         }
@@ -1017,6 +1062,8 @@ private final class OPDKeyboardMorph: NSView {
         layer?.addSublayer(surface)
         bar.isDarkAppearance = dark
         bar.isChineseActive = toolbar.isChineseActive
+        bar.usesExternalChineseCandidates = toolbar.usesExternalChineseCandidates
+        bar.externalCandidateCount = toolbar.externalCandidateCount
         bar.contextKind = toolbar.contextKind
         bar.quickTypeCandidates = toolbar.quickTypeCandidates
         bar.candidateState = toolbar.candidateState
@@ -1156,10 +1203,24 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     /// Fallback PIN length when no preference is set: 6 digits (bank-card style,
     /// longer than the 4-digit default but one-handed to type).
     static let defaultLockPinLength = 6
+    private static let prefKeyExtCandCount = "KbdExternalCandidateCount"
 
     /// Login-window sessions run as root (`geteuid() < 500`). They host the keyboard in the
     /// native lock space and must never auto-summon it — only the 48 pt toggle may expand it.
     static var isLoginWindowSession: Bool { geteuid() < 500 }
+
+    @Published var externalCandidateCount: Int = 5 {
+        didSet {
+            let clamped = [5, 7, 9].contains(externalCandidateCount) ? externalCandidateCount : 5
+            if clamped != externalCandidateCount {
+                externalCandidateCount = clamped
+                return
+            }
+            guard oldValue != externalCandidateCount else { return }
+            UserDefaults.standard.set(externalCandidateCount, forKey: Self.prefKeyExtCandCount)
+            topBarView.externalCandidateCount = externalCandidateCount
+        }
+    }
 
     @Published private(set) var isVisible: Bool = false
     @Published var presentationMode: OPDKeyboardPresentationMode = .docked {
@@ -1535,6 +1596,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var popoverPanel: NSWindow?
     private var popoverLockAttached = false
     private var popoverGlobalMonitor: Any?
+    private var popoverLocalMonitor: Any?
     private var variantsPanel: OPDNonActivatingPanel?
     private var edgeCapsulePanel: OPDNonActivatingPanel?
     private var edgeCapsuleHost: NSHostingView<OPDEdgeCapsuleView>?
@@ -2523,6 +2585,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             self.keyView.isChineseActive = self.inputSources.isChineseActive
             self.keyView.isCapsLockOn = self.inputSources.isCapsLockOn
             self.topBarView.isChineseActive = self.inputSources.isChineseActive
+            self.topBarView.usesExternalChineseCandidates = self.inputSources.usesExternalChineseCandidates
             if self.inputSources.isChineseActive {
                 self.quickType.clear()
                 if self.inputSources.currentSourceID.lowercased().contains("opdrime") {
@@ -2537,6 +2600,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.isChineseActive = inputSources.isChineseActive
         keyView.isCapsLockOn = inputSources.isCapsLockOn
         topBarView.isChineseActive = inputSources.isChineseActive
+        topBarView.usesExternalChineseCandidates = inputSources.usesExternalChineseCandidates
+        topBarView.externalCandidateCount = externalCandidateCount
 
         // Start ultra-low-latency local UNIX-domain IPC for OPDInputMethod (librime)
         let ipc = OPDDatagramEndpoint(
@@ -2715,6 +2780,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         if ud.object(forKey: Self.prefKeySound) != nil {
             keySoundEnabled = ud.bool(forKey: Self.prefKeySound)
+        }
+        if ud.object(forKey: Self.prefKeyExtCandCount) != nil {
+            let saved = ud.integer(forKey: Self.prefKeyExtCandCount)
+            if [5, 7, 9].contains(saved) {
+                externalCandidateCount = saved
+            }
         }
         if ud.object(forKey: Self.prefKeyQuickType) != nil {
             quickTypeEnabled = ud.bool(forKey: Self.prefKeyQuickType)
@@ -3964,8 +4035,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
 
         if presentationMode == .floating {
-            let bounds = nativeLockSpaceActive ? sf : vf
-            let size = OPDKeyboardGeometry.floatingSize(in: bounds)
+            let base = nativeLockSpaceActive ? sf : vf
+            let bounds = CGRect(x: base.minX, y: sf.minY, width: base.width, height: base.maxY - sf.minY)
+            let size = OPDKeyboardGeometry.floatingSize(in: base)
             let origin = floatingOrigin ?? CGPoint(x: bounds.maxX - size.width, y: bounds.minY + 40)
             let frame = OPDKeyboardGeometry.floatingFrame(CGRect(origin: origin, size: size), in: bounds, snap: true)
             floatingOrigin = frame.origin
@@ -4162,8 +4234,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             _ = bridge?.syncLogicalPanelFrame(left, inScreenFrame: sf, rotationDeg: rot)
             _ = bridge?.syncSecondaryLogicalPanelFrame(right, inScreenFrame: sf, rotationDeg: rot)
         } else {
-            // Give the 48x48 mini orb (60x60 with bleed) an extra 8 pt touch halo so bezel grabs never miss.
-            let baseFrame = (isVisible && presentationMode == .bar && isBarMiniOrb)
+            // Give the shortcut bar & 48x48 mini orb an extra 8 pt touch halo so bezel edge taps never miss.
+            let baseFrame = (isVisible && presentationMode == .bar)
                 ? targetFrame.insetBy(dx: -8, dy: -8).intersection(sf)
                 : targetFrame
             let rect = lockPopoverFrame.map { baseFrame.union($0) } ?? baseFrame
@@ -4282,6 +4354,22 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         isSyncingModeState = false
     }
 
+    func keyboardViewDidRequestSwitchPreviousKeyboard() {
+        dismissPopover()
+        if nativeLockSpaceActive {
+            let target: OPDKeyboardPresentationMode = (presentationMode == .floating) ? .split : .floating
+            modeState.selectDefault(target, isLockScreen: true)
+            isSyncingModeState = true
+            presentationMode = modeState.presentationMode
+            isSyncingModeState = false
+            return
+        }
+        let target = modeState.switchToPreviousMode(isLockScreen: false)
+        isSyncingModeState = true
+        presentationMode = target
+        isSyncingModeState = false
+    }
+
     func keyboardViewDidToggleBarPin() {
         guard presentationMode == .bar else { return }
         isBarPinned.toggle()
@@ -4314,7 +4402,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case .left:   edgeWord = OPDL10n.s(en: "left edge", zh: "左边")
         case .right:  edgeWord = OPDL10n.s(en: "right edge", zh: "右边")
         }
-        let text = OPDL10n.s(en: "Drag to \(edgeWord) to restore", zh: "拖回\(edgeWord)恢复快捷条")
+        let text = OPDL10n.s(
+            en: "Tap for voice · Double-tap or drag to \(edgeWord) to restore",
+            zh: "轻点语音 · 双击或拖回\(edgeWord)恢复"
+        )
         let isDark = effectiveDark
         let view = Text(text)
             .font(.system(size: 12, weight: .medium))
@@ -4353,8 +4444,23 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         miniOrbHintPanel = nil
     }
 
-    private func updateMiniOrbDropZone(hot: Bool, in screen: NSScreen) {
+    private func miniOrbDropZoneRect(in screen: NSScreen) -> NSRect {
         let vf = screen.visibleFrame
+        let thickness = OPDKeyboardGeometry.barThickness
+        let sz: NSSize = barEdge.isVertical
+            ? NSSize(width: thickness + 12, height: 184 + 12)
+            : NSSize(width: 300 + 12, height: thickness + 12)
+        let origin: CGPoint
+        switch barEdge {
+        case .bottom: origin = CGPoint(x: (vf.midX - sz.width / 2).rounded(), y: (vf.minY + 6).rounded())
+        case .top:    origin = CGPoint(x: (vf.midX - sz.width / 2).rounded(), y: (vf.maxY - sz.height - 6).rounded())
+        case .left:   origin = CGPoint(x: (vf.minX + 6).rounded(), y: (vf.midY - sz.height / 2).rounded())
+        case .right:  origin = CGPoint(x: (vf.maxX - sz.width - 6).rounded(), y: (vf.midY - sz.height / 2).rounded())
+        }
+        return NSRect(origin: origin, size: sz)
+    }
+
+    private func updateMiniOrbDropZone(hot: Bool, in screen: NSScreen) {
         let isDark = effectiveDark
         // Option A · Silver Frost: pure macOS-native neutral frosted glass (no saturated blue).
         let tint: Color
@@ -4408,15 +4514,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             )
         }
         let host = NSHostingView(rootView: content)
-        let sz = host.fittingSize
-        let origin: CGPoint
-        switch barEdge {
-        case .bottom: origin = CGPoint(x: (vf.midX - sz.width / 2).rounded(), y: (vf.minY + 6).rounded())
-        case .top:    origin = CGPoint(x: (vf.midX - sz.width / 2).rounded(), y: (vf.maxY - sz.height - 6).rounded())
-        case .left:   origin = CGPoint(x: (vf.minX + 6).rounded(), y: (vf.midY - sz.height / 2).rounded())
-        case .right:  origin = CGPoint(x: (vf.maxX - sz.width - 6).rounded(), y: (vf.midY - sz.height / 2).rounded())
-        }
-        let rect = NSRect(origin: origin, size: sz)
+        let rect = miniOrbDropZoneRect(in: screen)
         if let p = miniOrbDropZonePanel {
             p.contentView = host
             p.setFrame(rect, display: true)
@@ -4477,6 +4575,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {
         let lockOnly = nativeLockSpaceActive
+        let canCollapseOrb = (!lockOnly && presentationMode == .bar && !isBarMiniOrb)
         let view = OPDDockFloatMenuView(
             currentMode: presentationMode,
             isDark: effectiveDark,
@@ -4485,13 +4584,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 self?.dismissPopover()
                 self?.setDefaultMode(mode)
             },
+            onCollapseToOrb: canCollapseOrb ? { [weak self] in
+                self?.dismissPopover()
+                self?.keyboardViewDidSetBarMiniOrb(true)
+            } : nil,
             onDismiss: { [weak self] in
                 self?.dismissPopover()
                 self?.hide(animated: true, manual: true)
             }
         )
         showNonActivatingPopover(rootView: view,
-                                 size: NSSize(width: 236, height: lockOnly ? 150 : 226),
+                                 size: NSSize(width: 236, height: lockOnly ? 160 : (canCollapseOrb ? 276 : 236)),
                                  anchorRectInScreen: anchorRectInScreen)
     }
 
@@ -4511,8 +4614,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             dismissPopover()
             return
         }
+        let showCandCount = inputSources.usesExternalChineseCandidates
         let view = OPDComboDeckPopoverView(
             isDark: effectiveDark,
+            showCandidateCount: showCandCount,
+            candidateCount: externalCandidateCount,
+            onCandidateCountChange: { [weak self] count in
+                self?.externalCandidateCount = count
+            },
             onFire: { [weak self] mods, usage in
                 guard let self else { return }
                 var keys: [UInt8] = [usage]
@@ -4526,7 +4635,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 self?.dismissPopover()
             }
         )
-        showNonActivatingPopover(rootView: view, size: NSSize(width: 436, height: 472), anchorRectInScreen: anchorRectInScreen)
+        showNonActivatingPopover(rootView: view, size: NSSize(width: 436, height: showCandCount ? 506 : 472), anchorRectInScreen: anchorRectInScreen)
     }
 
     func keyboardViewDidRequestDictation() {
@@ -5093,14 +5202,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                                        y: panel.frame.minY + bleed + deltaScreen.y)
             visualOrigin.x = min(max(bounds.minX + pad, visualOrigin.x), bounds.maxX - s - pad).rounded()
             visualOrigin.y = min(max(bounds.minY + pad, visualOrigin.y), bounds.maxY - s - pad).rounded()
-            let edgeZone: CGFloat = 34
-            let atDockEdge: Bool
-            switch barEdge {
-            case .bottom: atDockEdge = visualOrigin.y <= bounds.minY + edgeZone
-            case .top:    atDockEdge = visualOrigin.y + s >= bounds.maxY - edgeZone
-            case .left:   atDockEdge = visualOrigin.x <= bounds.minX + edgeZone
-            case .right:  atDockEdge = visualOrigin.x + s >= bounds.maxX - edgeZone
-            }
+            let orbRect = NSRect(origin: visualOrigin, size: NSSize(width: s, height: s))
+            let atDockEdge = orbRect.intersects(miniOrbDropZoneRect(in: screen))
             if ended {
                 hideMiniOrbDropZone()
                 if !cancelled && atDockEdge {
@@ -5130,24 +5233,20 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         lastDragTime = ended ? 0 : now
         let bounds = nativeLockSpaceActive ? screen.frame : screen.visibleFrame
+        // Allow the floating keyboard to sit all the way down at the physical bottom edge
+        // (matching live drag bounds) without bouncing back above the Dock on release.
+        let dragBounds = CGRect(x: bounds.minX, y: screen.frame.minY, width: bounds.width,
+                                height: bounds.maxY - screen.frame.minY)
         var frame = panel.frame.offsetBy(dx: deltaScreen.x, dy: deltaScreen.y)
-        let docking = OPDKeyboardGeometry.inDockingRegion(frame, screen: screen.frame)
         if ended {
-            if !cancelled && docking {
-                keyboardViewDidRequestPinchMorph(shrink: false)
-                return
-            }
             if !cancelled {
                 frame.origin.x = OPDKeyboardGeometry.projected(frame.minX, velocity: dragVelocity.x)
                 frame.origin.y = OPDKeyboardGeometry.projected(frame.minY, velocity: dragVelocity.y)
             }
-            floatingOrigin = OPDKeyboardGeometry.floatingFrame(frame, in: bounds, snap: true).origin
+            floatingOrigin = OPDKeyboardGeometry.floatingFrame(frame, in: dragBounds, snap: true).origin
             relayoutPanel(animated: true)
             return
         }
-        // Track against the physical bottom edge even when the macOS Dock reserves space.
-        let dragBounds = CGRect(x: bounds.minX, y: screen.frame.minY, width: bounds.width,
-                                height: bounds.maxY - screen.frame.minY)
         frame = OPDKeyboardGeometry.floatingFrame(frame, in: dragBounds, snap: false)
         floatingOrigin = frame.origin
         panel.setFrameOrigin(CGPoint(x: frame.minX.rounded(), y: frame.minY.rounded()))
@@ -5219,12 +5318,30 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 }
             }
         }
+        popoverLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] ev in
+            guard let self, let pop = self.popoverPanel else { return ev }
+            if ev.type == .keyDown {
+                if ev.keyCode == 53 {
+                    self.dismissPopover()
+                    return nil
+                }
+                return ev
+            }
+            if !pop.frame.contains(NSEvent.mouseLocation) {
+                self.dismissPopover()
+            }
+            return ev
+        }
     }
 
     func dismissPopover() {
         if let m = popoverGlobalMonitor {
             NSEvent.removeMonitor(m)
             popoverGlobalMonitor = nil
+        }
+        if let m = popoverLocalMonitor {
+            NSEvent.removeMonitor(m)
+            popoverLocalMonitor = nil
         }
         if let p = popoverPanel {
             let wasLockAttached = popoverLockAttached

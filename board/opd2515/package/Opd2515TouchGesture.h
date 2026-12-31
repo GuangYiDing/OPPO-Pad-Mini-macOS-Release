@@ -1406,7 +1406,8 @@ inline GestureOutput processGestureFrame(
     const int32_t *ys,
     const int32_t *ids,
     uint32_t nowMs,
-    uint32_t cancelMask = 0u
+    uint32_t cancelMask = 0u,
+    uint32_t edgeExemptMask = 0u
 ) {
     GestureOutput out = {};
     g.stats.frames++;
@@ -1468,7 +1469,7 @@ inline GestureOutput processGestureFrame(
             const int32_t lx = rawLxs[i];
             const int32_t ly = rawLys[i];
             if (isNew) {
-                const bool inCornerUi = (ly < 140) || (ly > (logMaxY - 170));
+                const bool inCornerUi = (ly < 140) || (ly > (logMaxY - 170)) || ((edgeExemptMask & bit) != 0u);
                 if (!inCornerUi && (lx < g.cfg.edgeMarginPx || lx > (logMaxX - g.cfg.edgeMarginPx))) {
                     g.edgeRejectedMask |= bit;
                     g.edgeStartLx[slot] = lx;
