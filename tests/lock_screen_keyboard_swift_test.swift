@@ -82,6 +82,8 @@ struct LockScreenKeyboardSwiftTest {
             testUserLockKeyboardStyleAndPinOptOut,
             testVerifyOutcomeAndUnlockStatePolicies,
             testPasswordInjectionGuardAndHidQueue,
+            testNativeLockFaceStatusAndGeometry,
+            testNativeLockFaceCoordinatorLifecycle,
         ]
         suites.forEach { $0() }
 
@@ -89,7 +91,7 @@ struct LockScreenKeyboardSwiftTest {
             fputs("FAILED: lock_screen_keyboard_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        let names = "mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility + loginwindow-auto-popup + lock-entry-policy + lock-routing + loginwindow-authdb-state + wake-lock-policy + popover-merge + pin-entry-buffer + pin-length-normalization + unlock-status-parse + unlock-mode-fallback + verify-error-routing + surface-state + floating-surface-geometry + field-gesture + ascii-hid-map + lock-desktop-grid-suppression + native-lock-popover-prefs + root-loginwindow-qwerty-only + lock-style-and-pin-opt-out + verify-outcome-and-unlock-state + injection-guard-and-hid-queue"
+        let names = "mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility + loginwindow-auto-popup + lock-entry-policy + lock-routing + loginwindow-authdb-state + wake-lock-policy + popover-merge + pin-entry-buffer + pin-length-normalization + unlock-status-parse + unlock-mode-fallback + verify-error-routing + surface-state + floating-surface-geometry + field-gesture + ascii-hid-map + lock-desktop-grid-suppression + native-lock-popover-prefs + root-loginwindow-qwerty-only + lock-style-and-pin-opt-out + verify-outcome-and-unlock-state + injection-guard-and-hid-queue + native-lock-face-status-geometry + native-lock-face-coordinator"
         print("PASS: lock_screen_keyboard_swift_test (\(suites.count)/\(suites.count) suites: \(names))")
     }
 
@@ -1151,5 +1153,672 @@ struct LockScreenKeyboardSwiftTest {
             failCount: 0, triesUntilNextLock: 0)
         check(pendingSwitchSt.bannerMessage == "已切换至系统密码",
               "active 420ms delayed switch beat keeps its error banner intact")
+    }
+
+    private static func testNativeLockFaceStatusAndGeometry() {
+        // 1) Status parsing: Face-only user (no PIN, no pattern) MUST still be faceReady
+        //    even though `forceNativePassword` flips true for popover QWERTY fallback.
+        let faceOnly = OPDLockUnlockStatus.parse([
+            "username": "macos",
+            "pinEnabled": false,
+            "patternEnabled": false,
+            "forceNativePassword": false,
+            "cooldownRemaining": 0,
+            "vaultCorrupt": false,
+            "faceEnrolled": true,
+            "faceEnabled": true,
+            "faceRamArmed": true,
+            "faceAssetsReady": true,
+            "faceRequireLiveness": true,
+        ])
+        check(faceOnly.forceNativePassword, "no PIN/pattern still routes popover to QWERTY")
+        check(!faceOnly.daemonForceNativePassword, "raw daemon lockout forceNativePassword stays false")
+        check(faceOnly.faceReady, "face-only user (without PIN/pattern) MUST have faceReady == true")
+
+        // Daemon lockout tier-3 or active cooldown or disarmed RAM or nil reply blocks faceReady
+        let lockedOut = OPDLockUnlockStatus.parse([
+            "pinEnabled": true, "forceNativePassword": true,
+            "faceEnrolled": true, "faceEnabled": true, "faceRamArmed": true, "faceAssetsReady": true,
+        ])
+        check(!lockedOut.faceReady && lockedOut.daemonForceNativePassword,
+              "daemon lockout forceNativePassword disables faceReady")
+
+        let coolingDown = OPDLockUnlockStatus.parse([
+            "pinEnabled": true, "cooldownRemaining": 15,
+            "faceEnrolled": true, "faceEnabled": true, "faceRamArmed": true, "faceAssetsReady": true,
+        ])
+        check(!coolingDown.faceReady, "active lockout cooldown disables faceReady")
+
+        let disarmed = OPDLockUnlockStatus.parse([
+            "pinEnabled": true,
+            "faceEnrolled": true, "faceEnabled": true, "faceRamArmed": false, "faceAssetsReady": true,
+        ])
+        check(!disarmed.faceReady, "unarmed RAM session (cold boot) disables faceReady")
+
+        let nilStatus = OPDLockUnlockStatus.parse(nil)
+        check(!nilStatus.faceReady && nilStatus.vaultCorrupt &&
+              nilStatus.forceNativePassword && !nilStatus.daemonForceNativePassword,
+              "unreachable daemon reply marks vaultCorrupt without poisoning daemonForceNativePassword")
+
+        // Negative malformed cooldownRemaining clamps to 0 so faceReady & onStatusLoaded agree
+        let negCd = OPDLockUnlockStatus.parse([
+            "pinEnabled": true, "cooldownRemaining": -5, "failCount": -2,
+            "faceEnrolled": true, "faceEnabled": true, "faceRamArmed": true, "faceAssetsReady": true,
+        ])
+        check(negCd.cooldownRemaining == 0 && negCd.failCount == 0 && negCd.faceReady,
+              "negative cooldownRemaining/failCount clamp to 0 consistently")
+
+        // Hardware screenOff MUST block HID password injection even when CGSession stays locked ([OPEN-2])
+        check(!OPDLockPasswordInjectionPolicy.shouldContinueInjection(
+            nativeLockSpaceActive: true,
+            isLoginWindowSession: false,
+            sessionSnapshot: .valid(onConsole: true, screenIsLocked: true),
+            secureInputEnabled: true,
+            hardwareScreenOff: true),
+              "hardware screenOff MUST block HID password injection")
+
+        // 2) Geometry: Top-center dynamic face micro-badge sits cleanly above native
+        //    clock, stays strictly inside screen (even with 10pt glass margin), and
+        //    never overlaps PIN popover, password field, or left toggle across 2.5x,
+        //    2.625x, 3.0x landscape and portrait.
+        for screen in [CGRect(x: 0, y: 0, width: 1008, height: 672),
+                       CGRect(x: 0, y: 0, width: 960, height: 640),
+                       CGRect(x: 0, y: 0, width: 840, height: 560),
+                       CGRect(x: 0, y: 0, width: 672, height: 1008)] {
+            let pill = OPDLockUnlockSurfaceGeometry.facePillFrame(in: screen)
+            let pin = OPDLockUnlockSurfaceGeometry.pinPadFrame(in: screen, padSize: CGSize(width: 264, height: 344))
+            let field = OPDLockUnlockSurfaceGeometry.nativePasswordFieldHitRect(in: screen)
+            let toggle = OPDLockScreenKeyboardGeometry.toggleRect(in: screen)
+            let clockBot = OPDLockUnlockSurfaceGeometry.clockBottom(in: screen)
+
+            check(screen.contains(pill), "face badge must stay inside screen \(screen)")
+            check(pill.maxY + 8 <= screen.maxY, "face badge + 8pt glass outer margin must stay inside top edge")
+            check(pill.minY >= clockBot, "top-center face badge must sit above clockBottom on \(screen)")
+            check(pill.minY >= pin.maxY, "face badge must not overlap floating PIN popover on \(screen)")
+            check(!pill.intersects(field), "face badge must never overlap native password field")
+            check(!pill.intersects(toggle), "face badge must never overlap left toggle button")
+            check(OPDLockUnlockSurfaceGeometry.shouldMountFacePill(
+                visualStateVisible: true, isPopoverVisible: true, showingClassicKeyboard: false,
+                pillFrame: pill, activeCardFrame: pin),
+                  "face badge stays mounted above PIN popover when non-overlapping on \(screen)")
+            check(!OPDLockUnlockSurfaceGeometry.shouldMountFacePill(
+                visualStateVisible: true, isPopoverVisible: true, showingClassicKeyboard: true,
+                pillFrame: pill, activeCardFrame: nil),
+                  "face badge hides cleanly when classic split/floating keyboard occupies kernel touch rects")
+
+            // Direct-touch rects while collapsed: toggle + face badge as two separate rects
+            let hiddenBoth = OPDLockScreenKeyboardGeometry.hiddenDirectTouchRects(
+                toggleFrame: toggle, facePillFrame: pill)
+            checkRect(hiddenBoth.primary, toggle, "collapsed primary rect stays left toggle")
+            checkRect(hiddenBoth.secondary, pill, "collapsed secondary rect publishes face badge")
+            check(!hiddenBoth.primary.intersects(field) && !hiddenBoth.secondary.intersects(field),
+                  "collapsed direct-touch rects keep native password field uncovered")
+
+            // Collapsed with toggle disabled: face badge still tappable as primary
+            let hiddenPillOnly = OPDLockScreenKeyboardGeometry.hiddenDirectTouchRects(
+                toggleFrame: nil, facePillFrame: pill)
+            checkRect(hiddenPillOnly.primary, pill, "face badge becomes primary when toggle is hidden")
+            check(hiddenPillOnly.secondary.isEmpty, "secondary rect stays empty when only badge is visible")
+
+            // Floating popover visible: vertical union stays above password field
+            let floatingRects = OPDLockUnlockSurfaceGeometry.floatingDirectTouchRects(
+                surfaceFrame: pin, toggleFrame: toggle, facePillFrame: pill)
+            check(floatingRects.primary.contains(pin) && floatingRects.primary.contains(pill),
+                  "floating primary rect covers both PIN card and face badge above it")
+            check(!floatingRects.primary.intersects(field),
+                  "floating primary union must never cover native password field")
+            checkRect(floatingRects.secondary, toggle, "floating secondary rect stays left toggle")
+        }
+
+        // Overlap guard still hides badge if any future custom card intersects it
+        let sampleScreen = CGRect(x: 0, y: 0, width: 840, height: 560)
+        let samplePill = OPDLockUnlockSurfaceGeometry.facePillFrame(in: sampleScreen)
+        let overlappingCard = samplePill.insetBy(dx: -10, dy: -10)
+        check(!OPDLockUnlockSurfaceGeometry.shouldMountFacePill(
+            visualStateVisible: true, isPopoverVisible: true, showingClassicKeyboard: false,
+            pillFrame: samplePill, activeCardFrame: overlappingCard),
+              "face badge auto-hides whenever an active card overlaps its frame")
+        check(OPDLockUnlockSurfaceGeometry.shouldMountFacePill(
+            visualStateVisible: true, isPopoverVisible: false, showingClassicKeyboard: false,
+            pillFrame: samplePill, activeCardFrame: nil),
+              "face badge reappears once overlapping popover collapses")
+    }
+
+    private static func testNativeLockFaceCoordinatorLifecycle() {
+        let defaults = UserDefaults.standard
+        let oldLanguage = defaults.string(forKey: OPDL10n.defaultsKey)
+        defer {
+            defaults.set(oldLanguage, forKey: OPDL10n.defaultsKey)
+            OPDL10n.resetCacheForTesting()
+        }
+        defaults.set("zh-Hans", forKey: OPDL10n.defaultsKey)
+        OPDL10n.resetCacheForTesting()
+
+        let readyStatus = OPDLockUnlockStatus.parse([
+            "username": "macos",
+            "pinEnabled": true,
+            "pinLength": 4,
+            "faceEnrolled": true,
+            "faceEnabled": true,
+            "faceRamArmed": true,
+            "faceAssetsReady": true,
+        ])
+        let disarmedStatus = OPDLockUnlockStatus.parse([
+            "username": "macos",
+            "pinEnabled": true,
+            "faceEnrolled": true,
+            "faceEnabled": true,
+            "faceRamArmed": false,
+            "faceAssetsReady": true,
+        ])
+        let disabledStatus = OPDLockUnlockStatus.parse([
+            "username": "macos",
+            "pinEnabled": true,
+            "faceEnrolled": true,
+            "faceEnabled": false,
+            "faceRamArmed": true,
+            "faceAssetsReady": true,
+        ])
+
+        // 1) Root LoginWindow session MUST stay completely inactive & hidden
+        var rootCoord = OPDNativeLockFaceCoordinator()
+        _ = rootCoord.onEnterNativeLock(isLoginWindowSession: true, screenOff: false, hwEpoch: 1)
+        let rootAct = rootCoord.onStatusLoaded(readyStatus)
+        check(!rootCoord.isActive && rootCoord.visualState == .hidden && rootAct == .none,
+              "root LoginWindow session MUST keep face unlock inactive and hidden")
+
+        // 2) Face disabled -> hidden (zero visual clutter)
+        var disabledCoord = OPDNativeLockFaceCoordinator()
+        _ = disabledCoord.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 1)
+        _ = disabledCoord.onStatusLoaded(disabledStatus)
+        check(disabledCoord.visualState == .hidden, "disabled face unlock renders nothing")
+
+        // 3) Power-key lock-to-sleep: screen ON at lock -> 380ms grace scheduled -> screenOff arrives
+        //    before grace -> 0 camera wakeups!
+        var coord = OPDNativeLockFaceCoordinator()
+        _ = coord.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 10)
+        let stAct = coord.onStatusLoaded(readyStatus)
+        check(stAct.scheduleGraceScan && stAct.startScan == nil && coord.visualState == .idle,
+              "interactive lock schedules grace delay instead of immediate scan")
+
+        let offAct = coord.onHardwareScreenOff(hwEpoch: 10)
+        check(offAct.cancelGraceScan && !offAct.cancelInFlightScan && coord.screenOff,
+              "screenOff before grace cancels grace timer with 0 camera scans")
+        check(coord.onGraceElapsed() == .none, "late grace callback while screenOff is a no-op")
+
+        // 4) Iron Rule #1: Hardware wake (screenOff 1->0, epoch 11) starts exactly ONE auto-scan
+        let wakeAct = coord.onHardwareWake(hwEpoch: 11)
+        check(wakeAct.startScan != nil && coord.visualState == .scanning && coord.isInFlight,
+              "hardware wake edge starts face scan")
+        let dupWake = coord.onHardwareWake(hwEpoch: 11)
+        check(dupWake.startScan == nil, "duplicate wake in same epoch MUST NOT start second scan")
+
+        // 5) Iron Rule #2: screenOff mid-scan cancels scan WITHOUT wedging activeScanId;
+        //    then rapid wake (epoch 12) queues pendingWakeRetry which fires when old RPC finishes!
+        guard let scan1 = wakeAct.startScan else { return }
+        let midOff = coord.onHardwareScreenOff(hwEpoch: 11)
+        check(midOff.cancelInFlightScan && coord.isInFlight && coord.visualState == .idle,
+              "screenOff cancels active scan while keeping slot tracked until RPC returns")
+
+        let rapidWake = coord.onHardwareWake(hwEpoch: 12)
+        check(rapidWake.startScan == nil && coord.isInFlight,
+              "wake while previous cancelled scan is winding down queues wake retry")
+
+        let lateReplyAct = coord.onScanReply(ticket: scan1, reply: ["ok": true, "password": "secret"])
+        guard case .startWakeRetry(let scan2) = lateReplyAct else {
+            check(false, "completion of cancelled scan MUST release slot and fire queued wake retry")
+            return
+        }
+        check(coord.visualState == .scanning && coord.isInFlight,
+              "queued wake retry enters scanning state with fresh ticket")
+
+        // 6) Face failure (mismatch/timeout) shows retryable state; manual pill tap retries
+        let failAct = coord.onScanReply(ticket: scan2, reply: ["ok": false, "error": "mismatch", "faceRamArmed": true])
+        check(failAct == .none && !coord.isInFlight, "mismatch clears in-flight slot")
+        if case .failed(_, let canRetry) = coord.visualState {
+            check(canRetry, "mismatch allows manual tap retry")
+        } else {
+            check(false, "mismatch should enter .failed visual state")
+        }
+
+        let retryAct = coord.onPillTap()
+        guard let scan3 = retryAct.startScan else {
+            check(false, "manual pill tap must start fresh face scan")
+            return
+        }
+
+        // 7) Successful verify_face returns password to inject and enters .unlocking pulse
+        let okAct = coord.onScanReply(ticket: scan3, reply: ["ok": true, "username": "macos", "password": "MyPassword123!"])
+        check(okAct == .injectPassword("MyPassword123!") && coord.visualState == .unlocking && coord.unlockPulseActive,
+              "successful verify_face triggers password injection and unlocking pulse")
+
+        // 8) Unlock pulse timeout recovers cleanly so UI never wedges
+        coord.onUnlockPulseTimeout()
+        check(!coord.unlockPulseActive, "unlock pulse timeout clears pulse lock")
+        if case .failed(_, let canRetry) = coord.visualState {
+            check(canRetry, "timed-out unlock pulse allows manual retry")
+        } else {
+            check(false, "timed-out unlock pulse should show retryable failed state")
+        }
+
+        // 9) Manual PIN submit cancels in-flight face scan so PIN & face never race
+        let retryAct2 = coord.onPillTap()
+        guard let scan4 = retryAct2.startScan else {
+            check(false, "expected retry scan4")
+            return
+        }
+        let pinCancelAct = coord.onManualSecretSubmitted()
+        check(pinCancelAct.cancelInFlightScan && coord.visualState == .idle,
+              "manual PIN submit cancels in-flight face scan")
+        let staleOk = coord.onScanReply(ticket: scan4, reply: ["ok": true, "password": "late"])
+        check(staleOk == .none && !coord.isInFlight,
+              "cancelled face scan reply arriving after PIN submit is strictly discarded")
+
+        // 10) system_password_changed disarms face and escalates forceNative
+        let retryAct3 = coord.onPillTap()
+        guard let scan5 = retryAct3.startScan else {
+            check(false, "expected retry scan5")
+            return
+        }
+        let pwChangedAct = coord.onScanReply(ticket: scan5, reply: ["ok": false, "error": "system_password_changed", "faceRamArmed": false])
+        check(pwChangedAct == .escalateForceNative(systemPasswordChanged: true) && !coord.faceReady,
+              "system_password_changed escalates forceNative(systemPasswordChanged: true) and disarms face")
+        // [R3-OPEN-2] Simulate controller calling escalateLockForceNativePassword(systemPasswordChanged: true)
+        // immediately after .escalateForceNative: MUST preserve password-changed message & faceRamArmed==false!
+        let escalatedPwStatus = readyStatus.forcingNativePassword(vaultCorrupt: false, systemPasswordChanged: true)
+        _ = coord.onStatusLoaded(escalatedPwStatus, now: 100.0)
+        check(!coord.faceRamArmed && !coord.faceReady &&
+              coord.visualState == .needPin(message: "密码已变 · 输密码"),
+              "R3-OPEN-2: escalateLockForceNativePassword after system_password_changed MUST NOT overwrite message or re-arm faceRamArmed")
+        let needPinTap = coord.onPillTap(now: 100.0)
+        check(needPinTap.summonUnlockSurface && needPinTap.startScan == nil,
+              "tapping pill in .needPin summons unlock popover instead of scanning")
+
+        // 11) Unarmed RAM session on lock -> .needPin, tapping summons PIN popover
+        var unarmedCoord = OPDNativeLockFaceCoordinator()
+        _ = unarmedCoord.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 1)
+        _ = unarmedCoord.onStatusLoaded(disarmedStatus)
+        if case .needPin = unarmedCoord.visualState {
+            check(unarmedCoord.onPillTap().summonUnlockSurface, "unarmed face pill tap summons PIN popover")
+        } else {
+            check(false, "unarmed RAM session should show .needPin state")
+        }
+
+        // 12) [OPEN-1] Regression: manual PIN submit during active .unlocking pulse MUST clear
+        //     unlockPulseActive, return cancelUnlockPulse=true, and recover to .idle so a failed
+        //     PIN attempt never wedges the pill permanently in .unlocking!
+        var open1 = OPDNativeLockFaceCoordinator()
+        _ = open1.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 20)
+        _ = open1.onStatusLoaded(readyStatus)
+        guard let o1Scan = open1.onGraceElapsed().startScan else {
+            check(false, "expected grace scan for OPEN-1")
+            return
+        }
+        let o1Ok = open1.onScanReply(ticket: o1Scan, reply: ["ok": true, "password": "pw"])
+        check(o1Ok == .injectPassword("pw") && open1.unlockPulseActive && open1.visualState == .unlocking,
+              "OPEN-1 setup: entered unlocking pulse")
+        let o1PinAct = open1.onManualSecretSubmitted()
+        check(o1PinAct.cancelUnlockPulse && !open1.unlockPulseActive && open1.visualState == .idle,
+              "OPEN-1: manual PIN submit during unlocking pulse MUST clear pulse and restore .idle")
+        check(open1.onPillTap().startScan != nil,
+              "OPEN-1: pill remains tappable after manual PIN interrupted face unlocking pulse")
+
+        // 13) [OPEN-2] Regression: fast relock while prior cancelled scan is still winding down
+        //     (activeScanId != nil, activeScanCancelGen != cancelGen) MUST NOT wedge in .scanning!
+        var open2 = OPDNativeLockFaceCoordinator()
+        _ = open2.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 30)
+        _ = open2.onStatusLoaded(readyStatus)
+        guard let staleScan = open2.onGraceElapsed().startScan else {
+            check(false, "expected grace scan for OPEN-2")
+            return
+        }
+        // User unlocks then immediately relocks while staleScan RPC is still reaping
+        _ = open2.onLeaveNativeLock()
+        _ = open2.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 31)
+        let relockStAct = open2.onStatusLoaded(readyStatus)
+        check(open2.visualState == .idle && relockStAct.scheduleGraceScan,
+              "OPEN-2: stale cancelled activeScanId from prior lock MUST NOT force .scanning on relock")
+        // Grace fires before staleScan finishes -> queues retry; staleScan finishes -> starts fresh scan!
+        _ = open2.onGraceElapsed()
+        let relockReply = open2.onScanReply(ticket: staleScan, reply: ["ok": false, "error": "cancelled"])
+        guard case .startWakeRetry(let freshScan) = relockReply else {
+            check(false, "OPEN-2: completing stale cancelled scan MUST launch queued relock scan")
+            return
+        }
+        check(open2.visualState == .scanning && open2.isInFlight,
+              "OPEN-2: fresh relock scan is active")
+        _ = open2.onScanReply(ticket: freshScan, reply: ["ok": false, "error": "timeout"])
+        if case .failed(_, let canRetry) = open2.visualState {
+            check(canRetry, "OPEN-2: relock scan completes cleanly instead of wedging")
+        } else {
+            check(false, "OPEN-2: expected retryable .failed state")
+        }
+
+        // 14) [OPEN-2b] screenOff + onStatusLoaded while cancelled scan winds down stays .idle
+        var open2b = OPDNativeLockFaceCoordinator()
+        _ = open2b.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 40)
+        _ = open2b.onStatusLoaded(readyStatus)
+        guard let s40 = open2b.onGraceElapsed().startScan else { return }
+        _ = open2b.onHardwareScreenOff(hwEpoch: 40)
+        let stOffAct = open2b.onStatusLoaded(readyStatus)
+        check(open2b.visualState == .idle && stOffAct.cancelGraceScan && stOffAct.startScan == nil,
+              "OPEN-2b: onStatusLoaded while screenOff MUST stay .idle even if old scan is reaping")
+        check(open2b.onScanReply(ticket: s40, reply: ["ok": false, "error": "cancelled"]) == .none &&
+              open2b.visualState == .idle,
+              "OPEN-2b: cancelled reply leaves pill cleanly in .idle")
+
+        // 15) [R7-OPEN-1] Hardware wake arriving BEFORE onStatusLoaded triggers immediate scan
+        //     (sawRealWakeEdge), and non-ASCII injection failure:
+        //     (a) explicitly summons `.qwerty` (NOT `.preferred`/PIN),
+        //     (b) disarms Face for the rest of the lock cycle so screenOff -> screenWake
+        //         triggers 0 repeat camera wakeups,
+        //     (c) stays disarmed across repeat status snapshots, and resets on re-enter.
+        var earlyWake = OPDNativeLockFaceCoordinator()
+        _ = earlyWake.onEnterNativeLock(isLoginWindowSession: false, screenOff: true, hwEpoch: 50)
+        _ = earlyWake.onHardwareWake(hwEpoch: 51)
+        let ewAct = earlyWake.onStatusLoaded(readyStatus)
+        guard let ewScan = ewAct.startScan else {
+            check(false, "hardware wake before onStatusLoaded MUST start scan immediately once status loads")
+            return
+        }
+        check(earlyWake.onScanReply(ticket: ewScan, reply: ["ok": true, "password": "密码"]) == .injectPassword("密码"),
+              "early-wake scan delivers verified password")
+        earlyWake.onInjectFailed(nonAscii: true)
+        check(!earlyWake.faceReady && earlyWake.nonAsciiPassword,
+              "R7-OPEN-1: non-ASCII injection failure disarms faceReady for current lock cycle")
+        if case .failed(_, let canRetry) = earlyWake.visualState {
+            check(!canRetry, "non-ASCII failure marks pill non-retryable")
+            let nonAsciiTap = earlyWake.onPillTap()
+            check(nonAsciiTap.summonSurface == .qwerty && nonAsciiTap.summonUnlockSurface,
+                  "R7-OPEN-1: tapping non-ASCII failed pill MUST explicitly summon .qwerty (not .preferred/PIN)")
+        } else {
+            check(false, "non-ASCII failure should set .failed state")
+        }
+        // Sleep -> wake within same lock cycle MUST NOT re-wake camera or clobber "请用全键盘"
+        _ = earlyWake.onHardwareScreenOff(hwEpoch: 51)
+        let wakeAfterNonAscii = earlyWake.onHardwareWake(hwEpoch: 52, now: 100.0)
+        check(wakeAfterNonAscii.startScan == nil && !earlyWake.faceReady,
+              "R7-OPEN-1: screenOff -> screenWake after non-ASCII MUST trigger 0 camera wakeups")
+        if case .failed(_, let canRetry) = earlyWake.visualState {
+            check(!canRetry && earlyWake.onPillTap().summonSurface == .qwerty,
+                  "R7-OPEN-1: pill retains non-retryable QWERTY prompt after screenOff -> screenWake")
+        } else {
+            check(false, "R7-OPEN-1: screenOff -> screenWake MUST NOT reset non-ASCII .failed state to .idle")
+        }
+        let repeatAfterNonAscii = earlyWake.onStatusLoaded(readyStatus, now: 105.0)
+        check(repeatAfterNonAscii.startScan == nil && !repeatAfterNonAscii.scheduleGraceScan && !earlyWake.faceReady,
+              "R7-OPEN-1: repeat onStatusLoaded in same lock cycle MUST NOT resurrect faceReady after non-ASCII")
+        // Non-ASCII when Face is NOT configured MUST leave pill hidden
+        var hiddenNonAscii = OPDNativeLockFaceCoordinator()
+        _ = hiddenNonAscii.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 53)
+        _ = hiddenNonAscii.onStatusLoaded(OPDLockUnlockStatus())
+        hiddenNonAscii.onInjectFailed(nonAscii: true)
+        check(hiddenNonAscii.visualState == .hidden,
+              "R7-OPEN-1: non-ASCII injection failure with Face unconfigured keeps pill .hidden")
+        // Re-entering a fresh lock cycle resets nonAsciiPassword cleanly
+        _ = earlyWake.onLeaveNativeLock()
+        _ = earlyWake.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 54)
+        check(!earlyWake.nonAsciiPassword, "R7-OPEN-1: fresh lock cycle clears nonAsciiPassword")
+
+        // 16) [R2-OPEN-1] Cancel actions carry exact scanId so late cancel_face never kills newer scan;
+        //     manual pill tap during grace marks scannedEpoch so repeat status doesn't clobber .failed
+        var scanIdCoord = OPDNativeLockFaceCoordinator()
+        _ = scanIdCoord.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 60)
+        _ = scanIdCoord.onStatusLoaded(readyStatus)
+        guard let manualTapScan = scanIdCoord.onPillTap().startScan else {
+            check(false, "manual pill tap during grace must start scan")
+            return
+        }
+        let offWithId = scanIdCoord.onHardwareScreenOff(hwEpoch: 60)
+        check(offWithId.cancelInFlightScan && offWithId.cancelScanId == manualTapScan.scanId,
+              "screenOff cancel MUST propagate exact scanId of the cancelled in-flight scan")
+        _ = scanIdCoord.onScanReply(ticket: manualTapScan, reply: ["ok": false, "error": "cancelled"])
+        guard let wakeScan = scanIdCoord.onHardwareWake(hwEpoch: 61).startScan else {
+            check(false, "wake after screenOff must start fresh scan")
+            return
+        }
+        check(wakeScan.scanId > manualTapScan.scanId, "monotonic scanId increases across scans")
+        _ = scanIdCoord.onScanReply(ticket: wakeScan, reply: ["ok": false, "error": "mismatch"])
+        let repeatSt = scanIdCoord.onStatusLoaded(readyStatus)
+        if case .failed = scanIdCoord.visualState {
+            check(!repeatSt.scheduleGraceScan, "repeat status in already-scanned epoch must not clobber .failed")
+        } else {
+            check(false, "expected .failed state preserved on repeat status in same epoch")
+        }
+
+        // 17) [R2-OPEN-3 + R3-OPEN-3] Downgrading status mid-unlock-pulse (e.g. PIN lockout cooldown)
+        //     clears unlockPulseActive and enters .needPin; once monotonic time advances past the
+        //     cooldown deadline, both hardware wake and manual pill tap recover faceReady cleanly!
+        var downCoord = OPDNativeLockFaceCoordinator()
+        _ = downCoord.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 70)
+        _ = downCoord.onStatusLoaded(readyStatus, now: 1000.0)
+        guard let downScan = downCoord.onGraceElapsed().startScan else { return }
+        _ = downCoord.onScanReply(ticket: downScan, reply: ["ok": true, "password": "pw"])
+        check(downCoord.unlockPulseActive && downCoord.visualState == .unlocking,
+              "setup: active unlocking pulse before lockout downgrade")
+        var cooldownStatus = readyStatus
+        cooldownStatus.cooldownRemaining = 30
+        let downAct = downCoord.onStatusLoaded(cooldownStatus, now: 1000.0)
+        check(!downCoord.unlockPulseActive && downAct.cancelUnlockPulse && !downCoord.faceReady,
+              "cooldown downgrade MUST clear unlockPulseActive and disarm faceReady")
+        if case .needPin = downCoord.visualState {
+            check(downCoord.onPillTap(now: 1015.0).summonUnlockSurface,
+                  "during active cooldown (15s < 30s), tapping pill summons PIN/QWERTY")
+        } else {
+            check(false, "cooldown downgrade should display .needPin state")
+        }
+        // Sleep & wake BEFORE cooldown expires (t=1025 < 1030): MUST stay locked out
+        _ = downCoord.onHardwareScreenOff(hwEpoch: 70)
+        let earlyWakeAct = downCoord.onHardwareWake(hwEpoch: 71, now: 1025.0)
+        check(earlyWakeAct.startScan == nil && !downCoord.faceReady,
+              "R3-OPEN-3: wake before cooldown expires MUST NOT scan")
+        // Sleep & wake AFTER cooldown expires (t=1031 >= 1030): MUST recover and auto-scan!
+        _ = downCoord.onHardwareScreenOff(hwEpoch: 71)
+        let postCdWakeAct = downCoord.onHardwareWake(hwEpoch: 72, now: 1031.0)
+        check(postCdWakeAct.startScan != nil && downCoord.faceReady && downCoord.visualState == .scanning,
+              "R3-OPEN-3: wake after monotonic cooldown expiry MUST restore faceReady and auto-scan")
+        if let recoveredScan = postCdWakeAct.startScan {
+            _ = downCoord.onScanReply(ticket: recoveredScan, reply: ["ok": false, "error": "timeout"])
+        }
+        // Also verify manual pill tap after cooldown expiry (without sleep/wake) recovers directly
+        _ = downCoord.onStatusLoaded(cooldownStatus, now: 2000.0)
+        check(!downCoord.faceReady && downCoord.onPillTap(now: 2029.0).summonUnlockSurface,
+              "R3-OPEN-3: 1s before expiry pill tap still summons PIN")
+        let tapAfterExpiry = downCoord.onPillTap(now: 2030.0)
+        check(tapAfterExpiry.startScan != nil && downCoord.faceReady && downCoord.visualState == .scanning,
+              "R3-OPEN-3: pill tap at/after cooldown expiry recovers faceReady and starts scan")
+
+        // 18) [R4-OPEN-1] verify_face returning locked_out (e.g. wall-clock skew) with cooldownRemaining
+        //     re-arms monotonic cooldownDeadline so Face Unlock self-recovers after cooldown; tier-3
+        //     forceNativePassword escalates cleanly and never self-recovers on time advance.
+        if let skewScan = tapAfterExpiry.startScan {
+            let skewReply = downCoord.onScanReply(
+                ticket: skewScan,
+                reply: ["ok": false, "error": "locked_out", "cooldownRemaining": 5, "forceNativePassword": false],
+                now: 2030.0
+            )
+            check(skewReply == .none && !downCoord.faceReady && downCoord.cooldownDeadline == 2035.0,
+                  "R4-OPEN-1: locked_out with cooldownRemaining re-arms monotonic cooldownDeadline")
+            check(downCoord.onPillTap(now: 2034.0).summonUnlockSurface,
+                  "R4-OPEN-1: before re-armed deadline pill still summons PIN")
+            let skewRecovered = downCoord.onPillTap(now: 2035.0)
+            check(skewRecovered.startScan != nil && downCoord.faceReady,
+                  "R4-OPEN-1: after re-armed deadline pill recovers and starts scan")
+            if let tier3Scan = skewRecovered.startScan {
+                let tier3Reply = downCoord.onScanReply(
+                    ticket: tier3Scan,
+                    reply: ["ok": false, "error": "locked_out", "cooldownRemaining": 0, "forceNativePassword": true],
+                    now: 2036.0
+                )
+                check(tier3Reply == .escalateForceNative(systemPasswordChanged: false) &&
+                      !downCoord.faceReady && downCoord.cooldownDeadline == nil &&
+                      downCoord.visualState == .needPin(message: "错误过多 · 输密码"),
+                      "R4-OPEN-1: tier-3 locked_out escalates forceNative and stays locked permanently")
+                check(downCoord.onPillTap(now: 9999.0).summonUnlockSurface,
+                      "R4-OPEN-1: tier-3 lockout never self-recovers on time advance")
+            }
+        }
+
+        // 19) [R4-OPEN-2 + R7-OPEN-2] Disarming faceRamArmed on consecutive failures synced back
+        //     to cached status: a subsequent PIN cooldown + expiry MUST NOT resurrect faceReady,
+        //     AND MUST clear the stale "已锁定 · 请稍后" caption back to the unarmed prompt!
+        var disarmCoord = OPDNativeLockFaceCoordinator()
+        var cachedStatus = readyStatus
+        _ = disarmCoord.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 80)
+        _ = disarmCoord.onStatusLoaded(cachedStatus, now: 3000.0)
+        guard let dScan = disarmCoord.onGraceElapsed().startScan else { return }
+        _ = disarmCoord.onScanReply(
+            ticket: dScan,
+            reply: ["ok": false, "error": "mismatch", "faceRamArmed": false],
+            now: 3001.0
+        )
+        check(!disarmCoord.faceRamArmed && !disarmCoord.faceReady,
+              "R4-OPEN-2 setup: consecutive face failures disarmed faceRamArmed")
+        if !disarmCoord.faceRamArmed { cachedStatus.faceRamArmed = false }
+        cachedStatus.cooldownRemaining = 30
+        _ = disarmCoord.onStatusLoaded(cachedStatus, now: 3005.0)
+        check(disarmCoord.visualState == .needPin(message: "已锁定 · 请稍后"),
+              "R7-OPEN-2 setup: cooldown overrides unarmed pill to lockout message")
+        _ = disarmCoord.onHardwareScreenOff(hwEpoch: 80)
+        let postDisarmWake = disarmCoord.onHardwareWake(hwEpoch: 81, now: 3100.0)
+        check(postDisarmWake.startScan == nil && !disarmCoord.faceReady && !disarmCoord.faceRamArmed,
+              "R4-OPEN-2: cooldown expiry after face disarm MUST NOT resurrect faceReady")
+        check(disarmCoord.visualState == .needPin(message: "需输密码解锁") &&
+              disarmCoord.onPillTap(now: 3101.0).summonSurface == .preferred,
+              "R7-OPEN-2: cooldown expiry after face disarm restores unarmed prompt instead of sticking on lockout")
+
+        // 19b) [R7-OPEN-2] Cross-path PIN cooldown expiry sync via onManualSecretSubmitted(now:)
+        //      and authoritative daemon onLockoutUpdate(cooldownRemaining: 0) without unsolicited auto-scan.
+        var pinSyncCoord = OPDNativeLockFaceCoordinator()
+        _ = pinSyncCoord.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 85)
+        _ = pinSyncCoord.onStatusLoaded(readyStatus, now: 4000.0)
+        _ = pinSyncCoord.onLockoutUpdate(cooldownRemaining: 30, daemonForceNativePassword: false, now: 4000.0)
+        check(!pinSyncCoord.faceReady && pinSyncCoord.visualState == .needPin(message: "已锁定 · 请稍后"),
+              "R7-OPEN-2: PIN lockout update disarms face and shows lockout badge")
+        // Case A: User submits 6th PIN after cooldown expired (t=4035 >= 4030)
+        _ = pinSyncCoord.onManualSecretSubmitted(now: 4035.0)
+        check(pinSyncCoord.faceReady && pinSyncCoord.cooldownDeadline == nil && pinSyncCoord.visualState == .idle,
+              "R7-OPEN-2: manual PIN submit after cooldown expiry immediately clears stale lockout badge")
+        // Case B: Slight clock skew — submit at t=4129.8 before local deadline 4130.0, daemon replies cdRem=0
+        _ = pinSyncCoord.onLockoutUpdate(cooldownRemaining: 30, daemonForceNativePassword: false, now: 4100.0)
+        _ = pinSyncCoord.onManualSecretSubmitted(now: 4129.8)
+        check(!pinSyncCoord.faceReady && pinSyncCoord.cooldownDeadline == 4130.0,
+              "R7-OPEN-2: submit before local deadline keeps cooldown until daemon reply")
+        let clearAct = pinSyncCoord.onLockoutUpdate(
+            cooldownRemaining: 0,
+            daemonForceNativePassword: false,
+            now: 4129.9
+        )
+        check(pinSyncCoord.faceReady && pinSyncCoord.cooldownDeadline == nil &&
+              pinSyncCoord.visualState == .idle &&
+              clearAct.startScan == nil && !clearAct.scheduleGraceScan,
+              "R7-OPEN-2: authoritative cdRem==0 reply clears stale lockout badge without unsolicited auto-scan")
+        let postClearTap = pinSyncCoord.onPillTap(now: 4130.0)
+        check(postClearTap.startScan != nil && pinSyncCoord.visualState == .scanning,
+              "R7-OPEN-2: pill is immediately tappable to scan after authoritative cooldown clear")
+        if let pcScan = postClearTap.startScan {
+            _ = pinSyncCoord.onScanReply(ticket: pcScan, reply: ["ok": false, "error": "timeout"], now: 4131.0)
+        }
+        // Case C: Tier-3 escalation via onLockoutUpdate is terminal and cannot be undone by cdRem=0
+        _ = pinSyncCoord.onLockoutUpdate(cooldownRemaining: 0, daemonForceNativePassword: true, now: 4132.0)
+        check(!pinSyncCoord.faceReady && pinSyncCoord.visualState == .needPin(message: "错误过多 · 输密码"),
+              "R7-OPEN-2: forceNative lockout escalation locks pill terminally")
+        _ = pinSyncCoord.onLockoutUpdate(cooldownRemaining: 0, daemonForceNativePassword: false, now: 9000.0)
+        check(!pinSyncCoord.faceReady && pinSyncCoord.visualState == .needPin(message: "错误过多 · 输密码"),
+              "R7-OPEN-2: later non-force lockout update never downgrades terminal forceNative state")
+        // Case D: Cold unarmed (pinEnabled, !faceRamArmed) + cooldown + authoritative cdRem=0 -> "需先输 PIN"
+        var coldCdCoord = OPDNativeLockFaceCoordinator()
+        _ = coldCdCoord.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 86)
+        _ = coldCdCoord.onStatusLoaded(disarmedStatus, now: 5000.0)
+        _ = coldCdCoord.onLockoutUpdate(cooldownRemaining: 30, daemonForceNativePassword: false, now: 5001.0)
+        check(coldCdCoord.visualState == .needPin(message: "已锁定 · 请稍后"),
+              "R7-OPEN-2: cold unarmed + PIN cooldown shows lockout badge")
+        _ = coldCdCoord.onLockoutUpdate(cooldownRemaining: 0, daemonForceNativePassword: false, now: 5040.0)
+        check(!coldCdCoord.faceReady && coldCdCoord.visualState == .needPin(message: "需先输 PIN"),
+              "R7-OPEN-2: cold unarmed cooldown expiry restores Enter PIN prompt without arming face")
+
+        // 19c) [R8-OPEN-1] Transient daemon outage / vaultCorrupt MUST NOT poison daemonForceNativePassword:
+        //      once opd-unlockd recovers and sends a healthy status, Face Unlock self-heals cleanly!
+        var outageCoord = OPDNativeLockFaceCoordinator()
+        _ = outageCoord.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 87)
+        let outageAct = outageCoord.onStatusLoaded(OPDLockUnlockStatus.parse(nil), now: 6000.0)
+        check(outageCoord.visualState == .hidden && !outageCoord.faceReady && outageAct.startScan == nil,
+              "R8-OPEN-1: nil daemon status hides face badge while unreachable")
+        let recoveredAct = outageCoord.onStatusLoaded(readyStatus, now: 6003.0)
+        check(outageCoord.faceReady && outageCoord.visualState == .idle && recoveredAct.scheduleGraceScan,
+              "R8-OPEN-1: healthy status after parse(nil) MUST restore faceReady and schedule grace scan")
+        // Also verify mid-lock forcingNativePassword(vaultCorrupt: true) self-heals on daemon recovery,
+        // while real tier-3 forcingNativePassword(vaultCorrupt: false) remains terminally locked.
+        let corruptEsc = readyStatus.forcingNativePassword(vaultCorrupt: true)
+        check(corruptEsc.vaultCorrupt && corruptEsc.forceNativePassword && !corruptEsc.daemonForceNativePassword,
+              "R8-OPEN-1: forcingNativePassword(vaultCorrupt: true) does not set daemonForceNativePassword")
+        _ = outageCoord.onStatusLoaded(corruptEsc, now: 6005.0)
+        check(outageCoord.visualState == .hidden && !outageCoord.faceReady,
+              "R8-OPEN-1: mid-lock vaultCorrupt hides face pill until recovery")
+        let healedAct = outageCoord.onStatusLoaded(readyStatus, now: 6008.0)
+        check(outageCoord.faceReady && outageCoord.visualState == .idle && healedAct.scheduleGraceScan,
+              "R8-OPEN-1: healthy status after vaultCorrupt MUST self-heal faceReady")
+        let tier3Esc = readyStatus.forcingNativePassword(vaultCorrupt: false)
+        check(tier3Esc.daemonForceNativePassword && !tier3Esc.vaultCorrupt,
+              "R8-OPEN-1: real tier-3 forcingNativePassword(vaultCorrupt: false) sets daemonForceNativePassword")
+        _ = outageCoord.onStatusLoaded(tier3Esc, now: 6010.0)
+        check(!outageCoord.faceReady && outageCoord.visualState == .needPin(message: "错误过多 · 输密码"),
+              "R8-OPEN-1: real tier-3 lockout enters terminal lockout caption")
+
+        // 19d) [R8-OPEN-2] Screen-ON one-shot cooldown timer helper (0 polling, 0 screen-OFF wakeup):
+        //      returns exact remaining duration while screen ON, nil while screen OFF, and reconciles
+        //      to .idle (or unarmed prompt) once deadline elapses without auto-starting camera.
+        var timerCoord = OPDNativeLockFaceCoordinator()
+        _ = timerCoord.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 88)
+        _ = timerCoord.onStatusLoaded(readyStatus, now: 7000.0)
+        check(timerCoord.activeScreenOnCooldownRemaining(now: 7000.0) == nil,
+              "R8-OPEN-2: no cooldown timer when no cooldown is active")
+        _ = timerCoord.onLockoutUpdate(cooldownRemaining: 30, daemonForceNativePassword: false, now: 7000.0)
+        check(timerCoord.activeScreenOnCooldownRemaining(now: 7010.0) == 20.0,
+              "R8-OPEN-2: screen-ON cooldown reports exact remaining seconds for one-shot timer")
+        _ = timerCoord.onHardwareScreenOff(hwEpoch: 88)
+        check(timerCoord.activeScreenOnCooldownRemaining(now: 7015.0) == nil,
+              "R8-OPEN-2: screen-OFF returns nil so sleeping screen arms 0 cooldown timers")
+        // Wake before expiry -> still cooling down, timer re-arms for remaining 10s
+        let midWake = timerCoord.onHardwareWake(hwEpoch: 89, now: 7020.0)
+        check(midWake.startScan == nil && timerCoord.activeScreenOnCooldownRemaining(now: 7020.0) == 10.0,
+              "R8-OPEN-2: wake before expiry keeps lockout and reports remaining 10s")
+        // One-shot timer fires at deadline while screen stays ON -> reconciles to .idle with 0 camera start
+        check(timerCoord.activeScreenOnCooldownRemaining(now: 7030.0) == 0.0,
+              "R8-OPEN-2: at deadline remaining clamps to 0")
+        let restored = timerCoord.reconcileCooldownExpiry(now: 7030.0)
+        check(restored && timerCoord.faceReady && timerCoord.visualState == .idle &&
+              timerCoord.activeScreenOnCooldownRemaining(now: 7030.0) == nil,
+              "R8-OPEN-2: one-shot expiry restores .idle and clears timer without auto-starting camera")
+        // Also verify [D2] hardening: non-ASCII=false inject failure when !faceReady never wedges .unlocking
+        if let uScan = timerCoord.onPillTap(now: 7031.0).startScan {
+            _ = timerCoord.onScanReply(ticket: uScan, reply: ["ok": true, "password": "pw"], now: 7032.0)
+            _ = timerCoord.onLockoutUpdate(cooldownRemaining: 0, daemonForceNativePassword: false, now: 7032.0)
+            timerCoord.onInjectFailed(nonAscii: false)
+            check(!timerCoord.unlockPulseActive && timerCoord.visualState == .idle,
+                  "R8-D2: normal non-ASCII=false inject failure restores .idle cleanly")
+        }
+
+        // 20) Leave native lock cleans up cleanly
+        let leaveAct = coord.onLeaveNativeLock()
+        check(!coord.isActive && coord.visualState == .hidden && leaveAct.cancelGraceScan,
+              "leaving native lock resets coordinator to hidden inactive state")
+
+        // 21) Bilingual English prompts for Face Unlock coordinator
+        defaults.set("en", forKey: OPDL10n.defaultsKey)
+        OPDL10n.resetCacheForTesting()
+        var enCoord = OPDNativeLockFaceCoordinator()
+        _ = enCoord.onEnterNativeLock(isLoginWindowSession: false, screenOff: false, hwEpoch: 90)
+        _ = enCoord.onStatusLoaded(disarmedStatus)
+        check(enCoord.visualState == .needPin(message: "Enter PIN"),
+              "English unarmed face badge prompt renders via OPDL10n")
+        _ = enCoord.onStatusLoaded(readyStatus)
+        if let enScan = enCoord.onGraceElapsed().startScan {
+            _ = enCoord.onScanReply(ticket: enScan, reply: ["ok": false, "error": "spoof", "faceRamArmed": true])
+            check(enCoord.visualState == .failed(message: "Liveness failed", canRetry: true),
+                  "English liveness failure prompt renders via OPDL10n")
+        } else {
+            check(false, "expected English grace scan ticket")
+        }
     }
 }
