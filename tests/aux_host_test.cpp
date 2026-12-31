@@ -244,9 +244,119 @@ void testSmoothAutoBrightness() {
     assert(tgt >= 1600u && tgt <= 1635u);
     // Small 5% lux jitter inside hysteresis deadband -> no new target
     assert(!autoBrightnessSmoothTarget(st, 205000 + oledLeakMilliLuxDbv(1617u), 1617u, 1200u, &tgt));
-    // Large drop to dark room -> immediate new smooth DBV target
-    assert(autoBrightnessSmoothTarget(st, 5000 + oledLeakMilliLuxDbv(1617u), 1617u, 1500u, &tgt));
+    // Single drop followed by silence: commit once after the dimming dwell.
+    assert(!autoBrightnessSmoothTarget(st, 5000 + oledLeakMilliLuxDbv(1617u), 1617u, 1500u, &tgt));
+    assert(!autoBrightnessPoll(st, 3999u, &tgt));
+    assert(autoBrightnessPoll(st, 4000u, &tgt));
     assert(tgt < 500u);
+    assert(!autoBrightnessPoll(st, 90000u, &tgt));
+    assert(st.updates == 2u && st.anchorMilliLux == 5000);
+}
+
+void testAlsCoverTrace() {
+    // OPD2515 v0.5.5 wise_rgb, consecutive changes observed via sns als
+    // at ~200 ms polling. Replay recorded compensated mlux at fixed 40%
+    // DBV, so the old driver's backlight changes don't alter the input.
+    AutoBrightnessState st = {};
+    autoBrightnessInit(st, 33u);
+    st.enabled = true;
+    uint32_t tgt = 0u;
+    auto sample = [&](int32_t mlux, uint64_t ms) {
+        return autoBrightnessSmoothTarget(st, mlux + 17160, 1406u, ms, &tgt);
+    };
+    assert(sample(80552, 0u));
+    // Brief cover: v0.5.5 requested 33 -> 20 -> 33% over 2075 ms.
+    assert(!sample(17488, 1040u));
+    assert(!sample(7862, 2083u));
+    assert(!sample(81090, 3115u));
+    assert(!autoBrightnessPoll(st, 3540u, &tgt));
+    assert(st.targetPct == 33u && st.updates == 1u);
+    assert(!sample(80453, 4148u));
+    // Sustained cover (3334 ms) and release must still trigger each way.
+    assert(!sample(4655, 5173u));
+    assert(!sample(2040, 6423u));
+    assert(!sample(3325, 7466u));
+    assert(autoBrightnessPoll(st, 7673u, &tgt));
+    assert(st.anchorMilliLux == 3325 && st.targetPct < 20u);
+    assert(!sample(86868, 8507u));
+    assert(!sample(80680, 9543u));
+    assert(autoBrightnessPoll(st, 10007u, &tgt));
+    assert(st.targetPct == 33u && st.updates == 3u);
+}
+
+void testAlsDwell() {
+    // Synthetic 200 ms flashes at 40% DBV (17.160 lux OLED leakage).
+    // Without dwell each 0 -> 12 -> 0 lux pulse asks for 8% -> 19% -> 8%.
+    AutoBrightnessState st = {};
+    autoBrightnessInit(st, 40u);
+    st.enabled = true;
+    uint32_t tgt = 0u;
+    assert(autoBrightnessSmoothTarget(st, 17160, 1406u, 0u, &tgt));
+    assert(tgt == 281u);
+    for (uint64_t ms = 200u; ms <= 2200u; ms += 400u) {
+        assert(!autoBrightnessSmoothTarget(st, 29160, 1406u, ms, &tgt));
+        assert(!autoBrightnessSmoothTarget(st, 17160, 1406u, ms + 200u, &tgt));
+    }
+    assert(st.updates == 1u && st.targetPct == 8u && st.anchorMilliLux == 0);
+    assert(!autoBrightnessPoll(st, 3000u, &tgt));
+
+    // A long idle before an on-change sample does not count toward its dwell.
+    assert(!autoBrightnessSmoothTarget(st, 29160, 1406u, 60000u, &tgt));
+    assert(!autoBrightnessPoll(st, 61499u, &tgt));
+    assert(autoBrightnessPoll(st, 61500u, &tgt));
+    assert(tgt == 654u && st.targetPct == 19u && st.anchorMilliLux == 12000);
+
+    // A reversal must not inherit the original deadline. Keep the latest
+    // compensated value despite a moving panel DBV and a dense event stream.
+    assert(!autoBrightnessSmoothTarget(st, 17160, 1406u, 62000u, &tgt));
+    assert(!autoBrightnessSmoothTarget(st, 67160, 1406u, 64400u, &tgt));
+    assert(!autoBrightnessPoll(st, 64500u, &tgt));
+    assert(!autoBrightnessSmoothTarget(st, 329000, 3515u, 65899u, &tgt));
+    assert(autoBrightnessPoll(st, 65900u, &tgt));
+    assert(tgt == 1617u && st.anchorMilliLux == 200000);
+
+    // A brief shadow ending inside the 12.5% band cancels even on the
+    // deadline if the return sample is processed before the timer.
+    assert(!autoBrightnessSmoothTarget(st, 17160, 1406u, 66000u, &tgt));
+    assert(!autoBrightnessSmoothTarget(st, 197160, 1406u, 68500u, &tgt));
+    assert(!autoBrightnessPoll(st, 68500u, &tgt));
+    assert(st.updates == 3u && st.anchorMilliLux == 200000);
+
+    // Sleep and disable must both disarm old callbacks. Re-enable seeds afresh.
+    assert(!autoBrightnessSmoothTarget(st, 17160, 1406u, 69000u, &tgt));
+    autoBrightnessCancelPending(st);
+    assert(!autoBrightnessPoll(st, 71500u, &tgt));
+    assert(!autoBrightnessSmoothTarget(st, 17160, 1406u, 72000u, &tgt));
+    st.enabled = false;
+    assert(!autoBrightnessPoll(st, 74500u, &tgt));
+    assert(!st.pendingUntilMs && st.updates == 3u);
+    st.enabled = true;
+    st.anchorMilliLux = -1;
+    assert(autoBrightnessSmoothTarget(st, 67160, 1406u, 75000u, &tgt));
+    assert(tgt == 1055u && !st.pendingUntilMs);
+
+    // Repeated reversals that skip over the deadband never accumulate time.
+    for (uint64_t ms = 76000u; ms < 78000u; ms += 400u) {
+        assert(!autoBrightnessSmoothTarget(st, 17160, 1406u, ms, &tgt));
+        assert(!autoBrightnessSmoothTarget(st, 217160, 1406u, ms + 200u, &tgt));
+    }
+    assert(st.updates == 4u && st.anchorMilliLux == 50000);
+    assert(autoBrightnessSmoothTarget(st, 217160, 1406u, 79300u, &tgt));
+    assert(tgt == 1617u && !autoBrightnessPoll(st, 79300u, &tgt));
+
+    // The screen sleeps mid-ramp. Ignore stale deadlines and do not
+    // suppress the first awake reading just because the lux is unchanged.
+    assert(st.hasReading);
+    assert(!autoBrightnessSmoothTarget(st, 17160, 1406u, 80000u, &tgt));
+    autoBrightnessPause(st);
+    assert(!st.hasReading && !autoBrightnessPoll(st, 83000u, &tgt));
+    assert(autoBrightnessSmoothTarget(st, 200000 + oledLeakMilliLuxDbv(1000u), 1000u, 84000u, &tgt));
+    assert(tgt == 1617u && st.hasReading);
+    const uint64_t beforeOff = alsRampRequest(42u, tgt);
+    assert(alsRampTarget(beforeOff, 43u) == 0u); // queued before off
+    const uint64_t afterOn = alsRampRequest(43u, 281u);
+    assert(alsRampTarget(afterOn, 42u) == 0u); // old worker must drop it
+    assert(alsRampTarget(afterOn, 43u) == 281u); // reclaim after releasing busy
 }
 
 void testHallCover() {
@@ -276,8 +386,10 @@ int main() {
     testChargeLimit();
     testChargeLimitWishes();
     testAutoBrightness();
+    testAlsCoverTrace();
+    testAlsDwell();
     testSmoothAutoBrightness();
     testHallCover();
-    std::printf("PASS: aux_host_test (7/7 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, macOS charge limit, A2.3 auto-brightness + smooth DBV ramp, A2.4 hall cover + ASan/UBSan)\n");
+    std::printf("PASS: aux_host_test (9/9 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, macOS charge limit, A2.3 auto-brightness + cover trace + ALS dwell + smooth DBV ramp, A2.4 hall cover + ASan/UBSan)\n");
     return 0;
 }

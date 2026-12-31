@@ -211,9 +211,15 @@ static inline bool chargeLimitHolds(const ChargeLimitState &st, bool usbOnline) 
 // ---- A2.3: Under-OLED tcs3720 Auto-Brightness Curve & Smoothing ----
 constexpr uint32_t kAlsMinDbv = 175u;  // 5% of 3515
 constexpr uint32_t kAlsMaxDbv = 3515u; // BOE XN254 normal SDR max DBV
+// OPD2515 wise_rgb reports roughly every 1.0-1.25 s when changing.
+// Allow another reading before brightening. A brief cover produced
+// two low readings spanning ~2.1 s before recovery, so dim more slowly.
+constexpr uint32_t kAlsBrightenDwellMs = 1500u;
+constexpr uint32_t kAlsDimDwellMs = 2500u;
 
 struct AutoBrightnessState {
     bool     enabled;
+    bool     hasReading; // a valid reading in this stream, including true zero lux
     int32_t  lastRawMilliLux;
     int32_t  compMilliLux;
     int32_t  anchorMilliLux; // hysteresis anchor
@@ -222,10 +228,12 @@ struct AutoBrightnessState {
     uint64_t lastStepMs;
     uint32_t updates;
     uint32_t targetDbv;      // continuous 12-bit target DBV [175..3515]
+    uint64_t pendingUntilMs; // absolute deadline for compMilliLux, zero when idle
 };
 
 static inline void autoBrightnessInit(AutoBrightnessState &st, uint32_t initialPct = 55u) {
     st.enabled = false;
+    st.hasReading = false;
     st.lastRawMilliLux = 0;
     st.compMilliLux = 0;
     st.anchorMilliLux = -1;
@@ -234,6 +242,7 @@ static inline void autoBrightnessInit(AutoBrightnessState &st, uint32_t initialP
     st.lastStepMs = 0u;
     st.updates = 0u;
     st.targetDbv = (st.currentPct * kAlsMaxDbv) / 100u;
+    st.pendingUntilMs = 0u;
 }
 
 // Under-OLED emission leakage compensation. The brightness percentage is linear in
@@ -333,11 +342,58 @@ static inline uint32_t smoothBacklightStep(uint32_t curDbv, uint32_t targetDbv) 
     return up ? (curDbv + step) : (curDbv - step);
 }
 
-// Continuous-target ALS controller for 60 Hz hardware DBV ramping.
-// Works cleanly with on-change `wise_rgb` sensors: updates targetDbv whenever compensated lux
-// exits the hysteresis deadband and lets the 60 Hz perceptual ramp perform silky transitions.
+// Cancel pending work on disable, display sleep or an explicit anchor reset.
+static inline void autoBrightnessCancelPending(AutoBrightnessState &st) {
+    st.pendingUntilMs = 0u;
+}
+
+// A stopped ramp can leave the panel between two DBVs. The next valid
+// reading must set a fresh target even if ambient light hasn't changed.
+static inline void autoBrightnessPause(AutoBrightnessState &st) {
+    autoBrightnessCancelPending(st);
+    st.hasReading = false;
+    st.anchorMilliLux = -1;
+}
+
+// Bind the target to the generation at submission, not worker startup.
+// Zero is outside the panel range and means there is no live request.
+static inline uint64_t alsRampRequest(uint32_t generation, uint32_t targetDbv) {
+    return (static_cast<uint64_t>(generation) << 32) | targetDbv;
+}
+
+static inline uint32_t alsRampTarget(uint64_t request, uint32_t generation) {
+    return (request >> 32) == generation ? static_cast<uint32_t>(request) : 0u;
+}
+
+static inline bool autoBrightnessCommit(AutoBrightnessState &st, uint64_t nowMs, uint32_t *outTargetDbv) {
+    autoBrightnessCancelPending(st);
+    st.anchorMilliLux = st.compMilliLux;
+    st.targetDbv = luxToBrightnessDbv(st.compMilliLux);
+    st.targetPct = (st.targetDbv * 100u + kAlsMaxDbv / 2u) / kAlsMaxDbv;
+    if (st.targetPct < 5u) st.targetPct = 5u;
+    if (st.targetPct > 100u) st.targetPct = 100u;
+    st.lastStepMs = nowMs;
+    st.updates++;
+    if (outTargetDbv) *outTargetDbv = st.targetDbv;
+    return true;
+}
+
+// On-change wise_rgb may go quiet after one step. Poll at pendingUntilMs even
+// without a new event, keeping the compensation from the actual sample time.
+static inline bool autoBrightnessPoll(AutoBrightnessState &st, uint64_t nowMs, uint32_t *outTargetDbv) {
+    if (!st.enabled || st.anchorMilliLux < 0) {
+        autoBrightnessCancelPending(st);
+        return false;
+    }
+    if (!st.pendingUntilMs || nowMs < st.pendingUntilMs) return false;
+    return autoBrightnessCommit(st, nowMs, outTargetDbv);
+}
+
+// Only retarget the 60 Hz DBV ramp after a sustained excursion. The first
+// reading on enable is immediate. A reversal starts a fresh dwell window.
 static inline bool autoBrightnessSmoothTarget(AutoBrightnessState &st, int32_t rawMilliLux,
                                               uint32_t liveDbv, uint64_t nowMs, uint32_t *outTargetDbv) {
+    st.hasReading = true;
     st.lastRawMilliLux = rawMilliLux;
     if (liveDbv < kAlsMinDbv) liveDbv = kAlsMinDbv;
     if (liveDbv > kAlsMaxDbv) liveDbv = kAlsMaxDbv;
@@ -347,32 +403,29 @@ static inline bool autoBrightnessSmoothTarget(AutoBrightnessState &st, int32_t r
     st.currentPct = livePct;
 
     const int32_t comp = compensateUnderOledLuxDbv(rawMilliLux, liveDbv);
+    const bool wasBrighter = st.compMilliLux > st.anchorMilliLux;
     st.compMilliLux = comp;
-    if (!st.enabled) return false;
-
-    const bool first = (st.anchorMilliLux < 0);
-    if (!first) {
-        const int32_t diff = (comp >= st.anchorMilliLux) ? (comp - st.anchorMilliLux) : (st.anchorMilliLux - comp);
-        const int32_t relThresh = st.anchorMilliLux / 8; // 12.5% relative deadband
-        const int32_t thresh = (relThresh > 12000) ? relThresh : 12000;
-        if (diff < thresh) return false;
+    if (!st.enabled) {
+        autoBrightnessCancelPending(st);
+        return false;
     }
+    if (st.anchorMilliLux < 0) return autoBrightnessCommit(st, nowMs, outTargetDbv);
 
+    const bool brighter = comp > st.anchorMilliLux;
+    const int32_t diff = brighter ? comp - st.anchorMilliLux : st.anchorMilliLux - comp;
+    const int32_t relThresh = st.anchorMilliLux / 8; // 12.5% relative deadband
+    const int32_t thresh = (relThresh > 12000) ? relThresh : 12000;
     const uint32_t desiredDbv = luxToBrightnessDbv(comp);
-    if (!first) {
-        const uint32_t dbvDiff = (desiredDbv >= st.targetDbv) ? (desiredDbv - st.targetDbv) : (st.targetDbv - desiredDbv);
-        if (dbvDiff < 12u) return false; // ignore sub-0.35% target micro-chatter
+    const uint32_t dbvDiff = (desiredDbv >= st.targetDbv) ? (desiredDbv - st.targetDbv) : (st.targetDbv - desiredDbv);
+    if (diff < thresh || dbvDiff < 12u) {
+        autoBrightnessCancelPending(st);
+        return false;
     }
 
-    st.anchorMilliLux = comp;
-    st.targetDbv = desiredDbv;
-    st.targetPct = (desiredDbv * 100u + kAlsMaxDbv / 2u) / kAlsMaxDbv;
-    if (st.targetPct < 5u) st.targetPct = 5u;
-    if (st.targetPct > 100u) st.targetPct = 100u;
-    st.lastStepMs = nowMs;
-    st.updates++;
-    if (outTargetDbv) *outTargetDbv = desiredDbv;
-    return true;
+    // Same-side samples refine the target without postponing its deadline.
+    if (!st.pendingUntilMs || brighter != wasBrighter)
+        st.pendingUntilMs = nowMs + (brighter ? kAlsBrightenDwellMs : kAlsDimDwellMs);
+    return autoBrightnessPoll(st, nowMs, outTargetDbv);
 }
 
 // Feed a new raw under-OLED lux reading. Returns true if brightness should step to *outPct.

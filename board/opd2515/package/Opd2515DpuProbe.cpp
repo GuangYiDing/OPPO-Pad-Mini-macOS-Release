@@ -437,7 +437,7 @@ static volatile uint32_t gProbeBusy = 0;
 static volatile uint32_t gProbeMask = 0;
 static volatile uint32_t gBlTarget  = opd2515_bl::dbv(55);
 static volatile uint32_t gBlAppliedDbv = opd2515_bl::dbv(55);
-static volatile uint32_t gBlAlsTargetDbv = opd2515_bl::dbv(55);
+static volatile uint64_t gBlAlsRequest = 0u;
 static volatile uint32_t gAlsRampGen = 0u;
 static volatile uint32_t gAlsRampBusy = 0u;
 static volatile uint64_t gManualUntil = 0;
@@ -1182,6 +1182,8 @@ static void alsBlRampWorker(void *, wait_result_t) {
         const uint32_t myGen = __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE);
         int32_t lastPubPct = __atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE);
         uint32_t stepCount = 0u;
+        uint64_t failedRequest = 0u;
+        unsigned retries = 0u;
 
         for (;;) {
             if (opd2515_buttons_is_screen_off() ||
@@ -1190,8 +1192,9 @@ static void alsBlRampWorker(void *, wait_result_t) {
                 break;
             }
             const uint32_t cur = __atomic_load_n(&gBlAppliedDbv, __ATOMIC_ACQUIRE);
-            const uint32_t tgt = __atomic_load_n(&gBlAlsTargetDbv, __ATOMIC_ACQUIRE);
-            if (cur == tgt) break;
+            const uint32_t tgt = opd2515_aux::alsRampTarget(
+                __atomic_load_n(&gBlAlsRequest, __ATOMIC_ACQUIRE), myGen);
+            if (!tgt || cur == tgt) break;
 
             const uint32_t next = opd2515_aux::smoothBacklightStep(cur, tgt);
             const uint32_t hi = (next >> 8) & 0xffu;
@@ -1201,6 +1204,7 @@ static void alsBlRampWorker(void *, wait_result_t) {
                 0x51u | (hi << 8) | (lo << 16),
             };
 
+            bool attempted = false;
             bool sent = false;
             int32_t nextPct = lastPubPct;
             // Strict lock order: gDsiLock -> MdssUse (matches opd2515_dpu_power_save).
@@ -1210,6 +1214,7 @@ static void alsBlRampWorker(void *, wait_result_t) {
                 if (use.ok && !gPanelAsleep &&
                     !opd2515_buttons_is_screen_off() &&
                     myGen == __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE)) {
+                    attempted = true;
                     sent = dsi0SendDma(dsi, pkt, pktWords, 2u, 8u, "DCS_BL(0x51)", true);
                     if (sent && myGen == __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE)) {
                         __atomic_store_n(&gBlAppliedDbv, next, __ATOMIC_RELEASE);
@@ -1222,7 +1227,20 @@ static void alsBlRampWorker(void *, wait_result_t) {
                 }
             }
             if (gDsiLock) IOLockUnlock(gDsiLock);
-            if (!sent) break;
+            if (!sent) {
+                // An on-change sensor may never reissue this target. Retry a
+                // transient DMA failure at most twice, outside the DSI lock.
+                // Each pass rechecks ownership, screen state and power.
+                if (attempted && retries < 2u) {
+                    IOSleep(16u << retries);
+                    ++retries;
+                    continue;
+                }
+                failedRequest = opd2515_aux::alsRampRequest(myGen, tgt);
+                break;
+            }
+
+            retries = 0u;
 
             // Throttle IORegistry publishes during ramp (~6 Hz max) and always publish final value.
             ++stepCount;
@@ -1236,13 +1254,16 @@ static void alsBlRampWorker(void *, wait_result_t) {
         }
 
         __atomic_store_n(&gAlsRampBusy, 0u, __ATOMIC_SEQ_CST);
-        if (opd2515_buttons_is_screen_off() ||
-            myGen != __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE) ||
+        // A rapid off/on may have published a new generation while we
+        // were busy. After dropping busy, reclaim only a still-live request.
+        const uint64_t request = __atomic_load_n(&gBlAlsRequest, __ATOMIC_SEQ_CST);
+        const uint32_t target = opd2515_aux::alsRampTarget(
+            request, __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE));
+        // Do not spin on a failed transfer to a sleeping/unpowered panel.
+        if (request == failedRequest || !target ||
+            target == __atomic_load_n(&gBlAppliedDbv, __ATOMIC_ACQUIRE) ||
+            opd2515_buttons_is_screen_off() ||
             mach_absolute_time() < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE)) {
-            break;
-        }
-        if (__atomic_load_n(&gBlAppliedDbv, __ATOMIC_ACQUIRE) ==
-            __atomic_load_n(&gBlAlsTargetDbv, __ATOMIC_SEQ_CST)) {
             break;
         }
         if (__atomic_exchange_n(&gAlsRampBusy, 1u, __ATOMIC_SEQ_CST) != 0u) break;
@@ -2115,13 +2136,18 @@ void opd2515_dpu_step_backlight(int deltaPct) {
 }
 void opd2515_dpu_set_backlight_pct(int pct) { requestBacklight(pct, true); }
 
-void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv) {
+uint32_t opd2515_dpu_als_generation(void) {
+    return __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE);
+}
+
+void opd2515_dpu_als_submit(uint32_t targetDbv, uint32_t gen) {
+    if (gen != opd2515_dpu_als_generation()) return;
     if (opd2515_buttons_is_screen_off()) return;
     if (mach_absolute_time() < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE)) return;
     const uint32_t minDbv = opd2515_bl::dbv(opd2515_bl::kMinPct);
     if (targetDbv < minDbv) targetDbv = minDbv;
     if (targetDbv > opd2515_bl::kMaxDbv) targetDbv = opd2515_bl::kMaxDbv;
-    __atomic_store_n(&gBlAlsTargetDbv, targetDbv, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gBlAlsRequest, opd2515_aux::alsRampRequest(gen, targetDbv), __ATOMIC_SEQ_CST);
     if (targetDbv == __atomic_load_n(&gBlAppliedDbv, __ATOMIC_ACQUIRE)) return;
     if (__atomic_exchange_n(&gAlsRampBusy, 1u, __ATOMIC_SEQ_CST) == 0u) {
         thread_t th = nullptr;
@@ -2131,6 +2157,10 @@ void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv) {
             __atomic_store_n(&gAlsRampBusy, 0u, __ATOMIC_RELEASE);
         }
     }
+}
+
+void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv) {
+    opd2515_dpu_als_submit(targetDbv, opd2515_dpu_als_generation());
 }
 
 void opd2515_dpu_als_backlight_pct(int pct) {
