@@ -384,17 +384,19 @@ static void testP02_Pre23MtlbNoExtHeader(id<MTLDevice> dev, id<MTLCommandQueue> 
     if (pso) {
         const uint32_t initVals[4] = {10u, 20u, 30u, 40u};
         id<MTLBuffer> buf = [dev newBufferWithBytes:initVals length:sizeof(initVals) options:MTLResourceStorageModeShared];
-        id<MTLCommandBuffer> cb = [q commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:buf offset:0 atIndex:0];
-        [enc dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status == MTLCommandBufferStatusCompleted) {
-            memcpy(outVals, buf.contents, sizeof(outVals));
-            execOk = (outVals[0] == 11u && outVals[1] == 21u && outVals[2] == 31u && outVals[3] == 41u);
+        if (buf && buf.contents) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:buf offset:0 atIndex:0];
+            [enc dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusCompleted) {
+                memcpy(outVals, buf.contents, sizeof(outVals));
+                execOk = (outVals[0] == 11u && outVals[1] == 21u && outVals[2] == 31u && outVals[3] == 41u);
+            }
         }
     }
 
@@ -644,6 +646,10 @@ static void testP05_ArgumentEncoderAndImageIO(id<MTLDevice> dev, id<MTLCommandQu
     const float mul[4] = {2.0f, 1.0f, 0.5f, 1.0f};
     id<MTLBuffer> mulBuf = [dev newBufferWithBytes:mul length:sizeof(mul) options:MTLResourceStorageModeShared];
     id<MTLBuffer> outBuf = [dev newBufferWithLength:sizeof(float) * 4 options:MTLResourceStorageModeShared];
+    if (!tex || !smp || !mulBuf || !outBuf || !outBuf.contents) {
+        recordCase(kId, "FAIL", msSince(t0), "resource setup failed");
+        return;
+    }
 
     id<MTLArgumentEncoder> argEnc = [fn newArgumentEncoderWithBufferIndex:0];
     id<MTLBuffer> argBuf = argEnc ? [dev newBufferWithLength:argEnc.encodedLength options:MTLResourceStorageModeShared] : nil;
@@ -682,7 +688,7 @@ static void testP05_ArgumentEncoderAndImageIO(id<MTLDevice> dev, id<MTLCommandQu
             const float exp[4] = {(64.0f / 255.0f) * 2.0f, 128.0f / 255.0f, (192.0f / 255.0f) * 0.5f, 1.0f};
             argExecOk = true;
             for (int c = 0; c < 4; ++c) {
-                if (std::fabs(got[c] - exp[c]) > 0.015f) argExecOk = false;
+                if (!std::isfinite(got[c]) || std::fabs(got[c] - exp[c]) > 0.015f) argExecOk = false;
             }
         }
     }
@@ -1524,6 +1530,7 @@ static void testP13_ConcurrentShaderCompileAndCache(id<MTLDevice> dev, id<MTLCom
                         id<MTLComputePipelineState> pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
                         if (!pso) { fails.fetch_add(1); continue; }
                         id<MTLBuffer> buf = [dev newBufferWithLength:sizeof(uint32_t) * 4 options:MTLResourceStorageModeShared];
+                        if (!buf || !buf.contents) { fails.fetch_add(1); continue; }
                         id<MTLCommandBuffer> cb = [q commandBuffer];
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                         [enc setComputePipelineState:pso];
@@ -1770,6 +1777,10 @@ static void testP15_MpsMatrixAccuracy(id<MTLDevice> dev, id<MTLCommandQueue> q) 
         const float *got = static_cast<const float *>(bufC.contents);
         for (NSUInteger idx = 0; idx < N * N; ++idx) {
             double d = std::fabs(double(got[idx]) - ref[idx]);
+            if (!std::isfinite(d)) {
+                maxErr32 = 999.0;
+                break;
+            }
             if (d > maxErr32) maxErr32 = d;
         }
     }
@@ -1806,6 +1817,10 @@ static void testP15_MpsMatrixAccuracy(id<MTLDevice> dev, id<MTLCommandQueue> q) 
         const _Float16 *got16 = static_cast<const _Float16 *>(bufC16.contents);
         for (NSUInteger idx = 0; idx < N * N; ++idx) {
             double d = std::fabs(double(got16[idx]) - ref[idx]);
+            if (!std::isfinite(d)) {
+                maxErr16 = 999.0;
+                break;
+            }
             if (d > maxErr16) maxErr16 = d;
         }
     }
@@ -2046,7 +2061,7 @@ int main(int argc, char **argv) {
         NSDictionary *devMeta = queryDeviceMetadata(dev);
         printf("=== OPD2515 Metal Backend Parity Suite ===\n");
         printf("Device: %s | Plugin: %s (%s) | Cores: %s\n",
-               dev.name.UTF8String,
+               dev.name ? dev.name.UTF8String : "(unnamed)",
                devMeta[@"metal_plugin_name"] ? [devMeta[@"metal_plugin_name"] UTF8String] : "(apple/none)",
                devMeta[@"metal_plugin_class_name"] ? [devMeta[@"metal_plugin_class_name"] UTF8String] : "-",
                devMeta[@"gpu_core_count"] ? [[devMeta[@"gpu_core_count"] stringValue] UTF8String] : "-");

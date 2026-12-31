@@ -488,13 +488,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tag", default="latest", help="Output report tag under out/verify-macos-apis/")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for binary and JSON report")
     ap.add_argument("--build-only", action="store_true", help="Compile & sign test binary on Mac host only")
+    ap.add_argument("--skip-build", action="store_true", help="Reuse prebuilt binary under --out-dir without recompiling (for leased runs)")
     ap.add_argument("--no-serial", action="store_true", help="Skip USB-C serial counter cross-check")
     ap.add_argument("--no-lease", action="store_true", help="Skip device_lease.py acquisition (when caller holds lease)")
     ap.add_argument("--lease-wait", type=float, default=180.0, help="Seconds to wait for device_lease")
     ap.add_argument("--json", action="store_true", help="Print JSON report to stdout")
     args = ap.parse_args(argv)
 
-    bin_path = compile_suite(args.out_dir / "verify_macos_apis")
+    bin_cand = args.out_dir / "verify_macos_apis"
+    if args.skip_build:
+        if not bin_cand.is_file():
+            raise SystemExit(f"ERROR: --skip-build requires prebuilt binary at {bin_cand}")
+        bin_path = bin_cand
+    else:
+        bin_path = compile_suite(bin_cand)
     if args.build_only:
         if args.json:
             print(json.dumps({"ok": True, "binary": str(bin_path)}))
@@ -519,6 +526,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.executable,
         str(Path(__file__).resolve()),
         "--no-lease",
+        "--skip-build",
         "--tag", args.tag,
         "--out-dir", str(args.out_dir),
         "--expected-osver", args.expected_osver,

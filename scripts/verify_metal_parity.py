@@ -9,8 +9,8 @@ Provides:
                (zero extended-header gap) via `xcrun metal`/`metallib`.
   run-local    Run the parity suite on the local Apple Silicon Mac host as an independent
                Apple Metal golden baseline.
-  run          Acquire `device_lease.py`, collect pre/post kernel serial (`sys snap`,
-               `gpu agx`, `gpu status`) and macOS health (`pid_drift`, `new_ips`, active
+  run          Acquire `device_lease.py`, collect pre/post kernel serial (`gpu status`,
+               `gpu cpulock`, `sys snap`) and macOS health (`pid_drift`, `new_ips`, active
                Metal plugin), execute `verify_metal_parity` (plus optional L2/L4 companion
                suites: OPDMark, nm-gpubench, nm-glcheck, verify_macos_apis, bench_low_fps,
                daily_workload), and emit a unified JSON + Markdown report.
@@ -194,6 +194,31 @@ def find_flag_bit_collisions(
     return collisions
 
 
+def _strip_toml_comments(text: str) -> str:
+    """Strip TOML '#' comments outside double- or single-quoted strings (Python 3.9 fallback)."""
+    out_lines: list[str] = []
+    for ln in text.splitlines():
+        in_double = False
+        in_single = False
+        escaped = False
+        cut = len(ln)
+        for idx, ch in enumerate(ln):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_double:
+                escaped = True
+            elif ch == '"' and not in_single:
+                in_double = not in_double
+            elif ch == "'" and not in_double:
+                in_single = not in_single
+            elif ch == "#" and not in_double and not in_single:
+                cut = idx
+                break
+        out_lines.append(ln[:cut])
+    return "\n".join(out_lines)
+
+
 def audit_abi_contracts(
     agx_cpp: Path = AGX_CPP,
     board_toml: Path = BOARD_TOML,
@@ -266,8 +291,7 @@ def audit_abi_contracts(
         tokens = None
     if tokens is None:
         # Python 3.9 fallback: strip '#' comments outside quotes before scanning kernel_args = [...]
-        cleaned_lines = [re.sub(r'(?m)#.*$', '', ln) for ln in toml_text.splitlines()]
-        m_args = re.search(r"kernel_args\s*=\s*\[(.*?)\]", "\n".join(cleaned_lines), re.DOTALL)
+        m_args = re.search(r"kernel_args\s*=\s*\[(.*?)\]", _strip_toml_comments(toml_text), re.DOTALL)
         if m_args:
             tokens = re.findall(r'"([^"]+)"', m_args.group(1))
     if not tokens:
@@ -467,7 +491,9 @@ def evaluate_serial_invariants(
             failures.append(f"GPU hang/restart occurred (lost_delta={d_lost}, back_delta={d_back})")
 
     fsr_a = after.get("cb0_fsr")
-    if fsr_a is not None:
+    if fsr_a is None:
+        failures.append("missing post-run gpu status CB0_FSR")
+    else:
         deltas["cb0_fsr"] = fsr_a
         if fsr_a != 0:
             failures.append(f"GPU SMMU CB0_FSR non-zero: {fsr_a:#x}")
@@ -563,7 +589,8 @@ def extract_opdmark_summary(doc: dict[str, Any]) -> dict[str, Any]:
         fail_count = int(summary.get("fail_count") or 0)
         cert = summary.get("certification") if isinstance(summary.get("certification"), dict) else {}
         cert_ok = cert.get("verdict") != "FAIL" and cert.get("zero_smmu_errors") is not False
-        ok = fail_count == 0 and cert_ok and bool(modules)
+        mods_ok = all(m.get("status") != "FAIL" for m in modules.values())
+        ok = fail_count == 0 and cert_ok and mods_ok and bool(modules)
         return {
             "ok": ok,
             "overall_score": float(overall) if isinstance(overall, (int, float)) else None,
@@ -572,10 +599,12 @@ def extract_opdmark_summary(doc: dict[str, Any]) -> dict[str, Any]:
         }
     # Pre-normalized dict passthrough
     if isinstance(doc.get("modules"), dict):
+        mods = doc["modules"]
+        mods_ok = all(not (isinstance(m, dict) and m.get("status") == "FAIL") for m in mods.values())
         return {
-            "ok": bool(doc.get("ok", True)) and bool(doc["modules"]),
+            "ok": bool(doc.get("ok", True)) and mods_ok and bool(mods),
             "overall_score": doc.get("overall_score"),
-            "modules": doc["modules"],
+            "modules": mods,
         }
     return {"ok": False, "overall_score": None, "modules": {}, "error": "unrecognized OPDMark schema"}
 
@@ -658,6 +687,15 @@ def extract_daily_workload_summary(doc: dict[str, Any]) -> dict[str, Any]:
     if doc.get("ok") is False and "phases" not in doc and "steady_power_w" not in doc:
         return {"ok": False, "steady_power_w": None, "tsens_max_c": None, "smmu_err_max": None}
     if isinstance(doc.get("phases"), list):
+        if not doc["phases"]:
+            return {
+                "ok": False,
+                "steady_power_w": None,
+                "tsens_max_c": None,
+                "smmu_err_max": None,
+                "slo_passed": False,
+                "error": "daily_workload report has empty phases",
+            }
         max_power_w: float | None = None
         max_temp_c: float | None = None
         smmu_max = 0
@@ -678,21 +716,82 @@ def extract_daily_workload_summary(doc: dict[str, Any]) -> dict[str, Any]:
                 smmu_max = max(smmu_max, sm)
         slo = doc.get("slo_result") if isinstance(doc.get("slo_result"), dict) else {}
         slo_ok = slo.get("passed", True) is not False
+        has_metrics = max_power_w is not None or max_temp_c is not None
         return {
-            "ok": slo_ok and smmu_max == 0,
+            "ok": has_metrics and slo_ok and smmu_max == 0,
             "steady_power_w": round(max_power_w, 3) if max_power_w is not None else None,
             "tsens_max_c": round(max_temp_c, 2) if max_temp_c is not None else None,
             "smmu_err_max": smmu_max,
             "slo_passed": slo_ok,
         }
-    # Pre-normalized dict passthrough
+    # Pre-normalized dict passthrough (fail closed on unrecognized/empty dicts)
+    pw = doc.get("steady_power_w")
+    tc = doc.get("tsens_max_c")
+    has_metrics = isinstance(pw, (int, float)) or isinstance(tc, (int, float))
+    if not has_metrics:
+        return {
+            "ok": False,
+            "steady_power_w": None,
+            "tsens_max_c": None,
+            "smmu_err_max": doc.get("smmu_err_max"),
+            "slo_passed": False,
+            "error": "unrecognized daily_workload schema (missing phases and metrics)",
+        }
     return {
         "ok": bool(doc.get("ok", True)) and doc.get("smmu_err_max", 0) == 0,
-        "steady_power_w": doc.get("steady_power_w"),
-        "tsens_max_c": doc.get("tsens_max_c"),
+        "steady_power_w": pw,
+        "tsens_max_c": tc,
         "smmu_err_max": doc.get("smmu_err_max", 0),
         "slo_passed": doc.get("slo_passed", True),
     }
+
+
+def daily_workload_report_path(dw_base_dir: Path, dw_tag: str) -> Path:
+    """Return the exact report.json path written by `scripts/daily_workload.py` (`<out-dir>/<tag>/report.json`)."""
+    return dw_base_dir / dw_tag / "report.json"
+
+
+def build_daily_workload_cmd(
+    scenario: str,
+    *,
+    dw_tag: str,
+    dw_base_dir: Path,
+    host: str | None = None,
+    no_serial: bool = False,
+) -> list[str]:
+    """Build the `scripts/daily_workload.py run` subprocess command."""
+    cmd = [
+        sys.executable,
+        str(ROOT / "scripts" / "daily_workload.py"),
+        "run",
+        scenario,
+        "--tag",
+        dw_tag,
+        "--out-dir",
+        str(dw_base_dir.resolve()),
+        "--no-lease",
+    ]
+    if host:
+        cmd.extend(["--host", host])
+    if no_serial:
+        cmd.append("--no-serial")
+    return cmd
+
+
+def companions_all_ok(companions: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Return (ok, failed_names) across all recorded companion suite summaries."""
+    failed: list[str] = []
+    for name, payload in companions.items():
+        if not isinstance(payload, dict):
+            failed.append(name)
+            continue
+        if name == "gpubench":
+            if not bool(payload.get("all_pass")):
+                failed.append(name)
+        else:
+            if not bool(payload.get("ok")):
+                failed.append(name)
+    return (len(failed) == 0, failed)
 
 
 def need_exclusive_lease(args: argparse.Namespace) -> bool:
@@ -800,6 +899,7 @@ def compare_reports(
         })
 
     # Candidate B hard stability gates (fail-closed on tablet runs unless --allow-no-serial)
+    is_tablet_b = candidate_b.get("mode") == "tablet"
     serial_b = candidate_b.get("serial_check")
     serial_after_b = candidate_b.get("serial_after")
     if isinstance(serial_b, dict) and not serial_b.get("ok", False):
@@ -808,17 +908,24 @@ def compare_reports(
     if isinstance(serial_after_b, dict):
         if serial_after_b.get("smmu_err") not in (None, 0):
             blockers.append(f"candidate B smmu_err={serial_after_b.get('smmu_err')} != 0")
-        if (
-            candidate_b.get("mode") == "tablet"
-            and not allow_no_serial
-            and serial_after_b.get("smmu_err") is None
-        ):
+        if is_tablet_b and not allow_no_serial and serial_after_b.get("smmu_err") is None:
             blockers.append("candidate B tablet run missing serial smmu_err verification (ran with --no-serial?)")
+    elif is_tablet_b and not allow_no_serial:
+        blockers.append("candidate B tablet run missing serial_after snapshot (ran with --no-serial?)")
 
     health_b = candidate_b.get("health_check")
-    if isinstance(health_b, dict) and not health_b.get("ok", False):
-        for f in health_b.get("failures") or ["health_check failed"]:
-            blockers.append(f"candidate B health invariant: {f}")
+    if isinstance(health_b, dict):
+        if not health_b.get("ok", False):
+            for f in health_b.get("failures") or ["health_check failed"]:
+                blockers.append(f"candidate B health invariant: {f}")
+    elif is_tablet_b:
+        blockers.append("candidate B tablet run missing health_check snapshot")
+
+    # Optional verify_macos_apis companion gate
+    vma_b = (candidate_b.get("companions") or {}).get("verify_macos_apis")
+    if vma_b is not None:
+        if not (isinstance(vma_b, dict) and bool(vma_b.get("ok"))):
+            blockers.append("verify_macos_apis companion failed on candidate B")
 
     # Optional L2 OPDMark comparison
     opdmark_diff: dict[str, Any] | None = None
@@ -906,7 +1013,9 @@ def compare_reports(
         for sname in sorted(set(la_sc) | set(lb_sc)):
             fa, fb = la_sc.get(sname), lb_sc.get(sname)
             ratio = None
-            if isinstance(fa, (int, float)) and fa > 0 and isinstance(fb, (int, float)):
+            if isinstance(fa, (int, float)) and fb is None:
+                blockers.append(f"bench_low_fps scenario {sname} missing in candidate B")
+            elif isinstance(fa, (int, float)) and fa > 0 and isinstance(fb, (int, float)):
                 ratio = round(fb / fa, 4)
                 if ratio < (1.0 - max_perf_regression):
                     blockers.append(
@@ -1167,7 +1276,7 @@ def _run_local(args: argparse.Namespace) -> int:
 
 
 def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | None) -> int:
-    out_dir: Path = args.out_dir
+    out_dir: Path = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     target = _resolve_ssh_target(args.host)
     before_serial = _read_serial_snapshot() if not args.no_serial else {}
@@ -1216,15 +1325,24 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
 
     companions: dict[str, Any] = {}
     if args.with_macos_apis:
-        api_res = subprocess.run(
-            [sys.executable, str(ROOT / "scripts" / "verify_macos_apis.py"),
-             "--no-lease", "--tag", f"{args.tag}-apis", "--json"]
-            + (["--no-serial"] if args.no_serial else [])
-            + (["--host", args.host] if args.host else []),
-            capture_output=True, text=True, timeout=300,
-        )
+        vma_out_dir = out_dir / "verify-macos-apis"
+        vma_cmd = [
+            sys.executable, str(ROOT / "scripts" / "verify_macos_apis.py"),
+            "--no-lease", "--out-dir", str(vma_out_dir),
+            "--tag", f"{args.tag}-apis", "--json",
+        ]
+        if (vma_out_dir / "verify_macos_apis").is_file():
+            vma_cmd.append("--skip-build")
+        if args.no_serial:
+            vma_cmd.append("--no-serial")
+        if args.host:
+            vma_cmd.extend(["--host", args.host])
+        api_res = subprocess.run(vma_cmd, capture_output=True, text=True, timeout=300)
         try:
-            companions["verify_macos_apis"] = json.loads(api_res.stdout)
+            vma_doc = json.loads(api_res.stdout)
+            if api_res.returncode != 0:
+                vma_doc["ok"] = False
+            companions["verify_macos_apis"] = vma_doc
         except ValueError:
             companions["verify_macos_apis"] = {"ok": False, "exit_code": api_res.returncode}
 
@@ -1277,7 +1395,7 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
         lf_json.unlink(missing_ok=True)
         lf_res = subprocess.run(
             [sys.executable, str(ROOT / "scripts" / "bench_low_fps.py"),
-             "--tag", lf_tag, "--out-dir", str(out_dir)],
+             "--tag", lf_tag, "--out-dir", str(out_dir.resolve())],
             capture_output=True, text=True, timeout=300,
         )
         if lf_res.returncode == 0 and lf_json.is_file():
@@ -1291,17 +1409,20 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
         max_tc: float | None = None
         max_smmu = 0
         all_dw_ok = True
+        dw_base_dir = out_dir / "daily"
+        dw_base_dir.mkdir(parents=True, exist_ok=True)
+        run_stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
         for sc in [s.strip() for s in args.with_daily_workload.split(",") if s.strip()]:
-            dw_tag = f"{args.tag}-{sc}"
-            dw_dir = out_dir / f"daily-{dw_tag}"
-            dw_cmd = [
-                sys.executable, str(ROOT / "scripts" / "daily_workload.py"),
-                "run", sc, "--tag", dw_tag, "--out-dir", str(dw_dir), "--no-lease",
-            ]
-            if args.host:
-                dw_cmd.extend(["--host", args.host])
+            dw_tag = f"{args.tag}-{sc}-{run_stamp}"
+            dw_cmd = build_daily_workload_cmd(
+                sc,
+                dw_tag=dw_tag,
+                dw_base_dir=dw_base_dir,
+                host=args.host,
+                no_serial=args.no_serial,
+            )
             dw_res = subprocess.run(dw_cmd, capture_output=True, text=True, timeout=600)
-            rep_file = dw_dir / "report.json"
+            rep_file = daily_workload_report_path(dw_base_dir, dw_tag)
             if dw_res.returncode == 0 and rep_file.is_file():
                 s_sum = extract_daily_workload_summary(json.loads(rep_file.read_text(encoding="utf-8")))
                 dw_scenarios[sc] = s_sum
@@ -1316,7 +1437,7 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
                 all_dw_ok = False
                 dw_scenarios[sc] = {"ok": False, "exit_code": dw_res.returncode}
         companions["daily_workload"] = {
-            "ok": all_dw_ok and max_smmu == 0,
+            "ok": bool(dw_scenarios) and all_dw_ok and max_smmu == 0,
             "steady_power_w": max_pw,
             "tsens_max_c": max_tc,
             "smmu_err_max": max_smmu,
@@ -1332,8 +1453,15 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
         else {"ok": True, "failures": [], "deltas": {}}
     )
     health_check = evaluate_system_health(before_health, after_health)
+    companions_ok, failed_companions = companions_all_ok(companions)
 
-    overall_ok = (run_res.returncode == 0) and bool(parity.get("ok")) and serial_check["ok"] and health_check["ok"]
+    overall_ok = (
+        (run_res.returncode == 0)
+        and bool(parity.get("ok"))
+        and serial_check["ok"]
+        and health_check["ok"]
+        and companions_ok
+    )
     report = {
         "schema_version": "1.0",
         "mode": "tablet",
@@ -1343,6 +1471,7 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
         "elapsed_s": elapsed_s,
         "exit_code": run_res.returncode,
         "ok": overall_ok,
+        "failed_companions": failed_companions,
         "parity": parity,
         "companions": companions,
         "serial_before": before_serial,
@@ -1505,8 +1634,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if diff["verdict"] == "GO" else 1
 
     # cmd == "run": compile on host BEFORE acquiring device lease (never compile while holding lease)
-    bin_p = args.out_dir / "verify_metal_parity"
-    mtlb_p_cand = args.out_dir / "parity_v22.metallib"
+    out_dir_resolved = Path(args.out_dir).resolve()
+    args.out_dir = out_dir_resolved
+    bin_p = out_dir_resolved / "verify_metal_parity"
+    mtlb_p_cand = out_dir_resolved / "parity_v22.metallib"
     if args.skip_build:
         if not bin_p.is_file():
             raise SystemExit(f"ERROR: --skip-build requires prebuilt binary at {bin_p}")
@@ -1514,6 +1645,14 @@ def main(argv: list[str] | None = None) -> int:
     else:
         bin_p = compile_parity_suite(bin_p, arch=args.arch)
         mtlb_p = build_mtlb22_fixture(mtlb_p_cand)
+        if mtlb_p is None:
+            mtlb_p_cand.unlink(missing_ok=True)
+        if args.with_macos_apis:
+            subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "verify_macos_apis.py"),
+                 "--build-only", "--out-dir", str(out_dir_resolved / "verify-macos-apis")],
+                check=True,
+            )
     if args.no_lease:
         return _run_on_device(args, bin_p, mtlb_p)
 

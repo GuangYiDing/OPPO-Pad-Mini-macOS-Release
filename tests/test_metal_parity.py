@@ -270,11 +270,12 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertEqual(ok_s["deltas"]["cpulock_waited_delta"], 18)
         self.assertEqual(ok_s["deltas"]["gpu_lost_delta"], 0)
 
-        # Fail closed on SMMU error, GPU restart (lost/back), CB0_FSR fault, missing gpu status, thermal limit
+        # Fail closed on SMMU error, GPU restart (lost/back), CB0_FSR fault/missing, missing gpu status, thermal limit
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, smmu_err=1))["ok"])
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, gpu_lost=1))["ok"])
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, gpu_back=1))["ok"])
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, cb0_fsr=0x40000002))["ok"])
+        self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, cb0_fsr=None))["ok"])
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, gpu_lost=None))["ok"])
         self.assertFalse(vmp.evaluate_serial_invariants(before_s, dict(after_s, tsens_max_c=95.5))["ok"])
 
@@ -310,10 +311,19 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", overrides={"P04_DepthStencil_FeedbackRead": "OMIT"}))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", exit_code=139))["verdict"], "NO_GO")
 
-        # 2. Tablet run without serial verification (--no-serial) must fail closed unless allow_no_serial=True
+        # 2. Tablet run without serial verification (--no-serial) or missing serial_after / health_check must fail closed
         b_noser = _make_report("NMAdrenoMetal", smmu_err=None, companions=comp_b_ok)
         self.assertEqual(vmp.compare_reports(a, b_noser)["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, b_noser, allow_no_serial=True)["verdict"], "GO")
+
+        b_missing_ser = _make_report("NMAdrenoMetal", companions=comp_b_ok)
+        b_missing_ser.pop("serial_after")
+        self.assertEqual(vmp.compare_reports(a, b_missing_ser)["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, b_missing_ser, allow_no_serial=True)["verdict"], "GO")
+
+        b_missing_health = _make_report("NMAdrenoMetal", companions=comp_b_ok)
+        b_missing_health["health_check"] = None
+        self.assertEqual(vmp.compare_reports(a, b_missing_health)["verdict"], "NO_GO")
 
         # 3. Stability failures (SMMU / GPU hang / IPS / PID drift) -> NO_GO
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", smmu_err=1))["verdict"], "NO_GO")
@@ -321,18 +331,81 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", new_ips=1))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", pid_drift={"WindowServer": [120, 450]}))["verdict"], "NO_GO")
 
-        # 4. Real companion regressions & crashed companion (ok == False / 0 passed) -> NO_GO
+        # 4. Real companion regressions, missing scenarios, empty daily_workload & verify_macos_apis failures -> NO_GO
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, verify_macos_apis={"ok": False, "exit_code": 1})))["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, verify_macos_apis={"ok": True})))["verdict"], "GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, opdmark=_real_opdmark_report(gpu_score=920.0))))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, opdmark={"ok": False, "exit_code": 1})))["verdict"], "NO_GO")
+        bad_om_mod = _real_opdmark_report(gpu_score=1000.0)
+        bad_om_mod["results"][0]["status"] = "FAIL"  # fail_count stays 0, module status is FAIL -> must fail closed
+        self.assertFalse(vmp.extract_opdmark_summary(bad_om_mod)["ok"])
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, gpubench={"all_pass": True, "scenarios": [{"name": "blur_chain_offscreen", "pass": True, "wall_ms": {"p50": 11.0}}]})))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, glcheck="")))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, bench_low_fps=_real_bench_low_fps(glass_fps=100.0))))["verdict"], "NO_GO")
+        # Dropped bench_low_fps scenario in Candidate B must block
+        lf_drop = {"results": [_real_bench_low_fps()["results"][0]]}
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, bench_low_fps=lf_drop)))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, bench_low_fps={"ok": False, "exit_code": 2})))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, daily_workload=_real_daily_workload_report(power_mw=5100.0, temp_max_c=65.0))))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, daily_workload=_real_daily_workload_report(slo_passed=False))))["verdict"], "NO_GO")
+        # Empty/unrecognized daily_workload JSON must fail closed (never silently GO)
+        self.assertFalse(vmp.extract_daily_workload_summary({})["ok"])
+        self.assertFalse(vmp.extract_daily_workload_summary({"phases": []})["ok"])
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, daily_workload={})))["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, daily_workload={"phases": []})))["verdict"], "NO_GO")
 
         # 5. Missing parity cases -> BLOCKED
         self.assertEqual(vmp.compare_reports({"parity": {"cases": []}}, b_ok)["verdict"], "BLOCKED")
+
+    def test_companion_helpers_daily_paths_and_comment_stripping(self) -> None:
+        # companions_all_ok must catch any failing companion (including verify_macos_apis and gpubench)
+        ok_all, failed_none = vmp.companions_all_ok({
+            "verify_macos_apis": {"ok": True},
+            "opdmark": {"ok": True},
+            "gpubench": {"all_pass": True},
+            "glcheck": {"ok": True},
+            "bench_low_fps": {"ok": True},
+            "daily_workload": {"ok": True},
+        })
+        self.assertTrue(ok_all)
+        self.assertEqual(failed_none, [])
+
+        ok_bad, failed_list = vmp.companions_all_ok({
+            "verify_macos_apis": {"ok": False},
+            "gpubench": {"all_pass": False},
+            "opdmark": {"ok": True},
+        })
+        self.assertFalse(ok_bad)
+        self.assertEqual(set(failed_list), {"verify_macos_apis", "gpubench"})
+
+        # daily_workload.py writes to <out-dir>/<tag>/report.json and must forward --no-serial & absolute --out-dir
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "daily"
+            cmd = vmp.build_daily_workload_cmd(
+                "v2_s1_native_120hz",
+                dw_tag="nm-v2_s1-20260101-120000",
+                dw_base_dir=base,
+                host="macos@fe80::1%en1",
+                no_serial=True,
+            )
+            self.assertIn("--no-serial", cmd)
+            self.assertIn("--no-lease", cmd)
+            self.assertIn("--host", cmd)
+            out_dir_arg = cmd[cmd.index("--out-dir") + 1]
+            self.assertTrue(Path(out_dir_arg).is_absolute())
+            rep = vmp.daily_workload_report_path(Path(out_dir_arg), "nm-v2_s1-20260101-120000")
+            self.assertEqual(rep, base.resolve() / "nm-v2_s1-20260101-120000" / "report.json")
+
+        # Quote-aware TOML comment stripping preserves '#' inside quoted values
+        stripped = vmp._strip_toml_comments('a = "keep#hash" # drop comment\n# full comment\nb = \'also#keep\'\n')
+        self.assertIn('"keep#hash"', stripped)
+        self.assertIn("'also#keep'", stripped)
+        self.assertNotIn("drop comment", stripped)
+        self.assertNotIn("full comment", stripped)
+
+        # Verify P05 and P15 explicitly reject IEEE-754 NaN/Inf via std::isfinite
+        mm_src = (ROOT / "tools" / "tablet" / "verify_metal_parity.mm").read_text(encoding="utf-8")
+        self.assertGreaterEqual(mm_src.count("std::isfinite("), 3)
 
     def test_lease_mode_and_ttl_helpers(self) -> None:
         # Pure --no-serial without GUI/serial companions -> shared-ro
