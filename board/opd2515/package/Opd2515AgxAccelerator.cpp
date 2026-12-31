@@ -75,6 +75,7 @@
 #include <sys/signal.h>
 #include <vm/memory_types.h>
 #include "Opd2515AgxBoHold.h"
+#include "Opd2515AgxMapProto.h"
 #include "Opd2515AgxNmFallback.h"
 #include "Opd2515AgxSurface.h"
 
@@ -2553,6 +2554,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		if (gpu_ == &agx_a840 && agx_nm_epilogue()) {
 			p.flags |= kAGXParamsKernelFullEpilogue;
 		}
+		p.flags |= agx_query_import_flags(gpu_ == &agx_a840, agx_owned_coherent(), agx_cc_now());
 
 		memcpy(out, &p, sizeof(p));
 		return kIOReturnSuccess;
@@ -2935,12 +2937,16 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		bool ro;
 		uint8_t kclean = 0;     /* KFIX */
 
-		if (!(m->permissions & 1) || (m->permissions & ~3u) || m->writeback > 1 || (m->shareability != 2 &&
-		    m->shareability != 3) || m->reserved != 0 || (m->iova & 4095)) {
+		if (!agx_map_validate_request(m->permissions, m->writeback, m->shareability, m->reserved) ||
+		    (m->iova & 4095)) {
 			r = kIOReturnBadArgument;
 			break;
 		}
 		if ((bo = find(m->handle)) == NULL) {
+			r = kIOReturnBadArgument;
+			break;
+		}
+		if (!agx_map_validate_for_bo(bo->imported, m->permissions, m->writeback, m->shareability, m->reserved)) {
 			r = kIOReturnBadArgument;
 			break;
 		}
@@ -3005,6 +3011,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			 * default; a write-combined or device page keeps the non-cacheable PTE), caihong padGpuSnoopsReadImport's rule
 			 */
 			bool cached = false;
+			bool allWb = false;
 			bool allCpuNc = false;
 			uint32_t firstWimg = 0;
 
@@ -3012,7 +3019,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				if (!bo->imported) {
 					cached = bo->cc;
 				} else {
-					bool allWb = true;
+					allWb = true;
 					ppnum_t prevPn = 0;
 					uint32_t prevWimg = 0;
 					bool havePrev = false;
@@ -3056,47 +3063,60 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 							allCpuNc = false;
 						}
 					}
-					if (!ro && (agx_cc_now() & 4) != 0 && allWb) {
-						/*
-						 * KIT3 G3 (iceagx_rwsnoop=1, the probe passed): a GPU-writable import of write-back RAM, the same page rule
-						 * (yzddmr6 8e45c11 piano-gpu-cohtest level 2; sheng 9a69dc2d GpuPowerProbe.cpp:1154)
-						 */
-						static volatile UInt32 agx_rw_counts[2];        /* writable imports snooped, their pages */
+				}
+			}
+			const uint32_t ccNow = agx_cc_now();
+			if (r == kIOReturnSuccess) {
+				const int cr = agx_map_check_import_contract(
+				    bo->imported, ro, m->writeback, m->shareability, m->reserved,
+				    gpu_ == &agx_a840, ccNow, allWb, allCpuNc);
+				if (cr == kAGXMapContractBadArg) {
+					r = kIOReturnBadArgument;
+				} else if (cr == kAGXMapContractUnsupported) {
+					r = kIOReturnUnsupported;
+				}
+			}
+			if (r == kIOReturnSuccess && gpu_ == &agx_a840 && bo->imported) {
+				if (!ro && (ccNow & 4) != 0 && allWb) {
+					/*
+					 * KIT3 G3 (iceagx_rwsnoop=1, the probe passed): a GPU-writable import of write-back RAM, the same page rule
+					 * (yzddmr6 8e45c11 piano-gpu-cohtest level 2; sheng 9a69dc2d GpuPowerProbe.cpp:1154)
+					 */
+					static volatile UInt32 agx_rw_counts[2];        /* writable imports snooped, their pages */
 
-						cached = true;
-						UInt32 n = (UInt32)OSIncrementAtomic((volatile SInt32 *)&agx_rw_counts[0]);
+					cached = true;
+					UInt32 n = (UInt32)OSIncrementAtomic((volatile SInt32 *)&agx_rw_counts[0]);
 
-						OSAddAtomic((SInt32)pages, (volatile SInt32 *)&agx_rw_counts[1]);
-						if (n < 4 || (n & (n - 1)) == 0) {
-							IOLog("agx: %s: writable import %u (%u pages) snooped: write-back inner-shareable PTEs; %u pages "
-							    "so far (iceagx_rwsnoop=1)\n", name_, (unsigned)n + 1, pages, (unsigned)agx_rw_counts[1]);
-						}
-					} else if (ro && (agx_cc_now() & 2) != 0 && allWb) {
-						cached = true;
-						UInt32 n = (UInt32)OSIncrementAtomic((volatile SInt32 *)&agx_cc_counts[1]);
-
-						OSAddAtomic((SInt32)pages, (volatile SInt32 *)&agx_cc_counts[2]);
-						if (n < 4 || (n & (n - 1)) == 0) {
-							IOLog("agx: %s: read-only import %u (%u pages) snooped: write-back inner-shareable PTEs; %u pages "
-							    "so far (iceagx_rosnoop=1)\n", name_, (unsigned)n + 1, pages, (unsigned)agx_cc_counts[2]);
-						}
-					} else if (allCpuNc) {
-						/*
-						 * Display scanout IOSurfaces are allocated VM_WIMG_WCOMB (CPU non-cacheable):
-						 * GPU keeps non-cacheable PTEs to match CPU, and CPU has zero cache lines to clean/invalidate.
-						 */
-						static volatile UInt32 agx_nc_counts[2];
-						UInt32 n = (UInt32)OSIncrementAtomic((volatile SInt32 *)&agx_nc_counts[0]);
-
-						OSAddAtomic((SInt32)pages, (volatile SInt32 *)&agx_nc_counts[1]);
-						if (n < 8 || (n & (n - 1)) == 0) {
-							IOLog("agx: %s: non-cacheable import %u (%u pages, wimg=0x%x): GPU NC PTEs, zero dc civac; %u pages so far\n",
-							    name_, (unsigned)n + 1, pages, firstWimg, (unsigned)agx_nc_counts[1]);
-						}
-					} else if (opd2515_gpu_say_nth((uint32_t)OSIncrementAtomic((volatile SInt32 *)&agx_cc_counts[3]) + 1)) {
-						IOLog("agx: %s: mixed/other import (%u pages, firstWimg=0x%x, ro=%d): falling back to dc civac\n",
-						    name_, pages, firstWimg, ro ? 1 : 0);
+					OSAddAtomic((SInt32)pages, (volatile SInt32 *)&agx_rw_counts[1]);
+					if (n < 4 || (n & (n - 1)) == 0) {
+						IOLog("agx: %s: writable import %u (%u pages) snooped: write-back inner-shareable PTEs; %u pages "
+						    "so far (iceagx_rwsnoop=1)\n", name_, (unsigned)n + 1, pages, (unsigned)agx_rw_counts[1]);
 					}
+				} else if (ro && (ccNow & 2) != 0 && allWb) {
+					cached = true;
+					UInt32 n = (UInt32)OSIncrementAtomic((volatile SInt32 *)&agx_cc_counts[1]);
+
+					OSAddAtomic((SInt32)pages, (volatile SInt32 *)&agx_cc_counts[2]);
+					if (n < 4 || (n & (n - 1)) == 0) {
+						IOLog("agx: %s: read-only import %u (%u pages) snooped: write-back inner-shareable PTEs; %u pages "
+						    "so far (iceagx_rosnoop=1)\n", name_, (unsigned)n + 1, pages, (unsigned)agx_cc_counts[2]);
+					}
+				} else if (allCpuNc) {
+					/*
+					 * Display scanout IOSurfaces are allocated VM_WIMG_WCOMB (CPU non-cacheable):
+					 * GPU keeps non-cacheable PTEs to match CPU, and CPU has zero cache lines to clean/invalidate.
+					 */
+					static volatile UInt32 agx_nc_counts[2];
+					UInt32 n = (UInt32)OSIncrementAtomic((volatile SInt32 *)&agx_nc_counts[0]);
+
+					OSAddAtomic((SInt32)pages, (volatile SInt32 *)&agx_nc_counts[1]);
+					if (n < 8 || (n & (n - 1)) == 0) {
+						IOLog("agx: %s: non-cacheable import %u (%u pages, wimg=0x%x): GPU NC PTEs, zero dc civac; %u pages so far\n",
+						    name_, (unsigned)n + 1, pages, firstWimg, (unsigned)agx_nc_counts[1]);
+					}
+				} else if (opd2515_gpu_say_nth((uint32_t)OSIncrementAtomic((volatile SInt32 *)&agx_cc_counts[3]) + 1)) {
+					IOLog("agx: %s: mixed/other import (%u pages, firstWimg=0x%x, ro=%d): falling back to dc civac\n",
+					    name_, pages, firstWimg, ro ? 1 : 0);
 				}
 			}
 			if (r == kIOReturnSuccess && bo->imported && !cached && !allCpuNc && impclean_) {
@@ -3112,7 +3132,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			    gpu_->map(space_, m->iova, pa, pages, ro)) != 0) {
 				r = gpu_->up() ? kIOReturnNoResources : kIOReturnNotReady;
 			}
-			bo->snooped = bo->imported && (cached || allCpuNc);   /* KFP: snooped WB or already CPU-NC: zero dc civac */
+			if (r == kIOReturnSuccess) {
+				bo->snooped = bo->imported && (cached || allCpuNc);   /* KFP: snooped WB or already CPU-NC: zero dc civac */
+			}
 		}
 		IODeleteData(pa, uint64_t, pages);
 		if (r == kIOReturnSuccess) {
@@ -4897,6 +4919,8 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 		m.iova = at[1] + 0x1000;
 		m.reserved = 1;
 		AGX_EXPECT("BoMap reserved", agx_call(uc, mBoMap, &m, sizeof(m), &u, sizeof(u)), kIOReturnBadArgument);
+		m.reserved = 2;
+		AGX_EXPECT("BoMap reserved unknown", agx_call(uc, mBoMap, &m, sizeof(m), &u, sizeof(u)), kIOReturnBadArgument);
 		AGX_EXPECT("BoFree 2", agx_call(uc, mBoFree, &h2, sizeof(h2), NULL, 0), kIOReturnSuccess);
 		s->queue = 0;
 		s->wait_fence = 0;

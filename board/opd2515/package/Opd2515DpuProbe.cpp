@@ -452,9 +452,14 @@ static opd2515_dispidle::Controller gPmCtrl = {};
 static volatile uint32_t gIdleRefreshHz = 0u; // atomic mirror of gPmCtrl.idleRefreshHz for leaf arefSet()
 extern "C" volatile uint32_t opd2515_fb_idle_fps;
 extern "C" volatile uint64_t opd2515_fb_idle_pace_packed;
-static inline void publishIdlePaceMirrors(uint32_t fps, uint32_t afterMs) {
-    __atomic_store_n(&opd2515_fb_idle_pace_packed, opd2515_dispidle::packIdlePace(fps, afterMs), __ATOMIC_RELEASE);
+extern "C" void opd2515_disp_active_render_reset(void);
+static inline void publishIdlePaceMirrors(uint32_t fps, uint32_t afterMs, bool allowActiveExempt = false) {
+    const uint64_t nextPacked = opd2515_dispidle::packIdlePace(fps, afterMs, allowActiveExempt);
+    const uint64_t prevPacked = __atomic_exchange_n(&opd2515_fb_idle_pace_packed, nextPacked, __ATOMIC_ACQ_REL);
     __atomic_store_n(&opd2515_fb_idle_fps, fps, __ATOMIC_RELEASE);
+    if (!allowActiveExempt || !opd2515_dispidle::unpackIdlePaceActiveExempt(prevPacked)) {
+        opd2515_disp_active_render_reset();
+    }
 }
 static IOSimpleLock *gArefLock = nullptr;       // the autorefresh register and the next three
 static opd2515_dispidle::Autoref gAref = { 0x80000001u, 0u };
@@ -1297,6 +1302,7 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch, bool onlyAod = false) {
     }
     if (sleepIn) {
         gPanelAsleep = true;
+        opd2515_disp_active_render_reset();
         __atomic_fetch_add(&gAlsRampGen, 1u, __ATOMIC_ACQ_REL);
         (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
         const bool deaf = gAodShown != 0u && !aodLinkUpLocked(dsi, pkt) && gUlpsActive != 0u;   // all of the following is sent all the same
@@ -1358,6 +1364,7 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch, bool onlyAod = false) {
         }
         recordDcs(restored, 4u, "restoreRetry");
         gPanelAsleep = false;
+        opd2515_disp_active_render_reset();
         opd2515_disp::vblankResume(&gVblank);
         sm8845_usbcon_printf("\r\n[dpu] panel WAKE OUT dma=0x%x (0x11, 0x29, bl=%d%%, ulps=%u)\r\n",
                              gPanelResult.dcsMask, pct, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
@@ -1576,17 +1583,20 @@ int opd2515DpuUsbconCmd(const char *line) {
         if (doOff) {
             const opd2515_dispidle::ApplyResult ar = opd2515_dispidle::applyPreset(gPmCtrl, opd2515_dispidle::kProMotionOff);
             __atomic_store_n(&gIdleRefreshHz, gPmCtrl.idleRefreshHz, __ATOMIC_RELEASE);
-            publishIdlePaceMirrors(gPmCtrl.idlePaceFps, gPmCtrl.idlePaceAfterMs);
+            publishIdlePaceMirrors(gPmCtrl.idlePaceFps, gPmCtrl.idlePaceAfterMs,
+                                   opd2515_dispidle::controllerAllowsActiveExempt(gPmCtrl));
             if (ar.clearAutoref) arefSet(false);
             needWorker = ar.launchFpsWorker;
         } else if (doRate) {
             needWorker = opd2515_dispidle::setIdleRate(gPmCtrl, v);
-            publishIdlePaceMirrors(gPmCtrl.idlePaceFps, gPmCtrl.idlePaceAfterMs);
+            publishIdlePaceMirrors(gPmCtrl.idlePaceFps, gPmCtrl.idlePaceAfterMs,
+                                   opd2515_dispidle::controllerAllowsActiveExempt(gPmCtrl));
         } else if (doRefresh) {
             opd2515_dispidle::setIdleRefresh(gPmCtrl, v);
             __atomic_store_n(&gIdleRefreshHz, v, __ATOMIC_RELEASE);
             if (v == 0u) arefSet(false);
-            publishIdlePaceMirrors(gPmCtrl.idlePaceFps, gPmCtrl.idlePaceAfterMs);
+            publishIdlePaceMirrors(gPmCtrl.idlePaceFps, gPmCtrl.idlePaceAfterMs,
+                                   opd2515_dispidle::controllerAllowsActiveExempt(gPmCtrl));
         } else if (doFilm) {
             gPmCtrl.films = v;
         }
@@ -2342,6 +2352,7 @@ static int aodShowLocked(volatile uint8_t *dsi, volatile uint8_t *pkt, uint32_t 
     AodIo io;
     const uint32_t bl0[2] = {0xc0390003u, 0x00000051u};
     gPanelAsleep = true;   // nobody else sends anything now, also not after a failure: the caller switches the panel off then
+    opd2515_disp_active_render_reset();
     (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
     int rc = dsi0SendDma(dsi, pkt, bl0, 2u, 8u, "AOD dark", true) ? 0 : -10;
     IOSleep(16);
@@ -2545,12 +2556,13 @@ uint32_t opd2515_dpu_get_cur_fps(void) {
 
 void opd2515_dpu_sync_idle_pace(uint32_t fps) {
     if (!gProMotionLock) {
-        publishIdlePaceMirrors(fps, fps ? opd2515_dispidle::kPaceAfterDefaultMs : 0u);
+        publishIdlePaceMirrors(fps, fps ? opd2515_dispidle::kPaceAfterDefaultMs : 0u, false);
         return;
     }
     IOLockLock(gProMotionLock);
     opd2515_dispidle::syncIdlePace(gPmCtrl, fps);
-    publishIdlePaceMirrors(gPmCtrl.idlePaceFps, gPmCtrl.idlePaceAfterMs);
+    publishIdlePaceMirrors(gPmCtrl.idlePaceFps, gPmCtrl.idlePaceAfterMs,
+                           opd2515_dispidle::controllerAllowsActiveExempt(gPmCtrl));
     IOLockUnlock(gProMotionLock);
 }
 
@@ -2568,7 +2580,8 @@ bool opd2515_dpu_set_promotion_mode(uint32_t mode) {
     const opd2515_dispidle::ApplyResult ar = opd2515_dispidle::applyPreset(gPmCtrl, mode);
     if (ar.ok) {
         __atomic_store_n(&gIdleRefreshHz, gPmCtrl.idleRefreshHz, __ATOMIC_RELEASE);
-        publishIdlePaceMirrors(gPmCtrl.idlePaceFps, gPmCtrl.idlePaceAfterMs);
+        publishIdlePaceMirrors(gPmCtrl.idlePaceFps, gPmCtrl.idlePaceAfterMs,
+                               opd2515_dispidle::controllerAllowsActiveExempt(gPmCtrl));
         if (ar.clearAutoref) arefSet(false);
     }
     IOLockUnlock(gProMotionLock);
@@ -2745,7 +2758,8 @@ void opd2515_dpu_probe_init(void) {
     if (gProMotionLock) IOLockLock(gProMotionLock);
     opd2515_dispidle::initController(gPmCtrl, bootDispIdle);
     __atomic_store_n(&gIdleRefreshHz, gPmCtrl.idleRefreshHz, __ATOMIC_RELEASE);
-    publishIdlePaceMirrors(gPmCtrl.idlePaceFps, gPmCtrl.idlePaceAfterMs);
+    publishIdlePaceMirrors(gPmCtrl.idlePaceFps, gPmCtrl.idlePaceAfterMs,
+                           opd2515_dispidle::controllerAllowsActiveExempt(gPmCtrl));
     if (gProMotionLock) IOLockUnlock(gProMotionLock);
     opd2515_aod_init();
     sm8845_usbcon_register_cmd(opd2515DpuUsbconCmd);
