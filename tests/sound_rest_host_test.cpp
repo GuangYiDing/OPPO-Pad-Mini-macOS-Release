@@ -449,6 +449,315 @@ static void threads() {
     assert(early == 0u && rests.load() != 0u);
 }
 
+static void mapHandleInvalidation() {
+    assert(!shouldInvalidateMapHandle(false, false, 0u));
+    assert(!shouldInvalidateMapHandle(false, true,  0u));
+    assert(!shouldInvalidateMapHandle(false, false, 2u));
+    assert( shouldInvalidateMapHandle(true,  false, 0u));
+    assert(!shouldInvalidateMapHandle(true,  true,  0u));
+    assert(!shouldInvalidateMapHandle(true,  false, 1u));
+    assert(!shouldInvalidateMapHandle(true,  false, 2u));
+    assert(!shouldInvalidateMapHandle(true,  true,  2u));
+}
+
+static void writeHealthAndBackoff() {
+    // Independent AudioReach GPR status constants: 0x0 = AR_EOK, 0x2 = AR_EBADPARAM (observed on AudioPD PDR).
+    static constexpr uint32_t kArEok = 0x0u;
+    static constexpr uint32_t kArEbadparam = 0x2u;
+
+    AudioWriteHealth h = {};
+    assert(h.shouldPump());
+    assert(!h.needsRecover(1000u));
+    assert(h.cooldownRemainingMs(1000u) == 0u);
+
+    // 7 transient errors (< threshold 8) do not block pumping; a single OK resets the streak.
+    for (uint32_t i = 0; i < kAudioWriteErrThresh - 1u; ++i) {
+        assert(h.onWriteDone(kArEbadparam, 1000u + i) == WriteDoneAction::TransientErr);
+        assert(h.shouldPump());
+        assert(!h.needsRecover(1000u + i));
+    }
+    // Time-advance invariance: silence after a sub-threshold burst must never escalate.
+    assert(h.shouldPump());
+    assert(!h.needsRecover(61000u));
+    assert(h.cooldownRemainingMs(61000u) == 0u);
+
+    assert(h.onWriteDone(kArEok, 61000u) == WriteDoneAction::Ok);
+    assert(h.consecErrs == 0u && h.shouldPump());
+
+    // Full 8-slot burst of AR_EBADPARAM immediately halts pumping and schedules recovery #1.
+    for (uint32_t i = 0; i < kAudioWriteErrThresh - 1u; ++i) {
+        assert(h.onWriteDone(kArEbadparam, 70000u + i) == WriteDoneAction::TransientErr);
+    }
+    assert(h.onWriteDone(kArEbadparam, 70010u) == WriteDoneAction::TriggerRecover);
+    assert(!h.shouldPump());
+    assert(h.needsRecover(70010u));
+    assert(h.takeRecover(70010u));
+    assert(h.consecFailRecoveries == 1u && h.totalRecoveries == 1u);
+    assert(!h.takeRecover(70010u));
+
+    // Pipeline restart clears per-run error/block flags but preserves failure budget & cooldown (2000 ms).
+    h.onPipelineRestart();
+    assert(h.shouldPump() && h.consecErrs == 0u && h.consecFailRecoveries == 1u);
+
+    // If the restarted pipeline still hits 8 consecutive errors before cooldown ends, pump halts and waits.
+    for (uint32_t i = 0; i < kAudioWriteErrThresh - 1u; ++i) {
+        assert(h.onWriteDone(kArEbadparam, 70500u + i) == WriteDoneAction::TransientErr);
+    }
+    assert(h.onWriteDone(kArEbadparam, 70510u) == WriteDoneAction::TriggerRecover);
+    assert(!h.shouldPump());
+    assert(!h.needsRecover(70510u));
+    assert(h.cooldownRemainingMs(70510u) == 1500u);
+    assert(!h.takeRecover(71999u));
+    assert(h.needsRecover(72010u));
+    assert(h.takeRecover(72010u));   // recovery #2 -> 4000 ms cooldown (until 76010)
+    assert(h.consecFailRecoveries == 2u);
+
+    h.onPipelineRestart();
+    for (uint32_t i = 0; i < kAudioWriteErrThresh; ++i) {
+        (void)h.onWriteDone(kArEbadparam, 72500u + i);
+    }
+    assert(!h.shouldPump() && !h.needsRecover(75999u));
+    assert(h.cooldownRemainingMs(75010u) == 1000u);
+    assert(h.takeRecover(76010u));   // recovery #3 (max) -> 8000 ms cooldown
+    assert(h.consecFailRecoveries == kAudioWriteMaxRecoveries);
+
+    // Exhausted budget: pump halts permanently (Throttle) with zero further recovery thrashing.
+    h.onPipelineRestart();
+    for (uint32_t i = 0; i < kAudioWriteErrThresh - 1u; ++i) {
+        assert(h.onWriteDone(kArEbadparam, 90000u + i) == WriteDoneAction::TransientErr);
+    }
+    assert(h.onWriteDone(kArEbadparam, 90010u) == WriteDoneAction::Throttle);
+    assert(!h.shouldPump());
+    assert(!h.needsRecover(200000u));
+    assert(!h.takeRecover(200000u));
+    assert(h.cooldownRemainingMs(200000u) == 0u);
+
+    // Explicit session reset (sleep or manual stop) restores a fresh recovery budget.
+    h.onSessionReset();
+    assert(h.shouldPump() && h.consecFailRecoveries == 0u && h.consecErrs == 0u);
+    for (uint32_t i = 0; i < kAudioWriteErrThresh; ++i) (void)h.onWriteDone(kArEbadparam, 210000u + i);
+    assert(h.takeRecover(210010u));
+    h.onPipelineRestart();
+    // Healthy write resets failure budget back to 0.
+    assert(h.onWriteDone(kArEok, 210050u) == WriteDoneAction::Ok);
+    assert(h.consecFailRecoveries == 0u && h.shouldPump());
+}
+
+static void micReadHealthAndFlow() {
+    MicReadHealth m = {};
+    assert(m.goodPeriods == 0u && !m.aborted);
+    for (uint32_t i = 0; i < kMicReadErrThresh - 1u; ++i) {
+        assert(m.onReadDone(0x2u) == MicReadAction::TransientErr);
+        assert(m.goodPeriods == 0u && !m.aborted);
+    }
+    assert(m.onReadDone(0x0u) == MicReadAction::Ok);
+    assert(m.goodPeriods == 1u && m.consecErrs == 0u && !m.aborted);
+
+    for (uint32_t i = 0; i < kMicReadErrThresh - 1u; ++i) {
+        assert(m.onReadDone(0x2u) == MicReadAction::TransientErr);
+    }
+    assert(m.onReadDone(0x2u) == MicReadAction::Abort);
+    assert(m.aborted && m.goodPeriods == 1u);
+    assert(m.onReadDone(0x2u) == MicReadAction::Abort);
+    m.reset();
+    assert(m.goodPeriods == 0u && m.consecErrs == 0u && !m.aborted);
+}
+
+static void recoveryWithSoundRest() {
+    // Scenario A: active Chrome + SmartPA + Mic hit AudioPD PDR -> StopMic -> StopPlay (invalidate handle) -> StartPlay (new handle) -> StartMic.
+    {
+        SoundRest r = {};
+        Dsp d = started();
+        d.busy = true;
+        assert(r.use(kSoundPlay | kSoundMic));
+        uint32_t mapHandle = 0xb0cb85a8u;
+        bool recovering = true;
+        bool invalidated = false;
+        for (int i = 0; i < 40; ++i) {
+            SoundNow n = d.now(r, false);
+            n.recovering = recovering;
+            const SoundStep s = d.run(r, n);
+            if (s == SoundStep::StopPlay) {
+                assert(shouldInvalidateMapHandle(recovering, false, d.micState()));
+                mapHandle = 0u;
+                invalidated = true;
+                recovering = false;
+            }
+            if (s == SoundStep::StartPlay && mapHandle == 0u) {
+                mapHandle = 0xc0001234u;
+            }
+            d.ms += 5u;
+        }
+        assert(invalidated && !recovering);
+        assert(mapHandle == 0xc0001234u);
+        assert(d.play && d.micFlows() && r.up(kSoundPlay | kSoundMic));
+    }
+
+    // Scenario B: MicReadHealth aborts mic before SoundRest steps StopMic -> SoundRest still preserves mic restart intent.
+    {
+        SoundRest r = {};
+        Dsp d = started();
+        assert(r.use(kSoundPlay | kSoundMic));
+        // MicReadHealth aborts mic asynchronously before SoundRest observes micState==2.
+        d.micWants = false;
+        d.micMoves = 2;
+        bool micAborted = true;
+        bool recovering = true;
+        uint32_t mapHandle = 0xb0cb85a8u;
+        for (int i = 0; i < 40; ++i) {
+            SoundNow n = d.now(r, false);
+            n.recovering = recovering;
+            n.micAborted = micAborted;
+            micAborted = false;
+            const SoundStep s = d.run(r, n);
+            if (s == SoundStep::StopPlay) {
+                mapHandle = 0u;
+                recovering = false;
+            }
+            if (s == SoundStep::StartPlay && mapHandle == 0u) mapHandle = 0xc0005678u;
+            d.ms += 5u;
+        }
+        assert(mapHandle == 0xc0005678u);
+        assert(d.play && d.micFlows() && r.up(kSoundPlay | kSoundMic));
+    }
+
+    // Scenario C: system sleep arrives mid-recovery -> sleeping takes strict precedence, never starts graphs while asleep.
+    {
+        SoundRest r = {};
+        Dsp d = started();
+        assert(r.use(kSoundPlay | kSoundMic));
+        bool recovering = true;
+        // First tick starts StopMic under recovering=true.
+        SoundNow n0 = d.now(r, false);
+        n0.recovering = recovering;
+        assert(d.run(r, n0) == SoundStep::StopMic);
+        // Sleep arrives while mic is stopping; recovering stays set until StopPlay executes.
+        for (int i = 0; i < 20; ++i) {
+            SoundNow n = d.now(r, true);
+            n.recovering = recovering;
+            const SoundStep s = d.run(r, n);
+            assert(s != SoundStep::StartPlay && s != SoundStep::StartMic);
+            if (s == SoundStep::StopPlay) recovering = false;
+            d.ms += 5u;
+        }
+        assert(d.quiet() && !d.play && !d.micGraph && !recovering);
+    }
+
+    // Scenario D ([OPEN-1]): system sleep arrives AND cancels while mic is still stopping (micState==1).
+    // gSoundRecover MUST remain true until StopPlay runs so pumpBlocked cannot permanently wedge playback.
+    {
+        SoundRest r = {};
+        Dsp d = started();
+        d.rest = false;   // default gSoundRestOn == 0
+        AudioWriteHealth wh = {};
+        for (uint32_t i = 0; i < kAudioWriteErrThresh; ++i) (void)wh.onWriteDone(0x2u, 1000u + i);
+        assert(!wh.shouldPump() && wh.takeRecover(1010u));
+        bool recovering = true;
+        uint32_t mapHandle = 0xb0cb85a8u;
+
+        // Tick 1 (awake): StopMic begins (micState becomes 1).
+        SoundNow n1 = d.now(r, false);
+        n1.recovering = recovering;
+        assert(d.run(r, n1) == SoundStep::StopMic);
+        assert(d.micState() == 1u && d.play);
+
+        // Tick 2 (sleep arrives while micState==1): recovering is NOT cleared before StopPlay!
+        SoundNow n2 = d.now(r, true);
+        n2.recovering = recovering;
+        assert(d.run(r, n2) == SoundStep::None);
+        assert(recovering && d.play);
+
+        // Tick 3+ (sleep cancelled before StopPlay): recovery finishes StopPlay -> StartPlay -> StartMic!
+        for (int i = 0; i < 40; ++i) {
+            SoundNow n = d.now(r, false);
+            n.recovering = recovering;
+            const SoundStep s = d.run(r, n);
+            if (s == SoundStep::StopPlay) {
+                mapHandle = 0u;
+                recovering = false;
+                wh.onPipelineRestart();
+            }
+            if (s == SoundStep::StartPlay && mapHandle == 0u) {
+                mapHandle = 0xc0009999u;
+                wh.onPipelineRestart();
+            }
+            d.ms += 5u;
+        }
+        assert(!recovering && wh.shouldPump() && mapHandle == 0xc0009999u && d.play && d.micFlows());
+    }
+
+    // Scenario E ([OPEN-2]): simultaneous speaker + DP audio PDR recovery (including idle-open DP).
+    {
+        assert( shouldDpDeferForSpeakerRecovery(true,  true,  false, false));
+        assert( shouldDpDeferForSpeakerRecovery(true,  false, true,  false));
+        assert( shouldDpDeferForSpeakerRecovery(true,  false, false, true));
+        assert(!shouldDpDeferForSpeakerRecovery(true,  false, false, false));
+        assert(!shouldDpDeferForSpeakerRecovery(false, true,  true,  true));
+
+        assert( shouldCloseDpForSpeakerRecovery(true,  true));
+        assert(!shouldCloseDpForSpeakerRecovery(true,  false));
+        assert(!shouldCloseDpForSpeakerRecovery(false, true));
+
+        // Simulate both speaker and DP open when AudioPD PDR invalidates mapHandle:
+        // DP defers reopen/recovery while speaker is blocked/recovering; speaker StopPlay closes DP,
+        // invalidates mapHandle, StartPlay remaps, and DP reopens cleanly against the new handle.
+        SoundRest r = {};
+        Dsp d = started();
+        assert(r.use(kSoundPlay | kSoundDp));
+        AudioWriteHealth spkH = {}, dpH = {};
+        bool dpOpen = true;
+        uint32_t mapHandle = 0xb0cb85a8u;
+        for (uint32_t i = 0; i < kAudioWriteErrThresh; ++i) {
+            (void)spkH.onWriteDone(0x2u, 2000u + i);
+            (void)dpH.onWriteDone(0x2u, 2000u + i);
+        }
+        assert(!spkH.shouldPump() && !dpH.shouldPump());
+        // DP tick runs BEFORE soundRestTick: must defer while speaker recovery is pending!
+        assert(shouldDpDeferForSpeakerRecovery(d.play, false, !spkH.shouldPump(), spkH.recoverPending));
+        assert(dpH.totalRecoveries == 0u);
+
+        assert(spkH.takeRecover(2010u));
+        bool recovering = true;
+        for (int i = 0; i < 40; ++i) {
+            // DP tick must continue deferring until speaker StopPlay completes.
+            if (!dpOpen && !shouldDpDeferForSpeakerRecovery(d.play, recovering, !spkH.shouldPump(), spkH.recoverPending) &&
+                mapHandle != 0u) {
+                dpOpen = true;
+                dpH.onPipelineRestart();
+            }
+            SoundNow n = d.now(r, false);
+            n.recovering = recovering;
+            const SoundStep s = d.run(r, n);
+            if (s == SoundStep::StopPlay) {
+                if (shouldCloseDpForSpeakerRecovery(dpOpen, recovering)) {
+                    dpOpen = false;
+                    dpH.onPipelineRestart();
+                }
+                assert(shouldInvalidateMapHandle(recovering, dpOpen, d.micState()));
+                mapHandle = 0u;
+                recovering = false;
+                spkH.onPipelineRestart();
+            }
+            if (s == SoundStep::StartPlay && mapHandle == 0u) {
+                mapHandle = 0xc000aaaau;
+                spkH.onPipelineRestart();
+            }
+            d.ms += 5u;
+        }
+        assert(!recovering && mapHandle == 0xc000aaaau && d.play && dpOpen && spkH.shouldPump() && dpH.shouldPump());
+        assert(dpH.totalRecoveries == 0u);
+    }
+
+    // Scenario F ([OPEN-4]): s6 mic stop / byHand / non-live abort must never trigger SoundRest auto-restart.
+    {
+        assert( shouldSignalAutoMicAbort(true,  false, false));   // managed live mic running -> auto-restart
+        assert(!shouldSignalAutoMicAbort(true,  false, true));    // user already called `s6 mic stop` -> do NOT undo
+        assert(!shouldSignalAutoMicAbort(true,  true,  false));   // `s6 mic live` by-hand -> do NOT hijack SoundRest
+        assert(!shouldSignalAutoMicAbort(false, false, false));   // 2s test capture -> do NOT restart
+        assert(!shouldSignalAutoMicAbort(false, true,  true));
+    }
+}
+
 int main() {
     sleepOnly();
     nobody();
@@ -461,6 +770,10 @@ int main() {
     anyOrder();
     wakeUps();
     threads();
+    mapHandleInvalidation();
+    writeHealthAndBackoff();
+    micReadHealthAndFlow();
+    recoveryWithSoundRest();
     printf("sound_rest_host_test: ALL PASS\n");
     return 0;
 }

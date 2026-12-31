@@ -1895,6 +1895,10 @@ struct AudioPipeState {
     volatile uint64_t sinkOverruns = 0;
 };
 AudioPipeState gAud;
+opd2515_rproc::AudioWriteHealth gAudWriteHealth = {};
+opd2515_rproc::AudioWriteHealth gDpAudWriteHealth = {};
+bool gAudForceInvalidateMap = false;
+bool gSoundRecover = false;
 
 static inline bool smartPaActive() {
     return __atomic_load_n(&gAud.smartPaActive, __ATOMIC_ACQUIRE);
@@ -2021,7 +2025,10 @@ void opd2515DpAudioSink(const int16_t *frames, uint32_t count) {
 
 void gprStateCb(void *, int up) {
     gGprUp = (up != 0);
-    if (!up) gAud.mapHandle = 0;   // it does not know the buffer any more when it comes back: the next start maps it again
+    if (!up) {
+        gAud.mapHandle = 0;   // it does not know the buffer any more when it comes back: the next start maps it again
+        gAud.amdbRegistered = false;
+    }
 }
 
 typedef void (*ArReadDoneCb)(uint64_t addr, uint32_t bytes, uint32_t status);
@@ -2031,6 +2038,7 @@ void gprRecvCb(void *, const uint8_t *data, uint32_t len) {
     ArAnswer ans = {};
     int ak = ar_parse(data, len, &ans);
     if (ak == ArWriteDone) {
+        const uint64_t nowMs = rprocNowMs();
         uint32_t slot = ans.token & 0xffu;
         if (slot >= kDpAudioSlot0 && slot < kDpAudioSlot0 + kDpAudioSlots) {
             uint32_t di = slot - kDpAudioSlot0;
@@ -2039,7 +2047,17 @@ void gprRecvCb(void *, const uint8_t *data, uint32_t len) {
                 if (gDpAud.inFlight > 0) gDpAud.inFlight--;
             }
             gDpAud.writesDone++;
-            if (ans.status != 0u) gDpAud.writeErrs++;
+            const auto dpAct = gDpAudWriteHealth.onWriteDone(ans.status, nowMs);
+            if (ans.status != 0u) {
+                gDpAud.writeErrs++;
+                if (gDpAud.writeErrs <= 4u || (gDpAud.writeErrs & 0xfffu) == 0u ||
+                    dpAct == opd2515_rproc::WriteDoneAction::TriggerRecover ||
+                    dpAct == opd2515_rproc::WriteDoneAction::Throttle) {
+                    sm8845_usbcon_printf("[rproc] dp audio WRITE_DONE err #%llu (consec=%u): st=0x%x slot=%u h=0x%x\r\n",
+                                         (unsigned long long)gDpAud.writeErrs, gDpAudWriteHealth.consecErrs,
+                                         ans.status, slot, ans.handle);
+                }
+            }
             return;
         }
         if (slot < kAudioSlots && gAud.slotBusy[slot]) {
@@ -2047,12 +2065,17 @@ void gprRecvCb(void *, const uint8_t *data, uint32_t len) {
             if (gAud.inFlight > 0) gAud.inFlight--;
         }
         gAud.writesDone++;
-        __atomic_store_n(&gAud.lastWriteDoneMs, rprocNowMs(), __ATOMIC_RELEASE);
-        if (ans.status != 0u) {
+        const auto act = gAudWriteHealth.onWriteDone(ans.status, nowMs);
+        if (act == opd2515_rproc::WriteDoneAction::Ok) {
+            __atomic_store_n(&gAud.lastWriteDoneMs, nowMs, __ATOMIC_RELEASE);
+        } else {
             gAud.writeErrs++;
-            if (gAud.writeErrs <= 4u || (gAud.writeErrs & 0xfffu) == 0u) {
-                sm8845_usbcon_printf("[rproc] audio WRITE_DONE err #%llu: st=0x%x slot=%u h=0x%x\r\n",
-                                     (unsigned long long)gAud.writeErrs, ans.status, slot, ans.handle);
+            if (gAud.writeErrs <= 4u || (gAud.writeErrs & 0xfffu) == 0u ||
+                act == opd2515_rproc::WriteDoneAction::TriggerRecover ||
+                act == opd2515_rproc::WriteDoneAction::Throttle) {
+                sm8845_usbcon_printf("[rproc] audio WRITE_DONE err #%llu (consec=%u rec=%u): st=0x%x slot=%u h=0x%x\r\n",
+                                     (unsigned long long)gAud.writeErrs, gAudWriteHealth.consecErrs,
+                                     gAudWriteHealth.totalRecoveries, ans.status, slot, ans.handle);
             }
         }
         return;
@@ -2520,8 +2543,10 @@ void audioSampleI2sClocks() {
                          (sckHi > 0u && sckHi < 200u && wsHi > 0u && wsHi < 200u) ? "CLOCKS TOGGLING!" : "static");
 }
 
+__attribute__((noinline))
 void audioPumpTick() {
-    if (!__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) || !gAud.playStarted || !gAud.mapHandle || !gGprChan || !gGprUp) {
+    if (!__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) || !gAud.playStarted || !gAud.mapHandle || !gGprChan || !gGprUp ||
+        !gAudWriteHealth.shouldPump()) {
         return;
     }
     while (gAud.inFlight < kAudioInFlight) {
@@ -2586,6 +2611,7 @@ void audioPumpTick() {
 }
 
 // keepBuffer: only the graphs and the bit clock go. The microphone and DisplayPort graphs use the same DMA buffer.
+__attribute__((noinline))
 void audioGraphsDown(bool keepBuffer) {
     __atomic_store_n(&gAud.running, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gAud.beepFramesLeft, 0u, __ATOMIC_RELEASE);
@@ -2593,36 +2619,39 @@ void audioGraphsDown(bool keepBuffer) {
     IOSleep(30);
     serviceEdgeGlink(gEdges[OPD_EDGE_ADSP]);
 
+    const bool forceInvalidate = gAudForceInvalidateMap;
+    gAudForceInvalidateMap = false;
+    bool teardownErr = false;
     uint8_t pkt[GPR_MAX_PACKET];
     if (gGprChan && gGprUp) {
         if (gAud.playStarted) {
             uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_STOP, AR_SG_PLAY);
-            (void)sendArSync(pkt, n, "GRAPH_STOP(play)");
+            if (!sendArSync(pkt, n, "GRAPH_STOP(play)")) teardownErr = true;
             gAud.playStarted = false;
         }
         if (gAud.playOpen) {
             uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_PLAY);
-            (void)sendArSync(pkt, n, "GRAPH_CLOSE(play)");
+            if (!sendArSync(pkt, n, "GRAPH_CLOSE(play)")) teardownErr = true;
             gAud.playOpen = false;
         }
         if (gAud.viTxStarted) {
             uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_STOP, AR_SG_TFA_VI_TX);
-            (void)sendArSync(pkt, n, "GRAPH_STOP(vi_tx)");
+            if (!sendArSync(pkt, n, "GRAPH_STOP(vi_tx)")) teardownErr = true;
             gAud.viTxStarted = false;
         }
         if (gAud.viTxOpen) {
             uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_TFA_VI_TX);
-            (void)sendArSync(pkt, n, "GRAPH_CLOSE(vi_tx)");
+            if (!sendArSync(pkt, n, "GRAPH_CLOSE(vi_tx)")) teardownErr = true;
             gAud.viTxOpen = false;
         }
         if (gAud.spkStarted) {
             uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_STOP, AR_SG_SPEAKER);
-            (void)sendArSync(pkt, n, "GRAPH_STOP(spk)");
+            if (!sendArSync(pkt, n, "GRAPH_STOP(spk)")) teardownErr = true;
             gAud.spkStarted = false;
         }
         if (gAud.spkOpen) {
             uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER);
-            (void)sendArSync(pkt, n, "GRAPH_CLOSE(spk)");
+            if (!sendArSync(pkt, n, "GRAPH_CLOSE(spk)")) teardownErr = true;
             gAud.spkOpen = false;
         }
         if (gAud.mapHandle && !keepBuffer) {
@@ -2632,25 +2661,53 @@ void audioGraphsDown(bool keepBuffer) {
         }
         if (gAud.prmClkOn) {
             uint32_t n = ar_prm_clock(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, 0x102u, 0u);
-            (void)sendArSync(pkt, n, "PRM_CLK_RELEASE(0x102)");
+            if (!sendArSync(pkt, n, "PRM_CLK_RELEASE(0x102)")) teardownErr = true;
             gAud.prmClkOn = false;
+        }
+    } else if (gAud.playStarted || gAud.playOpen || gAud.viTxStarted || gAud.viTxOpen ||
+               gAud.spkStarted || gAud.spkOpen || gAud.prmClkOn) {
+        teardownErr = true;
+        gAud.playStarted = gAud.playOpen = false;
+        gAud.viTxStarted = gAud.viTxOpen = false;
+        gAud.spkStarted = gAud.spkOpen = false;
+        gAud.prmClkOn = false;
+    }
+    if (teardownErr || forceInvalidate) {
+        // AudioPD reset/PDR invalidates dynamic AMDB registrations and SHMEM map handles.
+        gAud.amdbRegistered = false;
+        if (keepBuffer && gAud.mapHandle &&
+            opd2515_rproc::shouldInvalidateMapHandle(true, gDpAud.feOpen || gDpAud.beOpen,
+                                                     static_cast<uint32_t>(opd2515_mic_state()))) {
+            if (gGprChan && gGprUp) {
+                uint32_t n = ar_unmap(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, gAud.mapHandle);
+                (void)sendArSync(pkt, n, "ERR_MEM_UNMAP");
+            }
+            sm8845_usbcon_printf("[rproc] audio teardown: invalidated stale mapHandle=0x%x (err=%u force=%u)\r\n",
+                                 gAud.mapHandle, teardownErr ? 1u : 0u, forceInvalidate ? 1u : 0u);
+            gAud.mapHandle = 0u;
         }
     }
     audioPinsSet(false);
     if (!keepBuffer) audioSmmuDown();
     bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
     gAud.inFlight = 0;
+    gAudWriteHealth.onPipelineRestart();
     __atomic_store_n(&gAud.smartPaActive, false, __ATOMIC_RELEASE);
 }
 
+__attribute__((noinline))
 void runAudioStop() {
     sm8845_usbcon_printf("\r\n[rproc] === AudioReach MI2S1 Playback Stop ===\r\n");
+    gSoundRecover = false;
+    gAudForceInvalidateMap = false;
+    gAudWriteHealth.onSessionReset();
     audioGraphsDown(false);
     sm8845_usbcon_printf("[rproc] AudioReach playback STOPPED (sent=%llu done=%llu errs=%llu)\r\n",
                          (unsigned long long)gAud.writesSent, (unsigned long long)gAud.writesDone,
                          (unsigned long long)gAud.writeErrs);
 }
 
+__attribute__((noinline))
 bool runAudioStart() {
     if (__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) {
         sm8845_usbcon_printf("[rproc] AudioReach playback already RUNNING\r\n");
@@ -2675,6 +2732,7 @@ bool runAudioStart() {
     uint8_t pkt[GPR_MAX_PACKET];
     const ArFormat fmt = { 48000u, 16u, 2u };
     const uint16_t sdLine = static_cast<uint16_t>(__atomic_load_n(&gAudSdLine, __ATOMIC_ACQUIRE));
+    const bool hadMapHandle = (gAud.mapHandle != 0u);
 
     // 1. PRM Secondary MI2S bit clock 1.536 MHz (48k * 16b * 2ch)
     uint32_t n = ar_prm_clock(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, 0x102u, 1536000u);
@@ -2720,6 +2778,7 @@ bool runAudioStart() {
     bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
     gAud.nextSlot = 0;
     gAud.inFlight = 0;
+    gAudWriteHealth.onPipelineRestart();
     __atomic_store_n(&gAud.lastWriteDoneMs, rprocNowMs(), __ATOMIC_RELEASE);
     __atomic_store_n(&gAud.ringRd, __atomic_load_n(&gAud.ringWr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     __atomic_store_n(&gAud.running, 1u, __ATOMIC_RELEASE);
@@ -2733,24 +2792,28 @@ fail:
     sm8845_usbcon_printf("[rproc] AudioReach playback start FAILED; rolling back cleanly...\r\n");
     // The buffer and its address space stay, as in a rest: another graph may use them, the program that waited may have an open stream by now, and
     // a graph whose end the DSP did not answer still writes there (L-19). The next start goes on with them.
+    if (hadMapHandle) gAudForceInvalidateMap = true;
     audioGraphsDown(true);
     return false;
 }
 
+__attribute__((noinline))
 void runAudioStatus() {
     uint32_t fsr = (gAud.smmuLive && gAud.smmu.va) ? mmioRd32(gAud.smmu.va, gAud.cbOff + 0x58u) : 0u;
     uint32_t wr = __atomic_load_n(&gAud.ringWr, __ATOMIC_ACQUIRE);
     uint32_t rd = __atomic_load_n(&gAud.ringRd, __ATOMIC_ACQUIRE);
     sm8845_usbcon_printf(
         "\r\n[rproc] audio: run=%u sd=%u func=%u smmu=(live=%u cb=%u smr=%u fsr=0x%x) map=0x%x\r\n"
-        "[rproc] audio: inFlight=%u sent=%llu done=%llu errs=%llu nonZero=%llu sck=%u/200 ws=%u/200\r\n"
+        "[rproc] audio: inFlight=%u sent=%llu done=%llu errs=%llu consecErr=%u blocked=%u rec=%u/%u nonZero=%llu sck=%u/200 ws=%u/200\r\n"
         "[rproc] audio: sinkCalls=%llu sinkFrames=%llu overruns=%llu ringFill=%u beepLeft=%u\r\n",
         __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gAudSdLine, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gAudI2sFunc, __ATOMIC_ACQUIRE),
         gAud.smmuLive ? 1u : 0u, gAud.bank, gAud.smr, fsr, gAud.mapHandle,
         gAud.inFlight, (unsigned long long)gAud.writesSent, (unsigned long long)gAud.writesDone,
-        (unsigned long long)gAud.writeErrs, (unsigned long long)gAud.nonZeroPeriods,
+        (unsigned long long)gAud.writeErrs, gAudWriteHealth.consecErrs,
+        gAudWriteHealth.shouldPump() ? 0u : 1u, gAudWriteHealth.consecFailRecoveries,
+        gAudWriteHealth.totalRecoveries, (unsigned long long)gAud.nonZeroPeriods,
         gAud.lastSckHi, gAud.lastWsHi,
         (unsigned long long)__atomic_load_n(&gAud.sinkCalls, __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&gAud.sinkFrames, __ATOMIC_RELAXED),
@@ -2788,6 +2851,11 @@ void dpAudioCloseGraphs(const char *why) {
             (void)sendArSync(gDpAud.pkt, n, "DP_GRAPH_CLOSE(be)");
             gDpAud.beOpen = false;
         }
+    } else {
+        gDpAud.feStarted = false;
+        gDpAud.feOpen = false;
+        gDpAud.beStarted = false;
+        gDpAud.beOpen = false;
     }
     bzero(gDpAud.slotBusy, sizeof(gDpAud.slotBusy));
     gDpAud.inFlight = 0u;
@@ -2848,6 +2916,7 @@ bool dpAudioOpenGraphs() {
     gDpAud.nextSlot = 0u;
     gDpAud.inFlight = 0u;
     gDpAud.idleStartMs = 0ULL;
+    gDpAudWriteHealth.onPipelineRestart();
     __atomic_store_n(&gDpAud.ringRd, __atomic_load_n(&gDpAud.ringWr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     __atomic_store_n(&gDpAud.state, 2u, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("[rproc] DP audio DISPLAY_PORT-RX-0 LIVE! (map=0x%x slots=%u..%u)\r\n",
@@ -2868,6 +2937,7 @@ void dpAudioTick() {
     const bool devRun  = (opd2515_audio_dp_is_running() != 0);
 
     if (!allowed) {
+        gDpAudWriteHealth.onSessionReset();
         if (gDpAud.feOpen || gDpAud.beOpen) {
             dpAudioCloseGraphs("disallowed");
         } else if (__atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE) != 0u) {
@@ -2886,11 +2956,33 @@ void dpAudioTick() {
         return;
     }
     gDpAud.idleStartMs = 0ULL;
+    const bool spkRunning = __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u;
+    const bool deferForSpk = opd2515_rproc::shouldDpDeferForSpeakerRecovery(
+        spkRunning, gSoundRecover, !gAudWriteHealth.shouldPump(), gAudWriteHealth.recoverPending);
     if (!gDpAud.feStarted) {
+        if (deferForSpk) return;
         if (__atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE) == 4u && !beepOn) return;
         if (!dpAudioOpenGraphs()) return;
     }
     if (!gAud.mapHandle || !gGprChan || !gGprUp || !gAud.dmaVa) return;
+    if (!gDpAudWriteHealth.shouldPump()) {
+        if (deferForSpk) return;
+        if (gDpAudWriteHealth.takeRecover(rprocNowMs())) {
+            dpAudioCloseGraphs("write-err-recover");
+            if (!spkRunning &&
+                opd2515_rproc::shouldInvalidateMapHandle(true, false, static_cast<uint32_t>(opd2515_mic_state())) &&
+                gAud.mapHandle) {
+                if (gGprChan && gGprUp) {
+                    uint32_t un = ar_unmap(gDpAud.pkt, sizeof(gDpAud.pkt), kAudioPort, ++gAud.nextTok, gAud.mapHandle);
+                    (void)sendArSync(gDpAud.pkt, un, "DP_ERR_MEM_UNMAP");
+                }
+                gAud.mapHandle = 0u;
+                gAud.amdbRegistered = false;
+            }
+            gDpAudWriteHealth.onPipelineRestart();
+        }
+        return;
+    }
 
     while (gDpAud.inFlight < kAudioInFlight) {
         const uint32_t di = gDpAud.nextSlot;
@@ -2987,6 +3079,7 @@ void runDpAudioBeepCmd() {
     dpAudioTick();
 }
 
+__attribute__((noinline))
 void runAudioGraphProbe() {
     sm8845_usbcon_printf("\r\n[rproc] === AudioReach MI2S1 Speaker Graph Probe (adsp_apps) ===\r\n");
     if (!gEdges[OPD_EDGE_ADSP].glinkStarted || !gGprUp) {
@@ -4357,7 +4450,9 @@ void tfaTeardownGraphsKeepSmmu() {
         if (teardownErr) {
             // AudioPD reset/PDR invalidates both dynamic AMDB entries and SHMEM map handles.
             gAud.amdbRegistered = false;
-            if (gAud.mapHandle && !gDpAud.feOpen && !gDpAud.beOpen) {
+            if (gAud.mapHandle &&
+                opd2515_rproc::shouldInvalidateMapHandle(true, gDpAud.feOpen || gDpAud.beOpen,
+                                                         static_cast<uint32_t>(opd2515_mic_state()))) {
                 uint32_t n = ar_unmap(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, gAud.mapHandle);
                 (void)sendArSync(gTfaS2.pkt, n, "S2_ERR_MEM_UNMAP");
                 gAud.mapHandle = 0u;
@@ -4413,6 +4508,7 @@ bool tfaRestoreOpenLoopAudio() {
 
     runTfaInit();
     runTfaPower(true);
+    gAudWriteHealth.onPipelineRestart();
     __atomic_store_n(&gAud.ringRd, __atomic_load_n(&gAud.ringWr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     __atomic_store_n(&gAud.running, 1u, __ATOMIC_RELEASE);
     opd2515_audio_set_sink(opd2515AudioSink);
@@ -4597,6 +4693,7 @@ void runTfaS2Start() {
         }
     }
     __atomic_store_n(&gAud.ringRd, __atomic_load_n(&gAud.ringWr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    gAudWriteHealth.onPipelineRestart();
     __atomic_store_n(&gAud.running, 1u, __ATOMIC_RELEASE);
     opd2515_audio_set_sink(opd2515AudioSink);
     audioPumpTick();
@@ -5014,6 +5111,7 @@ void smartPaAutoStartTick() { // worker thread only
 }
 
 // From a rest to a path that plays: first the graphs, with silence, then the amplifiers.
+__attribute__((noinline))
 bool soundPathUp() {
     if (!runAudioStart()) return false;
     if (gAmpsFromCnt) runTfaInit();   // a sleep ends the closed loop
@@ -5037,6 +5135,15 @@ void soundRestStep(bool sleeping) {
     now.micState = static_cast<uint32_t>(opd2515_mic_state());
     now.micFlows = opd2515_mic_flows() != 0;
     now.users = __atomic_load_n(&gSoundRest.users, __ATOMIC_SEQ_CST);
+    now.micAborted = opd2515_mic_take_aborted() != 0;
+    if (!sleeping && !gSoundRecover && now.running && gAudWriteHealth.takeRecover(now.ms)) {
+        gSoundRecover = true;
+        sm8845_usbcon_printf("[rproc] audio WRITE_DONE recovery #%u triggered (st=0x%x h=0x%x)\r\n",
+                             gAudWriteHealth.totalRecoveries, gAudWriteHealth.lastErrStatus, gAud.mapHandle);
+    } else if (gSoundRecover && !now.running && now.micState == 0u) {
+        gSoundRecover = false;
+    }
+    now.recovering = gSoundRecover;
     switch (gSoundRest.step(now)) {
     case SoundStep::StopMic:
         gMicRetryMs = 0;
@@ -5047,14 +5154,27 @@ void soundRestStep(bool sleeping) {
         gMicRetryMs = now.ms + 10000u;
         opd2515_mic_want(1);
         break;
-    case SoundStep::StopPlay:
+    case SoundStep::StopPlay: {
+        const bool wasRecover = gSoundRecover;
+        gSoundRecover = false;
+        if (wasRecover || (sleeping && (!gAudWriteHealth.shouldPump() || gAudWriteHealth.recoverPending))) {
+            gAudForceInvalidateMap = true;
+        }
+        if (opd2515_rproc::shouldCloseDpForSpeakerRecovery(gDpAud.feOpen || gDpAud.beOpen, gAudForceInvalidateMap)) {
+            dpAudioCloseGraphs("audio-pdr-recover");
+            gDpAudWriteHealth.onPipelineRestart();
+        }
         opd2515_tfa9866::slotsAsleep(gTfaSlots);
         runTfaPower(false);
         audioGraphsDown(true);
+        if (sleeping) gAudWriteHealth.onSessionReset();
         gSoundRests++;
         gSoundRetryMs = gMicRetryMs = 0;
-        sm8845_usbcon_printf("[rproc] sound rests (%s)\r\n", sleeping ? "system sleep" : "nobody plays or records");
+        if (wasRecover && !sleeping) gSoundRest.call();
+        sm8845_usbcon_printf("[rproc] sound rests (%s)\r\n",
+                             sleeping ? "system sleep" : (wasRecover ? "write-err recovery" : "nobody plays or records"));
         break;
+    }
     case SoundStep::StartPlay:
         if (now.ms < gSoundRetryMs) break;
         if (soundPathUp()) {
@@ -5069,6 +5189,7 @@ void soundRestStep(bool sleeping) {
     }
 }
 
+__attribute__((noinline))
 void soundRestTick() {   // worker thread only, like every other change of the graphs
     gSoundRest.hear();
     const bool sleeping = __atomic_load_n(&gSoundSleep, __ATOMIC_ACQUIRE) != 0u;
