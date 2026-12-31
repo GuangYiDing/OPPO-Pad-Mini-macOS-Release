@@ -48,9 +48,7 @@ except ImportError:
 import prepare_esp_upgrade as peu  # reuse exact Android boot.img & FAT32 extractors
 from prepare_runtime_inputs import (
     PINNED_ROOT_CONTENT_SHA256,
-    _codesign_cdhash,
     compute_root_content_sha256_from_bundle,
-    opd_camera_executable,
 )
 
 
@@ -108,6 +106,8 @@ def extract_camera_kit_cdhash(archive_path: Path) -> str:
         else:
             with tarfile.open(archive_path, mode="r:*") as tf:
                 _safe_extract_tar(tf, td_p)
+        from prepare_runtime_inputs import _codesign_cdhash, opd_camera_executable
+
         binary = opd_camera_executable(td_p)
         if binary is None:
             raise ValueError(f"No OPDCamera executable found inside {archive_path.name}")
