@@ -1342,10 +1342,17 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
             root_clus = struct.unpack_from("<I", raw, 44)[0]
             root_off = (rsvd + nfats * fatsz + (root_clus - 2) * spc) * bps
             # Shift existing root directory entries down by 32 bytes and insert an LFN entry
-            # directly before the 0x08 volume label entry at slot 0.
+            # directly before the volume label entry at slot 0.
             root_cluster = bytearray(raw[root_off : root_off + bps * spc])
             vol_entry = bytes(root_cluster[0:32])
-            self.assertEqual(vol_entry[11], 0x08, "expected FAT32 volume label at root entry 0")
+            # FAT32 volume label: ATTR_VOLUME_ID (0x08), optionally with ATTR_ARCHIVE (0x20)
+            # as emitted by macOS newfs_msdos (0x28), never ATTR_LONG_NAME (0x0F),
+            # ATTR_DIRECTORY (0x10), or reserved high bits (0x40/0x80).
+            self.assertEqual(
+                vol_entry[11] & 0xDF,
+                0x08,
+                f"expected FAT32 volume label at root entry 0 (got attr=0x{vol_entry[11]:02x})",
+            )
             chk = 0
             for b in vol_entry[:11]:
                 chk = (((chk & 1) << 7) + (chk >> 1) + b) & 0xFF
