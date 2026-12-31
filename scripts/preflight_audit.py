@@ -114,6 +114,7 @@ CAMERA_STOP_HOST_TEST_CPP = ROOT / "tests/camera_stop_host_test.cpp"
 CAMERA_FORMAT_LIST_HOST_TEST_CPP = ROOT / "tests/camera_format_list_host_test.cpp"
 OPD_CHIME_HOST_TEST_CPP = ROOT / "tests/opd_chime_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
+AGX_MAP_PROTO_HOST_TEST_CPP = ROOT / "tests/agx_map_proto_host_test.cpp"
 GPU_JOBS_HOST_TEST_CPP = ROOT / "tests/gpu_jobs_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 AGX_NM_FALLBACK_HOST_TEST_CPP = ROOT / "tests/agx_nm_fallback_host_test.cpp"
@@ -987,6 +988,7 @@ def gate_c_host_unit_test(
         ("camera_stop_host_test", CAMERA_STOP_HOST_TEST_CPP),
         ("camera_format_list_host_test", CAMERA_FORMAT_LIST_HOST_TEST_CPP),
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
+        ("agx_map_proto_host_test", AGX_MAP_PROTO_HOST_TEST_CPP),
         ("gpu_jobs_host_test", GPU_JOBS_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
         ("agx_nm_fallback_host_test", AGX_NM_FALLBACK_HOST_TEST_CPP),

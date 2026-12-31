@@ -413,6 +413,7 @@ nld_patches = [
         'extern bool opd2515_dpu_vblank_teardown(void);\n'
         'extern uint64_t opd2515_dpu_vblank_last_abs(void);\n'
         'extern uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs);\n'
+        'extern bool     opd2515_disp_idle_pace_defer_observed(uint64_t nowAbs, uint64_t lastRetireAbs);\n'
         'extern volatile uint32_t opd2515_ui_vrr_en;\n'
         '}',
     ),
@@ -1195,7 +1196,10 @@ nld_patches = [
         '        nanoseconds_to_absolutetime(paceNs,&paceAbs);\n'
         '        const uint64_t due=lastIdlePaceAbs+paceAbs;\n'
         '        if(now>=due)return false;\n'
-        '        if(!idlePaceArmed){idlePaceArmed=true;idlePaceTimer->wakeAtTime(due);}\n'
+        '        if(!idlePaceArmed){\n'
+        '            if(opd2515_disp_idle_pace_defer_observed(now,lastIdlePaceAbs))return false;\n'
+        '            idlePaceArmed=true;idlePaceTimer->wakeAtTime(due);\n'
+        '        }\n'
         '        return true;\n'
         '    }',
     ),
