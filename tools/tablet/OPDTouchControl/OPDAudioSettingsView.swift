@@ -296,8 +296,8 @@ final class OPDAudioSettingsStore: ObservableObject {
                 eqFeedback = "当前 DSP 不支持该配置"; eqFeedbackError = true; return
             }
             updateEQ(imported)
-            // A legacy built-in warm document must not overwrite a same-name user preset.
-            if document.configuration.profile.hasUserGains {
+            // Only the explicit Save / Update action may overwrite a user preset.
+            if OPDAudioEQPresetLibrary.canAppend(document, to: presets) {
                 savePreset(name: document.name)
             }
         } catch { eqFeedback = error.localizedDescription; eqFeedbackError = true }

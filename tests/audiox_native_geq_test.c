@@ -83,6 +83,7 @@ int main(int argc,char **argv) {
         measure(a,before);measure(b,after);
         double worst=0;
         for(int i=0;i<10;i++){
+            assert(isfinite(before[i]) && before[i]>0 && isfinite(after[i]) && after[i]>0);
             double delta=20*log10(after[i]/before[i]);
             worst=fmax(worst,fabs(delta-warm[i]));
         }

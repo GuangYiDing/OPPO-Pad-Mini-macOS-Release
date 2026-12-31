@@ -5,7 +5,15 @@
 #else
 #define _DEFAULT_SOURCE
 #endif
+#include <unistd.h>
+static int fail_sync;
+static int test_sync(int fd) {
+    if (fail_sync) { fail_sync=0; return -1; }
+    return fsync(fd);
+}
+#define fsync test_sync
 #include "audiox_custom_tuning.h"
+#undef fsync
 #include <pthread.h>
 #include <sched.h>
 #include <assert.h>
@@ -123,6 +131,10 @@ static void test_custom_config(void) {
     char path[]="/tmp/opd-audiox-config-test.XXXXXX";
     int fd=mkstemp(path);assert(fd>=0);close(fd);
     assert(audiox_config_write(path,&c)==0 && audiox_config_read(path,&round)==0 && audiox_config_equal(&c,&round));
+    fail_sync=1;
+    AudioxTuningConfig replacement=audiox_config_default(AUDIOX_TUNING_STOCK);
+    assert(audiox_config_write(path,&replacement)!=0);
+    assert(audiox_config_read(path,&round)==0 && audiox_config_equal(&c,&round));
     int locked=audiox_config_open(path,O_RDWR,LOCK_EX);assert(locked>=0);
     assert(audiox_config_read(path,&round)!=0);close(locked);
     char linkpath[128];snprintf(linkpath,sizeof(linkpath),"%s.link",path);
@@ -152,6 +164,10 @@ static void test_live_transition(void) {
     assert(audiox_mailbox_publish(&m,AUDIOX_TUNING_CUSTOM,&eq)==1);
     assert(audiox_mailbox_publish(&m,AUDIOX_TUNING_WARM,&eq)==0);
     audiox_live_eq_accept(&rt,&m,0);assert(rt.fading && audiox_live_eq_needs_stock(&rt));
+    AudioxLiveEq failed=rt;
+    failed.next.preamp=.5;
+    audiox_live_eq_render(&failed,in,NULL,out,480);
+    assert(fabsf(out[958]-.35f)<.001f); // 25% blend of dry .4 and local .2
     float previous=.4f;
     for(unsigned block=0;block<4;block++){
         audiox_live_eq_render(&rt,in,stock,out,480);

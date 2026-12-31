@@ -332,10 +332,10 @@ static OSStatus render_callback(void *inRefCon, AudioUnitRenderActionFlags *ioAc
                     } else {
                         memcpy(stock,ctx->in_accum,sizeof(ctx->out_block));rc=0;
                     }
-                    if(rc!=0 && !stock_only)memcpy(stock,ctx->in_accum,sizeof(ctx->out_block));
+                    if(rc!=0 && stock_only)memcpy(stock,ctx->in_accum,sizeof(ctx->out_block));
                 } else rc=0;
                 if(!stock_only)audiox_live_eq_render(&ctx->live_eq,ctx->in_accum,
-                    ctx->stock_block,ctx->out_block,AUDIOX_BLOCK_FRAMES);
+                    rc==0 ? ctx->stock_block : NULL,ctx->out_block,AUDIOX_BLOCK_FRAMES);
             }
             uint64_t dt = now_us() - t0;
             if (rc == 0) {
@@ -343,7 +343,6 @@ static OSStatus render_callback(void *inRefCon, AudioUnitRenderActionFlags *ioAc
                 atomic_fetch_add_explicit(&ctx->total_proc_us, dt, memory_order_relaxed);
             } else {
                 atomic_fetch_add_explicit(&ctx->blocks_err, 1u, memory_order_relaxed);
-                memcpy(ctx->out_block, ctx->in_accum, sizeof(ctx->out_block));
             }
             ctx->in_accum_frames = 0;
 
@@ -488,7 +487,7 @@ static void write_status_file(DaemonCtx *ctx, int vol_idx) {
             audiox_engine_version(ctx->eng),
             ctx->hw_name,
             ctx->au_started,
-            audiox_scene_name(ctx->want_scene),
+            ctx->engine_config_error ? "unknown" : audiox_scene_name(ctx->want_scene),
             ctx->want_bypass,
             ctx->cur_vol_scalar,
             ctx->cur_muted,

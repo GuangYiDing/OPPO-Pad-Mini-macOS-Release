@@ -274,7 +274,7 @@ public struct OPDAudioXControlExpectation: Equatable, Sendable {
     public func matches(status: OPDAudioXStatus?, route: OPDAudioXOutputRoute) -> Bool {
         if scene != nil || bypass != nil {
             guard let status, status.alive else { return false }
-            if let scene, status.scene != scene { return false }
+            if let scene, status.scene != scene || status.eqConfigError { return false }
             if let bypass, status.bypass != bypass { return false }
         }
         if let useAudioX {
@@ -430,7 +430,7 @@ public struct OPDAudioEQPreset: Codable, Identifiable, Equatable {
     }
     public var isValid: Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && trimmed == name && name.count <= 64 &&
+        return !trimmed.isEmpty && trimmed == name && name.count <= 64 && name.utf8.count <= 1024 &&
             !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) &&
             OPDAudioEQConfig.validGains(gains)
     }
@@ -458,6 +458,10 @@ public struct OPDAudioEQExport: Codable, Equatable {
     }
 }
 public enum OPDAudioEQPresetLibrary {
+    public static func canAppend(_ document: OPDAudioEQExport, to presets: [OPDAudioEQPreset]) -> Bool {
+        document.configuration.profile.hasUserGains && presets.count < 100 &&
+            !presets.contains { $0.name == document.name }
+    }
     public static func decode(_ data: Data?) -> [OPDAudioEQPreset] {
         guard let data, data.count <= 512 * 1024,
               let values = try? JSONDecoder().decode([OPDAudioEQPreset].self, from: data) else { return [] }

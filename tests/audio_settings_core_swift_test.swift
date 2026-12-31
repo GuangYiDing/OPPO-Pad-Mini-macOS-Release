@@ -166,6 +166,13 @@ private func testEqualizer() {
     check(invalid.encode()==nil, "unknown schema refused")
     check(OPDAudioEQExport.decode(Data(repeating:0,count:OPDAudioEQExport.maxSize+1))==nil,"oversized import rejected")
     let preset=OPDAudioEQPreset(name:"测试",gains:custom.gains)
+    let edited = OPDAudioEQPreset(name: document.name, gains: OPDAudioEQConfig.flatGains)
+    check(!OPDAudioEQPresetLibrary.canAppend(document, to: [edited]), "import preserves same-name edits")
+    check(OPDAudioEQPresetLibrary.canAppend(document, to: []), "new imports can be saved")
+    var failed = OPDAudioXStatus(alive: true, scene: .movie)
+    failed.eqConfigError = true
+    check(!OPDAudioXControlExpectation(scene: .movie).matches(status: failed, route: .audiox), "failed scene must not be acknowledged")
+    check(!OPDAudioEQPreset(name: "a" + String(repeating: "\u{301}", count: 8192), gains: custom.gains).isValid, "bound grapheme bytes")
     let data=try? JSONEncoder().encode([preset,preset,OPDAudioEQPreset(name:"",gains:custom.gains)])
     check(OPDAudioEQPresetLibrary.decode(data)==[preset],"deduplicate and discard invalid presets")
 }

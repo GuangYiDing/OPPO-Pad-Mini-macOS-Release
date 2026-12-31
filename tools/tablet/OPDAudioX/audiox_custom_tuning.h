@@ -115,19 +115,28 @@ static inline int audiox_config_read(const char *path,AudioxTuningConfig *c) {
     if(n<=0 || n>=(ssize_t)sizeof(buf) || memchr(buf,'\0',(size_t)n))return -1;
     buf[n]='\0';return audiox_config_parse(buf,c);
 }
+static inline int audiox_store_record(int fd,const char *buf,ssize_t length) {
+    ssize_t done=0;
+    while(done<length) {
+        ssize_t count=pwrite(fd,buf+done,length-done,done);
+        if(count<0 && errno==EINTR)continue;
+        if(count<=0)return -1;
+        done+=count;
+    }
+    return ftruncate(fd,length)==0 && fsync(fd)==0 ? 0 : -1;
+}
 static inline int audiox_config_write(const char *path,const AudioxTuningConfig *c) {
     char buf[AUDIOX_CONFIG_BYTES];int n=audiox_config_format(c,buf,sizeof(buf));
     if(n<0)return -1;
     AudioxTuningConfig check;PersonalEq eq;
     if(audiox_config_parse(buf,&check)!=0 || audiox_config_prepare(&check,&eq)!=0)return -1;
     int fd=audiox_config_open(path,O_RDWR,LOCK_EX);if(fd<0)return -1;
-    ssize_t done=0;
-    while(done<n) {
-        ssize_t count=pwrite(fd,buf+done,(size_t)(n-done),done);
-        if(count<0 && errno==EINTR)continue;
-        if(count<=0){close(fd);return -1;} done+=count;
-    }
-    int rc=ftruncate(fd,n)==0 && fsync(fd)==0 ? 0 : -1;
+    char previous[AUDIOX_CONFIG_BYTES];
+    ssize_t size=pread(fd,previous,sizeof(previous),0);
+    if(size<0 || size>=(ssize_t)sizeof(previous)) { close(fd); return -1; }
+    int rc=audiox_store_record(fd,buf,n);
+    if(rc && audiox_store_record(fd,previous,size))
+        fprintf(stderr,"AudioX: failed to restore the previous tuning record\n");
     if(close(fd)!=0)rc=-1;
     return rc;
 }
@@ -178,6 +187,8 @@ static inline int audiox_live_eq_needs_stock(const AudioxLiveEq *r) {
 // fallback). Crossfade uses preallocated states, no solver on RT. Bypass is
 // handled outside this function and remains an exact copy.
 static inline void audiox_live_eq_render(AudioxLiveEq *r,const float *in,const float *stock,float *out,size_t frames) {
+    // A failed vendor block supplies dry audio only at the stock endpoint.
+    if(!stock) stock=in;
     if(!r->fading) {
         if(r->profile==AUDIOX_TUNING_STOCK)memcpy(out,stock,frames*2*sizeof(float));
         else peq_block(&r->eq,in,out,frames);
