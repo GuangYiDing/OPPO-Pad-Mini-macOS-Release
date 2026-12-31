@@ -16,6 +16,36 @@ enum OPDTwoFingerScrollScope: String, CaseIterable, Equatable, Sendable {
     case allApps
 }
 
+/// Pure snapshot of one on-screen window entry from `CGWindowListCopyWindowInfo`
+/// (front-to-back Z-order), used to resolve which app owns the surface under
+/// the two-finger centroid without coupling Z-order policy to AppKit.
+struct OPDTwoFingerScrollWindowCandidate: Equatable, Sendable {
+    let pid: Int32
+    let layer: Int
+    let alpha: Double
+    let boundsQuartz: CGRect
+    let bundleID: String?
+    /// True for non-interactive click-through overlays (such as own HUD panels
+    /// with `ignoresMouseEvents == true`) that must not occlude apps beneath them.
+    let isClickThrough: Bool
+
+    init(
+        pid: Int32,
+        layer: Int,
+        alpha: Double = 1.0,
+        boundsQuartz: CGRect,
+        bundleID: String?,
+        isClickThrough: Bool = false
+    ) {
+        self.pid = pid
+        self.layer = layer
+        self.alpha = alpha
+        self.boundsQuartz = boundsQuartz
+        self.bundleID = bundleID
+        self.isClickThrough = isClickThrough
+    }
+}
+
 enum OPDTwoFingerScrollPolicy {
     /// Conservative default allowlist of cross-platform apps (Avalonia / Qt)
     /// that do not consume macOS direct-touch pan events natively.
@@ -25,6 +55,71 @@ enum OPDTwoFingerScrollPolicy {
         "org.telegram.desktop",
         "com.blizzard.bna",
     ]
+
+    /// System UI owners whose on-screen surfaces must occlude underlying apps
+    /// and never receive synthetic direct-touch wheel events.
+    static let systemOccludingBundleIDs: Set<String> = [
+        "com.apple.dock",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.spotlight",
+        "com.apple.securityagent",
+        "com.apple.systemuiserver",
+        "com.apple.loginwindow",
+    ]
+
+    private static func normalizedNonEmpty(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Resolves the target app bundle ID at `quartzPoint` from a front-to-back
+    /// window list (`windows`).
+    /// - Falls back to `frontAppBundleID` ONLY when `windows == nil` (API failure).
+    /// - Returns `nil` for empty Desktop, Dock, system popovers/menus (`layer >= 20`),
+    ///   own floating panels, or unbundled occluding windows — never piercing through
+    ///   to an occluded allowlisted window behind them.
+    static func resolveTargetBundleID(
+        atQuartzPoint quartzPoint: CGPoint,
+        windows: [OPDTwoFingerScrollWindowCandidate]?,
+        frontAppBundleID: String?,
+        ownBundleID: String = "org.unixnu.OPDTouchControl"
+    ) -> String? {
+        guard quartzPoint.x.isFinite && quartzPoint.y.isFinite else { return nil }
+        guard let windows else {
+            return normalizedNonEmpty(frontAppBundleID)
+        }
+        let normalizedOwn = normalizedNonEmpty(ownBundleID)?.lowercased() ?? ""
+
+        for win in windows {
+            guard win.pid > 0, !win.isClickThrough else { continue }
+            guard win.layer >= 0 else { continue }
+            guard win.alpha.isFinite && win.alpha > 0.05 else { continue }
+            guard win.boundsQuartz.width >= 40.0, win.boundsQuartz.height >= 40.0 else { continue }
+            guard win.boundsQuartz.contains(quartzPoint) else { continue }
+
+            let candidateBundle = normalizedNonEmpty(win.bundleID)
+            let candidateLower = candidateBundle?.lowercased() ?? ""
+            let isOwn = !normalizedOwn.isEmpty && candidateLower == normalizedOwn
+            let isSystem = !candidateLower.isEmpty && systemOccludingBundleIDs.contains(candidateLower)
+
+            if win.layer < 20 {
+                // Normal app windows (0) and app floating/sheet/modal/utility panels (1..19):
+                // stop immediately at the topmost hit window so we never pierce behind it.
+                return isSystem ? nil : candidateBundle
+            }
+
+            // High layers (>= 20): Dock (20), MainMenu (24), Status (25), PopUpMenu/NSMenu (101),
+            // plus system UI overlays and own interactive popovers (e.g. Control Center panel at 1501).
+            if win.layer <= 105 || isSystem || isOwn {
+                return nil
+            }
+        }
+        return nil
+    }
 
     /// Splits a user-edited list (comma, newline, semicolon, or whitespace separated),
     /// trims tokens, drops empty/whitespace entries, and deduplicates case-insensitively
@@ -61,10 +156,14 @@ enum OPDTwoFingerScrollPolicy {
         let normalizedTarget = (bundleID ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+        guard !normalizedTarget.isEmpty else { return false }
         let normalizedOwn = ownBundleID
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         if !normalizedOwn.isEmpty && normalizedTarget == normalizedOwn {
+            return false
+        }
+        if systemOccludingBundleIDs.contains(normalizedTarget) {
             return false
         }
         switch scope {
@@ -73,7 +172,6 @@ enum OPDTwoFingerScrollPolicy {
         case .allApps:
             return true
         case .allowlist:
-            guard !normalizedTarget.isEmpty else { return false }
             for entry in allowlist {
                 let pattern = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard !pattern.isEmpty else { continue }
@@ -162,26 +260,17 @@ struct OPDTwoFingerScrollEngine {
 
     private var activePair: ActivePair?
     private var lockedOutUntilFullLift = false
-    private var hadContacts = false
 
     var isScrolling: Bool {
         activePair?.scrollUnlocked == true
     }
 
-    /// Full reset (mode switch, disable, stop): clears active state and lockout.
+    /// Full reset (mode switch, disable, stop, or `OPDTouchSession.cancelTouches()` where
+    /// the session already enforces `waitForLift` through and including the lift frame):
+    /// clears active state and lockout so the next valid two-finger sequence starts fresh.
     mutating func reset() {
         activePair = nil
         lockedOutUntilFullLift = false
-        hadContacts = false
-    }
-
-    /// Cancellation (screen change, HID cancel, secure input): clears active drag and
-    /// stays locked out until all currently touching fingers lift.
-    mutating func cancel() {
-        activePair = nil
-        if hadContacts {
-            lockedOutUntilFullLift = true
-        }
     }
 
     /// Processes one Direct Touch frame in AppKit coordinates.
@@ -197,11 +286,8 @@ struct OPDTwoFingerScrollEngine {
         if count == 0 {
             activePair = nil
             lockedOutUntilFullLift = false
-            hadContacts = false
             return nil
         }
-
-        hadContacts = true
 
         if count >= 3 {
             // Never interfere with 3/4/5-finger gestures or staggered 3->2->1 liftoff.
@@ -236,7 +322,9 @@ struct OPDTwoFingerScrollEngine {
             p0 = points[1]
             p1 = points[0]
         }
-        guard p0.id != p1.id else {
+        guard p0.id != p1.id,
+              p0.position.x.isFinite, p0.position.y.isFinite,
+              p1.position.x.isFinite, p1.position.y.isFinite else {
             activePair = nil
             return nil
         }

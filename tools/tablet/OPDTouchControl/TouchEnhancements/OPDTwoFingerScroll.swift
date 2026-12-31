@@ -133,9 +133,12 @@ final class OPDTwoFingerScroll: ObservableObject, OPDTouchConsumer {
 
     var canQuickAddLastExternalApp: Bool {
         guard !lastExternalAppBundleID.isEmpty else { return false }
-        return !allowlist.contains(where: {
-            $0.caseInsensitiveCompare(lastExternalAppBundleID) == .orderedSame
-        })
+        return !OPDTwoFingerScrollPolicy.shouldHandleApp(
+            scope: .allowlist,
+            bundleID: lastExternalAppBundleID,
+            allowlist: allowlist,
+            ownBundleID: OPDTouchConstants.bundleID
+        )
     }
 
     func update(available: Bool, directTouch: Bool, trusted: Bool) {
@@ -162,6 +165,12 @@ final class OPDTwoFingerScroll: ObservableObject, OPDTouchConsumer {
                 if self.isPointInsideOwnUI?(pt) == true {
                     return true
                 }
+                // Exclude all visible interactive Control Center windows (OPDPopoverView,
+                // OPDMainWindow, OPDOnboardingWindowController, FullScreenHandle, etc.)
+                // while keeping click-through overlays (`ignoresMouseEvents == true`) transparent.
+                if NSApplication.shared.windows.contains(where: { $0.isVisible && !$0.ignoresMouseEvents && $0.frame.contains(pt) }) {
+                    return true
+                }
                 return false
             },
             shouldAcceptAt: { [weak self] centroidAppKit in
@@ -181,7 +190,10 @@ final class OPDTwoFingerScroll: ObservableObject, OPDTouchConsumer {
     }
 
     func cancelTouches() {
-        engine.cancel()
+        // OPDTouchSession already enforces `waitForLift` through and including the
+        // `count == 0` lift frame; reset cleanly (matching OPDSelectionBar/OPDWindowLayout)
+        // so the next valid two-finger sequence is never stranded behind a stale lockout.
+        engine.reset()
     }
 
     /// Resolves the owner bundle ID of the topmost visible window under `centroidAppKit`
@@ -190,37 +202,70 @@ final class OPDTwoFingerScroll: ObservableObject, OPDTouchConsumer {
     private func targetBundleID(atAppKitPoint pt: CGPoint) -> String? {
         let quartzPt = CoordHelper.cocoaToQuartz(pt)
         let frontApp = NSWorkspace.shared.frontmostApplication
-        let frontPid = frontApp?.processIdentifier ?? 0
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        let ownInteractiveWindowNumbers = Set(
+            NSApplication.shared.windows
+                .filter { $0.isVisible && !$0.ignoresMouseEvents }
+                .map(\.windowNumber)
+        )
 
-        if let windows = CGWindowListCopyWindowInfo(
+        guard let rawWindows = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
-        ) as? [[String: Any]] {
-            for info in windows {
-                let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-                let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
-                guard pid > 0 else { continue }
-                let eligibleLayer = (layer == 0) || (layer > 0 && layer <= 20 && pid == frontPid)
-                guard eligibleLayer else { continue }
-                guard ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0) > 0.05,
-                      let bounds = info[kCGWindowBounds as String] as? NSDictionary,
-                      let rect = CGRect(dictionaryRepresentation: bounds),
-                      rect.width >= 40, rect.height >= 40,
-                      rect.contains(quartzPt) else {
-                    continue
-                }
-                if let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
-                   !bundleID.isEmpty {
-                    return bundleID
-                }
-            }
+        ) as? [[String: Any]] else {
+            return OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+                atQuartzPoint: quartzPt,
+                windows: nil,
+                frontAppBundleID: frontApp?.bundleIdentifier,
+                ownBundleID: OPDTouchConstants.bundleID
+            )
         }
-        return frontApp?.bundleIdentifier
+
+        var pidBundleCache: [Int32: String?] = [:]
+        var candidates: [OPDTwoFingerScrollWindowCandidate] = []
+        candidates.reserveCapacity(rawWindows.count)
+
+        for info in rawWindows {
+            let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds) else {
+                continue
+            }
+            let winNumber = (info[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
+            let isOwnClickThrough = (pid == ownPid) && !ownInteractiveWindowNumbers.contains(winNumber)
+            let bundleID: String?
+            if let cached = pidBundleCache[pid] {
+                bundleID = cached
+            } else {
+                let resolved = (pid == ownPid)
+                    ? OPDTouchConstants.bundleID
+                    : NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+                pidBundleCache.updateValue(resolved, forKey: pid)
+                bundleID = resolved
+            }
+            candidates.append(OPDTwoFingerScrollWindowCandidate(
+                pid: pid,
+                layer: layer,
+                alpha: alpha,
+                boundsQuartz: rect,
+                bundleID: bundleID,
+                isClickThrough: isOwnClickThrough
+            ))
+        }
+
+        return OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+            atQuartzPoint: quartzPt,
+            windows: candidates,
+            frontAppBundleID: frontApp?.bundleIdentifier,
+            ownBundleID: OPDTouchConstants.bundleID
+        )
     }
 
     private func postScrollEvent(_ ev: OPDTwoFingerScrollEvent) {
         guard !IsSecureEventInputEnabled(), AXIsProcessTrusted() else {
-            engine.cancel()
+            engine.reset()
             return
         }
         let quartzPt = CoordHelper.cocoaToQuartz(ev.centroidAppKit)

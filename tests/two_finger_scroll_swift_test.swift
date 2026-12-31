@@ -8,7 +8,9 @@
 //   6. 3/4/5-finger lockout including staggered 3->2->1 liftoff
 //   7. Staggered 0->1->2 acquisition and post-scroll 2->1->2 bounce lockout
 //   8. Excluded rect (virtual keyboard / own UI) rejection
-//   9. Cancel (while touching vs while idle) and full reset state transitions
+//   9. Reset recovery without intervening lift frame (OPDTouchSession waitForLift contract)
+//  10. Pure Z-order window target resolver (own panels, Desktop, Dock/menus/system overlays, split-screen, fallback)
+//  11. Boundary safety (duplicate IDs, non-finite coords, effectiveGain clamping, punctuation-only allowlist)
 
 import CoreGraphics
 import Foundation
@@ -41,7 +43,9 @@ struct TwoFingerScrollSwiftTest {
         testMultiFingerLockout()
         testStaggeredStartAndBounceLockout()
         testExcludedRectAndAppFilter()
-        testCancelAndReset()
+        testResetRecoveryWithoutLiftFrame()
+        testWindowZOrderTargetResolution()
+        testBoundarySafety()
 
         if failures > 0 {
             fputs("FAILED: two_finger_scroll_swift_test (\(failures) failures)\n", stderr)
@@ -75,6 +79,12 @@ struct TwoFingerScrollSwiftTest {
         check(OPDTwoFingerScrollPolicy.shouldHandleApp(
             scope: .allApps, bundleID: "com.apple.Safari", allowlist: defaults),
             "allApps allows third-party and system apps other than self")
+        check(!OPDTwoFingerScrollPolicy.shouldHandleApp(
+            scope: .allApps, bundleID: nil, allowlist: defaults),
+            "allApps rejects nil bundle ID (Desktop / occluding system surface)")
+        check(!OPDTwoFingerScrollPolicy.shouldHandleApp(
+            scope: .allApps, bundleID: "com.apple.dock", allowlist: defaults),
+            "allApps rejects Dock system overlay")
 
         let wild = ["2dust.*", "*"]
         check(OPDTwoFingerScrollPolicy.shouldHandleApp(
@@ -262,32 +272,210 @@ struct TwoFingerScrollSwiftTest {
         check(appChecks == 1, "rejected app is not re-queried until full lift")
     }
 
-    private static func testCancelAndReset() {
+    private static func testResetRecoveryWithoutLiftFrame() {
         let cfg = OPDTwoFingerScrollConfig(naturalScroll: true, scrollScale: 0.5)
         var eng = OPDTwoFingerScrollEngine()
 
-        // Scenario A: cancel while idle must NOT lock out the next gesture
-        eng.cancel()
+        // Active two-finger scroll interrupted by OPDTouchSession.cancelTouches() -> engine.reset().
+        // OPDTouchSession.waitForLift swallows the subsequent count==0 lift frame, so the next
+        // gesture arrives directly as a fresh 2-finger sequence with NO intervening [] frame.
         _ = eng.process(twoPts(200, 300, 260, 300), config: cfg)
-        let afterIdleCancel = eng.process(twoPts(200, 320, 260, 320), config: cfg)
-        check(afterIdleCancel != nil && afterIdleCancel!.deltaY < 0,
-              "cancel while idle does not block subsequent 2-finger scroll")
+        let beforeReset = eng.process(twoPts(200, 320, 260, 320), config: cfg)
+        check(beforeReset != nil && eng.isScrolling, "scroll active prior to cancellation")
 
-        // Scenario B: cancel while touching MUST lock out until full lift
-        eng.cancel()
-        check(!eng.isScrolling, "cancel clears active scroll")
-        check(eng.process(twoPts(200, 350, 260, 350), config: cfg) == nil,
-              "cancel while touching locks out remaining frames until lift")
-        _ = eng.process([], config: cfg)
-        _ = eng.process(twoPts(200, 300, 260, 300), config: cfg)
-        let recovered = eng.process(twoPts(200, 320, 260, 320), config: cfg)
-        check(recovered != nil && recovered!.deltaY < 0, "scroll recovers after lift following cancel")
+        eng.reset()
+        check(!eng.isScrolling, "reset clears active scroll immediately")
 
-        // Full reset clears even an active lockout
-        eng.cancel()
+        // Next fresh two-finger gesture arrives WITHOUT an intervening [] lift frame
+        check(eng.process(twoPts(200, 300, 260, 300), config: cfg) == nil,
+              "fresh 2-finger sequence after reset acquires cleanly without [] frame")
+        let afterReset = eng.process(twoPts(200, 320, 260, 320), config: cfg)
+        check(afterReset != nil && afterReset!.deltaY < 0 && afterReset!.isScrollStart,
+              "fresh 2-finger sequence after reset scrolls cleanly with no stuck lockout")
+
+        // Reset also clears an active 3-finger or pinch lockout with no intervening [] frame
+        let three = [
+            OPDTouchPoint(id: 1, position: CGPoint(x: 200, y: 300)),
+            OPDTouchPoint(id: 2, position: CGPoint(x: 250, y: 300)),
+            OPDTouchPoint(id: 3, position: CGPoint(x: 300, y: 300)),
+        ]
+        _ = eng.process(three, config: cfg)
         eng.reset()
         _ = eng.process(twoPts(200, 300, 260, 300), config: cfg)
-        let afterReset = eng.process(twoPts(200, 320, 260, 320), config: cfg)
-        check(afterReset != nil && afterReset!.deltaY < 0, "reset clears lockout completely")
+        let afterLockoutReset = eng.process(twoPts(200, 320, 260, 320), config: cfg)
+        check(afterLockoutReset != nil && afterLockoutReset!.deltaY < 0,
+              "reset clears 3-finger lockout without requiring [] frame")
+    }
+
+    private static func testWindowZOrderTargetResolution() {
+        let full = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let leftHalf = CGRect(x: 0, y: 0, width: 600, height: 800)
+        let rightHalf = CGRect(x: 600, y: 0, width: 600, height: 800)
+        let popoverRect = CGRect(x: 800, y: 40, width: 350, height: 300)
+        let dockRect = CGRect(x: 200, y: 730, width: 800, height: 70)
+        let menuRect = CGRect(x: 300, y: 200, width: 240, height: 300)
+
+        let v2ray = OPDTwoFingerScrollWindowCandidate(
+            pid: 101, layer: 0, boundsQuartz: full, bundleID: "2dust.v2rayN"
+        )
+
+        // 1. Own floating popover (layer 1501) occludes allowlisted v2rayN underneath
+        let ownPopover = OPDTwoFingerScrollWindowCandidate(
+            pid: 50, layer: 1501, boundsQuartz: popoverRect, bundleID: "org.unixnu.OPDTouchControl"
+        )
+        check(OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+            atQuartzPoint: CGPoint(x: 900, y: 150),
+            windows: [ownPopover, v2ray],
+            frontAppBundleID: "2dust.v2rayN"
+        ) == nil, "own floating popover at layer 1501 occludes v2rayN underneath")
+
+        // 2. Own FullScreenHandle (layer 3) returns ownBundleID (never pierces to v2rayN)
+        let ownHandle = OPDTwoFingerScrollWindowCandidate(
+            pid: 50, layer: 3, boundsQuartz: popoverRect, bundleID: "org.unixnu.OPDTouchControl"
+        )
+        check(OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+            atQuartzPoint: CGPoint(x: 900, y: 150),
+            windows: [ownHandle, v2ray],
+            frontAppBundleID: "2dust.v2rayN"
+        ) == "org.unixnu.OPDTouchControl", "own layer-3 panel stops fallthrough and returns ownBundleID")
+
+        // 3. Own click-through HUD does NOT occlude v2rayN underneath
+        let ownHud = OPDTwoFingerScrollWindowCandidate(
+            pid: 50, layer: 1000, boundsQuartz: popoverRect,
+            bundleID: "org.unixnu.OPDTouchControl", isClickThrough: true
+        )
+        check(OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+            atQuartzPoint: CGPoint(x: 900, y: 150),
+            windows: [ownHud, v2ray],
+            frontAppBundleID: "2dust.v2rayN"
+        ) == "2dust.v2rayN", "own click-through HUD lets touches reach v2rayN underneath")
+
+        // 4. Empty Desktop returns nil (does NOT fall back to frontAppBundleID)
+        let v2rayLeft = OPDTwoFingerScrollWindowCandidate(
+            pid: 101, layer: 0, boundsQuartz: leftHalf, bundleID: "2dust.v2rayN"
+        )
+        check(OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+            atQuartzPoint: CGPoint(x: 900, y: 400),
+            windows: [v2rayLeft],
+            frontAppBundleID: "2dust.v2rayN"
+        ) == nil, "empty Desktop returns nil instead of falling back to frontApp")
+
+        // 5. Dock, NSMenu, Notification Center, Control Center, Spotlight occlude v2rayN
+        let dock = OPDTwoFingerScrollWindowCandidate(
+            pid: 20, layer: 20, boundsQuartz: dockRect, bundleID: "com.apple.dock"
+        )
+        check(OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+            atQuartzPoint: CGPoint(x: 500, y: 760),
+            windows: [dock, v2ray],
+            frontAppBundleID: "2dust.v2rayN"
+        ) == nil, "Dock occludes v2rayN")
+
+        let nsMenu = OPDTwoFingerScrollWindowCandidate(
+            pid: 101, layer: 101, boundsQuartz: menuRect, bundleID: "2dust.v2rayN"
+        )
+        check(OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+            atQuartzPoint: CGPoint(x: 350, y: 260),
+            windows: [nsMenu, v2ray],
+            frontAppBundleID: "2dust.v2rayN"
+        ) == nil, "native NSMenu (layer 101) occludes v2rayN even when owned by v2rayN")
+
+        let notifCenter = OPDTwoFingerScrollWindowCandidate(
+            pid: 21, layer: 25, boundsQuartz: popoverRect, bundleID: "com.apple.notificationcenterui"
+        )
+        check(OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+            atQuartzPoint: CGPoint(x: 900, y: 150),
+            windows: [notifCenter, v2ray],
+            frontAppBundleID: "2dust.v2rayN"
+        ) == nil, "Notification Center occludes v2rayN")
+
+        let controlCenter = OPDTwoFingerScrollWindowCandidate(
+            pid: 22, layer: 1000, boundsQuartz: popoverRect, bundleID: "com.apple.controlcenter"
+        )
+        check(OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+            atQuartzPoint: CGPoint(x: 900, y: 150),
+            windows: [controlCenter, v2ray],
+            frontAppBundleID: "2dust.v2rayN"
+        ) == nil, "Control Center (even above layer 105) occludes v2rayN")
+
+        // 6. Split-screen background allowlisted app targeting while Safari is frontmost
+        let safariLeft = OPDTwoFingerScrollWindowCandidate(
+            pid: 200, layer: 0, boundsQuartz: leftHalf, bundleID: "com.apple.Safari"
+        )
+        let v2rayRight = OPDTwoFingerScrollWindowCandidate(
+            pid: 101, layer: 0, boundsQuartz: rightHalf, bundleID: "2dust.v2rayN"
+        )
+        check(OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+            atQuartzPoint: CGPoint(x: 900, y: 400),
+            windows: [safariLeft, v2rayRight],
+            frontAppBundleID: "com.apple.Safari"
+        ) == "2dust.v2rayN", "split-screen background v2rayN is targeted accurately")
+
+        // 7. Nil-bundleID occluding window stops fallthrough (never pierces to v2rayN behind it)
+        let unbundled = OPDTwoFingerScrollWindowCandidate(
+            pid: 300, layer: 0, boundsQuartz: menuRect, bundleID: nil
+        )
+        check(OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+            atQuartzPoint: CGPoint(x: 350, y: 260),
+            windows: [unbundled, v2ray],
+            frontAppBundleID: "2dust.v2rayN"
+        ) == nil, "nil-bundleID layer-0 window stops fallthrough")
+
+        // 8. Invisible / tiny helper windows are skipped cleanly
+        let tiny = OPDTwoFingerScrollWindowCandidate(
+            pid: 301, layer: 0, boundsQuartz: CGRect(x: 340, y: 250, width: 20, height: 20), bundleID: nil
+        )
+        let faint = OPDTwoFingerScrollWindowCandidate(
+            pid: 302, layer: 0, alpha: 0.01, boundsQuartz: menuRect, bundleID: nil
+        )
+        check(OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+            atQuartzPoint: CGPoint(x: 350, y: 260),
+            windows: [tiny, faint, v2ray],
+            frontAppBundleID: "com.apple.Safari"
+        ) == "2dust.v2rayN", "tiny and near-transparent windows do not occlude v2rayN")
+
+        // 9. windows == nil falls back to frontAppBundleID
+        check(OPDTwoFingerScrollPolicy.resolveTargetBundleID(
+            atQuartzPoint: CGPoint(x: 500, y: 400),
+            windows: nil,
+            frontAppBundleID: "2dust.v2rayN"
+        ) == "2dust.v2rayN", "windows == nil falls back to frontAppBundleID")
+    }
+
+    private static func testBoundarySafety() {
+        let cfg = OPDTwoFingerScrollConfig(naturalScroll: true, scrollScale: 0.5)
+        var eng = OPDTwoFingerScrollEngine()
+
+        // Duplicate contact IDs rejected cleanly
+        check(eng.process(twoPts(200, 300, 260, 300, id0: 5, id1: 5), config: cfg) == nil,
+              "duplicate contact IDs emit nil")
+        check(eng.process(twoPts(200, 330, 260, 330, id0: 5, id1: 5), config: cfg) == nil,
+              "duplicate contact IDs never unlock scroll")
+
+        // Non-finite coordinates rejected upfront on acquisition and mid-scroll
+        eng.reset()
+        check(eng.process(twoPts(.nan, 300, 260, 300), config: cfg) == nil,
+              "NaN coordinate rejected on acquisition")
+        check(eng.process(twoPts(200, .infinity, 260, 300), config: cfg) == nil,
+              "Inf coordinate rejected on acquisition")
+        _ = eng.process(twoPts(200, 300, 260, 300), config: cfg)
+        let ok = eng.process(twoPts(200, 320, 260, 320), config: cfg)
+        check(ok != nil && ok!.deltaY < 0, "valid gesture still works after rejected non-finite frames")
+        check(eng.process(twoPts(.nan, 340, 260, 340), config: cfg) == nil,
+              "NaN mid-scroll clears pair safely")
+        check(!eng.isScrolling, "isScrolling cleared on non-finite mid-scroll frame")
+
+        // effectiveGain() clamping for NaN, <0, >1
+        let nanGain = OPDTwoFingerScrollConfig(scrollScale: .nan).effectiveGain()
+        let defaultGain = OPDTwoFingerScrollConfig(scrollScale: 0.45).effectiveGain()
+        let lowGain = OPDTwoFingerScrollConfig(scrollScale: -5.0).effectiveGain()
+        let highGain = OPDTwoFingerScrollConfig(scrollScale: 9.0).effectiveGain()
+        check(abs(nanGain - defaultGain) < 1e-9, "NaN scrollScale falls back to default 0.45")
+        check(abs(lowGain - 0.65) < 1e-9, "negative scrollScale clamps to 0.65")
+        check(abs(highGain - 2.25) < 1e-9, "oversized scrollScale clamps to 2.25")
+
+        // normalizeAllowlist on empty and punctuation-only strings
+        check(OPDTwoFingerScrollPolicy.normalizeAllowlist("").isEmpty, "empty allowlist string normalizes to []")
+        check(OPDTwoFingerScrollPolicy.normalizeAllowlist(" , ; \n\t , ").isEmpty,
+              "punctuation/whitespace-only allowlist string normalizes to []")
     }
 }
