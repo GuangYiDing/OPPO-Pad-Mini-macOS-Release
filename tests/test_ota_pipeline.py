@@ -1268,6 +1268,232 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
                     else:
                         os.environ["LANG"] = prev_lang
 
+    def test_legacy_lfn_volume_label_esp_stage_next_and_promote_succeed(self) -> None:
+        """Issue #463: Legacy ESP with FSKit/mtools LFN volume label triggers fsck_msdos -n rc=206;
+        stage-next must NOT abort before staging pendingCommit companions, and promote-stable must succeed."""
+        if sys.platform != "darwin" or not Path("/sbin/fsck_msdos").is_file():
+            self.skipTest("macOS fsck_msdos required")
+
+        work = self.td / "issue463-lfn-esp"
+        work.mkdir()
+        esp_img = work / "legacy-esp.fat32.img"
+        support_dir = work / "support"
+        support_dir.mkdir()
+
+        old_kernel = b"OLD_KERNEL_V054_" * 1024
+        old_adt = b"OLD_ADT_V054_" * 256
+        new_kernel = b"NEW_KERNEL_V055_" * 1024
+        new_adt = b"NEW_ADT_V055_" * 256
+        shared_vroot = b"SHARED_VROOT_463_" * 512
+        shared_gpu = b"SHARED_GPU_463_" * 512
+        shared_tc = b"SHARED_TC_463_" * 512
+        tmpl_toml = TMPL_TOML.read_text(encoding="utf-8").replace("@KERNEL_ARGS@", "cpus=8 smp=1 old-stable=1").encode("utf-8")
+
+        esp_files = {
+            "EFI/UniXNU/unixnu.toml": tmpl_toml,
+            "EFI/UniXNU/Payloads/kernel-stable.macho": old_kernel,
+            "EFI/UniXNU/Payloads/kernel-stable.macho.adt": old_adt,
+            "EFI/UniXNU/Payloads/kernel-stable.macho.vroot": shared_vroot,
+            "EFI/UniXNU/Payloads/kernel-stable.macho.trustcache": shared_tc,
+            "EFI/UniXNU/Payloads/kernel-stable.macho.gpuaddon": shared_gpu,
+            "EFI/UniXNU/Payloads/kernel-next.macho": old_kernel,
+            "EFI/UniXNU/Payloads/kernel-next.macho.adt": old_adt,
+            "EFI/UniXNU/Payloads/kernel-next.macho.vroot": shared_vroot,
+            "EFI/UniXNU/Payloads/kernel-next.macho.trustcache": shared_tc,
+            "EFI/UniXNU/Payloads/kernel-next.macho.gpuaddon": shared_gpu,
+        }
+
+        # Create a REAL FAT32 image with an LFN entry attached to the volume label:
+        # first try LC_ALL=C mformat (reproduces Homebrew mtools 4.0.51 directly), and if
+        # host mtools is clean, inject a real LFN directory entry immediately before the
+        # root volume-label entry (0x08 attr) so real /sbin/fsck_msdos -n reproduces rc=206.
+        mformat_bin = shutil.which("mformat")
+        created_lfn = False
+        if mformat_bin and shutil.which("mmd") and shutil.which("mcopy"):
+            c_env = dict(os.environ, LC_ALL="C", LANG="C")
+            esp_img.write_bytes(b"\x00" * (36 * 1024 * 1024))
+            subprocess.run([mformat_bin, "-i", str(esp_img), "-F", "-v", "UNIXNU_ESP", "::"], env=c_env, check=True)
+            created_dirs: set[str] = set()
+            for rel, data in esp_files.items():
+                parts = rel.strip("/").split("/")
+                cur = ""
+                for d in parts[:-1]:
+                    cur = f"{cur}/{d}" if cur else d
+                    if cur not in created_dirs:
+                        subprocess.run(["mmd", "-i", str(esp_img), f"::/{cur}"], env=c_env, check=True)
+                        created_dirs.add(cur)
+                with tempfile.NamedTemporaryFile(delete=False) as tf:
+                    tf.write(data)
+                    tmp_name = tf.name
+                try:
+                    subprocess.run(["mcopy", "-o", "-i", str(esp_img), tmp_name, f"::/{rel}"], env=c_env, check=True)
+                finally:
+                    os.unlink(tmp_name)
+            probe = subprocess.run(["/sbin/fsck_msdos", "-n", str(esp_img)], capture_output=True, text=True)
+            created_lfn = (
+                probe.returncode != 0
+                and "Warning: Invalid long filename entry for volume label" in probe.stdout
+            )
+        if not created_lfn:
+            make_fat32_image(esp_img, 36, esp_files)
+            raw = bytearray(esp_img.read_bytes())
+            bps, spc, rsvd, nfats = struct.unpack_from("<HBHB", raw, 11)
+            fatsz = struct.unpack_from("<I", raw, 36)[0]
+            root_clus = struct.unpack_from("<I", raw, 44)[0]
+            root_off = (rsvd + nfats * fatsz + (root_clus - 2) * spc) * bps
+            # Shift existing root directory entries down by 32 bytes and insert an LFN entry
+            # directly before the 0x08 volume label entry at slot 0.
+            root_cluster = bytearray(raw[root_off : root_off + bps * spc])
+            vol_entry = bytes(root_cluster[0:32])
+            self.assertEqual(vol_entry[11], 0x08, "expected FAT32 volume label at root entry 0")
+            chk = 0
+            for b in vol_entry[:11]:
+                chk = (((chk & 1) << 7) + (chk >> 1) + b) & 0xFF
+            lfn = bytearray(32)
+            lfn[0] = 0x41  # last LFN entry #1
+            lfn[11] = 0x0F  # ATTR_LONG_NAME
+            lfn[13] = chk
+            name_u16 = "UNIXNU_ESP\x00".encode("utf-16-le") + b"\xff\xff\xff\xff"
+            lfn[1:11] = name_u16[0:10]
+            lfn[14:26] = name_u16[10:22]
+            lfn[28:32] = name_u16[22:26]
+            new_cluster = bytes(lfn) + bytes(root_cluster[:-32])
+            raw[root_off : root_off + len(new_cluster)] = new_cluster
+            esp_img.write_bytes(bytes(raw))
+            probe = subprocess.run(["/sbin/fsck_msdos", "-n", str(esp_img)], capture_output=True, text=True)
+            self.assertNotEqual(probe.returncode, 0, "fixture must trigger fsck_msdos -n non-zero exit")
+            self.assertIn("Warning: Invalid long filename entry for volume label", probe.stdout)
+
+        # Build a signed .opdpkg containing a kernel + companion app
+        seed = os.urandom(32)
+        key_file = work / "test463.ed25519.key"
+        key_file.write_text(seed.hex() + "\n", encoding="utf-8")
+        apps_dir = work / "Apps"
+        old_app = apps_dir / "OPDTouchControl.app"
+        (old_app / "Contents").mkdir(parents=True)
+        (old_app / "Contents/version.txt").write_text("v0.5.4", encoding="utf-8")
+        new_app = work / "AppBuild" / "OPDTouchControl.app"
+        (new_app / "Contents").mkdir(parents=True)
+        (new_app / "Contents/version.txt").write_text("v0.5.5", encoding="utf-8")
+        boot_img = work / "opd2515-v0.5.5-boot.img"
+        make_synthetic_boot_img(
+            boot_img,
+            {
+                "kernel.macho": new_kernel,
+                "kernel.macho.adt": new_adt,
+                "kernel.macho.vroot": shared_vroot,
+                "kernel.macho.trustcache": shared_tc,
+                "kernel.macho.gpuaddon": shared_gpu,
+            },
+            "cpus=8 smp=1 opd-test=463",
+        )
+        ota_out = work / "ota-out"
+        res_manifest = subprocess.run(
+            [
+                sys.executable, str(BUILD_MANIFEST_PY),
+                "--boot-img", str(boot_img),
+                "--release", "v0.5.5",
+                "--channel", "stable",
+                "--git-sha", "9f465b00",
+                "--min-efi-version", "0x3d,0x3e-74ed59f",
+                "--key", str(key_file),
+                "--companion", f"OPDTouchControl:org.unixnu.OPDTouchControl:{old_app}:{new_app}",
+                "--out", str(ota_out),
+                "--pack-opdpkg",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        pub_hex = [
+            ln.split("->")[-1].strip()
+            for ln in res_manifest.stdout.splitlines()
+            if "Ed25519 Public Key" in ln
+        ][0]
+        opdpkg = ota_out / "opd2515-v0.5.5.opdpkg"
+
+        env_base = {
+            "OPD_OTA_MOCK_ESP_IMG": str(esp_img),
+            "OPD_OTA_SUPPORT_DIR": str(support_dir),
+            "OPD_OTA_PUBKEY_HEX": pub_hex,
+            "OPD_OTA_ALLOW_ADHOC_TEST": "1",
+            "OPD_OTA_MOCK_EFI_VERSION": "0x3d,0x3e-74ed59f",
+            "OPD_OTA_MOCK_BUILD_INFO": "release=v0.5.4 git=11111111 abi=v1 boot=esp vroot=none esp_found=1 esp_rw=0",
+            "OPD_OTA_MOCK_BOOT_GUARD": "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=1 raw=0x0",
+        }
+
+        # 1. stage-next MUST succeed AND write pendingCommit (companions NOT skipped!)
+        rc, st = self._run_updater(["stage-next", "--local", str(opdpkg), "--json"], env_base)
+        self.assertEqual(rc, 0, st)
+        self.assertTrue(st["ok"], st)
+        self.assertEqual(st["data"]["defaultEntry"], "macos-next")
+        self.assertIsNotNone(st["data"].get("pendingCommit"), "pendingCommit companions must be staged after benign LFN warning")
+        self.assertEqual(st["data"]["pendingCommit"]["release"], "v0.5.5")
+
+        # 2. promote-stable on the same legacy ESP MUST also succeed
+        env_promote = dict(env_base)
+        env_promote["OPD_OTA_MOCK_BUILD_INFO"] = "release=v0.5.5 git=9f465b00 abi=v1 boot=esp vroot=none esp_found=1 esp_rw=0"
+        env_promote["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=next pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=1 raw=0x0"
+        # Clear pendingCommit as if commit-pending already ran on boot
+        state_file = support_dir / "state.json"
+        st_json = json.loads(state_file.read_text(encoding="utf-8"))
+        st_json.pop("pendingCommit", None)
+        state_file.write_text(json.dumps(st_json), encoding="utf-8")
+
+        rc_p, st_p = self._run_updater(["promote-stable", "--json"], env_promote)
+        self.assertEqual(rc_p, 0, st_p)
+        self.assertTrue(st_p["ok"], st_p)
+        self.assertEqual(st_p["data"]["defaultEntry"], "macos-stable")
+        self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/kernel-stable.macho"), new_kernel)
+
+    def test_default_workspace_space_free_and_legacy_tool_fallback(self) -> None:
+        """Issue #438: OPDLocalBuilderBridge.workspaceURL defaults to space-free /Library/OPDUpdater/builder,
+        while honoring explicit overrides and finding legacy zstd/python before migration."""
+        probe_src = self.td / "probe_ws.swift"
+        probe_src.write_text(
+            """import Foundation
+@main struct ProbeWS {
+    static func main() {
+        print(OPDLocalBuilderBridge.defaultWorkspaceURL.path)
+        print(OPDLocalBuilderBridge.legacyWorkspaceURL.path)
+        print(OPDLocalBuilderBridge.workspaceURL.path)
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        probe_bin = self.td / "probe_ws"
+        sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
+        subprocess.run(
+            [
+                "swiftc", "-parse-as-library", "-sdk", sdk,
+                str(UPDATER_DIR.parent / "OPDTouchControl" / "OPDL10n.swift"),
+                str(UPDATER_DIR / "OPDUpdaterCore.swift"),
+                str(UPDATER_DIR / "OPDUpdaterSystem.swift"),
+                str(probe_src),
+                "-framework", "Foundation", "-framework", "CryptoKit",
+                "-framework", "IOKit", "-framework", "Security",
+                "-o", str(probe_bin),
+            ],
+            check=True,
+        )
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("OPD_OTA_BUILDER_ROOT", "OPD_OTA_SUPPORT_DIR")}
+        lines = subprocess.check_output([str(probe_bin)], env=clean_env, text=True).splitlines()
+        self.assertEqual(lines, [
+            "/Library/OPDUpdater/builder",
+            "/Library/Application Support/OPDUpdater/builder",
+            "/Library/OPDUpdater/builder",
+        ])
+        self.assertFalse(any(ch.isspace() for ch in lines[0]))
+
+        # OPD_OTA_SUPPORT_DIR still isolates tests cleanly
+        sup_env = dict(clean_env, OPD_OTA_SUPPORT_DIR="/tmp/opd-sup-test")
+        sup_lines = subprocess.check_output([str(probe_bin)], env=sup_env, text=True).splitlines()
+        self.assertEqual(sup_lines[2], "/tmp/opd-sup-test/builder")
+
+        # OPD_OTA_BUILDER_ROOT wins over OPD_OTA_SUPPORT_DIR
+        ov_env = dict(sup_env, OPD_OTA_BUILDER_ROOT="/tmp/opd-explicit-ws")
+        ov_lines = subprocess.check_output([str(probe_bin)], env=ov_env, text=True).splitlines()
+        self.assertEqual(ov_lines[2], "/tmp/opd-explicit-ws")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

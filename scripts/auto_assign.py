@@ -56,14 +56,16 @@ SLEEP_PERF_GPU_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^board/opd2515/patches/xnu/0042-opd2515-hide-zero-cpu-frequency-sysctls\.patch$"),
     re.compile(r"^tests/power_thermal_sim_host_test\.cpp$"),
     re.compile(r"^scripts/(sweep_power_matrix|nightly_thermal_battery)\.py$"),
-    # GPU core driver (AGX / Adreno 829 / GMU / Gen8)
-    re.compile(r"^board/opd2515/package/Opd2515Agx(Accelerator\.cpp|BoHold\.h)$"),
+    # GPU core driver (AGX / Adreno 829 / GMU / Gen8 / NativeMetal)
+    re.compile(r"^board/opd2515/package/Opd2515Agx(Accelerator\.cpp|BoHold\.h|NmFallback\.h|Surface\.h)$"),
     re.compile(r"^board/opd2515/package/Opd2515GpuProbe\.cpp$"),
     re.compile(r"^board/opd2515/package/Opd2515Gen8Regs\.h$"),
     re.compile(r"^board/opd2515/configs/gpu-firmware\.pins$"),
     re.compile(r"^board/opd2515/configs/NativeAdrenoMetal\.primelist$"),
     re.compile(r"^board/opd2515/patches/xnu/0029-upstream-macos-gpu-bundles-sandbox-map\.patch$"),
-    re.compile(r"^tests/agx_bo_hold_host_test\.cpp$"),
+    re.compile(r"^scripts/(nativemetal|verify_metal_parity)\.py$"),
+    re.compile(r"^tools/tablet/verify_metal_parity\.mm$"),
+    re.compile(r"^tests/(agx_.*_host_test\.cpp|test_(nativemetal|metal_parity)\.py)$"),
 )
 
 APPLE_ECOSYSTEM_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -91,6 +93,7 @@ SLEEP_PERF_GPU_SCOPES = {
     "gpu",
     "agx",
     "adreno",
+    "nativemetal",
     "gmu",
     "gen8",
     "lpm",
@@ -213,7 +216,7 @@ SLEEP_PERF_GPU_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # Terms that are strong signals in titles, but noisy when casually mentioned in long bodies
 SLEEP_PERF_GPU_TITLE_ONLY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("title_sleep_gpu", re.compile(r"(?:\bulps\b|\badrenometal\b)", re.IGNORECASE)),
+    ("title_sleep_gpu", re.compile(r"(?:\bulps\b|\badrenometal\b|\bnativemetal\b|\bnmadrenometal\b)", re.IGNORECASE)),
 )
 
 APPLE_ECOSYSTEM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (

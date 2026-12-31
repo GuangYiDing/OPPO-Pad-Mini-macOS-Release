@@ -315,6 +315,15 @@ class AutoAssignPrTests(unittest.TestCase):
             data = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(data["assignees_to_add"], ["GuangYiDing"])
 
+    def test_nativemetal_files_and_scope_route_to_gpu_owner(self) -> None:
+        for path in ("scripts/nativemetal.py", "scripts/verify_metal_parity.py",
+                     "tools/tablet/verify_metal_parity.mm", "tests/test_metal_parity.py",
+                     "board/opd2515/package/Opd2515AgxSurface.h"):
+            res = aa.evaluate_auto_assign(kind="pr", title="chore: update", body="", changed_files=[path])
+            self.assertEqual(res["desired_assignees"], ["Songyt1110"], path)
+        res_scope = aa.evaluate_auto_assign(kind="pr", title="feat(nativemetal): sync upstream", body="")
+        self.assertEqual(res_scope["desired_assignees"], ["Songyt1110"])
+
 
 class WorkflowWiringTests(unittest.TestCase):
     def test_workflows_wire_auto_assign_safely(self) -> None:

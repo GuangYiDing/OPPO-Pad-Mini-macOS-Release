@@ -360,6 +360,10 @@ sysctl() { echo "call sysctl $# $*"; }
         self.assertNotIn("composedMessage", collect_logs.UNIFIED_LOG_PREDICATE)
         self.assertIn("eventMessage CONTAINS", collect_logs.UNIFIED_LOG_PREDICATE)
         self.assertIn("NativeAdrenoMetal", collect_logs.GPU_METAL_LOG_PREDICATE)
+        for token in ("NMAdrenoMetal", "nmv2-wscap", "[NM-PROF", "agx: routing:"):
+            self.assertIn(token, collect_logs.GPU_METAL_LOG_PREDICATE)
+            self.assertIn(token, collect_logs.UNIFIED_LOG_PREDICATE)
+            self.assertIn(token, collect_logs._topic_shell_script("gpu"))
 
     def test_collect_fastboot_and_triage_flags_detect_canoe_abl_false_positive_and_failed_getvar_all(self) -> None:
         with tempfile.TemporaryDirectory() as td:
