@@ -108,7 +108,8 @@ UPSTREAM_NATIVEMETAL_PARAMS_FLAGS: dict[str, int] = {
     "UBWC_COMPANION_STATE": 1 << 12,
 }
 
-# Authoritative fork GuangYiDing/NativeMetal (opd2515 @ 5b5e2af2) abi.rs::params_flags bit mask map.
+# Authoritative fork GuangYiDing/NativeMetal (opd2515 @ 342da753, PR #2) abi.rs::params_flags bit mask map.
+# Upstream bits 0..12 are preserved verbatim; OPD2515-private flags live at bits 24..26.
 FORK_OPD2515_NATIVEMETAL_PARAMS_FLAGS: dict[str, int] = {
     "HOST_IMPORT": 1 << 0,
     "OWNED_COHERENT": 1 << 1,
@@ -119,9 +120,13 @@ FORK_OPD2515_NATIVEMETAL_PARAMS_FLAGS: dict[str, int] = {
     "SUBMIT_MANIFEST_FLEX": 1 << 6,
     "IMPORT_RW_COHERENT": 1 << 7,
     "IMPORT_UNCACHED_PROBE": 1 << 8,
-    "NM_ABI_FLAG_KERNEL_FULL_EPILOGUE": 1 << 9,
-    "NM_ABI_FLAG_WS_MARK": 1 << 10,
+    "SCANOUT_CANCEL_RETURN": 1 << 9,
+    "DPU_UBWC_MODE_LO": 1 << 10,
+    "DPU_UBWC_MODE_HI": 1 << 11,
+    "UBWC_COMPANION_STATE": 1 << 12,
     "SURFACE_LOCK_WAITS": 1 << 24,
+    "NM_ABI_FLAG_KERNEL_FULL_EPILOGUE": 1 << 25,
+    "NM_ABI_FLAG_WS_MARK": 1 << 26,
 }
 
 # Target collision-free OPD2515 high-bit private ABI flags (>= bit 24, outside upstream bits 0..12).
@@ -268,14 +273,14 @@ def audit_abi_contracts(
             f"kernel/upstream ABI bit {col['bit']} collision: {col['left']} vs {col['right']}"
         )
 
-    # 4. Detect upstream vs fork opd2515 bit collisions (documented Milestone 2 merge blocker)
+    # 4. Upstream vs fork opd2515 ABI bits must be collision-free (fail closed)
     upstream_vs_fork = find_flag_bit_collisions(
         UPSTREAM_NATIVEMETAL_PARAMS_FLAGS, FORK_OPD2515_NATIVEMETAL_PARAMS_FLAGS
     )
     for col in upstream_vs_fork:
-        warnings.append(
+        errors.append(
             f"upstream vs fork NativeMetal bit {col['bit']} ({col['mask']:#x}) collision: "
-            f"{col['left']} vs {col['right']} (must remap fork private bits >= 25 before upstream merge)"
+            f"{col['left']} vs {col['right']}"
         )
 
     # 5. L-18 boot-arg byte budget check on board/opd2515/board.toml

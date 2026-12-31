@@ -179,16 +179,34 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertIn("uint32_t v = 0;", m_ep)
 
     def test_upstream_vs_fork_abi_bit_collision_detection(self) -> None:
-        cols = vmp.find_flag_bit_collisions(
-            vmp.UPSTREAM_NATIVEMETAL_PARAMS_FLAGS,
-            vmp.FORK_OPD2515_NATIVEMETAL_PARAMS_FLAGS,
+        # Synced Fork PR #2 (342da753) must have zero bit collisions with upstream 2ff51c48
+        self.assertEqual(
+            vmp.find_flag_bit_collisions(
+                vmp.UPSTREAM_NATIVEMETAL_PARAMS_FLAGS,
+                vmp.FORK_OPD2515_NATIVEMETAL_PARAMS_FLAGS,
+            ),
+            [],
         )
-        self.assertEqual({c["bit"] for c in cols}, {9, 10})
+        audit = vmp.audit_abi_contracts()
+        self.assertTrue(audit["ok"], audit)
+        self.assertEqual(audit["upstream_vs_fork_collisions"], [])
+        self.assertEqual(audit["warnings"], [])
 
-        remapped_fork = dict(vmp.FORK_OPD2515_NATIVEMETAL_PARAMS_FLAGS)
-        remapped_fork["NM_ABI_FLAG_KERNEL_FULL_EPILOGUE"] = 1 << 25
-        remapped_fork["NM_ABI_FLAG_WS_MARK"] = 1 << 26
-        self.assertEqual(vmp.find_flag_bit_collisions(vmp.UPSTREAM_NATIVEMETAL_PARAMS_FLAGS, remapped_fork), [])
+        # Negative vector: pre-sync Fork layout (private bits on 9/10) must be caught on bits {9, 10}
+        legacy_fork = {
+            k: v
+            for k, v in vmp.FORK_OPD2515_NATIVEMETAL_PARAMS_FLAGS.items()
+            if k not in ("SCANOUT_CANCEL_RETURN", "DPU_UBWC_MODE_LO", "DPU_UBWC_MODE_HI", "UBWC_COMPANION_STATE")
+        }
+        legacy_fork["NM_ABI_FLAG_KERNEL_FULL_EPILOGUE"] = 1 << 9
+        legacy_fork["NM_ABI_FLAG_WS_MARK"] = 1 << 10
+        cols = vmp.find_flag_bit_collisions(vmp.UPSTREAM_NATIVEMETAL_PARAMS_FLAGS, legacy_fork)
+        self.assertEqual({c["bit"] for c in cols}, {9, 10})
+        with patch.object(vmp, "FORK_OPD2515_NATIVEMETAL_PARAMS_FLAGS", legacy_fork):
+            bad_audit = vmp.audit_abi_contracts()
+            self.assertFalse(bad_audit["ok"])
+            self.assertEqual(len(bad_audit["upstream_vs_fork_collisions"]), 2)
+            self.assertTrue(any("upstream vs fork NativeMetal bit" in e for e in bad_audit["errors"]))
 
     def test_l18_boot_args_budget_handles_comments_and_overflow(self) -> None:
         with tempfile.TemporaryDirectory() as td:

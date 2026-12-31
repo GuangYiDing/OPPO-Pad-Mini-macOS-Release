@@ -4,14 +4,14 @@
 
 ---
 
-## 1. 基线快照（2026-12-30）
+## 1. 基线快照与同步状态（2026-12-30）
 
-| 仓库 / 分支 | 基线 Commit | 说明 |
+| 仓库 / 分支 | Commit / PR | 状态与说明 |
 |---|---|---|
-| 上游 `UniXNU/AdrenoMetal` | `a28c12ee` | 已正式标记 Deprecated，仅保留 `--gpu-backend m2v` 回退 |
-| 上游 `UniXNU/NativeMetal` (`main`) | `2ff51c48d99817a3ae586108388e8a3af4cd219b` | 较 OPD2515 Fork 分叉点 `13fdbead` 新增 **17 个提交**（`air-v3 + pso-v1` 统一持久化缓存、UBWC4 生命周期、扫描输出取消等待、UBO specialization 元数据保留、串行 dispatch 写保序、A740 TPL1/UCHE texture barrier 失效） |
-| Fork `GuangYiDing/NativeMetal` (`opd2515`) | `5b5e2af214cdce7d382ed4331344dbbbca9658a6` | 较 `13fdbead` 领先 **71 个提交**：`cpp/pm4-a8xx`（Adreno 829/830/840 命令发射与描述符）、Mesa A8xx `ir3` 补丁、`nm_xr10.h`、`nm_ycbcr.h`、`nm_surface_sync.h`、`nm_ws_capture_skip.h`、`nm_shcache_files.h`、OpenGL/OpenCL 修复、光追与零外部依赖 `tools/build-bundle` |
-| 主仓 `OPPO-Pad-Mini-macOS-Release` | `v0.5.5` + Milestone 1/2 | 默认仍为 `AdrenoMetal@6456b07`；已具备双驱动并存（`scripts/nativemetal.py`）、自动回退（`Opd2515AgxNmFallback.h`）、16 项自动化 A/B Parity 套件（`tools/tablet/verify_metal_parity.mm` + `scripts/verify_metal_parity.py`）与无冲突内核 Hot-Toggle 前置位（`kAGXParamsKernelFullEpilogue = 1u << 25`，默认 OFF） |
+| 上游 `UniXNU/AdrenoMetal` | `a28c12ee` | 已正式标记 Deprecated，仅保留默认回退 |
+| 上游 `UniXNU/NativeMetal` (`main`) | `2ff51c48d99817a3ae586108388e8a3af4cd219b` | **已完整合入 Fork（17 个提交）**：`air-v3 + pso-v1` 持久化缓存、UBWC4 生命周期、`SCANOUT_CANCEL_RETURN`、UBO specialization 元数据保留、串行 dispatch 写保序、A740 TPL1/UCHE texture barrier 失效 |
+| Fork `GuangYiDing/NativeMetal` (`opd2515`) | `342da753117c44004f398a906fce720026aa1945`（[PR #2](https://github.com/GuangYiDing/NativeMetal/pull/2)） | 已完成：① ABI Bit 9/10 → Bit 25/26 迁移；② 上游 `2ff51c48` 17 提交合入；③ A8xx Compute `THREAD128` 双波分发；④ 移植 UniXNU `patches/0017-ir3-no-salu-unfusing-loop-fmad.patch`；⑤ 通过 3 轮零上下文冷视角审查（R1–R3 `PASS`）与全套宿主机单测 / Rust PAC 审计 |
+| 主仓 `OPPO-Pad-Mini-macOS-Release` | 本分支 | 默认仍保持 `AdrenoMetal`（未翻转 `board.toml`）；已同步 `scripts/nativemetal.py` `REVISION` 至 `342da753117c`、对齐 `verify_metal_parity.py audit-abi`（0 冲突）、并加入 `kAGXParamsKernelFullEpilogue = 1u << 25` 热开关（`agx-nm-epilogue=1`，默认 OFF）与 16 项自动化 A/B 对比套件 |
 
 ---
 
@@ -71,7 +71,7 @@
 ### 3.3 `cpp/pm4-a8xx` 同步专项审计项
 上游 `ec29141` 修复了 A740 上 `BlurStateCompute -> CASDFLayer` 跨 pass 纹理 barrier 跳过 `CACHE_CLEAN + CACHE_INVALIDATE7` 导致 TPL1/UCHE 读到旧纹素的问题。合并后必须同步审计 `cpp/pm4-a8xx/src/ib_writer_a8xx.cpp` 的 shader-to-shader texture barrier 路径，并用本仓 `verify_metal_parity` 的 **`P16_Compute_SerialOrder_And_TextureBarrier`** 实机核验。
 
-### 3.4 Fork 侧合并后必跑宿主机验证命令
+### 3.4 Fork 侧合并后必跑宿主机验证命令（PR #2 已全绿）
 ```bash
 python3 tools/verify_schemas.py
 python3 tools/run_a8xx_tests.py
@@ -83,7 +83,24 @@ tools/build-bundle build/out
 
 ---
 
-## 4. 三阶段切换路线与 Go / No-Go 门禁
+## 4. 实机 A/B 验收实证（OPD2515 / ColorOS `16.0.8.310(CN01)` / Android `_a` / 纯内存 RAM 启动）
+
+在同内核 `kernel.macho` + `agx-nm-epilogue=1` 条件下完成 Baseline A（`AdrenoMetal` / Turnip）与 Candidate B v3（`NativeMetal@58d8985` + Patch `0017`；PR #2 最终提交 `342da753117c` 在 `58d8985` 基础上仅追加 R1/R2 冷视角防崩溃/缓存加固提交 `13e7caf`/`342da75` 并已过全套宿主机单测与 PAC 审计，Phase B 翻转默认前再补跑 `342da753117c` 实机 `daily_workload` 复测）实机对照：
+
+| 维度 | Baseline A（Turnip） | Candidate B v1 (`5b5e2af2`) | Candidate B v3 (`58d8985` + Bit 25) | 结论 |
+|---|---:|---:|---:|---|
+| `verify_metal_parity` (P01..P16) | 15 PASS / 1 SKIP (`P06`) | 16/16 PASS | **16/16 PASS**（`P01 62.7ms, P13 5.3ms`） | **PASS（IMPROVED）** |
+| `verify_macos_apis` (10 项) | 10/10 PASS | FAIL (`new_ips=1`) | **10/10 PASS**（`new_ips=0, pid_drift={}`） | **PASS** |
+| `nm-gpubench` (10 项稳态) | **FAIL**（8/10） | 10/10 PASS | **10/10 PASS**（`pass_fusion` wall `0.641 vs 1.349ms`，**2.10× 反超**） | **PASS（反超）** |
+| `nm-glcheck` | 58 PASS, 0 FAIL, 7 SKIP | 58 PASS, 0 FAIL | **58 PASS, 0 FAIL, 7 SKIP** | **PASS** |
+| `bench_low_fps` (7 场景) | `30.5..120.1`（`burst 91.91`） | 2 FAIL | **7/7 PASS**（`burst 93.71`, `glass_blur 99.38`） | **PASS（7/7）** |
+| `OPDMark` Overall | `489.5` | `374.3` | **`504.8`（+3.1% 反超）** | **PASS（反超）** |
+| `OPDMark --only gpu`（配对 E3） | `459.9`（FP32 `1131` / FP16 `2228` / BW `37.1`） | `231.8`（`349 / 353`） | **`577.8`**（FP32 `1809.8` 峰 `2454.7` / FP16 `2922.9` 峰 `3131.0` / BW `60.4 GB/s`；回退 `NM_IR3_ALLOW_SALU_LOOP_FMAD=1` 降至 `261.7`） | **PASS（+25.6% 反超，E3 证实）** |
+| 硬件不变式 | `smmu_err=0` | `smmu_err=0` | **`smmu_err=0, gpu_lost=0, cpulock_late=0, new_ips=0`** | **PASS** |
+
+---
+
+## 5. 三阶段切换路线与 Go / No-Go 门禁
 
 1. **Phase A（当前，零风险并存 A/B）**：`AdrenoMetal` 保持默认；通过 `scripts/nativemetal.py add` 或 `bash scripts/build_and_audit.sh --gpu-backend nativemetal` 构造双驱动 RAM 镜像，跑完 `scripts/verify_metal_parity.py run` + `OPDMark` + `bench_low_fps.py` + `daily_workload.py` 生成基线 A vs 候选 B 的 `compare` 报告。
 2. **Phase B（灰度默认 + 自动回退）**：在全部 Go/No-Go 门禁全绿后，将默认启动参数切换到 NativeMetal，但保留 `NativeAdrenoMetal.bundle` 与 `Opd2515AgxNmFallback.h`（WindowServer 2 次无 swap 退出或亮屏 60 秒无出图自动零重启回退 AdrenoMetal）及 ESP `macos-stable` 双槽保底。

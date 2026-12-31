@@ -44,7 +44,7 @@ from prepare_runtime_inputs import (
 )
 
 SOURCE = "https://github.com/GuangYiDing/NativeMetal.git"
-REVISION = "5b5e2af214cdce7d382ed4331344dbbbca9658a6"  # branch opd2515; the driver is built from exactly this commit
+REVISION = "342da753117c44004f398a906fce720026aa1945"  # branch opd2515 (GuangYiDing/NativeMetal#2); built from this commit
 WORK = ROOT / "work/nativemetal"
 GPU = "Payloads/kernel.macho.gpuaddon"
 TRUST = "Payloads/kernel.macho.trustcache"
