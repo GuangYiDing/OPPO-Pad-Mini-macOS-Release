@@ -365,11 +365,46 @@ struct OpdWifiRecorder {
     }
 };
 
+// Stage6 admits one serial command at a time. Before the Wi-Fi worker starts,
+// that caller may drive the cold bring-up. Afterwards only the worker does I/O.
+struct OpdWifiDebugSlot {
+    enum Owner : uint32_t { Cold, Serial, Worker, Pending, Executing };
+    uint32_t owner = Cold;
+    char command[160] = {}; // Same capacity as Stage6 gWifiDpArg.
+
+    bool takeCold(Owner next) {
+        uint32_t old = Cold;
+        return __atomic_compare_exchange_n(&owner, &old, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    bool idle() const { return __atomic_load_n(&owner, __ATOMIC_ACQUIRE) == Worker; }
+    bool takePending(Owner next) {
+        uint32_t old = Pending;
+        return __atomic_compare_exchange_n(&owner, &old, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    void publish(Owner next) { __atomic_store_n(&owner, next, __ATOMIC_RELEASE); }
+
+    static bool autoAwdl(const char *cmd) {
+        return !strcmp(cmd, "awdl auto on") || !strcmp(cmd, "awdl auto off") || !strcmp(cmd, "awdl auto status");
+    }
+    static bool needsWorker(const char *cmd) {
+        auto is = [cmd](const char *name) {
+            size_t n = strlen(name);
+            return !strncmp(cmd, name, n) && (!cmd[n] || cmd[n] == ' ');
+        };
+        return is("ce") || is("htc") || is("wmi") || is("dp") || is("ba") || is("qstats") ||
+               is("pdev") || is("vdev") || is("reg") || is("country") || is("hwmode") ||
+               is("ant") || is("wakeup") || is("coex") || is("sar") || is("temp") || is("tsf") ||
+               is("stats") || is("keepalive") || is("diag") || autoAwdl(cmd);
+    }
+};
+
 void opd_wifi_fault_init(void);
 void opd_wifi_fault_note(OpdFaultEvent ev, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0);
 int opd_wifi_format_fault(char *buf, uint32_t cap);
 
-static inline const char *opd_fault_label(const char *const *labels, size_t count, uint32_t index) {
+// Store short labels inline, without one relocation per string.
+typedef char OpdFaultLabel[sizeof("alignment")];
+static inline const char *opd_fault_label(const OpdFaultLabel labels[], size_t count, uint32_t index) {
     return index < count ? labels[index] : "unknown";
 }
 

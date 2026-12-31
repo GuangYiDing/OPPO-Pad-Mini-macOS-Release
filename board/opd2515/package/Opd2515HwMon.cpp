@@ -58,6 +58,7 @@ uint32_t opd2515_thermal_get_profile(void);
 int      opd2515_thermal_set_profile(uint32_t p);
 uint32_t opd2515_power_mode_get(void);
 int      opd2515_power_mode_set(uint32_t mode);
+int      opd2515_stage6_wifi_console(const char *arg);   // 1 = started, -1 = the console is busy
 int      opd2515_stage7_handle_s6_cmd(const char *arg);   // 1 = done, 0 = not one of its words, -1 = refused or failed
 uint32_t opd2515_ddr_get_auto(void);
 int      opd2515_ddr_set_auto(uint32_t on);
@@ -1127,8 +1128,9 @@ static int sysctlCmd(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     const int err = SYSCTL_IN(req, line, req->newlen);
     if (err != 0) return err;
     if (opd2515_power::screenLineAllowed(line)) return opd2515_dp_console(line) > 0 ? 0 : EINVAL;
-    const char *arg = opd2515_power::consoleWordAllowed(line);
-    const int done = arg ? opd2515_stage7_handle_s6_cmd(arg) : 0;
+    const char *arg = opd2515_power::consoleWordAllowed(line, req->newlen);
+    const int done = !arg ? 0 : strncmp(arg, "wifi ", 5) == 0 ? opd2515_stage6_wifi_console(arg + 5)
+                                                              : opd2515_stage7_handle_s6_cmd(arg);
     return done > 0 ? 0 : done < 0 ? EINVAL : ENOENT;
 }
 
@@ -1340,7 +1342,7 @@ static void registerSysctls() {
     regChild(&gOidDiskZero, "disk_zero_copy", kRwIntRoot, sysctlDiskZero, "I", "1: the storage controller reads and writes the memory of a request itself; 0: through a buffer");
     regChild(&gOidDiskAsync, "disk_async_kb", kRwIntRoot, sysctlDiskAsync, "I", "Requests to the Data disk of this size (KB) and more (system volume: a quarter of it) are done by threads of their own; 0: by the caller");
     regChild(&gOidEspRwLease,  "esp_rw_lease", kRwIntRoot, sysctlEspRwLease, "I", "Root-only p17 unixnu_esp RW lease timer (0=lock RO, 1..180s timed RW)");
-    regChild(&gOidCmd, "cmd", static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlCmd, "A", "Root only: one s6 console line without the USB cable (s6 wall, s6 tune <name> <number>), or dp wide, dp errors. The answer comes in klog a moment later");
+    regChild(&gOidCmd, "cmd", static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlCmd, "A", "Root only: one s6 console line without the USB cable (s6 wall, s6 tune <name> <number>, s6 wifi awdl auto on|off|status), or dp wide, dp errors. The answer comes in klog a moment later");
     regChild(&gOidBootGuard,   "boot_guard",   kRoString, sysctlBootGuard,   "A", "OPD2515 Dual-Slot Boot Guard status (PMK8550 sdam@7100@0xb8)");
     regChild(&gOidSwitchStatus, "switch_status", kRoString, sysctlSwitchStatus, "A", "OPD2515 0-button dual-OS switch status (efisp tail store & BDS.efi capabilities)");
     regChild(&gOidBootGuardConfirm, "boot_guard_confirm", kRwIntRoot, sysctlBootGuardConfirm, "I", "OPD2515 Dual-Slot Boot Guard control (1=confirm healthy, 2=reset cell)");

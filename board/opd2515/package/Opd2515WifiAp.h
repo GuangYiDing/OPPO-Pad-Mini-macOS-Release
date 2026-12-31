@@ -1304,9 +1304,11 @@ inline uint32_t putTemplate(uint8_t *out, uint32_t at, const uint8_t *frame, uin
     return at + 28u;
 }
 
+inline uint32_t bcnTmplLen(uint32_t len) { return 56u + 12u + 4u + ((len + 3u) & ~3u) + 4u + 28u; }
+
 inline uint32_t buildBcnTmplCmd(uint8_t *out, uint32_t cap, uint32_t vdev, uint32_t tim, const uint8_t *frame, uint32_t len) {
-    if (!len || cap < 56u + 12u + 4u + ((len + 3u) & ~3u) + 4u + 28u) return 0u;
-    memset(out, 0, 56u + 12u + 4u + ((len + 3u) & ~3u) + 4u + 28u);
+    if (!len || cap < bcnTmplLen(len)) return 0u;
+    memset(out, 0, bcnTmplLen(len));
     wrLe32(out + 0u, makeTlvHdr(kTlvBcnTmpl, 52u));
     wrLe32(out + 4u, vdev);
     wrLe32(out + 8u, tim);
@@ -1314,9 +1316,11 @@ inline uint32_t buildBcnTmplCmd(uint8_t *out, uint32_t cap, uint32_t vdev, uint3
     return putTemplate(out, 56u, frame, len, 1u, kTlvBcnMlInfo);
 }
 
+inline uint32_t prbTmplLen(uint32_t len) { return 16u + 12u + 4u + ((len + 3u) & ~3u) + 28u; }
+
 inline uint32_t buildPrbTmplCmd(uint8_t *out, uint32_t cap, uint32_t vdev, const uint8_t *frame, uint32_t len) {
-    if (!len || cap < 16u + 12u + 4u + ((len + 3u) & ~3u) + 28u) return 0u;
-    memset(out, 0, 16u + 12u + 4u + ((len + 3u) & ~3u) + 28u);
+    if (!len || cap < prbTmplLen(len)) return 0u;
+    memset(out, 0, prbTmplLen(len));
     wrLe32(out + 0u, makeTlvHdr(kTlvPrbTmpl, 12u));
     wrLe32(out + 4u, vdev);
     wrLe32(out + 8u, len);
@@ -1330,6 +1334,11 @@ constexpr uint32_t kPeerQos = 0x2u, kPeerNeedPtk = 0x4u, kPeerHt = 0x1000u, kPee
 // Streams beyond the second marked "not supported"
 inline uint16_t twoStreams(uint16_t map) { return static_cast<uint16_t>(map | 0xfff0u); }
 
+inline uint32_t clientAssocLen(const ClientCaps &k) {
+    const uint32_t nHt = k.ht ? __builtin_popcount(rdLe16(k.htMcs)) : 0u;
+    return 0x118u + 4u + ((k.numRates + 3u) & ~3u) + 4u + ((nHt + 3u) & ~3u) + 24u + 4u + 72u + 12u;
+}
+
 // WMI_PEER_ASSOC_CMDID for a client, from what it said in its association request
 inline uint32_t buildClientAssocCmd(uint8_t *out, uint32_t cap, uint32_t vdev, const uint8_t mac[6], uint16_t aid,
                                     const ClientCaps &k, const ApConfig &c) {
@@ -1341,7 +1350,7 @@ inline uint32_t buildClientAssocCmd(uint8_t *out, uint32_t cap, uint32_t vdev, c
         }
     }
     const uint32_t legAl = (k.numRates + 3u) & ~3u, htAl = (nHt + 3u) & ~3u;
-    const uint32_t total = 0x118u + 4u + legAl + 4u + htAl + 24u + 4u + 72u + 12u;
+    const uint32_t total = clientAssocLen(k);
     if (cap < total) return 0u;
     memset(out, 0, total);
     const bool two = k.ht && k.htMcs[1] != 0u;

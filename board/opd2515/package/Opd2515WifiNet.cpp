@@ -4,6 +4,7 @@
 //
 // Uses Opd2515WifiScan.h (shared with tests/wifi_host_test.cpp) for all Apple80211
 // wire ABI layouts, capability bitmap, and scan result timestamp/IE framing.
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiRecoveryProto.h"
 #include "Opd2515WifiAwdlBridge.h"
@@ -49,11 +50,11 @@ struct WifiNetState {
     bool power = true;
     OpdWifiRecovery recovery;
     bool linkSuppressed = false;
-    bool sleeping = false;   // platform sleep: link closed, joins refused until the wake
+    bool linkDownPosted = false;
     bool keyed = false;
-    bool assocModern = true;
+    AssocDelivery assocDelivery;
     volatile bool announceDriver = false;
-    volatile bool manualJoinActive = false;
+    uint32_t manualJoinGen = 0u;
     volatile bool joinPending = false;
     // Enterprise two-phase join: the L2 association was accepted and the
     // early kAssocDone(kAssocOk) event was delivered so eapolclient can run.
@@ -137,6 +138,7 @@ void postEvent(uint32_t code, const void *payload, size_t length) {
     }
 }
 
+#endif
 void postDriverAvailable(bool avail, bool fromOpen = false) {
     opd_wifi_fault_note(fromOpen ? WF_AVAILABLE_OPEN : WF_AVAILABLE_READY, avail);
     memset(&gNet.availEvTmp, 0, sizeof(gNet.availEvTmp));
@@ -146,6 +148,7 @@ void postDriverAvailable(bool avail, bool fromOpen = false) {
     postEvent(kEvDriverAvailable, &gNet.availEvTmp, sizeof(gNet.availEvTmp));
 }
 
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 void postLink(bool up) {
     gNet.linkUpMs = up ? nowMs() : 0ULL;
     opd2515_ethernet_wifi_link(up);
@@ -163,11 +166,11 @@ void postLinkDown(bool involuntary, int reason) {
     sm8845_usbcon_printf("[wifi-net] link DOWN posted to en0 + airportd (invol=%u reason=%d)\r\n",
                          involuntary ? 1u : 0u, reason);
 }
-
-void postAssocResult() {
-    if (gNet.assocModern) {
-        Opd2515WifiStatus st;
-        opd2515_wifi_get_status(&st);
+#endif
+void postAssocResult(bool includeAddress = true) {
+    if (gNet.assocDelivery.modern()) {
+        Opd2515WifiStatus st = {};
+        if (includeAddress) opd2515_wifi_get_status(&st);
         memset(&gNet.assocEvTmp, 0, sizeof(gNet.assocEvTmp));
         gNet.assocEvTmp.result = static_cast<uint32_t>(gNet.assocResult);
         gNet.assocEvTmp.has_result = 1u;
@@ -178,7 +181,7 @@ void postAssocResult() {
         postEvent(kEvAssocDone, nullptr, 0u);
     }
 }
-
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 void noteArpDhcp(const uint8_t *e, uint32_t n, bool out) {
     if (n < 34u) return;
     uint16_t ethType = static_cast<uint16_t>((e[12] << 8) | e[13]);
@@ -261,6 +264,7 @@ void cachedScanDoneCb(thread_call_param_t, thread_call_param_t arg) {
     finishScan(false, true, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg)));
 }
 
+#endif
 void onConnectDone(int result) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
@@ -273,6 +277,12 @@ void onConnectDone(int result) {
         return;
     }
     if (result == OPD_WIFI_RES_ASSOC_ACCEPTED) {
+        // Intermediate notifications do not advance the terminal sequence.
+        if (!acceptIntermediateJoin(opd2515_wifi_get_active_join_gen(), gNet.expectedJoinGen,
+                                    gNet.joinPending, gNet.enterpriseAssocAccepted)) {
+            IOLockUnlock(gNet.ioctlLock);
+            return;
+        }
         // Enterprise L2 association is complete. airportd/eapolclient must run
         // EAP before the driver can post final link-up after the RSN 4-way.
         // Deliver the association-accepted event now, but keep joinPending
@@ -280,22 +290,23 @@ void onConnectDone(int result) {
         // stale (see the #55 joinPending guard and enterpriseAssocAccepted).
         gNet.assocResult = kAssocOk;
         __atomic_store_n(&gNet.enterpriseAssocAccepted, true, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&gNet.joinPending, __ATOMIC_ACQUIRE)) postAssocResult();
+        postAssocResult();
         sm8845_usbcon_printf("[wifi-net] enterprise assoc accepted; waiting for EAP/MSK\r\n");
         IOLockUnlock(gNet.ioctlLock);
         return;
     }
-    const bool manual = __atomic_exchange_n(&gNet.manualJoinActive, false, __ATOMIC_ACQ_REL);
     const uint32_t doneGen = opd2515_wifi_get_done_join_gen();
     opd_wifi_fault_note(WF_ASSOC_DONE, doneGen, result);
-    if (!manual && gNet.expectedJoinGen != 0u && doneGen != 0u && doneGen != gNet.expectedJoinGen) {
+    if (doneGen != gNet.expectedJoinGen || !joinRequestCurrent(doneGen)) {
         sm8845_usbcon_printf("[wifi-net] onConnectDone res=%d ignoring stale gen=%u (want=%u)\r\n",
                              result, doneGen, gNet.expectedJoinGen);
         IOLockUnlock(gNet.ioctlLock);
         return;
     }
-    if (!manual && result == OPD_WIFI_RES_OK &&
-        (!__atomic_load_n(&gNet.joinPending, __ATOMIC_ACQUIRE) || !doneGen || doneGen != gNet.expectedJoinGen)) {
+    const bool manual = takeManualJoin(gNet.manualJoinGen, doneGen);
+    // The first terminal callback consumes the manual owner or the UI
+    // waiter. A later failure for the same generation cannot replace it.
+    if (!manual && !__atomic_load_n(&gNet.joinPending, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(gNet.ioctlLock);
         return;
     }
@@ -308,6 +319,7 @@ void onConnectDone(int result) {
         gNet.recovery.setPower(true);
         // Manual serial `s6 wifi join` explicitly clears boot-time suppression/power-off for testing
         gNet.linkSuppressed = false;
+        gNet.linkDownPosted = false;
         if (!gNet.power) {
             gNet.power = true;
             postEvent(kEvPowerChanged, nullptr, 0u);
@@ -326,6 +338,7 @@ void onConnectDone(int result) {
     const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
     const bool entAccepted = __atomic_exchange_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_ACQ_REL);
     if (result == OPD_WIFI_RES_OK) {
+        gNet.linkDownPosted = false;
         if (++gNet.connectionId == 0u) gNet.connectionId = 1u;
         opd2515_ethernet_wifi_speed(1000ULL * 1000 * 1000);
     }
@@ -349,20 +362,64 @@ void onConnectDone(int result) {
     IOLockUnlock(gNet.ioctlLock);
 }
 
+static void postJoinCancellation() {
+    gNet.assocDelivery.cancel();
+    postAssocResult(false);
+}
+
 void onLinkLost(int reason) {
     opd_wifi_fault_note(WF_LINK_LOST, reason);
     opd2515_wifi_forget_scan_coverage();
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
+    // A retiring link can report loss while a newer UI join is queued or
+    // already draining it. Recovery still owes that waiter a failure.
+    if (gNet.recovery.acceptsRequests(gNet.power) && gNet.joinPending &&
+        gNet.expectedJoinGen != opd2515_wifi_get_active_join_gen() && joinRequestCurrent(gNet.expectedJoinGen)) {
+        IOLockUnlock(gNet.ioctlLock);
+        return;
+    }
     const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
     const bool entAccepted = __atomic_exchange_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_ACQ_REL);
+    const bool alreadyDown = gNet.linkDownPosted;
     gNet.linkSuppressed = true;
+    gNet.linkDownPosted = true;
     gNet.assocResult = kAssocFailed;
-    postLinkDown(true, reason);
-    if (pending && !entAccepted) postAssocResult();
+    if (!alreadyDown || pending) postLinkDown(true, reason);
+    // A radio being reset cannot identify the failed join, even if its old BSSID is still cached.
+    if (pending && !entAccepted) {
+        if (gNet.recovery.transient()) postJoinCancellation();
+        else postAssocResult();
+    }
     IOLockUnlock(gNet.ioctlLock);
 }
 
+// SET_ASSOCIATE still holds ioctlLock while committing or rejecting the new owner.
+static void finishJoinAdmission(int rc, bool modern, bool keyed) {
+    if (rc == 0) {
+        gNet.assocDelivery.begin(modern);
+        gNet.assocResult = kAssocPending;
+        gNet.linkSuppressed = false;
+        gNet.linkDownPosted = false;
+        gNet.keyed = keyed;
+        gNet.manualJoinGen = 0u;
+        __atomic_store_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gNet.joinPending, true, __ATOMIC_RELEASE);
+        gNet.recovery.cancelled = false;
+        gNet.expectedJoinGen = opd2515_wifi_get_queued_join_gen();
+    } else if (!hasJoinOwner(gNet.expectedJoinGen, gNet.manualJoinGen, gNet.joinPending)) {
+        gNet.assocResult = kAssocFailed;
+        gNet.expectedJoinGen = 0u;
+        gNet.manualJoinGen = 0u;
+        // A cancelled request's stale completion cannot wake its waiter.
+        // The replacement was rejected, so keep the original event format.
+        const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
+        const bool notified = __atomic_exchange_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_ACQ_REL);
+        if (pending && !notified) postJoinCancellation();
+    }
+}
+
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 void onFlushRx() {
     if (!gNet.ifp) gNet.ifp = static_cast<ifnet_t>(opd2515_ethernet_ifnet());
     if (!gNet.ifp || !gNet.rxHead) return;
@@ -594,10 +651,12 @@ void detectCountry(char cc[3]) {
     }
 }
 
+#endif // OPD2515_WIFI_QUEUE_HOST_TEST
+
 void disconnectUser() {
     if (gNet.power) gNet.recovery.disconnect();
     else gNet.recovery.setPower(false);
-    __atomic_store_n(&gNet.manualJoinActive, false, __ATOMIC_RELEASE);
+    gNet.manualJoinGen = 0u;
     gNet.recovery.invalidateCached();
     opd2515_wifi_forget_scan_coverage();
     const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
@@ -606,12 +665,33 @@ void disconnectUser() {
     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
     gNet.scanStartMs = 0u;
     gNet.linkSuppressed = true;
+    gNet.linkDownPosted = true;
     gNet.assocResult = kAssocFailed;
     opd2515_wifi_req_disconnect();
     postLinkDown(false, 0);
-    if (pending && !entAccepted) postAssocResult();
+    if (pending && !entAccepted) postJoinCancellation();
 }
 
+static void announceClientOpen() {
+    // Announce DRIVER_AVAILABLE (event 55, available=1) on first request after each UserClient open
+    if (__atomic_exchange_n(&gNet.announceDriver, false, __ATOMIC_ACQ_REL) && gNet.recovery.allowOpen(gNet.power)) {
+        postDriverAvailable(true, true);
+    }
+}
+
+static void setUserPower(bool next) {
+    gNet.power = next;
+    if (!next) {
+        disconnectUser();
+    } else {
+        gNet.recovery.setPower(true);
+        if (gNet.recovery.acceptsRequests(true)) gNet.linkSuppressed = false;
+    }
+    opd2515_wifi_awdl_radio_power(next ? 1 : 0);
+    if (!next || gNet.recovery.sleep == OpdWifiRecovery::Awake) postEvent(kEvPowerChanged, nullptr, 0u);
+}
+
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 // The numbers that the chip reports about the connection (Opd2515WifiRate.h). False: this request is none of them, or they are switched off.
 __attribute__((noinline))
 bool answerRadio(Apple80211Req &rq, bool up, uint32_t *w, int *rc) {
@@ -623,7 +703,6 @@ bool answerRadio(Apple80211Req &rq, bool up, uint32_t *w, int *rc) {
     default: return false;
     }
 }
-
 int handleApple80211(bool isSet, Apple80211Req &rq) {
     if (!isSet && rq.req_type == kTxPower) opd2515_wifi_ask_power();   // waits for the firmware: before the lock
     ensureLocks();
@@ -644,10 +723,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
     }
     memset(outp, 0, sizeof(Out));
 
-    // Announce DRIVER_AVAILABLE (event 55, available=1) on first request after each UserClient open
-    if (__atomic_exchange_n(&gNet.announceDriver, false, __ATOMIC_ACQ_REL)) {
-        postDriverAvailable(true, true);
-    }
+    announceClientOpen();
 
     Opd2515WifiStatus st;
     const uint32_t rawState = visibleStatus(st);
@@ -668,21 +744,13 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             bool next = in[2] != 0u;
             sm8845_usbcon_printf("[wifi-net] airportd SET power=%u (was %u, in=[%u,%u,%u])\r\n",
                                  next ? 1u : 0u, gNet.power ? 1u : 0u, in[0], in[1], in[2]);
-            gNet.power = next;
-            if (!next) {
-                disconnectUser();
-            } else {
-                gNet.recovery.setPower(true);
-                if (gNet.recovery.acceptsRequests(true)) gNet.linkSuppressed = false;
-            }
-            opd2515_wifi_awdl_radio_power(next ? 1 : 0);
-            postEvent(kEvPowerChanged, nullptr, 0u);
+            setUserPower(next);
             rc = 0;
             break;
         }
         case kScanReq:
         case kScanReqMultiple: {
-            if (gNet.sleeping || !gNet.recovery.acceptsRequests(gNet.power)) {
+            if (!gNet.recovery.acceptsRequests(gNet.power)) {
                 rc = ENETDOWN;
                 break;
             }
@@ -793,7 +861,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             break;
         }
         case kAssociate: {
-            rc = gNet.sleeping ? ENETDOWN : gNet.recovery.associateError(gNet.power);
+            rc = gNet.recovery.associateError(gNet.power);
             if (rc) break;
             if (rq.req_len != sizeof(AssocReqLegacy) && rq.req_len != sizeof(AssocReq27)) {
                 rc = EINVAL;
@@ -804,11 +872,9 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             if (rq.req_len == sizeof(AssocReq27)) {
                 if (outp->assoc27.version != 1u) { rc = EINVAL; break; }
                 ap = &outp->assoc27.network;
-                gNet.assocModern = true;
             } else {
                 if (outp->assocLeg.version != 1u) { rc = EINVAL; break; }
                 ap = &outp->assocLeg.network;
-                gNet.assocModern = false;
             }
             if (!ap->ssid_length || ap->ssid_length > 32u || ap->key_length > 64u) { rc = EINVAL; break; }
             if (ap->key_length && !((ap->key_cipher == 6u && ap->key_length == 32u) ||
@@ -848,25 +914,12 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                     memcpy(pass, ap->key, ap->key_length);
                 }
             }
-            gNet.assocResult = kAssocPending;
-            gNet.linkSuppressed = false;
-            gNet.keyed = (passLen > 0u);
-            __atomic_store_n(&gNet.manualJoinActive, false, __ATOMIC_RELEASE);
-            __atomic_store_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_RELEASE);
-            __atomic_store_n(&gNet.joinPending, true, __ATOMIC_RELEASE);
             const bool isRawPmk = (ap->key_cipher == 6u && ap->key_length == 32u);
             sm8845_usbcon_printf("[wifi-net] airportd JOIN hasBssid=%u cipher=%u\r\n",
                                  hasJoinBssid(ap->bssid) ? 1u : 0u, ap->key_cipher);
             rc = opd2515_wifi_req_connect_ex(ap->ssid, static_cast<uint8_t>(ap->ssid_length),
                                              ap->bssid, passLen ? pass : nullptr, passLen, isRawPmk);
-            if (rc == 0) {
-                gNet.recovery.cancelled = false;
-                gNet.expectedJoinGen = opd2515_wifi_get_queued_join_gen();
-            } else {
-                gNet.assocResult = kAssocFailed;
-                gNet.expectedJoinGen = 0u;
-                __atomic_store_n(&gNet.joinPending, false, __ATOMIC_RELEASE);
-            }
+            finishJoinAdmission(rc, rq.req_len == sizeof(AssocReq27), passLen > 0u);
             memset(pass, 0, sizeof(pass));
             break;
         }
@@ -1060,7 +1113,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             break;
         }
         case kAssociateResult:
-            rc = answerValue(rq, static_cast<uint32_t>(gNet.assocResult));
+            rc = answerValue(rq, gNet.assocDelivery.query(gNet.assocResult));
             break;
         case kSupportedChannels:
         case kHwSupportedChannels: {
@@ -1197,6 +1250,7 @@ int wifiNetKernelReq(unsigned long cmd, void *reqPtr, void *dataPtr, uint32_t da
 
 } // namespace
 
+#endif
 extern "C" void opd2515_wifi_net_on_client_opened(void) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
@@ -1204,63 +1258,97 @@ extern "C" void opd2515_wifi_net_on_client_opened(void) {
     IOLockUnlock(gNet.ioctlLock);
 }
 
-extern "C" void opd2515_wifi_net_note_manual_join(void) {
+extern "C" uint32_t opd2515_wifi_net_manual_join(const uint8_t *ssid, uint8_t ssidLen,
+                                                const char *pass, uint32_t passLen) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
+    // Both this producer and SET_ASSOCIATE hold ioctlLock across queueing
+    // and reading the assigned generation. Completion takes the same lock.
+    const int rc = gNet.recovery.acceptsRequests(true)
+        ? opd2515_wifi_req_connect(ssid, ssidLen, nullptr, pass, passLen) : ENETDOWN;
+    if (rc) {
+        IOLockUnlock(gNet.ioctlLock);
+        sm8845_usbcon_printf("[wifi] join rejected rc=%d\r\n", rc);
+        return 0u;
+    }
     gNet.recovery.selectNetwork();
-    __atomic_store_n(&gNet.manualJoinActive, gNet.recovery.acceptsRequests(true), __ATOMIC_RELEASE);
+    const uint32_t gen = opd2515_wifi_get_queued_join_gen();
+    gNet.expectedJoinGen = gen;
+    gNet.manualJoinGen = gen;
+    // Retire the old UI request exactly once. Its address may already be
+    // overwritten by the worker, and serial joins have no UI waiter.
+    const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
+    const bool notified = __atomic_exchange_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_ACQ_REL);
+    if (pending) gNet.assocResult = kAssocFailed;
+    if (pending && !notified) postJoinCancellation();
     IOLockUnlock(gNet.ioctlLock);
+    return gen;
 }
 
 extern "C" void opd2515_wifi_net_on_manual_leave(void) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
+    // Serialize cancellation and notification with UI admission.
+    opd2515_wifi_req_disconnect();
     gNet.recovery.disconnect();
-    gNet.assocResult = kAssocPending;
-    __atomic_store_n(&gNet.joinPending, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&gNet.manualJoinActive, false, __ATOMIC_RELEASE);
+    const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
+    const bool notified = __atomic_exchange_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_ACQ_REL);
+    gNet.expectedJoinGen = 0u;
+    gNet.manualJoinGen = 0u;
+    // Fail a waiter. Otherwise clear stale success without losing a prior error on repeated leave.
+    if (pending) gNet.assocResult = kAssocFailed;
+    else if (gNet.assocResult == kAssocOk) gNet.assocResult = kAssocPending;
+    gNet.linkDownPosted = true;
     postLinkDown(false, 3);
+    if (pending && !notified) postJoinCancellation();
     IOLockUnlock(gNet.ioctlLock);
 }
 
-// Platform sleep (Opd2515Sleep.cpp). Before it the link is closed the way a user turns Wi-Fi off, but the power switch keeps its
-// position: an access point that was not told keeps the old session and ignores new joins for a while. After it airportd hears that the
-// radio is back and joins by itself.
+// Called with ioctlLock held. Recheck after a late wake or a concurrent sleep.
+static bool finishWake() {
+    return gNet.recovery.finishWake(opd2515_wifi_soc_awake(), gNet.power, gNet.linkSuppressed);
+}
+
+extern "C" void opd2515_wifi_net_wake_done(void) {
+    if (!gNet.attached) return;
+    IOLockLock(gNet.ioctlLock);
+    if (finishWake()) {
+        postDriverAvailable(true);
+        postEvent(kEvPowerChanged, nullptr, 0u);
+    }
+    IOLockUnlock(gNet.ioctlLock);
+}
+
+// Platform sleep closes the old association without changing the user's power switch.
 extern "C" void opd2515_wifi_net_sleep(int sleeping) {
     if (!gNet.attached) return;
     ensureLocks();
-    if (!sleeping) (void)opd2515_wifi_soc_sleep(0);   // the registers answer again before anybody asks for a scan
     IOLockLock(gNet.ioctlLock);
-    if (sleeping) {
-        const bool act = gNet.power && !gNet.sleeping;
-        if (act) {
-            gNet.sleeping = true;
-            disconnectUser();
+    if (!sleeping) {
+        if (gNet.recovery.sleep == OpdWifiRecovery::Sleeping) {
+            // Retire the sleep disconnect once. A later disassociate must survive recovery.
+            gNet.recovery.sleep = OpdWifiRecovery::Waking;
+            if (gNet.power) gNet.recovery.cancelled = false;
         }
         IOLockUnlock(gNet.ioctlLock);
-        uint32_t ms = 0u;
-        for (; act && ms < 2000u && opd2515_wifi_teardown_pending(); ms += 10u) IOSleep(10);
-        const int rc = opd2515_wifi_soc_sleep(1);
-        sm8845_usbcon_printf("[wifi-net] link closed for sleep (%u ms%s, processor rc=%d)\r\n", ms,
-                             opd2515_wifi_teardown_pending() ? ", still pending" : "", rc);
+        const int rc = opd2515_wifi_soc_sleep(0);
+        if (rc) sm8845_usbcon_printf("[wifi-net] processor wake pending or offline rc=%d\r\n", rc);
+        opd2515_wifi_net_wake_done();
         return;
     }
-    if (gNet.sleeping) {
-        gNet.sleeping = false;
-        if (gNet.power) {
-            gNet.recovery.setPower(true);
-            if (gNet.recovery.acceptsRequests(true)) {
-                gNet.linkSuppressed = false;
-                postDriverAvailable(true);
-                postEvent(kEvPowerChanged, nullptr, 0u);
-            }
-            sm8845_usbcon_printf("[wifi-net] radio back after sleep\r\n");
-        }
-    }
+    const bool act = gNet.power && gNet.recovery.sleep == OpdWifiRecovery::Awake;
+    gNet.recovery.sleep = OpdWifiRecovery::Sleeping;
+    __atomic_store_n(&gNet.announceDriver, false, __ATOMIC_RELEASE);
+    if (act) disconnectUser();
     IOLockUnlock(gNet.ioctlLock);
+    uint32_t ms = 0u;
+    for (; act && ms < 2000u && opd2515_wifi_teardown_pending(); ms += 10u) IOSleep(10);
+    const int rc = opd2515_wifi_soc_sleep(1);
+    sm8845_usbcon_printf("[wifi-net] link closed for sleep (%u ms%s, processor rc=%d)\r\n", ms,
+                         opd2515_wifi_teardown_pending() ? ", still pending" : "", rc);
 }
 
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 extern "C" void opd2515_wifi_net_dump_stats(void) {
     if (!gNet.ifp) gNet.ifp = static_cast<ifnet_t>(opd2515_ethernet_ifnet());
     uint32_t flags = gNet.ifp ? static_cast<uint32_t>(ifnet_flags(gNet.ifp)) : 0u;
@@ -1291,8 +1379,18 @@ extern "C" void opd2515_wifi_net_dump_stats(void) {
 }
 
 extern "C" bool opd2515_wifi_net_radio_on(void) { return __atomic_load_n(&gNet.power, __ATOMIC_ACQUIRE); }
+#endif // OPD2515_WIFI_QUEUE_HOST_TEST
+
 extern "C" bool opd2515_wifi_net_is_attached(void) {
     return __atomic_load_n(&gNet.attached, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool opd2515_wifi_net_radio_off(bool includeSleep) {
+    if (!opd2515_wifi_net_is_attached()) return false;
+    IOLockLock(gNet.ioctlLock);
+    const bool off = gNet.recovery.sleep == OpdWifiRecovery::Awake ? !gNet.power : includeSleep;
+    IOLockUnlock(gNet.ioctlLock);
+    return off;
 }
 
 extern "C" bool opd2515_wifi_net_retry_pending(void) {
@@ -1311,6 +1409,7 @@ extern "C" bool opd2515_wifi_net_retry_offline(void) {
     return retry;
 }
 
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 // `s6 wifi rejoin [0|1]`; -1 only shows it
 extern "C" void opd2515_wifi_net_rejoin(int tell) {
     ensureLocks();
@@ -1321,6 +1420,8 @@ extern "C" void opd2515_wifi_net_rejoin(int tell) {
     IOLockUnlock(gNet.ioctlLock);
 }
 
+#endif // OPD2515_WIFI_QUEUE_HOST_TEST
+
 extern "C" uint32_t opd2515_wifi_net_begin_recovery(void) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
@@ -1328,13 +1429,11 @@ extern "C" uint32_t opd2515_wifi_net_begin_recovery(void) {
     const auto epoch = gNet.recovery.begin();
     __atomic_store_n(&gNet.announceDriver, false, __ATOMIC_RELEASE);
     // Before the link goes down. Measured: airportd then asks to join 3 s after the driver is back, without it 11 s after.
-    if (gNet.recovery.sayGone(gNet.power, gNet.attached, gNet.sleeping)) postDriverAvailable(false);
+    if (gNet.recovery.sayGone(gNet.power, gNet.attached, gNet.recovery.sleep != OpdWifiRecovery::Awake)) postDriverAvailable(false);
     gNet.linkSuppressed = true;
-    __atomic_store_n(&gNet.manualJoinActive, false, __ATOMIC_RELEASE);
-    // A WPSS SSR invalidates any in-flight enterprise two-phase join; clear
-    // the intermediate ACCEPTED latch so a late assoc reply cannot reach the
-    // terminal path after recovery starts.
-    __atomic_store_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_RELEASE);
+    gNet.manualJoinGen = 0u;
+    // Recovery already blocks late join callbacks. Keep the delivery bit
+    // until link loss or cancellation consumes it with the pending request.
     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
     gNet.scanStartMs = 0;
     IOLockUnlock(gNet.ioctlLock);
@@ -1345,9 +1444,11 @@ extern "C" void opd2515_wifi_net_end_recovery(uint32_t epoch, bool ready) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
     if (gNet.recovery.current(epoch)) {
-        const bool announce = gNet.recovery.finish(epoch, ready, gNet.power, gNet.linkSuppressed);
+        bool announce = gNet.recovery.finish(epoch, ready, gNet.power, gNet.linkSuppressed);
         __atomic_store_n(&gNet.announceDriver, false, __ATOMIC_RELEASE);
         opd2515_wifi_set_recovering(false);
+        // Finish the wake even when recovery already owes a driver-available event.
+        announce = finishWake() || announce;
         if (gNet.attached) {
             opdWifiNotify(announce, ready, [](bool up) { postDriverAvailable(up); },
                           []() { postEvent(kEvPowerChanged, nullptr, 0u); });
@@ -1356,6 +1457,7 @@ extern "C" void opd2515_wifi_net_end_recovery(uint32_t epoch, bool ready) {
     IOLockUnlock(gNet.ioctlLock);
 }
 
+#ifndef OPD2515_WIFI_QUEUE_HOST_TEST
 extern "C" void opd2515_wifi_net_attach(void) {
     if (gNet.attached) return;
     ensureLocks();
@@ -1389,3 +1491,4 @@ extern "C" void opd2515_wifi_net_attach(void) {
         sm8845_usbcon_printf("[wifi-net] WARNING: opd2515_ethernet_wifi_attach failed (en0 not ready yet)\r\n");
     }
 }
+#endif // OPD2515_WIFI_QUEUE_HOST_TEST

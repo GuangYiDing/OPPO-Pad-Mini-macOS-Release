@@ -116,10 +116,14 @@ inline RingFailure ringFailure(uint32_t offset, uint32_t words, uint32_t stride)
     return offset >= words ? RingRange : RingAlignment;
 }
 
+inline RingSource invalidDmaPointers(uint32_t dma, uint32_t sw, uint32_t words, uint32_t stride) {
+    if (!validRingOffset(dma, words, stride)) return RingDma;
+    return validRingOffset(sw, words, stride) ? RingValid : RingSoftware;
+}
+
 inline RingSource invalidRingHead(uint32_t dma, uint32_t reg, uint32_t tail, uint32_t words, uint32_t stride) {
     if (!validRingOffset(reg, words, stride)) return RingBar;
-    if (!validRingOffset(dma, words, stride)) return RingDma;
-    return validRingOffset(tail, words, stride) ? RingValid : RingSoftware;
+    return invalidDmaPointers(dma, tail, words, stride);
 }
 
 // The head of a ring the chip fills exists twice: in memory, where the chip copies it once the entries are written, and in a register
@@ -486,16 +490,38 @@ inline uint16_t tclVdevWord(uint8_t vdevId) { return static_cast<uint16_t>(1u | 
 // Completes encodeTclDataCmd() for an access point
 inline void tclForApVdev(uint32_t desc[8], uint8_t vdevId) { desc[3] = static_cast<uint32_t>(tclVdevWord(vdevId)) << 16; }
 
+// Each skipped WBM record has one reason. TxReturn is the only disposition
+// that transfers ownership of a pending software slot back to the host.
+enum TxCompDisposition : uint8_t {
+    TxWbmError, TxConverted, TxOtherSource, TxMecNotice, TxBadCookie, TxIdleSlot, TxReturn
+};
+
 struct TxCompInfo {
     uint32_t swCookie;
     uint8_t  bufSource;      // who gave the buffer back: 0 = queue manager (hardware), 3 = firmware
     uint8_t  releaseReason;  // hardware: HAL_TX_TQM_RR_*; firmware: HTT_TX_FW2WBM_TX_STATUS_* (version 3 has it in the same bits)
     bool     hwCcDone;
+    bool     wbmError;
+
+    // OPPO ffca906674b2, dp_tx.c and dp_be_tx.c. A converted word 1
+    // contains VA bits. A firmware MEC notification has no packet to retire.
+    template <size_t N>
+    TxCompDisposition disposition(const bool (&busy)[N]) const {
+        if (wbmError) return TxWbmError;
+        if (hwCcDone) return TxConverted;
+        if (bufSource != 0u && bufSource != 3u) return TxOtherSource;
+        if (bufSource == 3u && releaseReason == 5u) return TxMecNotice;
+        if (!swCookie || swCookie > N) return TxBadCookie;
+        return busy[swCookie - 1u] ? TxReturn : TxIdleSlot;
+    }
+
+    bool tqmR2() const { return bufSource == 0u && releaseReason == 2u; }
 };
 
 // WBM2SW_RELEASE (8 words / 32B) verified from dp_tx_comp_handler_be @ 0x3af78c
 inline TxCompInfo decodeWbmTxComp(const uint32_t desc[8]) {
     TxCompInfo info = {};
+    info.wbmError      = (desc[2] & 0x80000000u) != 0u;
     info.hwCcDone      = ((desc[2] >> 30) & 1u) != 0u;
     info.bufSource     = static_cast<uint8_t>(desc[2] & 0x7u);
     info.releaseReason = static_cast<uint8_t>((desc[2] >> 13) & 0xfu);
@@ -910,6 +936,56 @@ inline void encodeReoCmdGetQueueStatsBe(uint32_t desc[10], uint16_t cmdNum, uint
     desc[1] = static_cast<uint32_t>(cmdNum) | 0x00010000u;
     desc[2] = static_cast<uint32_t>(qdescIova);
     desc[3] = static_cast<uint32_t>((qdescIova >> 32) & 0xffu) | (clearStats ? 0x100u : 0u);
+}
+
+constexpr uint32_t kShadowBaseOff = 0x000504u;
+
+enum DoorbellMode : uint32_t {
+    kDbDirect = 0,
+    kDbShadow = 1,
+    kDbBoth   = 2,
+};
+
+// Return whether an MMIO write was issued. kDbBoth retains its direct
+// write even if this ring has no shadow register.
+template <typename Ring, typename Write>
+inline bool issueDoorbell(const Ring &r, uint32_t index, DoorbellMode mode, Write write) {
+    const bool direct = mode == kDbDirect || mode == kDbBoth;
+    const bool shadow = (mode == kDbShadow || mode == kDbBoth) && r.shadowIdx < 40u;
+    // Sleep can suppress an otherwise valid access. Try both selected
+    // registers and retain ownership if either write was issued.
+    const bool wroteDirect = direct && write(r.isDst ? r.r2 + 4u : r.r2, index);
+    const bool wroteShadow = shadow && write(kShadowBaseOff + r.shadowIdx * 4u, index);
+    return wroteDirect || wroteShadow;
+}
+
+// Use a single DMA tail for TCL and REO_CMD admission. Switching to a
+// newer BAR tail at wrap can consume the slot reserved to distinguish full.
+template <typename Ring>
+inline bool nextSourceHead(const Ring &r, uint32_t dmaTp, uint32_t &nextHp) {
+    const uint32_t next = (r.hp + r.esz) % r.ringSizeWords;
+    if (next == dmaTp) return false;
+    nextHp = next;
+    return true;
+}
+
+// REO command zero is reserved. Reuse the number when publication fails.
+template <typename Ring, typename Post>
+inline bool postReoCommand(Ring &r, uint32_t dmaTp, uint16_t &sequence, Post post) {
+    uint32_t nextHp;
+    if (!nextSourceHead(r, dmaTp, nextHp)) return false;
+    const uint16_t number = sequence ? sequence : 1u;
+    if (!post(nextHp, number)) return false;
+    sequence = static_cast<uint16_t>(number + 1u);
+    return true;
+}
+
+// Caller serializes the fault check and MMIO. A later fault cannot undo a post.
+template <typename Ring, typename Write>
+inline bool publishTxHead(Ring &r, uint32_t next, DoorbellMode mode, bool faulted, Write write) {
+    if (faulted || !issueDoorbell(r, next, mode, write)) return false;
+    r.hp = next;
+    return true;
 }
 
 } // namespace opd2515_dp

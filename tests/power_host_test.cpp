@@ -1398,6 +1398,18 @@ static void testConsoleWords() {
     assert(w && std::strcmp(w, "wall") == 0);
     w = consoleWordAllowed("s6 tune cpu.min 900");
     assert(w && std::strcmp(w, "tune cpu.min 900") == 0);
+    // Exact diagnostic and automatic mode commands only.
+    for (const char *cmd : {"s6 wifi awdl auto on", "s6 wifi awdl auto off", "s6 wifi awdl auto status"}) {
+        for (auto bytes : {std::strlen(cmd), std::strlen(cmd) + 1})
+            assert(consoleWordAllowed(cmd, bytes) == cmd + 3);
+    }
+    const char hiddenAuto[] = "s6 wifi awdl auto on\0stop";
+    assert(!consoleWordAllowed(hiddenAuto, sizeof(hiddenAuto) - 1));
+    for (const char *bad : {"s6 wifi awdl auto", "s6 wifi awdl auto  on", "s6 wifi awdl auto off\n",
+                            "s6 wifi awdl auto status x", "s6 wifi awdl auto on "})
+        assert(!consoleWordAllowed(bad, std::strlen(bad)));
+    for (const char *no : {"s6 wifi", "s6 wifi awdl start", "s6 wifi awdl stop", "s6 wifi mcc", "s6 wifi recover"})
+        assert(!consoleWordAllowed(no));
     for (const char *no : { "", "s", "s6", "s6 ", "s6 wal", "s6 walls", "s6  wall", " s6 wall", "S6 wall", "wall", "thermal gov off", "s6 thermal gov off",
                             "s6 freq gov off", "s6 gpu dcvs off", "s6 pm chg_suspend", "s6 pm", "s6 all", "s6 wifi step power", "swr w 0 0 0", "s6 wall\nthermal gov off" })
         assert(consoleWordAllowed(no) == nullptr);

@@ -99,7 +99,7 @@ volatile bool gWifiLink = false;
 int (*volatile gAwdlOutput)(void *) = nullptr;
 int (*volatile gAwdlRequest)(unsigned long, void *) = nullptr;
 int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_t) = nullptr;
-volatile bool gAwdlLink = false;
+uint64_t gAwdlLink = 0; // ticket actually published to IOKit
 volatile bool gAwdlEnabled = false;
 
 IOLock *gAwdlEventPipeLock = nullptr;
@@ -183,7 +183,7 @@ class Opd2515WifiUserClient : public IOUserClient {
     OSAsyncReference64 fEventAsyncRef = {};
     bool fEventHaveAsyncRef = false;
     bool fEventPipeRegistered = false;
-    uint16_t fEventSeq = 0;
+    OpdAwdlIoucWriter fEvents;
     Opd2515WifiUserClient *fEventPipeNext = nullptr;
 public:
     void setIsAwdl(bool value) { fIsAwdl = value; }
@@ -217,6 +217,7 @@ public:
         IOLock *lock = gAwdlEventPipeLock;
         if (lock) {
             IOLockLock(lock);
+            fEvents.missedSync = false;
             if (fEventPipeRegistered) {
                 for (Opd2515WifiUserClient **cur = &gAwdlEventPipeClients; *cur; cur = &(*cur)->fEventPipeNext) {
                     if (*cur == this) {
@@ -265,7 +266,7 @@ public:
         if (!fEventRingState && state) { fEventRingState = state; state = nullptr; }
         if (fEventRingBuffer) memset(fEventRingBuffer->getBytesNoCopy(), 0, fEventRingBuffer->getLength());
         if (fEventRingState) memset(fEventRingState->getBytesNoCopy(), 0, fEventRingState->getLength());
-        fEventSeq = 0;
+        fEvents = {};
         if (!fEventPipeRegistered) {
             fEventPipeNext = gAwdlEventPipeClients;
             gAwdlEventPipeClients = this;
@@ -304,13 +305,13 @@ public:
         return kIOReturnSuccess;
     }
 
-    void pushAwdlEventLocked(uint32_t code, const void *payload, size_t length, uint64_t sec, uint64_t usec) {
+    void pushAwdlEventLocked(uint32_t code, const void *payload, size_t length,
+                             uint64_t sec, uint64_t usec, bool retrySync) {
         if (!fEventRingBuffer || !fEventRingState) return;
         uint8_t *ring = static_cast<uint8_t *>(fEventRingBuffer->getBytesNoCopy());
         auto *state = static_cast<volatile opd_awdl_iouc_ring_state *>(fEventRingState->getBytesNoCopy());
-        if (!ring || !state) return;
-        if (opd_awdl_iouc_ring_write(ring, static_cast<uint32_t>(fEventRingBuffer->getLength()),
-                                     state, &fEventSeq, code, "awdl0", payload, length, sec, usec) &&
+        if (fEvents.push(ring, static_cast<uint32_t>(fEventRingBuffer->getLength()), state,
+                         code, payload, length, sec, usec, retrySync) &&
             fEventHaveAsyncRef) {
             sendAsyncResult64WithOptions(fEventAsyncRef, kIOReturnSuccess, nullptr, 0, kIOUserNotifyOptionCanDrop);
         }
@@ -653,22 +654,26 @@ public:
 
     IOReturn getHardwareAddress(IOEthernetAddress *out) override {
         if (!out) return kIOReturnBadArgument;
-        memcpy(out->bytes, fAddress, sizeof(fAddress));
+        copyAddress(out->bytes);
         return kIOReturnSuccess;
     }
 
     IOReturn setHardwareAddress(const IOEthernetAddress *addr) override {
         if (!addr || !fIsAwdl) return kIOReturnUnsupported;
-        if ((addr->bytes[0] & 1u) != 0u) return kIOReturnBadArgument;
-        const bool changed = (memcmp(fAddress, addr->bytes, 6u) != 0);
-        memcpy(fAddress, addr->bytes, 6u);
+        // ifnet_set_lladdr can synchronously re-enter this controller.
+        // Freeze the old TX identity, but hold no driver lock across XNU.
+        IOEthernetAddress proposed;
+        memcpy(proposed.bytes, opd_awdl_resolve_mac(addr->bytes, fAddress), sizeof(proposed.bytes));
+        const int change = opd2515_wifi_awdl_begin_mac(proposed.bytes);
+        if (!change) return kIOReturnSuccess;
+        if (change < 0) return change == -EBUSY ? kIOReturnBusy :
+                               change == -EINVAL ? kIOReturnBadArgument : kIOReturnNotReady;
         ifnet_t ifp = bsdIfnet();
-        if (ifp) (void)ifnet_set_lladdr(ifp, fAddress, 6u);
-        if (changed) {
-            sm8845_usbcon_printf("[awdl-k] setHardwareAddress -> %02x:%02x:%02x:%02x:%02x:%02x\r\n",
-                                 fAddress[0], fAddress[1], fAddress[2], fAddress[3], fAddress[4], fAddress[5]);
-            opd2515_wifi_awdl_on_mac_changed(fAddress);
+        if (!ifp || ifnet_set_lladdr(ifp, proposed.bytes, 6u)) {
+            opd2515_wifi_awdl_end_mac(nullptr);
+            return ifp ? kIOReturnError : kIOReturnNotReady;
         }
+        opd2515_wifi_awdl_end_mac(proposed.bytes);
         return kIOReturnSuccess;
     }
 
@@ -679,21 +684,19 @@ public:
         return setHardwareAddress(&ea);
     }
 
-    void syncAwdlAddress(const uint8_t mac[6]) {
-        if (!fIsAwdl || !mac || (mac[0] & 1u) != 0u) return;
-        memcpy(fAddress, mac, 6u);
-        ifnet_t ifp = bsdIfnet();
-        if (ifp) (void)ifnet_set_lladdr(ifp, fAddress, 6u);
-    }
-
     IOReturn enable(IONetworkInterface *) override {
-        fEnabled = true;
-        updateLink(fIsAwdl ? (gAwdlOutput && gAwdlLink) : (!gWifiOutput || gWifiLink));
+        if (fIsAwdl) {
+            opd_awdl_link_enable(&fEnabled, [this](bool up) { updateLink(up); });
+        } else {
+            __atomic_store_n(&fEnabled, true, __ATOMIC_RELEASE);
+            updateLink(!gWifiOutput || gWifiLink);
+        }
         return kIOReturnSuccess;
     }
 
     IOReturn disable(IONetworkInterface *) override {
-        fEnabled = false;
+        __atomic_store_n(&fEnabled, false, __ATOMIC_RELEASE);
+        if (fIsAwdl) __atomic_store_n(&gAwdlLink, 0, __ATOMIC_RELEASE);
         setLinkStatus(kIONetworkLinkValid, nullptr);
         return kIOReturnSuccess;
     }
@@ -708,30 +711,35 @@ public:
         return ENOBUFS;
     }
 
-    void updateLink(bool up) {
-        if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, fMedium, fLinkSpeedBps);
-        else    setLinkStatus(kIONetworkLinkValid, nullptr);
+    bool updateLink(bool up) {
+        return up ? setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, fMedium, fLinkSpeedBps)
+                  : setLinkStatus(kIONetworkLinkValid, nullptr);
     }
 
     void updateSpeed(uint64_t bps) {
         const uint64_t clamped = bps > kDefaultLinkSpeedBps ? bps : kDefaultLinkSpeedBps;
         if (clamped == fLinkSpeedBps) return;
         fLinkSpeedBps = clamped;
-        if (fEnabled && !fIsAwdl && gWifiLink) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, fMedium, fLinkSpeedBps);
+        if (__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) && !fIsAwdl && gWifiLink) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, fMedium, fLinkSpeedBps);
     }
 
     ifnet_t bsdIfnet() const { return fInterface ? fInterface->getIfnet() : nullptr; }
-    void copyAddress(uint8_t out[6]) const { memcpy(out, fAddress, sizeof(fAddress)); }
+    void copyAddress(uint8_t out[6]) const {
+        if (fIsAwdl && opd2515_wifi_awdl_get_mac(out)) return;
+        memcpy(out, fAddress, sizeof(fAddress)); // board address until backend attachment
+    }
 
     void printStatus() const {
+        uint8_t address[6];
+        copyAddress(address);
         sm8845_usbcon_printf(
             "\r\n[net] %s (%s): mac=%02x:%02x:%02x:%02x:%02x:%02x en=%u attached=%u link=%u txCalls=%llu ifnet=%p\r\n",
             fIsAwdl ? "awdl0" : "en0",
             fIsAwdl ? "IO80211P2P AirLink" : "IO80211 Wi-Fi",
-            fAddress[0], fAddress[1], fAddress[2], fAddress[3], fAddress[4], fAddress[5],
-            fEnabled ? 1u : 0u,
+            address[0], address[1], address[2], address[3], address[4], address[5],
+            __atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) ? 1u : 0u,
             (fIsAwdl ? gAwdlOutput : gWifiOutput) ? 1u : 0u,
-            (fIsAwdl ? gAwdlLink : gWifiLink) ? 1u : 0u,
+            (fIsAwdl ? opd2515_ethernet_awdl_link_ticket() != 0 : gWifiLink) ? 1u : 0u,
             (unsigned long long)fTxCalls, bsdIfnet());
     }
 
@@ -765,9 +773,7 @@ static int opd2515NetUsbconCmd(const char *line) {
 
 bool Opd2515Ethernet::start(IOService *provider) {
     deriveBoardMac(fAddress);
-    if (fIsAwdl) {
-        fAddress[0] = static_cast<uint8_t>(((fAddress[0] ^ 0x04u) & 0xfcu) | 0x02u);
-    }
+    if (fIsAwdl) opd_awdl_derive_mac(fAddress, fAddress);
     if (!IOEthernetController::start(provider)) return false;
 
     OSDictionary *media = OSDictionary::withCapacity(1);
@@ -914,14 +920,14 @@ extern "C" bool opd2515_ethernet_wifi_attach(int (*output)(void *mbuf),
     __atomic_store_n(&gWifiRequest, request, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifiKernelRequest, kernelRequest, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifiOutput, output, __ATOMIC_RELEASE);
-    if (c->fEnabled) c->updateLink(false);
+    if (__atomic_load_n(&c->fEnabled, __ATOMIC_ACQUIRE)) c->updateLink(false);
     return true;
 }
 
 extern "C" void opd2515_ethernet_wifi_link(bool up) {
     gWifiLink = up;
     Opd2515Ethernet *c = __atomic_load_n(&gEthController, __ATOMIC_ACQUIRE);
-    if (c && c->fEnabled) c->updateLink(up);
+    if (c && __atomic_load_n(&c->fEnabled, __ATOMIC_ACQUIRE)) c->updateLink(up);
 }
 
 extern "C" void opd2515_ethernet_wifi_speed(uint64_t bps) {
@@ -939,11 +945,11 @@ extern "C" bool opd2515_ethernet_awdl_attach(int (*output)(void *mbuf),
                                              int (*kernelRequest)(unsigned long, void *, void *, uint32_t)) {
     Opd2515Ethernet *c = __atomic_load_n(&gAwdlController, __ATOMIC_ACQUIRE);
     if (!c || !output) return false;
-    gAwdlLink = false;
+    __atomic_store_n(&gAwdlLink, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gAwdlRequest, request, __ATOMIC_RELEASE);
     __atomic_store_n(&gAwdlKernelRequest, kernelRequest, __ATOMIC_RELEASE);
     __atomic_store_n(&gAwdlOutput, output, __ATOMIC_RELEASE);
-    if (c->fEnabled) c->updateLink(false);
+    if (__atomic_load_n(&c->fEnabled, __ATOMIC_ACQUIRE)) c->updateLink(false);
     return true;
 }
 
@@ -961,10 +967,23 @@ extern "C" void opd2515_ethernet_publish_ready(void) {
     }
 }
 
-extern "C" void opd2515_ethernet_awdl_link(bool up) {
-    gAwdlLink = up;
+extern "C" uint64_t opd2515_ethernet_awdl_link_ticket(void) {
+    return opd_awdl_link_current(&gAwdlLink);
+}
+
+extern "C" bool opd2515_ethernet_awdl_link(uint64_t ticket) {
     Opd2515Ethernet *c = __atomic_load_n(&gAwdlController, __ATOMIC_ACQUIRE);
-    if (c && c->fEnabled) c->updateLink(up);
+    if (!c) return false;
+    if (!ticket) {
+        if (__atomic_load_n(&c->fEnabled, __ATOMIC_ACQUIRE) && !c->updateLink(false)) return false;
+        __atomic_store_n(&gAwdlLink, 0, __ATOMIC_RELEASE);
+        return true;
+    }
+    return opd_awdl_link_up(&gAwdlLink, ticket, [=](bool up) {
+        if (!up) return c->updateLink(false);
+        return __atomic_load_n(&c->fEnabled, __ATOMIC_ACQUIRE) &&
+               ticket == opd2515_wifi_awdl_tx_ticket() && c->updateLink(true);
+    });
 }
 
 extern "C" void *opd2515_ethernet_awdl_ifnet(void) {
@@ -979,12 +998,7 @@ extern "C" bool opd2515_ethernet_awdl_mac(uint8_t out[6]) {
     return true;
 }
 
-extern "C" void opd2515_ethernet_awdl_set_mac(const uint8_t mac[6]) {
-    Opd2515Ethernet *c = __atomic_load_n(&gAwdlController, __ATOMIC_ACQUIRE);
-    if (c && mac) c->syncAwdlAddress(mac);
-}
-
-extern "C" void opd2515_ethernet_awdl_post_event(uint32_t code, const void *payload, size_t length) {
+static void postAwdlClientEvent(uint32_t code, const void *payload, size_t length, bool retrySync) {
     IOLock *lock = gAwdlEventPipeLock;
     if (!lock) return;
     clock_sec_t sec = 0;
@@ -992,9 +1006,18 @@ extern "C" void opd2515_ethernet_awdl_post_event(uint32_t code, const void *payl
     clock_get_calendar_microtime(&sec, &usec);
     IOLockLock(lock);
     for (Opd2515WifiUserClient *c = gAwdlEventPipeClients; c; c = c->nextEventPipeClient()) {
-        c->pushAwdlEventLocked(code, payload, length, static_cast<uint64_t>(sec), static_cast<uint64_t>(usec));
+        c->pushAwdlEventLocked(code, payload, length, static_cast<uint64_t>(sec),
+                               static_cast<uint64_t>(usec), retrySync);
     }
     IOLockUnlock(lock);
+}
+
+extern "C" void opd2515_ethernet_awdl_post_event(uint32_t code, const void *payload, size_t length) {
+    postAwdlClientEvent(code, payload, length, false);
+}
+
+extern "C" void opd2515_ethernet_awdl_retry_sync(uint32_t role) {
+    postAwdlClientEvent(SHENG_A80211_EV_AWDL_SYNC_STATE, &role, sizeof(role), true);
 }
 
 extern "C" void opd2515_ethernet_probe(void) {

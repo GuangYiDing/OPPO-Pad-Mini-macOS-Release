@@ -110,11 +110,6 @@ inline void wrBe16(uint8_t *p, uint16_t v) {
     p[1] = static_cast<uint8_t>(v);
 }
 
-inline void deriveAwdlMac(const uint8_t en0Mac[6], uint8_t out[6]) {
-    memcpy(out, en0Mac, 6u);
-    out[0] = static_cast<uint8_t>(((out[0] ^ 0x04u) & 0xfcu) | 0x02u);
-}
-
 inline uint32_t chanToFreqMhz(uint8_t ch) {
     if (ch >= 1u && ch <= 13u) return 2407u + static_cast<uint32_t>(ch) * 5u;
     if (ch == 14u) return 2484u;
@@ -296,6 +291,7 @@ struct ParsedAwdlAction {
     uint8_t  devClass = 0u;
 
     // Service TLVs present
+    bool     complete = false;
     bool     hasServiceResp = false;
     bool     hasServiceParams = false;
     uint32_t tlvCount = 0u;
@@ -332,7 +328,8 @@ inline bool parseAwdlActionBody(const uint8_t *body, uint32_t len,
         pos += 3u;
         if (pos + tLen > len) {
             if (drops) drops->afTruncTlv++;
-            break;
+            out->valid = true; // historical partial parse, never a passive observation
+            return true;
         }
         const uint8_t *val = body + pos;
         out->tlvCount++;
@@ -416,6 +413,7 @@ inline bool parseAwdlActionBody(const uint8_t *body, uint32_t len,
         pos += tLen;
     }
 
+    out->complete = pos == len;
     out->valid = true;
     return true;
 }
@@ -651,25 +649,170 @@ inline uint32_t buildAwdlActionFrame80211(uint8_t *out, uint32_t cap, const Awdl
     return pos;
 }
 
-inline bool extractEui64MacFromIpv6Eth(const uint8_t *eth, uint32_t len, uint8_t outMac[6]) {
-    if (!eth || !outMac || len < 54u) return false;
-    // EtherType == 0x86dd (IPv6) and version == 6
-    if (eth[12] != 0x86u || eth[13] != 0xddu || (eth[14] >> 4) != 6u) return false;
-    const uint8_t *src = eth + 22u; // 14B Eth + 8B IPv6 src offset
-    // fe80::XXYY:ZZff:feAA:BBCC
-    if (src[0] != 0xfeu || src[1] != 0x80u) return false;
-    if (src[2] | src[3] | src[4] | src[5] | src[6] | src[7]) return false;
-    if (src[11] != 0xffu || src[12] != 0xfeu) return false;
-    uint8_t b0 = static_cast<uint8_t>(src[8] ^ 0x02u);
-    if ((b0 & 1u) != 0u) return false; // reject multicast
-    outMac[0] = b0;
-    outMac[1] = src[9];
-    outMac[2] = src[10];
-    outMac[3] = src[13];
-    outMac[4] = src[14];
-    outMac[5] = src[15];
+// Called by the sole management producer under the data sequence lock.
+// Stamp the prepared, unfragmented frame immediately before submission.
+// A failed post consumes nothing and never rolls back another sender.
+template <class Post>
+inline bool postAwdlSyncFrame(uint16_t &next, uint8_t *frame, uint32_t length, Post post) {
+    if (!frame || length < kAwdl80211MgmtHdr) return false;
+    const auto seq = __atomic_load_n(&next, __ATOMIC_RELAXED);
+    wrLe16(frame + 22u, static_cast<uint16_t>((seq & 0x0fffu) << 4));
+    if (!post()) return false;
+    __atomic_fetch_add(&next, 1u, __ATOMIC_RELAXED);
     return true;
 }
+
+// Only the accepted Ethernet source identifies the interface. A different
+// IPv6 IID alone cannot distinguish a delayed packet from a new address.
+inline bool awdlSourceMatches(const uint8_t *eth, uint32_t len, const uint8_t mac[6]) {
+    return eth && len >= 14u && !memcmp(eth + 6u, mac, 6u);
+}
+
+inline bool awdlUnicastToSelf(const uint8_t *eth, uint32_t len, const uint8_t local[6]) {
+    return eth && len >= 14u && !((eth[0] | eth[6]) & 1u) && !memcmp(eth, local, 6u) &&
+           memcmp(eth + 6u, local, 6u);
+}
+
+enum class MacChange { Invalid, Busy, Same, Apply };
+
+// Small fields serialized with the final CE/TCL doorbell. The worker owns
+// vdev state separately. Empty tickets never authorize AWDL traffic.
+struct AwdlTarget {
+    uint64_t generation = 0, ready = 0, peerSession = 0;
+    uint32_t requestedFreq = 0;
+    uint8_t mac[6] = {};
+    bool want = false, pending = false, changing = false, rotating = false, failed = false;
+
+    static bool valid(const uint8_t *m) {
+        return m && !(m[0] & 1u) && (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]);
+    }
+    uint64_t nodeSession(const uint8_t *peer) const {
+        // SET 415 may precede START. Compare with the committed address
+        // in this session, not the worker's previous radio address.
+        if (peer && (!valid(peer) || !memcmp(peer, mac, 6))) return 0;
+        return peerSession;
+    }
+    void seed(const uint8_t *m) {
+        if (!valid(mac) && valid(m)) memcpy(mac, m, 6);
+    }
+    void invalidate(bool keepPeers = false) {
+        // An in-place restart closes TX before the old channel stops being
+        // relevant to a MAC change. A fresh START also clears this hint if
+        // the preceding recovery returned early without a completion.
+        rotating = keepPeers && ready != 0;
+        failed = false;
+        // 0 means DOWN. UINT64_MAX is the controller's in-progress claim.
+        if (++generation == UINT64_MAX || !generation) generation = 1;
+        ready = 0;
+        pending = true;
+        // Only in-place recovery keeps the radio's peer table.
+        if (!keepPeers) peerSession = want ? generation : 0;
+    }
+    void request(bool on) {
+        // One new system request can retry a completed failure. During an
+        // in-flight operation identical requests still coalesce.
+        if (want != on || (on && failed)) {
+            want = on;
+            requestedFreq = 0;
+            invalidate();
+        }
+    }
+    // Keep the frequency through a blocking STOP. Another MAC change can
+    // supersede this run before START, even after changing has gone false.
+    uint32_t startFrequency(uint32_t mhz) {
+        if (rotating && !requestedFreq) requestedFreq = mhz;
+        return requestedFreq;
+    }
+    MacChange beginMac(const uint8_t *m) {
+        if (!valid(m)) return MacChange::Invalid;
+        if (changing) return MacChange::Busy;
+        if (!memcmp(mac, m, 6)) return MacChange::Same;
+        changing = true;
+        return MacChange::Apply;
+    }
+    void endMac(const uint8_t *applied) {
+        if (changing && applied) {
+            const bool live = ready != 0 || rotating;
+            memcpy(mac, applied, 6);
+            invalidate();
+            rotating = live;
+        }
+        changing = false;
+    }
+    // A late reply can require cleanup, but is not another request to
+    // start. Only a fresh request may retry a failed generation.
+    bool wantsStart() const { return want && !failed; }
+    bool stopping() const { return pending && !want; }
+    void defer(uint64_t id) {
+        if (generation == id) pending = true;
+    }
+    void complete(uint64_t id, bool up) {
+        if (generation != id) return;
+        // A postponed START already owns a retry. A concurrent address
+        // change alone cannot turn a firmware rejection into one.
+        if (pending && want && !up) return;
+        requestedFreq = 0;
+        rotating = false;
+        failed = want && !up;
+        ready = want && up ? id : 0;
+    }
+    uint64_t ticket() const { return changing ? 0 : ready; }
+    bool accepts(uint64_t id) const { return id && ticket() == id; }
+    // Enqueue only. An idle radio may still belong to the same published
+    // interface. Hardware submission always requires the ordinary ticket.
+    uint64_t queueTicket(uint64_t parked, uint64_t link) const {
+        if (ready || changing) return ticket();
+        return want && rotating && !failed && !pending && generation == parked &&
+               parked == link ? parked : 0;
+    }
+    // Decide under the same lock as the actual doorbell. A rejected address
+    // change can reopen this run before the caller observes the return code.
+    bool canPost(uint64_t id, bool *blocked) const {
+        if (!id || id != ready) return false;
+        if (changing && blocked) *blocked = true;
+        return !changing;
+    }
+};
+
+// Only the Wi-Fi worker publishes. Re-read after calling into IOKit, which
+// may synchronously request a different address or an OFF/ON cycle.
+struct AwdlPublished {
+    uint64_t up = 0;
+    uint8_t role = 0;
+    uint8_t pendingRole = 0; // KEV attempted, IOUC skipped after a link change
+
+    // RX can change the election while the worker waits for a firmware reply.
+    // Only retry an already published positive role on the same live link.
+    bool canRetrySync(uint64_t ticket, uint64_t linked, bool master) const {
+        return up && up == ticket && up == linked && role == (master ? 2u : 1u);
+    }
+
+    template <typename Current, typename Link, typename Sync>
+    void publish(Current current, Link link, Sync sync, uint8_t nextRole, bool attached = true) {
+        const auto state = current();
+        if (state.changing && state.ready) return;
+        const uint64_t next = state.ticket();
+        if (up && up != next) {
+            if (!link(0)) return;
+            up = 0;
+            role = pendingRole = 0;
+            sync(0, true);
+            return;
+        }
+        if (!next) return;
+        if (!up || !attached) {
+            if (!link(next)) return;
+            up = next;
+        }
+        if (role != nextRole && current().accepts(up)) {
+            // Finish an interrupted role without repeating KEV. A different
+            // role must reach both paths, even if it was the last complete one.
+            const bool sent = sync(nextRole, pendingRole != nextRole);
+            role = sent ? nextRole : 0;
+            pendingRole = sent ? 0 : nextRole;
+        }
+    }
+};
 
 // ---- 2. 802.11 QoS-Data RAW <-> Ethernet Frame Conversion ----
 inline uint32_t encapEthToAwdlRaw80211(const uint8_t *eth, uint32_t ethLen,
@@ -938,7 +1081,7 @@ inline bool electionOutranks(uint32_t metricA, const uint8_t macA[6],
 struct AwdlPeerEntry {
     bool     inUse = false;
     uint8_t  mac[6] = {};
-    uint64_t lastSeenMs = 0u;
+    uint64_t lastSeenMs = 0u; // last Action frame, not data
     uint32_t rxPsfCount = 0u;
     uint32_t rxMifCount = 0u;
     int32_t  lastRssi = -50;
@@ -954,6 +1097,7 @@ struct AwdlPeerEntry {
     uint32_t lastPhyTxTime = 0u;
     uint8_t  peerVer = 0u;
     uint8_t  devClass = 0u;
+    bool     directedSeen = false; // veto a pause until this listing expires
     bool     hwPeerCreated = false;
     bool     hasSyncPhase = false;
     uint8_t  presenceMode = 4u;
@@ -962,6 +1106,15 @@ struct AwdlPeerEntry {
     uint64_t awAnchorLocalUs = 0u;
     uint64_t lastUnicastRxMs = 0u;
     uint64_t lastRcResetMs = 0u;
+
+    // Only a received unicast to this interface also proves peer presence.
+    uint64_t lastActivityMs() const {
+        return lastUnicastRxMs > lastSeenMs ? lastUnicastRxMs : lastSeenMs;
+    }
+    bool expired(uint64_t nowMs, uint32_t timeoutMs) const {
+        const auto last = lastActivityMs();
+        return nowMs >= last && nowMs - last >= timeoutMs;
+    }
 };
 
 // Finding 5A: Slot-end guard before a peer hops off curChan (8 TU = 8.192 ms, preventing in-flight
@@ -1010,6 +1163,7 @@ struct AwdlTclPeerFailTracker {
         bool     inUse = false;
         uint8_t  mac[6] = {};
         uint32_t consecR2 = 0u;
+        uint32_t r2AtTimeout = 0u;
         uint64_t firstR2Ms = 0u;
         uint64_t lastR2Ms = 0u;
     };
@@ -1059,6 +1213,7 @@ struct AwdlTclPeerFailTracker {
         // r2 frames followed by a single 65 ms ch6 burst can never bypass the 250 ms span guard.
         if (e.consecR2 == 0u || nowMs < e.lastR2Ms || (nowMs - e.lastR2Ms) > kAwdlRcResetMaxGapMs) {
             e.consecR2 = 1u;
+            e.r2AtTimeout = 0u;
             e.firstR2Ms = 0u;
         } else {
             e.consecR2++;
@@ -1069,7 +1224,23 @@ struct AwdlTclPeerFailTracker {
         e.lastR2Ms = nowMs;
     }
 
-    uint32_t copyCandidates(uint64_t nowMs, AwdlTclPeerFailCand *out, uint32_t outCap) const {
+    // R0 clears the entry. A new streak latches its own third-R2 timestamp.
+    bool sameStreak(const AwdlTclPeerFailCand &candidate) const {
+        for (const auto &e : entries)
+            if (e.inUse && !memcmp(e.mac, candidate.mac, 6u))
+                return e.firstR2Ms == candidate.firstR2Ms;
+        return false;
+    }
+
+    // A success during the wait may already have ended this streak.
+    void noteDrainTimeout(const AwdlTclPeerFailCand &candidate) {
+        for (auto &e : entries)
+            if (e.inUse && e.firstR2Ms == candidate.firstR2Ms && !memcmp(e.mac, candidate.mac, 6u))
+                e.r2AtTimeout = e.consecR2;
+    }
+
+    uint32_t copyCandidates(uint64_t nowMs, AwdlTclPeerFailCand *out, uint32_t outCap,
+                            bool (*inFlight)(const uint8_t *) = nullptr) const {
         if (!out || outCap == 0u) return 0u;
         uint32_t n = 0u;
         for (uint32_t i = 0u; i < kMaxTracked && n < outCap; ++i) {
@@ -1082,6 +1253,9 @@ struct AwdlTclPeerFailTracker {
             if (nowMs < e.lastR2Ms || (nowMs - e.lastR2Ms) > kAwdlRcResetMaxGapMs) {
                 continue;
             }
+            // After a timeout, retry once drained. If refills keep the peer busy,
+            // another full set of failures still earns a normal drain attempt.
+            if (e.consecR2 - e.r2AtTimeout < kAwdlRcResetMinConsecR2 && inFlight && inFlight(e.mac)) continue;
             memcpy(out[n].mac, e.mac, 6u);
             out[n].consecR2 = e.consecR2;
             out[n].firstR2Ms = e.firstR2Ms;
@@ -1089,6 +1263,174 @@ struct AwdlTclPeerFailTracker {
             n++;
         }
         return n;
+    }
+};
+
+struct AwdlHwPeer {
+    bool     inUse; // visible to TX only after complete configuration
+    uint8_t  mac[6];
+    bool     held;  // worker owns the DMA reservation, even while hidden
+    uint64_t lastUsedMs;
+
+    bool resetCurrent(const uint8_t *expected, uint64_t run, uint64_t ticket) const {
+        return held && run && run == ticket && !memcmp(mac, expected, 6);
+    }
+
+    void used(uint64_t nowMs) {
+        if (inUse && nowMs > lastUsedMs) lastUsedMs = nowMs;
+    }
+
+    // TCL posts outside the queue lock. The slot can change owners meanwhile.
+    void posted(const uint8_t dst[6], uint64_t nowMs, int rc, uint64_t ticket, uint64_t current) {
+        if (!rc && ticket && ticket == current && inUse && !memcmp(mac, dst, 6)) used(nowMs);
+    }
+};
+
+// Under both TX visibility locks, keep a matching reservation or hide the
+// victim before handing it to the worker. DELETE still owns its DMA lifetime.
+template <size_t N>
+inline uint32_t claimAwdlHwPeerSlot(AwdlHwPeer (&peers)[N], const uint8_t mac[6]) {
+    uint32_t slot = 0;
+    for (uint32_t i = 0; i < N; ++i) {
+        const auto &p = peers[i];
+        if (p.held && !memcmp(p.mac, mac, 6)) return i;
+        const auto &pick = peers[slot];
+        if (pick.held && (!p.held || p.lastUsedMs < pick.lastUsedMs)) slot = i;
+    }
+    peers[slot].inUse = false;
+    return slot;
+}
+
+struct AwdlPeerRequest {
+    bool used;
+    uint8_t mac[6];
+    enum Kind : uint8_t { Traffic, Posted, Retry, InFlight } kind = Traffic;
+    uint64_t run = 0;
+    uint64_t checkTxAt = 0, txDeadline = 0;
+    static constexpr uint32_t kDrainMs = 40u;
+
+    // Even a 415 that preceded the first listing must not hoard a
+    // software slot indefinitely. Never release DMA on this timeout.
+    void waitForTx(uint64_t now) {
+        if (!txDeadline) txDeadline = now + kAwdlPeerTimeoutMs;
+        checkTxAt = now + kDrainMs;
+    }
+};
+
+// RX, TX and POST_PRESENCE_DONE share one pending address per software
+// peer. Hardware slots remain a separate, smaller set.
+using AwdlPeerRequests = AwdlPeerRequest[kAwdlMaxPeers];
+
+// Keep requests packed. A repeated address keeps its turn,
+// and refilling a free slot cannot overtake a waiting peer.
+template <size_t N>
+inline AwdlPeerRequest *awdlPeerRequestSlot(AwdlPeerRequest (&pending)[N], const uint8_t mac[6]) {
+    for (auto &q : pending) {
+        if (!q.used || !memcmp(q.mac, mac, 6u)) return &q;
+    }
+    return nullptr;
+}
+
+template <size_t N>
+inline bool awdlPeerRequestsFull(const AwdlPeerRequest (&pending)[N]) {
+    return pending[N - 1u].used;
+}
+
+template <size_t N>
+inline bool cancelAwdlPeerRequest(AwdlPeerRequest (&pending)[N], const uint8_t mac[6]) {
+    auto *q = awdlPeerRequestSlot(pending, mac);
+    if (!q || !q->used) return false;
+    for (; q != &pending[N - 1u]; ++q) *q = q[1];
+    *q = {};
+    return true;
+}
+
+// Keep the reservation across an unlocked WMI drain. A cancellation and
+// re-registration, even at the same address, cannot finish the old claim.
+template <size_t N>
+inline bool beginAwdlPeerRequest(AwdlPeerRequest (&pending)[N], bool replyBusy, uint64_t now, AwdlPeerRequest &request) {
+    if (replyBusy) return false;
+    for (auto &q : pending) {
+        if (!q.used) break;
+        if (q.kind == AwdlPeerRequest::InFlight) return false;
+        if (q.checkTxAt > now && (!q.txDeadline || now < q.txDeadline)) continue;
+        request = q;
+        if (q.kind == AwdlPeerRequest::Traffic) return cancelAwdlPeerRequest(pending, request.mac);
+        q.kind = AwdlPeerRequest::InFlight;
+        return true;
+    }
+    return false;
+}
+
+// Only an accepted 415 gets a second turn, behind existing waiters.
+// A still-busy TX check uses no command and keeps its place until due.
+template <size_t N>
+inline bool finishAwdlPeerRequest(AwdlPeerRequest (&pending)[N], const AwdlPeerRequest &request, bool blocked) {
+    auto *q = awdlPeerRequestSlot(pending, request.mac);
+    if (!q || !q->used || q->kind != AwdlPeerRequest::InFlight) return false;
+    if (blocked && request.kind == AwdlPeerRequest::Retry && request.checkTxAt) {
+        *q = request;
+        return false;
+    }
+    cancelAwdlPeerRequest(pending, request.mac);
+    if (!blocked || request.kind != AwdlPeerRequest::Posted) return true;
+    auto *tail = awdlPeerRequestSlot(pending, request.mac);
+    *tail = request;
+    tail->kind = AwdlPeerRequest::Retry;
+    return false;
+}
+
+// The AWDL worker is the sole consumer. Hold the queue lock to inspect or
+// finish a slot, never while posting to hardware. Only a definite rejection
+// may be discarded. Backpressure leaves the same packet at the head.
+enum class AwdlPost : uint8_t { Sent, Busy, Invalid, Rejected };
+
+struct AwdlTxCounters {
+    uint32_t busy = 0, invalid = 0, rejected = 0, cancelled = 0;
+
+    bool retire(AwdlPost result) {
+        if (result == AwdlPost::Busy) { ++busy; return false; }
+        if (result == AwdlPost::Invalid) ++invalid;
+        if (result == AwdlPost::Rejected) ++rejected;
+        return true;
+    }
+};
+
+template <uint32_t Capacity>
+struct AwdlTxQueue {
+    static_assert(Capacity && (Capacity & (Capacity - 1u)) == 0, "power-of-two FIFO");
+    uint64_t head = 0;
+    uint32_t count = 0;
+
+    uint32_t front() const { return static_cast<uint32_t>(head) & (Capacity - 1u); }
+
+    int push() {
+        if (count == Capacity) return -1;
+        return static_cast<int>((front() + count++) & (Capacity - 1u));
+    }
+
+    // Includes a head being posted with the queue lock released. These
+    // queues hold encapsulated QoS data, with the receiver in Addr1.
+    template <typename Frame>
+    bool hasRawForPeer(const Frame (&frames)[Capacity], const uint8_t dst[6]) const {
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &f = frames[(front() + i) & (Capacity - 1u)];
+            if (f.len >= kAwdlRawDataHdrLen && !memcmp(f.frame + 4, dst, 6)) return true;
+        }
+        return false;
+    }
+
+    bool finish(uint64_t id, AwdlPost result, AwdlTxCounters &counters) {
+        if (!count || id != head || !counters.retire(result)) return false;
+        ++head;
+        --count;
+        return true;
+    }
+
+    void reset(AwdlTxCounters &counters) {
+        counters.cancelled += count;
+        head += count;
+        count = 0;
     }
 };
 
@@ -1106,9 +1448,19 @@ struct AwdlWakeQueueMeta {
     Slot     slots[kCapacity] = {};
     uint64_t nextSeq = 1u;
 
-    void resetAll() {
-        for (uint32_t i = 0u; i < kCapacity; ++i) slots[i].used = false;
-        nextSeq = 1u;
+    void resetAll(AwdlTxCounters *counters = nullptr) {
+        for (auto &slot : slots) {
+            if (slot.used && counters) ++counters->cancelled;
+            slot.used = false;
+        }
+        // A stale result cannot claim a slot reused on the next link.
+    }
+
+    bool finish(uint32_t idx, uint64_t seq, AwdlPost result, AwdlTxCounters &counters) {
+        if (idx >= kCapacity || !slots[idx].used || slots[idx].seq != seq ||
+            !counters.retire(result)) return false;
+        release(idx);
+        return true;
     }
 
     int pushSlot(const uint8_t dst[6], uint64_t enqMs) {
@@ -1215,14 +1567,27 @@ struct AwdlEngineState {
         resetElectionToSelf();
     }
 
+    void clearMasterPhase() {
+        masterTsfOffsetUs = 0;
+        hasMasterSyncPhase = false;
+        // computeSyncFields also uses the period when running on the local clock.
+        masterAwPeriodTu = kAwdlAwPeriodTu;
+        masterPresenceMode = 4u;
+    }
+
+    // A relay can advertise the same master after the direct source is gone.
+    // Only an Action from the master itself supplies the global clock.
+    void forgetPeerClock(const AwdlPeerEntry &peer) {
+        if (!isMaster && !memcmp(peer.mac, topMaster, 6u)) clearMasterPhase();
+    }
+
     void resetElectionToSelf() {
         isMaster        = true;
         memcpy(topMaster, selfMac, 6u);
         memcpy(syncAddr, selfMac, 6u);
         topMasterMetric = selfMetric;
         distToMaster    = 0u;
-        masterTsfOffsetUs = 0;
-        hasMasterSyncPhase = false;
+        clearMasterPhase();
     }
 
     // Compute phase-aligned nextAwSeq, txDownCounter (TUs), remainingAwLen (TUs), and phyTxTimeUs.
@@ -1492,8 +1857,7 @@ struct AwdlEngineState {
 
         // Preserve masterTsfOffsetUs & hasMasterSyncPhase when topMaster did NOT change!
         if (isMaster != oldIsMaster || memcmp(topMaster, oldTopMaster, 6u) != 0) {
-            masterTsfOffsetUs  = 0;
-            hasMasterSyncPhase = false;
+            clearMasterPhase();
         }
     }
 
@@ -1530,13 +1894,15 @@ struct AwdlEngineState {
                     slot = &peers[i];
                     break;
                 }
-                if (peers[i].lastSeenMs < oldest) {
-                    oldest = peers[i].lastSeenMs;
+                const auto activity = peers[i].lastActivityMs();
+                if (activity < oldest) {
+                    oldest = activity;
                     victim = i;
                 }
             }
             if (!slot) {
                 slot = &peers[victim];
+                forgetPeerClock(*slot);
                 drops.peerTableEvict++;
                 if (evictedMac) memcpy(evictedMac, slot->mac, 6u);
                 if (outEvicted) *outEvicted = true;
@@ -1611,11 +1977,20 @@ struct AwdlEngineState {
         uint32_t n = 0u;
         bool changed = false;
         for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
-            if (!peers[i].inUse) continue;
-            if (nowMs >= peers[i].lastSeenMs && (nowMs - peers[i].lastSeenMs) >= timeoutMs) {
-                if (evictedMacs && n < maxEvict) memcpy(evictedMacs[n], peers[i].mac, 6u);
+            auto &p = peers[i];
+            if (!p.inUse || nowMs < p.lastSeenMs || nowMs - p.lastSeenMs < timeoutMs) continue;
+            forgetPeerClock(p);
+            if (p.expired(nowMs, timeoutMs)) {
+                if (evictedMacs && n < maxEvict) memcpy(evictedMacs[n], p.mac, 6u);
                 n++;
-                memset(&peers[i], 0, sizeof(peers[i]));
+                memset(&p, 0, sizeof(p));
+                changed = true;
+            } else if (p.hasChanSeq || p.hasSyncPhase || p.masterChan || p.topMasterMetric) {
+                // Data keeps the listing, never the old channel plan or election.
+                p.hasChanSeq = p.hasSyncPhase = false;
+                p.masterChan = 0;
+                memset(p.chanSeq, 0, sizeof(p.chanSeq));
+                p.topMasterMetric = p.selfMetric = p.distToMaster = 0;
                 changed = true;
             }
         }

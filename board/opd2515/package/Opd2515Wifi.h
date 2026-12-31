@@ -130,8 +130,10 @@ bool opd2515_wifi_net_is_attached(void);
 bool opd2515_wifi_net_radio_on(void);                    // the switch in macOS
 void opd2515_wifi_net_dump_stats(void);
 void opd2515_wifi_net_on_client_opened(void);
-void opd2515_wifi_net_note_manual_join(void);
+void opd2515_wifi_net_wake_done(void);
+uint32_t opd2515_wifi_net_manual_join(const uint8_t *ssid, uint8_t ssidLen, const char *pass, uint32_t passLen);
 void opd2515_wifi_net_on_manual_leave(void);
+bool opd2515_wifi_net_radio_off(bool includeSleep);
 bool opd2515_wifi_net_retry_pending(void);
 bool opd2515_wifi_net_retry_offline(void);
 void opd2515_wifi_net_rejoin(int tell);
@@ -163,10 +165,12 @@ int  opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen, const uin
                                  const char *pass, uint32_t passLen, bool isRawPmk);
 bool opd2515_wifi_has_pending_connect(void);
 uint32_t opd2515_wifi_get_queued_join_gen(void);
+uint32_t opd2515_wifi_get_active_join_gen(void);
 uint32_t opd2515_wifi_get_done_join_gen(void);
 void opd2515_wifi_req_disconnect(void);
 bool opd2515_wifi_teardown_pending(void);
 int opd2515_wifi_soc_sleep(int asleep);   // let the Wi-Fi processor power down (1), get it back (0)
+bool opd2515_wifi_soc_awake(void);
 void opd2515_wifi_net_sleep(int sleeping);
 int  opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len);
 int  opd2515_wifi_ap_start(const uint8_t *ssid, uint32_t ssidLen, const char *pass, uint32_t passLen, uint32_t mhz);   // 0 or an errno value
@@ -175,7 +179,12 @@ void opd2515_wifi_ap_state(OpdHotspotState *out);
 int  opd2515_wifi_ap_tx_eth(const uint8_t *frame, uint32_t len);
 void opd2515_wifi_ap_set_events(const struct Opd2515WifiApEvents *events);   // once, for good
 void opd2515_wifi_run_cmd(const char *subcmd);
+bool opd2515_wifi_debug_executing(void);
 void opd2515_wifi_reset_state(void);
+// Direct Stage 6 resets are cold-only. Pair a successful claim with one
+// release. Only a confirmed WPSS restart retires firmware resources.
+bool opd2515_wifi_begin_probe(void);
+void opd2515_wifi_end_probe(bool restarted);
 bool opd2515_wifi_claim_recovery(void);
 void opd2515_wifi_release_recovery(void);
 void opd2515_wifi_format_diag(char *buf, uint32_t bufCap);

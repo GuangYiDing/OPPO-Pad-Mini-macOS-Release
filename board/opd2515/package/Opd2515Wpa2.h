@@ -1011,6 +1011,68 @@ struct EapolAction {
     bool     noGroupKey;     // dropped: no group key could be read from it
 };
 
+// Only these EAPOL actions can wait. Keep the decoded session and reply in
+// their existing buffers until this action has retired on the WMI worker.
+struct EapolWork {
+    enum Phase : uint8_t { Idle, Reply, M4, Install, Await, Authorize } phase = Idle;
+    EapolAction action = {};
+    uint32_t gen = 0, index = 0, flags = 0, status = 0;
+    uint8_t peer[6] = {};
+    bool got = false;
+    uint64_t deadline = 0, warnAt = 0;
+
+    void start(EapolAction act, uint32_t generation, const uint8_t mac[6], uint64_t now) {
+        action = act;
+        gen = generation;
+        memcpy(peer, mac, sizeof(peer));
+        deadline = now + 500u;
+        phase = act.replyLast ? Install : Reply;
+    }
+
+    // 80 ms is a diagnostic threshold, not a reason to fail a rekey.
+    // Hold the same slot until completion or the key operation deadline.
+    void sentM4(uint64_t now) {
+        phase = M4;
+        warnAt = now + 80u;
+        deadline = now + 500u;
+    }
+
+    bool warnM4(uint64_t now) {
+        if (!warnAt || now < warnAt) return false;
+        warnAt = 0;
+        return true;
+    }
+
+    void pollM4(bool released, uint64_t now) {
+        if (released) {
+            phase = Install;
+            deadline = now + 500u;
+        } else if (now >= deadline) {
+            phase = Await; // Timed out. Never install ahead of M4.
+            got = false;
+        }
+    }
+
+    void posted(uint32_t key, uint32_t kind, uint64_t now) {
+        index = key;
+        flags = kind;
+        got = false;
+        deadline = now + 500u;
+        phase = Await;
+    }
+
+    bool awaiting(uint64_t now) const { return phase == Await && !got && now < deadline; }
+
+    void installed(uint64_t now) {
+        got = false;
+        if (action.installPtk) action.installPtk = false;
+        else if (action.installGtk) action.installGtk = false;
+        else action.installIgtk = false;
+        deadline = now + 500u;
+        phase = action.replyLast && !action.installGtk && !action.installIgtk ? Reply : Install;
+    }
+};
+
 // Key Info bit definitions (IEEE 802.11i)
 constexpr uint16_t kKeyInfoVerMask  = 0x0007u; // 2 = HMAC-SHA1-128, 3 = AES-128-CMAC, 0 = AKM-defined (SAE=AES-128-CMAC)
 constexpr uint16_t kKeyInfoPairwise = 0x0008u;

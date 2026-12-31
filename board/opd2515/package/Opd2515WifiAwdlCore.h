@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Clean-room Apple80211 AWDL IOCTL dispatcher, MAC derivation, CN/global social
  * channel policy, infra-only peer traffic gating, Action Frame RX/TX & Service
- * TLV bridge, and synchronous sleep-quiesce logic for macOS 27 awdl0.
+ * TLV bridge, and sleep handling for macOS 27 awdl0.
  * Plain C/C++ types only so both the kernel (WifiAwdl.cpp) and host ASan/UBSan
  * tests compile and exercise the exact same code. */
 #ifndef OPD2515_WIFI_AWDL_CORE_H
@@ -67,12 +67,6 @@ static inline uint32_t sheng_wifi_channel_flags(uint32_t mhz, uint8_t bw_code) {
 extern "C" {
 #endif
 
-#if defined(__APPLE__)
-#define SHENG_AWDL_DC __attribute__((section("__DATA_CONST,__const")))
-#else
-#define SHENG_AWDL_DC
-#endif
-
 #if defined(__clang__)
 #define SHENG_AWDL_NOINLINE __attribute__((noinline, minsize))
 #elif defined(__GNUC__)
@@ -82,7 +76,7 @@ extern "C" {
 #endif
 
 /* Fixed Apple AWDL BSSID: 00:25:00:FF:94:73 */
-static const uint8_t kShengAwdlBssid[6] SHENG_AWDL_DC = { 0x00u, 0x25u, 0x00u, 0xffu, 0x94u, 0x73u };
+static const uint8_t kShengAwdlBssid[6] = { 0x00u, 0x25u, 0x00u, 0xffu, 0x94u, 0x73u };
 
 /* macOS 27 (26C5035r IO80211Family + wifip2pd) wire sizes & offsets. */
 #define SHENG_AWDL_CAPS_BYTES               23u
@@ -217,7 +211,6 @@ enum {
   SHENG_A80211_EV_POWER_CHANGED    = 1,
   SHENG_A80211_EV_LINK_CHANGED     = 4,
   SHENG_A80211_EV_COUNTRY_CODE     = 11,
-  SHENG_A80211_EV_AWDL_SYNC_STATE  = 46, /* 0x2e */
   SHENG_A80211_EV_AWDL_AF_RX       = 48, /* 0x30: postAFToP2pd (0x48-byte hdr + AF body) */
   SHENG_A80211_EV_DRIVER_AVAILABLE = 55, /* 0x37 */
   SHENG_A80211_EV_MAC_CHANGED      = 59,
@@ -253,7 +246,7 @@ struct sheng_awdl_act_frm_hdr {
   int32_t  chain_rssi;          /* +0x44: per-chain RSSI (0 when absent) */
 };
 
-/* Bounded membership check on small __DATA_CONST tables (avoids sparse jump tables in __TEXT). */
+/* Bounded membership check on small tables (avoids sparse jump tables). */
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_in_u16_list(int32_t v, const uint16_t *arr, size_t n) {
   if (v < 0 || v > 65535) return 0;
   for (size_t i = 0u; i < n; i++) {
@@ -266,7 +259,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_in_u16_list(int32_t v, const ui
  * Notably excludes 293 (LLW_IF_CREATE), 364/365 (LOWLATENCY/DISPLAY_STATE),
  * 389 (USERSPACE_P2P_OPTIONS), and 395 (AWDL_UPDATE_SERVICE_COUNT). */
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_is_nan_ioctl(int32_t req_type) {
-  static const uint16_t kNanExtra[] SHENG_AWDL_DC = {
+  static const uint16_t kNanExtra[] = {
     355u, 366u, 367u,
     385u, 398u, 400u, 401u,
     412u, 413u, 420u,
@@ -277,13 +270,6 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_is_nan_ioctl(int32_t req_type) 
   if (req_type == SHENG_A80211_LLW_IF_CREATE) return 0;
   if (req_type >= 268 && req_type <= 335) return 1;
   return sheng_awdl_in_u16_list(req_type, kNanExtra, sizeof(kNanExtra) / sizeof(kNanExtra[0]));
-}
-
-/* Identical derivation rule to Ath12kWifi nw_p2p_derive_mac(primary_mac, 1, out_mac):
- * guarantees a valid locally-administered unicast MAC distinct from primary en0. */
-static inline void sheng_awdl_derive_mac(const uint8_t primary_mac[6], uint8_t out_mac[6]) {
-  memcpy(out_mac, primary_mac, 6u);
-  out_mac[0] = (uint8_t)(((primary_mac[0] ^ 0x04u) & 0xfcu) | 0x02u);
 }
 
 static inline SHENG_AWDL_NOINLINE uint16_t sheng_awdl_chan_to_freq_mhz(uint8_t ch) {
@@ -302,7 +288,7 @@ static inline int sheng_awdl_cc_is_alpha2(const char cc[3]) {
 }
 
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_cc_is_eu_jp(const char cc[3]) {
-  static const char kEuJp[][3] SHENG_AWDL_DC = {
+  static const char kEuJp[][3] = {
     "AT", "BE", "CH", "CZ", "DE", "DK", "ES", "EU", "FI", "FR",
     "GB", "GR", "HU", "IE", "IT", "JP", "KR", "NL", "NO", "PL",
     "PT", "RO", "SE",
@@ -318,7 +304,7 @@ static inline char sheng_awdl_tolower(char c) {
   return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
 }
 
-/* Bounded case-insensitive substring search (no libc dependency, no __TEXT literals). */
+/* Bounded case-insensitive substring search (no libc dependency). */
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_contains_ci(const char *hay, size_t hay_len, const char *needle) {
   if (!hay || !needle || needle[0] == '\0') return 0;
   size_t nlen = 0u;
@@ -338,7 +324,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_contains_ci(const char *hay, si
  * - EXPLICIT_AWDL: AirDrop, Sidecar, Rapport, Remote Camera/Screen, RTMode, etc.
  * - OPPORTUNISTIC: Fast AWDL Discovery, Assisted Discovery, etc. */
 static inline SHENG_AWDL_NOINLINE uint8_t sheng_awdl_classify_traffic(const char *uid, size_t uid_len) {
-  static const char kInfraTags[][36] SHENG_AWDL_DC = {
+  static const char kInfraTags[][36] = {
     "active airplay over infrastructure",
     "airplay over infrastructure",
     "airplay sink mode",
@@ -351,7 +337,7 @@ static inline SHENG_AWDL_NOINLINE uint8_t sheng_awdl_classify_traffic(const char
     "airplay",
     "media",
   };
-  static const char kExplicitTags[][28] SHENG_AWDL_DC = {
+  static const char kExplicitTags[][28] = {
     "airdrop",
     "sidecar",
     "rapport",
@@ -499,7 +485,7 @@ struct sheng_awdl_ioctl_state {
   uint8_t power_on;
   uint8_t power_before_sleep;
   uint8_t sleeping;
-  uint8_t sync_enabled;
+  uint8_t sync_enabled; /* Last demand accepted by configure. */
   uint8_t sync_requested;
   uint8_t btle_state;
   uint8_t custom_chanseq;
@@ -548,13 +534,12 @@ struct sheng_awdl_ioctl_state {
 
 struct sheng_awdl_ops {
   void *ctx;
-  int (*configure)(void *ctx, int enable, uint32_t oper_mode, const uint8_t *mac);
+  int (*configure)(void *ctx, int enable, uint32_t oper_mode);
   int (*set_chanseq)(void *ctx, const uint16_t *freqs_mhz, size_t count);
   void (*status_get)(void *ctx, struct opd_awdl_status *out);
   void (*country_get)(void *ctx, char cc[3]);
   void (*sleep_quiesce)(void *ctx);
   void (*post_event)(void *ctx, uint32_t code, const void *payload, size_t len);
-  void (*set_link)(void *ctx, int up);
   void (*wake_worker)(void *ctx);
   int (*tx_action)(void *ctx, const uint8_t *dst_mac, uint32_t freq_mhz,
                    const uint8_t *action_body, size_t len);
@@ -574,52 +559,85 @@ struct sheng_awdl_ops {
 #define SHENG_AWDL_MAX_NODES       16u
 #define SHENG_AWDL_MAX_NODE_EVENTS 32u
 enum { SHENG_AWDL_NODE_PRESENT = 1, SHENG_AWDL_NODE_ABSENT = 2 };
+enum { SHENG_AWDL_NODE_PENDING = 1, SHENG_AWDL_NODE_PENDING_HW = 2 };
 
 struct sheng_awdl_node_event {
   uint8_t kind; /* SHENG_AWDL_NODE_* */
   uint8_t mac[6];
   int8_t rssi;
+  uint8_t needs_hw;
 };
 
 struct sheng_awdl_node {
   uint8_t in_use;
   uint8_t announced; /* presence currently given to the stack */
+  uint8_t deferred;  /* 415 pending handoff, possibly also a hardware peer request */
   uint8_t seen;      /* listed by the driver since wifip2pd posted it */
   int8_t rssi;
   uint8_t mac[6];
-  uint32_t serial;   /* posting order: the oldest entry is replaced when the table is full */
+  uint8_t withdrawn; /* keep for reappearance, but reuse before a live registration */
+  uint32_t serial;   /* posting order among entries of the same state */
 };
 
 struct sheng_awdl_nodes {
+  uint64_t session;
   struct sheng_awdl_node node[SHENG_AWDL_MAX_NODES];
   struct sheng_awdl_node_event events[SHENG_AWDL_MAX_NODE_EVENTS];
   uint32_t event_count;
   uint32_t event_drops;
   uint32_t serial;
+  uint8_t draining;  /* one batch in flight, including across session changes */
+  uint8_t next_hw;   /* resume after the last 415 that got a queue slot */
 };
 
 static inline void sheng_awdl_nodes_init(struct sheng_awdl_nodes *n) {
   if (n) memset(n, 0, sizeof(*n));
 }
 
-static inline void sheng_awdl_nodes_push(struct sheng_awdl_nodes *n, uint8_t kind, const uint8_t mac[6], int8_t rssi) {
+static inline void sheng_awdl_nodes_push(struct sheng_awdl_nodes *n, uint8_t kind, const uint8_t mac[6],
+                                         int8_t rssi, uint8_t needs_hw) {
   if (n->event_count >= SHENG_AWDL_MAX_NODE_EVENTS) {
     n->event_drops++;
     return;
   }
   struct sheng_awdl_node_event *e = &n->events[n->event_count++];
   e->kind = kind;
+  e->needs_hw = needs_hw;
   memcpy(e->mac, mac, 6);
   e->rssi = rssi;
 }
 
-static inline void sheng_awdl_nodes_clear(struct sheng_awdl_nodes *n) {
+/* Withdrawals are owed to the stack. Pending presence can be rebuilt from
+ * the live table even if several worker updates overlap an unlocked batch. */
+static inline void sheng_awdl_nodes_drop_presence(struct sheng_awdl_nodes *n, const uint8_t *mac) {
+  uint32_t keep = 0u;
+  for (uint32_t i = 0; i < n->event_count; i++) {
+    const struct sheng_awdl_node_event *event = &n->events[i];
+    if (event->kind == SHENG_AWDL_NODE_PRESENT && (!mac || !memcmp(event->mac, mac, 6))) continue;
+    n->events[keep++] = *event;
+  }
+  n->event_count = keep;
+}
+
+/* Retract published neighbours during a temporary outage. An OFF, a new
+ * interface address or a fresh session also forgets the 415 registrations. */
+static inline void sheng_awdl_nodes_down(struct sheng_awdl_nodes *n, uint64_t session) {
   if (!n) return;
+  sheng_awdl_nodes_drop_presence(n, NULL);
   for (size_t i = 0; i < SHENG_AWDL_MAX_NODES; i++) {
     struct sheng_awdl_node *e = &n->node[i];
-    if (e->in_use && e->announced) sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_ABSENT, e->mac, e->rssi);
-    memset(e, 0, sizeof(*e));
+    if (e->in_use && e->announced) sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_ABSENT, e->mac, e->rssi, 0);
+    e->announced = 0u;
+    if (!session || n->session != session) memset(e, 0, sizeof(*e));
+    /* STOP discards HW requests. Recovery rebuilds only listed peers. */
+    else if (e->in_use && !e->seen) e->deferred = SHENG_AWDL_NODE_PENDING_HW;
   }
+  n->next_hw = 0;
+  n->session = session;
+}
+
+static inline void sheng_awdl_nodes_clear(struct sheng_awdl_nodes *n) {
+  sheng_awdl_nodes_down(n, 0);
 }
 
 static inline void sheng_awdl_nodes_ppp_done(struct sheng_awdl_nodes *n, const uint8_t mac[6]) {
@@ -635,19 +653,74 @@ static inline void sheng_awdl_nodes_ppp_done(struct sheng_awdl_nodes *n, const u
     if (!e) {
       e = &n->node[0];
       for (size_t i = 1; i < SHENG_AWDL_MAX_NODES; i++) {
-        if (n->node[i].serial < e->serial) e = &n->node[i];
+        struct sheng_awdl_node *candidate = &n->node[i];
+        if (candidate->withdrawn != e->withdrawn ? candidate->withdrawn : candidate->serial < e->serial)
+          e = candidate;
       }
-      if (e->announced) sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_ABSENT, e->mac, e->rssi);
+      if (e->announced) sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_ABSENT, e->mac, e->rssi, 0);
     }
     memset(e, 0, sizeof(*e));
     e->in_use = 1u;
     memcpy(e->mac, mac, 6);
     e->serial = ++n->serial;
   }
-  if (!e->announced) {
-    e->announced = 1u;
-    sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_PRESENT, e->mac, e->rssi);
+  /* Coalesce 415s here. Only the worker queues presence, so each batch has
+   * at most 16 withdrawals of published peers and 16 current candidates. */
+  if (!e->announced && !e->deferred) e->seen = 0;  /* new registration after a withdrawal */
+  e->withdrawn = 0;
+  e->deferred = SHENG_AWDL_NODE_PENDING_HW;
+}
+
+/* Keep replacement priority in step with the radio list before a 415 can
+ * arrive from the action callback. Only the worker publishes changes. */
+static inline void sheng_awdl_nodes_listed(struct sheng_awdl_nodes *n, const uint8_t mac[6],
+                                            const uint8_t *evicted) {
+  for (size_t i = 0; i < SHENG_AWDL_MAX_NODES; ++i) {
+    struct sheng_awdl_node *e = &n->node[i];
+    if (!e->in_use) continue;
+    if (!memcmp(e->mac, mac, 6)) e->withdrawn = 0;
+    else if (evicted && e->seen && !e->deferred && !memcmp(e->mac, evicted, 6)) e->withdrawn = 1;
   }
+}
+
+/* The queue owner either reserved a slot or cancelled this MAC. A full
+ * queue does neither. A previously announced node needs no second notice. */
+static inline int sheng_awdl_nodes_finish_hw(struct sheng_awdl_nodes *n, const uint8_t mac[6],
+                                              enum opd_awdl_peer_result result) {
+  for (size_t i = 0; i < SHENG_AWDL_MAX_NODES; ++i) {
+    struct sheng_awdl_node *e = &n->node[i];
+    if (!e->in_use || memcmp(e->mac, mac, 6)) continue;
+    if (result == OPD_AWDL_PEER_CURRENT)
+      return e->deferred == SHENG_AWDL_NODE_PENDING || (e->announced && !e->deferred);
+    if (result == OPD_AWDL_PEER_QUEUED) {
+      if (e->deferred != SHENG_AWDL_NODE_PENDING_HW) return 0;
+      e->deferred = e->announced ? 0 : SHENG_AWDL_NODE_PENDING;
+      n->next_hw = (uint8_t)((i + 1u) % SHENG_AWDL_MAX_NODES);
+    } else {
+      sheng_awdl_nodes_drop_presence(n, mac);
+      if (result == OPD_AWDL_PEER_EXPIRED_IDLE && e->deferred == SHENG_AWDL_NODE_PENDING_HW) {
+        /* Retire any stale announced listing, but keep the fresh SET 415 PENDING_HW
+         * with seen=0 so an empty post-resume snapshot does not wipe it at update(). */
+        if (e->announced) sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_ABSENT, mac, e->rssi, 0);
+        e->announced = 0;
+        e->seen = 0;
+        e->withdrawn = 0;
+        return 1;
+      }
+      if (result == OPD_AWDL_PEER_EXPIRED || result == OPD_AWDL_PEER_EXPIRED_IDLE) {
+        /* Retire the old listing before a fresh 415 for this MAC can arrive. */
+        if (e->announced) sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_ABSENT, mac, e->rssi, 0);
+        e->announced = 0;
+        e->seen = 1u;
+        e->withdrawn = 1u;
+      } else if (!e->announced && e->deferred) {
+        e->in_use = 0;
+      }
+      e->deferred = 0;
+    }
+    return 1;
+  }
+  return 0;
 }
 
 static inline void sheng_awdl_nodes_update(struct sheng_awdl_nodes *n, const struct opd_awdl_status *s) {
@@ -656,8 +729,10 @@ static inline void sheng_awdl_nodes_update(struct sheng_awdl_nodes *n, const str
     sheng_awdl_nodes_clear(n);
     return;
   }
+  sheng_awdl_nodes_drop_presence(n, NULL);
   const size_t count = s->peer_count < OPD_AWDL_MAX_PEERS ? s->peer_count : OPD_AWDL_MAX_PEERS;
-  for (size_t i = 0; i < SHENG_AWDL_MAX_NODES; i++) {
+  for (size_t offset = 0; offset < SHENG_AWDL_MAX_NODES; offset++) {
+    const size_t i = (n->next_hw + offset) % SHENG_AWDL_MAX_NODES;
     struct sheng_awdl_node *e = &n->node[i];
     if (!e->in_use) continue;
     const struct opd_awdl_peer_info *listed = NULL;
@@ -667,25 +742,74 @@ static inline void sheng_awdl_nodes_update(struct sheng_awdl_nodes *n, const str
     if (listed) {
       e->rssi = listed->rssi_dbm;
       e->seen = 1u;
-      if (!e->announced) {
-        e->announced = 1u;
-        sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_PRESENT, e->mac, e->rssi);
+      e->withdrawn = 0;
+    }
+    const uint8_t needs_hw = e->deferred == SHENG_AWDL_NODE_PENDING_HW;
+    /* A live 415 can precede the first listing. Keep the existing withdrawal rule after that. */
+    if (listed || (!e->seen && e->deferred)) {
+      if (!e->announced || needs_hw) {
+        sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_PRESENT, e->mac, e->rssi, needs_hw);
       }
-    } else if (e->seen && e->announced) {
-      e->announced = 0u;
-      sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_ABSENT, e->mac, e->rssi);
+    } else if (e->seen) {
+      e->deferred = 0;
+      e->withdrawn = 1u;
+      if (e->announced) {
+        e->announced = 0u;
+        sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_ABSENT, e->mac, e->rssi, 0);
+      }
     }
   }
 }
 
+/* Claim a candidate only at handoff. A blocked batch leaves the registration
+ * untouched, and a peer replaced since the batch was taken has no claim. */
+static inline int sheng_awdl_nodes_claim(struct sheng_awdl_nodes *n, const uint8_t mac[6]) {
+  for (size_t i = 0; i < SHENG_AWDL_MAX_NODES; i++) {
+    struct sheng_awdl_node *e = &n->node[i];
+    if (!e->in_use || e->withdrawn || e->announced ||
+        e->deferred == SHENG_AWDL_NODE_PENDING_HW || memcmp(e->mac, mac, 6)) continue;
+    /* A concurrent update may have queued this candidate again. It cannot
+     * claim a later registration for the same MAC ahead of its withdrawal. */
+    for (uint32_t j = 0; j < n->event_count; ++j)
+      if (n->events[j].kind == SHENG_AWDL_NODE_ABSENT && !memcmp(n->events[j].mac, mac, 6)) return 0;
+    sheng_awdl_nodes_drop_presence(n, mac);
+    e->announced = 1u;
+    e->deferred = 0;
+    return 1;
+  }
+  return 0;
+}
+
+/* Only the current drain can claim a presence. A reentrant DOWN or replacement
+ * has already cleared announced, even if the same MAC registered again. */
+static inline void sheng_awdl_nodes_unreachable(struct sheng_awdl_nodes *n, uint64_t session, const uint8_t mac[6]) {
+  if (n->session != session) return;
+  for (size_t i = 0; i < SHENG_AWDL_MAX_NODES; i++) {
+    struct sheng_awdl_node *e = &n->node[i];
+    if (!e->in_use || !e->announced || memcmp(e->mac, mac, 6)) continue;
+    e->announced = 0;
+    /* A listed peer needs only the next snapshot. Preserve a newer 415's HW request. */
+    if (!e->seen && !e->deferred) e->deferred = SHENG_AWDL_NODE_PENDING;
+    return;
+  }
+}
+
+/* Under the node lock, only a nonempty take owns the unlocked callbacks.
+ * Finish and retake under the same lock so a concurrent clear cannot strand
+ * a withdrawal or deliver it ahead of an already claimed presence. */
 static inline uint32_t sheng_awdl_nodes_take_events(struct sheng_awdl_nodes *n, struct sheng_awdl_node_event *out,
                                                     uint32_t cap) {
-  if (!n || !out || cap == 0u) return 0u;
+  if (!n || !out || cap == 0u || !n->event_count || n->draining) return 0u;
+  n->draining = 1u;
   const uint32_t take = n->event_count < cap ? n->event_count : cap;
   memcpy(out, n->events, take * sizeof(*out));
   memmove(n->events, n->events + take, (n->event_count - take) * sizeof(*out));
   n->event_count -= take;
   return take;
+}
+
+static inline void sheng_awdl_nodes_finish_batch(struct sheng_awdl_nodes *n) {
+  n->draining = 0u;
 }
 
 /* Error numbers passed by caller so host (Darwin/Linux) and XNU stay ABI-exact. */
@@ -696,7 +820,7 @@ struct sheng_awdl_errnos {
 
 static inline void sheng_awdl_state_init(struct sheng_awdl_ioctl_state *st, const uint8_t primary_mac[6]) {
   memset(st, 0, sizeof(*st));
-  sheng_awdl_derive_mac(primary_mac, st->mac);
+  opd_awdl_derive_mac(primary_mac, st->mac);
   st->country_code[0] = 'X';
   st->country_code[1] = 'X';
   st->country_code[2] = '\0';
@@ -835,20 +959,20 @@ struct sheng_awdl_svc_label {
   const uint8_t *bytes;
 };
 
-static const uint8_t kShengAwdlLblAirplayTcp[] SHENG_AWDL_DC = {8, '_', 'a', 'i', 'r', 'p', 'l', 'a', 'y', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblAirplayUdp[] SHENG_AWDL_DC = {8, '_', 'a', 'i', 'r', 'p', 'l', 'a', 'y', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblRaopTcp[] SHENG_AWDL_DC = {5, '_', 'r', 'a', 'o', 'p', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblRaopUdp[] SHENG_AWDL_DC = {5, '_', 'r', 'a', 'o', 'p', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblAirdropTcp[] SHENG_AWDL_DC = {8, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblAirdropUdp[] SHENG_AWDL_DC = {8, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblTcpLocal[] SHENG_AWDL_DC = {4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblUdpLocal[] SHENG_AWDL_DC = {4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblLocal[] SHENG_AWDL_DC = {5, 'l', 'o', 'c', 'a', 'l'};
-static const uint8_t kShengAwdlLblIp6Arpa[] SHENG_AWDL_DC = {3, 'i', 'p', '6', 4, 'a', 'r', 'p', 'a'};
-static const uint8_t kShengAwdlLblIp4Arpa[] SHENG_AWDL_DC = {3, 'i', 'p', '4', 4, 'a', 'r', 'p', 'a'};
+static const uint8_t kShengAwdlLblAirplayTcp[] = {8, '_', 'a', 'i', 'r', 'p', 'l', 'a', 'y', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblAirplayUdp[] = {8, '_', 'a', 'i', 'r', 'p', 'l', 'a', 'y', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblRaopTcp[] = {5, '_', 'r', 'a', 'o', 'p', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblRaopUdp[] = {5, '_', 'r', 'a', 'o', 'p', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblAirdropTcp[] = {8, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblAirdropUdp[] = {8, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblTcpLocal[] = {4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblUdpLocal[] = {4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblLocal[] = {5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblIp6Arpa[] = {3, 'i', 'p', '6', 4, 'a', 'r', 'p', 'a'};
+static const uint8_t kShengAwdlLblIp4Arpa[] = {3, 'i', 'p', '4', 4, 'a', 'r', 'p', 'a'};
 
 /* _awdl_labels: the 14 on-air dictionary entries, in table order (the first match wins). */
-static const struct sheng_awdl_svc_label kShengAwdlAirLabels[] SHENG_AWDL_DC = {
+static const struct sheng_awdl_svc_label kShengAwdlAirLabels[] = {
   {0xc001u, 20u, kShengAwdlLblAirplayTcp}, {0xc002u, 20u, kShengAwdlLblAirplayUdp}, {0xc003u, 9u, kShengAwdlLblAirplayTcp},
   {0xc004u, 17u, kShengAwdlLblRaopTcp},    {0xc005u, 17u, kShengAwdlLblRaopUdp},    {0xc006u, 6u, kShengAwdlLblRaopTcp},
   {0xc007u, 20u, kShengAwdlLblAirdropTcp}, {0xc008u, 20u, kShengAwdlLblAirdropUdp}, {0xc009u, 9u, kShengAwdlLblAirdropTcp},
@@ -856,7 +980,7 @@ static const struct sheng_awdl_svc_label kShengAwdlAirLabels[] SHENG_AWDL_DC = {
   {0xc00du, 9u, kShengAwdlLblIp6Arpa},     {0xc00eu, 9u, kShengAwdlLblIp4Arpa},
 };
 /* _v1_labels: wifip2pd's D2D codes. 0xc027 points back at the record name and expands to nothing. */
-static const struct sheng_awdl_svc_label kShengAwdlD2dLabels[] SHENG_AWDL_DC = {
+static const struct sheng_awdl_svc_label kShengAwdlD2dLabels[] = {
   {0xc027u, 0u, kShengAwdlLblLocal}, {0xc00cu, 11u, kShengAwdlLblTcpLocal},
   {0xc01cu, 11u, kShengAwdlLblUdpLocal}, {0xc011u, 6u, kShengAwdlLblLocal},
 };
@@ -1022,13 +1146,13 @@ static inline size_t sheng_awdl_svc_emit(struct sheng_awdl_ioctl_state *st, cons
   return 3u + tl;
 }
 
-/* Service names allowed in on-air 0x02 ServiceResponse TLVs (stored in __DATA_CONST to preserve __TEXT
- * headroom). Tier 1 (priority 1): AirDrop (incl. AirDropNW _asquic._udp)/AirPlay/RAOP plus macOS 27
+/* Service names allowed in on-air 0x02 ServiceResponse TLVs.
+ * Tier 1 (priority 1): AirDrop (incl. AirDropNW _asquic._udp)/AirPlay/RAOP plus macOS 27
  * Rapport pairing services. Tier 2 (priority 2): Continuity services (_companion-link, _rdlink,
  * _remotepairing, _sidecar, _continuity). Tier 1 records are always emitted ahead of Tier 2 so
  * Continuity services can never evict AirDrop/AirPlay/pairing TLVs if the MIF TLV buffer fills up. */
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_svc_priority(const uint8_t *name, size_t name_len) {
-  static const char kAllowCore[][28] SHENG_AWDL_DC = {
+  static const char kAllowCore[][28] = {
     "airplay",
     "raop",
     "airdrop",
@@ -1036,7 +1160,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_svc_priority(const uint8_t *nam
     "appsvcprepair",
     "applicationservicepairing",
   };
-  static const char kAllowContinuity[][20] SHENG_AWDL_DC = {
+  static const char kAllowContinuity[][20] = {
     "companion-link",
     "rdlink",
     "remotepairing",
@@ -1141,7 +1265,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_push_service_tlvs(
 
   /* 0x02: Tier 1 (AirDrop/AirPlay/RAOP/Rapport pairing) PTR/SRV/TXT first, then Tier 2 Continuity
    * (companion-link/rdlink/remotepairing/sidecar/continuity) PTR/SRV/TXT so AirDrop is never evicted. */
-  static const uint8_t kPasses[3] SHENG_AWDL_DC = {SHENG_AWDL_RR_PTR, SHENG_AWDL_RR_SRV, SHENG_AWDL_RR_TXT};
+  static const uint8_t kPasses[3] = {SHENG_AWDL_RR_PTR, SHENG_AWDL_RR_SRV, SHENG_AWDL_RR_TXT};
   for (int prio = 1; prio <= 2; prio++) {
     for (unsigned p = 0u; p < 3u; p++) {
       for (size_t cur = 0u; cur + 3u <= st->service_tlvs_len;) {
@@ -1244,9 +1368,8 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_refresh_country(struct sheng_a
   }
 }
 
-/* Immediate synchronous sleep quiesce (< 1 ms): tears down AWDL schedule/ROC,
- * clears traffic/service/advertiser state, drops link, and posts
- * kEvPowerChanged + APPLE80211_M_DRIVER_AVAILABLE. */
+/* Sleep quiesce blocks new sends first. The worker finishes radio teardown
+ * and link withdrawal, which can outlast the caller's bounded wait. */
 static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl_ioctl_state *st,
                                            const struct sheng_awdl_ops *ops) {
   if (!st || !ops) return;
@@ -1262,7 +1385,6 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
   st->sleep_acks++;
   if (ops->sleep_quiesce) ops->sleep_quiesce(ops->ctx);
   if (ops->wake_worker) ops->wake_worker(ops->ctx);
-  if (ops->set_link) ops->set_link(ops->ctx, 0);
   if (ops->post_event) {
     uint32_t avail = 0u;
     ops->post_event(ops->ctx, SHENG_A80211_EV_POWER_CHANGED, NULL, 0u);
@@ -1288,28 +1410,29 @@ static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st
   return (st->peer_traffic_active > 0u || st->active_advertiser_count > 0u) ? 1 : 0;
 }
 
-static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awdl_ioctl_state *st,
+static inline SHENG_AWDL_NOINLINE int sheng_awdl_sync_hardware(struct sheng_awdl_ioctl_state *st,
                                             const struct sheng_awdl_ops *ops) {
   int want = sheng_awdl_want_active(st);
-  if ((uint8_t)want == st->sync_enabled) {
-    if (want && ops->wake_worker) ops->wake_worker(ops->ctx);
-    return;
-  }
-  st->sync_enabled = (uint8_t)want;
   /* Ath12kWifi nw_awdl_proto_set_enabled treats driver oper_mode 0 as OFF and
    * non-zero (NW_AWDL_OPER_MODE_AUTO = 1) as ON; keep Apple80211's wire enum
    * (0=AUTO, 1=MANUAL, 2=SUSPENDED) separate from the driver enable flag. */
   uint32_t drv_mode = want ? 1u : 0u;
-  if (ops->configure) ops->configure(ops->ctx, want, drv_mode, st->mac);
+  if (!ops->configure) return 22;
+  int rc = ops->configure(ops->ctx, want, drv_mode);
+  if (rc) return rc < 0 ? -rc : rc;
+  /* Manual operation or teardown may have changed the shared target.
+   * Only that target can deduplicate a request. Avoid redundant service pushes. */
+  if ((uint8_t)want == st->sync_enabled) {
+    if (want && ops->wake_worker) ops->wake_worker(ops->ctx);
+    return 0;
+  }
+  st->sync_enabled = (uint8_t)want;
   if (want && (st->service_tlvs_len > 0u || st->service_params_len >= 12u)) {
     sheng_awdl_push_service_tlvs(st, ops);
   }
   if (ops->wake_worker) ops->wake_worker(ops->ctx);
-  if (ops->set_link) ops->set_link(ops->ctx, want);
-  if (ops->post_event) {
-    uint32_t ev = want ? 2u : 0u;
-    ops->post_event(ops->ctx, SHENG_A80211_EV_AWDL_SYNC_STATE, &ev, sizeof(ev));
-  }
+  /* The worker publishes link and sync changes after the hardware transition. */
+  return 0;
 }
 
 static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
@@ -1354,11 +1477,12 @@ static inline uint32_t sheng_awdl_default_tx_freq(const struct sheng_awdl_ioctl_
 
 /* Forward an outbound AWDL Action Frame found inside an OOB/CTL IOCTL buffer.
  * Supports raw action body starting with 0x7f 00 17 f2 08 OR prefixed with an
- * OOB request header (dst_mac at +4, channel u16 at +20). Returns 1 if sent. */
+ * OOB request header (dst_mac at +4, channel u16 at +20). Return the backend
+ * admission result, or zero if the request contains no action to submit. */
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_try_tx_oob_payload(const struct sheng_awdl_ioctl_state *st,
                                                 const struct sheng_awdl_ops *ops,
                                                 const uint8_t *buf, size_t len) {
-  static const uint8_t kBcast[6] SHENG_AWDL_DC = { 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu };
+  static const uint8_t kBcast[6] = { 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu };
   if (!buf || len < 16u || !ops || !ops->tx_action) return 0;
   size_t scan_limit = len > 16u ? (len - 16u) : 0u;
   if (scan_limit > 64u) scan_limit = 64u;
@@ -1378,8 +1502,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_try_tx_oob_payload(const struct
           if (f) freq = f;
         }
       }
-      (void)ops->tx_action(ops->ctx, dst, freq, buf + pos, len - pos);
-      return 1;
+      return ops->tx_action(ops->ctx, dst, freq, buf + pos, len - pos);
     }
   }
   return 0;
@@ -1413,8 +1536,17 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
   if (len > buf_cap) len = buf_cap;
 
   if (is_set) {
+    if (req_type == SHENG_A80211_AWDL_OOB_REQ || req_type == SHENG_A80211_AWDL_OOB_AUTO_REQ ||
+        req_type == SHENG_A80211_AWDL_OOB_SEC_PAYLOAD || req_type == SHENG_A80211_AWDL_SERVICES) {
+      int rc = 0;
+      if (req_type != SHENG_A80211_AWDL_SERVICES || len <= 1500u) {
+        rc = sheng_awdl_try_tx_oob_payload(st, ops, buf, len);
+      }
+      if (ops->wake_worker) ops->wake_worker(ops->ctx);
+      return rc < 0 ? -rc : rc;
+    }
     if (req_type >= 300) {
-      static const uint16_t kSetHighNoop[] SHENG_AWDL_DC = {
+      static const uint16_t kSetHighNoop[] = {
         SHENG_A80211_DISPLAY_STATE, SHENG_A80211_P2P_COEX_PROTECTION,
         SHENG_A80211_AWDL_PEER_SVC_NOTIFY,
         SHENG_A80211_AWDL_PEER_PARAMS, SHENG_A80211_AWDL_CONFIG,
@@ -1428,11 +1560,6 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         if (ops->presence_done) ops->presence_done(ops->ctx, buf + 4u);
         return 0;
       }
-      if (req_type == SHENG_A80211_AWDL_OOB_SEC_PAYLOAD) {
-        if (buf && len > 0u) (void)sheng_awdl_try_tx_oob_payload(st, ops, buf, len);
-        if (ops->wake_worker) ops->wake_worker(ops->ctx);
-        return 0;
-      }
       if (req_type == SHENG_A80211_USERSPACE_P2P_OPTIONS) {
         if (!buf || len < 16u) return err->err_inval;
         memcpy(&st->p2p_options_flags, buf + 8u, 8u);
@@ -1443,8 +1570,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         if (buf && len >= 8u) memcpy(&cnt, buf + 4u, 4u);
         else if (buf && len >= 4u) memcpy(&cnt, buf, 4u);
         st->userspace_service_count = cnt;
-        sheng_awdl_sync_hardware(st, ops);
-        return 0;
+        return sheng_awdl_sync_hardware(st, ops);
       }
       if (req_type == SHENG_A80211_AWDL_MI_BITMAP) {
         if (!buf || len < 8u) return err->err_inval;
@@ -1522,8 +1648,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
       }
       if (mode > SHENG_AWDL_OPER_MODE_SUSPENDED) return err->err_inval;
       st->oper_mode = mode;
-      sheng_awdl_sync_hardware(st, ops);
-      return 0;
+      return sheng_awdl_sync_hardware(st, ops);
     }
     case SHENG_A80211_AWDL_SYNC_ENABLED: {
       /* macOS 27 apple80211_awdl_sync_enabled is 12 bytes with enabled at +8
@@ -1538,8 +1663,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         st->sync_requested = 0u;
         sheng_awdl_clear_traffic_and_services(st, ops, 1, 1);
       }
-      sheng_awdl_sync_hardware(st, ops);
-      return 0;
+      return sheng_awdl_sync_hardware(st, ops);
     }
     case SHENG_A80211_AWDL_SYNC_CHANSEQ: {
       if (!buf || len < 4u) return err->err_inval;
@@ -1623,8 +1747,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         while (uid_len < 128u && uid[uid_len] != '\0') uid_len++;
       }
       sheng_awdl_traffic_update(st, uid, uid_len, peer_mac, active != 0u ? 1 : 0);
-      sheng_awdl_sync_hardware(st, ops);
-      return 0;
+      return sheng_awdl_sync_hardware(st, ops);
     }
     case SHENG_A80211_AWDL_SERVICE_PARAMS: {
       if (!buf || len < 4u) return err->err_inval;
@@ -1662,22 +1785,23 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         if (has_response) st->service_sui++;
         sheng_awdl_push_service_tlvs(st, ops);
       }
-      sheng_awdl_sync_hardware(st, ops);
+      int rc = sheng_awdl_sync_hardware(st, ops);
+      if (rc) return rc;
 
       /* Forward unicast peer service requests immediately (freq=0u -> next active social ROC)
        * using st->service_tlvs_scratch (zero stack usage); local service records are broadcast
        * with full Sync/Election/DataPathState/ServiceParams headers on scheduled PSF/MIF frames. */
-      if (!is_delete && !is_local && data_len >= 3u &&
-          (size_t)data_len <= sizeof(st->service_tlvs_scratch) - 16u && ops->tx_action) {
+      if (!is_delete && !is_local && data_len >= 3u && ops->tx_action) {
+        if ((size_t)data_len > sizeof(st->service_tlvs_scratch) - 16u) return err->err_inval;
         uint8_t *af = st->service_tlvs_scratch;
         memset(af, 0, 16u);
         af[0] = 0x7fu; af[1] = 0x00u; af[2] = 0x17u; af[3] = 0xf2u;
         af[4] = 0x08u; af[5] = 0x10u; af[6] = 0x03u; af[7] = 0x00u;
         memcpy(af + 16u, tlv_data, data_len);
-        (void)ops->tx_action(ops->ctx, peer, 0u, af, 16u + (size_t)data_len);
+        rc = ops->tx_action(ops->ctx, peer, 0u, af, 16u + (size_t)data_len);
         if (ops->wake_worker) ops->wake_worker(ops->ctx);
       }
-      return 0;
+      return rc < 0 ? -rc : rc;
     }
     case SHENG_A80211_AWDL_ADVERTISERS: {
       /* Verified 26C5035r awdl_peer_advert_add (IOCTL 229, 44 B):
@@ -1706,16 +1830,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         }
         st->active_advertiser_count = cnt;
       }
-      sheng_awdl_sync_hardware(st, ops);
-      return 0;
-    }
-    case SHENG_A80211_AWDL_OOB_REQ:
-    case SHENG_A80211_AWDL_OOB_AUTO_REQ: {
-      if (buf && len > 0u) {
-        (void)sheng_awdl_try_tx_oob_payload(st, ops, buf, len);
-      }
-      if (ops->wake_worker) ops->wake_worker(ops->ctx);
-      return 0;
+      return sheng_awdl_sync_hardware(st, ops);
     }
     case SHENG_A80211_AWDL_SYNC_TEMPLATE: {
       if (buf && len > 0u) {
@@ -1748,13 +1863,6 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
             (void)ops->set_service_tlvs(ops->ctx, extracted, ext_len);
           }
         }
-      }
-      if (ops->wake_worker) ops->wake_worker(ops->ctx);
-      return 0;
-    }
-    case SHENG_A80211_AWDL_SERVICES: {
-      if (buf && len >= 16u && len <= 1500u) {
-        (void)sheng_awdl_try_tx_oob_payload(st, ops, buf, len);
       }
       if (ops->wake_worker) ops->wake_worker(ops->ctx);
       return 0;
@@ -1813,7 +1921,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
       if (buf && len >= 8u) memcpy(&st->encryption_type, buf + 4, 4);
       return 0;
     default: {
-      static const uint16_t kSetLowNoop[] SHENG_AWDL_DC = {
+      static const uint16_t kSetLowNoop[] = {
         SHENG_A80211_CHANNEL, SHENG_A80211_AWDL_SYNC_PARAMS,
         SHENG_A80211_AWDL_EXT_SM_PARAMS, SHENG_A80211_AWDL_CONT_ELECTION,
         SHENG_A80211_AWDL_BSSID, SHENG_A80211_AWDL_AW_AP_ALIGN,
@@ -1831,7 +1939,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
 
   /* ---- GET requests ---- */
   if (req_type >= 300) {
-    static const uint16_t kGetHighStub[] SHENG_AWDL_DC = {
+    static const uint16_t kGetHighStub[] = {
       SHENG_A80211_AWDL_LOW_LATENCY_STATS, SHENG_A80211_LOW_LATENCY_STATS,
       SHENG_A80211_AWDL_PEER_PRESENCE, SHENG_A80211_AWDL_CONFIG,
       SHENG_A80211_AWDL_GATEWAY_MAC, SHENG_A80211_AWDL_CHAN_MAP,
@@ -1960,7 +2068,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
     return 0;
   }
   case SHENG_A80211_VIRTUAL_IF_PARENT: {
-    static const char kParent[] SHENG_AWDL_DC = "en0";
+    static const char kParent[] = "en0";
     if (!buf || len < 4u) return err->err_inval;
     uint32_t n = len < 16u ? len : 16u;
     memset(buf, 0, n);
@@ -1986,7 +2094,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
   case SHENG_A80211_SUPPORTED_CHANNELS:
   case SHENG_A80211_HW_SUPPORTED_CHANS: {
     if (!buf || len < 8u) return err->err_inval;
-    static const uint16_t kAwdlFreqs[] SHENG_AWDL_DC = {
+    static const uint16_t kAwdlFreqs[] = {
       2437u, 5180u, 5200u, 5220u, 5240u, 5745u, 5765u, 5785u, 5805u, 5825u
     };
     uint32_t max_entries = (len - 8u) / (uint32_t)sizeof(struct sheng_wifi_channel);
@@ -2013,8 +2121,8 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
   }
   case SHENG_A80211_DRIVER_VERSION:
   case SHENG_A80211_HARDWARE_VERSION: {
-    static const char kDrvVer[] SHENG_AWDL_DC = "nativewifi-awdl 1";
-    static const char kHwVer[] SHENG_AWDL_DC = "WCN7850";
+    static const char kDrvVer[] = "nativewifi-awdl 1";
+    static const char kHwVer[] = "WCN7850";
     if (!buf || len == 0u) return err->err_inval;
     const char *s = (req_type == SHENG_A80211_DRIVER_VERSION) ? kDrvVer : kHwVer;
     size_t slen = strlen(s) + 1u;
@@ -2127,7 +2235,8 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
     for (size_t i = 0; i < 16u; i++) {
       if (hwp->chanseq[i] != 0u) { hw_has = 1; break; }
     }
-    memcpy(seq, hw_has ? hwp->chanseq : st->chanseq, 16u);
+    /* A vdev rebuild seeds country defaults. An explicit SET still owns all 16 slots. */
+    memcpy(seq, !st->custom_chanseq && hw_has ? hwp->chanseq : st->chanseq, 16u);
     if (len >= SHENG_AWDL_CHANSEQ_WIRE_BYTES) {
       memset(buf, 0, SHENG_AWDL_CHANSEQ_WIRE_BYTES);
       uint32_t ver = 1u;
@@ -2255,7 +2364,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
     return 0;
   }
   default: {
-    static const uint16_t kGetLowStub[] SHENG_AWDL_DC = {
+    static const uint16_t kGetLowStub[] = {
       SHENG_A80211_PEER_DATA_STATS, SHENG_A80211_AWDL_EXT_SM_PARAMS,
       SHENG_A80211_AWDL_PEER_SVC_REQ, SHENG_A80211_AWDL_AW_AP_ALIGN,
       SHENG_A80211_AWDL_ELECTION_RSSI_THRESH, SHENG_A80211_AWDL_SERVICES,

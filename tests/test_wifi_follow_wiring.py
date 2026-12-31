@@ -51,14 +51,37 @@ class FollowWiring(unittest.TestCase):
         self.assertIn("gFollow.linkUp(gWifi.connBwMhz);", body(self.text, "void wifiApplyPostConnectParams() {"))
         self.assertIn("gFollow.firmwareStarts();", body(self.text, "void opd2515_wifi_reset_state(void) {"))
         self.assertIn("if (chInfo.primaryFreqMhz == gWifi.connFreqMhz) gFollow.heard();", self.text)
-        self.order(self.tick, "gFollow.move(io)", "if (o != kMoved)", "gWifi.connFreqMhz = ", "gFollow.moved(end);")
+        evt_start = self.text[self.text.index("evtId == kWmiEvtVdevStartResp"):self.text.index("evtId == kWmiEvtVdevInstallKeyComp")]
+        self.assertIn("gWifi.awdlReply.handle(evtId, tlvs, tlvLen, gWifi.staStart.expectRestart)", evt_start)
+        self.assertIn("gWifi.staClose.command == kWmiCmdVdevRestart", body(self.text, "bool wifiDoDisconnect() {"))
+        follow_io = body(self.text, "struct FollowIo {")
+        param_fn = follow_io[follow_io.index("void param("):follow_io.index("bool restart(")]
+        restart_fn = follow_io[follow_io.index("bool restart("):follow_io.index("int answer(")]
+        answer_fn = follow_io[follow_io.index("int answer("):follow_io.index("void peer(")]
+        up_fn = follow_io[follow_io.index("bool up("):]
+        self.order(param_fn, "wifiWaitWmi(sizeof(cmd))", "wmiSendCmd(kWmiCmdPeerSetParam", "peerOk = false;")
+        self.order(restart_fn, "wifiWaitWmi(opd2515_follow::kRestartBytes)", "gWifi.staStart = {};",
+                   "gWifi.staStart.expectRestart = true;", "wmiSendCmd(kWmiCmdVdevRestart",
+                   "gWifi.staStart.expectRestart = false;")
+        self.order(answer_fn, "gWifi.staStart.wait(", "gWifi.staStart.expectRestart = false;",
+                   "gWifi.staClose.replyTimeout(kWmiCmdVdevRestart")
+        self.order(up_fn, "if (!peerOk) return false;", "wifiWaitWmi(sizeof(cmd))", "wmiSendCmd(kWmiCmdVdevUp")
+        say_no = body(self.text, "void wifiFollowSayNo() {")
+        self.order(say_no, "wmiCanPost(sizeof(cmd))", "wmiSendCmd(opd2515_follow::kWmiCmdCsaStatus", "gFollow.sayNo = false;", "gFollow.saidNo++;")
+        self.order(self.tick, "gFollow.move(io)", "if (opd_awdl_watch::receiptLive())",
+                   "if (r.wakeBeforeScan()) r.expire(opd_awdl_watch::timestamp(), true);",
+                   "if (o != kMoved)", "gWifi.connFreqMhz = ", "gWifi.awdlStaMhz = ", "gFollow.moved(end);")
 
     def test_no_and_doubt(self) -> None:
         for what in ("g.what == kStay", "g.what == kLeave"):
             start = self.tick.index(what)
             self.order(self.tick[start:self.tick.index("return;", start)], "gFollow.nothing();", "wifiFollowSayNo();")
         self.order(self.tick, "apMakeRoom(g.mhz);", "gFollow.move(io)")
-        self.order(body(self.text, "void wifiFollowGiveUp("), "gFollow.ledNowhere(gWifi.connBssid, wifiNowMs());", "wifiInvalidateBss(OPD_STA_UP);", "wifiQueueLinkLoss(")
+        self.order(body(self.text, "void wifiFollowGiveUp("),
+                   "gFollow.ledNowhere(gWifi.connBssid, wifiNowMs());",
+                   "wifiInvalidateBss(OPD_STA_UP);",
+                   "if (gWifi.staClose.command == kWmiCmdVdevRestart) wifiHoldStaClose();",
+                   "else wifiQueueLinkLoss(")
 
 
 if __name__ == "__main__":
