@@ -137,6 +137,57 @@ class NativeMetalTests(unittest.TestCase):
         run.assert_not_called()
         self.assertRegex(nm.REVISION, r"^([0-9a-f]{40}|NOT-PUBLISHED-YET)$")  # never a branch or a short id
 
+    def test_gpu_build_json_metadata_and_status_json(self):
+        rev = "5b5e2af214cdce7d382ed4331344dbbbca9658a6"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unixnu = root / "UniXNU"
+            runtime = unixnu / "out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime"
+            runtime.mkdir(parents=True)
+            (unixnu / "unixnu.local.toml").write_text("", encoding="utf-8")
+            gpu = runtime / "opd2515-gpu-addon.bin"
+            tc = runtime / "opd2515-owner-trust-gpu.bundle"
+            old_gpu, old_trust = addon(BASE), trust([["11" * 20]])
+            gpu.write_bytes(old_gpu)
+            tc.write_bytes(old_trust)
+
+            out_dir = root / "build-5b5e2af214cd"
+            bundle = out_dir / "NMAdrenoMetal.bundle"
+            (bundle / "Contents/MacOS").mkdir(parents=True)
+            (bundle / "Contents/Info.plist").write_bytes(b"<plist/>")
+            (bundle / "Contents/MacOS/NMAdrenoMetal").write_bytes(b"nm-binary")
+            (out_dir / "build.txt").write_text(f"source={rev}\n", encoding="utf-8")
+
+            nm.put_beside(gpu, tc, bundle, HASH)
+            meta = pri.validate_gpu_addon(gpu)
+            self.assertTrue(meta["has_nativemetal"])
+            self.assertEqual(meta["nativemetal_component"], rev)
+            # Sidecar lives outside the signed bundle so no unsealed file is added inside NMAdrenoMetal.bundle/
+            self.assertEqual(nm.NM_METADATA, "GPUBundles/NMAdrenoMetal.gpu-build.json")
+            self.assertIn(nm.NM_METADATA, meta["entries"])
+            bundle_entries = [e for e in meta["entries"] if e.startswith(nm.BUNDLE)]
+            self.assertEqual(bundle_entries, [
+                "GPUBundles/NMAdrenoMetal.bundle/Contents/Info.plist",
+                "GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal",
+            ])
+
+            info = nm.status_info(unixnu)
+            self.assertTrue(info["added"])
+            self.assertTrue(info["trusted_ok"])
+            self.assertEqual(info["component"], rev)
+            self.assertEqual(info["trusted_cdhash"], HASH)
+
+            # remove restores both runtime files byte-for-byte (including removing the sidecar)
+            nm.remove(unixnu)
+            self.assertEqual(gpu.read_bytes(), old_gpu)
+            self.assertEqual(tc.read_bytes(), old_trust)
+
+            # Fail-closed on invalid revision / malformed metadata
+            with self.assertRaises(ValueError):
+                nm.make_gpu_build_metadata("not-a-sha")
+            with self.assertRaises(ValueError):
+                nm.validate_gpu_build_metadata(b'{"backend":"turnip","component":"bad"}')
+
     def test_documents_name_the_pinned_source(self):
         source = nm.SOURCE.removesuffix(".git")
         for name in ("docs/BUILD_FROM_SOURCE.md", "NOTICE"):

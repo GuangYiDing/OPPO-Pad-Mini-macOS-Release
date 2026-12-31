@@ -2684,3 +2684,149 @@ public enum OPDKitDirectoryEnsure {
         }
     }
 }
+
+// MARK: - Fail-Closed fsck_msdos -n Post-Write Verification Evaluator
+
+public enum OPDFsckMsdosVerdict: Equatable, Sendable {
+    case clean
+    case benignVolumeLabelLFNWarning
+    case failed
+}
+
+/// Strict fail-closed evaluator for `/sbin/fsck_msdos -n` post-write verification.
+///
+/// Legacy dual-boot ESPs formatted before #340 (or touched by macOS FSKit `msdos` /
+/// mtools 4.0.51 under `LC_ALL=C`) carry an LFN directory entry on the FAT32 volume
+/// label. Legacy `/sbin/fsck_msdos -n` flags ONLY that entry with:
+///   `Warning: Invalid long filename entry for volume label`
+///   `Remove?` / `: no`
+/// and exits non-zero (206 or 8) even when Phase 1/2/3 find zero FAT errors, zero
+/// file/directory corruption, zero orphan clusters, and zero bad clusters.
+///
+/// Fail-closed invariant: every non-empty output line MUST match the strict allowlist,
+/// all 3 phases MUST run in order to completion, the Phase 3 summary MUST report zero
+/// bad clusters, and ANY other warning/error/prompt/stderr/unrecognized line returns `.failed`.
+public enum OPDFsckMsdosEvaluator {
+    private static let phase1Header = "** Phase 1 - Preparing FAT"
+    private static let phase2Header = "** Phase 2 - Checking Directories"
+    private static let phase3Header = "** Phase 3 - Checking for Orphan Clusters"
+    private static let noWriteWarning = "Warning: (NO WRITE)"
+    private static let benignVolumeLabelWarning = "Warning: Invalid long filename entry for volume label"
+    // Matches `Warning: 12 files, 480000 KiB free (120000 clusters)` (or without `Warning: `),
+    // while strictly rejecting any `, X KiB bad (Y clusters)` suffix.
+    private static let cleanSummaryRegex = #"^(?:Warning:\s+)?\d+\s+files,\s+\d+\s+(?:bytes?|[KMGT]i?B)\s+free\s+\(\d+\s+clusters\)$"#
+
+    public static func evaluate(exitCode: Int32, stdout: String, stderr: String) -> OPDFsckMsdosVerdict {
+        if exitCode == 0 {
+            return .clean
+        }
+        // Only known non-fatal fsck_msdos -n check-failed exit codes may be classified as benign
+        // (macOS fsck_msdos returns 206 or BSD FSCK_EXIT_CHECK_FAILED=8 when answering "no" to
+        // a non-fatal prompt; crashes, signals, or other exit statuses always fail closed).
+        guard exitCode == 8 || exitCode == 206 else {
+            return .failed
+        }
+        if !stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .failed
+        }
+
+        enum Phase: Int {
+            case preamble = 0
+            case phase1 = 1
+            case phase2 = 2
+            case phase3 = 3
+        }
+
+        var phase: Phase = .preamble
+        var sawDeviceHeader = false
+        var sawBenignWarning = false
+        var sawCleanSummary = false
+        var awaitingRemovePrompt = false
+        var awaitingNoAnswer = false
+
+        let normalized = stdout
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        for rawLine in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+
+            if awaitingNoAnswer {
+                if line == ": no" || line == "no" {
+                    awaitingNoAnswer = false
+                    continue
+                }
+                return .failed
+            }
+
+            if awaitingRemovePrompt {
+                if line == "Remove?" {
+                    awaitingRemovePrompt = false
+                    awaitingNoAnswer = true
+                    continue
+                }
+                if line == "Remove? no" || line == "Remove?: no" || line == "Remove? [yn] no" {
+                    awaitingRemovePrompt = false
+                    continue
+                }
+                awaitingRemovePrompt = false
+            }
+
+            if line == phase1Header {
+                guard phase == .preamble else { return .failed }
+                phase = .phase1
+                continue
+            }
+            if line == phase2Header {
+                guard phase == .phase1 else { return .failed }
+                phase = .phase2
+                continue
+            }
+            if line == phase3Header {
+                guard phase == .phase2 else { return .failed }
+                phase = .phase3
+                continue
+            }
+
+            switch phase {
+            case .preamble:
+                if !sawDeviceHeader && line.hasPrefix("** ") && line.count > 3 {
+                    sawDeviceHeader = true
+                    continue
+                }
+                if line == noWriteWarning {
+                    continue
+                }
+                return .failed
+
+            case .phase1:
+                // Phase 1 must be completely clean (no FAT errors, warnings, or prompts).
+                return .failed
+
+            case .phase2:
+                if line == benignVolumeLabelWarning {
+                    sawBenignWarning = true
+                    awaitingRemovePrompt = true
+                    continue
+                }
+                return .failed
+
+            case .phase3:
+                if !sawCleanSummary &&
+                    line.range(of: cleanSummaryRegex, options: .regularExpression) != nil {
+                    sawCleanSummary = true
+                    continue
+                }
+                return .failed
+            }
+        }
+
+        guard phase == .phase3,
+              sawBenignWarning,
+              sawCleanSummary,
+              !awaitingNoAnswer else {
+            return .failed
+        }
+        return .benignVolumeLabelLFNWarning
+    }
+}

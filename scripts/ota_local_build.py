@@ -11,7 +11,8 @@ kernel binaries:
   - `fetch-kernelcache`: downloads ONLY the ~30 MiB unencrypted LZFSE IM4P KernelCache
     directly from Apple's official CDN via HTTP Range requests, decompresses via macOS
     native `/usr/bin/compression_tool`, extracts the arm64 slice, and checks its SHA-256 pin.
-  - `init`: one-command initialization of `/Library/Application Support/OPDUpdater/builder`.
+  - `init`: one-command initialization of `/Library/OPDUpdater/builder` (auto-migrating any
+    legacy `/Library/Application Support/OPDUpdater/builder` workspace cleanly).
   - `build`: safely extracts an Ed25519-verified `opd2515-<release>-src.tar.gz`, performs an
     incremental local build, extracts the 5 ESP payload files + kernel_args into `--out-dir`,
     and emits NDJSON progress events for `opd-updater` / `OPDTouchControl`.
@@ -63,7 +64,10 @@ try:
 except ImportError:
     prb = None
 
-DEFAULT_WORKSPACE = Path("/Library/Application Support/OPDUpdater/builder")
+# Use a space-free default builder path so upstream CMake/Makefile stages (e.g. AvailabilityVersions
+# and XNU makedefs) never fail on spaces in `/Library/Application Support` (Issues #78, #438).
+DEFAULT_WORKSPACE = Path("/Library/OPDUpdater/builder")
+LEGACY_WORKSPACE = Path("/Library/Application Support/OPDUpdater/builder")
 DEFAULT_IPSW_URL = (
     "https://updates.cdn-apple.com/2026FallSeed/"
     "53df7654-4865-4259-8dae-30177b76f104/"
@@ -1637,12 +1641,290 @@ def init_builder(
     return status
 
 
+def is_real_legacy_workspace(legacy: Path = LEGACY_WORKSPACE) -> bool:
+    """Return True iff `legacy` is a real directory (not a symlink) holding a UniXNU checkout."""
+    return (
+        not legacy.is_symlink()
+        and legacy.is_dir()
+        and (legacy / "work" / "UniXNU").is_dir()
+    )
+
+
+def _is_bootstrap_only_toolchain_dir(target: Path) -> bool:
+    """Return True iff `target` contains ONLY `ensure-zstd` bootstrap artifacts under `toolchain/`."""
+    if not target.is_dir() or target.is_symlink():
+        return False
+    entries = list(target.iterdir())
+    if len(entries) != 1 or entries[0].name != "toolchain" or entries[0].is_symlink() or not entries[0].is_dir():
+        return False
+    tc = entries[0]
+    for child in tc.iterdir():
+        if child.is_symlink() or not child.is_dir():
+            return False
+        if child.name == "bin":
+            for f in child.iterdir():
+                if f.is_symlink() or not f.is_file() or f.name != "zstd":
+                    return False
+        elif child.name == "downloads":
+            for f in child.iterdir():
+                if f.is_symlink() or not f.is_file():
+                    return False
+                if not (
+                    (f.name.startswith("zstd-") and f.name.endswith(".tar.gz"))
+                    or (f.name.startswith(".zstd-") and f.name.endswith(".part"))
+                ):
+                    return False
+        else:
+            return False
+    return True
+
+
+def migrate_legacy_workspace(
+    legacy: Path = LEGACY_WORKSPACE,
+    target: Path = DEFAULT_WORKSPACE,
+    *,
+    progress: bool = False,
+    progress_stage: str = "local_build",
+) -> tuple[bool, list[str]]:
+    """Atomically migrate a legacy spaced builder workspace to the space-free default path.
+
+    Preserves the device's per-installation RSA-3072 VerifiedRoot owner key, Apple KernelCache,
+    extracted firmware, runtime payloads, and downloaded toolchains, while rewriting internal
+    symlinks/wrapper scripts and dropping stale build caches that embedded the spaced path.
+    """
+    notes: list[str] = []
+    if not is_real_legacy_workspace(legacy):
+        return False, notes
+
+    if target.is_symlink():
+        notes.append(f"skip: target {target} is a symlink")
+        return False, notes
+    staged_bootstrap_backup: Path | None = None
+    if target.exists():
+        if not target.is_dir():
+            notes.append(f"skip: target {target} exists and is not a directory")
+            return False, notes
+        if (target / "work" / "UniXNU").is_dir():
+            notes.append(f"skip: target {target} already contains work/UniXNU")
+            return False, notes
+        if any(target.iterdir()):
+            if _is_bootstrap_only_toolchain_dir(target):
+                staged_bootstrap_backup = target.with_name(f".{target.name}.bootstrap-prev.{os.getpid()}")
+                if staged_bootstrap_backup.exists():
+                    shutil.rmtree(staged_bootstrap_backup)
+                os.replace(target, staged_bootstrap_backup)
+            else:
+                raise RuntimeError(
+                    f"Cannot auto-migrate legacy workspace {legacy} -> {target}: "
+                    f"destination {target} already exists and is non-empty without work/UniXNU. "
+                    f"Please inspect and move/remove {target} before retrying."
+                )
+        else:
+            target.rmdir()
+
+    emit_progress(
+        progress,
+        progress_stage,
+        f"正在将旧版含空格构建目录迁至 {target}（完整保留密钥与缓存）…",
+        0.26 if progress_stage == "local_build" else 0.02,
+    )
+
+    # Sort longest-first so a single-pass regex never double-replaces a shorter unresolved prefix
+    # (e.g. `/var/...`) inside its longer resolved counterpart (`/private/var/...`).
+    old_prefixes = sorted(
+        dict.fromkeys([
+            str(legacy),
+            str(legacy.parent.resolve() / legacy.name),
+        ]),
+        key=len,
+        reverse=True,
+    )
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(legacy, target)
+    except PermissionError as exc:
+        if staged_bootstrap_backup is not None and staged_bootstrap_backup.exists() and not target.exists():
+            try:
+                os.replace(staged_bootstrap_backup, target)
+            except OSError:
+                pass
+        raise RuntimeError(
+            f"旧版构建目录位于含空格路径（{legacy}），自动迁移至 {target} 需要 root 权限；"
+            f"请通过控制中心或 `sudo opd-updater` 执行。（{exc}）"
+        ) from exc
+    except Exception:
+        if staged_bootstrap_backup is not None and staged_bootstrap_backup.exists() and not target.exists():
+            try:
+                os.replace(staged_bootstrap_backup, target)
+            except OSError:
+                pass
+        raise
+    notes.append(f"moved {legacy} -> {target}")
+
+    # Preserve bootstrapped zstd from a prior ensure-zstd seed if the migrated workspace lacked one.
+    if staged_bootstrap_backup is not None:
+        seeded_zstd = staged_bootstrap_backup / "toolchain" / "bin" / "zstd"
+        target_zstd = target / "toolchain" / "bin" / "zstd"
+        if (
+            seeded_zstd.is_file()
+            and not seeded_zstd.is_symlink()
+            and not target_zstd.exists()
+            and not target_zstd.is_symlink()
+        ):
+            target_zstd.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(seeded_zstd, target_zstd)
+            notes.append("preserved bootstrap zstd")
+        shutil.rmtree(staged_bootstrap_backup, ignore_errors=True)
+
+    new_str = str(target.resolve())
+    try:
+        if not legacy.exists() and not legacy.is_symlink():
+            os.symlink(new_str, legacy)
+            notes.append(f"linked {legacy} -> {new_str}")
+    except OSError as exc:
+        notes.append(f"compat symlink skipped: {exc}")
+
+    # Rewrite internal symlinks whose link target referenced the old spaced workspace path.
+    rewritten_links = 0
+    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        dp = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            p = dp / name
+            if not p.is_symlink():
+                continue
+            try:
+                raw_link = os.readlink(p)
+            except OSError:
+                continue
+            for old_p in old_prefixes:
+                if raw_link == old_p or raw_link.startswith(old_p + "/"):
+                    updated = new_str + raw_link[len(old_p):]
+                    tmp_link = dp / f".{name}.mig.{os.getpid()}"
+                    if tmp_link.is_symlink() or tmp_link.exists():
+                        tmp_link.unlink()
+                    os.symlink(updated, tmp_link)
+                    os.replace(tmp_link, p)
+                    rewritten_links += 1
+                    break
+    if rewritten_links:
+        notes.append(f"rewrote {rewritten_links} internal symlink(s)")
+
+    # Rewrite known generated wrapper scripts and unixnu.local.toml in a single longest-match pass.
+    prefix_re = re.compile("|".join(re.escape(p) for p in old_prefixes))
+    generated_files = (
+        target / "toolchain" / "clt-xnu" / "bin" / "iig",
+        target / "toolchain" / "bison" / "bin" / "bison",
+        target / "work" / "UniXNU" / "unixnu.local.toml",
+    )
+    for gf in generated_files:
+        if gf.is_symlink() or not gf.is_file():
+            continue
+        try:
+            orig_txt = gf.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        new_txt = prefix_re.sub(lambda _m: new_str, orig_txt)
+        if new_txt != orig_txt:
+            mode = gf.stat().st_mode & 0o777
+            tmp_f = gf.with_name(f".{gf.name}.mig.{os.getpid()}")
+            tmp_f.write_text(new_txt, encoding="utf-8")
+            os.chmod(tmp_f, mode)
+            os.replace(tmp_f, gf)
+            notes.append(f"updated {gf.relative_to(target)}")
+
+    # Drop stale build caches that cached the old spaced path so the next build succeeds cleanly,
+    # covering both top-level `work/UniXNU/build/` and out-of-tree `.../tree/build/` while
+    # unconditionally preserving `verified-root-*` owner signing policies.
+    unixnu_dir = target / "work" / "UniXNU"
+    tree_dir = unixnu_dir / RUNTIME_REL.parent / "tree"
+    (tree_dir / ".ota_defconfig_sha").unlink(missing_ok=True)
+    stale_candidates: list[tuple[Path, tuple[str, ...]]] = [
+        (unixnu_dir / "build" / "availability", ("CMakeCache.txt", "build.ninja")),
+        (unixnu_dir / "build" / "mesa-tu-macos27", ("build.ninja",)),
+    ]
+    tree_build = tree_dir / "build"
+    if tree_build.is_dir() and not tree_build.is_symlink():
+        for child in sorted(tree_build.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if child.name.startswith("verified-root-"):
+                continue
+            stale_candidates.append((child, ("CMakeCache.txt", "build.ninja")))
+    for stale_dir, markers in stale_candidates:
+        if not stale_dir.is_dir() or stale_dir.is_symlink():
+            continue
+        matched_stale = False
+        for marker in markers:
+            mf = stale_dir / marker
+            if mf.is_file() and not mf.is_symlink():
+                try:
+                    content = mf.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                if any(old_p in content for old_p in old_prefixes):
+                    matched_stale = True
+                    break
+        if matched_stale:
+            shutil.rmtree(stale_dir, ignore_errors=True)
+            notes.append(f"cleared stale cache {stale_dir.relative_to(target)}")
+
+    return True, notes
+
+
+def resolve_workspace_path(
+    explicit: Path | None,
+    *,
+    env: dict[str, str] | None = None,
+    default_ws: Path = DEFAULT_WORKSPACE,
+    legacy_ws: Path = LEGACY_WORKSPACE,
+    for_mutation: bool = False,
+    progress: bool = False,
+    progress_stage: str = "local_build",
+) -> Path:
+    """Resolve the active builder workspace, auto-migrating legacy spaced paths on mutation."""
+    e = os.environ if env is None else env
+    env_override = e.get("OPD_OTA_BUILDER_ROOT", "").strip()
+    if explicit is None:
+        if env_override:
+            return Path(env_override)
+        chosen = default_ws
+    else:
+        chosen = explicit
+
+    # Only touch the legacy default path when the caller did not explicitly pin OPD_OTA_BUILDER_ROOT
+    # to a custom location. Also catches older opd-updaterd v2.2.1 binaries passing LEGACY_WORKSPACE
+    # both before and after migration (when legacy_ws is already a compat symlink to default_ws).
+    if not env_override:
+        if chosen == legacy_ws and legacy_ws.is_symlink():
+            try:
+                if legacy_ws.resolve() == default_ws.resolve():
+                    return default_ws
+            except OSError:
+                pass
+        if for_mutation:
+            if (chosen == default_ws and not (default_ws / "work" / "UniXNU").is_dir()) or chosen == legacy_ws:
+                if is_real_legacy_workspace(legacy_ws):
+                    migrated, _ = migrate_legacy_workspace(
+                        legacy_ws,
+                        default_ws,
+                        progress=progress,
+                        progress_stage=progress_stage,
+                    )
+                    if migrated:
+                        return default_ws
+        else:
+            if chosen == default_ws and not (default_ws / "work" / "UniXNU").is_dir() and is_real_legacy_workspace(legacy_ws):
+                return legacy_ws
+
+    return chosen
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="OPD2515 compliant self-hosted OTA local builder")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_chk = sub.add_parser("check", help="Check local builder readiness")
-    p_chk.add_argument("--workspace", type=Path, default=Path(os.environ.get("OPD_OTA_BUILDER_ROOT") or str(DEFAULT_WORKSPACE)))
+    p_chk.add_argument("--workspace", type=Path, default=None)
     p_chk.add_argument("--pins-dir", type=Path, default=None)
     p_chk.add_argument("--mode", choices=("source-build", "prebuilt-unlinked"), default="source-build")
     p_chk.add_argument("--json", action="store_true")
@@ -1654,7 +1936,7 @@ def main() -> int:
     p_kc.add_argument("--progress-ndjson", action="store_true")
 
     p_init = sub.add_parser("init", help="Initialize local self-hosted OTA builder workspace")
-    p_init.add_argument("--workspace", type=Path, default=Path(os.environ.get("OPD_OTA_BUILDER_ROOT") or str(DEFAULT_WORKSPACE)))
+    p_init.add_argument("--workspace", type=Path, default=None)
     p_init.add_argument("--repo-dir", type=Path, default=None)
     p_init.add_argument("--fw-dir", type=Path, default=None)
     p_init.add_argument("--esp-dir", type=Path, default=None, help="Mounted p17 ESP directory to import gpuaddon/trustcache/data seed")
@@ -1671,7 +1953,7 @@ def main() -> int:
     p_bld.add_argument("--camera-kit", type=Path)
     p_bld.add_argument("--expected-camera-cdhash", default="")
     p_bld.add_argument("--source-tarball", type=Path, required=True)
-    p_bld.add_argument("--workspace", type=Path, default=Path(os.environ.get("OPD_OTA_BUILDER_ROOT") or str(DEFAULT_WORKSPACE)))
+    p_bld.add_argument("--workspace", type=Path, default=None)
     p_bld.add_argument("--out-dir", type=Path, required=True)
     p_bld.add_argument("--unixnu-commit", default="")
     p_bld.add_argument("--release", default="")
@@ -1697,7 +1979,8 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.cmd == "check":
-        res = check_builder(args.workspace, args.pins_dir, mode=args.mode)
+        ws = resolve_workspace_path(args.workspace, for_mutation=False)
+        res = check_builder(ws, args.pins_dir, mode=args.mode)
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
@@ -1715,8 +1998,14 @@ def main() -> int:
         return 0
 
     if args.cmd == "init":
+        ws = resolve_workspace_path(
+            args.workspace,
+            for_mutation=True,
+            progress=args.progress_ndjson,
+            progress_stage="init_builder",
+        )
         res = init_builder(
-            workspace=args.workspace,
+            workspace=ws,
             repo_dir=args.repo_dir,
             fw_dir=args.fw_dir,
             esp_dir=args.esp_dir,
@@ -1732,11 +2021,17 @@ def main() -> int:
         return 0 if res["ready"] else 1
 
     if args.cmd == "build":
+        ws = resolve_workspace_path(
+            args.workspace,
+            for_mutation=True,
+            progress=args.progress_ndjson,
+            progress_stage="local_build",
+        )
         res = build_from_source_tarball(
             source_tarball=args.source_tarball,
             camera_kit=args.camera_kit,
             expected_camera_cdhash=args.expected_camera_cdhash,
-            workspace=args.workspace,
+            workspace=ws,
             out_dir=args.out_dir,
             unixnu_commit=args.unixnu_commit,
             release=args.release,
@@ -1748,11 +2043,17 @@ def main() -> int:
         return 0
 
     if args.cmd == "link-prebuilt":
+        ws = resolve_workspace_path(
+            args.workspace,
+            for_mutation=True,
+            progress=args.progress_ndjson,
+            progress_stage="local_build",
+        )
         res = build_from_source_tarball(
             source_tarball=args.source_tarball,
             camera_kit=args.camera_kit,
             expected_camera_cdhash=args.expected_camera_cdhash,
-            workspace=args.workspace,
+            workspace=ws,
             out_dir=args.out_dir,
             unixnu_commit=args.unixnu_commit,
             release=args.release,

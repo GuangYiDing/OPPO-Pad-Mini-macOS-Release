@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -43,12 +44,15 @@ from prepare_runtime_inputs import (
 )
 
 SOURCE = "https://github.com/GuangYiDing/NativeMetal.git"
-REVISION = "5b5e2af214cdce7d382ed4331344dbbbca9658a6"  # branch opd2515; the driver is built from exactly this commit
+REVISION = "342da753117c44004f398a906fce720026aa1945"  # branch opd2515 (GuangYiDing/NativeMetal#2); built from this commit
 WORK = ROOT / "work/nativemetal"
 GPU = "Payloads/kernel.macho.gpuaddon"
 TRUST = "Payloads/kernel.macho.trustcache"
 CONFIG = "unixnu.toml"
 BUNDLE = "GPUBundles/NMAdrenoMetal.bundle/"
+# Sidecar outside the signed bundle (matching NativeAdrenoMetal.publish/primelist) so
+# NMAdrenoMetal.bundle remains byte-for-byte identical to the codesigned artifact.
+NM_METADATA = "GPUBundles/NMAdrenoMetal.gpu-build.json"
 FALLBACK = "GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
 ON = ["agx-nmone=0", "agx-nmv2=/"]  # agx-nmone=0 is what arms the way back to the default driver
 KEYS = ["agx-nmone", "agx-nmv2"]
@@ -117,12 +121,58 @@ def addon_member(name: str, mode: int, data: bytes) -> tuple[str, bytes]:
 
 
 def addon_without(data: bytes) -> bytes:
-    return addon_join([m for m in addon_split(data) if not m[0].startswith(BUNDLE)])
+    return addon_join([m for m in addon_split(data) if not m[0].startswith(BUNDLE) and m[0] != NM_METADATA])
 
 
-def addon_with(data: bytes, bundle: Path) -> bytes:
+def make_gpu_build_metadata(revision: str, target: str = "macos27") -> bytes:
+    """Return canonical gpu-build.json bytes for a NativeMetal bundle revision."""
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError(f"not a 40-char NativeMetal commit id: {revision!r}")
+    payload = {"backend": "nativemetal", "component": revision, "target": target}
+    return (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+
+
+def validate_gpu_build_metadata(raw: bytes, expected_revision: str | None = None) -> dict:
+    """Validate NativeMetal sidecar GPUBundles/NMAdrenoMetal.gpu-build.json content (fail-closed)."""
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"malformed NativeMetal gpu-build.json: {exc}") from exc
+    if not isinstance(doc, dict) or doc.get("backend") != "nativemetal":
+        raise ValueError("NativeMetal gpu-build.json missing backend='nativemetal'")
+    comp = doc.get("component")
+    if not isinstance(comp, str) or not re.fullmatch(r"[0-9a-f]{40}", comp):
+        raise ValueError(f"NativeMetal gpu-build.json invalid component: {comp!r}")
+    if expected_revision is not None and comp != expected_revision:
+        raise ValueError(f"NativeMetal gpu-build.json component {comp} != expected {expected_revision}")
+    return doc
+
+
+def bundle_revision(bundle: Path) -> str | None:
+    """Read the 40-char source commit from sibling build.txt when present."""
+    build_txt = bundle.parent / "build.txt"
+    if not build_txt.is_file():
+        return None
+    facts = dict(
+        line.split("=", 1)
+        for line in build_txt.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    src = facts.get("source", "").strip()
+    return src if re.fullmatch(r"[0-9a-f]{40}", src) else None
+
+
+def addon_with(data: bytes, bundle: Path, revision: str | None = None) -> bytes:
     files = sorted(p for p in bundle.rglob("*") if p.is_file())
-    new = [addon_member(BUNDLE + p.relative_to(bundle).as_posix(), 0o755 if p.parent.name == "MacOS" else 0o644, p.read_bytes()) for p in files]
+    new: list[tuple[str, bytes]] = [
+        addon_member(BUNDLE + p.relative_to(bundle).as_posix(), 0o755 if p.parent.name == "MacOS" else 0o644, p.read_bytes())
+        for p in files
+    ]
+    rev = revision if revision is not None else bundle_revision(bundle)
+    if rev is not None:
+        meta_bytes = make_gpu_build_metadata(rev)
+        validate_gpu_build_metadata(meta_bytes, expected_revision=rev)
+        new.append(addon_member(NM_METADATA, 0o644, meta_bytes))
     return addon_join(addon_split(addon_without(data)) + new)
 
 
@@ -173,11 +223,11 @@ def replace_checked(path: Path, data: bytes, check) -> None:
         Path(f.name).unlink(missing_ok=True)
 
 
-def put_beside(gpu: Path, trust: Path, bundle: Path, cdhash: str) -> None:
+def put_beside(gpu: Path, trust: Path, bundle: Path, cdhash: str, revision: str | None = None) -> None:
     check_base(gpu, trust)
     # the hash first: a driver without it cannot load, a hash without its driver does nothing
     replace_checked(trust, trust_with(trust.read_bytes(), cdhash), validate_trust_bundle)
-    replace_checked(gpu, addon_with(gpu.read_bytes(), bundle), validate_gpu_addon)
+    replace_checked(gpu, addon_with(gpu.read_bytes(), bundle, revision=revision), validate_gpu_addon)
 
 
 def runtime_files(unixnu: Path) -> tuple[Path, Path]:
@@ -208,21 +258,60 @@ def remove(unixnu: Path = DEFAULT_UNIXNU) -> None:
     print(f"NativeMetal is not in {gpu.name} and {trust.name}")
 
 
-def status(unixnu: Path = DEFAULT_UNIXNU) -> None:
-    print(f"pinned   {SOURCE} {REVISION}")
+def _decompress_addon_record(raw: bytes) -> bytes:
+    plen, _mode, _size, packed = struct.unpack_from("<IIQQ", raw)
+    at = 24 + ((plen + 7) & ~7)
+    return zlib.decompress(raw[at:at + packed])
+
+
+def status_info(unixnu: Path = DEFAULT_UNIXNU) -> dict:
+    built = []
     for facts in sorted(WORK.glob("build-*/build.txt")):
-        print(f"built    {facts.parent.name}: " + ", ".join(facts.read_text(encoding="utf-8").splitlines()))
+        parsed = dict(
+            line.split("=", 1)
+            for line in facts.read_text(encoding="utf-8").splitlines()
+            if "=" in line
+        )
+        built.append({"dir": facts.parent.name, "facts": parsed})
     gpu, trust = runtime_files(unixnu)
     validate_gpu_addon(gpu)
     validate_trust_bundle(trust)
-    raw = dict(addon_split(gpu.read_bytes())).get(BUNDLE + "Contents/MacOS/NMAdrenoMetal")
+    members = dict(addon_split(gpu.read_bytes()))
+    raw = members.get(BUNDLE + "Contents/MacOS/NMAdrenoMetal")
     have = trusted_hash(trust.read_bytes())
-    if raw is None:
+    meta_raw = members.get(NM_METADATA)
+    component = None
+    if meta_raw is not None:
+        component = validate_gpu_build_metadata(_decompress_addon_record(meta_raw)).get("component")
+    bin_sha = hashlib.sha256(_decompress_addon_record(raw)).hexdigest() if raw is not None else None
+    return {
+        "pinned_source": SOURCE,
+        "pinned_revision": REVISION,
+        "built": built,
+        "added": raw is not None,
+        "binary_sha256": bin_sha,
+        "component": component,
+        "trusted_cdhash": have,
+        "trusted_ok": (raw is not None and have is not None),
+    }
+
+
+def status(unixnu: Path = DEFAULT_UNIXNU, as_json: bool = False) -> None:
+    info = status_info(unixnu)
+    if as_json:
+        print(json.dumps(info, indent=2, sort_keys=True))
+        return
+    print(f"pinned   {info['pinned_source']} {info['pinned_revision']}")
+    for b in info["built"]:
+        pairs = ", ".join(f"{k}={v}" for k, v in b["facts"].items())
+        print(f"built    {b['dir']}: {pairs}")
+    if not info["added"]:
+        have = info["trusted_cdhash"]
         print("added    no" + (f" (but its hash {have} is trusted: run `remove`)" if have else ""))
         return
-    plen, _mode, _size, packed = struct.unpack_from("<IIQQ", raw)
-    at = 24 + ((plen + 7) & ~7)
-    print(f"added    sha256={hashlib.sha256(zlib.decompress(raw[at:at + packed])).hexdigest()}, "
+    comp = f", component={info['component']}" if info["component"] else ""
+    have = info["trusted_cdhash"]
+    print(f"added    sha256={info['binary_sha256']}{comp}, "
           + (f"trusted as {have}" if have else "NOT TRUSTED: run `add` again"))
 
 
@@ -285,7 +374,8 @@ def main() -> int:
     for name in ("build", "add"):
         sub.add_parser(name).add_argument("--checkout", type=Path, help="a local checkout instead of the pinned commit")
     sub.add_parser("remove")
-    sub.add_parser("status")
+    p_st = sub.add_parser("status")
+    p_st.add_argument("--json", action="store_true", help="print status as JSON")
     p = sub.add_parser("select")
     p.add_argument("file", type=Path)
     p.add_argument("state", choices=("on", "off"))
@@ -300,7 +390,7 @@ def main() -> int:
     elif args.cmd == "remove":
         remove(unixnu)
     elif args.cmd == "status":
-        status(unixnu)
+        status(unixnu, as_json=args.json)
     else:
         old = args.file.read_bytes()
         new = select(old.decode("utf-8"), args.state == "on", args.entry).encode("utf-8")

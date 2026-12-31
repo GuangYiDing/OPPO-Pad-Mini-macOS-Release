@@ -186,6 +186,16 @@ esac
             self.assertTrue(built.is_file())
             self.assertGreater(built.stat().st_size, 16384)
 
+    def test_skip_build_requires_prebuilt_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(SystemExit):
+                vma.main(["--skip-build", "--build-only", "--out-dir", td])
+            fake_bin = Path(td) / "verify_macos_apis"
+            fake_bin.write_bytes(b"prebuilt")
+            with patch.object(vma, "compile_suite", side_effect=AssertionError("must not compile on --skip-build")):
+                rc = vma.main(["--skip-build", "--build-only", "--out-dir", td, "--json"])
+            self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

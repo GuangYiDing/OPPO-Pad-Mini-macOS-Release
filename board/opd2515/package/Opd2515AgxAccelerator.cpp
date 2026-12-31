@@ -257,6 +257,8 @@ enum : uint32_t {
 	kAGXParamsManifestFlex = 64,    /* Query flag: method 21 */
 	kAGXParamsSurfaceLockWaits = 1u << 24, /* Query flag: IOSurfaceLock waits for the GPU's last write (Opd2515AgxSurface.h). A client
 	                                  that sees it need not finish its writes itself before it reports them scheduled */
+	kAGXParamsKernelFullEpilogue = 1u << 25, /* Hot-Toggle (agx-nm-epilogue=1, default 0): ringJobEnd performs full UCHE clean + CCU
+	                                  invalidates; high bit >=25 avoids upstream UniXNU/NativeMetal bits 0..12 */
 	kAGXStatType = 0x53544154,      /* 'STAT' */
 	kAGXManifestHas = 1, kAGXManifestComplete = 2, kAGXManifestCpuTags = 4, kAGXManifestKnown = 0xff07,
 	kAGXManifestBytes = 4080,       /* method 19's record, and method 21's largest */
@@ -271,6 +273,8 @@ enum : uint32_t {
 	mSubmitManifest, mGetSurfaceGen, mSubmitManifestFlex
 };
 static_assert(mNote == 18 && mSubmitManifest == 19 && mSubmitManifestFlex == 21, "ABI v2 methods");
+static_assert((kAGXParamsSurfaceLockWaits & 0x1fffu) == 0 && (kAGXParamsKernelFullEpilogue & 0x1fffu) == 0 &&
+    (kAGXParamsSurfaceLockWaits & kAGXParamsKernelFullEpilogue) == 0, "private AGX ABI flags must stay outside upstream bits 0..12");
 struct AGXAbiParams {           /* NativeAdrenoAbiParams */
 	uint32_t abi_version, input_bits, output_bits, flags;
 	uint64_t max_bo_bytes;
@@ -937,6 +941,16 @@ agx_getstatus(void)
 	uint32_t v = 1;
 
 	(void)PE_parse_boot_argn("agx-getstatus", &v, sizeof(v));
+	return v != 0;
+}
+
+/* Hot-Toggle (default OFF): advertise kAGXParamsKernelFullEpilogue (1u << 25) only when agx-nm-epilogue=1. */
+static bool
+agx_nm_epilogue(void)
+{
+	uint32_t v = 0;
+
+	(void)PE_parse_boot_argn("agx-nm-epilogue", &v, sizeof(v));
 	return v != 0;
 }
 
@@ -2535,6 +2549,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		/* only together with manifests: they say what a submission writes */
 		if (agx_cpulock != 0 && (p.flags & kAGXParamsManifestFlex) != 0) {
 			p.flags |= kAGXParamsSurfaceLockWaits;
+		}
+		if (gpu_ == &agx_a840 && agx_nm_epilogue()) {
+			p.flags |= kAGXParamsKernelFullEpilogue;
 		}
 
 		memcpy(out, &p, sizeof(p));

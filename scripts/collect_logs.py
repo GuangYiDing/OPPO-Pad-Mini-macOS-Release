@@ -338,7 +338,9 @@ def _topic_shell_script(topic: str) -> str:
             "echo '=== SPDisplaysDataType ==='; system_profiler SPDisplaysDataType 2>&1; "
             "echo '=== gpu_metal_errors_agg ==='; "
             "/usr/bin/log show --last 15m --style compact --no-debug "
-            "--predicate 'eventMessage CONTAINS \"native-metal:\" OR eventMessage CONTAINS \"NativeAdrenoMetal\"' 2>/dev/null "
+            "--predicate 'eventMessage CONTAINS \"native-metal:\" OR eventMessage CONTAINS \"NativeAdrenoMetal\" "
+            "OR eventMessage CONTAINS \"NMAdrenoMetal\" OR eventMessage CONTAINS \"nmv2-wscap\" "
+            "OR eventMessage CONTAINS \"[NM-PROF\" OR eventMessage CONTAINS \"agx: routing:\"' 2>/dev/null "
             "| tail -n 200"
         )
     if topic == "wifi":
@@ -1202,6 +1204,10 @@ UNIFIED_LOG_PREDICATE = (
     'messageType >= 16 OR senderImagePath CONTAINS "kernel" '
     'OR eventMessage CONTAINS "native-metal:" '
     'OR eventMessage CONTAINS "NativeAdrenoMetal" '
+    'OR eventMessage CONTAINS "NMAdrenoMetal" '
+    'OR eventMessage CONTAINS "nmv2-wscap" '
+    'OR eventMessage CONTAINS "[NM-PROF" '
+    'OR eventMessage CONTAINS "agx: routing:" '
     'OR process == "spindump"'
     ') AND NOT ('
     'process == "WindowServer" AND eventMessage CONTAINS "hid_event_callback: Invalid event type"'
@@ -1216,6 +1222,10 @@ GPU_METAL_LOG_PREDICATE = (
     'eventType == logEvent AND ('
     'eventMessage CONTAINS "native-metal:" '
     'OR eventMessage CONTAINS "NativeAdrenoMetal" '
+    'OR eventMessage CONTAINS "NMAdrenoMetal" '
+    'OR eventMessage CONTAINS "nmv2-wscap" '
+    'OR eventMessage CONTAINS "[NM-PROF" '
+    'OR eventMessage CONTAINS "agx: routing:" '
     'OR process == "spindump" '
     'OR (process == "WindowServer" AND (eventMessage CONTAINS "Clearing datagram" OR eventMessage CONTAINS "NULL color space" OR eventMessage CONTAINS "GPU"))'
     ')'
@@ -1594,7 +1604,7 @@ def collect_ssh(target: str, stage: Path, topic: str = "auto") -> dict[str, str]
 
 def collect_serial(port: str, stage: Path, watch_sec: float = 0.0) -> dict[str, str]:
     info: dict[str, str] = {"serial_port": port}
-    cmds = ["status", "sys snap", "ips ls", "ips", "ws status", "replay"]
+    cmds = ["status", "sys snap", "gpu agx", "ips ls", "ips", "ws status", "replay"]
     raw = serial_session(port, cmds, watch_sec=watch_sec)
     (stage / "serial-console.log").write_text(sanitize_text(raw), encoding="utf-8")
     info["serial_bytes"] = str(len(raw))

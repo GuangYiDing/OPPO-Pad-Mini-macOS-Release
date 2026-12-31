@@ -278,10 +278,28 @@ def _addon_records(path: Path):
         raise ValueError(f"{path}: trailing bytes after NGPUADD2 entries ({at} != {len(data)})")
 
 
+NM_GPU_METADATA = "GPUBundles/NMAdrenoMetal.gpu-build.json"
+
+
 def validate_gpu_addon(path: Path) -> dict:
     """Validate NGPUADD2 container format and list its member paths."""
-    entries = [name for name, _, _ in _addon_records(path)]
+    records = list(_addon_records(path))
+    entries = [name for name, _, _ in records]
     has_metal = any(e.endswith("NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal") for e in entries)
+    has_nativemetal = any(e.endswith("NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal") for e in entries)
+    nativemetal_component = ""
+    for name, _, body in records:
+        if name == NM_GPU_METADATA:
+            try:
+                doc = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"{path}: malformed {NM_GPU_METADATA}: {exc}") from exc
+            if not isinstance(doc, dict) or doc.get("backend") != "nativemetal":
+                raise ValueError(f"{path}: invalid backend in {NM_GPU_METADATA}")
+            comp = doc.get("component", "")
+            if not isinstance(comp, str) or not re.fullmatch(r"[0-9a-f]{40}", comp):
+                raise ValueError(f"{path}: invalid component in {NM_GPU_METADATA}: {comp!r}")
+            nativemetal_component = comp
     has_bluetool = "sbin/BlueTool" in entries
     has_boot_shim = "bootshim/apfs_boot_util" in entries
     has_sim_libsystem = all(f"lib/system/{spec['name']}" in entries for spec in PINNED_SIM_LIBSYSTEM)
@@ -291,6 +309,8 @@ def validate_gpu_addon(path: Path) -> dict:
         "sha256": sha256_file(path),
         "entry_count": len(entries),
         "has_native_adreno_metal": has_metal,
+        "has_nativemetal": has_nativemetal,
+        "nativemetal_component": nativemetal_component,
         "has_bluetool": has_bluetool,
         "has_boot_shim": has_boot_shim,
         "has_sim_libsystem": has_sim_libsystem,
@@ -2109,12 +2129,15 @@ def _ota_gpu_tar_env(
         # to fail with `unable to run program "zstd -d -qq"` on `.tar.zst` companion kits.
         ws_from_unixnu = unixnu_dir.resolve().parent.parent
         raw_env_ws = tar_env.get("OPD_OTA_BUILDER_ROOT", "").strip()
-        ws_from_env = Path(raw_env_ws).resolve() if raw_env_ws else Path("/Library/Application Support/OPDUpdater/builder")
+        ws_from_env = Path(raw_env_ws).resolve() if raw_env_ws else Path("/Library/OPDUpdater/builder")
+        legacy_ws = Path("/Library/Application Support/OPDUpdater/builder")
         extra_bins = [
             str(ws_from_unixnu / "work/toolchain/bin"),
             str(ws_from_unixnu / "toolchain/bin"),
             str(ws_from_env / "work/toolchain/bin"),
             str(ws_from_env / "toolchain/bin"),
+            str(legacy_ws / "work/toolchain/bin"),
+            str(legacy_ws / "toolchain/bin"),
             "/opt/homebrew/bin",
             "/usr/local/bin",
         ]
