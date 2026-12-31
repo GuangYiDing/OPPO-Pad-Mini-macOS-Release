@@ -930,10 +930,8 @@ public enum OPDLockVerifyReplyPolicy: Equatable, Sendable {
 /// 1. Typing any digit or pressing delete clears any non-cooldown error/hint
 ///    banner so PIN progress dots are never permanently hidden behind a stale
 ///    pill after a wrong attempt or timeout.
-/// 2. Dismissing / hiding the popover always wipes `enteredPin` (preventing a
-///    full-length wedged keypad after mid-verify dismiss and preventing stale
-///    prefix concatenation/memory retention) while preserving an active
-///    cooldown banner.
+/// 2. Dismissing / hiding the popover always wipes `enteredPin`. The panel
+///    keeps the cooldown deadline, so reopening renders the time left.
 /// 3. Healthy daemon status reconciliation clears stale error banners (such as
 ///    "已切换至系统密码" after mid-lock daemon recovery) without clobbering
 ///    active cooldowns or pending delayed switches.
@@ -944,6 +942,24 @@ public struct OPDLockUnlockEntryState: Equatable, Sendable {
     public init(enteredPin: String = "", bannerMessage: String = "") {
         self.enteredPin = enteredPin
         self.bannerMessage = bannerMessage
+    }
+
+    static func attemptsLeft(_ count: Int, afterFailure: Bool = false) -> String {
+        let hint = count == 1 ? "1 attempt left" : "\(count) attempts left"
+        if afterFailure {
+            return OPDL10n.s(en: "Incorrect. \(hint)", zh: "密码错误，剩 \(count) 次")
+        }
+        return OPDL10n.s(en: hint, zh: "剩余 \(count) 次机会")
+    }
+
+    /// The countdown is derived from the timer. Expiry never depends on the
+    /// language that was active when the popover was first presented.
+    func displayedBanner(cooldownSeconds: Int) -> String {
+        guard cooldownSeconds > 0 else { return bannerMessage }
+        return OPDL10n.s(
+            en: cooldownSeconds == 1 ? "Try again in 1 second" : "Try again in \(cooldownSeconds) seconds",
+            zh: "请 \(cooldownSeconds) 秒后重试"
+        )
     }
 
     /// Appends one digit while entry is unlocked; clears any stale non-cooldown
@@ -975,9 +991,8 @@ public struct OPDLockUnlockEntryState: Equatable, Sendable {
         bannerMessage = ""
     }
 
-    /// Called when the unlock popover is dismissed/hidden: always wipes
-    /// `enteredPin` and clears non-cooldown banners while preserving an active
-    /// cooldown countdown banner.
+    /// Wipe PIN digits on dismissal. The countdown is rendered independently
+    /// of the stored error or hint.
     public mutating func clearForDismiss(hasActiveCooldown: Bool) {
         enteredPin = ""
         if !hasActiveCooldown {
@@ -998,7 +1013,7 @@ public struct OPDLockUnlockEntryState: Equatable, Sendable {
     ) {
         guard !forceNative, !hasActiveCooldown, !hasPendingDelayedSwitch else { return }
         if failCount > 0 && triesUntilNextLock > 0 {
-            bannerMessage = "剩余 \(triesUntilNextLock) 次机会"
+            bannerMessage = Self.attemptsLeft(triesUntilNextLock)
         } else {
             bannerMessage = ""
         }

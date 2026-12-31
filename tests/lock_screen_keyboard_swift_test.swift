@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host-side real-source Swift unit tests for OPDLockScreenPolicyCore.swift +
-// OPDLockScreenKeyboardCore.swift (both compiled into this binary):
+// OPDLockScreenKeyboardCore.swift + OPDL10n.swift:
 //   1. Lock-screen mode mapping (docked preference falls back to split, floating is kept)
 //   2. Lock-screen toggle geometry (above the split band, inside the screen, rotation-safe)
 //   3. Direct-touch rects: split keeps the central password channel clear and
@@ -1097,6 +1097,15 @@ struct LockScreenKeyboardSwiftTest {
 
         // 11) PIN entry & banner state machine (retry dot visibility, mid-verify/mid-entry
         //     dismiss reset, and healthy mid-lock daemon recovery)
+        let defaults = UserDefaults.standard
+        let oldLanguage = defaults.string(forKey: OPDL10n.defaultsKey)
+        defer {
+            defaults.set(oldLanguage, forKey: OPDL10n.defaultsKey)
+            OPDL10n.resetCacheForTesting()
+        }
+        defaults.set("zh-Hans", forKey: OPDL10n.defaultsKey)
+        OPDL10n.resetCacheForTesting()
+
         var retrySt = OPDLockUnlockEntryState(enteredPin: "", bannerMessage: "密码错误，剩 4 次")
         let sub1 = retrySt.appendDigit("1", maxLength: 6, autoSubmitLength: 6, entryLocked: false)
         check(!sub1 && retrySt.enteredPin == "1" && retrySt.bannerMessage.isEmpty,
@@ -1107,10 +1116,11 @@ struct LockScreenKeyboardSwiftTest {
         check(timeoutSt.enteredPin.isEmpty && timeoutSt.bannerMessage.isEmpty,
               "pressing delete on empty entry with stale banner clears bannerMessage")
 
-        var lockedSt = OPDLockUnlockEntryState(enteredPin: "12", bannerMessage: "请 30 秒后重试")
+        var lockedSt = OPDLockUnlockEntryState(enteredPin: "12")
         let subLocked = lockedSt.appendDigit("3", maxLength: 6, autoSubmitLength: 6, entryLocked: true)
         lockedSt.deleteLast(entryLocked: true)
-        check(!subLocked && lockedSt.enteredPin == "12" && lockedSt.bannerMessage == "请 30 秒后重试",
+        check(!subLocked && lockedSt.enteredPin == "12"
+              && lockedSt.displayedBanner(cooldownSeconds: 30) == "请 30 秒后重试",
               "locked/cooldown entry ignores digits and delete without clearing cooldown banner")
 
         var midVerifySt = OPDLockUnlockEntryState(enteredPin: "123456", bannerMessage: "")
@@ -1126,9 +1136,8 @@ struct LockScreenKeyboardSwiftTest {
         check(midEntrySt.enteredPin.isEmpty && midEntrySt.bannerMessage.isEmpty,
               "dismissing mid-entry MUST wipe partial prefix so next attempt never concatenates old digits")
 
-        var cdDismissSt = OPDLockUnlockEntryState(enteredPin: "12", bannerMessage: "请 28 秒后重试")
-        cdDismissSt.clearForDismiss(hasActiveCooldown: true)
-        check(cdDismissSt.enteredPin.isEmpty && cdDismissSt.bannerMessage == "请 28 秒后重试",
+        lockedSt.clearForDismiss(hasActiveCooldown: true)
+        check(lockedSt.enteredPin.isEmpty && lockedSt.displayedBanner(cooldownSeconds: 28) == "请 28 秒后重试",
               "dismissing during active cooldown wipes enteredPin while preserving cooldown banner")
 
         var recoverSt = OPDLockUnlockEntryState(enteredPin: "", bannerMessage: "已切换至系统密码")
@@ -1144,6 +1153,29 @@ struct LockScreenKeyboardSwiftTest {
             failCount: 1, triesUntilNextLock: 4)
         check(recoverWithFails.bannerMessage == "剩余 4 次机会",
               "daemon recovery with prior failures shows remaining-tries hint instead of stale fallback banner")
+        check(OPDLockUnlockEntryState.attemptsLeft(4, afterFailure: true) == "密码错误，剩 4 次",
+              "the Chinese retry banner should include the remaining attempt count")
+
+        defaults.set("en", forKey: OPDL10n.defaultsKey)
+        OPDL10n.resetCacheForTesting()
+        check(lockedSt.displayedBanner(cooldownSeconds: 2) == "Try again in 2 seconds",
+              "a reopened countdown should use the new language without retaining PIN digits")
+        check(lockedSt.displayedBanner(cooldownSeconds: 1) == "Try again in 1 second",
+              "the last second uses the singular form")
+        check(lockedSt.displayedBanner(cooldownSeconds: 0).isEmpty,
+              "expiry should reveal the PIN dots even if the language changed during cooldown")
+        check(OPDLockUnlockEntryState.attemptsLeft(2, afterFailure: true) == "Incorrect. 2 attempts left",
+              "failed verification shows the plural attempt count")
+        recoverWithFails.reconcileForStatusSync(
+            forceNative: false, hasActiveCooldown: false, hasPendingDelayedSwitch: false,
+            failCount: 4, triesUntilNextLock: 1)
+        check(recoverWithFails.bannerMessage == "1 attempt left",
+              "the last remaining attempt should be shown in English after recovery")
+        check(recoverWithFails.displayedBanner(cooldownSeconds: 0) == "1 attempt left",
+              "an expired timer must not erase a newer hint")
+        recoverWithFails.appendDigit("3", maxLength: 6, autoSubmitLength: 6, entryLocked: false)
+        check(recoverWithFails.displayedBanner(cooldownSeconds: 0).isEmpty,
+              "typing the next digit clears the English hint")
 
         var pendingSwitchSt = OPDLockUnlockEntryState(enteredPin: "", bannerMessage: "已切换至系统密码")
         pendingSwitchSt.reconcileForStatusSync(

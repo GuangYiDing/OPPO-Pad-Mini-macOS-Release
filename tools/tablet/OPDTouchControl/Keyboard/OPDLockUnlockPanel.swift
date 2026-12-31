@@ -44,12 +44,11 @@ struct OPDLockUnlockPanel: View {
     let onDismiss: () -> Void
 
     @State private var mode: OPDLockUnlockMode
-    @State private var enteredPin: String = ""
+    @State private var entry: OPDLockUnlockEntryState
     @State private var isVerifying: Bool = false
     @State private var isErrorState: Bool = false
     @State private var errorShakeGeneration: UInt64 = 0
     @State private var shakeTrigger: CGFloat = 0
-    @State private var bannerMessage: String
     @State private var cooldownSec: Int
     @State private var cooldownDeadline: TimeInterval?
     @State private var forceNative: Bool
@@ -149,13 +148,15 @@ struct OPDLockUnlockPanel: View {
         let initCd = OPDLockUnlockPanelStatePolicy.cooldownRemainingSeconds(deadline: initDeadline, now: now)
         _cooldownSec = State(initialValue: initCd)
         _cooldownDeadline = State(initialValue: initDeadline)
-        if initCd > 0 {
-            _bannerMessage = State(initialValue: "请 \(initCd) 秒后重试")
-        } else if initialFailCount > 0 && initialTriesUntilNextLock > 0 {
-            _bannerMessage = State(initialValue: "剩余 \(initialTriesUntilNextLock) 次机会")
-        } else {
-            _bannerMessage = State(initialValue: "")
+        var initialEntry = OPDLockUnlockEntryState()
+        if initCd == 0 && initialFailCount > 0 && initialTriesUntilNextLock > 0 {
+            initialEntry.bannerMessage = OPDLockUnlockEntryState.attemptsLeft(initialTriesUntilNextLock)
         }
+        _entry = State(initialValue: initialEntry)
+    }
+
+    private var bannerMessage: String {
+        entry.displayedBanner(cooldownSeconds: cooldownSec)
     }
 
     private var statusSyncKey: String {
@@ -175,17 +176,15 @@ struct OPDLockUnlockPanel: View {
         let rem = OPDLockUnlockPanelStatePolicy.cooldownRemainingSeconds(deadline: deadline, now: now)
         cooldownSec = rem
         cooldownDeadline = deadline
-        if rem > 0 {
-            bannerMessage = "请 \(rem) 秒后重试"
-        }
+        entry.bannerMessage = ""
     }
 
     // MARK: Entry plumbing
 
     private var entryLocked: Bool { isVerifying || cooldownSec > 0 || forceNative || unlockedPulse }
 
-    private func triggerErrorShake(_ msg: String) {
-        bannerMessage = msg
+    private func triggerErrorShake(_ msg: String = "") {
+        entry.bannerMessage = msg
         isErrorState = true
         errorShakeGeneration &+= 1
         let gen = errorShakeGeneration
@@ -200,30 +199,24 @@ struct OPDLockUnlockPanel: View {
 
     private func handleDigit(_ d: String) {
         let maxLen = autoSubmitLength ?? OPDLockPinEntryBuffer.pinLengthRange.upperBound
-        var st = OPDLockUnlockEntryState(enteredPin: enteredPin, bannerMessage: bannerMessage)
-        let shouldSubmit = st.appendDigit(
+        let shouldSubmit = entry.appendDigit(
             d,
             maxLength: maxLen,
             autoSubmitLength: autoSubmitLength,
             entryLocked: entryLocked
         )
-        enteredPin = st.enteredPin
-        bannerMessage = st.bannerMessage
         if shouldSubmit {
             submitPin()
         }
     }
 
     private func handleDelete() {
-        var st = OPDLockUnlockEntryState(enteredPin: enteredPin, bannerMessage: bannerMessage)
-        st.deleteLast(entryLocked: entryLocked)
-        enteredPin = st.enteredPin
-        bannerMessage = st.bannerMessage
+        entry.deleteLast(entryLocked: entryLocked)
     }
 
     private func submitPin() {
-        guard !isVerifying, !enteredPin.isEmpty else { return }
-        let pin = enteredPin
+        guard !isVerifying, !entry.enteredPin.isEmpty else { return }
+        let pin = entry.enteredPin
         verifyGeneration &+= 1
         let gen = verifyGeneration
         isVerifying = true
@@ -234,7 +227,7 @@ struct OPDLockUnlockPanel: View {
                 markUnlocking()
                 return
             }
-            enteredPin = ""
+            entry.enteredPin = ""
             handleAuthFailure(errCode: errCode, failCnt: failCnt, cdRem: cdRem,
                               triesLeft: triesLeft, forceNat: forceNat)
         }
@@ -243,11 +236,11 @@ struct OPDLockUnlockPanel: View {
     private func submitPattern(_ nodes: [Int]) {
         guard !entryLocked else { return }
         if nodes.count < 4 {
-            triggerErrorShake("至少连接 4 个点")
+            triggerErrorShake(OPDL10n.s(en: "Connect at least 4 dots", zh: "至少连接 4 个点"))
             return
         }
         let patStr = nodes.map(String.init).joined(separator: "-")
-        bannerMessage = ""
+        entry.bannerMessage = ""
         verifyGeneration &+= 1
         let gen = verifyGeneration
         isVerifying = true
@@ -266,20 +259,19 @@ struct OPDLockUnlockPanel: View {
     private func markUnlocking() {
         unlockPulseTask?.cancel()
         unlockedPulse = true
-        bannerMessage = ""
-        enteredPin = ""
+        entry = OPDLockUnlockEntryState()
         unlockPulseTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(Self.unlockPulseTimeoutSec))
             guard !Task.isCancelled, unlockedPulse else { return }
             unlockedPulse = false
-            enteredPin = ""
-            triggerErrorShake("解锁未生效，请重试")
+            entry.enteredPin = ""
+            triggerErrorShake(OPDL10n.s(en: "Still locked. Try again", zh: "解锁未生效，请重试"))
         }
     }
 
     func resetEntry() {
         guard !unlockedPulse else { return }
-        enteredPin = ""
+        entry.enteredPin = ""
     }
 
     func noteLockoutState(failCount: Int, cooldownRemaining: Int, deadline: TimeInterval?, triesUntilNextLock: Int) {
@@ -291,11 +283,11 @@ struct OPDLockUnlockPanel: View {
         } else if failCount > 0 && triesUntilNextLock > 0 {
             cooldownSec = 0
             cooldownDeadline = nil
-            bannerMessage = "剩余 \(triesUntilNextLock) 次机会"
+            entry.bannerMessage = OPDLockUnlockEntryState.attemptsLeft(triesUntilNextLock)
         } else {
             cooldownSec = 0
             cooldownDeadline = nil
-            bannerMessage = ""
+            entry.bannerMessage = ""
         }
     }
 
@@ -331,10 +323,7 @@ struct OPDLockUnlockPanel: View {
             cooldownSec = 0
             cooldownDeadline = nil
         }
-        var st = OPDLockUnlockEntryState(enteredPin: enteredPin, bannerMessage: bannerMessage)
-        st.clearForDismiss(hasActiveCooldown: rem > 0)
-        enteredPin = st.enteredPin
-        bannerMessage = st.bannerMessage
+        entry.clearForDismiss(hasActiveCooldown: rem > 0)
     }
 
     private func escalateForceNative(_ msg: String, markVaultCorrupt: Bool = false) {
@@ -352,45 +341,40 @@ struct OPDLockUnlockPanel: View {
             return
         }
         if errCode == "non_ascii_password" {
-            triggerErrorShake("密码含非 ASCII 字符，请用全键盘")
+            triggerErrorShake(OPDL10n.s(en: "Use keyboard for non-ASCII text", zh: "密码含非 ASCII 字符，请用全键盘"))
             scheduleDelayedPasswordSwitch(delayMs: 450)
             return
         }
-        if errCode == "system_password_changed" {
-            escalateForceNative("请用系统密码登录", markVaultCorrupt: false)
+        if errCode == "system_password_changed" || errCode == "helper_unrecognised" {
+            escalateForceNative(OPDL10n.s(en: "Use your macOS password", zh: "请用系统密码登录"))
             return
         }
         if errCode == "vault_corrupt" || errCode == "daemon_unreachable" {
-            escalateForceNative("已切换至系统密码", markVaultCorrupt: true)
-            return
-        }
-        if errCode == "helper_unrecognised" {
-            escalateForceNative("请用系统密码登录", markVaultCorrupt: false)
+            escalateForceNative(OPDL10n.s(en: "Switched to macOS password", zh: "已切换至系统密码"), markVaultCorrupt: true)
             return
         }
         if errCode == "lock_host_inactive" {
-            triggerErrorShake("请重试")
+            triggerErrorShake(OPDL10n.s(en: "Try again", zh: "请重试"))
             return
         }
         if forceNat {
-            escalateForceNative("错误过多，已切系统密码", markVaultCorrupt: false)
+            escalateForceNative(OPDL10n.s(en: "Too many tries. Enter password", zh: "错误过多，已切系统密码"))
             return
         }
         if cdRem > 0 {
             armCooldown(cdRem)
-            triggerErrorShake("请 \(cdRem) 秒后重试")
+            triggerErrorShake()
             return
         }
         if triesLeft > 0 {
-            triggerErrorShake("密码错误，剩 \(triesLeft) 次")
+            triggerErrorShake(OPDLockUnlockEntryState.attemptsLeft(triesLeft, afterFailure: true))
         } else {
-            triggerErrorShake("验证失败，请重试")
+            triggerErrorShake(OPDL10n.s(en: "Verification failed. Try again", zh: "验证失败，请重试"))
         }
     }
 
     private func switchMode(_ next: OPDLockUnlockMode) {
-        enteredPin = ""
-        bannerMessage = ""
+        entry = OPDLockUnlockEntryState()
         if next == .password {
             verifyGeneration &+= 1
             isVerifying = false
@@ -439,9 +423,6 @@ struct OPDLockUnlockPanel: View {
                       ) <= 0 {
                 cooldownSec = 0
                 cooldownDeadline = nil
-                if bannerMessage.contains("秒后重试") {
-                    bannerMessage = ""
-                }
             }
         }
         .onChange(of: statusSyncKey) { _, _ in
@@ -455,15 +436,13 @@ struct OPDLockUnlockPanel: View {
                 cooldownSec = 0
                 cooldownDeadline = nil
             }
-            var st = OPDLockUnlockEntryState(enteredPin: enteredPin, bannerMessage: bannerMessage)
-            st.reconcileForStatusSync(
+            entry.reconcileForStatusSync(
                 forceNative: initialForceNative,
                 hasActiveCooldown: rem > 0,
                 hasPendingDelayedSwitch: hasPending,
                 failCount: lockoutFailCount,
                 triesUntilNextLock: lockoutTriesUntilNextLock
             )
-            bannerMessage = st.bannerMessage
             let reconciled = OPDLockUnlockPanelStatePolicy.resolvedDisplayMode(
                 current: mode,
                 pinEnabled: pinEnabled,
@@ -504,12 +483,8 @@ struct OPDLockUnlockPanel: View {
                 cooldownSec = rem
                 if rem <= 0 {
                     cooldownDeadline = nil
-                    if bannerMessage.contains("秒后重试") {
-                        bannerMessage = ""
-                    }
                     break
                 }
-                bannerMessage = "请 \(rem) 秒后重试"
                 try? await Task.sleep(for: .milliseconds(500))
             }
         }
@@ -522,7 +497,7 @@ struct OPDLockUnlockPanel: View {
             Image(systemName: "lock.open.fill")
                 .font(.system(size: 32, weight: .semibold))
                 .foregroundStyle(.white)
-            Text("正在解锁…")
+            Text(OPDL10n.s(en: "Unlocking…", zh: "正在解锁…"))
                 .font(.system(size: 14, weight: .medium, design: .rounded))
                 .foregroundStyle(.white.opacity(0.9))
         }
@@ -547,8 +522,8 @@ struct OPDLockUnlockPanel: View {
     @ViewBuilder
     private var pinContent: some View {
         OPDLockPinPadView(
-            pinLength: autoSubmitLength ?? max(4, enteredPin.count),
-            filledCount: enteredPin.count,
+            pinLength: autoSubmitLength ?? max(4, entry.enteredPin.count),
+            filledCount: entry.enteredPin.count,
             isVerifying: isVerifying,
             bannerMessage: bannerMessage,
             isCooldown: cooldownSec > 0,
@@ -566,11 +541,18 @@ struct OPDLockUnlockPanel: View {
 
     // MARK: Pattern mode
 
+    private var patternPrompt: String {
+        hidePattern
+            ? OPDL10n.s(en: "Draw pattern (hidden)", zh: "绘制手势（隐私）")
+            : OPDL10n.s(en: "Draw pattern", zh: "绘制手势")
+    }
+
     @ViewBuilder
     private func patternInterior(innerW: CGFloat, innerH: CGFloat) -> some View {
         let arrowH = OPDLockPinPadView.popoverArrowHeight
         let bodyH = max(180, innerH - arrowH)
         let gridSz = min(innerW - 36, bodyH - 96, 220.0)
+        let banner = bannerMessage
         VStack(spacing: 10) {
             HStack(spacing: 6) {
                 if pinEnabled && !forceNative {
@@ -589,10 +571,11 @@ struct OPDLockUnlockPanel: View {
                 }
 
                 Spacer(minLength: 4)
-                Text(!bannerMessage.isEmpty ? bannerMessage : (hidePattern ? "绘制手势（隐私）" : "绘制手势"))
+                Text(banner.isEmpty ? patternPrompt : banner)
                     .font(.system(size: 12, weight: .medium, design: .rounded))
                     .foregroundStyle(.white.opacity(0.9))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 Spacer(minLength: 4)
 
                 Button(action: onDismiss) {
@@ -622,7 +605,7 @@ struct OPDLockUnlockPanel: View {
                 HStack(spacing: 5) {
                     Image(systemName: "keyboard")
                         .font(.system(size: 12, weight: .semibold))
-                    Text("使用系统密码")
+                    Text(OPDL10n.s(en: "Use macOS Password", zh: "使用系统密码"))
                         .font(.system(size: 12, weight: .medium, design: .rounded))
                 }
                 .foregroundStyle(.white.opacity(0.92))
@@ -793,7 +776,7 @@ struct OPDLockPopoverStageView: View {
                                 pinLength: model.fallbackPinLength,
                                 filledCount: 0,
                                 isVerifying: !OPDLockStatusLoadingPolicy.isPinPadInteractive(hasUnlockStatus: false),
-                                bannerMessage: "准备中…",
+                                bannerMessage: OPDL10n.s(en: "Preparing…", zh: "准备中…"),
                                 embeddedInMorphShell: true,
                                 fixedCardSize: model.pinCardSize,
                                 contentRevealed: revealed,
