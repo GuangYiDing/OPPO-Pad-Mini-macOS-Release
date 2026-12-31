@@ -1,10 +1,12 @@
 // Gate C real shared-source host unit test for BOE XN254 OLED / DPU 13.0 / DSI0 protocol codec.
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "../board/opd2515/package/Opd2515DisplayProto.h"
 
+#include "host_shims/IOKit/IOLocks.h"
 #include "../board/opd2515/package/Opd2515Backlight.h"
 #include "idle_display_cases.h"
 using namespace opd2515_disp;
@@ -136,38 +138,97 @@ static void testNativeBrightness() {
     }
 }
 
+struct BacklightFramebuffer {
+    bool inactive = false;
+    bool stopped = false;
+    bool isInactive() const { assert(!stopped); return inactive; }
+};
+
+template <typename ScreenOff, typename Inactive, typename Sleep>
+static void runBacklightStartup(ScreenOff screenOff, Inactive inactive, Sleep sleep) {
+    using namespace opd2515_bl;
+    IOLock lock;
+    BacklightFramebuffer fb;
+    Registration<BacklightFramebuffer> registration{&fb, false};
+    assert(waitForScanout([] { return true; }, sleep));
+    fb.inactive = inactive();
+    registration.handle(&lock, Event::StartupReady, screenOff, [](auto *) { assert(false); });
+    assert(registration.pending == &fb);
+}
+
 static void testBacklightRegistrationWaitsForWake() {
-    struct Scenario {
-        uint32_t wakeMs;
-        uint32_t inactiveMs;
-        uint32_t expectedMs;
-        bool expectedReady;
-    };
-    // Times are relative to the end of the existing 45-second startup guard.
+    // #439: the startup worker must finish at the end of the 45 s guard
+    // even when the first wake won't arrive for another 75 s.
+    uint32_t nowMs = 0;
+    unsigned sleeps = 0;
+    runBacklightStartup(
+        [&] { return nowMs < 120000u; }, [] { return false; },
+        [&](uint32_t ms) { ++sleeps; nowMs += ms; });
+    if (nowMs != 45000u || sleeps != 1u)
+        fprintf(stderr, "dark startup: worker returned at %u ms after %u sleeps, expected 45000 ms and 1 sleep\n",
+                nowMs, sleeps);
+    assert(nowMs == 45000u && sleeps == 1u);
+
+    using namespace opd2515_bl;
+    nowMs = 0;
+    assert(!waitForScanout([] { return false; }, [&](uint32_t ms) { nowMs += ms; }));
+    assert(nowMs == 120000u);  // no scanout: bounded as before, no startup guard
+
+    // Times relative to guard expiry. A wake may precede, coincide with or
+    // follow cancellation. Only the first eligible wake may publish.
+    struct Scenario { uint32_t wakeMs, inactiveMs; bool publish; };
     const Scenario scenarios[] = {
-        {75000u, UINT32_MAX, 75000u, true},  // Wake two minutes after scanout starts.
-        {60000u, UINT32_MAX, 60000u, true},  // Wake at the old timeout.
-        {0u, UINT32_MAX, 0u, true},         // Already awake.
-        {75000u, 1500u, 1500u, false},       // Framebuffer goes inactive while dark.
-        {1500u, 1500u, 1500u, false},        // Framebuffer goes inactive at wake.
-        {0u, 0u, 0u, false},                // Already awake with an inactive framebuffer.
+        {75000u, UINT32_MAX, true}, {60000u, UINT32_MAX, true}, {0u, UINT32_MAX, true},
+        {75000u, 1500u, false}, {1500u, 1500u, false}, {0u, 0u, false},
+        {86400000u, UINT32_MAX, true},
     };
     for (const auto &scenario : scenarios) {
+        IOLock lock;
+        BacklightFramebuffer fb;
+        Registration<BacklightFramebuffer> registration{&fb, false};
+        unsigned published = 0;
         uint32_t elapsedMs = 0;
-        const bool ready = opd2515_bl::waitForBacklightRegistration(
-            [&] { return elapsedMs < scenario.wakeMs; },
-            [&] { return elapsedMs >= scenario.inactiveMs; },
-            [&](uint32_t ms) {
-                assert(ms == 500u && elapsedMs < scenario.wakeMs);
-                elapsedMs += ms;
-            });
-        if (ready != scenario.expectedReady || elapsedMs != scenario.expectedMs) {
-            fprintf(stderr, "backlight registration: wake=%u ms, ready=%d at %u ms (expected %d at %u ms)\n",
-                    scenario.wakeMs, ready, elapsedMs, scenario.expectedReady, scenario.expectedMs);
-        }
-        assert(ready == scenario.expectedReady && elapsedMs == scenario.expectedMs);
+        auto send = [&](Event event) {
+            // Inactivity can first become visible while processing the wake.
+            registration.handle(&lock, event, [&] {
+                    fb.inactive = elapsedMs >= scenario.inactiveMs;
+                    return elapsedMs < scenario.wakeMs;
+                },
+                [&](BacklightFramebuffer *owner) {
+                    assert(owner == &fb && !fb.inactive && !fb.stopped);
+                    assert(elapsedMs == scenario.wakeMs);
+                    // Owner cancellation cannot take the lock mid-publication.
+                    assert(pthread_mutex_trylock(&lock.mutex) == EBUSY);
+                    ++published;
+                });
+        };
+        send(Event::Wake);  // before guard expiry
+        assert(!published);
+        send(Event::StartupReady);
+        assert(published == (scenario.publish && scenario.wakeMs == 0u));
+        elapsedMs = scenario.wakeMs;  // no timer activity during sleep
+        send(Event::Wake);
+        send(Event::Wake);
+        send(Event::Cancel);
+        fb.stopped = true;
+        send(Event::Wake);
+        assert(published == scenario.publish);
     }
-    puts("backlight registration: 6 wake and inactive-framebuffer scenarios passed");
+
+    for (bool duringGuard : {true, false}) {
+        IOLock lock;
+        BacklightFramebuffer fb;
+        Registration<BacklightFramebuffer> registration{&fb, false};
+        auto send = [&](Event event, bool off) {
+            registration.handle(&lock, event, [=] { return off; }, [](auto *) { assert(false); });
+        };
+        if (!duringGuard) send(Event::StartupReady, true);
+        send(Event::Cancel, true);
+        fb.stopped = true;
+        send(Event::StartupReady, false);
+        send(Event::Wake, false);
+    }
+    puts("backlight registration: bounded startup, late wake and teardown ordering passed");
 }
 
 // While HDR content is shown macOS asks for up to `headroom` times the nits and draws white darker by as much: white has to keep its light.

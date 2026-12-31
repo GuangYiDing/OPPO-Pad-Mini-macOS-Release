@@ -50,6 +50,7 @@ int  opd2515_sensors_get_telemetry(int32_t accel[3], int8_t *orient, uint8_t *al
 
 extern "C" void opd2515_penchg_set_screen_on(int on);
 extern "C" void opd2515_battery_wake_if_slow(void);
+extern "C" void opd2515_backlight_wake(void);
 extern "C" void opd2515_flash_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
 extern "C" volatile uint64_t opd2515_ui_touch_abs;
@@ -396,6 +397,8 @@ void applyScreenOffState(bool wantOff, const char *reason, bool skipLock = false
     applyScreenOffHardwareLocked(wantOff, reason, skipLock);
     IOLockUnlock(gScreenLock);
     __atomic_fetch_sub(&gManualTransitions, 1u, __ATOMIC_RELEASE);
+    // Service registration can block. Keep it outside the screen lock.
+    if (!wantOff) opd2515_backlight_wake();
 }
 
 // Poll without allocating the capture ring (get_caps would allocate it).

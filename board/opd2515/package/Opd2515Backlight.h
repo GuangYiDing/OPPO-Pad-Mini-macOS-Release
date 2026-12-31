@@ -35,14 +35,46 @@ constexpr bool shouldIgnoreFpsReconfig(bool inGuard, uint32_t requestedPct, int 
     return inGuard && requestedPct != clampPct(currentPct);
 }
 
-template <typename ScreenOff, typename FramebufferInactive, typename Sleep>
-bool waitForBacklightRegistration(ScreenOff screenOff, FramebufferInactive framebufferInactive, Sleep sleep) {
-    // The display may stay dark longer than the startup guard. Poll for wake
-    // while the framebuffer is still live so teardown can end the wait too.
-    while (screenOff()) {
-        if (framebufferInactive()) return false;
-        sleep(500);
-    }
-    return !framebufferInactive();
+// The only timed work is bounded scanout discovery and the startup guard.
+template <typename Scanout, typename Sleep>
+bool waitForScanout(Scanout scanout, Sleep sleep) {
+    for (unsigned i = 0; i < 240 && !scanout(); ++i) sleep(500);
+    if (!scanout()) return false;
+    sleep(45000);
+    return true;
 }
+
+enum class Event { StartupReady, Wake, Cancel };
+
+// The display owner lends its boot-lifetime reference and cancels before
+// stop/detach. Keep the same lock from the final check through publication.
+template <typename Framebuffer>
+struct Registration {
+    Framebuffer *pending;
+    bool armed;
+
+    template <typename Lock, typename ScreenOff, typename Publish>
+    void handle(Lock *lock, Event event, ScreenOff screenOff, Publish publish) {
+        IOLockLock(lock);
+        if (Framebuffer *fb = take(event, screenOff)) publish(fb);
+        IOLockUnlock(lock);
+    }
+
+private:
+    template <typename ScreenOff>
+    Framebuffer *take(Event event, ScreenOff screenOff) {
+        if (!pending) return nullptr;
+        if (event == Event::StartupReady) armed = true;
+        // Sample after arming so a wake on either side of the guard is seen.
+        const bool awake = event != Event::Cancel && armed && !screenOff();
+        if (event == Event::Cancel || pending->isInactive()) {
+            pending = nullptr;
+            return nullptr;
+        }
+        if (!awake) return nullptr;
+        Framebuffer *fb = pending;
+        pending = nullptr;
+        return fb;
+    }
+};
 }

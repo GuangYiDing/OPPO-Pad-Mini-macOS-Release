@@ -4,6 +4,7 @@
 // stays in our existing DSI driver, never the Apple platform's PWM path.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSData.h>
 #include <mach/kmod.h>
@@ -64,6 +65,8 @@ uint32_t gRequests;
 uint32_t gMetadata;
 uint32_t gFpsGuardIgnored;
 bool gScheduled;
+IOLock *gRegistrationLock;
+Registration<IOService> gRegistration;
 int report(const char *cmd) {
     if (strcmp(cmd, "bl status") != 0) return 0;
     sm8845_usbcon_printf("[bl] ready=%u retire=%u requests=%u metadata=%u fps_guard_ignored=%u target=%d\r\n",
@@ -145,6 +148,7 @@ extern "C" void opd2515_backlight_publish(int pct) {
     if (bl) (void)publish(bl,pct);
 }
 static void registerBacklight(IOService *fb) {
+    sm8845_usbcon_printf("[bl] registering at retire=%u\r\n", native_legacy_retirement_calls);
     if (AppleARMBacklight::metaClass->getClassSize() != sizeof(AppleARMBacklight)) return;
     void *load = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!load) return;
@@ -154,16 +158,18 @@ static void registerBacklight(IOService *fb) {
     auto *bl = new Opd2515Backlight;
     OSDictionary *match = OSDictionary::withCapacity(1);
     OSDictionary *props = OSDictionary::withCapacity(1);
-    bool attached = false;
+    bool attached = false, started = false;
     if (parent && bl && props && match && props->setObject("backlight-control",kOSBooleanTrue) &&
         match->setObject("IOPropertyMatch",props) && bl->init() &&
-        (attached = bl->attach(parent)) && bl->start(parent)) {
+        (attached = bl->attach(parent)) && (started = bl->start(parent)) &&
+        !fb->isInactive()) {
         bl->setName("OPD2515 OLED Backlight");
         fb->setProperty("BacklightMatching",match);
         __atomic_store_n(&gBacklight,static_cast<IOService *>(bl),__ATOMIC_RELEASE);
         bl->registerService();
         sm8845_usbcon_printf("[bl] OPD2515 AppleARMBacklight ready\r\n");
     } else {
+        if (started) bl->IOService::stop(parent);
         if (attached) bl->detach(parent);
         OSSafeReleaseNULL(bl);
         sm8845_usbcon_printf("[bl] registration failed\r\n");
@@ -172,36 +178,48 @@ static void registerBacklight(IOService *fb) {
     OSSafeReleaseNULL(match);
 }
 
+// Only the phase-4 built-in display reaches attach. LegacyDisplayProbe
+// keeps its original reference in activeLegacyDisplay for the boot lifetime.
+// This lock covers owner cleanup. External IOKit termination does not take it.
+static void registrationEvent(Event event) {
+    IOLock *lock = __atomic_load_n(&gRegistrationLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    gRegistration.handle(lock, event, opd2515_buttons_is_screen_off, registerBacklight);
+}
+
+extern "C" void opd2515_backlight_wake() {
+    registrationEvent(Event::Wake);
+}
+
+extern "C" void opd2515_backlight_cancel() {
+    registrationEvent(Event::Cancel);
+}
+
 // A backlight capability can change the synchronous display-server startup
 // path. Leave the initial framebuffer untouched until it has presented frames.
-static void backlightWorker(void *arg, wait_result_t) {
-    auto *fb = static_cast<IOService *>(arg);
-    for (unsigned i = 0; i < 240 && !native_legacy_retirement_calls; ++i) IOSleep(500);
-    if (native_legacy_retirement_calls) {
-        sm8845_usbcon_printf("[bl] scanout active, deferring registration\r\n");
-        IOSleep(45000);
-        if (opd2515_bl::waitForBacklightRegistration(
-                opd2515_buttons_is_screen_off, [fb] { return fb->isInactive(); },
-                [](uint32_t ms) { IOSleep(ms); })) {
-            sm8845_usbcon_printf("[bl] registering at retire=%u\r\n", native_legacy_retirement_calls);
-            registerBacklight(fb);
-        } else {
-            sm8845_usbcon_printf("[bl] framebuffer inactive, abandoning deferred registration\r\n");
-        }
-    }
-    fb->release();
+static void backlightWorker(void *, wait_result_t) {
+    const bool ready = waitForScanout([] { return native_legacy_retirement_calls != 0; },
+                                      [](uint32_t ms) { IOSleep(ms); });
+    if (!ready) sm8845_usbcon_printf("[bl] scanout timed out, cancelling registration\r\n");
+    registrationEvent(ready ? Event::StartupReady : Event::Cancel);
     thread_terminate(current_thread());
 }
 
 extern "C" void opd2515_backlight_attach(IOService *fb) {
     if (!fb || __atomic_exchange_n(&gScheduled, true, __ATOMIC_ACQ_REL)) return;
     sm8845_usbcon_register_cmd(report);
-    fb->retain();
+    IOLock *lock = IOLockAlloc();
+    if (!lock) {
+        sm8845_usbcon_printf("[bl] cannot allocate registration lock\r\n");
+        return;
+    }
+    gRegistration = {fb, false};
+    __atomic_store_n(&gRegistrationLock, lock, __ATOMIC_RELEASE);
     thread_t thread = nullptr;
-    if (kernel_thread_start(backlightWorker, fb, &thread) == KERN_SUCCESS) {
+    if (kernel_thread_start(backlightWorker, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);
     } else {
-        fb->release();
+        opd2515_backlight_cancel();
         sm8845_usbcon_printf("[bl] cannot start registration worker\r\n");
     }
 }
