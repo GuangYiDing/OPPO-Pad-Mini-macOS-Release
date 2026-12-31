@@ -2038,6 +2038,7 @@ def gate_c_host_unit_test(
         ("test_nativemetal", "tests/test_nativemetal.py", [
             "scripts/nativemetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
             "scripts/prepare_runtime_inputs.py", "scripts/prepare_esp_upgrade.py", "scripts/build_and_audit.sh",
+            "scripts/ota_local_build.py", "scripts/deploy_esp_kernel.sh", "scripts/companion_freshness.py",
             "docs/BUILD_FROM_SOURCE.md", "THIRD_PARTY_NOTICES.md",
             "board/opd2515/board.toml", "board/opd2515/configs/unixnu.toml.template",
         ]),

@@ -776,7 +776,7 @@ def cmd_check(args: argparse.Namespace) -> int:
                 else:
                     bt_note = "+ BlueTool" if meta["has_bluetool"] else "(no BlueTool!)"
                     if "GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal" in meta["entries"]:
-                        bt_note += " + NativeMetal (off by default)"
+                        bt_note += " + NativeMetal (default mainline)"
                     print(f"  [PASS] {label}: {path.name} ({meta['bytes']:,} B, {meta['entry_count']} files {bt_note})")
             elif label == "owner_trust_cache":
                 print(f"  [PASS] {label}: {path.name} ({meta['bytes']:,} B, {meta['module_count']} modules, {meta['total_entries']} CDHashes)")
@@ -1918,15 +1918,23 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
             check=True,
         )
 
+        if args.with_nativemetal:
+            import nativemetal
+            nm_bundle = nativemetal.build_bundle()
+            nm_cdhash = _codesign_cdhash(nm_bundle)
+            nativemetal.put_beside(final_addon_tmp, final_trust_tmp, nm_bundle, nm_cdhash)
+            print(f"==> [5/5] Staged NativeMetal beside Turnip fallback (CDHash={nm_cdhash})")
+
         gpu_meta = validate_gpu_addon(final_addon_tmp)
         trust_meta = validate_trust_bundle(final_trust_tmp)
 
         dst_gpu = runtime_dir / "opd2515-gpu-addon.bin"
         dst_trust = runtime_dir / "opd2515-owner-trust-gpu.bundle"
-        shutil.copy2(final_addon_tmp, dst_gpu.with_suffix(".bin.tmp"))
-        os.replace(dst_gpu.with_suffix(".bin.tmp"), dst_gpu)
+        # Publish trust bundle before gpu addon so a crash between replaces never leaves an untrusted binary.
         shutil.copy2(final_trust_tmp, dst_trust.with_suffix(".bundle.tmp"))
         os.replace(dst_trust.with_suffix(".bundle.tmp"), dst_trust)
+        shutil.copy2(final_addon_tmp, dst_gpu.with_suffix(".bin.tmp"))
+        os.replace(dst_gpu.with_suffix(".bin.tmp"), dst_gpu)
         write_camera_record(camera_record, camera_hashes)
 
         if local_toml.is_file():
@@ -1938,9 +1946,6 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         print(f"SUCCESS: Built {dst_gpu.name} ({gpu_meta['bytes']:,} B, {gpu_meta['entry_count']} entries)")
         print(f"SUCCESS: Built {dst_trust.name} ({trust_meta['bytes']:,} B, {trust_meta['module_count']} modules / {trust_meta['total_entries']} CDHashes)")
         print(f"SUCCESS: VerifiedRoot policies ready at verified-root-26C5035r (key={pmeta['trusted_key_sha256'][:16]}...)")
-    if args.with_nativemetal:
-        import nativemetal
-        nativemetal.add(unixnu_dir)
     return 0
 
 
@@ -2203,8 +2208,10 @@ def main() -> int:
                        help=f"40-hex CDHash to remove from {CAMERA_TRUST_RECORD}; this and later builds no longer trust it "
                             "(the camera of OPDCamera-kit.tar.zst stays trusted)")
     p_gpu.add_argument("--force", action="store_true", help="Rebuild Turnip even if dylib exists")
-    p_gpu.add_argument("--with-nativemetal", action="store_true",
-                       help="Also put the optional NativeMetal driver beside the default one (see scripts/nativemetal.py)")
+    p_gpu.add_argument("--with-nativemetal", dest="with_nativemetal", action="store_true", default=True,
+                       help="Include default mainline NativeMetal beside Turnip fallback (default: enabled)")
+    p_gpu.add_argument("--without-nativemetal", "--turnip-only", dest="with_nativemetal", action="store_false",
+                       help="Skip NativeMetal and stage only Turnip/AdrenoMetal fallback")
     p_gpu.add_argument(
         "--sim-dylibs-dir",
         type=Path,

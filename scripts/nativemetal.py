@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""NativeMetal for the Adreno 829: an optional graphics driver beside the default one (AdrenoMetal on Turnip).
+"""NativeMetal for the Adreno 829: default mainline graphics driver, with AdrenoMetal (Turnip) retained for automatic fallback.
 
   nativemetal.py build                  make NMAdrenoMetal.bundle of the pinned commit, below work/nativemetal (once for each commit)
-  nativemetal.py add                    put it beside the default driver in the runtime inputs, for every image built afterwards
-  nativemetal.py remove                 take it out again; the runtime inputs are then what they were, byte for byte
+  nativemetal.py add                    put it beside the Turnip fallback driver in the runtime inputs, for every image built afterwards
+  nativemetal.py remove                 take it out again; the runtime inputs revert to Turnip-only, byte for byte
   nativemetal.py status                 what is pinned, built and added
   nativemetal.py select FILE on|off     switch the entry macos-next of a copy of unixnu.toml; the file is only written with --apply
 
-Adding changes no default: a boot uses NativeMetal only with "agx-nmv2=/" in its arguments. The default
-driver has to stay in the image, because the kernel goes back to it when the window server cannot start on NativeMetal.
+Default RAM/ESP builds inject NMAdrenoMetal.bundle beside NativeAdrenoMetal.bundle and route with "agx-nmone=0 agx-nmv2=/"
+(arming automatic kernel fallback to Turnip via agx-nmfb if WindowServer fails before its first swap). Pass
+`--gpu-backend turnip` to build_and_audit.sh / pack_bootimg.py to build an explicit Turnip fallback image.
 --checkout DIR builds a local checkout instead of the pinned commit, for the development of the driver.
 
 The RAM boot image and the routing began as Weverses' pull request 137.
@@ -39,6 +40,7 @@ from prepare_runtime_inputs import (
     RUNTIME_REL,
     _codesign_cdhash,
     parse_unixnu_local_toml,
+    trust_bundle_cdhashes,
     validate_gpu_addon,
     validate_trust_bundle,
 )
@@ -124,11 +126,13 @@ def addon_without(data: bytes) -> bytes:
     return addon_join([m for m in addon_split(data) if not m[0].startswith(BUNDLE) and m[0] != NM_METADATA])
 
 
-def make_gpu_build_metadata(revision: str, target: str = "macos27") -> bytes:
+def make_gpu_build_metadata(revision: str, target: str = "macos27", local_checkout: bool = False) -> bytes:
     """Return canonical gpu-build.json bytes for a NativeMetal bundle revision."""
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError(f"not a 40-char NativeMetal commit id: {revision!r}")
-    payload = {"backend": "nativemetal", "component": revision, "target": target}
+    payload: dict[str, object] = {"backend": "nativemetal", "component": revision, "target": target}
+    if local_checkout:
+        payload["checkout"] = True
     return (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
 
 
@@ -143,6 +147,8 @@ def validate_gpu_build_metadata(raw: bytes, expected_revision: str | None = None
     comp = doc.get("component")
     if not isinstance(comp, str) or not re.fullmatch(r"[0-9a-f]{40}", comp):
         raise ValueError(f"NativeMetal gpu-build.json invalid component: {comp!r}")
+    if "checkout" in doc and not isinstance(doc["checkout"], bool):
+        raise ValueError(f"NativeMetal gpu-build.json invalid checkout flag: {doc['checkout']!r}")
     if expected_revision is not None and comp != expected_revision:
         raise ValueError(f"NativeMetal gpu-build.json component {comp} != expected {expected_revision}")
     return doc
@@ -162,7 +168,7 @@ def bundle_revision(bundle: Path) -> str | None:
     return src if re.fullmatch(r"[0-9a-f]{40}", src) else None
 
 
-def addon_with(data: bytes, bundle: Path, revision: str | None = None) -> bytes:
+def addon_with(data: bytes, bundle: Path, revision: str | None = None, local_checkout: bool = False) -> bytes:
     files = sorted(p for p in bundle.rglob("*") if p.is_file())
     new: list[tuple[str, bytes]] = [
         addon_member(BUNDLE + p.relative_to(bundle).as_posix(), 0o755 if p.parent.name == "MacOS" else 0o644, p.read_bytes())
@@ -170,7 +176,7 @@ def addon_with(data: bytes, bundle: Path, revision: str | None = None) -> bytes:
     ]
     rev = revision if revision is not None else bundle_revision(bundle)
     if rev is not None:
-        meta_bytes = make_gpu_build_metadata(rev)
+        meta_bytes = make_gpu_build_metadata(rev, local_checkout=local_checkout)
         validate_gpu_build_metadata(meta_bytes, expected_revision=rev)
         new.append(addon_member(NM_METADATA, 0o644, meta_bytes))
     return addon_join(addon_split(addon_without(data)) + new)
@@ -202,7 +208,42 @@ def trust_with(data: bytes, cdhash: str) -> bytes:
 
 
 def trusted_hash(data: bytes) -> str | None:
-    return next((m[24:44].hex() for m in trust_split(data) if m[4:20] == MODULE), None)
+    for m in trust_split(data):
+        if len(m) >= 44 and m[4:20] == MODULE and struct.unpack_from("<I", m, 20)[0] >= 1:
+            return m[24:44].hex()
+    return None
+
+
+def addon_nativemetal_trusted(gpu: Path, trust: Path, expected_revision: str | None = None) -> str | None:
+    """Return the verified NMAdrenoMetal CDHash iff gpu+trust stage both drivers, match REVISION (or --checkout), and trust it."""
+    try:
+        meta = validate_gpu_addon(gpu)
+        entries = meta.get("entries", [])
+        if not (meta.get("has_native_adreno_metal") and meta.get("has_nativemetal")):
+            return None
+        if "GPUBundles/NativeAdrenoMetal.primelist" not in entries or (BUNDLE + "Contents/Info.plist") not in entries:
+            return None
+        members = dict(addon_split(gpu.read_bytes()))
+        raw = members.get(BUNDLE + "Contents/MacOS/NMAdrenoMetal")
+        meta_raw = members.get(NM_METADATA)
+        if raw is None or meta_raw is None:
+            return None
+        doc = validate_gpu_build_metadata(_decompress_addon_record(meta_raw))
+        if expected_revision is not None:
+            if doc.get("component") != expected_revision:
+                return None
+        elif not doc.get("checkout") and doc.get("component") != REVISION:
+            return None
+        binary = _decompress_addon_record(raw)
+        with tempfile.TemporaryDirectory(prefix="opd-nm-bin-") as td:
+            tmp_bin = Path(td) / "NMAdrenoMetal"
+            tmp_bin.write_bytes(binary)
+            cdhash = _codesign_cdhash(tmp_bin)
+        if cdhash in trust_bundle_cdhashes(trust):
+            return cdhash
+    except Exception:
+        return None
+    return None
 
 
 def check_base(gpu: Path, trust: Path) -> None:
@@ -213,21 +254,30 @@ def check_base(gpu: Path, trust: Path) -> None:
 
 
 def replace_checked(path: Path, data: bytes, check) -> None:
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False) as f:
-        f.write(data)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+    tmp = Path(tmp_name)
     try:
-        check(Path(f.name))
-        os.chmod(f.name, path.stat().st_mode & 0o777)
-        os.replace(f.name, path)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        check(tmp)
+        os.chmod(tmp, path.stat().st_mode & 0o777)
+        os.replace(tmp, path)
     finally:
-        Path(f.name).unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
 
 
-def put_beside(gpu: Path, trust: Path, bundle: Path, cdhash: str, revision: str | None = None) -> None:
+def put_beside(
+    gpu: Path,
+    trust: Path,
+    bundle: Path,
+    cdhash: str,
+    revision: str | None = None,
+    local_checkout: bool = False,
+) -> None:
     check_base(gpu, trust)
     # the hash first: a driver without it cannot load, a hash without its driver does nothing
     replace_checked(trust, trust_with(trust.read_bytes(), cdhash), validate_trust_bundle)
-    replace_checked(gpu, addon_with(gpu.read_bytes(), bundle, revision=revision), validate_gpu_addon)
+    replace_checked(gpu, addon_with(gpu.read_bytes(), bundle, revision=revision, local_checkout=local_checkout), validate_gpu_addon)
 
 
 def runtime_files(unixnu: Path) -> tuple[Path, Path]:
@@ -246,9 +296,24 @@ def add(unixnu: Path = DEFAULT_UNIXNU, checkout: Path | None = None) -> None:
     check_base(gpu, trust)
     bundle = build_bundle(checkout)
     cdhash = _codesign_cdhash(bundle)
-    put_beside(gpu, trust, bundle, cdhash)
-    print(f"NativeMetal added beside the default driver: {gpu.name}, {trust.name}, CDHash={cdhash}\n"
-          "  The default driver is unchanged. Build an image as usual, then switch with `nativemetal.py select`.")
+    put_beside(gpu, trust, bundle, cdhash, local_checkout=(checkout is not None))
+    print(f"NativeMetal added beside the Turnip fallback driver: {gpu.name}, {trust.name}, CDHash={cdhash}\n"
+          "  The Turnip fallback driver is unchanged. Build an image as usual (or use `nativemetal.py select` for macos-next).")
+
+
+def warm(unixnu: Path = DEFAULT_UNIXNU) -> Path | None:
+    """Pre-warm the pinned NativeMetal bundle offline unless runtime/ already stages a trusted one."""
+    try:
+        gpu, trust = runtime_files(unixnu)
+        trusted = addon_nativemetal_trusted(gpu, trust)
+    except SystemExit:
+        trusted = None
+    if trusted is not None:
+        print(f"NativeMetal warm: runtime already stages trusted bundle (CDHash={trusted}); skipping build")
+        return None
+    bundle = build_bundle()
+    print(f"NativeMetal warm: ready at {bundle}")
+    return bundle
 
 
 def remove(unixnu: Path = DEFAULT_UNIXNU) -> None:
@@ -334,6 +399,33 @@ def route(config: str) -> str:
     return updated
 
 
+def strip_route(config: str) -> str:
+    """Strip NativeMetal selectors from a single-entry RAM unixnu.toml (for explicit Turnip fallback)."""
+    kernels = [entry for entry in tomllib.loads(config).get("entry", []) if "args" in entry]
+    if len(kernels) != 1 or kernels[0].get("path") != "Payloads/kernel.macho":
+        raise ValueError("Expected one RAM kernel entry pointing to Payloads/kernel.macho")
+    updated = patch_toml_args(config, [], KEYS)
+    checked_args(next(entry["args"] for entry in tomllib.loads(updated)["entry"] if "args" in entry))
+    return updated
+
+
+def eject_route(payload: Path) -> None:
+    """Ensure a RAM payload's unixnu.toml boots on Turnip fallback (strips any agx-nmone/agx-nmv2 selectors)."""
+    with tempfile.TemporaryDirectory(prefix="opd-turnip-") as tmp:
+        cfg_path = Path(tmp).resolve() / CONFIG
+        subprocess.run(["mcopy", "-i", payload, "::/EFI/UniXNU/" + CONFIG, cfg_path], check=True)
+        orig = cfg_path.read_bytes().decode("utf-8")
+        cleaned = strip_route(orig)
+        if cleaned == orig:
+            return
+        cfg_path.write_bytes(cleaned.encode("utf-8"))
+        dst = "::/EFI/UniXNU/" + CONFIG
+        subprocess.run(["mcopy", "-o", "-i", payload, cfg_path, dst], check=True)
+        rb = subprocess.check_output(["mcopy", "-i", payload, dst, "-"])
+        if rb != cfg_path.read_bytes():
+            raise RuntimeError(f"Turnip fallback config readback mismatch: {CONFIG}")
+
+
 def select(config: str, on: bool, entry: str = "macos-next") -> str:
     """The text of an ESP's unixnu.toml with one entry on NativeMetal, or back on the default driver."""
     if entry == "macos-stable":
@@ -346,25 +438,39 @@ def select(config: str, on: bool, entry: str = "macos-next") -> str:
 
 
 def inject(payload: Path, checkout: Path | None = None) -> None:
-    """Make the packer's private copy of the RAM payload boot on NativeMetal."""
+    """Make the packer's private copy of the RAM payload boot on NativeMetal.
+
+    When checkout is None and the payload already carries a verified NMAdrenoMetal.bundle whose
+    Mach-O CDHash is trusted in kernel.macho.trustcache (e.g. staged by `build-gpu-and-trust`,
+    `nativemetal.py add --checkout`, or `import-from-esp`), reuse that bundle in-place and only
+    route unixnu.toml so local checkouts, offline rebuilds, and dev_cycle leases are never disrupted.
+    """
     with tempfile.TemporaryDirectory(prefix="opd-nm-") as tmp:
         work = Path(tmp).resolve()
         for name in (GPU, TRUST, CONFIG):
             subprocess.run(["mcopy", "-i", payload, "::/EFI/UniXNU/" + name, work / Path(name).name], check=True)
         config, gpu, trust = work / CONFIG, work / Path(GPU).name, work / Path(TRUST).name
         config.write_bytes(route(config.read_bytes().decode("utf-8")).encode("utf-8"))
-        bundle = build_bundle(checkout)
-        cdhash = _codesign_cdhash(bundle)
-        put_beside(gpu, trust, bundle, cdhash)
 
-        # Publish the route last, only after both binaries round-trip on FAT.
-        for name, src in ((GPU, gpu), (TRUST, trust), (CONFIG, config)):
+        reused = addon_nativemetal_trusted(gpu, trust) if checkout is None else None
+        if reused is not None:
+            to_write = ((CONFIG, config),)
+            cdhash = reused
+        else:
+            bundle = build_bundle(checkout)
+            cdhash = _codesign_cdhash(bundle)
+            put_beside(gpu, trust, bundle, cdhash, local_checkout=(checkout is not None))
+            to_write = ((GPU, gpu), (TRUST, trust), (CONFIG, config))
+
+        # Publish the route last, only after any updated binaries round-trip on FAT.
+        for name, src in to_write:
             dst = "::/EFI/UniXNU/" + name
             subprocess.run(["mcopy", "-o", "-i", payload, src, dst], check=True)
             rb = subprocess.check_output(["mcopy", "-i", payload, dst, "-"])
             if rb != src.read_bytes():
                 raise RuntimeError(f"NativeMetal readback mismatch: {name}")
-        print(f"NativeMetal CDHash={cdhash} (all processes)")
+        note = "reused staged bundle, all processes" if reused is not None else "all processes"
+        print(f"NativeMetal CDHash={cdhash} ({note})")
 
 
 def main() -> int:
@@ -374,6 +480,7 @@ def main() -> int:
     for name in ("build", "add"):
         sub.add_parser(name).add_argument("--checkout", type=Path, help="a local checkout instead of the pinned commit")
     sub.add_parser("remove")
+    sub.add_parser("warm")
     p_st = sub.add_parser("status")
     p_st.add_argument("--json", action="store_true", help="print status as JSON")
     p = sub.add_parser("select")
@@ -389,6 +496,8 @@ def main() -> int:
         add(unixnu, args.checkout)
     elif args.cmd == "remove":
         remove(unixnu)
+    elif args.cmd == "warm":
+        warm(unixnu)
     elif args.cmd == "status":
         status(unixnu, as_json=args.json)
     else:

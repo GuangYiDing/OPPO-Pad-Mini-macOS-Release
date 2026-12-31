@@ -10,8 +10,8 @@
 |---|---|---|
 | 上游 `UniXNU/AdrenoMetal` | `a28c12ee` | 已正式标记 Deprecated，仅保留默认回退 |
 | 上游 `UniXNU/NativeMetal` (`main`) | `2ff51c48d99817a3ae586108388e8a3af4cd219b` | **已完整合入 Fork（17 个提交）**：`air-v3 + pso-v1` 持久化缓存、UBWC4 生命周期、`SCANOUT_CANCEL_RETURN`、UBO specialization 元数据保留、串行 dispatch 写保序、A740 TPL1/UCHE texture barrier 失效 |
-| Fork `GuangYiDing/NativeMetal` (`opd2515`) | `342da753117c44004f398a906fce720026aa1945`（[PR #2](https://github.com/GuangYiDing/NativeMetal/pull/2)） | 已完成：① ABI Bit 9/10 → Bit 25/26 迁移；② 上游 `2ff51c48` 17 提交合入；③ A8xx Compute `THREAD128` 双波分发；④ 移植 UniXNU `patches/0017-ir3-no-salu-unfusing-loop-fmad.patch`；⑤ 通过 3 轮零上下文冷视角审查（R1–R3 `PASS`）与全套宿主机单测 / Rust PAC 审计 |
-| 主仓 `OPPO-Pad-Mini-macOS-Release` | 本分支 | 默认仍保持 `AdrenoMetal`（未翻转 `board.toml`）；已同步 `scripts/nativemetal.py` `REVISION` 至 `342da753117c`、对齐 `verify_metal_parity.py audit-abi`（0 冲突）、并加入 `kAGXParamsKernelFullEpilogue = 1u << 25` 热开关（`agx-nm-epilogue=1`，默认 OFF）与 16 项自动化 A/B 对比套件 |
+| Fork `GuangYiDing/NativeMetal` (`opd2515`) | `f013f1593157e6e5c45d52df248d59339c5c7cce`（[PR #2](https://github.com/GuangYiDing/NativeMetal/pull/2) + [PR #3](https://github.com/GuangYiDing/NativeMetal/pull/3)） | 已完成：① ABI Bit 9/10 → Bit 25/26 迁移与上游 `2ff51c48` 17 提交合入；② A8xx Compute `THREAD128` 与 Patch `0017`；③ Gen8 `vsc_bo` 按需门控（消除首帧 `~12 ms` `p1a` 尖峰）与 `nm-commit-offload=0` 修复；④ 零上下文冷视角审查全绿 + PAC 审计通过 |
+| 主仓 `OPPO-Pad-Mini-macOS-Release` | **Phase B 已切换 NativeMetal 默认主线**（基于 [PR #483](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/483) + [PR #499](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/499)） | `build_and_audit.sh` / `pack_bootimg.py` / `prepare_runtime_inputs.py` 默认构建并路由至 **NativeMetal**（标准输出 `out/opd2515-stage6b.img`，`agx-nm-epilogue` 默认 ON、支持 `=0` 热回退）；`NativeAdrenoMetal.bundle`（Turnip）保留于镜像内，支持 `agx_nmfb` 自动回退与 `--gpu-backend turnip` 显式回退 |
 
 ---
 
@@ -26,7 +26,7 @@
 | **Bit `10..11` (`0x400..0x800`)** | **`DPU_UBWC_MODE` (2-bit)** | **Bit 10 = `NM_ABI_FLAG_WS_MARK`（冲突）** | 归还上游 `DPU_UBWC_MODE` |
 | Bit `12` (`0x1000`) | `UBWC_COMPANION_STATE` | 未定义 | 保留上游 `UBWC_COMPANION_STATE` |
 | Bit `24` (`1 << 24`) | 未占用 | `SURFACE_LOCK_WAITS` | 保持 `kAGXParamsSurfaceLockWaits = 1u << 24` |
-| **Bit `25` (`1 << 25`)** | 未占用 | — | **`NM_ABI_FLAG_KERNEL_FULL_EPILOGUE`**（内核 `agx-nm-epilogue=1` 热开关，默认 OFF） |
+| **Bit `25` (`1 << 25`)** | 未占用 | — | **`NM_ABI_FLAG_KERNEL_FULL_EPILOGUE`**（内核 `agx-nm-epilogue` 默认 ON；传 `agx-nm-epilogue=0` 可热回退） |
 | **Bit `26` (`1 << 26`)** | 未占用 | — | **`NM_ABI_FLAG_WS_MARK`**（待内核按需实现后再开启） |
 
 ### 2.2 Fork `GuangYiDing/NativeMetal@5b5e2af2` 精确改造点（Bit 9/10 → Bit 25/26）
@@ -102,8 +102,8 @@ tools/build-bundle build/out
 
 ## 5. 三阶段切换路线与 Go / No-Go 门禁
 
-1. **Phase A（当前，零风险并存 A/B）**：`AdrenoMetal` 保持默认；通过 `scripts/nativemetal.py add` 或 `bash scripts/build_and_audit.sh --gpu-backend nativemetal` 构造双驱动 RAM 镜像，跑完 `scripts/verify_metal_parity.py run` + `OPDMark` + `bench_low_fps.py` + `daily_workload.py` 生成基线 A vs 候选 B 的 `compare` 报告。
-2. **Phase B（灰度默认 + 自动回退）**：在全部 Go/No-Go 门禁全绿后，将默认启动参数切换到 NativeMetal，但保留 `NativeAdrenoMetal.bundle` 与 `Opd2515AgxNmFallback.h`（WindowServer 2 次无 swap 退出或亮屏 60 秒无出图自动零重启回退 AdrenoMetal）及 ESP `macos-stable` 双槽保底。
+1. **Phase A（已完成）**：`AdrenoMetal` 保持默认并完成双驱动 A/B 对比（`verify_metal_parity` 16/16、`verify_macos_apis` 10/10、`OPDMark` +25.6% GPU 反超、`bench_low_fps` 根因清零）。
+2. **Phase B（当前，NativeMetal 默认主线 + 自动回退）**：全部 Go/No-Go 门禁全绿后，默认构建（`bash scripts/build_and_audit.sh` → `out/opd2515-stage6b.img`）、ESP 升级与含双驱动的本机 OTA 已切换至 **NativeMetal 主线**，同时内核 `agx_nm_epilogue()` 默认开启 Bit 25（支持 `agx-nm-epilogue=0` 热回退），并完整保留 `NativeAdrenoMetal.bundle`、`Opd2515AgxNmFallback.h`（WindowServer 2 次无 swap 退出或亮屏 60 秒无出图零重启自动回退 Turnip）、`--gpu-backend turnip` 显式回退镜像及 ESP `macos-stable` 双槽保底。
 3. **Phase C（纯 NativeMetal + 免电脑 OTA）**：将 `GuangYiDing/NativeMetal`（`opd2515`）接入 `GuangYiDing/UniXNU` `drivers/NativeMetal` 子模块，以 `NativeAdrenoMetal.bundle`（内核 `kind=2`）打包并附预编 `Contents/Resources/air-cache`，改造 `scripts/prepare_runtime_inputs.py ota-gpu` 改调自包含 `tools/build-bundle`（平板免电脑 OTA 仅需 CLT + macOS 27 SDK）。
 
 ### Go / No-Go 切换硬门禁（`scripts/verify_metal_parity.py compare`）
