@@ -71,6 +71,17 @@ static int onBattery(void) {
     return battery;
 }
 
+// AVPlayer may hold only a display assertion for silent video. The panel
+// can still sleep, but suspending the SoC would stop the playback clock.
+// Ignore generic display holds and powerd's post-playback delayDisplayOff.
+static int mediaPlaying(CFStringRef type, CFStringRef name) {
+    return type && name && CFGetTypeID(type) == CFStringGetTypeID() &&
+           CFGetTypeID(name) == CFStringGetTypeID() &&
+           (CFEqual(type, CFSTR("PreventUserIdleDisplaySleep")) ||
+            CFEqual(type, CFSTR("NoDisplaySleepAssertion"))) &&
+           CFStringHasPrefix(name, CFSTR("com.apple.coremedia.iq.ca.client-"));
+}
+
 // The first process that needs the system awake, as text; 0 = nobody. powerd's own assertion for the "lit" display does not count.
 static int busy(char *who, size_t size) {
     CFDictionaryRef all = NULL;
@@ -91,7 +102,7 @@ static int busy(char *who, size_t size) {
             if (level) CFNumberGetValue(level, kCFNumberIntType, &on);
             if (!type || !on) continue;
             if (!CFEqual(type, CFSTR("PreventUserIdleSystemSleep")) && !CFEqual(type, CFSTR("NoIdleSleepAssertion")) &&
-                !CFEqual(type, CFSTR("PreventSystemSleep"))) continue;
+                !CFEqual(type, CFSTR("PreventSystemSleep")) && !mediaPlaying(type, name)) continue;
             char proc[64] = "?", text[128] = "";
             proc_name(pid, proc, sizeof(proc));
             if (name) CFStringGetCString(name, text, sizeof(text), kCFStringEncodingUTF8);
@@ -166,6 +177,8 @@ int main(int argc, char **argv) {
             if (usbDevice()) { say("stays awake", "a USB device is connected"); continue; }
             if (dry) { say("would sleep", ""); continue; }
             freeAudio();
+            // Playback may have resumed while the audio service was waking up.
+            if (busy(who, sizeof(who))) { say("stays awake", who); continue; }
             if (screenWait(was, 1, &state) == 0 && state != was) break;   // switched on in the last two seconds
             say("sleep", "");
             const IOReturn rc = IOPMSleepSystem(pm);

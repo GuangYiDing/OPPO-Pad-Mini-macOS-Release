@@ -1900,6 +1900,16 @@ def gate_c_host_unit_test(
             )
         )
 
+    if run_macos and not run_portable:
+        jobs.append(
+            lambda: _run_python_unittest(
+                "opd_sleepd_media", ROOT / "tests/test_opd_sleepd_install.py",
+                [ROOT / "tools/tablet/opd-sleepd/opd-sleepd.c", ROOT / "tests/opd_sleepd_media_test.c"],
+                use_cache=use_cache, workspace_root=WORKSPACE_ROOT,
+                required_test="SleepdMediaTests.test_coremedia_display_assertion",
+            )
+        )
+
     cs_bitmap_test = ROOT / "tests/test_cs_bitmap_text_fixup.py"
     if run_portable and cs_bitmap_test.is_file():
         jobs.append(
@@ -2053,6 +2063,8 @@ def gate_c_host_unit_test(
         ]),
         ("test_opd_sleepd_install", "tests/test_opd_sleepd_install.py", [
             "tools/tablet/opd-sleepd/install.sh",
+            "tools/tablet/opd-sleepd/opd-sleepd.c",
+            "tests/opd_sleepd_media_test.c",
             "tools/tablet/OPDTouchControl/build_and_install.sh",
             "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
         ]),
