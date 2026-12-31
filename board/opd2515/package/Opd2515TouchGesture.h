@@ -28,6 +28,19 @@ constexpr uint8_t  kTouchCtrlReportId  = 0x06u;
 constexpr uint32_t kTouchCtrlReportLen = 16u; // [id=6, ver, mode, flagsLo, flagsHi, gainQ4, scrollStep, edgeMargin, modeSeq(4), flagsExt, rsv, applyMask, csum]
 constexpr uint8_t  kTouchCtrlVersion   = 2u;
 
+// Prepare an explicit cancellation frame from a copy of the live slot state.
+// The caller commits `prepared` only after the synchronous HID submission
+// succeeds, so a rejected cancel remains retryable instead of losing the slots.
+inline bool encodeTouchCancelReportCopy(
+    const TouchSlotState &st,
+    uint16_t scanTime100us,
+    uint8_t out[kTouchReportLen],
+    TouchSlotState &prepared
+) {
+    prepared = st;
+    return encodeTouchCancelReport(prepared, scanTime100us, out);
+}
+
 // TouchControlPacket flagsLo bitmask (buf[3], maps 1:1 to macOS System Settings -> Trackpad)
 constexpr uint8_t kCtrlFlagNaturalScroll     = 1u << 0; // -g com.apple.swipescrolldirection
 constexpr uint8_t kCtrlFlagTapToClick        = 1u << 1; // com.apple.AppleMultitouchTrackpad Clicking
@@ -736,16 +749,22 @@ inline bool pointerFirst(PointerFirst &p, uint32_t count, bool given) {
     p.down = count > 0u;
     return lands && given;
 }
+inline void resetPointerFirst(PointerFirst &p) { p.down = false; }
 
 inline void resetGestureCandidates(TouchGestureEngine &g) {
     g.prevFingers = 0;
     g.peakFingers = 0;
+    g.downMs = 0u;
+    g.startCx = g.startCy = 0;
+    g.maxTravel = 0;
     g.motionUnlocked = false;
     g.gestureFired = false;
     g.startedAtBottom = false;
     g.startedAtRightEdge = false;
     g.liftLocked = false;
     g.liftLockUntilMs = 0u;
+    memset(g.prevIds, 0, sizeof(g.prevIds));
+    g.prevCx = g.prevCy = 0;
     memset(g.prevSlotLx, 0, sizeof(g.prevSlotLx));
     memset(g.prevSlotLy, 0, sizeof(g.prevSlotLy));
     g.accMoveX = g.accMoveY = 0;
@@ -758,34 +777,50 @@ inline void resetGestureCandidates(TouchGestureEngine &g) {
     g.velHistCount = 0;
     memset(g.velHistX, 0, sizeof(g.velHistX));
     memset(g.velHistY, 0, sizeof(g.velHistY));
+    g.lastInertiaMs = 0u;
     g.directEdgeZone = 0;
     g.directEdgeClaimed = false;
     g.directEdgeFired = false;
+    g.directEdgeStartX = g.directEdgeStartY = 0;
+    g.directEdgeStartMs = 0u;
     g.directHomePauseMs = 0;
     g.directThreeActive = false;
     g.directThreeFired = false;
+    g.directThreeStartCx = g.directThreeStartCy = 0;
+    g.directThreeStartSpread = 0;
     g.heldButtons = 0;
     g.tapDragging = false;
     g.dragLockPending = false;
+    g.dragLockExpireMs = 0u;
+    g.lastTapUpMs = 0u;
+    g.lastTapUpX = g.lastTapUpY = 0;
     g.pulseButton = 0;
+    g.pulseReleaseMs = 0u;
+    g.twoStartSpan = g.twoPinchAnchorSpan = 0;
     g.twoPinchActive = false;
-    g.threeActive = false;
-    g.threeDragging = false;
-    g.threeFired = false;
+    g.lastTwoTapUpMs = 0u;
+    g.lastTwoTapUpX = g.lastTwoTapUpY = 0;
     g.fourActive = false;
     g.fourFired = false;
+    g.fourTapEligible = false;
     g.fourPeakFingers = 0;
+    g.fourStartMs = 0u;
+    g.fourStartCx = g.fourStartCy = g.fourStartSpread = g.fourMaxTravel = 0;
+    g.lastFourTapUpMs = 0u;
+    g.threeActive = false;
+    g.threeDragging = false;
+    g.threeTapEligible = false;
+    g.threeStartMs = 0u;
+    g.threeStartCx = g.threeStartCy = g.threeMaxTravel = 0;
+    g.threeFired = false;
 }
 
 inline void resetGestureSession(TouchGestureEngine &g) {
-    resetGestureCandidates(g);
-    g.edgeRejected = false;
-    g.prevRawMask = 0u;
-    g.edgeRejectedMask = 0u;
-    g.cancelledGesturePeers = 0u;
-    g.directTouchSuppressedPrev = false;
-    memset(g.edgeStartLx, 0, sizeof(g.edgeStartLx));
-    memset(g.edgeStartLy, 0, sizeof(g.edgeStartLy));
+    const GestureConfig cfg = g.cfg;
+    const GestureStats stats = g.stats;
+    memset(&g, 0, sizeof(g));
+    g.cfg = cfg;
+    g.stats = stats;
 }
 
 inline int32_t iabs32(int32_t v) { return v < 0 ? -v : v; }
@@ -1420,7 +1455,6 @@ inline GestureOutput processGestureFrame(
         if (out.emitTrackpad) g.stats.relReports++;
         resetGestureCandidates(g);
         g.cancelledGesturePeers = participants & ~cancelMask;
-        g.lastTapUpMs = g.lastTwoTapUpMs = g.lastFourTapUpMs = 0u;
     }
 
     // 1. Check 60 ms pause-gap reset rule (prevents jump if SPI stalled or fingers paused)

@@ -6,9 +6,11 @@
 #include <cassert>
 #include <cstdarg>
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 #include "../board/opd2515/package/Opd2515TouchTap.h"
+#include "../board/opd2515/package/Opd2515StylusProto.h"
 
 using namespace opd2515_touch;
 static_assert(sizeof(TapWatch) == 20, "wake tracking fits in the existing padding");
@@ -107,7 +109,7 @@ int opd2515_sensors_get_telemetry(int32_t *, int8_t *, uint8_t *, int32_t *, uin
     *closed = ic.closed;
     return 1;
 }
-volatile uint32_t gTouchSleeping = 1;
+TouchSleepTransition gTouchSleepTransition = {kTouchSleepLevelBit};
 void IOSleep(unsigned ms) { ic.ms += ms; }
 void IOLog(const char *, ...) {}
 void sm8845_usbcon_printf(const char *fmt, ...) {
@@ -170,7 +172,7 @@ void penSetUpAgain(GoodixSession &) {}
 int geni_spi_transfer(GoodixSession::Spi *, const uint8_t *tx, uint8_t *rx, size_t len, int) {
     ++ic.transfers;
     if (ic.transfers == ic.expireAt) ic.ms += 250;
-    if (ic.transfers == ic.cancelAt) gTouchSleeping = 0;
+    if (ic.transfers == ic.cancelAt) setTouchSleepTransition(gTouchSleepTransition, false);
     assert(tx[1] == 0 && tx[2] == 1);
     const unsigned addr = 0x10000u + tx[3] * 256u + tx[4];
     if (tx[0] == 0xf0) {
@@ -419,7 +421,7 @@ void testResumeDuringFailedAck(uint32_t mode) {
         assert(!ic.reading && ic.finished == 1 && ic.recheckReads == (fault == Fault::NoPulse ? 0u : 1u));
         assert(ic.gestureAcks == (fault == Fault::None || late || fault == Fault::Cover ? 2u : 1u));
         assert(!ic.resumeAtDisarm && !ic.resumePending && !ic.ends && gTapLine == gTapDone);
-        gTouchSleeping = 1;
+        setTouchSleepTransition(gTouchSleepTransition, true);
     }
     opd2515_touch_tap_wake = 1;
 }
@@ -483,7 +485,7 @@ void testDisarmRetry(bool lit) {
     ic.disarms = 0;
     ic.failDisarm = true;
     opd2515_touch_tap_wake = 0;
-    gTouchSleeping = lit ? 0 : 1;
+    setTouchSleepTransition(gTouchSleepTransition, !lit);
     for (unsigned i = 0; i < 12; ++i) {
         if (lit) tapLit(s);
         else tapDark(s);
@@ -502,7 +504,7 @@ void testDisarmRetry(bool lit) {
     assert(s.tap.is == (lit ? kRunning : kAsleep) && ic.sleeps == (lit ? 0u : 1u));
     assert(ic.disarms == 11 && ic.resets == 2);
     opd2515_touch_tap_wake = 1;
-    gTouchSleeping = 1;
+    setTouchSleepTransition(gTouchSleepTransition, true);
 }
 
 void testFailedArmCleanup() {
@@ -624,7 +626,7 @@ void testTransientGestureRead(uint32_t mode) {
         if (fault == Fault::Expire) ic.expireAt = 2;
         assert(!chip.listen() && !ic.wakes && !ic.ends && ic.eventReads == 2);
         assert(ic.eventClears == (ic.closed ? 1u : 0u));
-        gTouchSleeping = 1;
+        setTouchSleepTransition(gTouchSleepTransition, true);
     }
     opd2515_touch_tap_wake = 1;
 }
@@ -683,7 +685,7 @@ void testLateGesture() {
         ic.hbpMs = 14;
         ic.cancelAt = at;
         assert(!chip.listen() && ic.transfers == at && !ic.clears && !ic.eventClears && !ic.wakes);
-        gTouchSleeping = 1;
+        setTouchSleepTransition(gTouchSleepTransition, true);
     }
     // Even the one late transfer after a long HBP burst has a deadline.
     GoodixSession s;
@@ -723,10 +725,10 @@ void testWakeWait() {
                 assert(ic.resets == initial + 1 && ic.commands == initial + 1);
                 assert(s.tap.is == kWaitsForTap && !s.tap.wakeRequested && !s.tap.waking);
             }
-            gTouchSleeping = 0;
+            setTouchSleepTransition(gTouchSleepTransition, false);
             s.tap.lit(chip);
             assert(s.tap.is == kRunning && !s.tap.wakeRequested && !s.tap.waking && ic.wakes == 1);
-            gTouchSleeping = 1;
+            setTouchSleepTransition(gTouchSleepTransition, true);
         }
     }
 }
@@ -748,7 +750,7 @@ void testTransferBudget() {
                 // Only a dark-screen drain timeout gets a final GEST read.
                 const bool finalRead = !cancel && (!entry || at > 3u);
                 assert(ic.transfers == at + static_cast<unsigned>(finalRead) && !ic.arms && !ic.ends && !ic.wakes);
-                gTouchSleeping = 1;
+                setTouchSleepTransition(gTouchSleepTransition, true);
             }
         }
     }
@@ -765,13 +767,13 @@ void testTransferBudget() {
     ic.cancelAt = 1;
     assert(!chip.listen() && ic.transfers == 1 && !ic.eventClears && !ic.wakes);
     assert(!chip.gestures() && ic.transfers == 1);
-    gTouchSleeping = 1;
+    setTouchSleepTransition(gTouchSleepTransition, true);
 }
 
 void testPreReset() {
     GoodixSession s;
     TapChip chip{s};
-    gTouchSleeping = 0;
+    setTouchSleepTransition(gTouchSleepTransition, false);
     ic = {};
     armDouble(s);
     ic.tap();
@@ -785,7 +787,7 @@ void testPreReset() {
     s.tap.lit(chip);
     assert(ic.reset && !ic.eventReads && ic.fwReads == 2);
     for (Race race : {Race::None, Race::NewFrameTap}) {
-        gTouchSleeping = 1;
+        setTouchSleepTransition(gTouchSleepTransition, true);
         ic = {};
         armDouble(s);
         ic.race = race;
@@ -793,11 +795,11 @@ void testPreReset() {
         else ic.uplink();
         s.tap.dark(chip, true);
         assert(ic.wakes == 1 && ic.eventClears == 1 && !ic.clears && !ic.arms && !ic.reset);
-        gTouchSleeping = 0;
+        setTouchSleepTransition(gTouchSleepTransition, false);
         s.tap.lit(chip);
         assert(ic.reset && !ic.diagnosticReads && ic.fwReads == 1 && !s.tap.wakeRequested);
     }
-    gTouchSleeping = 1;
+    setTouchSleepTransition(gTouchSleepTransition, true);
 }
 
 void testSingleTapDrain() {
@@ -1297,6 +1299,364 @@ void testSingleTapAndHallCoverGuard() {
     assert(closedSleep.tap.is == kAsleep && closedSleep.chip.resets == 0u && closedSleep.chip.sleeps == 1u);
 }
 
+void testQueuedGestureEpoch() {
+    TouchSleepTransition sleep = {};
+    const uint32_t queued = loadTouchSleepTransition(sleep);
+    assert(queuedTouchEventCurrent(sleep, true, queued));
+    assert(setTouchSleepTransition(sleep, true));
+    assert(!queuedTouchEventCurrent(sleep, true, queued));
+    assert(queuedTouchEventCurrent(sleep, false, queued)); // ordinary keyboard/mode event
+    assert(setTouchSleepTransition(sleep, false));
+    assert(!queuedTouchEventCurrent(sleep, true, queued)); // even before the probe consumes the pulse
+    assert(queuedTouchEventCurrent(sleep, false, queued));
+    assert(queuedTouchEventCurrent(sleep, true, 1u));
+
+    // A shortcut can pass dequeue, then wait on the keyboard gate across a pulse.
+    assert(tryTouchDispatch(sleep, 1u) == TouchAdmission::Ready);
+    assert(setTouchSleepTransition(sleep, true));
+    assert(setTouchSleepTransition(sleep, false));
+    assert(!beginTouchReport(sleep, 1u));
+    endTouchDispatch(sleep);
+
+    // A UI action admitted before sleep can finish without blocking the setter.
+    assert(tryTouchDispatch(sleep, 2u) == TouchAdmission::Ready);
+    assert(beginTouchReport(sleep, 2u));
+    assert(setTouchSleepTransition(sleep, true));
+    endTouchReport(sleep);
+    endTouchDispatch(sleep);
+    assert(!queuedTouchEventCurrent(sleep, true, 2u));
+    assert(queuedTouchEventCurrent(sleep, false, 2u)); // physical lock
+}
+
+void testStylusTimeoutRelease() {
+    // Simulate handleReport results. Only successful reports advance HID state.
+    opd2515_stylus::StylusHidState pen = {};
+    std::vector<uint8_t> sent;
+    bool accept = true;
+    auto submit = [&](uint8_t flags, uint16_t x, uint16_t y) {
+        sent.push_back(flags);
+        if (accept) assert(x == 1234 && y == 34567);
+        return accept;
+    };
+    assert(pen.submit(0x11, 1234, 34567, submit));
+    accept = false;
+    assert(!pen.submit(0x11, 555, 777, submit)); // rejected move
+    sent.clear();
+    assert(!pen.submit(0, 1234, 34567, submit)); // rejected timeout tip-up
+    assert(sent == std::vector<uint8_t>{0x10} && pen.flags == 0x11); // no premature range exit
+
+    // Failed timeout and mirror lifts retry independently, even without another sleep.
+    TouchLifecycleCancel retry = {};
+    retry.deferPenRelease(kTouchCancelStylus | kTouchCancelTouch, 40);
+    assert(touchLifecycleBlocks(retry, kTouchCancelStylus));
+    assert(!touchLifecycleBlocks(retry, kTouchCancelTrackpad));
+    TouchHidHandoff h = {};
+    h.remaining = kTouchCancelTouch;
+    assert(!ackTouchLifecycleCancel(retry, h));
+    assert(touchLifecycleDeferredMask(retry) == kTouchCancelTouch);
+    retry.deferPenRelease(0u, 41);
+    assert(retry.captureAbs == 40 && retry.pendingDevices == kTouchCancelTouch);
+    h.remaining = 0u;
+    h.delivered = 1u;
+    assert(ackTouchLifecycleCancel(retry, h) && !retry.pending);
+
+    // Sleep can also win before timeout admission, after the probe cleared its latches.
+    TouchLifecycleCancel cancel = {};
+    requestTouchLifecycleCancel(cancel, 40, false, 0, 0);
+    assert(!cancel.stylusRelease && !cancel.stylusX && !cancel.stylusY);
+    sent.clear();
+    accept = true;
+    assert(pen.cancel(submit));
+    assert((sent == std::vector<uint8_t>{0x10, 0}) && pen.flags == 0);
+
+    // Tip-up succeeded but range exit failed. Retry only the range exit.
+    assert(pen.submit(0x11, 1234, 34567, submit));
+    assert(!pen.cancel([](uint8_t flags, uint16_t, uint16_t) { return flags == 0x10; }));
+    assert(pen.flags == 0x10);
+    sent.clear();
+    assert(pen.cancel(submit));
+    assert(sent == std::vector<uint8_t>{0});
+}
+
+void testPartialFingerCancellation() {
+    TouchLifecycleCancel cancel = {};
+    requestTouchLifecycleCancel(cancel, 1, false, 0, 0);
+    assert(!canRouteFingerFrame(cancel)); // discovery still pending
+    TouchHidHandoff h = {};
+    h.remaining = kTouchCancelTouch;
+    assert(!ackTouchLifecycleCancel(cancel, h));
+    assert(canRouteFingerFrame(cancel));
+    assert(touchLifecycleBlocks(cancel, kTouchCancelTouch));
+    assert(!touchLifecycleBlocks(cancel, kTouchCancelTrackpad | kTouchCancelMouse));
+    cancel.pendingDevices = kTouchCancelTouch | kTouchCancelTrackpad | kTouchCancelMouse;
+    assert(!canRouteFingerFrame(cancel));
+}
+
+void testHidDispatchBarrier() {
+    TouchSleepTransition sleep = {};
+    TouchHidHandoff h = {};
+    h.sleep = &sleep;
+    assert(touchHandoffCurrent(h));                         // snapshot accepted
+    assert(setTouchSleepTransition(sleep, true));
+    assert(setTouchSleepTransition(sleep, false));
+    assert(tryTouchDispatch(sleep, h.epoch) == TouchAdmission::Stale);
+    assert(!touchHandoffCurrent(h));
+
+    // Stop a synthetic producer between encoding and submission. A concurrent
+    // cancel cannot discover/clear its slots until the producer has committed.
+    h.epoch = 1u;
+    TouchSlotState slots = {};
+    uint8_t report[kTouchReportLen] = {};
+    const int32_t x = 321, y = 654, id = 0;
+    assert(tryTouchDispatch(sleep, h.epoch) == TouchAdmission::Ready);
+    auto prepared = slots;
+    assert(encodeTouchReport(prepared, 1, &x, &y, &id, nullptr, 1, report));
+    std::thread cancel([&] {
+        assert(tryTouchDispatch(sleep, kTouchUnconditional) == TouchAdmission::Busy);
+    });
+    cancel.join();
+    assert(beginTouchReport(sleep, h.epoch));
+    assert(!beginTouchReport(sleep, h.epoch));  // re-entry cannot reuse the submission
+    endTouchReport(sleep);
+    slots = prepared;
+    endTouchDispatch(sleep);
+
+    assert(tryTouchDispatch(sleep, kTouchUnconditional) == TouchAdmission::Ready);
+    std::thread synthetic([&] {
+        assert(tryTouchDispatch(sleep, h.epoch) == TouchAdmission::Busy);
+    });
+    synthetic.join();
+    assert(encodeTouchCancelReport(slots, 2, report));
+    assert(!slots.active[0] && report[1] == 0);
+    assert(report[3] == 0x41 && report[4] == 1 && report[5] == 0x8e && report[6] == 2);
+    endTouchDispatch(sleep);
+
+    // An edge while waiting for the device gate invalidates even an admitted
+    // frame. An edge inside handleReport preserves the in-flight owner.
+    assert(tryTouchDispatch(sleep, h.epoch) == TouchAdmission::Ready);
+    assert(setTouchSleepTransition(sleep, true));
+    assert(setTouchSleepTransition(sleep, false));
+    assert(!beginTouchReport(sleep, h.epoch));
+    endTouchDispatch(sleep);
+    assert(tryTouchDispatch(sleep, 2u) == TouchAdmission::Ready);
+    assert(beginTouchReport(sleep, 2u));
+    assert(setTouchSleepTransition(sleep, true));
+    assert(tryTouchDispatch(sleep, kTouchUnconditional) == TouchAdmission::Busy);
+    endTouchReport(sleep);
+    assert(!beginTouchReport(sleep, 2u));
+    endTouchDispatch(sleep);
+    assert(loadTouchSleepTransition(sleep) == (kTouchSleepLevelBit | 3u));
+    assert(tryTouchDispatch(sleep, kTouchUnconditional) == TouchAdmission::Ready);
+    endTouchDispatch(sleep);
+}
+
+void testSleepTransitionState() {
+    TouchSleepTransition t = {};
+    assert(loadTouchSleepTransition(t) == 0u);
+    assert(!setTouchSleepTransition(t, false));       // repeated awake is a no-op
+    assert(loadTouchSleepTransition(t) == 0u);
+
+    assert(setTouchSleepTransition(t, true));         // awake -> asleep advances the generation
+    uint32_t word = loadTouchSleepTransition(t);
+    assert(touchSleeping(word) && touchSleepEpoch(word) == 1u);
+    assert(!setTouchSleepTransition(t, true));        // repeated sleep is a no-op
+    assert(loadTouchSleepTransition(t) == word);
+
+    assert(setTouchSleepTransition(t, false));        // wake keeps the generation for the touch thread
+    word = loadTouchSleepTransition(t);
+    assert(!touchSleeping(word) && touchSleepEpoch(word) == 1u);
+    assert(!setTouchSleepTransition(t, false));
+    assert(loadTouchSleepTransition(t) == word);
+
+    // A sleep/wake pulse between polls leaves the level awake but retains a new generation.
+    TouchHidHandoff handoff = {};
+    handoff.sleep = &t;
+    handoff.epoch = touchSleepEpoch(word);
+    assert(touchHandoffCurrent(handoff));
+    assert(setTouchSleepTransition(t, true));
+    assert(!touchHandoffCurrent(handoff));             // sleeping generation is stale
+    assert(setTouchSleepTransition(t, false));
+    word = loadTouchSleepTransition(t);
+    assert(!touchSleeping(word) && touchSleepEpoch(word) == 2u);
+    assert(!touchHandoffCurrent(handoff));             // quick sleep/wake pulse is still stale
+    handoff.epoch = touchSleepEpoch(word);
+    assert(touchHandoffCurrent(handoff));
+
+    // A sleep edge remains observable even after the level returns awake (sleep/wake pulse).
+    uint32_t seenEpoch = touchSleepEpoch(loadTouchSleepTransition(t));
+    assert(!touchSleepTransitionPending(t, seenEpoch));
+    assert(setTouchSleepTransition(t, true));
+    assert(touchSleepTransitionPending(t, seenEpoch));
+    assert(setTouchSleepTransition(t, false));
+    assert(touchSleepTransitionPending(t, seenEpoch));
+    seenEpoch = touchSleepEpoch(loadTouchSleepTransition(t));
+    assert(!touchSleepTransitionPending(t, seenEpoch));
+    word = loadTouchSleepTransition(t);
+
+    // Full lifecycle cancellation remains pending until delivery and queues at most one
+    // stylus release, even if another cancellation arrives before HID is ready.
+    TouchLifecycleCancel cancel = {};
+    requestTouchLifecycleCancel(cancel, 100u, true, 700u, 1100u);
+    assert(cancel.pending && cancel.stylusRelease && cancel.captureAbs == 100u);
+    assert(cancel.pendingDevices == 0u);   // HID discovers actual held devices
+    assert(cancel.stylusX == 700u && cancel.stylusY == 1100u);
+    requestTouchLifecycleCancel(cancel, 200u, true, 800u, 1200u);
+    assert(cancel.pending && cancel.stylusRelease && cancel.captureAbs == 200u);
+    assert(cancel.stylusX == 700u && cancel.stylusY == 1100u);   // first release is not duplicated/overwritten
+    TouchHidHandoff cancelHandoff = {};
+    bindTouchLifecycleCancel(cancelHandoff, cancel, t);
+    assert(cancelHandoff.sleep == &t && cancelHandoff.fullCancel == 1u);
+    assert(cancelHandoff.epoch == touchSleepEpoch(word) && cancelHandoff.delivered == 0u);
+    assert(cancelHandoff.stylusRelease == 1u && cancelHandoff.stylusX == 700u);
+    assert(cancelHandoff.stylusY == 1100u && cancelHandoff.captureAbs == 200u);
+    assert(!ackTouchLifecycleCancel(cancel, cancelHandoff));      // failed delivery keeps it pending
+    assert(cancel.pending && cancel.stylusRelease);
+
+    // Fail once: the rejected touch release is retained, then accepted on retry.
+    cancelHandoff.remaining = kTouchCancelTouch;
+    cancelHandoff.deliveredDevices = 0u;
+    assert(!ackTouchLifecycleCancel(cancel, cancelHandoff));
+    assert(cancel.pending && cancel.pendingDevices == kTouchCancelTouch);
+    assert(touchLifecycleBlocks(cancel, kTouchCancelTouch));
+    assert(!touchLifecycleBlocks(cancel, kTouchCancelStylus));
+    bindTouchLifecycleCancel(cancelHandoff, cancel, t);
+    assert(cancelHandoff.pendingDevices == kTouchCancelTouch);
+    assert(!touchLifecycleFullDiscovery(cancelHandoff));   // targeted retry keeps unrelated gestures intact
+    cancelHandoff.deliveredDevices = kTouchCancelTouch;
+    cancelHandoff.remaining = 0u;
+    cancelHandoff.delivered = 1u;
+    assert(ackTouchLifecycleCancel(cancel, cancelHandoff));
+    assert(!cancel.pending && !cancel.stylusRelease && cancel.captureAbs == 0u);
+
+    // Partial success clears only the devices actually released.  A retry must
+    // target the remaining mouse bit without replaying touch/stylus/trackpad.
+    TouchLifecycleCancel partial = {};
+    requestTouchLifecycleCancel(partial, 300u, false, 0u, 0u);
+    partial.pendingDevices = kTouchCancelAll;
+    TouchHidHandoff partialHandoff = {};
+    bindTouchLifecycleCancel(partialHandoff, partial, t);
+    assert(partialHandoff.pendingDevices == kTouchCancelAll);
+    partialHandoff.deliveredDevices = kTouchCancelTouch | kTouchCancelStylus | kTouchCancelTrackpad;
+    partialHandoff.remaining = kTouchCancelMouse;
+    assert(!ackTouchLifecycleCancel(partial, partialHandoff));
+    assert(partial.pending && partial.pendingDevices == kTouchCancelMouse);
+    assert(touchLifecycleBlocks(partial, kTouchCancelMouse));
+    assert(!touchLifecycleBlocks(partial, kTouchCancelTouch));
+    assert(!touchLifecycleBlocks(partial, kTouchCancelStylus));
+    bindTouchLifecycleCancel(partialHandoff, partial, t);
+    assert(partialHandoff.pendingDevices == kTouchCancelMouse);
+    assert(!touchLifecycleFullDiscovery(partialHandoff));   // mouse retry does not recap all devices
+    partialHandoff.deliveredDevices = kTouchCancelMouse;
+    partialHandoff.remaining = 0u;
+    partialHandoff.delivered = 1u;
+    assert(ackTouchLifecycleCancel(partial, partialHandoff));
+
+    // A stylus-only release does not wait for the touch service, and an absent
+    // unrelated mouse service defers only mouse input.
+    TouchLifecycleCancel stylusOnly = {};
+    requestTouchLifecycleCancel(stylusOnly, 400u, true, 900u, 1300u);
+    stylusOnly.pendingDevices = kTouchCancelStylus;
+    TouchHidHandoff stylusHandoff = {};
+    bindTouchLifecycleCancel(stylusHandoff, stylusOnly, t);
+    assert(!touchLifecycleBlocks(stylusOnly, kTouchCancelTouch));
+    stylusHandoff.deliveredDevices = kTouchCancelStylus;
+    stylusHandoff.remaining = 0u;
+    stylusHandoff.delivered = 1u;
+    assert(ackTouchLifecycleCancel(stylusOnly, stylusHandoff));
+
+    TouchLifecycleCancel mouseOnly = {};
+    requestTouchLifecycleCancel(mouseOnly, 500u, false, 0u, 0u);
+    mouseOnly.pendingDevices = kTouchCancelMouse;
+    TouchHidHandoff mouseHandoff = {};
+    bindTouchLifecycleCancel(mouseHandoff, mouseOnly, t);
+    mouseHandoff.remaining = kTouchCancelMouse;
+    assert(!ackTouchLifecycleCancel(mouseOnly, mouseHandoff));
+    assert(touchLifecycleBlocks(mouseOnly, kTouchCancelMouse));
+    assert(!touchLifecycleBlocks(mouseOnly, kTouchCancelTouch));
+    assert(!touchLifecycleBlocks(mouseOnly, kTouchCancelStylus));
+    assert(touchLifecycleDeferredMask(mouseOnly) == kTouchCancelMouse);
+    mouseHandoff.remaining = 0u;
+    mouseHandoff.delivered = 1u;
+    assert(ackTouchLifecycleCancel(mouseOnly, mouseHandoff));
+
+    // A stale 40 ms pen timeout must consume the real touch+stylus cancellation:
+    // the stylus release may complete while the mirrored touch cancel retries.
+    TouchLifecycleCancel timeout = {};
+    requestTouchLifecycleCancel(timeout, 600u, true, 1000u, 1400u);
+    timeout.pendingDevices = kTouchCancelTouch | kTouchCancelStylus;
+    TouchHidHandoff timeoutHandoff = {};
+    bindTouchLifecycleCancel(timeoutHandoff, timeout, t);
+    assert(timeoutHandoff.pendingDevices == (kTouchCancelTouch | kTouchCancelStylus));
+    timeoutHandoff.deliveredDevices = kTouchCancelStylus;
+    timeoutHandoff.remaining = kTouchCancelTouch;
+    assert(!ackTouchLifecycleCancel(timeout, timeoutHandoff));
+    assert(timeout.pendingDevices == kTouchCancelTouch);
+    assert(!timeout.stylusRelease && timeout.stylusX == 0u && timeout.stylusY == 0u);
+    assert(touchLifecycleBlocks(timeout, kTouchCancelTouch));
+    assert(!touchLifecycleBlocks(timeout, kTouchCancelStylus));
+    bindTouchLifecycleCancel(timeoutHandoff, timeout, t);
+    assert(timeoutHandoff.pendingDevices == kTouchCancelTouch);
+    assert(!touchLifecycleFullDiscovery(timeoutHandoff));
+    timeoutHandoff.deliveredDevices = kTouchCancelTouch;
+    timeoutHandoff.remaining = 0u;
+    timeoutHandoff.delivered = 1u;
+    assert(ackTouchLifecycleCancel(timeout, timeoutHandoff));
+}
+
+void testLifecycleCancelAcrossSleepEdges() {
+    TouchSleepTransition sleep = {};
+    assert(setTouchSleepTransition(sleep, true));
+    const uint32_t firstEpoch = touchSleepEpoch(loadTouchSleepTransition(sleep));
+
+    // Sleep with touch plus a pen whose service is absent: touch releases, pen stays pending.
+    TouchLifecycleCancel cancel = {};
+    requestTouchLifecycleCancel(cancel, 100u, true, 700u, 1100u);
+    TouchHidHandoff handoff = {};
+    bindTouchLifecycleCancel(handoff, cancel, sleep);
+    assert(handoff.epoch == firstEpoch && touchLifecycleFullDiscovery(handoff));
+    handoff.deliveredDevices = kTouchCancelTouch;
+    handoff.remaining = kTouchCancelStylus;
+    assert(!ackTouchLifecycleCancel(cancel, handoff));
+    assert(cancel.pending && cancel.pendingDevices == kTouchCancelStylus);
+    assert(cancel.stylusRelease && cancel.stylusX == 700u && cancel.stylusY == 1100u);
+
+    // After wake, a targeted pen retry is not a full lifecycle edge: HID must not
+    // reset a new touch gesture or pointer-first latch.
+    assert(setTouchSleepTransition(sleep, false));
+    bindTouchLifecycleCancel(handoff, cancel, sleep);
+    assert(handoff.pendingDevices == kTouchCancelStylus);
+    assert(!touchLifecycleFullDiscovery(handoff));
+
+    // Start another touch, then sleep again.  The new edge rediscovers the newly
+    // held touch while retaining the older pen release and its coordinates.
+    assert(setTouchSleepTransition(sleep, true));
+    const uint32_t secondEpoch = touchSleepEpoch(loadTouchSleepTransition(sleep));
+    assert(secondEpoch != firstEpoch);
+    requestTouchLifecycleCancel(cancel, 300u, false, 0u, 0u);
+    assert(cancel.pending && cancel.pendingDevices == 0u && cancel.captureAbs == 300u);
+    assert(cancel.stylusRelease && cancel.stylusX == 700u && cancel.stylusY == 1100u);
+    assert(touchLifecycleBlocks(cancel, kTouchCancelTouch));
+    assert(touchLifecycleBlocks(cancel, kTouchCancelStylus));
+    bindTouchLifecycleCancel(handoff, cancel, sleep);
+    assert(handoff.epoch == secondEpoch && touchLifecycleFullDiscovery(handoff));
+
+    // A delivered pen is no longer an outstanding obligation: its stale coordinates
+    // must not leak into the next pen, even while another device still needs retry.
+    TouchLifecycleCancel partial = {};
+    requestTouchLifecycleCancel(partial, 400u, true, 800u, 1200u);
+    bindTouchLifecycleCancel(handoff, partial, sleep);
+    handoff.deliveredDevices = kTouchCancelStylus;
+    handoff.remaining = kTouchCancelTouch;
+    assert(!ackTouchLifecycleCancel(partial, handoff));
+    assert(partial.pending && partial.pendingDevices == kTouchCancelTouch);
+    assert(!partial.stylusRelease && partial.stylusX == 0u && partial.stylusY == 0u);
+    bindTouchLifecycleCancel(handoff, partial, sleep);
+    assert(!touchLifecycleFullDiscovery(handoff));
+    requestTouchLifecycleCancel(partial, 500u, true, 900u, 1300u);
+    assert(partial.pending && partial.pendingDevices == 0u);
+    assert(partial.stylusRelease && partial.stylusX == 900u && partial.stylusY == 1300u);
+}
+
 } // namespace
 
 int main() {
@@ -1339,6 +1699,12 @@ int main() {
     testFailures();
     testSingleTapAndHallCoverGuard();
     testSingleTapDrain();
-    printf("touch_tap_host_test: ALL PASSED (GEST release, HBP races, deadlines, pre-reset, single/double tap, Hall guard, dark sleep, pen, reset recovery)\n");
+    testQueuedGestureEpoch();
+    testStylusTimeoutRelease();
+    testPartialFingerCancellation();
+    testHidDispatchBarrier();
+    testSleepTransitionState();
+    testLifecycleCancelAcrossSleepEdges();
+    printf("touch_tap_host_test: ALL PASSED (GEST release, HBP races, deadlines, pre-reset, single/double tap, Hall guard, dark sleep, pen, reset recovery, sleep transitions, lifecycle cancellation)\n");
     return 0;
 }

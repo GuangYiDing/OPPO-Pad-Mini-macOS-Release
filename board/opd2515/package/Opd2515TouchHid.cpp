@@ -39,6 +39,7 @@
 
 #include "Opd2515TouchProto.h"
 #include "Opd2515TouchGesture.h"
+#include "Opd2515TouchTap.h"
 #include "Opd2515KbdProto.h"
 #include "Opd2515Rproc.h"
 #include "Opd2515Sensors.h"
@@ -57,6 +58,7 @@ volatile uint64_t opd2515_last_hid_inject_us = 0;
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 extern void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
+extern __attribute__((visibility("hidden"))) opd2515_touch::TouchSleepTransition gTouchSleepTransition;
 extern volatile uint32_t opd2515_touch_seq;
 extern volatile uint32_t opd2515_touch_count;
 extern volatile int32_t  opd2515_touch_x[10];
@@ -72,6 +74,9 @@ extern volatile uint64_t opd2515_touch_capture_abs;
 extern void opd2515_touch_set_sink(void (*sink)(void *), void *ctx);
 extern void opd2515_boot_guard_save_rotation(uint32_t rot);
 void opd2515_touch_hid_tick(void);
+uint32_t opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
+                              uint16_t pressure, int8_t tiltX, int8_t tiltY,
+                              uint64_t captureAbs);
 void opd2515_touch_hid_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515TouchHid.cpp");
 }
 
@@ -304,7 +309,6 @@ static char gMatchedDriverName[64] = "(none)";
 static volatile uint32_t gActiveMode = 2; // default 2=mouse (overridden by boot-arg touchmode=1); 1=touch, 3=both, 4=trackpad
 static volatile uint32_t gModeSeq = 1;    // increments on every mode change (4f toggle, serial, HID setReport)
 static volatile uint32_t gActionSeq = 0;  // increments on system gesture actions forwarded to userland (ShowDesktop/Launchpad)
-static volatile uint32_t gSmartZoomed = 0;
 static volatile uint32_t gMetaReady = 0;
 static volatile uint32_t gMouseSpawning = 0;
 static volatile uint32_t gDriverMatched = 0;
@@ -329,6 +333,8 @@ static uint32_t          gAppliedCurtainSuppress = 0;
 static bool kbdEnqueue(uint8_t type, uint8_t mods, uint16_t usage);
 static bool kbdEnqueue6(uint8_t mods, const uint8_t keys[opd2515_kbd::kKbdMaxKeys]);
 static void applyModeChangeInternal(uint32_t mode, const char *source);
+static void applyPendingModeReset();
+static uint32_t gModeResetPending = 0;
 static IOReturn handleKbdInjectSetReport(IOMemoryDescriptor *report);
 
 bool hasExpectedDisplayProps(IORegistryEntry *driver, uint32_t expectedUsage = 0x04u) {
@@ -439,6 +445,57 @@ void dumpEntryTree(IORegistryEntry *entry, unsigned depth) {
     }
 }
 
+static bool touchHidDeferred(uint32_t devices);
+
+// Only independent worker threads wait for a turn. Neither setReport nor the
+// sleep setter waits, and submitAction never enters another gate. No IOLock
+// or ring lock spans runAction, handleReport, PM callbacks or synthetic delays.
+static uint32_t gInputEpoch = 0;    // advanced by full cancellation, not by wake
+static uint32_t gReportEpoch = 0;   // single writer, read synchronously by submitAction
+
+class HidInputTurn {
+    const uint32_t epoch;
+    bool active = false;
+
+    bool enter() {
+        using namespace opd2515_touch;
+        auto result = tryTouchDispatch(gTouchSleepTransition, epoch);
+        while (result == TouchAdmission::Busy) {
+            assert_wait(&gReportEpoch, THREAD_UNINT);
+            result = tryTouchDispatch(gTouchSleepTransition, epoch);
+            if (result != TouchAdmission::Busy) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+                break;
+            }
+            thread_block(THREAD_CONTINUE_NULL);
+            result = tryTouchDispatch(gTouchSleepTransition, epoch);
+        }
+        active = result == TouchAdmission::Ready;
+        if (active) {
+            gReportEpoch = epoch;
+            if (epoch != kTouchUnconditional && __atomic_load_n(&gModeResetPending, __ATOMIC_ACQUIRE))
+                applyPendingModeReset();
+        }
+        return active;
+    }
+
+public:
+    explicit HidInputTurn(uint32_t expected = opd2515_touch::kTouchUnconditional) : epoch(expected) { enter(); }
+    HidInputTurn(const HidInputTurn &) = delete;
+    ~HidInputTurn() { leave(); }
+    explicit operator bool() const { return active; }
+    void leave() {
+        if (!active) return;
+        active = false;
+        opd2515_touch::endTouchDispatch(gTouchSleepTransition);
+        thread_wakeup(&gReportEpoch);
+    }
+    bool pause(uint32_t ms) {
+        leave();
+        IOSleep(ms);
+        return enter();  // never resume an old drag/tap after a sleep/wake pulse
+    }
+};
 } // namespace
 
 class Opd2515TouchHid : public IOHIDDevice {
@@ -456,6 +513,7 @@ class Opd2515TouchHid : public IOHIDDevice {
     IOReturn lastRc = kIOReturnSuccess;
     int32_t lastMouseX = 840;
     int32_t lastMouseY = 1260;
+    uint8_t lastMouseButtons = 0;
     uint8_t lastTpButtons = 0;
     uint8_t lastStylusFlags = 0;
     opd2515_touch::TouchSlotState slotState = {};
@@ -471,7 +529,7 @@ class Opd2515TouchHid : public IOHIDDevice {
         }
     }
 
-    static IOReturn submitAction(OSObject *owner, void *bytes, void *length, void *, void *) {
+    static IOReturn submitAction(OSObject *owner, void *bytes, void *length, void *keyEpoch, void *) {
         Opd2515TouchHid *self = OSDynamicCast(Opd2515TouchHid, owner);
         if (!self) return kIOReturnBadArgument;
         uintptr_t len = reinterpret_cast<uintptr_t>(length);
@@ -485,9 +543,19 @@ class Opd2515TouchHid : public IOHIDDevice {
         if (!self->inputReport || !lenOk) return kIOReturnBadArgument;
         self->reporting = true;
         self->inputReport->setLength(len);
-        IOReturn rc = (self->inputReport->writeBytes(0, bytes, len) == len)
-            ? self->handleReport(self->inputReport, kIOHIDReportTypeInput, 0)
-            : kIOReturnNoSpace;
+        IOReturn rc = kIOReturnNoSpace;
+        if (self->inputReport->writeBytes(0, bytes, len) == len) {
+            const uint32_t epoch = self->kind == kDevKeyboard
+                ? (keyEpoch ? *static_cast<const uint32_t *>(keyEpoch) : opd2515_touch::kTouchUnconditional)
+                : gReportEpoch;
+            const bool check = epoch != opd2515_touch::kTouchUnconditional;
+            if (check && !opd2515_touch::beginTouchReport(gTouchSleepTransition, epoch)) {
+                self->reporting = false;
+                return kIOReturnAborted;
+            }
+            rc = self->handleReport(self->inputReport, kIOHIDReportTypeInput, 0);
+            if (check) opd2515_touch::endTouchReport(gTouchSleepTransition);
+        }
         self->reporting = false;
         self->lastRc = rc;
         if (rc == kIOReturnSuccess) {
@@ -512,9 +580,17 @@ public:
 
     void setDeviceKind(DeviceKind k) { kind = k; }
     DeviceKind getDeviceKind() const { return kind; }
+    bool canSubmit() const { return gate && !stopping; }
+    bool hasActiveTouch() const {
+        for (uint32_t s = 0; s < kMaxContacts; ++s) {
+            if (slotState.active[s]) return true;
+        }
+        return false;
+    }
     uint32_t getSent() const { return reportsSent; }
     uint32_t getErrors() const { return reportErrors; }
     IOReturn getLastRc() const { return lastRc; }
+    uint8_t getLastMouseButtons() const { return __atomic_load_n(&lastMouseButtons, __ATOMIC_ACQUIRE); }
     uint8_t getLastTpButtons() const { return __atomic_load_n(&lastTpButtons, __ATOMIC_ACQUIRE); }
     uint8_t getLastStylusFlags() const { return __atomic_load_n(&lastStylusFlags, __ATOMIC_ACQUIRE); }
 
@@ -522,13 +598,15 @@ public:
                         const int32_t *ws = nullptr, uint64_t captureAbs = 0ULL,
                         const uint8_t *ew = nullptr, const uint8_t *eh = nullptr,
                         uint32_t cancelMask = 0u) {
+        if (touchHidDeferred(opd2515_touch::kTouchCancelTouch)) return;
         if (!gate || stopping || kind != kDevTouch) return;
         const uint64_t stampAbs = (captureAbs != 0ULL) ? captureAbs : mach_absolute_time();
         uint64_t ns = 0ULL;
         absolutetime_to_nanoseconds(stampAbs, &ns);
         uint16_t scanTime100us = static_cast<uint16_t>((ns / 100000ULL) & 0xffffu);
         uint8_t report[kTouchReportLen] = {};
-        if (!opd2515_touch::encodeTouchReportEx(slotState, count, xs, ys, ids, ws,
+        auto prepared = slotState;  // a rejected lift must remain discoverable by cancellation
+        if (!opd2515_touch::encodeTouchReportEx(prepared, count, xs, ys, ids, ws,
                                                 ew, eh, cancelMask, scanTime100us, report)) {
             return;
         }
@@ -536,31 +614,39 @@ public:
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
         opd2515_gov_wake_on_input(now);
-        gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kTouchReportLen)));
+        if (gate->runAction(&Opd2515TouchHid::submitAction, report,
+                            reinterpret_cast<void *>(uintptr_t(kTouchReportLen))) != kIOReturnSuccess) return;
+        slotState = prepared;
     }
 
-    void sendTouchCancelFrame(uint64_t captureAbs = 0ULL) {
-        if (!gate || stopping || kind != kDevTouch) return;
+    bool sendTouchCancelFrame(uint64_t captureAbs = 0ULL) {
+        if (kind != kDevTouch) return false;
         const uint64_t stampAbs = (captureAbs != 0ULL) ? captureAbs : mach_absolute_time();
         uint64_t ns = 0ULL;
         absolutetime_to_nanoseconds(stampAbs, &ns);
         uint16_t scanTime100us = static_cast<uint16_t>((ns / 100000ULL) & 0xffffu);
+        opd2515_touch::TouchSlotState prepared;
         uint8_t report[kTouchReportLen] = {};
-        if (!opd2515_touch::encodeTouchCancelReport(slotState, scanTime100us, report)) {
-            return;
+        if (!opd2515_touch::encodeTouchCancelReportCopy(slotState, scanTime100us, report, prepared)) {
+            return true;   // nothing active to cancel
         }
-        gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kTouchReportLen)));
+        if (!gate || stopping) return false;
+        const IOReturn rc = gate->runAction(&Opd2515TouchHid::submitAction, report,
+                                            reinterpret_cast<void *>(uintptr_t(kTouchReportLen)));
+        if (rc != kIOReturnSuccess) return false;
+        slotState = prepared;
+        return true;
     }
 
     void sendMouseReport(uint8_t buttons, int32_t x, int32_t y, int8_t wheel = 0) {
+        if (touchHidDeferred(opd2515_touch::kTouchCancelMouse)) return;
         if (!gate || stopping || kind != kDevMouse) return;
         if (x < 0) x = 0; else if (x > 1679) x = 1679;
         if (y < 0) y = 0; else if (y > 2519) y = 2519;
-        lastMouseX = x;
-        lastMouseY = y;
+        const uint8_t masked = static_cast<uint8_t>(buttons & 0x07u);
         uint8_t report[kMouseReportLen] = {
             kMouseReportId,
-            static_cast<uint8_t>(buttons & 0x07u),
+            masked,
             static_cast<uint8_t>(x & 0xff),
             static_cast<uint8_t>((x >> 8) & 0xff),
             static_cast<uint8_t>(y & 0xff),
@@ -571,20 +657,65 @@ public:
         absolutetime_to_nanoseconds(now, &ns);
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
-        gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kMouseReportLen)));
+        if (gate->runAction(&Opd2515TouchHid::submitAction, report,
+                            reinterpret_cast<void *>(uintptr_t(kMouseReportLen))) != kIOReturnSuccess) return;
+        lastMouseX = x;
+        lastMouseY = y;
+        __atomic_store_n(&lastMouseButtons, masked, __ATOMIC_RELEASE);
+    }
+
+    bool sendMouseReleaseChecked() {
+        if (!gate || stopping || kind != kDevMouse) return false;
+        uint8_t report[kMouseReportLen] = {
+            kMouseReportId,
+            0u,
+            static_cast<uint8_t>(lastMouseX & 0xff),
+            static_cast<uint8_t>((lastMouseX >> 8) & 0xff),
+            static_cast<uint8_t>(lastMouseY & 0xff),
+            static_cast<uint8_t>((lastMouseY >> 8) & 0xff),
+            0u,
+        };
+        const uint64_t now = mach_absolute_time();
+        uint64_t ns = 0ULL;
+        absolutetime_to_nanoseconds(now, &ns);
+        __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+        __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
+        const IOReturn rc = gate->runAction(&Opd2515TouchHid::submitAction, report,
+                                            reinterpret_cast<void *>(uintptr_t(kMouseReportLen)));
+        if (rc != kIOReturnSuccess) return false;
+        __atomic_store_n(&lastMouseButtons, 0u, __ATOMIC_RELEASE);
+        return true;
     }
 
     void sendTrackpadReport(uint8_t buttons, int16_t dx, int16_t dy, int8_t scrollV, int8_t scrollH) {
+        if (touchHidDeferred(opd2515_touch::kTouchCancelTrackpad)) return;
         if (!gate || stopping || kind != kDevTrackpad) return;
         const uint8_t masked = static_cast<uint8_t>(buttons & 0x07u);
         uint8_t report[kTrackpadReportLen] = {};
         opd2515_touch::encodeTrackpadReport(masked, dx, dy, scrollV, scrollH, report);
-        __atomic_store_n(&lastTpButtons, masked, __ATOMIC_RELEASE);
         uint64_t now = mach_absolute_time(), ns = 0ULL;
         absolutetime_to_nanoseconds(now, &ns);
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
-        gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kTrackpadReportLen)));
+        if (gate->runAction(&Opd2515TouchHid::submitAction, report,
+                            reinterpret_cast<void *>(uintptr_t(kTrackpadReportLen))) != kIOReturnSuccess) return;
+        __atomic_store_n(&lastTpButtons, masked, __ATOMIC_RELEASE);
+    }
+
+    bool sendTrackpadReleaseChecked() {
+        if (!gate || stopping || kind != kDevTrackpad) return false;
+        uint8_t report[kTrackpadReportLen] = {};
+        opd2515_touch::encodeTrackpadReport(0u, 0, 0, 0, 0, report);
+        const uint64_t now = mach_absolute_time();
+        uint64_t ns = 0ULL;
+        absolutetime_to_nanoseconds(now, &ns);
+        __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+        __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
+        const IOReturn rc = gate->runAction(&Opd2515TouchHid::submitAction, report,
+                                            reinterpret_cast<void *>(uintptr_t(kTrackpadReportLen)));
+        if (rc != kIOReturnSuccess) return false;
+        __atomic_store_n(&lastTpButtons, 0u, __ATOMIC_RELEASE);
+        return true;
     }
 
     void sendMouseFrame(bool pressed, int32_t x, int32_t y) {
@@ -595,13 +726,23 @@ public:
         }
     }
 
-    void sendKeyReport(uint8_t mods, uint8_t usage) {
-        if (!gate || stopping || kind != kDevKeyboard) return;
+    bool sendKeyReport(uint8_t mods, uint8_t usage, uint32_t gestureEpoch = opd2515_touch::kTouchUnconditional) {
+        if (!gate || stopping || kind != kDevKeyboard) return false;
         uint8_t report[kKbdReportLen] = {
             kKbdReportId, mods, 0, usage, 0, 0, 0, 0, 0
         };
-        gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kKbdReportLen)));
+        void *len = reinterpret_cast<void *>(uintptr_t(kKbdReportLen));
+        if (gestureEpoch != opd2515_touch::kTouchUnconditional) {
+            // Recheck inside the gate after any wait. Key-up remains unconditional.
+            HidInputTurn turn(gestureEpoch);
+            if (!turn) return false;
+            if (gate->runAction(&Opd2515TouchHid::submitAction, report, len, &gestureEpoch) != kIOReturnSuccess)
+                return false;
+        } else {
+            gate->runAction(&Opd2515TouchHid::submitAction, report, len);
+        }
         __atomic_store_n(&opd2515_ui_hid_abs, mach_absolute_time(), __ATOMIC_RELEASE);
+        return true;
     }
 
     void sendKeyReport6(uint8_t mods, const uint8_t keys[opd2515_kbd::kKbdMaxKeys]) {
@@ -628,8 +769,9 @@ public:
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kConsumerReportLen)));
     }
 
-    void sendStylusReport(const uint8_t report[kStylusReportLen], uint64_t captureAbs = 0ULL) {
-        if (!gate || stopping || kind != kDevStylus || !report) return;
+    bool sendStylusReportChecked(const uint8_t report[kStylusReportLen], uint8_t committedFlags,
+                                 uint64_t captureAbs = 0ULL) {
+        if (!gate || stopping || kind != kDevStylus || !report) return false;
         const uint64_t now = mach_absolute_time();
         uint64_t ns = 0ULL;
         absolutetime_to_nanoseconds(captureAbs ? captureAbs : now, &ns);
@@ -637,8 +779,11 @@ public:
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
         uint8_t buf[kStylusReportLen];
         memcpy(buf, report, kStylusReportLen);
-        __atomic_store_n(&lastStylusFlags, buf[1], __ATOMIC_RELEASE);
-        gate->runAction(&Opd2515TouchHid::submitAction, buf, reinterpret_cast<void *>(uintptr_t(kStylusReportLen)));
+        const IOReturn rc = gate->runAction(&Opd2515TouchHid::submitAction, buf,
+                                            reinterpret_cast<void *>(uintptr_t(kStylusReportLen)));
+        if (rc != kIOReturnSuccess) return false;
+        __atomic_store_n(&lastStylusFlags, committedFlags, __ATOMIC_RELEASE);
+        return true;
     }
 
     IOWorkLoop *getWorkLoop() const override { return inputLoop; }
@@ -787,10 +932,16 @@ public:
         messageClients(kIOMessageServicePropertyChange);
     }
 
-    void publishGestureActionProp(uint32_t action, uint32_t seq) {
+    void publishGestureActionProp(uint32_t action, uint32_t epoch) {
+        HidInputTurn turn(epoch);
         if (kind != kDevControl || stopping) return;
+        const bool check = epoch != opd2515_touch::kTouchUnconditional; // physical lock always passes
+        if (check && (!turn || !opd2515_touch::beginTouchReport(gTouchSleepTransition, epoch))) return;
+        const uint32_t seq = __atomic_add_fetch(&gActionSeq, 1u, __ATOMIC_ACQ_REL);
         setProperty("Opd2515GestureAction", static_cast<unsigned long long>(action), 32);
         setProperty("Opd2515GestureActionSeq", static_cast<unsigned long long>(seq), 32);
+        if (check) opd2515_touch::endTouchReport(gTouchSleepTransition);
+        turn.leave(); // clients may re-enter
         messageClients(kIOMessageServicePropertyChange);
     }
 
@@ -905,12 +1056,18 @@ static volatile uint32_t gStylusPalmDrops      = 0u;
 static volatile uint32_t gTpOrphanReleases     = 0u;
 static volatile uint32_t gStylusTipDownCnt     = 0u;
 static volatile uint32_t gStylusTipUpCnt       = 0u;
-static volatile uint32_t gStylusPrevFlags      = 0u;
+static opd2515_stylus::StylusHidState gStylusHid = {};
 static volatile uint32_t gStylusMirrorActive   = 0u;
 static volatile uint32_t gStylusPenClickMode   = 1u; // 0=native stylus only, 1=mirror tip to touch (default: matches Apple Pencil tap-to-click), 2=mirror tip to touch in trackpad mode
 static volatile uint32_t gStylusPenPalmMode    = 2u; // 0=off, 1=tipDown only (+150ms tail), 2=inRange (+150ms tail)
 static constexpr uint64_t kStylusPalmRejectNs  = 150000000ULL; // 150 ms tail rejection
 static opd2515_touch::TouchGestureEngine gGesture = {};
+static opd2515_touch::TouchHidHandoff gTouchHidHandoff = {};
+
+static bool touchHidDeferred(uint32_t devices) {
+    return (__atomic_load_n(&gTouchHidHandoff.deferred, __ATOMIC_ACQUIRE) & devices) != 0u;
+}
+
 static opd2515_kbd::KbdTouchSplitState gKbdTouchSplit = {};
 static uint32_t gAppliedCfgSeq = 0;
 static volatile uint32_t gGestureNeedsTick = 0;
@@ -922,6 +1079,8 @@ struct KbdEvent {
     uint8_t  mods;
     uint16_t usage;
     uint8_t  keys[opd2515_kbd::kKbdMaxKeys];
+    bool     gesture;
+    uint32_t epoch;
     uint64_t enqueueAbs;
 };
 constexpr uint32_t kKbdRingMask = 255u; // 256 slots
@@ -959,6 +1118,7 @@ void reportPmUserActivity(const char *reason = "Opd2515UserActivity") {
 static bool kbdEnqueueEvent(const KbdEvent &evIn) {
     KbdEvent ev = evIn;
     ev.enqueueAbs = mach_absolute_time();
+    if (!ev.gesture) ev.epoch = __atomic_load_n(&gInputEpoch, __ATOMIC_ACQUIRE);
     const bool fast = (ev.type == 6u || ev.type == 7u);
     if (gKbdRingLock) IOSimpleLockLock(gKbdRingLock);
     if (fast) {
@@ -1101,11 +1261,16 @@ static void checkKbdStuckKeyWatchdog(Opd2515TouchHid *k) {
 }
 
 void kbdWorkerThread(void *, wait_result_t) {
+    bool smartZoomed = false;
     uint64_t lastKeepaliveAbs = mach_absolute_time();
     uint64_t lastKbdPmMs = 0;
     opd2515_kbd::initKbdWatchdog(gKbdWdog);
     opd2515_touch::initTouchPerfRing(gKbdWakePerf);
     for (;;) {
+        // Drain even if the mode notification could not fit in the ring.
+        if (__atomic_load_n(&gModeResetPending, __ATOMIC_ACQUIRE)) {
+            HidInputTurn turn(__atomic_load_n(&gInputEpoch, __ATOMIC_ACQUIRE));
+        }
         KbdEvent ev = {};
         bool haveEv = false;
         // Priority-drain lock-free real-time 6KRO fast ring FIRST (zero HoL blocking!)
@@ -1162,11 +1327,18 @@ void kbdWorkerThread(void *, wait_result_t) {
         Opd2515TouchHid *k = __atomic_load_n(&gKbdDev, __ATOMIC_ACQUIRE);
         if (!k) continue;
         checkKbdStuckKeyWatchdog(k);
-        if (ev.type == 0) {
-            k->sendKeyReport(ev.mods, static_cast<uint8_t>(ev.usage & 0xffu));
-            IOSleep(12);
-            k->sendKeyReport(0, 0);
-            IOSleep(10);
+        if (!opd2515_touch::queuedTouchEventCurrent(gTouchSleepTransition, ev.gesture, ev.epoch)) continue;
+        const uint32_t keyEpoch = ev.gesture ? ev.epoch : opd2515_touch::kTouchUnconditional;
+        if (ev.type == 0 || ev.type == 9) {
+            const bool zoom = ev.type == 9;
+            const uint8_t usage = zoom ? (smartZoomed ? 0x27u : 0x2eu) : static_cast<uint8_t>(ev.usage);
+            for (unsigned taps = zoom && !smartZoomed ? 2u : 1u; taps; --taps) {
+                if (!k->sendKeyReport(ev.mods, usage, keyEpoch)) break;
+                if (zoom) smartZoomed = usage == 0x2eu;
+                IOSleep(12);
+                k->sendKeyReport(0, 0);
+                IOSleep(10);
+            }
         } else if (ev.type == 1) {
             k->sendConsumerReport(ev.usage);
             IOSleep(18);
@@ -1182,9 +1354,11 @@ void kbdWorkerThread(void *, wait_result_t) {
             IOSleep(15);
             k->sendKeyReport(0, 0);
             if (Opd2515TouchHid *m = __atomic_load_n(&gMouseDev, __ATOMIC_ACQUIRE)) {
-                m->sendMouseFrame(false, 841, 1260);
-                IOSleep(12);
-                m->sendMouseFrame(false, 840, 1260);
+                HidInputTurn turn(ev.epoch);
+                if (turn) {
+                    m->sendMouseFrame(false, 841, 1260);
+                    if (turn.pause(12)) m->sendMouseFrame(false, 840, 1260);
+                }
             }
             lastKeepaliveAbs = mach_absolute_time();
             __atomic_fetch_add(&gWakeCount, 1u, __ATOMIC_RELAXED);
@@ -1200,9 +1374,8 @@ void kbdWorkerThread(void *, wait_result_t) {
         } else if (ev.type == 5) {
             // type == 5: forward system gesture action (Notification Center / Show Desktop / Launchpad)
             const uint32_t act = ev.mods;
-            const uint32_t aseq = __atomic_add_fetch(&gActionSeq, 1u, __ATOMIC_ACQ_REL);
             if (Opd2515TouchHid *ctrl = __atomic_load_n(&gCtrlDev, __ATOMIC_ACQUIRE)) {
-                ctrl->publishGestureActionProp(act, aseq);
+                ctrl->publishGestureActionProp(act, keyEpoch);
             }
             if (act == opd2515_touch::kGestKeyNotifCenter) {
                 // Direct-touch brief tap on logical top-right macOS menu bar clock (mapped to physical sensor px/py!)
@@ -1213,14 +1386,16 @@ void kbdWorkerThread(void *, wait_result_t) {
                     int32_t px = 1580, py = 34;
                     opd2515_touch::logicalToPhysPx(logMaxX - 99, 34, rot, px, py);
                     int32_t x[1] = { px }, y[1] = { py }, id[1] = { 0 };
-                    t->sendTouchFrame(1, x, y, id);
-                    IOSleep(32);
-                    t->sendTouchFrame(0, x, y, id);
+                    HidInputTurn turn(ev.epoch);
+                    if (turn) {
+                        t->sendTouchFrame(1, x, y, id);
+                        if (turn.pause(32)) t->sendTouchFrame(0, x, y, id);
+                    }
                 }
             } else if (act == opd2515_touch::kGestKeyShowDesktop &&
                        __atomic_load_n(&gCtrlSetCount, __ATOMIC_RELAXED) == 0u) {
                 // Fallback when OPDTouchControl userland daemon is not running: F11 Show Desktop
-                k->sendKeyReport(0, 0x44u);
+                if (!k->sendKeyReport(0, 0x44u, keyEpoch)) continue;
                 IOSleep(14);
                 k->sendKeyReport(0, 0);
             }
@@ -1418,6 +1593,10 @@ int opd2515KbdUsbconCmd(const char *line) {
         uint8_t ak[opd2515_kbd::kKbdMaxKeys] = {};
         opd2515_kbd::unpackKeys6(__atomic_load_n(&gKbdActiveKeysPacked, __ATOMIC_ACQUIRE), ak);
         opd2515_kbd::KbdDirectRect r = opd2515_kbd::unpackDirectRect(__atomic_load_n(&gKbdDirectRectPacked, __ATOMIC_ACQUIRE));
+        HidInputTurn turn;
+        const auto contacts = gKbdTouchSplit.directRoutedContacts;
+        const auto frames = gKbdTouchSplit.directRoutedFrames;
+        turn.leave();
         sm8845_usbcon_printf(
             "\r\n[kbd] inject: setCnt=%u dropCnt=%u errCnt=%u activeMods=0x%02x activeKeys=%02x,%02x,%02x,%02x,%02x,%02x wdogReleases=%u rect=[%u,%u,%u,%u] directHits=%u/%u curtainEdgeSup=%u\r\n",
             __atomic_load_n(&gKbdInjectSetCnt, __ATOMIC_RELAXED),
@@ -1427,7 +1606,7 @@ int opd2515KbdUsbconCmd(const char *line) {
             ak[0], ak[1], ak[2], ak[3], ak[4], ak[5],
             __atomic_load_n(&gKbdWdogReleases, __ATOMIC_RELAXED),
             r.x0, r.y0, r.x1, r.y1,
-            gKbdTouchSplit.directRoutedContacts, gKbdTouchSplit.directRoutedFrames,
+            contacts, frames,
             __atomic_load_n(&gCurtainEdgeSuppress, __ATOMIC_ACQUIRE));
         return 1;
     }
@@ -1531,16 +1710,31 @@ static uint32_t hidNowMs() {
 // Reset gesture state AND release any latched virtual-trackpad button.
 // macOS IOHIDPointerEventTranslator bitwise-ORs button masks across all pointer senders,
 // so wiping gGesture.heldButtons/pulseButton without sending buttons=0 leaves left-click stuck.
-static void resetGestureAndReleaseTrackpad() {
-    const bool hadBtn = (gGesture.heldButtons != 0u || gGesture.pulseButton != 0u);
+static void resetGestureState() {
     opd2515_touch::resetGestureSession(gGesture);
     opd2515_kbd::resetKbdTouchSplitContacts(gKbdTouchSplit);
     __atomic_store_n(&gGestureNeedsTick, 0u, __ATOMIC_RELEASE);
+}
+
+static void resetGestureAndReleaseTrackpad() {
+    const bool hadBtn = (gGesture.heldButtons != 0u || gGesture.pulseButton != 0u);
+    resetGestureState();
     if (Opd2515TouchHid *tp = __atomic_load_n(&gTrackpadDev, __ATOMIC_ACQUIRE)) {
-        if (hadBtn || tp->getLastTpButtons() != 0u) {
+        if (!touchHidDeferred(opd2515_touch::kTouchCancelTrackpad) &&
+            (hadBtn || tp->getLastTpButtons() != 0u)) {
             tp->sendTrackpadReport(0u, 0, 0, 0, 0);
             __atomic_fetch_add(&gTpOrphanReleases, 1u, __ATOMIC_RELAXED);
         }
+    }
+}
+
+// setReport can re-enter from handleReport under a device gate. Publish the mode
+// immediately, but leave HID releases to the next input or keyboard worker turn.
+static void applyPendingModeReset() {
+    if (!__atomic_exchange_n(&gModeResetPending, 0u, __ATOMIC_ACQ_REL)) return;
+    resetGestureAndReleaseTrackpad();
+    if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
+        t->sendTouchFrame(0, nullptr, nullptr, nullptr, nullptr);
     }
 }
 
@@ -1548,10 +1742,7 @@ static void applyModeChangeInternal(uint32_t mode, const char *source) {
     if (mode < 1u || mode > 4u) mode = 1u;
     const uint32_t prev = __atomic_exchange_n(&gActiveMode, mode, __ATOMIC_ACQ_REL);
     const uint32_t seq  = __atomic_add_fetch(&gModeSeq, 1u, __ATOMIC_ACQ_REL);
-    resetGestureAndReleaseTrackpad();
-    if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
-        t->sendTouchFrame(0, nullptr, nullptr, nullptr, nullptr);
-    }
+    __atomic_store_n(&gModeResetPending, 1u, __ATOMIC_RELEASE);
     kbdEnqueue(4, static_cast<uint8_t>(mode & 0xffu), 0);
     if (prev != mode) {
         const char *mname = (mode == opd2515_touch::kModeTrackpad) ? "trackpad"
@@ -1563,82 +1754,87 @@ static void applyModeChangeInternal(uint32_t mode, const char *source) {
 }
 
 static void applyGestureOutput(const opd2515_touch::GestureOutput &go) {
+    if (opd2515_touch::loadTouchSleepTransition(gTouchSleepTransition) != gReportEpoch) return;
     if (go.emitTrackpad) {
         if (Opd2515TouchHid *tp = __atomic_load_n(&gTrackpadDev, __ATOMIC_ACQUIRE)) {
             tp->sendTrackpadReport(go.buttons, go.relX, go.relY, go.scrollV, go.scrollH);
         }
     }
+    // Bind to the producing turn even if sleep races the queue insertion.
+    auto enqueueGesture = [](uint8_t type, uint8_t mods, uint16_t usage) {
+        KbdEvent ev = {};
+        ev.type = type;
+        ev.mods = mods;
+        ev.usage = usage;
+        ev.gesture = true;
+        ev.epoch = gReportEpoch;
+        kbdEnqueueEvent(ev);
+    };
     switch (go.keyAction) {
         case opd2515_touch::kGestKeyMissionControl:
-            kbdEnqueue(0, 0x01u, 0x52u); // Ctrl + Up
+            enqueueGesture(0, 0x01u, 0x52u); // Ctrl + Up
             break;
         case opd2515_touch::kGestKeyAppExpose:
-            kbdEnqueue(0, 0x01u, 0x51u); // Ctrl + Down
+            enqueueGesture(0, 0x01u, 0x51u); // Ctrl + Down
             break;
         case opd2515_touch::kGestKeySpaceLeft:
-            kbdEnqueue(0, 0x01u, 0x50u); // Ctrl + Left
+            enqueueGesture(0, 0x01u, 0x50u); // Ctrl + Left
             break;
         case opd2515_touch::kGestKeySpaceRight:
-            kbdEnqueue(0, 0x01u, 0x4fu); // Ctrl + Right
+            enqueueGesture(0, 0x01u, 0x4fu); // Ctrl + Right
             break;
         case opd2515_touch::kGestKeyDockToggle:
-            kbdEnqueue(0, 0x0cu, 0x07u); // Cmd + Opt + D
+            enqueueGesture(0, 0x0cu, 0x07u); // Cmd + Opt + D
             break;
         case opd2515_touch::kGestKeyLookup:
-            kbdEnqueue(0, 0x09u, 0x07u); // Ctrl + Cmd + D (Look Up)
+            enqueueGesture(0, 0x09u, 0x07u); // Ctrl + Cmd + D (Look Up)
             break;
         case opd2515_touch::kGestKeyZoomIn:
-            kbdEnqueue(0, 0x08u, 0x2eu); // Cmd + =
+            enqueueGesture(0, 0x08u, 0x2eu); // Cmd + =
             break;
         case opd2515_touch::kGestKeyZoomOut:
-            kbdEnqueue(0, 0x08u, 0x2du); // Cmd + -
+            enqueueGesture(0, 0x08u, 0x2du); // Cmd + -
             break;
         case opd2515_touch::kGestKeyNavBack:
-            kbdEnqueue(0, 0x08u, 0x2fu); // Cmd + [
+            enqueueGesture(0, 0x08u, 0x2fu); // Cmd + [
             break;
         case opd2515_touch::kGestKeyNavForward:
-            kbdEnqueue(0, 0x08u, 0x30u); // Cmd + ]
+            enqueueGesture(0, 0x08u, 0x30u); // Cmd + ]
             break;
         case opd2515_touch::kGestKeyNotifCenter:
         case opd2515_touch::kGestKeyShowDesktop:
         case opd2515_touch::kGestKeyLaunchpad:
         case opd2515_touch::kGestKeyToggleKeyboard:
         case opd2515_touch::kGestKeyControlCenter:
-            kbdEnqueue(5, static_cast<uint8_t>(go.keyAction), 0);
+            enqueueGesture(5, static_cast<uint8_t>(go.keyAction), 0);
             break;
         case opd2515_touch::kGestKeySwitchAppNext:
-            kbdEnqueue(0, 0x08u, 0x2bu); // Cmd + Tab
+            enqueueGesture(0, 0x08u, 0x2bu); // Cmd + Tab
             break;
         case opd2515_touch::kGestKeySwitchAppPrev:
-            kbdEnqueue(0, 0x0au, 0x2bu); // Shift + Cmd + Tab
+            enqueueGesture(0, 0x0au, 0x2bu); // Shift + Cmd + Tab
             break;
         case opd2515_touch::kGestKeyScreenshot:
-            kbdEnqueue(0, 0x0au, 0x21u); // Shift + Cmd + 4
+            enqueueGesture(0, 0x0au, 0x21u); // Shift + Cmd + 4
             break;
         case opd2515_touch::kGestKeyUndo:
-            kbdEnqueue(0, 0x08u, 0x1du); // Cmd + Z
+            enqueueGesture(0, 0x08u, 0x1du); // Cmd + Z
             break;
         case opd2515_touch::kGestKeyRedo:
-            kbdEnqueue(0, 0x0au, 0x1du); // Shift + Cmd + Z
+            enqueueGesture(0, 0x0au, 0x1du); // Shift + Cmd + Z
             break;
         case opd2515_touch::kGestKeyCopy:
-            kbdEnqueue(0, 0x08u, 0x06u); // Cmd + C
+            enqueueGesture(0, 0x08u, 0x06u); // Cmd + C
             break;
         case opd2515_touch::kGestKeyPaste:
-            kbdEnqueue(0, 0x08u, 0x19u); // Cmd + V
+            enqueueGesture(0, 0x08u, 0x19u); // Cmd + V
             break;
         case opd2515_touch::kGestKeySmartZoom: {
             // Toggle Smart Zoom cleanly (Esc dismisses any tap-1 context menu if Right Click was enabled)
             if (gGesture.cfg.enableTwoFingerRightClick) {
-                kbdEnqueue(0, 0x00u, 0x29u); // Esc
+                enqueueGesture(0, 0x00u, 0x29u); // Esc
             }
-            uint32_t z = __atomic_exchange_n(&gSmartZoomed, __atomic_load_n(&gSmartZoomed, __ATOMIC_RELAXED) ? 0u : 1u, __ATOMIC_ACQ_REL);
-            if (z == 0u) {
-                kbdEnqueue(0, 0x08u, 0x2eu); // Cmd + =
-                kbdEnqueue(0, 0x08u, 0x2eu); // Cmd + =
-            } else {
-                kbdEnqueue(0, 0x08u, 0x27u); // Cmd + 0 (reset zoom)
-            }
+            enqueueGesture(9, 0x08u, 0u); // worker chooses Cmd+= twice or Cmd+0 after prior delivery
             break;
         }
         case opd2515_touch::kGestKeyToggleMode: {
@@ -1674,6 +1870,94 @@ static void syncGestureConfigIfNeeded() {
 
 static opd2515_touch::PointerFirst gPointerFirst = {};
 
+static bool releaseStylusOnCancel(const opd2515_touch::TouchHidHandoff &handoff) {
+    if (!gStylusHid.flags) return true;
+    Opd2515TouchHid *s = __atomic_load_n(&gStylusDev, __ATOMIC_ACQUIRE);
+    if (!s || !s->canSubmit()) return false;
+    return gStylusHid.cancel([&](uint8_t flags, uint16_t x, uint16_t y) {
+        const uint8_t report[kStylusReportLen] = {
+            kStylusReportId, flags,
+            static_cast<uint8_t>(x), static_cast<uint8_t>(x >> 8),
+            static_cast<uint8_t>(y), static_cast<uint8_t>(y >> 8),
+            0u, 0u, 0u, 0u,
+        };
+        if (!s->sendStylusReportChecked(report, flags, handoff.captureAbs)) return false;
+        if (gStylusHid.tipDown()) __atomic_fetch_add(&gStylusTipUpCnt, 1u, __ATOMIC_RELAXED);
+        return true;
+    });
+}
+
+static void cancelHidInputLifecycle(opd2515_touch::TouchHidHandoff &handoff) {
+    const uint32_t requested = handoff.pendingDevices;
+    const bool discover = opd2515_touch::touchLifecycleFullDiscovery(handoff);
+    const bool hadTrackpad = discover && (gGesture.heldButtons != 0u || gGesture.pulseButton != 0u);
+    if (discover) {
+        __atomic_store_n(&gModeResetPending, 0u, __ATOMIC_RELEASE);
+        resetGestureState();
+        opd2515_touch::resetPointerFirst(gPointerFirst);
+    }
+
+    uint32_t delivered = 0u;
+    uint32_t remaining = 0u;
+    auto wanted = [discover, requested](uint32_t device) {
+        return discover || (requested & device) != 0u;
+    };
+
+    Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE);
+    const bool mirror = __atomic_load_n(&gStylusMirrorActive, __ATOMIC_ACQUIRE) != 0u;
+    const bool touchHeld = mirror || (t && t->hasActiveTouch());
+    if (wanted(opd2515_touch::kTouchCancelTouch) && (discover ? touchHeld : true)) {
+        bool ok = false;
+        if (t && __atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE) && t->canSubmit()) {
+            ok = t->sendTouchCancelFrame(handoff.captureAbs);
+        } else if (t && !t->hasActiveTouch() && !mirror) {
+            ok = true;   // already idle; do not require a matched driver
+        }
+        if (ok) {
+            __atomic_store_n(&gStylusMirrorActive, 0u, __ATOMIC_RELEASE);
+            delivered |= opd2515_touch::kTouchCancelTouch;
+        } else {
+            remaining |= opd2515_touch::kTouchCancelTouch;
+        }
+    }
+
+    const uint32_t stylusFlags = gStylusHid.flags;
+    if (wanted(opd2515_touch::kTouchCancelStylus) && (discover ? stylusFlags != 0u : true)) {
+        if (releaseStylusOnCancel(handoff)) delivered |= opd2515_touch::kTouchCancelStylus;
+        else remaining |= opd2515_touch::kTouchCancelStylus;
+    }
+
+    Opd2515TouchHid *tp = __atomic_load_n(&gTrackpadDev, __ATOMIC_ACQUIRE);
+    const bool trackpadHeld = hadTrackpad || (tp && tp->getLastTpButtons() != 0u);
+    if (wanted(opd2515_touch::kTouchCancelTrackpad) && (discover ? trackpadHeld : true)) {
+        bool ok = false;
+        if (!tp) ok = false;
+        else if (discover && tp->getLastTpButtons() == 0u && !hadTrackpad) ok = true;
+        else ok = tp->sendTrackpadReleaseChecked();
+        if (ok) {
+            delivered |= opd2515_touch::kTouchCancelTrackpad;
+            __atomic_fetch_add(&gTpOrphanReleases, 1u, __ATOMIC_RELAXED);
+        } else {
+            remaining |= opd2515_touch::kTouchCancelTrackpad;
+        }
+    }
+
+    Opd2515TouchHid *m = __atomic_load_n(&gMouseDev, __ATOMIC_ACQUIRE);
+    const bool mouseHeld = m && m->getLastMouseButtons() != 0u;
+    if (wanted(opd2515_touch::kTouchCancelMouse) && (discover ? mouseHeld : true)) {
+        bool ok = false;
+        if (!m) ok = false;
+        else if (discover && m->getLastMouseButtons() == 0u) ok = true;
+        else ok = m->sendMouseReleaseChecked();
+        if (ok) delivered |= opd2515_touch::kTouchCancelMouse;
+        else remaining |= opd2515_touch::kTouchCancelMouse;
+    }
+
+    handoff.deliveredDevices = delivered;
+    handoff.remaining = remaining;
+    __atomic_store_n(&handoff.delivered, remaining == 0u ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
 static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const int32_t *ys,
                                        const int32_t *ids, const int32_t *ws, uint32_t nowMs,
                                        uint64_t captureAbs = 0ULL,
@@ -1697,12 +1981,13 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
                                   split.directWs, captureAbs, nullptr, nullptr, cancelMask);
             }
         }
-        if (split.emitTrackpadFrame) {
+        if (split.emitTrackpadFrame && !touchHidDeferred(opd2515_touch::kTouchCancelTrackpad)) {
             opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
                 gGesture, mode, split.tpCount, split.tpXs, split.tpYs, split.tpIds, nowMs, cancelMask);
             applyGestureOutput(go);
         }
     } else if (mode == opd2515_touch::kModeTouch) {
+        if (touchHidDeferred(opd2515_touch::kTouchCancelTouch)) return;
         opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
             gGesture, mode, count, xs, ys, ids, nowMs, cancelMask);
         if (opd2515_touch::pointerFirst(gPointerFirst, count, !go.cancelDirectTouch && !go.suppressDirectTouch && go.edgeDropMask == 0u) &&
@@ -1753,7 +2038,24 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
     }
 }
 
-void dispatchTouchSink(void *) {
+void dispatchTouchSink(void *ctx) {
+    opd2515_touch::TouchHidHandoff *handoff =
+        static_cast<opd2515_touch::TouchHidHandoff *>(ctx);
+    if (!handoff) return;
+
+    // Full lifecycle cancellation is an explicit handoff, never inferred from a
+    // per-slot cancelMask (which may legitimately be 0x1f for all five slots).
+    if (handoff->fullCancel != 0u) {
+        HidInputTurn turn;
+        cancelHidInputLifecycle(*handoff);
+        // Publish failed releases before a synthetic producer can enter.
+        __atomic_store_n(&handoff->deferred, handoff->remaining, __ATOMIC_RELEASE);
+        if (opd2515_touch::touchLifecycleFullDiscovery(*handoff))
+            __atomic_store_n(&gInputEpoch, handoff->epoch, __ATOMIC_RELEASE);
+        return;
+    }
+
+    if (!__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) return;
     uint32_t count = 0;
     uint32_t cancelMask = 0u;
     uint64_t captureAbs = 0ULL;
@@ -1782,6 +2084,13 @@ void dispatchTouchSink(void *) {
         }
     }
 
+    // Revalidate after the full seqlock snapshot.  A sleep edge (or an immediate
+    // sleep/wake pulse) can arrive between publication and this sink call; the
+    // epoch mismatch suppresses the old normal lift/down before it reaches HID.
+    if (!opd2515_touch::touchHandoffCurrent(*handoff)) return;
+    HidInputTurn turn(handoff->epoch);
+    if (!turn) return;
+
     // Pen-priority palm rejection: suppress/cancel concurrent finger contacts while stylus
     // is active (controlled by gStylusPenPalmMode) or within 150 ms after lift.
     const uint32_t palmMode = __atomic_load_n(&gStylusPenPalmMode, __ATOMIC_ACQUIRE);
@@ -1791,6 +2100,8 @@ void dispatchTouchSink(void *) {
         uint64_t dtPenNs = 0ULL;
         if (nowPen >= penAbs) absolutetime_to_nanoseconds(nowPen - penAbs, &dtPenNs);
         if (nowPen < penAbs || dtPenNs < kStylusPalmRejectNs) {
+            if (!opd2515_touch::touchHandoffCurrent(*handoff)) return;
+            __atomic_store_n(&handoff->delivered, 1u, __ATOMIC_RELEASE);
             if (__atomic_exchange_n(&gStylusCancelledTouch, 1u, __ATOMIC_ACQ_REL) == 0u) {
                 if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
                     t->sendTouchCancelFrame(captureAbs);
@@ -1804,7 +2115,11 @@ void dispatchTouchSink(void *) {
         __atomic_store_n(&gStylusCancelledTouch, 0u, __ATOMIC_RELEASE);
     }
 
+    if (!opd2515_touch::touchHandoffCurrent(*handoff)) return;
     dispatchTouchFrameInternal(count, xs, ys, ids, ws, hidNowMs(), captureAbs, ew, eh, cancelMask);
+    turn.leave();
+    if (!opd2515_touch::touchHandoffCurrent(*handoff)) return;
+    __atomic_store_n(&handoff->delivered, 1u, __ATOMIC_RELEASE);
     if (count > 0) {
         uint64_t now = mach_absolute_time(), dtNs = 0, nowNs = 0;
         absolutetime_to_nanoseconds(now, &nowNs);
@@ -1865,10 +2180,13 @@ void hidStartThread(void *, wait_result_t) {
     }
     __atomic_store_n(&gMetaReady, 1u, __ATOMIC_RELEASE);
     if (!gKbdRingLock) gKbdRingLock = IOSimpleLockAlloc();
-    opd2515_touch::initGestureEngine(gGesture);
-    opd2515_kbd::initKbdTouchSplitState(gKbdTouchSplit);
-    gActiveCfg = gGesture.cfg;
-    gAppliedCfgSeq = __atomic_load_n(&gCfgSeq, __ATOMIC_ACQUIRE);
+    {
+        HidInputTurn turn;
+        opd2515_touch::initGestureEngine(gGesture);
+        opd2515_kbd::initKbdTouchSplitState(gKbdTouchSplit);
+        gActiveCfg = gGesture.cfg;
+        gAppliedCfgSeq = __atomic_load_n(&gCfgSeq, __ATOMIC_ACQUIRE);
+    }
 
     uint32_t bootMode = 0;
     if (PE_parse_boot_argn("touchmode", &bootMode, sizeof(bootMode)) &&
@@ -1902,7 +2220,7 @@ void hidStartThread(void *, wait_result_t) {
     opd2515_sensors_set_orient_cb([](int32_t orient, uint32_t seq) {
         kbdEnqueue(8u, static_cast<uint8_t>(orient & 0xff), static_cast<uint16_t>(seq & 0xffffu));
     });
-    opd2515_touch_set_sink(dispatchTouchSink, nullptr);
+    opd2515_touch_set_sink(dispatchTouchSink, &gTouchHidHandoff);
 }
 
 void spawnMouseThread(void *, wait_result_t) {
@@ -1944,6 +2262,7 @@ struct PtrAction {
     int32_t dy;
     uint32_t steps;
     uint32_t durMs;
+    uint32_t epoch = 0u;
 };
 
 struct PtrMultiSlot {
@@ -1966,8 +2285,10 @@ static uint64_t hidNowUs() {
     return ns / 1000ULL;
 }
 
+static void tickGestureOutput(bool checkHandoff);
+
 __attribute__((noinline))
-static void execSimGesture(int32_t kind) {
+static void execSimGesture(int32_t kind, HidInputTurn &turn) {
     // Feed synthetic finger frames straight through dispatchTouchFrameInternal() so real
     // production gesture & trackpad HID paths are exercised end-to-end on hardware!
     int32_t ids[4] = { 0, 1, 2, 3 };
@@ -1978,37 +2299,37 @@ static void execSimGesture(int32_t kind) {
         for (int i = 0; i <= 12; ++i) {
             xs[0] = 600 + i * 12; ys[0] = 1000 + i * 4;
             dispatchTouchFrameInternal(1, xs, ys, ids, nullptr, hidNowMs());
-            IOSleep(8);
+            if (!turn.pause(8)) return;
         }
         dispatchTouchFrameInternal(0, nullptr, nullptr, nullptr, nullptr, hidNowMs());
-        IOSleep(80);
+        if (!turn.pause(80)) return;
         // Tap
         xs[0] = 700; ys[0] = 1000;
         dispatchTouchFrameInternal(1, xs, ys, ids, nullptr, hidNowMs());
-        IOSleep(40);
+        if (!turn.pause(40)) return;
         dispatchTouchFrameInternal(0, nullptr, nullptr, nullptr, nullptr, hidNowMs());
-        IOSleep(40);
-        opd2515_touch_hid_tick();
+        if (!turn.pause(40)) return;
+        tickGestureOutput(false);
     } else if (kind == 2) {
         // Trackpad 2-finger tap -> right click
         xs[0] = 600; xs[1] = 740; ys[0] = 1000; ys[1] = 1000;
         dispatchTouchFrameInternal(2, xs, ys, ids, nullptr, hidNowMs());
-        IOSleep(50);
+        if (!turn.pause(50)) return;
         dispatchTouchFrameInternal(0, nullptr, nullptr, nullptr, nullptr, hidNowMs());
-        IOSleep(40);
-        opd2515_touch_hid_tick();
+        if (!turn.pause(40)) return;
+        tickGestureOutput(false);
     } else if (kind == 3) {
         // Trackpad 2-finger brisk swipe up -> vertical scroll + inertia ticks
         for (int i = 0; i <= 10; ++i) {
             xs[0] = 660; xs[1] = 800;
             ys[0] = 1500 - i * 32; ys[1] = 1500 - i * 32;
             dispatchTouchFrameInternal(2, xs, ys, ids, nullptr, hidNowMs());
-            IOSleep(8);
+            if (!turn.pause(8)) return;
         }
         dispatchTouchFrameInternal(0, nullptr, nullptr, nullptr, nullptr, hidNowMs());
         for (int k = 0; k < 25; ++k) {
-            IOSleep(8);
-            opd2515_touch_hid_tick();
+            if (!turn.pause(8)) return;
+            tickGestureOutput(false);
         }
     } else if (kind == 4) {
         // 3-finger swipe up -> Mission Control (Ctrl+Up)
@@ -2016,7 +2337,7 @@ static void execSimGesture(int32_t kind) {
             xs[0] = 560; xs[1] = 700; xs[2] = 840;
             ys[0] = ys[1] = ys[2] = 1400 - i * 24;
             dispatchTouchFrameInternal(3, xs, ys, ids, nullptr, hidNowMs());
-            IOSleep(8);
+            if (!turn.pause(8)) return;
         }
         dispatchTouchFrameInternal(0, nullptr, nullptr, nullptr, nullptr, hidNowMs());
     } else if (kind == 5) {
@@ -2025,28 +2346,28 @@ static void execSimGesture(int32_t kind) {
         ys[0] = ys[1] = ys[2] = ys[3] = 1200;
         for (int c = 0; c < 2; ++c) {
             dispatchTouchFrameInternal(4, xs, ys, ids, nullptr, hidNowMs());
-            IOSleep(50);
+            if (!turn.pause(50)) return;
             dispatchTouchFrameInternal(0, nullptr, nullptr, nullptr, nullptr, hidNowMs());
-            if (c == 0) IOSleep(110);
+            if (c == 0 && !turn.pause(110)) return;
         }
     } else if (kind == 6) {
         // Trackpad double-tap-and-hold drag (+150 px)
         xs[0] = 700; ys[0] = 1000;
         dispatchTouchFrameInternal(1, xs, ys, ids, nullptr, hidNowMs());
-        IOSleep(40);
+        if (!turn.pause(40)) return;
         dispatchTouchFrameInternal(0, nullptr, nullptr, nullptr, nullptr, hidNowMs());
-        IOSleep(80);
+        if (!turn.pause(80)) return;
         for (int i = 0; i <= 12; ++i) {
             xs[0] = 700 + i * 14; ys[0] = 1000;
             dispatchTouchFrameInternal(1, xs, ys, ids, nullptr, hidNowMs());
-            IOSleep(8);
+            if (!turn.pause(8)) return;
         }
         dispatchTouchFrameInternal(0, nullptr, nullptr, nullptr, nullptr, hidNowMs());
     }
 }
 
 __attribute__((noinline))
-static void execOnePtrAction(const PtrAction &a) {
+static void execOnePtrAction(const PtrAction &a, HidInputTurn &turn) {
     Opd2515TouchHid *m = __atomic_load_n(&gMouseDev, __ATOMIC_ACQUIRE);
     Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE);
     const uint32_t mode = __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
@@ -2065,22 +2386,22 @@ static void execOnePtrAction(const PtrAction &a) {
         if (mode == opd2515_touch::kModeTrackpad && btn == 1u) {
             for (int c = 0; c < clicks; ++c) {
                 dispatchTouchFrameInternal(1, xs, ys, ids, nullptr, hidNowMs());
-                IOSleep(60);
+                if (!turn.pause(60)) return;
                 dispatchTouchFrameInternal(0, nullptr, nullptr, nullptr, nullptr, hidNowMs());
-                if (c + 1 < clicks) IOSleep(70);
+                if (c + 1 < clicks && !turn.pause(70)) return;
             }
         } else {
             if (m && (mode & 2u)) {
                 m->sendMouseReport(0u, a.x1, a.y1, 0); // 18ms hover before click prevents AppKit/SwiftUI drag mis-trigger
-                IOSleep(18);
+                if (!turn.pause(18)) return;
             }
             for (int c = 0; c < clicks; ++c) {
                 if (t && (mode & 1u) && btn == 1u) t->sendTouchFrame(1, xs, ys, ids);
                 if (m && (mode & 2u))              m->sendMouseReport(btn, a.x1, a.y1, 0);
-                IOSleep(60);
+                if (!turn.pause(60)) return;
                 if (t && (mode & 1u) && btn == 1u) t->sendTouchFrame(0, xs, ys, ids);
                 if (m && (mode & 2u))              m->sendMouseReport(0u, a.x1, a.y1, 0);
-                if (c + 1 < clicks) IOSleep(70);
+                if (c + 1 < clicks && !turn.pause(70)) return;
             }
         }
     } else if (a.op == kPtrDrag) {
@@ -2090,18 +2411,18 @@ static void execOnePtrAction(const PtrAction &a) {
         int32_t xs[1] = { a.x1 }, ys[1] = { a.y1 }, ids[1] = { 0 };
         if (m && (mode & 2u)) {
             m->sendMouseReport(0u, a.x1, a.y1, 0);
-            IOSleep(16);
+            if (!turn.pause(16)) return;
             m->sendMouseReport(1u, a.x1, a.y1, 0);
         }
         if (t && (mode & 1u)) t->sendTouchFrame(1, xs, ys, ids);
         for (uint32_t s = 1u; s <= steps; ++s) {
-            IOSleep(8);
+            if (!turn.pause(8)) return;
             xs[0] = a.x1 + static_cast<int32_t>((static_cast<int64_t>(a.x2 - a.x1) * s) / steps);
             ys[0] = a.y1 + static_cast<int32_t>((static_cast<int64_t>(a.y2 - a.y1) * s) / steps);
             if (t && (mode & 1u)) t->sendTouchFrame(1, xs, ys, ids);
             if (m && (mode & 2u)) m->sendMouseReport(1u, xs[0], ys[0], 0);
         }
-        IOSleep(16);
+        if (!turn.pause(16)) return;
         if (t && (mode & 1u)) t->sendTouchFrame(0, xs, ys, ids);
         if (m && (mode & 2u)) m->sendMouseReport(0u, a.x2, a.y2, 0);
     } else if (a.op == kPtrDrag2 || a.op == kPtrPinch) {
@@ -2123,9 +2444,9 @@ static void execOnePtrAction(const PtrAction &a) {
                     xs[1] = a.x1 + r; ys[1] = a.y1;
                 }
                 t->sendTouchFrame(2, xs, ys, ids);
-                IOSleep(8);
+                if (!turn.pause(8)) return;
             }
-            IOSleep(16);
+            if (!turn.pause(16)) return;
             t->sendTouchFrame(0, xs, ys, ids);
         }
     } else if (a.op == kPtrHold) {
@@ -2134,12 +2455,12 @@ static void execOnePtrAction(const PtrAction &a) {
         int32_t xs[1] = { a.x1 }, ys[1] = { a.y1 }, ids[1] = { 0 };
         if (t) {
             t->sendTouchFrame(1, xs, ys, ids);
-            IOSleep(dur);
+            if (!turn.pause(dur)) return;
             t->sendTouchFrame(0, xs, ys, ids);
         }
     } else if (a.op == kPtrSimGest) {
         opName = "simgest";
-        execSimGesture(a.x1);
+        execSimGesture(a.x1, turn);
     } else if (a.op == kPtrScroll) {
         opName = "scroll";
         const uint32_t steps = (a.steps < 1u) ? 10u : (a.steps > 240u ? 240u : a.steps);
@@ -2149,10 +2470,10 @@ static void execOnePtrAction(const PtrAction &a) {
         int8_t dy = (a.dy < -127) ? -127 : (a.dy > 127 ? 127 : static_cast<int8_t>(a.dy));
         if (m) {
             m->sendMouseReport(0u, a.x1, a.y1, 0);
-            IOSleep(16);
+            if (!turn.pause(16)) return;
             for (uint32_t s = 0u; s < steps; ++s) {
                 m->sendMouseReport(0u, a.x1, a.y1, dy);
-                IOSleep(stepMs);
+                if (!turn.pause(stepMs)) return;
             }
         }
     }
@@ -2160,7 +2481,7 @@ static void execOnePtrAction(const PtrAction &a) {
 }
 
 __attribute__((noinline))
-static void execMultiPtrAction(uint8_t op, uint32_t durMs) {
+static void execMultiPtrAction(uint8_t op, uint32_t durMs, HidInputTurn &turn) {
     Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE);
     const bool useGest = (gExecMulti.flags & 1u) != 0u;
     const bool keepDown = (gExecMulti.flags & 2u) != 0u;
@@ -2200,10 +2521,10 @@ static void execMultiPtrAction(uint8_t op, uint32_t durMs) {
                 ys[i] = gExecMulti.y0[i] + static_cast<int32_t>((static_cast<int64_t>(gExecMulti.y1[i] - gExecMulti.y0[i]) * s) / steps);
             }
             emit(n);
-            if (s < steps) IOSleep(8);
+            if (s < steps && !turn.pause(8)) return;
         }
         if (!keepDown) {
-            IOSleep(16);
+            if (!turn.pause(16)) return;
             emit(0u);
         }
     }
@@ -2231,10 +2552,12 @@ static void ptrQueueWorker(void *, wait_result_t) {
             gExecMulti = gPtrMulti[slot];
         }
         __atomic_store_n(&gPtrHead, h + 1u, __ATOMIC_RELEASE);
+        HidInputTurn turn(a.epoch);
+        if (!turn) continue;
         if (a.op == kPtrFrame || a.op == kPtrMulti) {
-            execMultiPtrAction(a.op, a.durMs);
+            execMultiPtrAction(a.op, a.durMs, turn);
         } else {
-            execOnePtrAction(a);
+            execOnePtrAction(a, turn);
         }
     }
     thread_terminate(current_thread());
@@ -2249,6 +2572,7 @@ static void ptrEnqueueMulti(const PtrAction &a, const PtrMultiSlot *ms) {
     }
     const uint32_t slot = t % kPtrQueueCap;
     gPtrQ[slot] = a;
+    gPtrQ[slot].epoch = __atomic_load_n(&gInputEpoch, __ATOMIC_ACQUIRE);
     if (ms) {
         gPtrMulti[slot] = *ms;
     }
@@ -2265,6 +2589,17 @@ static void ptrEnqueueMulti(const PtrAction &a, const PtrMultiSlot *ms) {
 
 static void ptrEnqueue(const PtrAction &a) {
     ptrEnqueueMulti(a, nullptr);
+}
+
+static void tickGestureOutput(bool checkHandoff) {
+    if (checkHandoff && !opd2515_touch::touchHandoffCurrent(gTouchHidHandoff)) return;
+    if (touchHidDeferred(opd2515_touch::kTouchCancelTrackpad)) return;
+    if (__atomic_load_n(&gGestureNeedsTick, __ATOMIC_ACQUIRE) == 0u) return;
+    if (!__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) return;
+    syncGestureConfigIfNeeded();
+    opd2515_touch::GestureOutput go = opd2515_touch::processGestureTick(gGesture, hidNowMs());
+    if (checkHandoff && !opd2515_touch::touchHandoffCurrent(gTouchHidHandoff)) return;
+    applyGestureOutput(go);
 }
 
 } // namespace
@@ -2303,11 +2638,8 @@ void opd2515_touch_hid_set_mode(uint32_t mode) {
 }
 
 void opd2515_touch_hid_tick(void) {
-    if (__atomic_load_n(&gGestureNeedsTick, __ATOMIC_ACQUIRE) == 0u) return;
-    if (!__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) return;
-    syncGestureConfigIfNeeded();
-    opd2515_touch::GestureOutput go = opd2515_touch::processGestureTick(gGesture, hidNowMs());
-    applyGestureOutput(go);
+    HidInputTurn turn(gTouchHidHandoff.epoch);
+    if (turn) tickGestureOutput(true);
 }
 
 void opd2515_touch_hid_get_kbd_perf(uint32_t *p50Us, uint32_t *p95Us, uint32_t *cnt) {
@@ -2319,9 +2651,11 @@ void opd2515_touch_hid_get_kbd_perf(uint32_t *p50Us, uint32_t *p95Us, uint32_t *
 }
 
 void opd2515_touch_hid_print_gesture_status(void) {
+    HidInputTurn turn;
     syncGestureConfigIfNeeded();
-    const auto &st = gGesture.stats;
-    const auto &c  = gGesture.cfg;
+    const auto st = gGesture.stats;
+    const auto c  = gGesture.cfg;
+    turn.leave();
     sm8845_usbcon_printf(
         "[gesture] mode=%u seq=%u frames=%u rel=%u taps=%u rclicks=%u drags=%u 3fdrag=%u lu=%u pinch=%u nav=%u 4f=%u notif=%u 5p=%u sz=%u\r\n",
         __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE),
@@ -2543,9 +2877,11 @@ __attribute__((visibility("hidden")))
 void opd2515_touch_hid_set_pen_click(uint32_t mode) {
     if (mode > 2u) mode = 0u;
     __atomic_store_n(&gStylusPenClickMode, mode, __ATOMIC_RELEASE);
-    if (mode == 0u && __atomic_exchange_n(&gStylusMirrorActive, 0u, __ATOMIC_ACQ_REL) != 0u) {
+    HidInputTurn turn(__atomic_load_n(&gInputEpoch, __ATOMIC_ACQUIRE));
+    if (turn && mode == 0u && __atomic_load_n(&gStylusMirrorActive, __ATOMIC_ACQUIRE)) {
         if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
             t->sendTouchFrame(0, nullptr, nullptr, nullptr, nullptr);
+            if (!t->hasActiveTouch()) __atomic_store_n(&gStylusMirrorActive, 0u, __ATOMIC_RELEASE);
         }
     }
 }
@@ -2571,20 +2907,19 @@ uint32_t opd2515_touch_hid_get_pen_palm(void) {
 }
 
 __attribute__((visibility("hidden")))
-void opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
+uint32_t opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
                               uint16_t pressure, int8_t tiltX, int8_t tiltY,
                               uint64_t captureAbs) {
+    const uint32_t epoch = __atomic_load_n(&gInputEpoch, __ATOMIC_ACQUIRE);
+    HidInputTurn turn(epoch);
+    if (!turn || touchHidDeferred(opd2515_touch::kTouchCancelStylus)) return 0u;
     const uint8_t curFlags = static_cast<uint8_t>(flags & 0x1fu);
     const bool inRange = (curFlags & opd2515_stylus::kFlagInRange) != 0u;
     const bool tipDown = inRange && ((curFlags & opd2515_stylus::kFlagTipSwitch) != 0u);
-    const uint8_t prevFlags = static_cast<uint8_t>(__atomic_exchange_n(&gStylusPrevFlags, curFlags, __ATOMIC_ACQ_REL) & 0x1fu);
-    const bool prevTipDown = ((prevFlags & opd2515_stylus::kFlagInRange) != 0u) &&
-                             ((prevFlags & opd2515_stylus::kFlagTipSwitch) != 0u);
+    const bool prevTipDown = gStylusHid.tipDown();
 
     if (tipDown && !prevTipDown) {
         __atomic_fetch_add(&gStylusTipDownCnt, 1u, __ATOMIC_RELAXED);
-    } else if (!tipDown && prevTipDown) {
-        __atomic_fetch_add(&gStylusTipUpCnt, 1u, __ATOMIC_RELAXED);
     }
 
     const uint32_t palmMode = __atomic_load_n(&gStylusPenPalmMode, __ATOMIC_ACQUIRE);
@@ -2599,6 +2934,7 @@ void opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
             resetGestureAndReleaseTrackpad();
         }
     }
+    bool requestActivity = false;
     if (inRange) {
         const uint64_t now = mach_absolute_time();
         __atomic_store_n(&opd2515_ui_touch_abs, now, __ATOMIC_RELEASE);
@@ -2607,50 +2943,37 @@ void opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
         uint64_t dtNs = 0ULL;
         if (!lastPenPmAbs || (now > lastPenPmAbs && (absolutetime_to_nanoseconds(now - lastPenPmAbs, &dtNs), dtNs >= 2000000000ULL))) {
             lastPenPmAbs = now;
-            reportPmUserActivity("Opd2515Stylus");
+            requestActivity = true;
         }
     }
     Opd2515TouchHid *s = __atomic_load_n(&gStylusDev, __ATOMIC_ACQUIRE);
+    bool accepted = false;
     if (s) {
-        // Strictly separate TipSwitch 1->0 from InRange 1->0 at the same (x, y)
-        // when proximity drops abruptly while touching.
-        if (!inRange && prevTipDown) {
-            const uint8_t upFlags = static_cast<uint8_t>((prevFlags & ~opd2515_stylus::kFlagTipSwitch) | opd2515_stylus::kFlagInRange);
-            const uint8_t upRep[kStylusReportLen] = {
-                kStylusReportId,
-                upFlags,
-                static_cast<uint8_t>(x & 0xffu),
-                static_cast<uint8_t>((x >> 8) & 0xffu),
-                static_cast<uint8_t>(y & 0xffu),
-                static_cast<uint8_t>((y >> 8) & 0xffu),
-                0u, 0u,
-                static_cast<uint8_t>(tiltX),
-                static_cast<uint8_t>(tiltY),
+        // Native rejection must not skip the independent mirror lift below.
+        accepted = gStylusHid.submit(curFlags, x, y, [&](uint8_t next, uint16_t px, uint16_t py) {
+            const uint16_t press = tipDown ? (pressure > opd2515_stylus::kStylusMaxPress ? opd2515_stylus::kStylusMaxPress : pressure) : 0u;
+            const uint8_t report[kStylusReportLen] = {
+                kStylusReportId, next,
+                static_cast<uint8_t>(px), static_cast<uint8_t>(px >> 8),
+                static_cast<uint8_t>(py), static_cast<uint8_t>(py >> 8),
+                static_cast<uint8_t>(press), static_cast<uint8_t>(press >> 8),
+                static_cast<uint8_t>(tiltX), static_cast<uint8_t>(tiltY),
             };
-            s->sendStylusReport(upRep, captureAbs);
-        }
-        const uint16_t press = tipDown ? (pressure > opd2515_stylus::kStylusMaxPress ? opd2515_stylus::kStylusMaxPress : pressure) : 0u;
-        const uint8_t report[kStylusReportLen] = {
-            kStylusReportId,
-            curFlags,
-            static_cast<uint8_t>(x & 0xffu),
-            static_cast<uint8_t>((x >> 8) & 0xffu),
-            static_cast<uint8_t>(y & 0xffu),
-            static_cast<uint8_t>((y >> 8) & 0xffu),
-            static_cast<uint8_t>(press & 0xffu),
-            static_cast<uint8_t>((press >> 8) & 0xffu),
-            static_cast<uint8_t>(tiltX),
-            static_cast<uint8_t>(tiltY),
-        };
-        s->sendStylusReport(report, captureAbs);
+            return s->sendStylusReportChecked(report, next, captureAbs);
+        });
     }
+
+    if (prevTipDown && !gStylusHid.tipDown()) __atomic_fetch_add(&gStylusTipUpCnt, 1u, __ATOMIC_RELAXED);
+    const bool releasing = !tipDown && (prevTipDown || (!inRange && gStylusHid.flags));
+    uint32_t failed = releasing && !accepted ? opd2515_touch::kTouchCancelStylus : 0u;
 
     // Optional hot-toggle: mirror stylus tip contact onto direct-touch TouchScreen (same displayUUID coords)
     const uint32_t clkMode = __atomic_load_n(&gStylusPenClickMode, __ATOMIC_ACQUIRE);
     const uint32_t touchMode = __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
     const bool wantMirror = tipDown && (clkMode == 1u || (clkMode == 2u && touchMode == opd2515_touch::kModeTrackpad));
-    if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
-        if (wantMirror) {
+    if (!touchHidDeferred(opd2515_touch::kTouchCancelTouch)) {
+        Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE);
+        if (t && wantMirror) {
             int32_t tx = static_cast<int32_t>(x >> 4);
             int32_t ty = static_cast<int32_t>(y >> 4);
             int32_t tid = 0;
@@ -2659,10 +2982,18 @@ void opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
             if (ty > 2519) ty = 2519;
             __atomic_store_n(&gStylusMirrorActive, 1u, __ATOMIC_RELEASE);
             t->sendTouchFrame(1u, &tx, &ty, &tid, &tw, captureAbs);
-        } else if (__atomic_exchange_n(&gStylusMirrorActive, 0u, __ATOMIC_ACQ_REL) != 0u) {
-            t->sendTouchFrame(0u, nullptr, nullptr, nullptr, nullptr, captureAbs);
+        } else if (!wantMirror && __atomic_load_n(&gStylusMirrorActive, __ATOMIC_ACQUIRE)) {
+            if (t) t->sendTouchFrame(0u, nullptr, nullptr, nullptr, nullptr, captureAbs);
+            if (!t || t->hasActiveTouch()) failed |= opd2515_touch::kTouchCancelTouch;
+            else __atomic_store_n(&gStylusMirrorActive, 0u, __ATOMIC_RELEASE);
         }
     }
+    if (failed) __atomic_fetch_or(&gTouchHidHandoff.deferred, failed, __ATOMIC_RELEASE);
+    turn.leave();
+    if (requestActivity && opd2515_touch::loadTouchSleepTransition(gTouchSleepTransition) == epoch) {
+        reportPmUserActivity("Opd2515Stylus");
+    }
+    return failed;
 }
 
 } // extern "C"

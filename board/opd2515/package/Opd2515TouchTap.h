@@ -33,6 +33,216 @@ inline uint32_t effectiveTapWakeMode(uint32_t configuredMode, bool coverClosed) 
 // As it goes to the command address: state, answer, length, command, the sum of the last two in two bytes.
 constexpr uint8_t kSleepPacket[6] = {0x00u, 0x00u, 0x04u, 0x84u, 0x88u, 0x00u};
 
+// The low 32 bits carry the display-sleep level and its entry generation. The
+// high bit is the level; the low 31 bits advance only on an actual awake -> asleep edge.
+// Repeated setters are no-ops, and a sleep/wake pulse still leaves one generation for the
+// touch thread to consume before it resumes publishing input.
+struct TouchSleepTransition {
+    uint64_t word;
+};
+
+constexpr uint32_t kTouchSleepLevelBit = 0x80000000u;
+constexpr uint32_t kTouchSleepEpochMask = kTouchSleepLevelBit - 1u;
+
+inline uint32_t loadTouchSleepTransition(const TouchSleepTransition &state) {
+    return static_cast<uint32_t>(__atomic_load_n(&state.word, __ATOMIC_ACQUIRE));
+}
+
+inline bool touchSleeping(uint32_t word) {
+    return (word & kTouchSleepLevelBit) != 0u;
+}
+
+inline uint32_t touchSleepEpoch(uint32_t word) {
+    return word & kTouchSleepEpochMask;
+}
+
+inline bool touchSleepTransitionPending(const TouchSleepTransition &state, uint32_t seenEpoch) {
+    return touchSleepEpoch(loadTouchSleepTransition(state)) != seenEpoch;
+}
+
+// The same keyboard queue also carries non-touch commands, including UI actions.
+static inline bool queuedTouchEventCurrent(const TouchSleepTransition &state, bool gesture, uint32_t epoch) {
+    return !gesture || loadTouchSleepTransition(state) == epoch;
+}
+
+inline bool setTouchSleepTransition(TouchSleepTransition &state, bool sleep) {
+    uint64_t old = __atomic_load_n(&state.word, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (touchSleeping(static_cast<uint32_t>(old)) == sleep) return false;
+        uint32_t next = old & kTouchSleepEpochMask;
+        if (sleep) {
+            next = ((next + 1u) & kTouchSleepEpochMask) | kTouchSleepLevelBit;
+        }
+        const uint64_t updated = (old & ~0xffffffffULL) | next;
+        if (__atomic_compare_exchange_n(&state.word, &old, updated, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+    }
+}
+
+// Worker admission and report submission compete with sleep on the SAME word.
+// Sleep never waits for IOKit. It invalidates later submissions while preserving
+// the current writer until its in-flight report and state commit have finished.
+constexpr uint64_t kTouchDispatchBusy = 1ULL << 32;
+constexpr uint64_t kTouchReporting = 1ULL << 33;
+constexpr uint32_t kTouchUnconditional = 0xffffffffu;  // cancellation / maintenance only
+enum class TouchAdmission { Ready, Busy, Stale };
+
+static inline TouchAdmission tryTouchDispatch(TouchSleepTransition &state, uint32_t epoch) {
+    uint64_t old = __atomic_load_n(&state.word, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (epoch != kTouchUnconditional && static_cast<uint32_t>(old) != epoch)
+            return TouchAdmission::Stale;
+        if (old & kTouchDispatchBusy) return TouchAdmission::Busy;
+        if (__atomic_compare_exchange_n(&state.word, &old, old | kTouchDispatchBusy, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return TouchAdmission::Ready;
+    }
+}
+
+static inline void endTouchDispatch(TouchSleepTransition &state) {
+    __atomic_fetch_and(&state.word, ~kTouchDispatchBusy, __ATOMIC_RELEASE);
+}
+
+// Called inside the device gate, after any wait and descriptor copy. A successful
+// CAS orders this report before a racing sleep edge. Never wait inside the gate.
+static inline bool beginTouchReport(TouchSleepTransition &state, uint32_t epoch) {
+    uint64_t expected = kTouchDispatchBusy | epoch;
+    return __atomic_compare_exchange_n(&state.word, &expected, expected | kTouchReporting, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static inline void endTouchReport(TouchSleepTransition &state) {
+    __atomic_fetch_and(&state.word, ~kTouchReporting, __ATOMIC_RELEASE);
+}
+
+constexpr uint32_t kTouchCancelTouch    = 1u << 0;
+constexpr uint32_t kTouchCancelStylus   = 1u << 1;
+constexpr uint32_t kTouchCancelTrackpad = 1u << 2;
+constexpr uint32_t kTouchCancelMouse    = 1u << 3;
+constexpr uint32_t kTouchCancelAll      = kTouchCancelTouch | kTouchCancelStylus |
+                                          kTouchCancelTrackpad | kTouchCancelMouse;
+
+// One handoff object is shared by the touch thread and the HID sink.  The touch
+// thread binds the sleep epoch before publishing a frame; HID rechecks it after
+// reading the full seqlock snapshot so an old lift/down or tick is never acted on
+// after a sleep edge (including an immediate sleep/wake pulse).
+struct TouchHidHandoff {
+    const TouchSleepTransition *sleep = nullptr;
+    uint32_t epoch = 0u;
+    uint32_t fullCancel = 0u;
+    uint32_t delivered = 0u;
+    uint32_t deliveredDevices = 0u;
+    uint32_t remaining = 0u;
+    uint32_t pendingDevices = 0u;
+    uint32_t deferred = 0u;
+    uint32_t stylusRelease = 0u;
+    uint16_t stylusX = 0u;
+    uint16_t stylusY = 0u;
+    uint64_t captureAbs = 0ULL;
+};
+
+inline bool touchHandoffCurrent(const TouchHidHandoff &handoff) {
+    if (!handoff.sleep) return false;
+    const uint32_t current = loadTouchSleepTransition(*handoff.sleep);
+    return !touchSleeping(current) && touchSleepEpoch(current) == handoff.epoch;
+}
+
+// Touch-thread-only cancellation latch.  A full lifecycle cancel is distinct
+// from an ordinary per-slot cancelMask; it stays pending until HID acknowledges
+// delivery, and a queued stylus release is never duplicated by a later cancel.
+struct TouchLifecycleCancel {
+    bool pending = false;
+    bool stylusRelease = false;
+    uint32_t pendingDevices = 0u;
+    uint16_t stylusX = 0u;
+    uint16_t stylusY = 0u;
+    uint64_t captureAbs = 0ULL;
+
+    void deferPenRelease(uint32_t failed, uint64_t stamp) {
+        if (!failed || (pending && !pendingDevices)) return; // preserve full discovery
+        pending = true;
+        pendingDevices |= failed;
+        captureAbs = stamp;
+    }
+};
+
+inline void requestTouchLifecycleCancel(TouchLifecycleCancel &cancel, uint64_t captureAbs,
+                                        bool hadStylus, uint16_t stylusX, uint16_t stylusY) {
+    // Every new lifecycle edge must rediscover devices that became held since the
+    // previous edge.  Keep any already-queued stylus release and its coordinates.
+    cancel.pendingDevices = 0u;
+    cancel.pending = true;
+    cancel.captureAbs = captureAbs;
+    if (hadStylus && !cancel.stylusRelease) {
+        cancel.stylusRelease = true;
+        cancel.stylusX = stylusX;
+        cancel.stylusY = stylusY;
+    }
+}
+
+inline void clearTouchLifecycleCancel(TouchLifecycleCancel &cancel) {
+    cancel = TouchLifecycleCancel{};
+}
+
+inline void bindTouchLifecycleCancel(TouchHidHandoff &handoff,
+                                     const TouchLifecycleCancel &cancel,
+                                     const TouchSleepTransition &sleep) {
+    handoff.sleep = &sleep;
+    handoff.epoch = touchSleepEpoch(loadTouchSleepTransition(sleep));
+    handoff.fullCancel = 1u;
+    handoff.delivered = 0u;
+    handoff.deliveredDevices = 0u;
+    handoff.remaining = 0u;
+    handoff.pendingDevices = cancel.pendingDevices;
+    handoff.stylusRelease = cancel.stylusRelease ? 1u : 0u;
+    handoff.stylusX = cancel.stylusX;
+    handoff.stylusY = cancel.stylusY;
+    handoff.captureAbs = cancel.captureAbs;
+}
+
+inline bool ackTouchLifecycleCancel(TouchLifecycleCancel &cancel, const TouchHidHandoff &handoff) {
+    if (!cancel.pending) return false;
+    const uint32_t requested = cancel.pendingDevices;
+    const bool stylusInScope = requested == 0u || (requested & kTouchCancelStylus) != 0u;
+    if ((handoff.delivered != 0u || handoff.remaining != 0u) && stylusInScope &&
+        cancel.stylusRelease && (handoff.remaining & kTouchCancelStylus) == 0u) {
+        cancel.stylusRelease = false;
+        cancel.stylusX = 0u;
+        cancel.stylusY = 0u;
+    }
+    if (handoff.remaining != 0u) {
+        cancel.pendingDevices = handoff.remaining;
+        return false;
+    }
+    if (handoff.delivered == 0u) return false;
+    clearTouchLifecycleCancel(cancel);
+    return true;
+}
+
+inline bool touchLifecycleFullDiscovery(const TouchHidHandoff &handoff) {
+    return handoff.fullCancel != 0u && handoff.pendingDevices == 0u;
+}
+
+// A lifecycle cancel defers only the device(s) whose release is still pending.
+// Before the first HID pass the device mask is unknown, so conservatively keep
+// normal dispatch behind the cancel until the sink discovers actual state.
+inline bool touchLifecycleBlocks(const TouchLifecycleCancel &cancel, uint32_t devices) {
+    if (!cancel.pending) return false;
+    return cancel.pendingDevices == 0u || (cancel.pendingDevices & devices) != 0u;
+}
+
+inline uint32_t touchLifecycleDeferredMask(const TouchLifecycleCancel &cancel) {
+    if (!cancel.pending) return 0u;
+    return cancel.pendingDevices == 0u ? kTouchCancelAll : cancel.pendingDevices;
+}
+
+// Only the HID sink knows the mode and can split a frame across destinations.
+static inline bool canRouteFingerFrame(const TouchLifecycleCancel &cancel) {
+    constexpr uint32_t fingers = kTouchCancelTouch | kTouchCancelTrackpad | kTouchCancelMouse;
+    return (touchLifecycleDeferredMask(cancel) & fingers) != fingers;
+}
+
 inline void gestureCommand(uint32_t bit, uint8_t out[5]) {
     const uint32_t mask = ~(1u << bit);
     out[0] = kGestureCmd;
