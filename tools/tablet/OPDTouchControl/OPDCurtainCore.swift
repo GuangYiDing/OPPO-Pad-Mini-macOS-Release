@@ -965,9 +965,11 @@ struct OPDCurtainHandoff {
                            generation: UInt64, current: UInt64) -> Bool {
         guard generation == current, let onConsole else { return false }
         if !onConsole { awayGeneration = generation }
-        guard awayGeneration == generation, markerAbsent else { return false }
-        awayGeneration = nil
-        return true
+        guard awayGeneration == generation else { return false }
+        // End this transition on return even if the daemon still owns the
+        // curtain. A later daemon restart must not reuse stale evidence.
+        if onConsole || markerAbsent { awayGeneration = nil }
+        return markerAbsent
     }
 }
 

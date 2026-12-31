@@ -38,6 +38,7 @@ struct CurtainHostTest {
         check(release(true, true), "late release reconciles on return")
         check(!release(true, true), "handoff consumed only once")
         check(!release(false, false) && !release(true, false), "return while daemon owns lock")
+        check(!release(true, true), "later marker loss on same desktop is not takeover")
         check(!release(true, true, 37, 37), "next lock cannot inherit a transition")
         check(!release(false, true, 36, 37), "stale callback")
         check(release(false, true, 37, 37), "immediate takeover")
