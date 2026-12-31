@@ -228,12 +228,9 @@ static int native_db_converter(void *opaque, float db, float *scalar) {
     return 0;
 }
 
-static void reset_warm_stream(DaemonCtx *ctx,uint64_t pos,uint32_t gen) {
-    audiox_live_eq_reset(&ctx->live_eq);
-    audiox_reset_warm_stream(&ctx->live_eq.eq,&ctx->rd_pos,&ctx->in_accum_frames,
-                             &ctx->out_rd,&ctx->out_wr,pos);
-    audiox_live_eq_accept(&ctx->live_eq,&ctx->eq_mailbox,1);
-    ctx->render_io_gen=gen;
+static void sync_stream(DaemonCtx *ctx,uint64_t pos,uint32_t gen,int drift) {
+    audiox_sync_stream(&ctx->live_eq,&ctx->eq_mailbox,&ctx->render_io_gen,gen,pos,drift,
+                       &ctx->rd_pos,&ctx->in_accum_frames,&ctx->out_rd,&ctx->out_wr);
 }
 
 static void mirror_hw_volume(AudioDeviceID hw_dev, float scalar, uint32_t muted) {
@@ -277,16 +274,9 @@ static OSStatus render_callback(void *inRefCon, AudioUnitRenderActionFlags *ioAc
     // Drain SHM ring into 480-frame DSP blocks until out_fifo has enough frames
     uint32_t gen=atomic_load_explicit(&ctx->shm->io_gen,memory_order_acquire);
     uint64_t wr = atomic_load_explicit(&ctx->shm->write_frames, memory_order_acquire);
-    if (gen!=ctx->render_io_gen) {
-        if (ctx->live_eq.profile!=AUDIOX_TUNING_STOCK || ctx->live_eq.fading)
-            reset_warm_stream(ctx,wr,gen);
-        else ctx->render_io_gen=gen;
-    }
+    sync_stream(ctx,wr,gen,0);
     if (wr < ctx->rd_pos || (wr - ctx->rd_pos) > MAX_DRIFT_FRAMES) {
-        ctx->rd_pos = (wr > TARGET_PREFILL_FRAMES) ? (wr - TARGET_PREFILL_FRAMES) : 0;
-        ctx->in_accum_frames = 0;
-        if (ctx->live_eq.profile!=AUDIOX_TUNING_STOCK || ctx->live_eq.fading)
-            reset_warm_stream(ctx,ctx->rd_pos,gen);
+        sync_stream(ctx,wr > TARGET_PREFILL_FRAMES ? wr - TARGET_PREFILL_FRAMES : 0,gen,1);
     }
 
     while ((ctx->out_wr - ctx->out_rd) < need) {
@@ -356,11 +346,9 @@ static OSStatus render_callback(void *inRefCon, AudioUnitRenderActionFlags *ioAc
     }
     // If a new epoch began during this callback, discard queued old output
     // instead of allowing it into the new stream. Next callback starts clean.
-    if (ctx->live_eq.profile!=AUDIOX_TUNING_STOCK || ctx->live_eq.fading) {
-        uint32_t latest=atomic_load_explicit(&ctx->shm->io_gen,memory_order_acquire);
-        if(latest!=ctx->render_io_gen)
-            reset_warm_stream(ctx,atomic_load_explicit(&ctx->shm->write_frames,memory_order_acquire),latest);
-    }
+    uint32_t latest=atomic_load_explicit(&ctx->shm->io_gen,memory_order_acquire);
+    if(latest!=ctx->render_io_gen)
+        sync_stream(ctx,atomic_load_explicit(&ctx->shm->write_frames,memory_order_acquire),latest,0);
     atomic_store_explicit(&ctx->shm->read_frames, ctx->rd_pos, memory_order_release);
 
     uint32_t have = ctx->out_wr - ctx->out_rd;

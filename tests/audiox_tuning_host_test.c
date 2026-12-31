@@ -164,6 +164,18 @@ static void test_live_transition(void) {
     for(unsigned i=0;i<960;i++)in[i]=stock[i]=.4f;
     audiox_live_eq_render(&rt,in,stock,out,480);
     assert(!memcmp(stock,out,sizeof(out)));
+    // A native GEQ stream renders as stock. Keep queued frames within an
+    // epoch and discard them on rapid restart, mid-callback restart or drift.
+    uint32_t epoch=4,acc=61,head=22,tail=400;
+    uint64_t rd=99;
+    audiox_sync_stream(&rt,&m,&epoch,4,500,0,&rd,&acc,&head,&tail);
+    assert(head==22 && tail==400 && acc==61 && rd==99);
+    for(unsigned n=0;n<3;++n) {
+        head=22;tail=400;acc=61;
+        uint32_t observed=n==2 ? 6 : 5+n;
+        audiox_sync_stream(&rt,&m,&epoch,observed,500+n,n==2,&rd,&acc,&head,&tail);
+        assert(!head && !tail && !acc && rd==500+n && epoch==observed);
+    }
     AudioxTuningConfig custom=audiox_config_default(AUDIOX_TUNING_CUSTOM);
     PersonalEq eq;assert(audiox_config_prepare(&custom,&eq)==0);
     assert(audiox_mailbox_publish(&m,AUDIOX_TUNING_CUSTOM,&eq)==1);

@@ -99,8 +99,10 @@ Legacy startup overrides --tuning-profile stock and warm are still accepted.
   Presets are local to the current macOS user, while the selected live profile
   is a system-wide AudioX setting.
 - The virtual OplusAudioX speaker must be selected and effect bypass disabled
-  for EQ to be heard. Bypass remains exact pass-through, and the raw speaker
-  device is unaffected. Selecting a stock scene does not override a custom EQ.
+  for EQ to be heard. Bypass remains exact pass-through, and raw speaker audio
+  does not pass through the EQ. The daemon still mirrors virtual volume
+  and mute to the physical speaker on startup and volume changes, even
+  when another output is selected. Review this default before deployment.
 
 CLI examples (no restart between changes):
 ```sh

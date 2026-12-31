@@ -200,6 +200,17 @@ static inline void audiox_live_eq_reset(AudioxLiveEq *r) {
     if(r->fading){r->profile=r->next_profile;r->eq=r->next;r->fading=0;}
     peq_reset(&r->eq);r->fade_pos=0;
 }
+// Called by the render thread both before filling the FIFO and before
+// copying to the device. Native GEQ shares the vendor (stock) endpoint.
+static inline void audiox_sync_stream(AudioxLiveEq *live,AudioxEqMailbox *mailbox,
+        uint32_t *epoch,uint32_t observed,uint64_t position,int drift,
+        uint64_t *rd,uint32_t *input,uint32_t *out_rd,uint32_t *out_wr) {
+    if(!drift && *epoch==observed)return;
+    audiox_live_eq_reset(live);
+    audiox_reset_warm_stream(&live->eq,rd,input,out_rd,out_wr,position);
+    audiox_live_eq_accept(live,mailbox,1);
+    *epoch=observed;
+}
 static inline int audiox_live_eq_needs_stock(const AudioxLiveEq *r) {
     return r->profile==AUDIOX_TUNING_STOCK || (r->fading && r->next_profile==AUDIOX_TUNING_STOCK);
 }
