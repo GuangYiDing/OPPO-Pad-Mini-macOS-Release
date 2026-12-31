@@ -147,8 +147,9 @@ class NativeMetalTests(unittest.TestCase):
             (unixnu / "unixnu.local.toml").write_text("", encoding="utf-8")
             gpu = runtime / "opd2515-gpu-addon.bin"
             tc = runtime / "opd2515-owner-trust-gpu.bundle"
-            gpu.write_bytes(addon(BASE))
-            tc.write_bytes(trust([["11" * 20]]))
+            old_gpu, old_trust = addon(BASE), trust([["11" * 20]])
+            gpu.write_bytes(old_gpu)
+            tc.write_bytes(old_trust)
 
             out_dir = root / "build-5b5e2af214cd"
             bundle = out_dir / "NMAdrenoMetal.bundle"
@@ -161,7 +162,14 @@ class NativeMetalTests(unittest.TestCase):
             meta = pri.validate_gpu_addon(gpu)
             self.assertTrue(meta["has_nativemetal"])
             self.assertEqual(meta["nativemetal_component"], rev)
+            # Sidecar lives outside the signed bundle so no unsealed file is added inside NMAdrenoMetal.bundle/
+            self.assertEqual(nm.NM_METADATA, "GPUBundles/NMAdrenoMetal.gpu-build.json")
             self.assertIn(nm.NM_METADATA, meta["entries"])
+            bundle_entries = [e for e in meta["entries"] if e.startswith(nm.BUNDLE)]
+            self.assertEqual(bundle_entries, [
+                "GPUBundles/NMAdrenoMetal.bundle/Contents/Info.plist",
+                "GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal",
+            ])
 
             info = nm.status_info(unixnu)
             self.assertTrue(info["added"])
@@ -169,11 +177,16 @@ class NativeMetalTests(unittest.TestCase):
             self.assertEqual(info["component"], rev)
             self.assertEqual(info["trusted_cdhash"], HASH)
 
-            # Fail-closed on corrupted gpu-build.json inside bundle
-            (bundle / "Contents/Resources").mkdir(parents=True, exist_ok=True)
-            (bundle / "Contents/Resources/gpu-build.json").write_bytes(b'{"backend":"turnip","component":"bad"}')
+            # remove restores both runtime files byte-for-byte (including removing the sidecar)
+            nm.remove(unixnu)
+            self.assertEqual(gpu.read_bytes(), old_gpu)
+            self.assertEqual(tc.read_bytes(), old_trust)
+
+            # Fail-closed on invalid revision / malformed metadata
             with self.assertRaises(ValueError):
-                nm.put_beside(gpu, tc, bundle, HASH)
+                nm.make_gpu_build_metadata("not-a-sha")
+            with self.assertRaises(ValueError):
+                nm.validate_gpu_build_metadata(b'{"backend":"turnip","component":"bad"}')
 
     def test_documents_name_the_pinned_source(self):
         source = nm.SOURCE.removesuffix(".git")

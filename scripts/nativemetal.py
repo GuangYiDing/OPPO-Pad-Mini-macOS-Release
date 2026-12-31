@@ -50,8 +50,9 @@ GPU = "Payloads/kernel.macho.gpuaddon"
 TRUST = "Payloads/kernel.macho.trustcache"
 CONFIG = "unixnu.toml"
 BUNDLE = "GPUBundles/NMAdrenoMetal.bundle/"
-NM_METADATA_REL = "Contents/Resources/gpu-build.json"
-NM_METADATA = BUNDLE + NM_METADATA_REL
+# Sidecar outside the signed bundle (matching NativeAdrenoMetal.publish/primelist) so
+# NMAdrenoMetal.bundle remains byte-for-byte identical to the codesigned artifact.
+NM_METADATA = "GPUBundles/NMAdrenoMetal.gpu-build.json"
 FALLBACK = "GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
 ON = ["agx-nmone=0", "agx-nmv2=/"]  # agx-nmone=0 is what arms the way back to the default driver
 KEYS = ["agx-nmone", "agx-nmv2"]
@@ -120,7 +121,7 @@ def addon_member(name: str, mode: int, data: bytes) -> tuple[str, bytes]:
 
 
 def addon_without(data: bytes) -> bytes:
-    return addon_join([m for m in addon_split(data) if not m[0].startswith(BUNDLE)])
+    return addon_join([m for m in addon_split(data) if not m[0].startswith(BUNDLE) and m[0] != NM_METADATA])
 
 
 def make_gpu_build_metadata(revision: str, target: str = "macos27") -> bytes:
@@ -163,19 +164,15 @@ def bundle_revision(bundle: Path) -> str | None:
 
 def addon_with(data: bytes, bundle: Path, revision: str | None = None) -> bytes:
     files = sorted(p for p in bundle.rglob("*") if p.is_file())
-    new: list[tuple[str, bytes]] = []
-    seen_meta = False
+    new: list[tuple[str, bytes]] = [
+        addon_member(BUNDLE + p.relative_to(bundle).as_posix(), 0o755 if p.parent.name == "MacOS" else 0o644, p.read_bytes())
+        for p in files
+    ]
     rev = revision if revision is not None else bundle_revision(bundle)
-    for p in files:
-        rel = p.relative_to(bundle).as_posix()
-        body = p.read_bytes()
-        if rel == NM_METADATA_REL:
-            validate_gpu_build_metadata(body, expected_revision=rev)
-            seen_meta = True
-        new.append(addon_member(BUNDLE + rel, 0o755 if p.parent.name == "MacOS" else 0o644, body))
-    if not seen_meta and rev is not None:
-        new.append(addon_member(NM_METADATA, 0o644, make_gpu_build_metadata(rev)))
-        new.sort(key=lambda item: item[0])
+    if rev is not None:
+        meta_bytes = make_gpu_build_metadata(rev)
+        validate_gpu_build_metadata(meta_bytes, expected_revision=rev)
+        new.append(addon_member(NM_METADATA, 0o644, meta_bytes))
     return addon_join(addon_split(addon_without(data)) + new)
 
 

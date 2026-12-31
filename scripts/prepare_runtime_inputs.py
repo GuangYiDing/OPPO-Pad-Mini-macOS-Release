@@ -278,7 +278,7 @@ def _addon_records(path: Path):
         raise ValueError(f"{path}: trailing bytes after NGPUADD2 entries ({at} != {len(data)})")
 
 
-NM_GPU_METADATA = "GPUBundles/NMAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
+NM_GPU_METADATA = "GPUBundles/NMAdrenoMetal.gpu-build.json"
 
 
 def validate_gpu_addon(path: Path) -> dict:

@@ -1268,7 +1268,7 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                 [
                     ("GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal", 0o755, b"OLD_AM"),
                     ("GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal", 0o755, b"NM_BIN"),
-                    ("GPUBundles/NMAdrenoMetal.bundle/Contents/Resources/gpu-build.json", 0o644, nm_meta),
+                    ("GPUBundles/NMAdrenoMetal.gpu-build.json", 0o644, nm_meta),
                     ("sbin/BlueTool", 0o755, b"BT"),
                     ("bootshim/apfs_boot_util", 0o755, b"SHIM"),
                     ("lib/system/libsystem_kernel.dylib", 0o755, b"KRN"),
@@ -1297,7 +1297,7 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                 [
                     ("GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal", 0o755, b"AM"),
                     ("GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal", 0o755, b"NM"),
-                    ("GPUBundles/NMAdrenoMetal.bundle/Contents/Resources/gpu-build.json", 0o644, b"{bad json"),
+                    ("GPUBundles/NMAdrenoMetal.gpu-build.json", 0o644, b"{bad json"),
                 ],
             )
             with self.assertRaises(ValueError):
