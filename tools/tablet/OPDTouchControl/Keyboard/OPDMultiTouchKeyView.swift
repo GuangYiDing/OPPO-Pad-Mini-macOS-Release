@@ -612,6 +612,10 @@ final class OPDMultiTouchKeyView: NSView {
             stateMachine.clearContext()
         }
     }
+    /// True when a third-party Chinese IME (e.g. Doubao, WeType, Sogou, Squirrel) is active.
+    /// Allows a standalone Shift tap on the letters layer to pass straight through as a clean
+    /// HID Shift down->up (matching a physical Mac keyboard's native CN/EN switch).
+    var usesExternalChineseCandidates = false
     var debugTouchLogging: Bool = false
 
     private func syncEngineFlags() {
@@ -2252,7 +2256,13 @@ final class OPDMultiTouchKeyView: NSView {
                     modifierTracker.setState(.off, for: bit)
                     modifierTracker.consumeOneShots()
                 } else if !c.usedModifierAsChord {
-                    modifierTracker.toggleTap(bit: bit, timestamp: now)
+                    if bit == OPDHidMod.shift && usesExternalChineseCandidates && currentLayer == .letters {
+                        // Third-party Chinese IMEs toggle CN/EN on a clean Shift down -> Shift up tap.
+                        // Keep Shift off (no one-shot latch) so syncHeldHidState() immediately releases 0x02.
+                        modifierTracker.setState(.off, for: bit)
+                    } else {
+                        modifierTracker.toggleTap(bit: bit, timestamp: now)
+                    }
                 }
                 syncHeldHidState()
                 invalidateKeyplaneCache()

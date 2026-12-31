@@ -2583,6 +2583,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
             self.keyView.currentSourceName = self.inputSources.currentSourceName
             self.keyView.isChineseActive = self.inputSources.isChineseActive
+            self.keyView.usesExternalChineseCandidates = self.inputSources.usesExternalChineseCandidates
             self.keyView.isCapsLockOn = self.inputSources.isCapsLockOn
             self.topBarView.isChineseActive = self.inputSources.isChineseActive
             self.topBarView.usesExternalChineseCandidates = self.inputSources.usesExternalChineseCandidates
@@ -2598,6 +2599,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         inputSources.start()
         keyView.currentSourceName = inputSources.currentSourceName
         keyView.isChineseActive = inputSources.isChineseActive
+        keyView.usesExternalChineseCandidates = inputSources.usesExternalChineseCandidates
         keyView.isCapsLockOn = inputSources.isCapsLockOn
         topBarView.isChineseActive = inputSources.isChineseActive
         topBarView.usesExternalChineseCandidates = inputSources.usesExternalChineseCandidates
