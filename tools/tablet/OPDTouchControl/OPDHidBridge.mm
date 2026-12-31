@@ -361,6 +361,7 @@ static void sendCoreDockNotification(CFStringRef notif) {
 
 static NSString *const kDomainApp        = @"org.unixnu.OPDTouchControl";
 static NSString *const kDomainMultitouch = @"com.apple.AppleMultitouchTrackpad";
+static NSString *const kTopRightSwipePanelEnabled = @"TopRightSwipePanelEnabled";
 static NSString *const kNotifSetMode        = @"org.unixnu.opdtouch.SetMode";
 static NSString *const kNotifTogglePanel    = @"org.unixnu.opdtouch.TogglePanel";
 static NSString *const kNotifSetRotation    = @"org.unixnu.opdtouch.SetRotation";
@@ -763,12 +764,28 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)setSmartZoomValue:(BOOL)v                 { _cfg.enableSmartZoom = v; [self commitConfigChange]; }
 - (void)setFourFingerSingleTapToggleValue:(BOOL)v { _cfg.fourFingerSingleTapToggle = v; [self commitConfigChange]; }
 
+- (NSUserDefaults *)panelDefaults {
+    return NSUserDefaults.standardUserDefaults;
+}
+
+- (BOOL)topRightSwipePanelEnabled {
+    NSUserDefaults *defaults = [self panelDefaults];
+    return [defaults objectForKey:kTopRightSwipePanelEnabled] == nil ||
+        [defaults boolForKey:kTopRightSwipePanelEnabled];
+}
+
+- (void)setTopRightSwipePanelEnabledValue:(BOOL)enabled {
+    [[self panelDefaults] setBool:enabled forKey:kTopRightSwipePanelEnabled];
+    [self notifyStateChanged];
+}
+
 - (void)resetDefaults {
     uint8_t keepRot = _cfg.displayRotation;
     _cfg = opd2515_touch::defaultGestureConfig();
     _cfg.displayRotation = keepRot;
     _rotationAnimation = NO;
     _rotationHUD = NO;
+    [[self panelDefaults] removeObjectForKey:kTopRightSwipePanelEnabled];
     [self commitConfigChange];
 }
 
@@ -1816,6 +1833,22 @@ static void onTouchScreenRemoved(void *ctx, IOReturn res, void *sender, IOHIDDev
     return ok;
 }
 
+- (void)dispatchKernelGestureAction:(uint32_t)action {
+    if (action == opd2515_touch::kGestKeyShowDesktop) {
+        sendCoreDockNotification(CFSTR("com.apple.showdesktop.awake"));
+    } else if (action == opd2515_touch::kGestKeyLaunchpad) {
+        sendCoreDockNotification(CFSTR("com.apple.launchpad.toggle"));
+    } else if (action == opd2515_touch::kGestKeyToggleKeyboard) {
+        if (self.onToggleKeyboardRequested) self.onToggleKeyboardRequested();
+    } else if (action == opd2515_touch::kGestKeyControlCenter) {
+        if (self.topRightSwipePanelEnabled && self.onTogglePanelRequested) {
+            self.onTogglePanelRequested();
+        }
+    } else if (action == opd2515_touch::kGestKeyLockScreen) {
+        if (self.onLockScreenRequested) self.onLockScreenRequested();
+    }
+}
+
 - (void)checkKernelGestureAction {
     if (!_ctrlService) return;
     CFNumberRef aRef = (CFNumberRef)IORegistryEntryCreateCFProperty(_ctrlService, CFSTR("Opd2515GestureAction"), kCFAllocatorDefault, 0);
@@ -1825,17 +1858,7 @@ static void onTouchScreenRemoved(void *ctx, IOReturn res, void *sender, IOHIDDev
         CFNumberGetValue(aRef, kCFNumberSInt32Type, &act);
         CFNumberGetValue(sRef, kCFNumberSInt32Type, &seq);
         if (opd2515_touch::consumeKernelGestureActionSeq(_actionSeqTracker, seq)) {
-            if (act == opd2515_touch::kGestKeyShowDesktop) {
-                sendCoreDockNotification(CFSTR("com.apple.showdesktop.awake"));
-            } else if (act == opd2515_touch::kGestKeyLaunchpad) {
-                sendCoreDockNotification(CFSTR("com.apple.launchpad.toggle"));
-            } else if (act == opd2515_touch::kGestKeyToggleKeyboard) {
-                if (self.onToggleKeyboardRequested) self.onToggleKeyboardRequested();
-            } else if (act == opd2515_touch::kGestKeyControlCenter) {
-                if (self.onTogglePanelRequested) self.onTogglePanelRequested();
-            } else if (act == opd2515_touch::kGestKeyLockScreen) {
-                if (self.onLockScreenRequested) self.onLockScreenRequested();
-            }
+            [self dispatchKernelGestureAction:act];
         }
     }
     if (aRef) CFRelease(aRef);

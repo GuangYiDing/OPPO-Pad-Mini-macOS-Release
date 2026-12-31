@@ -104,6 +104,7 @@ final class TouchControlStore: ObservableObject {
     @Published var fourFingerVert: Bool = true
     @Published var fourFingerHoriz: Bool = true
     @Published var rightEdgeNotif: Bool = true
+    @Published var topRightSwipePanelEnabled: Bool = true
     @Published var showDesktopPinch: Bool = true
     @Published var smartZoom: Bool = true
     @Published var fourFingerSingleTapToggle: Bool = false
@@ -221,6 +222,7 @@ final class TouchControlStore: ObservableObject {
         fourFingerVert = bridge.fourFingerVert
         fourFingerHoriz = bridge.fourFingerHoriz
         rightEdgeNotif = bridge.rightEdgeNotif
+        topRightSwipePanelEnabled = bridge.topRightSwipePanelEnabled
         showDesktopPinch = bridge.showDesktopPinch
         smartZoom = bridge.smartZoom
         fourFingerSingleTapToggle = bridge.fourFingerSingleTapToggle
