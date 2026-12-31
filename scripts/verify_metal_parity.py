@@ -27,7 +27,9 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import re
+import secrets
 import shlex
 import struct
 import subprocess
@@ -557,8 +559,10 @@ def evaluate_system_health(before: dict[str, Any], after: dict[str, Any]) -> dic
 # ---------------------------------------------------------------------------
 
 
-def extract_opdmark_summary(doc: dict[str, Any]) -> dict[str, Any]:
+def extract_opdmark_summary(doc: Any) -> dict[str, Any]:
     """Normalize a real OPDMarkReport JSON (`summary` + `results`) into category scores and pass status."""
+    if not isinstance(doc, dict):
+        return {"ok": False, "overall_score": None, "modules": {}, "error": "OPDMark payload is not a JSON object"}
     if doc.get("ok") is False and "summary" not in doc and "results" not in doc and "modules" not in doc:
         return {"ok": False, "overall_score": None, "modules": {}, "error": doc.get("error") or "opdmark failed"}
     modules: dict[str, dict[str, Any]] = {}
@@ -600,30 +604,39 @@ def extract_opdmark_summary(doc: dict[str, Any]) -> dict[str, Any]:
     # Pre-normalized dict passthrough
     if isinstance(doc.get("modules"), dict):
         mods = doc["modules"]
-        mods_ok = all(not (isinstance(m, dict) and m.get("status") == "FAIL") for m in mods.values())
+        mods_ok = all(isinstance(m, dict) and m.get("status") != "FAIL" for m in mods.values())
         return {
             "ok": bool(doc.get("ok", True)) and mods_ok and bool(mods),
             "overall_score": doc.get("overall_score"),
-            "modules": mods,
+            "modules": {k: v for k, v in mods.items() if isinstance(v, dict)},
         }
     return {"ok": False, "overall_score": None, "modules": {}, "error": "unrecognized OPDMark schema"}
 
 
-def extract_gpubench_summary(doc: dict[str, Any]) -> dict[str, Any]:
+def extract_gpubench_summary(doc: Any) -> dict[str, Any]:
     """Normalize an nm-gpubench JSON report into per-scenario pass flags and median latencies."""
-    if isinstance(doc.get("scenarios"), dict):
-        sc_map = doc["scenarios"]
-        all_sc_pass = bool(sc_map) and all(
-            isinstance(v, dict) and bool(v.get("pass")) for v in sc_map.values()
+    if not isinstance(doc, dict):
+        return {"all_pass": False, "scenarios": {}, "error": "nm-gpubench payload is not a JSON object"}
+    raw_scenarios = doc.get("scenarios")
+    if isinstance(raw_scenarios, dict):
+        all_sc_pass = bool(raw_scenarios) and all(
+            isinstance(v, dict) and bool(v.get("pass")) for v in raw_scenarios.values()
         )
         return {
             "all_pass": bool(doc.get("all_pass")) and all_sc_pass,
-            "scenarios": sc_map,
+            "scenarios": raw_scenarios,
         }
+    if not isinstance(raw_scenarios, list):
+        return {"all_pass": False, "scenarios": {}, "error": "unrecognized nm-gpubench scenarios schema"}
     scenarios: dict[str, dict[str, Any]] = {}
-    for sc in doc.get("scenarios", []):
+    malformed = False
+    for sc in raw_scenarios:
+        if not isinstance(sc, dict):
+            malformed = True
+            continue
         name = str(sc.get("name") or "")
         if not name:
+            malformed = True
             continue
         wall_p50 = (sc.get("wall_ms") or {}).get("p50") if isinstance(sc.get("wall_ms"), dict) else None
         gpu_p50 = (sc.get("gpu_ms") or {}).get("p50") if isinstance(sc.get("gpu_ms"), dict) else None
@@ -633,8 +646,9 @@ def extract_gpubench_summary(doc: dict[str, Any]) -> dict[str, Any]:
             "wall_p50_ms": float(wall_p50) if isinstance(wall_p50, (int, float)) else None,
             "gpu_p50_ms": float(gpu_p50) if isinstance(gpu_p50, (int, float)) else None,
         }
+    all_sc_pass = bool(scenarios) and not malformed and all(v["pass"] for v in scenarios.values())
     return {
-        "all_pass": bool(doc.get("all_pass")) and bool(scenarios),
+        "all_pass": bool(doc.get("all_pass")) and all_sc_pass,
         "scenarios": scenarios,
     }
 
@@ -657,8 +671,10 @@ def extract_glcheck_summary(text_or_doc: Any) -> dict[str, Any]:
     return {"passed": passed, "failed": failed, "ok": failed == 0 and passed > 0}
 
 
-def extract_low_fps_summary(doc: dict[str, Any]) -> dict[str, Any]:
+def extract_low_fps_summary(doc: Any) -> dict[str, Any]:
     """Normalize real bench_low_fps.py JSON (`results: [{label, scenario, app.avg_fps, fb_perf.distinct_fps}]`)."""
+    if not isinstance(doc, dict):
+        return {"ok": False, "scenarios": {}, "error": "bench_low_fps payload is not a JSON object"}
     if doc.get("ok") is False and "results" not in doc and "scenarios" not in doc:
         return {"ok": False, "scenarios": {}, "error": doc.get("error") or "bench_low_fps failed"}
     scenarios: dict[str, float] = {}
@@ -686,8 +702,10 @@ def extract_low_fps_summary(doc: dict[str, Any]) -> dict[str, Any]:
     return {"ok": False, "scenarios": {}, "error": "unrecognized bench_low_fps schema"}
 
 
-def extract_daily_workload_summary(doc: dict[str, Any]) -> dict[str, Any]:
+def extract_daily_workload_summary(doc: Any) -> dict[str, Any]:
     """Normalize real daily_workload.py report.json (`phases`, `slo_result`) into steady power W & max die temp C."""
+    if not isinstance(doc, dict):
+        return {"ok": False, "steady_power_w": None, "tsens_max_c": None, "smmu_err_max": None, "error": "daily_workload payload is not a JSON object"}
     if doc.get("ok") is False and "phases" not in doc and "steady_power_w" not in doc:
         return {"ok": False, "steady_power_w": None, "tsens_max_c": None, "smmu_err_max": None}
     if isinstance(doc.get("phases"), list):
@@ -830,14 +848,23 @@ def companions_all_ok(companions: dict[str, Any]) -> tuple[bool, list[str]]:
     return (len(failed) == 0, failed)
 
 
+def make_remote_temp_paths(run_token: str | None = None) -> dict[str, str]:
+    """Generate per-run unique remote /tmp paths to avoid cross-run clobbering."""
+    tok = sanitize_tag(run_token, default="run") if run_token else f"{os.getpid()}_{secrets.token_hex(4)}"
+    prefix = f"/tmp/opd2515_mp_{tok}"
+    return {
+        "bin": f"{prefix}_bin",
+        "mtlb22": f"{prefix}_v22.metallib",
+        "parity_json": f"{prefix}_parity.json",
+        "opdmark_json": f"{prefix}_opdmark.json",
+        "gpubench_json": f"{prefix}_gpubench.json",
+    }
+
+
 def need_exclusive_lease(args: argparse.Namespace) -> bool:
-    """Return True whenever serial console or GUI/benchmark workload requires an exclusive-ui lease."""
-    return (
-        not getattr(args, "no_serial", False)
-        or bool(getattr(args, "with_opdmark", False))
-        or bool(getattr(args, "with_low_fps", False))
-        or bool(getattr(args, "with_daily_workload", None))
-    )
+    """Return True: verify_metal_parity.py deploys and runs GPU/MPS workloads, requiring exclusive-ui per device_lease.py."""
+    _ = args
+    return True
 
 
 def compute_lease_ttl(args: argparse.Namespace) -> int:
@@ -1124,8 +1151,8 @@ def compare_reports(
         "blockers": blockers,
         "blocked_reasons": blocked_reasons,
         "warnings": warnings,
-        "baseline_plugin": (baseline_a.get("parity", baseline_a).get("device") or {}).get("metal_plugin_name"),
-        "candidate_plugin": (candidate_b.get("parity", candidate_b).get("device") or {}).get("metal_plugin_name"),
+        "baseline_plugin": (parity_a.get("device") if isinstance(parity_a.get("device"), dict) else {}).get("metal_plugin_name"),
+        "candidate_plugin": (parity_b.get("device") if isinstance(parity_b.get("device"), dict) else {}).get("metal_plugin_name"),
         "summary": {
             "total_cases": len(case_diffs),
             "regressions": len(regressions),
@@ -1262,12 +1289,15 @@ def _read_serial_snapshot() -> dict[str, Any]:
         sys.executable,
         str(ROOT / "scripts" / "usb_console.py"),
         "--no-lease",
+        "--wait", "5",
+        "--tail", "0.2",
         "--step", r"exec:gpu status::\[gpu\].*CB0_FSR=::6",
         "--step", r"exec:gpu cpulock::\[agx\] cpulock=::6",
         "--step", r"exec:sys snap::\[sys\] snap:.*::6",
-        "--seconds", "0.5",
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    res = _run_subprocess_safe(cmd, timeout=30)
+    if res.returncode != 0 and not res.stdout.strip():
+        return {}
     return parse_serial_snapshot(res.stdout + "\n" + res.stderr)
 
 
@@ -1304,13 +1334,15 @@ print(json.dumps({"pids": pids, "ips_count": ips}))
 
 
 def _run_subprocess_safe(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
-    """Run a subprocess capturing output and turning TimeoutExpired into returncode=124 so post-run telemetry still executes."""
+    """Run a subprocess capturing output and turning TimeoutExpired/OSError into non-zero exit so post-run telemetry still executes."""
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         return subprocess.CompletedProcess(cmd, 124, stdout=out, stderr=(err + "\n[TIMEOUT]").strip())
+    except OSError as exc:
+        return subprocess.CompletedProcess(cmd, 127, stdout="", stderr=f"[OSERROR] {exc}")
 
 
 def _run_local(args: argparse.Namespace) -> int:
@@ -1366,43 +1398,54 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
     before_serial = _read_serial_snapshot() if not args.no_serial else {}
     before_health = _read_remote_health(target)
 
-    with bin_path.open("rb") as fh:
-        subprocess.run(
-            ["ssh", *_ssh_opts(), target, f"cat > {REMOTE_BIN} && chmod +x {REMOTE_BIN}"],
-            stdin=fh, check=True, timeout=30,
-        )
-    if mtlb_path and mtlb_path.is_file():
-        with mtlb_path.open("rb") as fh:
+    remote_paths = make_remote_temp_paths()
+    remote_bin = remote_paths["bin"]
+    remote_mtlb = remote_paths["mtlb22"]
+    remote_json = remote_paths["parity_json"]
+    try:
+        with bin_path.open("rb") as fh:
             subprocess.run(
-                ["ssh", *_ssh_opts(), target, f"cat > {REMOTE_MTLB22}"],
+                ["ssh", *_ssh_opts(), target, f"cat > {shlex.quote(remote_bin)} && chmod +x {shlex.quote(remote_bin)}"],
                 stdin=fh, check=True, timeout=30,
             )
+        if mtlb_path and mtlb_path.is_file():
+            with mtlb_path.open("rb") as fh:
+                subprocess.run(
+                    ["ssh", *_ssh_opts(), target, f"cat > {shlex.quote(remote_mtlb)}"],
+                    stdin=fh, check=True, timeout=30,
+                )
 
-    remote_json = "/tmp/opd2515_verify_metal_parity.json"
-    remote_args = [REMOTE_BIN, "--json", remote_json]
-    if mtlb_path and mtlb_path.is_file():
-        remote_args.extend(["--mtlb22", REMOTE_MTLB22])
-    if args.only:
-        remote_args.extend(["--only", args.only])
-    if args.no_window:
-        remote_args.append("--no-window")
-    remote_cmd = (
-        f"rm -f {remote_json}; {shlex.join(remote_args)}; rc=$?; "
-        f"rm -f {REMOTE_BIN} {REMOTE_MTLB22}; exit $rc"
-    )
+        remote_args = [remote_bin, "--json", remote_json]
+        if mtlb_path and mtlb_path.is_file():
+            remote_args.extend(["--mtlb22", remote_mtlb])
+        if args.only:
+            remote_args.extend(["--only", args.only])
+        if args.no_window:
+            remote_args.append("--no-window")
+        remote_cmd = (
+            f"rm -f {shlex.quote(remote_json)}; {shlex.join(remote_args)}; rc=$?; "
+            f"rm -f {shlex.quote(remote_bin)} {shlex.quote(remote_mtlb)}; exit $rc"
+        )
 
-    t0 = time.monotonic()
-    run_res = _run_subprocess_safe(["ssh", *_ssh_opts(), target, remote_cmd], timeout=240)
-    elapsed_s = round(time.monotonic() - t0, 2)
+        t0 = time.monotonic()
+        run_res = _run_subprocess_safe(["ssh", *_ssh_opts(), target, remote_cmd], timeout=240)
+        elapsed_s = round(time.monotonic() - t0, 2)
 
-    raw_json_res = _run_subprocess_safe(
-        ["ssh", *_ssh_opts(), target, f"cat {remote_json} 2>/dev/null; rm -f {remote_json} {REMOTE_BIN} {REMOTE_MTLB22}"],
-        timeout=20,
-    )
-    try:
-        parity = json.loads(raw_json_res.stdout) if raw_json_res.stdout.strip() else parse_parity_stdout(run_res.stdout)
-    except ValueError:
-        parity = parse_parity_stdout(run_res.stdout)
+        raw_json_res = _run_subprocess_safe(
+            ["ssh", *_ssh_opts(), target, f"cat {shlex.quote(remote_json)} 2>/dev/null"],
+            timeout=20,
+        )
+        try:
+            loaded_parity = json.loads(raw_json_res.stdout) if raw_json_res.stdout.strip() else None
+            parity = loaded_parity if isinstance(loaded_parity, dict) else parse_parity_stdout(run_res.stdout)
+        except ValueError:
+            parity = parse_parity_stdout(run_res.stdout)
+    finally:
+        _run_subprocess_safe(
+            ["ssh", *_ssh_opts(), target,
+             f"rm -f {shlex.quote(remote_json)} {shlex.quote(remote_bin)} {shlex.quote(remote_mtlb)}"],
+            timeout=15,
+        )
 
     companions: dict[str, Any] = {}
     if args.with_macos_apis:
@@ -1430,14 +1473,14 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
             companions["verify_macos_apis"] = {"ok": False, "exit_code": api_res.returncode}
 
     if args.with_opdmark:
-        om_remote_json = "/tmp/opdmark-parity.json"
+        om_remote_json = remote_paths["opdmark_json"]
         om_cmd = (
-            f"rm -f {om_remote_json}; {shlex.quote(args.opdmark_bin)} --cli --mode standard "
-            f"--only gpu,memory,display,ai_vision,web,media --json {om_remote_json}"
+            f"rm -f {shlex.quote(om_remote_json)}; {shlex.quote(args.opdmark_bin)} --cli --mode standard "
+            f"--only gpu,memory,display,ai_vision,web,media --json {shlex.quote(om_remote_json)}"
         )
         om_res = _run_subprocess_safe(["ssh", *_ssh_opts(), target, om_cmd], timeout=300)
         om_cat = _run_subprocess_safe(
-            ["ssh", *_ssh_opts(), target, f"cat {om_remote_json} 2>/dev/null; rm -f {om_remote_json}"],
+            ["ssh", *_ssh_opts(), target, f"cat {shlex.quote(om_remote_json)} 2>/dev/null; rm -f {shlex.quote(om_remote_json)}"],
             timeout=20,
         )
         try:
@@ -1448,11 +1491,11 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
             companions["opdmark"] = {"ok": False, "exit_code": om_res.returncode, "modules": {}}
 
     if args.with_gpubench:
-        gb_remote_json = "/tmp/nm-gpubench-parity.json"
-        gb_cmd = f"rm -f {gb_remote_json}; {shlex.quote(args.with_gpubench)} --iters 60 --warmup 5 --json {gb_remote_json}"
+        gb_remote_json = remote_paths["gpubench_json"]
+        gb_cmd = f"rm -f {shlex.quote(gb_remote_json)}; {shlex.quote(args.with_gpubench)} --iters 60 --warmup 5 --json {shlex.quote(gb_remote_json)}"
         gb_res = _run_subprocess_safe(["ssh", *_ssh_opts(), target, gb_cmd], timeout=300)
         gb_cat = _run_subprocess_safe(
-            ["ssh", *_ssh_opts(), target, f"cat {gb_remote_json} 2>/dev/null; rm -f {gb_remote_json}"],
+            ["ssh", *_ssh_opts(), target, f"cat {shlex.quote(gb_remote_json)} 2>/dev/null; rm -f {shlex.quote(gb_remote_json)}"],
             timeout=20,
         )
         try:
@@ -1667,8 +1710,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["ok"] else 1
 
     if args.cmd == "build":
-        bin_p = compile_parity_suite(args.out_dir / "verify_metal_parity", arch=args.arch)
-        mtlb_p = build_mtlb22_fixture(args.out_dir / "parity_v22.metallib")
+        out_dir_b = Path(args.out_dir).resolve()
+        bin_p = compile_parity_suite(out_dir_b / "verify_metal_parity", arch=args.arch)
+        mtlb_cand = out_dir_b / "parity_v22.metallib"
+        mtlb_p = build_mtlb22_fixture(mtlb_cand)
+        if mtlb_p is None:
+            mtlb_cand.unlink(missing_ok=True)
         info = {"ok": True, "binary": str(bin_p), "mtlb22": str(mtlb_p) if mtlb_p else None}
         if args.json:
             print(json.dumps(info, ensure_ascii=False, indent=2))

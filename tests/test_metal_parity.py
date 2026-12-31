@@ -405,10 +405,20 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertFalse(vmp.extract_daily_workload_summary(dw_inv_fail)["ok"])
         self.assertEqual(vmp.compare_reports(a, b_ok, daily_b=dw_inv_fail)["verdict"], "NO_GO")
 
-        # Pre-normalized gpubench dict with empty scenarios or a failing scenario must fail closed
+        # Pre-normalized and raw list gpubench schemas must fail closed on failing/malformed scenarios
         self.assertFalse(vmp.extract_gpubench_summary({"all_pass": True, "scenarios": {}})["all_pass"])
         self.assertFalse(vmp.extract_gpubench_summary({"all_pass": True, "scenarios": {"s1": {"pass": False}}})["all_pass"])
+        self.assertFalse(vmp.extract_gpubench_summary({"all_pass": True, "scenarios": [{"name": "s1", "pass": False}]})["all_pass"])
+        self.assertFalse(vmp.extract_gpubench_summary({"all_pass": True, "scenarios": None})["all_pass"])
+        self.assertFalse(vmp.extract_gpubench_summary({"all_pass": True, "scenarios": ["bad"]})["all_pass"])
+        self.assertFalse(vmp.extract_gpubench_summary([])["all_pass"])
         self.assertEqual(vmp.compare_reports(a, b_ok, gpubench_b={"all_pass": True, "scenarios": {}})["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, b_ok, gpubench_b={"all_pass": True, "scenarios": [{"name": "s1", "pass": False}]})["verdict"], "NO_GO")
+
+        # Non-dict modules inside pre-normalized OPDMark and non-dict parity block must not crash
+        self.assertFalse(vmp.extract_opdmark_summary({"ok": True, "modules": {"gpu": "FAIL"}})["ok"])
+        self.assertEqual(vmp.compare_reports(a, b_ok, opdmark_b={"ok": True, "modules": {"gpu": "FAIL"}})["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports({"parity": None}, b_ok)["verdict"], "BLOCKED")
 
         # 5. Missing parity cases -> BLOCKED
         self.assertEqual(vmp.compare_reports({"parity": {"cases": []}}, b_ok)["verdict"], "BLOCKED")
@@ -480,11 +490,11 @@ class MetalParityHostTests(unittest.TestCase):
             def fake_subproc_timeout(cmd, **kwargs):
                 if isinstance(cmd, list) and cmd[0] == "ssh" and "cat >" in cmd[-1]:
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-                if isinstance(cmd, list) and cmd[0] == "ssh" and vmp.REMOTE_BIN in cmd[-1] and "rm -f /tmp/opd2515_verify_metal_parity.json;" in cmd[-1]:
+                if isinstance(cmd, list) and cmd[0] == "ssh" and "--json" in cmd[-1] and "opd2515_mp_" in cmd[-1]:
                     raise subprocess.TimeoutExpired(cmd, 240, output="partial", stderr="hung")
                 if isinstance(cmd, list) and len(cmd) > 1 and "bench_low_fps.py" in cmd[1]:
                     lf_tag = cmd[cmd.index("--tag") + 1]
-                    (out_dir / f"{lf_tag}.json").write_text("{truncated-json", encoding="utf-8")
+                    (out_dir / f"{lf_tag}.json").write_text("[]", encoding="utf-8")
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
@@ -509,6 +519,18 @@ class MetalParityHostTests(unittest.TestCase):
             self.assertEqual(rep_j["exit_code"], 124)
             self.assertFalse(rep_j["ok"])
             self.assertFalse(rep_j["companions"]["bench_low_fps"]["ok"])
+
+        # _read_serial_snapshot survives TimeoutExpired / OSError and returns empty snapshot so evaluate_serial_invariants fails closed
+        with patch.object(vmp.subprocess, "run", side_effect=subprocess.TimeoutExpired(["usb_console.py"], 30)):
+            snap_to = vmp._read_serial_snapshot()
+        self.assertEqual(snap_to, {})
+        self.assertFalse(vmp.evaluate_serial_invariants({}, snap_to)["ok"])
+
+        # Per-run unique remote temp paths avoid cross-run /tmp collisions
+        p1 = vmp.make_remote_temp_paths()
+        p2 = vmp.make_remote_temp_paths()
+        self.assertNotEqual(p1["bin"], p2["bin"])
+        self.assertNotEqual(p1["parity_json"], p2["parity_json"])
 
         # _run_local unlinks stale <tag>-parity-raw.json before running and falls back on malformed JSON
         with tempfile.TemporaryDirectory() as td:
@@ -567,12 +589,12 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertGreaterEqual(mm_src.count("std::isfinite("), 3)
 
     def test_lease_mode_and_ttl_helpers(self) -> None:
-        # Pure --no-serial without GUI/serial companions -> shared-ro
-        ns_ro = argparse.Namespace(no_serial=True, with_opdmark=False, with_low_fps=False, with_daily_workload=None, with_macos_apis=False, with_gpubench=None, with_glcheck=None)
-        self.assertFalse(vmp.need_exclusive_lease(ns_ro))
-        self.assertEqual(vmp.compute_lease_ttl(ns_ro), 600)
+        # Deploying & running GPU/MPS parity workloads always requires exclusive-ui per device_lease.py
+        ns_base = argparse.Namespace(no_serial=True, with_opdmark=False, with_low_fps=False, with_daily_workload=None, with_macos_apis=False, with_gpubench=None, with_glcheck=None)
+        self.assertTrue(vmp.need_exclusive_lease(ns_base))
+        self.assertEqual(vmp.compute_lease_ttl(ns_base), 600)
 
-        # --no-serial combined with --with-low-fps or --with-daily-workload MUST escalate to exclusive-ui & extend TTL
+        # Adding companion suites extends TTL appropriately
         ns_ex = argparse.Namespace(no_serial=True, with_opdmark=True, with_low_fps=True, with_daily_workload="v2_s1_native_120hz,l2_multiapp_heavy", with_macos_apis=True, with_gpubench=None, with_glcheck=None)
         self.assertTrue(vmp.need_exclusive_lease(ns_ex))
         self.assertGreaterEqual(vmp.compute_lease_ttl(ns_ex), 2400)

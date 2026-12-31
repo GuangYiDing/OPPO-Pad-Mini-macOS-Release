@@ -152,7 +152,7 @@ static bool readbackTextureBGRA8(id<MTLDevice> dev,
     const NSUInteger h = tex.height;
     const NSUInteger bpr = ((w * 4 + 255) / 256) * 256;
     id<MTLBuffer> buf = [dev newBufferWithLength:bpr * h options:MTLResourceStorageModeShared];
-    if (!buf) return false;
+    if (!buf || !buf.contents) return false;
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     [blit copyFromTexture:tex
