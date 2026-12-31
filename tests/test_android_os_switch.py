@@ -14,6 +14,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE_SH = ROOT / "tools" / "android" / "opd-switch" / "opd_switch_core.sh"
@@ -31,6 +32,29 @@ GUID_EFI_EF00 = bytes([
     0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
     0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
 ])
+
+
+def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
+    resolved: dict[str, str] = {}
+    for name in tool_names:
+        path = shutil.which(name)
+        if not path:
+            raise unittest.SkipTest(f"JDK tool {name} not available on host")
+        probe_flag = "-help" if name == "keytool" else "-version"
+        try:
+            probe = subprocess.run(
+                [path, probe_flag],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise unittest.SkipTest(f"JDK tool {name} is not usable on host")
+        if probe.returncode != 0:
+            detail = (probe.stderr or probe.stdout or "nonzero exit status").strip()
+            raise unittest.SkipTest(f"JDK tool {name} is not usable on host: {detail}")
+        resolved[name] = path
+    return resolved
 
 
 def make_fat32_vbr() -> bytes:
@@ -455,11 +479,64 @@ class AndroidOsSwitchTests(unittest.TestCase):
         self.assertIn("rolling back efisp", res.stderr)
         self.assertEqual(self.m.efisp.read_bytes(), before)
 
+    @mock.patch.object(shutil, "which", return_value="/usr/bin/javac")
+    @mock.patch.object(
+        subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess(
+            args=["/usr/bin/javac", "-version"],
+            returncode=1,
+            stdout="",
+            stderr="Unable to locate a Java Runtime.\n",
+        ),
+    )
+    def test_jdk_stub_javac_skips_cleanly(self, _run, _which) -> None:
+        with self.assertRaises(unittest.SkipTest):
+            _require_usable_jdk_tools("javac")
+
+    @mock.patch.object(shutil, "which", return_value=None)
+    def test_missing_javac_skips_cleanly(self, _which) -> None:
+        with self.assertRaises(unittest.SkipTest):
+            _require_usable_jdk_tools("javac")
+
+    @mock.patch.object(
+        shutil,
+        "which",
+        side_effect=lambda name: "/usr/bin/javac" if name == "javac" else None,
+    )
+    @mock.patch.object(
+        subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess(args=["/usr/bin/javac", "-version"], returncode=0),
+    )
+    def test_missing_keytool_skips_cleanly(self, _run, _which) -> None:
+        with self.assertRaises(unittest.SkipTest):
+            _require_usable_jdk_tools("javac", "keytool")
+
+    @mock.patch.object(
+        shutil,
+        "which",
+        side_effect=lambda name: f"/jdk/bin/{name}",
+    )
+    @mock.patch.object(
+        subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess(args=["tool", "-version"], returncode=0),
+    )
+    def test_working_javac_and_keytool_proceed(self, run_mock, _which) -> None:
+        self.assertEqual(
+            _require_usable_jdk_tools("javac", "keytool"),
+            {"javac": "/jdk/bin/javac", "keytool": "/jdk/bin/keytool"},
+        )
+        self.assertEqual(
+            [call.args[0] for call in run_mock.call_args_list],
+            [["/jdk/bin/javac", "-version"], ["/jdk/bin/keytool", "-help"]],
+        )
+
     def test_android_companion_java_core_host_suite(self) -> None:
-        javac = shutil.which("javac")
-        java = shutil.which("java")
-        if not javac or not java:
-            self.skipTest("JDK (javac/java) not available on host")
+        jdk = _require_usable_jdk_tools("javac", "java")
+        javac = jdk["javac"]
+        java = jdk["java"]
         cls_dir = self.tmp / "java_cls"
         cls_dir.mkdir()
         comp = subprocess.run(
@@ -503,8 +580,9 @@ class AndroidOsSwitchTests(unittest.TestCase):
             )
             if cand
         )
-        if not sdk_found or not shutil.which("javac") or not shutil.which("keytool"):
+        if not sdk_found:
             self.skipTest("Android SDK build-tools or JDK not installed on host")
+        _require_usable_jdk_tools("javac", "keytool")
         out_apk = self.tmp / "opd2515-os-switch.apk"
         res = subprocess.run(
             ["bash", str(BUILD_APK_SH), str(out_apk)],
