@@ -76,6 +76,40 @@ class SoundRestWiringTests(unittest.TestCase):
                       "if (gMicGraphs) micGraphsDown(", "(gMicRests || !recorded) && gMicPrmVoted", "&gMicLiveBusy, 0u")
         self.assertEqual(self.stage6.count("runMicCapture("), 1 + 1 + self.stage6.count("runMicCapture() refuses"))
 
+    def test_stale_map_handle_and_write_read_error_recovery_wired(self) -> None:
+        gpr_state = function_body(self.rproc, "void gprStateCb(void *, int up) {")
+        self.assertIn("gAud.mapHandle = 0", gpr_state)
+        self.assertIn("gAud.amdbRegistered = false", gpr_state)
+
+        gpr_rx = function_body(self.rproc, "void gprRecvCb(void *, const uint8_t *data, uint32_t len) {")
+        self.in_order(gpr_rx, "gDpAudWriteHealth.onWriteDone(", "gAudWriteHealth.onWriteDone(",
+                      "WriteDoneAction::Ok", "&gAud.lastWriteDoneMs")
+
+        pump = function_body(self.rproc, "void audioPumpTick() {")
+        self.assertIn("gAudWriteHealth.shouldPump()", pump)
+
+        dp_tick = function_body(self.rproc, "void dpAudioTick() {")
+        self.in_order(dp_tick, "shouldDpDeferForSpeakerRecovery(", "gDpAudWriteHealth.shouldPump()")
+
+        dp_close = function_body(self.rproc, "void dpAudioCloseGraphs(const char *why) {")
+        self.in_order(dp_close, "if (gGprChan && gGprUp) {", "} else {", "gDpAud.feOpen = false;", "gDpAud.beOpen = false;")
+
+        down = function_body(self.rproc, "void audioGraphsDown(bool keepBuffer) {")
+        self.in_order(down, "teardownErr", "gAud.amdbRegistered = false", "shouldInvalidateMapHandle(")
+
+        tfa_down = function_body(self.rproc, "void tfaTeardownGraphsKeepSmmu() {")
+        self.assertIn("shouldInvalidateMapHandle(", tfa_down)
+
+        mic_cb = function_body(self.stage6, "void micCapReadDoneCb(uint64_t addr, uint32_t bytes, uint32_t status) {")
+        self.in_order(mic_cb, "gMicCap.readHealth.onReadDone(status)", "MicReadAction::Abort",
+                      "shouldSignalAutoMicAbort(", "&gMicCap.goodPeriods")
+
+        capture = function_body(self.stage6, "bool runMicCapture(bool liveContinuous) {")
+        self.assertIn('opd2515_adsp_send_gpr_sync(pkt, n, "START(mic)", &st, &op) == 0 || __atomic_load_n(&gMicCap.goodPeriods', capture)
+
+        mic_flows = function_body(self.stage6, 'extern "C" int opd2515_mic_flows(void) {')
+        self.assertIn("gMicCap.goodPeriods", mic_flows)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -361,6 +361,151 @@ static inline bool decodeQmiRespResult(const uint8_t *data,
     return false;
 }
 
+// AudioReach SHMEM handle invalidation guard: only invalidate/unmap the shared buffer handle
+// when no DisplayPort audio graph and no microphone capture graph is using it.
+static inline bool shouldInvalidateMapHandle(bool invalidateRequested, bool dpActive, uint32_t micState) {
+    return invalidateRequested && !dpActive && micState == 0u;
+}
+
+// DP audio shares gAud.mapHandle with speaker playback. While speaker playback is in (or about to enter)
+// PDR recovery, defer DP reopen/recovery so DP does not reopen against the stale handle or burn its
+// own recovery budget before speaker StopPlay invalidates and remaps the shared handle.
+static inline bool shouldDpDeferForSpeakerRecovery(bool spkRunning,
+                                                   bool spkRecovering,
+                                                   bool spkPumpBlocked,
+                                                   bool spkRecoverPending) {
+    return spkRunning && (spkRecovering || spkPumpBlocked || spkRecoverPending);
+}
+
+// Whenever speaker StopPlay is invalidating the shared mapHandle, close any open DP graphs first
+// (even if idle or freshly reopened) so shouldInvalidateMapHandle() succeeds and DP reopens cleanly
+// once StartPlay remaps the handle.
+static inline bool shouldCloseDpForSpeakerRecovery(bool dpOpen, bool forceInvalidateMap) {
+    return dpOpen && forceInvalidateMap;
+}
+
+// Only signal SoundRest to auto-restart mic after a READ_DONE abort for managed live mic sessions
+// that were NOT already being stopped by the user (`s6 mic stop`) or running by hand.
+static inline bool shouldSignalAutoMicAbort(bool liveMode, bool byHand, bool stopAlreadyRequested) {
+    return liveMode && !byHand && !stopAlreadyRequested;
+}
+
+// Bounded consecutive AR_OP_WRITE_DONE error tracker + spin-loop circuit breaker (speaker & DP audio).
+// Prevents tight ~14k pkt/s GPR spin-loops after AudioPD PDR invalidates the SHMEM mapHandle while
+// capping recovery attempts so a permanently wedged DSP never thrashes amplifiers or codec resets.
+static constexpr uint32_t kAudioWriteErrThresh          = 8u;     // 1 full 8-slot playback ring
+static constexpr uint32_t kAudioWriteMaxRecoveries      = 3u;     // consecutive recoveries without a good write
+static constexpr uint64_t kAudioWriteRecoverCooldownMs  = 2000u;  // 2s -> 4s -> 8s exponential backoff
+
+enum class WriteDoneAction : uint8_t { Ok, TransientErr, TriggerRecover, Throttle };
+
+struct AudioWriteHealth {
+    uint32_t consecErrs           = 0u;
+    uint32_t lastErrStatus        = 0u;
+    uint32_t consecFailRecoveries = 0u;
+    uint32_t totalRecoveries      = 0u;
+    uint64_t nextRecoverMs        = 0u;
+    bool     pumpBlocked          = false;
+    bool     recoverPending       = false;
+
+    WriteDoneAction onWriteDone(uint32_t status, uint64_t nowMs) {
+        (void)nowMs;
+        if (status == 0u) {
+            consecErrs = 0u;
+            lastErrStatus = 0u;
+            consecFailRecoveries = 0u;
+            nextRecoverMs = 0u;
+            pumpBlocked = false;
+            recoverPending = false;
+            return WriteDoneAction::Ok;
+        }
+        if (consecErrs < 0xffffffffu) consecErrs++;
+        lastErrStatus = status;
+        if (consecErrs < kAudioWriteErrThresh) return WriteDoneAction::TransientErr;
+        pumpBlocked = true;
+        if (consecFailRecoveries < kAudioWriteMaxRecoveries) {
+            recoverPending = true;
+            return WriteDoneAction::TriggerRecover;
+        }
+        recoverPending = false;
+        return WriteDoneAction::Throttle;
+    }
+
+    bool shouldPump() const { return !pumpBlocked; }
+
+    bool needsRecover(uint64_t nowMs) const {
+        return recoverPending && consecFailRecoveries < kAudioWriteMaxRecoveries &&
+               (nextRecoverMs == 0u || nowMs >= nextRecoverMs);
+    }
+
+    uint64_t cooldownRemainingMs(uint64_t nowMs) const {
+        if (!recoverPending || consecFailRecoveries >= kAudioWriteMaxRecoveries) return 0u;
+        return nextRecoverMs > nowMs ? (nextRecoverMs - nowMs) : 0u;
+    }
+
+    bool takeRecover(uint64_t nowMs) {
+        if (!needsRecover(nowMs)) return false;
+        recoverPending = false;
+        consecFailRecoveries++;
+        totalRecoveries++;
+        const uint32_t shift = consecFailRecoveries > 3u ? 2u : (consecFailRecoveries - 1u);
+        nextRecoverMs = nowMs + (kAudioWriteRecoverCooldownMs << shift);
+        return true;
+    }
+
+    // Clears per-run error/block flags on pipeline restart while keeping failure budget & cooldown
+    // until a genuine status==0 completion confirms recovery succeeded.
+    void onPipelineRestart() {
+        consecErrs = 0u;
+        lastErrStatus = 0u;
+        pumpBlocked = false;
+        recoverPending = false;
+    }
+
+    // Full reset on explicit stop or system sleep so a subsequent wake gets a fresh recovery budget.
+    void onSessionReset() {
+        consecErrs = 0u;
+        lastErrStatus = 0u;
+        consecFailRecoveries = 0u;
+        nextRecoverMs = 0u;
+        pumpBlocked = false;
+        recoverPending = false;
+    }
+};
+
+// Bounded consecutive AR_OP_READ_DONE error tracker for WCD9378 microphone capture.
+// Stops tight error resubmission spin-loops and prevents failed reads from reporting healthy flow.
+static constexpr uint32_t kMicReadErrThresh = 8u;
+
+enum class MicReadAction : uint8_t { Ok, TransientErr, Abort };
+
+struct MicReadHealth {
+    uint32_t consecErrs  = 0u;
+    uint32_t goodPeriods = 0u;
+    bool     aborted     = false;
+
+    MicReadAction onReadDone(uint32_t status) {
+        if (aborted) return MicReadAction::Abort;
+        if (status == 0u) {
+            consecErrs = 0u;
+            if (goodPeriods < 0xffffffffu) goodPeriods++;
+            return MicReadAction::Ok;
+        }
+        if (consecErrs < 0xffffffffu) consecErrs++;
+        if (consecErrs >= kMicReadErrThresh) {
+            aborted = true;
+            return MicReadAction::Abort;
+        }
+        return MicReadAction::TransientErr;
+    }
+
+    void reset() {
+        consecErrs = 0u;
+        goodPeriods = 0u;
+        aborted = false;
+    }
+};
+
 // The sound chain rests while nobody uses it and while the system sleeps. The microphone graph goes first and comes back last: it writes into
 // the buffer and uses the bit clock of the playback chain. One step per call, from the thread that owns the graphs. Only what was taken down
 // here is started again; a playback chain that somebody stopped by hand stays off.
@@ -379,6 +524,8 @@ struct SoundNow {
     uint32_t micState;   // 0 off, 1 starting or stopping, 2 records
     bool micFlows;       // the microphone has delivered since its start
     uint32_t users;      // SoundRest::users, read before this step
+    bool recovering;     // one-shot PDR teardown to remap a stale SHMEM handle (overridden by sleeping)
+    bool micAborted;     // MicReadHealth aborted live mic on consecutive READ_DONE errors; preserve restart intent
 };
 
 struct SoundRest {
@@ -406,10 +553,12 @@ struct SoundRest {
     uint32_t waitMs(bool rest) const { return __atomic_load_n(&calls, __ATOMIC_SEQ_CST) != heard ? 0u : (waits(rest) ? 1000u : 5000u); }
 
     SoundStep step(const SoundNow &n) {
-        const bool needMic = !n.sleeping && (!n.rest || (n.users & kSoundMic) != 0u);
-        const bool needPlay = !n.sleeping && (!n.rest || n.busy || n.users != 0u);
-        const bool micByHand = !n.sleeping && (n.users & kSoundMicByHand) != 0u;
+        const bool forceDown = n.sleeping || n.recovering;
+        const bool needMic = !forceDown && (!n.rest || (n.users & kSoundMic) != 0u);
+        const bool needPlay = !forceDown && (!n.rest || n.busy || n.users != 0u);
+        const bool micByHand = !forceDown && (n.users & kSoundMicByHand) != 0u;
         const bool records = n.micState == 2u, flows = records && n.micFlows;
+        if (n.micAborted) mic = true;
         if (n.running) play = false;
         if (flows && !micByHand) mic = false;
         mark(kSoundPlay, play);
@@ -418,11 +567,11 @@ struct SoundRest {
         micIdle = needMic || micByHand ? 0u : (micIdle != 0u ? micIdle : n.ms + 1u);
 
         if (records && over(micIdle, n)) {
-            if (claim(kSoundMic, kSoundMic | kSoundMicByHand, n.sleeping)) { mic = true; return SoundStep::StopMic; }
+            if (claim(kSoundMic, kSoundMic | kSoundMicByHand, forceDown)) { mic = true; return SoundStep::StopMic; }
             micIdle = 0u;   // somebody came at this moment
         }
         if (n.running && n.micState == 0u && over(playIdle, n)) {
-            if (claim(kSoundPlay, ~0u, n.sleeping)) { play = true; return SoundStep::StopPlay; }
+            if (claim(kSoundPlay, ~0u, forceDown)) { play = true; return SoundStep::StopPlay; }
             playIdle = 0u;
         }
         if (play && needPlay) return SoundStep::StartPlay;   // both again until they run; the caller spaces the attempts
@@ -433,7 +582,7 @@ struct SoundRest {
     static bool quiet(uint32_t micState, bool running) { return micState == 0u && !running; }
 
 private:
-    static bool over(uint64_t idle, const SoundNow &n) { return idle != 0u && (n.sleeping || n.ms + 1u - idle >= kSoundIdleMs); }
+    static bool over(uint64_t idle, const SoundNow &n) { return idle != 0u && (n.sleeping || n.recovering || n.ms + 1u - idle >= kSoundIdleMs); }
     void mark(uint32_t part, bool on) {
         if (on) __atomic_fetch_or(&down, part, __ATOMIC_SEQ_CST);
         else __atomic_fetch_and(&down, ~part, __ATOMIC_SEQ_CST);

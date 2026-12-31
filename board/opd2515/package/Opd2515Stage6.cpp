@@ -2165,9 +2165,14 @@ struct MicCapState {
     volatile uint32_t numCh    = 2u;  // 1 or 2
     volatile uint32_t capFlags = 0u;  // bit0=skip WCD reset/re-init (use live regs tweaked via swr/txm/vam/swrm!)
     volatile uint32_t donePeriods = 0;
+    volatile uint32_t goodPeriods = 0;
     volatile uint32_t askedPeriods = 0;
     volatile uint32_t maxPeriods = 25u;
     volatile uint32_t errCount = 0;
+    volatile uint32_t abortLogged = 0;
+    volatile uint32_t aborted = 0;
+    volatile uint32_t byHand = 0;
+    opd2515_rproc::MicReadHealth readHealth = {};
     volatile int32_t  peak = 0;
     volatile int32_t  peakCh0 = 0;
     volatile int32_t  peakCh1 = 0;
@@ -2181,7 +2186,43 @@ volatile bool gMicRests = false;   // stopped by a system sleep or because nobod
 
 void micCapReadDoneCb(uint64_t addr, uint32_t bytes, uint32_t status) {
     if (!__atomic_load_n(&gMicCap.active, __ATOMIC_ACQUIRE)) return;
-    if (status != 0u) gMicCap.errCount = gMicCap.errCount + 1u;
+    const auto action = gMicCap.readHealth.onReadDone(status);
+    if (action == opd2515_rproc::MicReadAction::Abort) {
+        gMicCap.errCount = gMicCap.errCount + 1u;
+        __atomic_fetch_add(&gMicCap.donePeriods, 1u, __ATOMIC_ACQ_REL);
+        const bool wasStopping = (__atomic_load_n(&gMicCap.stopReq, __ATOMIC_ACQUIRE) != 0u);
+        if (__atomic_exchange_n(&gMicCap.abortLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            if (opd2515_rproc::shouldSignalAutoMicAbort(
+                    __atomic_load_n(&gMicCap.liveMode, __ATOMIC_ACQUIRE) != 0u,
+                    __atomic_load_n(&gMicCap.byHand, __ATOMIC_ACQUIRE) != 0u,
+                    wasStopping)) {
+                gMicRests = true;
+                __atomic_store_n(&gMicCap.aborted, 1u, __ATOMIC_RELEASE);
+            }
+            __atomic_store_n(&gMicCap.stopReq, 1u, __ATOMIC_RELEASE);
+            sm8845_usbcon_printf("[s6] WCD9378 READ_DONE aborted after %u consecutive errs (st=0x%x h=0x%x)\r\n",
+                                 gMicCap.readHealth.consecErrs, status, gMicCap.mapHandle);
+        }
+        return;
+    }
+    if (action == opd2515_rproc::MicReadAction::TransientErr) {
+        gMicCap.errCount = gMicCap.errCount + 1u;
+        uint64_t base = gMicCap.dspAddr + kMicCapOffset;
+        uint32_t done = __atomic_fetch_add(&gMicCap.donePeriods, 1u, __ATOMIC_ACQ_REL) + 1u;
+        bool keepGoing = !__atomic_load_n(&gMicCap.stopReq, __ATOMIC_ACQUIRE) &&
+                         (__atomic_load_n(&gMicCap.liveMode, __ATOMIC_ACQUIRE) || done < gMicCap.maxPeriods);
+        if (keepGoing && addr >= base && addr < base + static_cast<uint64_t>(kMicCapSlots) * kMicCapStride) {
+            uint32_t slot = static_cast<uint32_t>((addr - base) / kMicCapStride);
+            uint8_t pkt[GPR_MAX_PACKET];
+            uint32_t tok = __atomic_fetch_add(&gMicCap.askedPeriods, 1u, __ATOMIC_RELAXED);
+            uint32_t n = ar_read(pkt, sizeof(pkt), kMicCapPort, tok,
+                                 gMicCap.dspAddr + kMicCapOffset + static_cast<uint64_t>(slot) * kMicCapStride,
+                                 gMicCap.mapHandle, kMicCapBytes);
+            (void)opd2515_adsp_send_gpr_raw(pkt, n);
+        }
+        return;
+    }
+    __atomic_fetch_add(&gMicCap.goodPeriods, 1u, __ATOMIC_ACQ_REL);
     uint64_t base = gMicCap.dspAddr + kMicCapOffset;
     if (addr >= base && addr < base + static_cast<uint64_t>(kMicCapSlots) * kMicCapStride) {
         uint32_t slot = static_cast<uint32_t>((addr - base) / kMicCapStride);
@@ -2633,7 +2674,10 @@ bool runMicCapture(bool liveContinuous) {
         return false;
     }
 
-    gMicCap.donePeriods = 0; gMicCap.askedPeriods = 0; gMicCap.errCount = 0;
+    gMicCap.donePeriods = 0; gMicCap.goodPeriods = 0; gMicCap.askedPeriods = 0; gMicCap.errCount = 0;
+    gMicCap.readHealth.reset();
+    __atomic_store_n(&gMicCap.abortLogged, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMicCap.aborted, 0u, __ATOMIC_RELEASE);
     gMicCap.peak = 0; gMicCap.peakCh0 = 0; gMicCap.peakCh1 = 0;
     gMicCap.absSum = 0; gMicCap.sampleCount = 0; gMicCap.nonZero = 0;
     gMicCap.maxPeriods = 25u;
@@ -2653,7 +2697,7 @@ bool runMicCapture(bool liveContinuous) {
     }
     n = ar_graph_command(pkt, sizeof(pkt), kMicCapPort, ++tok, AR_OP_GRAPH_START, AR_SG_MIC);
     // An answer that is only late does no harm, the blocks tell. Refused and without a block it would "record" silence until somebody stops it.
-    const bool started = opd2515_adsp_send_gpr_sync(pkt, n, "START(mic)", &st, &op) == 0 || __atomic_load_n(&gMicCap.donePeriods, __ATOMIC_ACQUIRE) != 0u;
+    const bool started = opd2515_adsp_send_gpr_sync(pkt, n, "START(mic)", &st, &op) == 0 || __atomic_load_n(&gMicCap.goodPeriods, __ATOMIC_ACQUIRE) != 0u;
     if (!started) __atomic_store_n(&gMicCap.stopReq, 1u, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("[s6] mic diag: cb7_fsr=0x%x swr(14/101c/1224/1424)=%x/%x/%x/%x txm(00/04/100..10c/400/404/430)=%x/%x/%x,%x,%x,%x/%x/%x/%x va(00/04/08/80)=%x/%x/%x/%x\r\n",
                          opd2515_adsp_get_cb7_fsr(),
@@ -2673,7 +2717,8 @@ bool runMicCapture(bool liveContinuous) {
             IOSleep(100);
         }
     } else {
-        for (unsigned w = 0; w < 300u && __atomic_load_n(&gMicCap.donePeriods, __ATOMIC_ACQUIRE) < gMicCap.maxPeriods; ++w) {
+        for (unsigned w = 0; w < 300u && !__atomic_load_n(&gMicCap.stopReq, __ATOMIC_ACQUIRE) &&
+             __atomic_load_n(&gMicCap.donePeriods, __ATOMIC_ACQUIRE) < gMicCap.maxPeriods; ++w) {
             IOSleep(10);
         }
     }
@@ -3042,6 +3087,7 @@ void micSetup(const MicSetup &m) {
 
 // One recording, from the start to the end, for the holder of gMicLiveBusy: a second one would work on the same graphs.
 void micRecord(bool live, bool byHand) {
+    __atomic_store_n(&gMicCap.byHand, byHand ? 1u : 0u, __ATOMIC_RELEASE);
     if (byHand) (void)opd2515_audio_use(opd2515_rproc::kSoundMicByHand);   // not up: runMicCapture() refuses
     else micSetup(gMicSetup);
     const bool recorded = runMicCapture(live);
@@ -3421,8 +3467,11 @@ extern "C" int opd2515_mic_state(void) {
     return __atomic_load_n(&gMicCap.active, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gMicCap.stopReq, __ATOMIC_ACQUIRE) ? 2 : 1;
 }
 
-extern "C" int opd2515_mic_flows(void) { return opd2515_mic_state() == 2 && __atomic_load_n(&gMicCap.donePeriods, __ATOMIC_ACQUIRE) != 0u; }
+extern "C" int opd2515_mic_flows(void) { return opd2515_mic_state() == 2 && __atomic_load_n(&gMicCap.goodPeriods, __ATOMIC_ACQUIRE) != 0u; }
 extern "C" uint32_t opd2515_mic_fails(void) { return gMicFails; }
+extern "C" int opd2515_mic_take_aborted(void) {
+    return __atomic_exchange_n(&gMicCap.aborted, 0u, __ATOMIC_ACQ_REL) != 0u ? 1 : 0;
+}
 
 // Before a system sleep: a recording that was stopped by hand leaves the LPASS macro and codec clocks on, and with them the DSP awake.
 extern "C" void opd2515_mic_clocks_off(void) {

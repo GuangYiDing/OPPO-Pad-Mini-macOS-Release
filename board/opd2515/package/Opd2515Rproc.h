@@ -48,6 +48,7 @@ void opd2515_stage6_autostart_mic(void);
 int  opd2515_mic_state(void);   // 0 off, 1 starting or stopping, 2 records
 int  opd2515_mic_flows(void);   // it has delivered since its start
 uint32_t opd2515_mic_fails(void);   // starts that did not come as far as recording
+int  opd2515_mic_take_aborted(void); // returns 1 once if live mic aborted on consecutive READ_DONE errors
 void opd2515_mic_want(int on);
 void opd2515_mic_clocks_off(void);
 int  opd2515_audio_sleep(int sleeping);   // 1: stops the microphone and the playback graphs, 0 = the DSP may rest; 0: starts what is needed again
