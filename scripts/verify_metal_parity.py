@@ -122,6 +122,13 @@ FORK_OPD2515_NATIVEMETAL_PARAMS_FLAGS: dict[str, int] = {
     "SURFACE_LOCK_WAITS": 1 << 24,
 }
 
+# Target collision-free OPD2515 high-bit private ABI flags (>= bit 24, outside upstream bits 0..12).
+OPD2515_PRIVATE_PARAMS_FLAGS: dict[str, int] = {
+    "SURFACE_LOCK_WAITS": 1 << 24,
+    "NM_ABI_FLAG_KERNEL_FULL_EPILOGUE": 1 << 25,
+    "NM_ABI_FLAG_WS_MARK": 1 << 26,
+}
+
 # Mapping from kernel Opd2515AgxAccelerator.cpp kAGXParams* names to canonical ABI names.
 KERNEL_TO_CANONICAL_FLAG_MAP: dict[str, str] = {
     "kAGXParamsHostImport": "HOST_IMPORT",
@@ -131,6 +138,7 @@ KERNEL_TO_CANONICAL_FLAG_MAP: dict[str, str] = {
     "kAGXParamsStatusPage": "STATUS_PAGE",
     "kAGXParamsManifestFlex": "SUBMIT_MANIFEST_FLEX",
     "kAGXParamsSurfaceLockWaits": "SURFACE_LOCK_WAITS",
+    "kAGXParamsKernelFullEpilogue": "NM_ABI_FLAG_KERNEL_FULL_EPILOGUE",
 }
 
 RE_CASE = re.compile(r"^\[(PASS|FAIL|SKIP)\]\s+(\S+)\s+\(([0-9.]+)\s+ms\):\s*(.*)$")
@@ -215,7 +223,7 @@ def audit_abi_contracts(
             errors.append(f"missing expected kernel ABI flag {kname}")
             continue
         expected = UPSTREAM_NATIVEMETAL_PARAMS_FLAGS.get(
-            cname, FORK_OPD2515_NATIVEMETAL_PARAMS_FLAGS.get(cname)
+            cname, OPD2515_PRIVATE_PARAMS_FLAGS.get(cname)
         )
         if expected is not None and kflags[kname] != expected:
             errors.append(

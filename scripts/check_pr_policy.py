@@ -84,6 +84,7 @@ FORK_REPOS = (
     "ArmSmmu4K",
     "XnuPrelink",
     "AdrenoMetal",
+    "NativeMetal",
     "gbl_root_canoe",
 )
 FORK_PR_RE = re.compile(

@@ -906,6 +906,11 @@ Tweak shader compiler.
                 parsed = yaml.safe_load(p.read_text(encoding="utf-8"))
                 self.assertIsInstance(parsed, dict, f"Invalid YAML in {p.name}")
 
+    def test_nativemetal_fork_repo_covered_by_policy(self) -> None:
+        self.assertIn("NativeMetal", cpp.FORK_REPOS)
+        self.assertIsNotNone(cpp.FORK_PR_RE.search("https://github.com/GuangYiDing/NativeMetal/pull/3"))
+        self.assertIsNotNone(cpp.FORK_PR_RE.search("GuangYiDing/NativeMetal#3"))
+
 
 if __name__ == "__main__":
     unittest.main()

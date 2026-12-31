@@ -137,6 +137,44 @@ class NativeMetalTests(unittest.TestCase):
         run.assert_not_called()
         self.assertRegex(nm.REVISION, r"^([0-9a-f]{40}|NOT-PUBLISHED-YET)$")  # never a branch or a short id
 
+    def test_gpu_build_json_metadata_and_status_json(self):
+        rev = "5b5e2af214cdce7d382ed4331344dbbbca9658a6"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unixnu = root / "UniXNU"
+            runtime = unixnu / "out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime"
+            runtime.mkdir(parents=True)
+            (unixnu / "unixnu.local.toml").write_text("", encoding="utf-8")
+            gpu = runtime / "opd2515-gpu-addon.bin"
+            tc = runtime / "opd2515-owner-trust-gpu.bundle"
+            gpu.write_bytes(addon(BASE))
+            tc.write_bytes(trust([["11" * 20]]))
+
+            out_dir = root / "build-5b5e2af214cd"
+            bundle = out_dir / "NMAdrenoMetal.bundle"
+            (bundle / "Contents/MacOS").mkdir(parents=True)
+            (bundle / "Contents/Info.plist").write_bytes(b"<plist/>")
+            (bundle / "Contents/MacOS/NMAdrenoMetal").write_bytes(b"nm-binary")
+            (out_dir / "build.txt").write_text(f"source={rev}\n", encoding="utf-8")
+
+            nm.put_beside(gpu, tc, bundle, HASH)
+            meta = pri.validate_gpu_addon(gpu)
+            self.assertTrue(meta["has_nativemetal"])
+            self.assertEqual(meta["nativemetal_component"], rev)
+            self.assertIn(nm.NM_METADATA, meta["entries"])
+
+            info = nm.status_info(unixnu)
+            self.assertTrue(info["added"])
+            self.assertTrue(info["trusted_ok"])
+            self.assertEqual(info["component"], rev)
+            self.assertEqual(info["trusted_cdhash"], HASH)
+
+            # Fail-closed on corrupted gpu-build.json inside bundle
+            (bundle / "Contents/Resources").mkdir(parents=True, exist_ok=True)
+            (bundle / "Contents/Resources/gpu-build.json").write_bytes(b'{"backend":"turnip","component":"bad"}')
+            with self.assertRaises(ValueError):
+                nm.put_beside(gpu, tc, bundle, HASH)
+
     def test_documents_name_the_pinned_source(self):
         source = nm.SOURCE.removesuffix(".git")
         for name in ("docs/BUILD_FROM_SOURCE.md", "NOTICE"):

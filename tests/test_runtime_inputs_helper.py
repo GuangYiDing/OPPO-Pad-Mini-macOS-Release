@@ -1254,6 +1254,55 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             self.assertEqual(got, ["1a" * 20, "1e" * 20, "2a" * 20, "2e" * 20])
             self.assertEqual(len(calls), 4)
 
+    def test_merge_gpu_addon_preserves_nativemetal_and_non_graphics_members(self) -> None:
+        import json as _json
+        rev = "5b5e2af214cdce7d382ed4331344dbbbca9658a6"
+        nm_meta = _json.dumps({"backend": "nativemetal", "component": rev, "target": "macos27"}).encode("utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            orig = td_p / "orig.bin"
+            rebuilt = td_p / "rebuilt.bin"
+            merged = td_p / "merged.bin"
+            make_synthetic_addon(
+                orig,
+                [
+                    ("GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal", 0o755, b"OLD_AM"),
+                    ("GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal", 0o755, b"NM_BIN"),
+                    ("GPUBundles/NMAdrenoMetal.bundle/Contents/Resources/gpu-build.json", 0o644, nm_meta),
+                    ("sbin/BlueTool", 0o755, b"BT"),
+                    ("bootshim/apfs_boot_util", 0o755, b"SHIM"),
+                    ("lib/system/libsystem_kernel.dylib", 0o755, b"KRN"),
+                ],
+            )
+            make_synthetic_addon(
+                rebuilt,
+                [
+                    ("GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal", 0o755, b"NEW_AM"),
+                    ("GPUBundles/NativeAdrenoMetal.primelist", 0o644, b"WindowServer\n"),
+                ],
+            )
+            self.mod.merge_gpu_addon(orig, rebuilt, merged)
+            meta = self.mod.validate_gpu_addon(merged)
+            self.assertTrue(meta["has_native_adreno_metal"])
+            self.assertTrue(meta["has_nativemetal"])
+            self.assertEqual(meta["nativemetal_component"], rev)
+            self.assertTrue(meta["has_bluetool"])
+            self.assertTrue(meta["has_boot_shim"])
+            self.assertIn("lib/system/libsystem_kernel.dylib", meta["entries"])
+
+            # Bad NativeMetal metadata fails closed
+            bad = td_p / "bad.bin"
+            make_synthetic_addon(
+                bad,
+                [
+                    ("GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal", 0o755, b"AM"),
+                    ("GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal", 0o755, b"NM"),
+                    ("GPUBundles/NMAdrenoMetal.bundle/Contents/Resources/gpu-build.json", 0o644, b"{bad json"),
+                ],
+            )
+            with self.assertRaises(ValueError):
+                self.mod.validate_gpu_addon(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

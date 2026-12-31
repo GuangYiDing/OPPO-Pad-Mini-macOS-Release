@@ -73,9 +73,15 @@ class MetalParityHostTests(unittest.TestCase):
             "kAGXParamsStatusPage": 32,
             "kAGXParamsManifestFlex": 64,
             "kAGXParamsSurfaceLockWaits": 1 << 24,
+            "kAGXParamsKernelFullEpilogue": 1 << 25,
         }
         for k, v in expected.items():
             self.assertEqual(res["kernel_flags"].get(k), v, k)
+        # Hot-Toggle safety: agx-nm-epilogue must default OFF (uint32_t v = 0) in Opd2515AgxAccelerator.cpp
+        agx_txt = vmp.AGX_CPP.read_text(encoding="utf-8")
+        self.assertIn('PE_parse_boot_argn("agx-nm-epilogue", &v, sizeof(v))', agx_txt)
+        m_ep = agx_txt.split("agx_nm_epilogue(void)", 1)[1].split("}", 1)[0]
+        self.assertIn("uint32_t v = 0;", m_ep)
 
     def test_upstream_vs_fork_abi_bit_collision_detection(self) -> None:
         cols = vmp.find_flag_bit_collisions(
