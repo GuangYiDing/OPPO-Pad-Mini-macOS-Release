@@ -212,7 +212,158 @@ static inline bool chargeLimitHolds(const ChargeLimitState &st, bool usbOnline) 
 constexpr uint32_t kAlsMinDbv = 175u;  // 5% of 3515
 constexpr uint32_t kAlsMaxDbv = 3515u; // BOE XN254 normal SDR max DBV
 
+constexpr uint32_t kAlsProfileMaxPoints = 8u;
+struct AlsProfilePoint {
+    int32_t milliLux;
+    uint32_t dbv;
+};
+struct AlsProfile {
+    uint32_t count;
+    AlsProfilePoint points[kAlsProfileMaxPoints];
+};
+static_assert(sizeof(AlsProfile) == 68u, "ALS profile layout");
+
+static inline int32_t alsProfileRadius(int32_t mlux) {
+    return mlux / 5 > 12000 ? mlux / 5 : 12000;
+}
+
+static inline bool alsProfilePointValid(int32_t mlux, uint32_t dbv) {
+    return mlux >= 0 && mlux <= 200000000 && dbv >= 176u && dbv <= 3515u;
+}
+
+// Symmetric so saving the same two nearby observations in either order
+// produces one preference. Both arguments are already range checked.
+static inline bool alsProfileNear(int32_t a, int32_t b) {
+    return a > b ? a - b <= alsProfileRadius(a) : b - a <= alsProfileRadius(b);
+}
+
+static inline bool alsProfileValid(const AlsProfile &p) {
+    if (p.count > kAlsProfileMaxPoints) return false;
+    for (uint32_t i = 0; i < p.count; ++i) {
+        const auto &a = p.points[i];
+        if (!alsProfilePointValid(a.milliLux, a.dbv)) return false;
+        if (i && (a.milliLux <= p.points[i - 1].milliLux ||
+                  alsProfileNear(a.milliLux, p.points[i - 1].milliLux))) return false;
+    }
+    return true;
+}
+
+// Recheck the gesture snapshot at the point of saving. A level held by
+// a disabled controller, a stale sensor or another profile is not a drag.
+static inline bool alsProfileMatches(const AlsProfile &current, const AlsProfile &expected,
+                                     int32_t mlux, int32_t startLux) {
+    if (mlux < 0 || mlux > 200000000 || startLux < 0 || startLux > 200000000 ||
+        current.count != expected.count || expected.count > kAlsProfileMaxPoints) return false;
+    const int32_t diff = mlux > startLux ? mlux - startLux : startLux - mlux;
+    if (diff > alsProfileRadius(startLux)) return false;
+    for (uint32_t i = 0; i < expected.count; ++i) {
+        if (current.points[i].milliLux != expected.points[i].milliLux ||
+            current.points[i].dbv != expected.points[i].dbv) return false;
+    }
+    return true;
+}
+
+// A stop cancels the intent to subscribe. Sleep only gates incoming data:
+// retain the intent even if it interrupts setup before the first sample.
+struct AlsSubscription {
+    uint32_t generation;
+    bool ready;
+    bool wanted;
+
+    uint32_t request(bool on) {
+        wanted = on;
+        return close();
+    }
+    uint32_t close() {
+        ready = false;
+        return ++generation;
+    }
+    bool finish(uint32_t ticket, bool sent) {
+        if (ticket != generation) return false;
+        ready = sent && wanted;
+        return ready;
+    }
+};
+
+// A quiet on-change sensor can drive a pending resume after 30 seconds.
+// Saving a new preference has a stricter, five-second freshness rule.
+enum class AlsResume { Cancel, Wait, Apply };
+
+static inline AlsResume alsProfileResume(bool enabled, bool paused, uint64_t readingMs,
+                                         uint64_t nowMs, uint64_t manualUntilMs) {
+    if (!enabled || paused || !readingMs || readingMs > nowMs) return AlsResume::Cancel;
+    return manualUntilMs > nowMs ? AlsResume::Wait : AlsResume::Apply;
+}
+
+static inline bool alsProfileFresh(bool paused, uint64_t readingMs, uint64_t nowMs) {
+    return !paused && readingMs && readingMs <= nowMs && nowMs - readingMs <= 5000u;
+}
+
+static inline void alsProfileClear(AlsProfile &p) { p = AlsProfile{}; }
+
+// Do not evict unrelated observations when full. Zero any unused slots.
+static inline bool alsProfileRemember(AlsProfile &p, int32_t mlux, uint32_t dbv) {
+    if (!alsProfilePointValid(mlux, dbv) || !alsProfileValid(p)) return false;
+    AlsProfile next = {};
+    uint32_t at = 0u;
+    for (uint32_t i = 0; i < p.count; ++i) {
+        const auto &a = p.points[i];
+        if (alsProfileNear(a.milliLux, mlux)) continue;
+        if (a.milliLux < mlux) ++at;
+        next.points[next.count++] = a;
+    }
+    if (next.count == kAlsProfileMaxPoints) return false;
+    for (uint32_t i = next.count; i > at; --i) next.points[i] = next.points[i - 1u];
+    next.points[at] = AlsProfilePoint{mlux, dbv};
+    ++next.count;
+    p = next;
+    return true;
+}
+
+static inline uint32_t alsProfileRise(uint32_t lo, uint32_t hi, int32_t distance, int32_t span) {
+    if (distance >= span) return hi;
+    return lo + static_cast<uint32_t>((static_cast<int64_t>(hi - lo) * distance + span / 2) / span);
+}
+
+// stockDbv is luxToBrightnessDbv(mlux). Apply this to both the hysteresis
+// comparison and the committed target. Empty profiles preserve the stock curve.
+static inline uint32_t alsProfileTargetDbv(const AlsProfile &p, int32_t mlux, uint32_t stockDbv,
+                                           uint32_t *savedLimit = nullptr) {
+    if (savedLimit) *savedLimit = kAlsMaxDbv;
+    if (!p.count || mlux < 0 || !alsProfileValid(p)) return stockDbv;
+
+    // Find the previous plateau. Any ceiling at a brighter level also bounds
+    // darker rooms, preserving monotonicity without rewriting conflicting points.
+    uint32_t i = 0u;
+    while (i < p.count && mlux > p.points[i].milliLux + alsProfileRadius(p.points[i].milliLux)) ++i;
+    uint32_t cap = kAlsMaxDbv;
+    for (uint32_t j = i; j < p.count; ++j)
+        if (p.points[j].dbv < cap) cap = p.points[j].dbv;
+    if (savedLimit) *savedLimit = cap;
+    if (cap > stockDbv) cap = stockDbv;
+    if (!i || p.points[i - 1u].dbv >= cap) return cap;
+
+    const auto &prev = p.points[i - 1u];
+    const int32_t start = prev.milliLux + alsProfileRadius(prev.milliLux);
+    const int32_t distance = mlux - start;
+    // Release toward stock over 3x the saved lux (at least 180 lux). A
+    // distant next point must not force a dark ceiling all the way to daylight.
+    const int32_t release = prev.milliLux > 60000 ? 3 * prev.milliLux : 180000;
+    uint32_t target = alsProfileRise(prev.dbv, stockDbv, distance, release);
+    if (i < p.count) {
+        // Interpolate toward the next ceiling. Overlapping shoulders still
+        // get at least half a radius to rise, never a one-sample cliff.
+        const int32_t radius = alsProfileRadius(p.points[i].milliLux);
+        const int32_t gap = p.points[i].milliLux - radius - start;
+        const int32_t span = gap > radius / 2 ? gap : radius / 2;
+        const uint32_t between = alsProfileRise(prev.dbv, cap, distance, span);
+        if (between > target) target = between;
+    }
+    return target > cap ? cap : target;
+}
+
 struct AutoBrightnessState {
+    AlsProfile profile;
     bool     enabled;
     int32_t  lastRawMilliLux;
     int32_t  compMilliLux;
@@ -225,6 +376,7 @@ struct AutoBrightnessState {
 };
 
 static inline void autoBrightnessInit(AutoBrightnessState &st, uint32_t initialPct = 55u) {
+    alsProfileClear(st.profile);
     st.enabled = false;
     st.lastRawMilliLux = 0;
     st.compMilliLux = 0;
@@ -333,11 +485,10 @@ static inline uint32_t smoothBacklightStep(uint32_t curDbv, uint32_t targetDbv) 
     return up ? (curDbv + step) : (curDbv - step);
 }
 
-// Continuous-target ALS controller for 60 Hz hardware DBV ramping.
-// Works cleanly with on-change `wise_rgb` sensors: updates targetDbv whenever compensated lux
-// exits the hysteresis deadband and lets the 60 Hz perceptual ramp perform silky transitions.
-static inline bool autoBrightnessSmoothTarget(AutoBrightnessState &st, int32_t rawMilliLux,
-                                              uint32_t liveDbv, uint64_t nowMs, uint32_t *outTargetDbv) {
+// Keep taking compensated samples during the manual grace period, without
+// committing a target that the DPU would ignore. A retry uses this sample
+// directly, never compensating old raw lux against a different panel level.
+static inline void autoBrightnessObserve(AutoBrightnessState &st, int32_t rawMilliLux, uint32_t liveDbv) {
     st.lastRawMilliLux = rawMilliLux;
     if (liveDbv < kAlsMinDbv) liveDbv = kAlsMinDbv;
     if (liveDbv > kAlsMaxDbv) liveDbv = kAlsMaxDbv;
@@ -346,20 +497,23 @@ static inline bool autoBrightnessSmoothTarget(AutoBrightnessState &st, int32_t r
     if (livePct > 100u) livePct = 100u;
     st.currentPct = livePct;
 
-    const int32_t comp = compensateUnderOledLuxDbv(rawMilliLux, liveDbv);
-    st.compMilliLux = comp;
+    st.compMilliLux = compensateUnderOledLuxDbv(rawMilliLux, liveDbv);
+}
+
+static inline bool autoBrightnessApplyTarget(AutoBrightnessState &st, uint64_t nowMs, uint32_t *outTargetDbv) {
+    const int32_t comp = st.compMilliLux;
     if (!st.enabled) return false;
 
     const bool first = (st.anchorMilliLux < 0);
-    if (!first) {
+    uint32_t ceiling = kAlsMaxDbv;
+    const uint32_t desiredDbv = alsProfileTargetDbv(st.profile, comp, luxToBrightnessDbv(comp), &ceiling);
+    // Keep stock hysteresis except when it would strand the target above
+    // a saved ceiling on re-entry into its light band.
+    if (!first && st.targetDbv <= ceiling) {
         const int32_t diff = (comp >= st.anchorMilliLux) ? (comp - st.anchorMilliLux) : (st.anchorMilliLux - comp);
         const int32_t relThresh = st.anchorMilliLux / 8; // 12.5% relative deadband
         const int32_t thresh = (relThresh > 12000) ? relThresh : 12000;
         if (diff < thresh) return false;
-    }
-
-    const uint32_t desiredDbv = luxToBrightnessDbv(comp);
-    if (!first) {
         const uint32_t dbvDiff = (desiredDbv >= st.targetDbv) ? (desiredDbv - st.targetDbv) : (st.targetDbv - desiredDbv);
         if (dbvDiff < 12u) return false; // ignore sub-0.35% target micro-chatter
     }
@@ -373,6 +527,15 @@ static inline bool autoBrightnessSmoothTarget(AutoBrightnessState &st, int32_t r
     st.updates++;
     if (outTargetDbv) *outTargetDbv = desiredDbv;
     return true;
+}
+
+// Continuous-target ALS controller for 60 Hz hardware DBV ramping.
+// Works cleanly with on-change `wise_rgb` sensors: updates targetDbv whenever compensated lux
+// exits the hysteresis deadband and lets the 60 Hz perceptual ramp perform silky transitions.
+static inline bool autoBrightnessSmoothTarget(AutoBrightnessState &st, int32_t rawMilliLux,
+                                              uint32_t liveDbv, uint64_t nowMs, uint32_t *outTargetDbv) {
+    autoBrightnessObserve(st, rawMilliLux, liveDbv);
+    return autoBrightnessApplyTarget(st, nowMs, outTargetDbv);
 }
 
 // Feed a new raw under-OLED lux reading. Returns true if brightness should step to *outPct.

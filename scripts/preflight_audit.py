@@ -1671,6 +1671,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    if run_macos:
+        brightness_dir = ROOT / "tools/tablet/OPDBrightness"
+        jobs.append(
+            lambda: _run_swift(
+                "brightness_memory_swift_test",
+                [brightness_dir / "BrightnessCore.swift", brightness_dir / "NativeTrajectory.swift",
+                 brightness_dir / "BrightnessTests.swift", ROOT / "tests/brightness_memory_swift_test.swift"],
+                frameworks=["Foundation"],
+            )
+        )
+
     swift_tune_core = ROOT / "tools/tablet/OPDTouchControl/OPDTuneCore.swift"
     swift_tune_test = ROOT / "tests/tune_core_swift_test.swift"
     if run_macos and swift_tune_core.is_file() and swift_tune_test.is_file():

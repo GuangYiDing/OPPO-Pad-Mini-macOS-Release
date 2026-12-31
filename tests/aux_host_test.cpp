@@ -249,6 +249,150 @@ void testSmoothAutoBrightness() {
     assert(tgt < 500u);
 }
 
+void testBrightnessProfile() {
+    constexpr int32_t room = 83726; // compensated milli-lux at a manual adjustment
+    constexpr uint32_t chosen = 1124u;
+    const auto target = [](const AlsProfile &p, int32_t light) {
+        return alsProfileTargetDbv(p, light, luxToBrightnessDbv(light));
+    };
+    AlsProfile saved = {};
+    assert(alsProfileRemember(saved, room, chosen));
+    // Automatic save is conditional on the original light band and entire table.
+    assert(alsProfileMatches(saved, saved, room + room / 5, room));
+    assert(!alsProfileMatches(saved, saved, room + room / 5 + 1, room));
+    assert(!alsProfileMatches(saved, saved, -1, room));
+    assert(!alsProfileMatches(saved, saved, room, -1));
+    AlsProfile replaced = saved;
+    ++replaced.points[0].dbv;
+    assert(!alsProfileMatches(saved, replaced, room, room));
+    assert(!alsProfileMatches(saved, AlsProfile{}, room, room));
+
+    assert(target(saved, 0) == luxToBrightnessDbv(0)); // a ceiling never lifts dark rooms
+    assert(target(saved, room) == chosen && chosen < luxToBrightnessDbv(room));
+    assert(target(saved, room + room / 5) == chosen);
+    assert(target(saved, 200000) > chosen && target(saved, 200000) < luxToBrightnessDbv(200000));
+    assert(target(saved, 5000000) == kAlsMaxDbv);
+
+    // A lower ceiling in a brighter room also bounds darker rooms, without
+    // editing the original observation. Check both curves through release.
+    AlsProfile conflict = saved;
+    assert(alsProfileRemember(conflict, 200000, 900u));
+    assert(conflict.points[0].dbv == chosen && target(conflict, room) == 900u);
+    for (int32_t light = 0; light <= 5000000; light += 1000) {
+        const auto stock = luxToBrightnessDbv(light);
+        assert(target(AlsProfile{}, light) == stock);
+        assert(target(saved, light) <= stock && target(conflict, light) <= stock);
+        if (light) {
+            assert(target(saved, light) >= target(saved, light - 1000));
+            assert(target(conflict, light) >= target(conflict, light - 1000));
+        }
+    }
+
+    // Fresh controller, then restore the saved profile as the login agent does.
+    AutoBrightnessState st = {};
+    autoBrightnessInit(st, 32u);
+    st.enabled = true;
+    uint32_t out = 0u;
+    uint64_t ms = 0u;
+    const auto read = [&](int32_t light) {
+        ms += 1000u;
+        return autoBrightnessSmoothTarget(st, light + oledLeakMilliLuxDbv(chosen), chosen, ms, &out);
+    };
+    assert(read(room) && out == luxToBrightnessDbv(room));
+    autoBrightnessInit(st, 32u);
+    st.profile = saved;
+    st.enabled = true;
+    assert(read(room) && out == chosen && st.targetPct == 32u);
+    // Extremes of a stable-room observation after loading the saved point.
+    assert(!read(82598) && !read(84161));
+    assert(!read(room + 13000)); // beyond lux hysteresis, still on the same ceiling
+    assert(st.anchorMilliLux == room && st.updates == 1u);
+    assert(read(5000) && out == luxToBrightnessDbv(5000));
+
+    // A close pair of ceilings can change more sharply than the stock
+    // curve. Crossing back into the lower band must override the deadband.
+    AutoBrightnessState close = {};
+    autoBrightnessInit(close);
+    close.enabled = true;
+    assert(alsProfileRemember(close.profile, 100000, 352u));
+    assert(alsProfileRemember(close.profile, 130000, 1301u));
+    close.compMilliLux = 133000;
+    assert(autoBrightnessApplyTarget(close, 10u, &out) && out == 1301u);
+    close.compMilliLux = 119000;
+    assert(autoBrightnessApplyTarget(close, 20u, &out) && out == 352u);
+    assert(!autoBrightnessApplyTarget(close, 30u, &out));
+    close.targetDbv = 353u; // even a one-step excess over a saved limit
+    assert(autoBrightnessApplyTarget(close, 40u, &out) && out == 352u);
+    out = st.targetDbv;
+
+    AlsSubscription stream = {};
+    const uint32_t opening = stream.request(true);
+    assert(!stream.ready && !stream.finish(opening, false) && !stream.ready);
+    const uint32_t retry = stream.close();
+    assert(stream.finish(retry, true) && stream.ready);
+    const uint32_t wake = stream.close();
+    assert(!stream.ready); // delayed packet before wake subscription succeeds
+    assert(stream.wanted);
+    stream.request(false); // stopped during wake
+    assert(!stream.finish(wake, true) && !stream.ready && !stream.wanted);
+    const auto inFlight = stream.request(true);
+    const auto resumed = stream.close(); // sleep interrupts a new subscription
+    assert(!stream.finish(inFlight, true) && !stream.ready && stream.wanted);
+    assert(stream.finish(resumed, true) && stream.ready);
+    assert(!stream.finish(wake, false) && stream.ready);
+
+    // One-shot rechecks the current deadline, including an extension while
+    // the sensor is quiet. Pausing invalidates the sample across reconnects.
+    assert(alsProfileFresh(false, 1000, 6000));
+    assert(!alsProfileFresh(false, 1000, 6001));
+    assert(!alsProfileFresh(true, 1000, 1001));
+    assert(!alsProfileFresh(false, 0, 1001));
+    assert(alsProfileResume(true, false, 1000, 31000, 31001) == AlsResume::Wait);
+    assert(alsProfileResume(true, false, 1000, 31001, 56001) == AlsResume::Wait);
+    assert(alsProfileResume(true, false, 1000, 56001, 56001) == AlsResume::Apply);
+    assert(alsProfileResume(false, false, 1000, 31001, 31001) == AlsResume::Cancel);
+    assert(alsProfileResume(true, true, 1000, 31001, 31001) == AlsResume::Cancel);
+    assert(alsProfileResume(true, false, 0, 31001, 31001) == AlsResume::Cancel);
+    assert(alsProfileResume(true, false, 31002, 31002, 31001) == AlsResume::Apply);
+
+    // A tap can override the actual backlight without moving the sensor
+    // or changing the saved profile. Expiry must reapply the same ceiling.
+    assert(alsProfileResume(true, false, 1000, 31001, 31001) == AlsResume::Apply);
+    close.anchorMilliLux = -1;
+    assert(autoBrightnessApplyTarget(close, 31001, &out) && out == 352u);
+    out = st.targetDbv;
+
+    // During a manual hold keep sampling, but leave the ramp and anchor alone.
+    // On expiry apply only the last observation, even without a new event.
+    autoBrightnessObserve(st, 5000000 + oledLeakMilliLuxDbv(chosen), chosen);
+    autoBrightnessObserve(st, room + oledLeakMilliLuxDbv(chosen), chosen);
+    assert(st.compMilliLux == room && st.anchorMilliLux == 5000);
+    assert(st.targetDbv == out && st.updates == 2u);
+    assert(autoBrightnessApplyTarget(st, ms + 5000u, &out) && out == chosen);
+    assert(!autoBrightnessApplyTarget(st, ms + 5001u, &out));
+    autoBrightnessInit(st, 32u);
+    assert(st.profile.count == 0u);
+
+    // A new point on both fixed-radius boundaries replaces both neighbours.
+    AlsProfile p = {};
+    assert(alsProfileRemember(p, 24000, 800u) && alsProfileRemember(p, 0, 176u));
+    assert(alsProfileRemember(p, 12000, 500u) && p.count == 1u);
+    assert(p.points[0].milliLux == 12000 && p.points[0].dbv == 500u);
+    assert(!alsProfileRemember(p, -1, chosen) && !alsProfileRemember(p, 200000001, chosen));
+    assert(!alsProfileRemember(p, room, 175u) && !alsProfileRemember(p, room, 3516u));
+    assert(alsProfileRemember(p, 200000000, 3515u) && p.count == 2u);
+    p.points[1].milliLux = 12001;
+    assert(!alsProfileValid(p) && target(p, room) == luxToBrightnessDbv(room));
+
+    alsProfileClear(p);
+    for (int i = 7; i >= 0; --i) assert(alsProfileRemember(p, 20000 << i, chosen));
+    assert(p.count == 8u && !alsProfileRemember(p, 10000000, chosen));
+    for (unsigned i = 0; i < 8; ++i) assert(p.points[i].milliLux == (20000 << i));
+    assert(alsProfileRemember(p, 20001, 700u) && p.count == 8u && p.points[0].dbv == 700u);
+    p.count = 9u;
+    assert(!alsProfileValid(p) && !alsProfileRemember(p, room, chosen));
+}
+
 void testHallCover() {
     HallCoverState st = {};
     hallCoverInit(st, true);
@@ -277,7 +421,8 @@ int main() {
     testChargeLimitWishes();
     testAutoBrightness();
     testSmoothAutoBrightness();
+    testBrightnessProfile();
     testHallCover();
-    std::printf("PASS: aux_host_test (7/7 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, macOS charge limit, A2.3 auto-brightness + smooth DBV ramp, A2.4 hall cover + ASan/UBSan)\n");
+    std::printf("PASS: aux_host_test (8/8 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, macOS charge limit, A2.3 auto-brightness + smooth DBV ramp + profile ceilings, A2.4 hall cover + ASan/UBSan)\n");
     return 0;
 }

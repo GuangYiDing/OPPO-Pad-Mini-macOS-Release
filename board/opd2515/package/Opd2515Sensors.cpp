@@ -9,6 +9,7 @@
 #include "Opd2515RprocProto.h"
 #include "Opd2515OrientProto.h"
 #include "Opd2515AuxProto.h"
+#include "Opd2515Backlight.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -18,6 +19,8 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
+#include <sys/errno.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 
@@ -30,6 +33,10 @@ extern "C" void opd2515_flash_put_out(const char *why);   // Opd2515Flash.cpp
 extern "C" void opd2515_dpu_als_backlight_pct(int pct);
 extern "C" void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv);
 extern "C" void opd2515_dpu_als_backlight_cancel(void);
+extern "C" uint64_t opd2515_dpu_manual_until_ms(void);
+extern "C" uint32_t opd2515_native_brightness_changes(void);
+extern "C" void opd2515_dpu_set_backlight_pct(int pct);
+extern "C" int  opd2515_sensors_set_als_enable(int enable);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
 extern "C" uint32_t opd2515_dpu_get_backlight_dbv(void);
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
@@ -291,10 +298,12 @@ struct SensorState {
     volatile uint32_t sleeping;
     bool wasAccelActiveBeforeSleep;
     bool wasDoActiveBeforeSleep;
-    bool wasLightActiveBeforeSleep;
 
     // A2.3 Auto-brightness (tcs3720 under-OLED pad_als / pad_wise_rgb / wise_rgb)
     opd2515_aux::AutoBrightnessState alsState;
+    uint64_t alsReadingMs; // last physical sample in this stream, zero if invalid
+    uint64_t alsResumeMs;  // one-shot end of a manual hold, zero if idle
+    opd2515_aux::AlsSubscription alsSubscription;
     int32_t activeAlsKind; // -1 if none found, else kKindLight / kKindPadWiseRgb / kKindWiseRgb
 
     // A2.4 Hall magnetic cover (bu52053nvx msgId=770)
@@ -308,6 +317,7 @@ struct SensorState {
 
 static SensorState *gSns = nullptr;
 static IOLock *gSnsLock = nullptr;
+static thread_call_t gProfileCall = nullptr; // kernel lifetime, like gSns
 
 // Async worker for Hall cover screen-off / screen-on so GLINK RX never blocks in IOSleep.
 static void hallActionWorker(void *, wait_result_t) {
@@ -340,29 +350,91 @@ static void dispatchHallScreenAction(int wantOff) {
     }
 }
 
+// All profile mutations and the one-shot callback are serialized by gSnsLock.
+// Cancel without waiting: a callback already running will re-check alsResumeMs.
+static void cancelProfileResumeLocked() {
+    gSns->alsResumeMs = 0u;
+    if (gProfileCall) thread_call_cancel(gProfileCall);
+}
+
+static void invalidateAlsLocked() {
+    cancelProfileResumeLocked();
+    gSns->alsReadingMs = 0u;
+    gSns->alsState.anchorMilliLux = -1;
+    opd2515_dpu_als_backlight_cancel();
+}
+
+static bool alsPausedLocked(bool injected = false) {
+    if (!injected && (!gSns->alsSubscription.ready || !__atomic_load_n(&gSns->ipcrtrUp, __ATOMIC_ACQUIRE))) return true;
+    return __atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) ||
+           opd2515_buttons_is_screen_off();
+}
+
+// Do not consume an adjustment during a native slider hold. An on-change
+// sensor need not send another sample after the 30 s deadline.
+static bool holdProfileLocked() {
+    using namespace opd2515_aux;
+    const uint64_t until = opd2515_dpu_manual_until_ms();
+    const auto action = alsProfileResume(gSns->alsState.enabled, alsPausedLocked(),
+                                         gSns->alsReadingMs, nowMs(), until);
+    if (action == AlsResume::Apply) return false;
+    if (action == AlsResume::Cancel || !gProfileCall) return true;
+    if (gSns->alsResumeMs != until) {
+        gSns->alsResumeMs = until;
+        uint64_t deadline = 0;
+        nanoseconds_to_absolutetime(until * 1000000ULL, &deadline);
+        thread_call_enter_delayed(gProfileCall, deadline);
+    }
+    return true;
+}
+
+static void refreshProfileLocked() {
+    auto &st = gSns->alsState;
+    cancelProfileResumeLocked();
+    st.anchorMilliLux = -1;
+    if (holdProfileLocked()) return;
+    uint32_t dbv = 0;
+    if (opd2515_aux::autoBrightnessApplyTarget(st, nowMs(), &dbv))
+        opd2515_dpu_als_backlight_dbv(dbv);
+}
+
+static void profileDeadline(thread_call_param_t, thread_call_param_t) {
+    IOLockLock(gSnsLock);
+    if (gSns->alsResumeMs) refreshProfileLocked(); // re-check an extended hold
+    IOLockUnlock(gSnsLock);
+}
+
 __attribute__((noinline))
-static void processAlsReading(int32_t rawMilliLux, uint64_t tMs, const char *srcTag) {
-    if (!gSns) return;
-    if (opd2515_buttons_is_screen_off()) {
-        if (gSnsLock) IOLockLock(gSnsLock);
-        gSns->alsState.lastRawMilliLux = rawMilliLux;
-        if (gSnsLock) IOLockUnlock(gSnsLock);
+static void processAlsReading(int32_t rawMilliLux, uint64_t tMs, const char *srcTag,
+                              bool injected = false, int32_t kind = -1) {
+    if (!gSns || !gSnsLock || rawMilliLux < 0) return;
+    IOLockLock(gSnsLock);
+    auto &st = gSns->alsState;
+    if (kind >= 0 && kind != gSns->activeAlsKind) {
+        IOLockUnlock(gSnsLock);
         return;
     }
-    const uint32_t liveDbv = opd2515_dpu_get_backlight_dbv();
-    uint32_t targetDbv = 0u;
-    int32_t compMlux = 0;
-    uint32_t targetPct = 0u;
-    bool changed = false;
-    if (gSnsLock) IOLockLock(gSnsLock);
-    changed = opd2515_aux::autoBrightnessSmoothTarget(gSns->alsState, rawMilliLux, liveDbv, tMs, &targetDbv);
-    if (changed) {
-        compMlux = gSns->alsState.compMilliLux;
-        targetPct = gSns->alsState.targetPct;
+    if (alsPausedLocked(injected)) {
+        if (gSns->alsReadingMs || gSns->alsResumeMs) invalidateAlsLocked();
+        IOLockUnlock(gSnsLock);
+        return;
     }
-    if (gSnsLock) IOLockUnlock(gSnsLock);
+    if (injected) {
+        cancelProfileResumeLocked();
+        st.anchorMilliLux = -1;
+    }
+    gSns->alsReadingMs = injected ? 0u : nowMs();
+    const uint32_t liveDbv = opd2515_dpu_get_backlight_dbv();
+    opd2515_aux::autoBrightnessObserve(st, rawMilliLux, liveDbv);
+    const bool held = !injected && st.enabled &&
+                      (gSns->alsResumeMs || (st.profile.count && holdProfileLocked()));
+    uint32_t targetDbv = 0u;
+    const bool changed = !held && opd2515_aux::autoBrightnessApplyTarget(st, tMs, &targetDbv);
+    const int32_t compMlux = st.compMilliLux;
+    const uint32_t targetPct = st.targetPct;
+    if (changed) opd2515_dpu_als_backlight_dbv(targetDbv);
+    IOLockUnlock(gSnsLock);
     if (changed) {
-        opd2515_dpu_als_backlight_dbv(targetDbv);
         sm8845_usbcon_printf("[sns] ALS(%s): raw=%d comp=%d mlux -> ramp dbv=%u->%u (target=%u%%)\r\n",
                              srcTag, rawMilliLux, compMlux, liveDbv, targetDbv, targetPct);
     }
@@ -412,17 +484,24 @@ static void flushAdspQrtrResumeQueue() {
     }
 }
 
-// ---- QRTR TX helpers (caller holds gSnsLock or serializes on qrtrTxBuf) ----
-static int adspQrtrSendRaw(uint32_t type, uint32_t srcPort, uint32_t dstNode, uint32_t dstPort,
-                           const void *payload, uint32_t len) {
-    if (!gSns || !gSns->ipcrtrChan || !__atomic_load_n(&gSns->ipcrtrUp, __ATOMIC_ACQUIRE)) return -1;
-    if (kQrtrHdrSize + len > OPD2515_GLINK_MAX_MSG) return -2;
-    flushAdspQrtrResumeQueue();
-    IOLockLock(gSnsLock);
+// Enqueue without waiting for a reply. ALS publishes readiness under the
+// same lock so a first (and possibly only) on-change sample cannot slip by.
+static int adspQrtrSendLocked(uint32_t type, uint32_t srcPort, uint32_t dstNode, uint32_t dstPort,
+                              const void *payload, uint32_t len) {
+    if (!gSns->ipcrtrChan || !__atomic_load_n(&gSns->ipcrtrUp, __ATOMIC_ACQUIRE)) return -1;
+    if (len > OPD2515_GLINK_MAX_MSG - kQrtrHdrSize) return -2;
     QrtrHdr h = { kQrtrVer1, type, kQrtrNodeLocal, srcPort, 0u, len, dstNode, dstPort };
     encodeQrtrHdr(h, gSns->qrtrTxBuf);
     if (len && payload) memcpy(gSns->qrtrTxBuf + kQrtrHdrSize, payload, len);
-    int rc = opd2515_glink_send(gSns->ipcrtrChan, gSns->qrtrTxBuf, kQrtrHdrSize + len);
+    return opd2515_glink_send(gSns->ipcrtrChan, gSns->qrtrTxBuf, kQrtrHdrSize + len);
+}
+
+static int adspQrtrSendRaw(uint32_t type, uint32_t srcPort, uint32_t dstNode, uint32_t dstPort,
+                           const void *payload, uint32_t len) {
+    if (!gSns || !gSnsLock) return -1;
+    flushAdspQrtrResumeQueue();
+    IOLockLock(gSnsLock);
+    const int rc = adspQrtrSendLocked(type, srcPort, dstNode, dstPort, payload, len);
     IOLockUnlock(gSnsLock);
     return rc;
 }
@@ -576,11 +655,11 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
 
         if (match == kKindWiseRgb) {
             int32_t milliLux = 0;
-            if (wiseRgbMilliLux(ev.meas, &milliLux)) processAlsReading(milliLux, tMs, kKindNames[match]);
+            if (wiseRgbMilliLux(ev.meas, &milliLux)) processAlsReading(milliLux, tMs, kKindNames[match], false, match);
             continue;
         }
         if ((match == kKindLight || match == kKindPadWiseRgb) && sl.lastValCount >= 1u) {
-            processAlsReading(sl.lastVals[0], tMs, kKindNames[match]);
+            processAlsReading(sl.lastVals[0], tMs, kKindNames[match], false, match);
             continue;
         }
         if (match == kKindHall && sl.lastValCount >= 1u) {
@@ -625,6 +704,12 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
 static void adspIpcrtrStateCb(void *, int up) {
     if (!gSns) return;
     __atomic_store_n(&gSns->ipcrtrUp, up ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!up) {
+        // A new link must supply its own sample before saving or resuming.
+        IOLockLock(gSnsLock);
+        invalidateAlsLocked();
+        IOLockUnlock(gSnsLock);
+    }
     sm8845_usbcon_printf("[sns] ADSP IPCRTR state=%s\r\n", up ? "UP" : "DOWN");
     if (up && !gSns->helloSent) {
         gSns->helloSent = 1u;
@@ -2027,7 +2112,7 @@ static void snsProbeAllSuids() {
     }
 }
 
-static bool snsSetStream(uint32_t kind, bool enable, uint32_t hz) {
+static bool snsSetStreamLocked(uint32_t kind, bool enable, uint32_t hz) {
     if (!gSns || kind >= kKindCount || !gSns->slots[kind].found) return false;
     SnsSlot &sl = gSns->slots[kind];
     uint16_t txn = ++gSns->snsTxn;
@@ -2039,9 +2124,34 @@ static bool snsSetStream(uint32_t kind, bool enable, uint32_t hz) {
     } else {
         qlen = buildSnsOnChangeReq(txn, sl.low, sl.high, gSns->qmiTxBuf, sizeof(gSns->qmiTxBuf));
     }
-    if (!sendSnsQmi(qlen)) return false;
+    const uint32_t node = __atomic_load_n(&gSns->snsNode, __ATOMIC_ACQUIRE);
+    const uint32_t port = __atomic_load_n(&gSns->snsPort, __ATOMIC_ACQUIRE);
+    if (!node || !port || !qlen ||
+        adspQrtrSendLocked(kQrtrTypeData, kSnsClientPort, node, port, gSns->qmiTxBuf, qlen)) return false;
     sl.active = enable;
     return true;
+}
+
+static bool snsSetStream(uint32_t kind, bool enable, uint32_t hz) {
+    flushAdspQrtrResumeQueue();
+    IOLockLock(gSnsLock);
+    const bool sent = snsSetStreamLocked(kind, enable, hz);
+    IOLockUnlock(gSnsLock);
+    return sent;
+}
+
+static bool subscribeAls(uint32_t ticket) {
+    flushAdspQrtrResumeQueue();
+    IOLockLock(gSnsLock);
+    auto &stream = gSns->alsSubscription;
+    const int32_t kind = gSns->activeAlsKind;
+    bool ready = false;
+    if (ticket == stream.generation && kind >= 0 && stream.wanted &&
+        !__atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE)) {
+        ready = stream.finish(ticket, snsSetStreamLocked(static_cast<uint32_t>(kind), true, 0u));
+    }
+    IOLockUnlock(gSnsLock);
+    return ready;
 }
 
 static void snsStartDefault(uint32_t hz) {
@@ -2055,8 +2165,12 @@ static void snsStartDefault(uint32_t hz) {
     if (gSns->slots[kKindLight].found)           alsKind = kKindLight;
     else if (gSns->slots[kKindPadWiseRgb].found) alsKind = kKindPadWiseRgb;
     else if (gSns->slots[kKindWiseRgb].found)    alsKind = kKindWiseRgb;
+    IOLockLock(gSnsLock);
     gSns->activeAlsKind = alsKind;
-    bool okAls = (alsKind >= 0) ? snsSetStream(static_cast<uint32_t>(alsKind), true, 0u) : false;
+    const auto ticket = gSns->alsSubscription.request(alsKind >= 0);
+    if (gSns->alsReadingMs || gSns->alsResumeMs) invalidateAlsLocked();
+    IOLockUnlock(gSnsLock);
+    bool okAls = subscribeAls(ticket);
     bool okHall = snsSetStream(kKindHall, true, 0u);
     sm8845_usbcon_printf("[sns] start(%u Hz): device_orient=%d accel=%d als=%d(%s) hall=%d\r\n",
                          gSns->snsAccelHz, okDo ? 1 : 0, okAcc ? 1 : 0, okAls ? 1 : 0,
@@ -2064,6 +2178,10 @@ static void snsStartDefault(uint32_t hz) {
 }
 
 static void snsStopAll() {
+    IOLockLock(gSnsLock);
+    gSns->alsSubscription.request(false);
+    invalidateAlsLocked();
+    IOLockUnlock(gSnsLock);
     for (uint32_t k = 0u; k < kKindCount; ++k) {
         if (gSns->slots[k].active) (void)snsSetStream(k, false, 0u);
     }
@@ -2184,11 +2302,13 @@ extern "C" void opd2515_sensors_init(void) {
     if (sInit) return;
     sInit = true;
     gSnsLock = IOLockAlloc();
+    if (!gSnsLock) return;
     gSns = static_cast<SensorState *>(IOMallocZero(sizeof(SensorState)));
-    if (!gSnsLock || !gSns) return;
+    if (!gSns) return;
 
     orientFilterInit(gSns->orientFilter);
     opd2515_aux::autoBrightnessInit(gSns->alsState, 55u);
+    gProfileCall = thread_call_allocate(profileDeadline, nullptr);
     opd2515_aux::hallCoverInit(gSns->hallState, true);
     gSns->activeAlsKind = -1;
     gSns->hallPendingOff = -1;
@@ -2291,25 +2411,27 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
     } else if (strcmp(sub, "als") == 0 || strncmp(sub, "als ", 4) == 0) {
         const char *m = (sub[3] == ' ') ? (sub + 4) : "status";
         while (*m == ' ') ++m;
-        if (strcmp(m, "on") == 0) {
-            gSns->alsState.enabled = true;
-            gSns->alsState.anchorMilliLux = -1;
-        } else if (strcmp(m, "off") == 0) {
-            gSns->alsState.enabled = false;
+        if (strcmp(m, "on") == 0 || strcmp(m, "off") == 0) {
+            (void)opd2515_sensors_set_als_enable(strcmp(m, "on") == 0);
         } else if (strncmp(m, "fake ", 5) == 0) {
             const char *p = m + 5;
             int32_t lux = 0;
-            while (*p >= '0' && *p <= '9') { lux = lux * 10 + (*p - '0'); ++p; }
-            gSns->alsState.lastStepMs = 0u; // allow immediate step in test
-            gSns->alsState.anchorMilliLux = -1;
-            processAlsReading(lux * 1000, nowMs(), "fake");
+            while (*p >= '0' && *p <= '9') {
+                lux = lux * 10 + (*p - '0');
+                if (lux > 200000) return 1;
+                ++p;
+            }
+            if (p == m + 5 || *p) return 1;
+            processAlsReading(lux * 1000, nowMs(), "fake", true);
         }
+        IOLockLock(gSnsLock);
+        const auto st = gSns->alsState;
+        const int32_t kind = gSns->activeAlsKind;
+        IOLockUnlock(gSnsLock);
         sm8845_usbcon_printf(
             "\r\n[sns] als: en=%u kind=%s raw=%d comp=%d mlux bl=%u%%->%u%% updates=%u\r\n",
-            gSns->alsState.enabled ? 1u : 0u,
-            gSns->activeAlsKind >= 0 ? kKindNames[gSns->activeAlsKind] : "none",
-            gSns->alsState.lastRawMilliLux, gSns->alsState.compMilliLux,
-            gSns->alsState.currentPct, gSns->alsState.targetPct, gSns->alsState.updates);
+            st.enabled ? 1u : 0u, kind >= 0 ? kKindNames[kind] : "none",
+            st.lastRawMilliLux, st.compMilliLux, st.currentPct, st.targetPct, st.updates);
     } else if (strcmp(sub, "hall") == 0 || strncmp(sub, "hall ", 5) == 0) {
         const char *m = (sub[4] == ' ') ? (sub + 5) : "status";
         while (*m == ' ') ++m;
@@ -2354,29 +2476,35 @@ extern "C" void opd2515_sensors_set_sleep(int sleeping) {
     if (!gSns) return;
     if (sleeping) {
         if (__atomic_exchange_n(&gSns->sleeping, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            IOLockLock(gSnsLock);
+            invalidateAlsLocked();
+            const int32_t alsKind = gSns->activeAlsKind;
+            const bool pauseAls = gSns->alsSubscription.ready && alsKind >= 0;
+            gSns->alsSubscription.close();
+            if (pauseAls) (void)snsSetStreamLocked(static_cast<uint32_t>(alsKind), false, 0u);
+            IOLockUnlock(gSnsLock);
             gSns->wasAccelActiveBeforeSleep = gSns->slots[kKindAccel].active;
             gSns->wasDoActiveBeforeSleep    = gSns->slots[kKindDevOrient].active;
-            gSns->wasLightActiveBeforeSleep = (gSns->activeAlsKind >= 0 && gSns->slots[gSns->activeAlsKind].active);
             if (gSns->wasAccelActiveBeforeSleep) (void)snsSetStream(kKindAccel, false, 0u);
             if (gSns->wasDoActiveBeforeSleep)    (void)snsSetStream(kKindDevOrient, false, 0u);
-            if (gSns->wasLightActiveBeforeSleep) (void)snsSetStream(static_cast<uint32_t>(gSns->activeAlsKind), false, 0u);
             // NOTE: kKindHall stays ACTIVE during sleep so opening the magnetic cover wakes the screen!
             sm8845_usbcon_printf("[sns] sleep: paused streams (accel=%u do=%u als=%u; hall kept ACTIVE)\r\n",
                                  gSns->wasAccelActiveBeforeSleep ? 1u : 0u,
                                  gSns->wasDoActiveBeforeSleep ? 1u : 0u,
-                                 gSns->wasLightActiveBeforeSleep ? 1u : 0u);
+                                 pauseAls ? 1u : 0u);
         }
     } else {
         if (__atomic_exchange_n(&gSns->sleeping, 0u, __ATOMIC_ACQ_REL) == 1u) {
             if (gSns->wasDoActiveBeforeSleep)    (void)snsSetStream(kKindDevOrient, true, 0u);
             if (gSns->wasAccelActiveBeforeSleep) (void)snsSetStream(kKindAccel, true, gSns->snsAccelHz);
-            if (gSns->wasLightActiveBeforeSleep && gSns->activeAlsKind >= 0) {
-                (void)snsSetStream(static_cast<uint32_t>(gSns->activeAlsKind), true, 0u);
-            }
+            IOLockLock(gSnsLock);
+            const auto ticket = gSns->alsSubscription.generation;
+            IOLockUnlock(gSnsLock);
+            const bool resumedAls = subscribeAls(ticket);
             sm8845_usbcon_printf("[sns] wake: resumed streams (accel=%u do=%u als=%u)\r\n",
                                  gSns->wasAccelActiveBeforeSleep ? 1u : 0u,
                                  gSns->wasDoActiveBeforeSleep ? 1u : 0u,
-                                 gSns->wasLightActiveBeforeSleep ? 1u : 0u);
+                                 resumedAls ? 1u : 0u);
         }
     }
 }
@@ -2489,35 +2617,103 @@ extern "C" int opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3],
         int32_t o = __atomic_load_n(&gSns->pubOrient, __ATOMIC_ACQUIRE);
         *outOrient = (o >= 0 && o <= 3) ? static_cast<int8_t>(o) : static_cast<int8_t>(-1);
     }
+    if ((outAlsOn || outAlsLux) && gSnsLock) IOLockLock(gSnsLock);
     if (outAlsOn) *outAlsOn = gSns->alsState.enabled ? 1u : 0u;
     if (outAlsLux) {
         int32_t mlux = gSns->alsState.compMilliLux > 0 ? gSns->alsState.compMilliLux : gSns->alsState.lastRawMilliLux;
         *outAlsLux = (gSns->alsState.updates > 0u || mlux > 0) ? (mlux / 1000) : -1;
     }
+    if ((outAlsOn || outAlsLux) && gSnsLock) IOLockUnlock(gSnsLock);
     if (outHallOn) *outHallOn = gSns->hallState.enabled ? 1u : 0u;
     if (outHallClosed) *outHallClosed = (gSns->hallState.initialized && gSns->hallState.closed) ? 1u : 0u;
     return 1;
 }
 
-extern "C" int opd2515_sensors_set_als_enable(int enable) {
-    if (!gSns) return 0;
-    bool haveSeed = false;
-    int32_t seedRaw = 0;
-    if (gSnsLock) IOLockLock(gSnsLock);
-    gSns->alsState.enabled = (enable != 0);
-    if (enable != 0) {
-        gSns->alsState.anchorMilliLux = -1;
-        if (gSns->activeAlsKind >= 0 && gSns->slots[gSns->activeAlsKind].samples > 0u) {
-            haveSeed = true;
-            seedRaw = gSns->alsState.lastRawMilliLux;
+// A tap may never qualify as a saved drag. Resume the existing ceiling
+// even if the light sensor stays completely quiet through the manual hold.
+extern "C" void opd2515_sensors_native_hold(void) {
+    if (!gSns || !gSnsLock) return;
+    IOLockLock(gSnsLock);
+    if (gSns->alsState.profile.count && !gSns->alsResumeMs) (void)holdProfileLocked();
+    IOLockUnlock(gSnsLock);
+}
+
+// Wire layout: version, operation, compensated mlux, applied DBV, ALS enabled,
+// manual pct, point count, native change counter, 8 (mlux, DBV) pairs.
+// 1: restore, 2: set percent and save, 3: save current, 4: clear,
+// 5: save current only if the user agent's release snapshot still matches.
+// The user agent owns persistence. No point is learned just because a sensor,
+// startup service, or the panel itself wrote a new brightness.
+extern "C" int opd2515_sensors_als_profile(int32_t words[24], bool writing) {
+    using namespace opd2515_aux;
+    if (!gSns || !gSnsLock || !gProfileCall) return ENXIO;
+    const int32_t op = writing ? words[1] : 0;
+    AlsProfile incoming = {};
+    if (writing) {
+        if (words[0] != 1 || op < 1 || op > 5) return EINVAL;
+        if (op == 1 || op == 5) {
+            incoming.count = static_cast<uint32_t>(words[6]);
+            if (incoming.count > kAlsProfileMaxPoints) return EINVAL;
+            for (uint32_t i = 0; i < incoming.count; ++i) {
+                incoming.points[i] = {words[8u + 2u * i], static_cast<uint32_t>(words[9u + 2u * i])};
+            }
+            if (!alsProfileValid(incoming)) return EINVAL;
+        }
+        if (op == 2 && (words[5] < 5 || words[5] > 100)) return EINVAL;
+    }
+    IOLockLock(gSnsLock);
+    auto &st = gSns->alsState;
+    const uint64_t ms = nowMs();
+    const bool fresh = alsProfileFresh(alsPausedLocked(), gSns->alsReadingMs, ms) &&
+                       st.compMilliLux >= 0 && st.compMilliLux <= 200000000;
+    const uint32_t live = opd2515_dpu_get_backlight_dbv();
+    int result = 0;
+    if (op == 1 || op == 4) {
+        if (st.profile.count || incoming.count) {
+            st.profile = incoming;  // op 4 installs a zeroed table
+            refreshProfileLocked();
+        }
+    } else if (op == 2 || op == 3 || op == 5) {
+        const uint32_t desired = op == 2 ? opd2515_bl::dbv(words[5]) : live;
+        if (op == 5 && (!fresh || !st.enabled || words[4] != 1 ||
+                        static_cast<uint32_t>(words[3]) != live ||
+                        !alsProfileMatches(st.profile, incoming, st.compMilliLux, words[2]) ||
+                        static_cast<uint32_t>(words[7]) != opd2515_native_brightness_changes()))
+            result = ECANCELED;
+        else if (!fresh) result = EBUSY;
+        else if (!alsProfileRemember(st.profile, st.compMilliLux, desired < 176u ? 176u : desired))
+            result = ENOSPC;
+        else {
+            if (op == 2) opd2515_dpu_set_backlight_pct(words[5]);
+            refreshProfileLocked();
         }
     }
-    if (gSnsLock) IOLockUnlock(gSnsLock);
-    if (haveSeed) {
-        processAlsReading(seedRaw, nowMs(), "enable");
-    } else if (enable == 0) {
+    bzero(words, sizeof(int32_t) * 24u);
+    words[0] = 1;
+    words[2] = fresh ? st.compMilliLux : -1;
+    words[3] = static_cast<int32_t>(live);
+    words[4] = st.enabled ? 1 : 0;
+    words[6] = static_cast<int32_t>(st.profile.count);
+    words[7] = static_cast<int32_t>(opd2515_native_brightness_changes());
+    for (uint32_t i = 0; i < st.profile.count; ++i) {
+        words[8u + 2u * i] = st.profile.points[i].milliLux;
+        words[9u + 2u * i] = static_cast<int32_t>(st.profile.points[i].dbv);
+    }
+    IOLockUnlock(gSnsLock);
+    return result;
+}
+
+extern "C" int opd2515_sensors_set_als_enable(int enable) {
+    if (!gSns || !gSnsLock) return 0;
+    IOLockLock(gSnsLock);
+    gSns->alsState.enabled = (enable != 0);
+    if (enable) {
+        refreshProfileLocked();
+    } else {
+        cancelProfileResumeLocked();
         opd2515_dpu_als_backlight_cancel();
     }
+    IOLockUnlock(gSnsLock);
     return 1;
 }
 

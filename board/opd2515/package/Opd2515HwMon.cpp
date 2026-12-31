@@ -93,6 +93,7 @@ int      opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3], int8_t *outOrien
                                        uint8_t *outAlsOn, int32_t *outAlsLux,
                                        uint8_t *outHallOn, uint8_t *outHallClosed);
 int      opd2515_sensors_set_als_enable(int enable);
+int      opd2515_sensors_als_profile(int32_t words[24], bool writing);
 int      opd2515_sensors_set_hall_enable(int enable);
 
 uint32_t opd2515_wifi_get_cb_fsr(void);
@@ -166,6 +167,7 @@ static struct sysctl_oid       gOidSwitchStatus = {};
 static struct sysctl_oid       gOidTelemetry = {};
 static struct sysctl_oid       gOidSubsystems = {};
 static struct sysctl_oid       gOidAlsEnable = {};
+static struct sysctl_oid       gOidAlsProfile = {};
 static struct sysctl_oid       gOidChargeLimit = {};
 static struct sysctl_oid       gOidChargeGap = {};
 static struct sysctl_oid       gOidChargeBypass = {};
@@ -772,6 +774,20 @@ static int sysctlDdrAuto(struct sysctl_oid *, void *, int, struct sysctl_req *re
     return err;
 }
 
+// V1 consists of 24 native int32s. Return the post-operation state.
+static int sysctlAlsProfile(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t words[24] = {};
+    const bool writing = req->newptr != USER_ADDR_NULL;
+    if (req->oldptr != USER_ADDR_NULL && req->oldlen < sizeof(words)) return ENOMEM;
+    if (writing) {
+        if (req->newlen != sizeof(words)) return EINVAL;
+        const int err = SYSCTL_IN(req, words, sizeof(words));
+        if (err) return err;
+    }
+    const int err = opd2515_sensors_als_profile(words, writing);
+    return err != 0 ? err : SYSCTL_OUT(req, words, sizeof(words));
+}
+
 static int sysctlAlsEnable(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     uint8_t on = 0u;
     (void)opd2515_sensors_get_telemetry(nullptr, nullptr, &on, nullptr, nullptr, nullptr);
@@ -1306,6 +1322,9 @@ static void registerSysctls() {
     regChild(&gOidIdleStatus, "idle_display_status", kRoString, sysctlIdleStatus, "A", "Idle guards and cached panel transition results");
     regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
+    regChild(&gOidAlsProfile, "als_profile",
+             static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2),
+             sysctlAlsProfile, "S,OpdAlsProfileV1", "TCS3720 ambient profile and applied brightness");
     regChild(&gOidAlsEnable,   "als_enable",   kRwInt,    sysctlAlsEnable,   "I", "tcs3720 auto-brightness enable (0/1)");
     regChild(&gOidChargeLimit, "charge_limit", kRwInt,    sysctlChargeLimit, "I", "Battery charge limit (0=off, 60..95)");
     regChild(&gOidChargeGap,   "charge_limit_gap", kRwInt, sysctlChargeGap,  "I", "A limited charge starts again so many percent below the limit (2..30)");
