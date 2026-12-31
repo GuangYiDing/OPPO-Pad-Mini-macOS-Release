@@ -47,9 +47,7 @@ int main() {
         OPDTestTouchBridge *bridge = [OPDTestTouchBridge new];
         NSUserDefaults *defaults = [bridge panelDefaults];
         assert([[OPDTestTouchBridge new] panelDefaults] == defaults);
-        [defaults setBool:NO forKey:@"TopRightSwipePanelEnabled"];
-        assert(!bridge.topRightSwipePanelEnabled);
-        [defaults removeObjectForKey:@"TopRightSwipePanelEnabled"];
+        assert([defaults objectForKey:@"TopRightSwipePanelEnabled"] == nil);
 
         __block unsigned panelRequests = 0;
         __block unsigned keyboardRequests = 0;
@@ -58,6 +56,12 @@ int main() {
         bridge.onToggleKeyboardRequested = ^{ ++keyboardRequests; };
         bridge.onStateChanged = ^{ ++stateChanges; };
 
+        assert(!bridge.topRightSwipePanelEnabled);
+        [bridge dispatchKernelGestureAction:topRightEdgeSwipe().keyAction];
+        assert(panelRequests == 0);
+
+        [bridge setTopRightSwipePanelEnabledValue:YES];
+        assert(stateChanges == 1);
         assert(bridge.topRightSwipePanelEnabled);
         const auto enabledSwipe = topRightEdgeSwipe();
         assert(enabledSwipe.keyAction == opd2515_touch::kGestKeyControlCenter);
@@ -66,7 +70,7 @@ int main() {
         assert(panelRequests == 1);
 
         [bridge setTopRightSwipePanelEnabledValue:NO];
-        assert(stateChanges == 1);
+        assert(stateChanges == 2);
         assert([[defaults objectForKey:@"TopRightSwipePanelEnabled"] isEqual:@NO]);
         assert(![OPDTestTouchBridge new].topRightSwipePanelEnabled);
         // The system gesture still owns the edge swipe when the panel shortcut is off.
@@ -85,10 +89,11 @@ int main() {
         [bridge dispatchKernelGestureAction:opd2515_touch::kGestKeyControlCenter];
         assert(panelRequests == 3);
 
-        [bridge setTopRightSwipePanelEnabledValue:NO];
         [bridge resetDefaults];
-        assert(bridge.topRightSwipePanelEnabled);
+        assert(!bridge.topRightSwipePanelEnabled);
         assert([defaults objectForKey:@"TopRightSwipePanelEnabled"] == nil);
+        [bridge dispatchKernelGestureAction:topRightEdgeSwipe().keyAction];
+        assert(panelRequests == 3);
 
         [defaults removePersistentDomainForName:panelSuiteName()];
     }

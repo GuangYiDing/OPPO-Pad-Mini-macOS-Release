@@ -769,9 +769,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (BOOL)topRightSwipePanelEnabled {
-    NSUserDefaults *defaults = [self panelDefaults];
-    return [defaults objectForKey:kTopRightSwipePanelEnabled] == nil ||
-        [defaults boolForKey:kTopRightSwipePanelEnabled];
+    return [[self panelDefaults] boolForKey:kTopRightSwipePanelEnabled];
 }
 
 - (void)setTopRightSwipePanelEnabledValue:(BOOL)enabled {
