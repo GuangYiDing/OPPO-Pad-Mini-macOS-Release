@@ -96,6 +96,19 @@ uint64_t wifiNowMs() {
     return ns / 1000000ULL;
 }
 
+uint64_t wifiTicksToNs(uint64_t ticks) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(ticks, &ns);
+    return ns;
+}
+
+inline uint32_t cacheLineCount(const void *p, uint32_t len) {
+    if (len == 0u) return 0u;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~63ULL;
+    const uintptr_t e = (reinterpret_cast<uintptr_t>(p) + len + 63ULL) & ~63ULL;
+    return static_cast<uint32_t>((e - a) >> 6);
+}
+
 // ---- CB78 DMA pool layout (0xb0000000..0xb07fffff, 8 MiB, zero overlaps) ----
 constexpr uint32_t kOffCeRingsBase  = 0x120000u; // 8 CE rings * 4 KiB
 constexpr uint32_t kOffCePtrShadow  = 0x128000u; // 4 KiB CE HW HP/TP shadows (64B stride)
@@ -512,6 +525,33 @@ struct WifiCtrlState {
     volatile uint32_t staPsListen = kListenEvery;   // one beacon in this many (s6 wifi ps listen)
     volatile bool     pendChanList = false;    // the country has other rules: the worker sends the list of channels again
     volatile uint8_t  pendStaPsOp = 0u; // 0=none, 1=off, 2=on (serialized on wifiWorkerLoop)
+    WmmEdcaParams     connWmm = {};
+    uint8_t           connWmmSrc = 0u;  // 0=default, 1=beacon, 2=assocResp
+    volatile uint8_t  connWmmAcmMask = 0u;
+    volatile uint32_t demoMask = 0u;
+    volatile bool     pendWmmRefresh = false;
+    struct DpPerfStats {
+        volatile uint64_t txCsumIp4;
+        volatile uint64_t txCsumTcp4;
+        volatile uint64_t txCsumUdp4;
+        volatile uint64_t txCsumTcp6;
+        volatile uint64_t txCsumUdp6;
+        volatile uint64_t txTid[5];        // 0=BE, 1=BK, 2=VI, 3=VO, 4=EAPOL
+        volatile uint64_t txScopy;
+        volatile uint64_t rxCsumOkIp;
+        volatile uint64_t rxCsumOkL4;
+        volatile uint64_t rxCsumHwFail;
+        volatile uint64_t rxCsumSkip;
+        volatile uint64_t rxRefillLines;
+        volatile uint64_t rx1ph;
+        volatile uint64_t rx2ph;
+        volatile uint64_t rxLines;
+        volatile uint64_t rxCacheNs;
+        volatile uint64_t rxPkts;
+        volatile uint32_t w2cSampleCnt;
+        volatile uint32_t w2cSample[4];
+    };
+    DpPerfStats       dpPerf = {};
     uint32_t          connScanLogCnt = 0u;
     volatile uint32_t scanDoneSeq = 0u;
     volatile uint32_t connDoneSeq = 0u;
@@ -872,6 +912,27 @@ bool apTakesKickout(const uint8_t mac[6]) {
 }
 
 int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t *outSlot = nullptr, uint32_t vdevId = 0u);
+
+__attribute__((noinline))
+void wifiInitConnWmmLocked(const uint8_t *ies, uint32_t ieLen) {
+    gWifi.connWmm = defaultStaWmmParams();
+    gWifi.connWmmSrc = 0u;
+    WmmEdcaParams parsed = {};
+    if (parseWmmParamIe(ies, ieLen, &parsed)) {
+        gWifi.connWmm = parsed;
+        gWifi.connWmmSrc = 1u;
+    }
+}
+
+__attribute__((noinline))
+void wifiUpdateConnWmmFromIe(const uint8_t *ies, uint32_t ieLen, uint8_t src) {
+    WmmEdcaParams parsed = {};
+    if (!parseWmmParamIe(ies, ieLen, &parsed)) return;
+    if (gWifi.lock) IOLockLock(gWifi.lock);
+    gWifi.connWmm = parsed;
+    gWifi.connWmmSrc = src;
+    if (gWifi.lock) IOLockUnlock(gWifi.lock);
+}
 
 // A received Ethernet frame. `secret`: it came encrypted. True: it was the hotspot's, and the station must not see it.
 bool apTakesData(const uint8_t *eth, uint32_t len, bool secret) {
@@ -2108,8 +2169,11 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
             if (parseAssocRespFrame(frm, frmAvail, &st, &aid)) {
                 gWifi.assocRespStatus = st;
                 gWifi.assocRespAid = aid;
+                if (st == 0u && frmAvail > 30u) {
+                    wifiUpdateConnWmmFromIe(frm + 30u, frmAvail - 30u, 2u);
+                }
                 gWifi.gotAssocResp = true;
-                sm8845_usbcon_printf("[wifi] MGMT RX AssocResp status=%u aid=%u\r\n", st, aid);
+                sm8845_usbcon_printf("[wifi] MGMT RX AssocResp status=%u aid=%u wmmSrc=%u\r\n", st, aid, gWifi.connWmmSrc);
             }
         }
         return;
@@ -3061,7 +3125,12 @@ void rxdmaReplenishCookie(uint32_t cookie) {
     uint64_t bufIova = gWifi.hw.dmaIova + kOffDpRxBufs + static_cast<uint64_t>(idx) * kDpBufStride;
     // Clear first 128B (rx_pkt_tlvs) so stale msdu_done bits can never confuse decodeRxPktTlvs
     memset(bufVa, 0, 128u);
-    wifiCleanInvDcache(bufVa, kDpBufStride);
+    const uint32_t cleanLen = (__atomic_load_n(&gWifi.demoMask, __ATOMIC_ACQUIRE) & 0x01u) ? 128u : kDpBufStride;
+    const uint64_t t0 = mach_continuous_time();
+    wifiCleanInvDcache(bufVa, cleanLen);
+    const uint64_t t1 = mach_continuous_time();
+    __atomic_fetch_add(&gWifi.dpPerf.rxRefillLines, cacheLineCount(bufVa, cleanLen), __ATOMIC_RELAXED);
+    if (t1 > t0) __atomic_fetch_add(&gWifi.dpPerf.rxCacheNs, wifiTicksToNs(t1 - t0), __ATOMIC_RELAXED);
 
     uint32_t *desc = reinterpret_cast<uint32_t *>(gWifi.rxdmaRingVa) + gWifi.rxdmaHp;
     encodeRxdmaBufDesc(desc, bufIova, cookie);
@@ -3188,6 +3257,9 @@ bool wifiInitDp() {
     //     barrier wait requiring RXDMA_MAC0 hw_hp != 0 after copying from RXDMA_BUF):
     //     If *rxdmaHpVa is 0 when HTT_SRING_SETUP(5) runs, FW's synchronous HP read caches 0 and
     //     HTT_SRING_SETUP(0/mac0) deadlocks WLAN RT0 on qurt_barrier_wait(&rx_ctxt->barrier).
+    // One-time full clean-inv of the RX DMA buffer pool before initial replenish so WPSS SSR/init
+    // never leaves stale dirty lines in [128, 2048) when demo bit0 enables 128 B refill maintenance.
+    wifiCleanInvDcache(gWifi.hw.dmaVa + kOffDpRxBufs, kDpRxCount * kDpBufStride);
     for (uint32_t c = 1u; c < kDpRxCount; ++c) rxdmaReplenishCookie(c);
     wifiCleanInvDcache(gWifi.rxdmaRingVa, kDpRxCount * 8u);
     rxdmaFlushHp();
@@ -3321,10 +3393,17 @@ void dpReapTxCompLocked() {
     if (reaped > 0u) srngWriteDoorbell(r, r.tp);
 }
 
-int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t *outSlot, uint32_t vdevId) {
+__attribute__((noinline))
+int wifiTxEthSubmit(const uint8_t *hdr, uint32_t hdrLen,
+                    const uint8_t *frame, uint32_t len,
+                    Opd2515TxCopyFn copyFn, void *copyCtx,
+                    bool forceEapol, uint32_t *outSlot, uint32_t vdevId,
+                    uint32_t csumReq, uint8_t trafficClass, bool isSingleCopy) {
     if (!OpdWifiRecovery::dataReady(recovering(), gWifi.dpReady, ringFaulted())) return ENETDOWN;
-    if (!frame || len < 14u || len > kDpBufStride) return EINVAL;
-    const bool eapolFrame = opd2515_wpa2::isEapolFrame(frame, len);
+    if (!hdr || hdrLen < 14u || len < 14u || len > kDpBufStride) return EINVAL;
+    if (hdrLen < (len < 16u ? len : 16u)) return EINVAL;
+    if (!copyFn && !frame) return EINVAL;
+    const bool eapolFrame = opd2515_wpa2::isEapolFrame(hdr, hdrLen);
     // Userspace (eapolclient) may only inject the supplicant EAP exchange
     // (EAP-Packet/Start/Logoff) during an enterprise 802.1X KEYS window, before
     // link UP. EAPOL-Key frames are owned by this driver's software RSN engine
@@ -3332,7 +3411,7 @@ int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t
     // including EAPOL-Key and EAPOL from a personal/disconnected session.
     if (!forceEapol && vdevId == 0u) {
         if (eapolFrame) {
-            const bool supplicantEap = opd2515_wpa2::isEapSupplicantFrame(frame, len);
+            const bool supplicantEap = opd2515_wpa2::isEapSupplicantFrame(hdr, hdrLen);
             const bool allowed = opd2515_wpa2::enterpriseUserspaceEapolTxAllowed(
                 gWifi.connEnterprise, gWifi.staState == OPD_STA_KEYS, supplicantEap);
             if (!allowed) {
@@ -3343,7 +3422,7 @@ int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t
                 const bool logThis = rejectCount <= 16u || (rejectCount % 64u) == 0u;
                 if (logThis) {
                     sm8845_usbcon_printf("[wifi] reject userspace EAPOL TX type=%u ent=%u state=%u (reject=%u)\r\n",
-                                         opd2515_wpa2::eapolType(frame, len),
+                                         opd2515_wpa2::eapolType(hdr, hdrLen),
                                          gWifi.connEnterprise ? 1u : 0u,
                                          static_cast<uint32_t>(gWifi.staState),
                                          rejectCount);
@@ -3363,13 +3442,12 @@ int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t
     }
     dpReapTxCompLocked();
 
-    // Find a free TX buffer slot
+    // Find a free TX buffer slot (do not claim slot or advance txNextSlot until copy succeeds)
     uint32_t slot = kDpTxCount;
     for (uint32_t i = 0; i < kDpTxCount; ++i) {
         uint32_t cand = (gWifi.txNextSlot + i) & (kDpTxCount - 1u);
         if (!gWifi.txSlotBusy[cand]) {
             slot = cand;
-            gWifi.txNextSlot = (cand + 1u) & (kDpTxCount - 1u);
             break;
         }
     }
@@ -3392,28 +3470,66 @@ int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t
         return ENOBUFS;
     }
 
+    uint8_t *bufVa   = gWifi.hw.dmaVa + kOffDpTxBufs + static_cast<uint64_t>(slot) * kDpBufStride;
+    uint64_t bufIova = gWifi.hw.dmaIova + kOffDpTxBufs + static_cast<uint64_t>(slot) * kDpBufStride;
+    if (copyFn) {
+        if (copyFn(copyCtx, bufVa, len) != 0) {
+            gWifi.dpTxDrop++;
+            IOLockUnlock(gWifi.txLock);
+            return EINVAL;
+        }
+    } else {
+        memcpy(bufVa, frame, len);
+    }
+
+    gWifi.txNextSlot = (slot + 1u) & (kDpTxCount - 1u);
     gWifi.txSlotBusy[slot] = true;
     gWifi.txSlotIsAwdl[slot] = false;
     gWifi.txSlotAp[slot] = vdevId != kApVdev ? 0u : (forceEapol ? kSlotApKey : kSlotApData);
     if (outSlot) *outSlot = slot;
-    uint8_t *bufVa   = gWifi.hw.dmaVa + kOffDpTxBufs + static_cast<uint64_t>(slot) * kDpBufStride;
-    uint64_t bufIova = gWifi.hw.dmaIova + kOffDpTxBufs + static_cast<uint64_t>(slot) * kDpBufStride;
-    memcpy(bufVa, frame, len);
     wifiCleanInvDcache(bufVa, len);
 
-    bool isEapol = forceEapol || (frame[12] == 0x88u && frame[13] == 0x8eu);
+    const bool isEapol = forceEapol || (bufVa[12] == 0x88u && bufVa[13] == 0x8eu);
+    const uint32_t csumBits = tclTxCsumBits(csumReq, isEapol, vdevId == 0u);
+    const uint32_t demo = __atomic_load_n(&gWifi.demoMask, __ATOMIC_ACQUIRE);
+    uint8_t hlosTid = 0u;
+    if (!isEapol && vdevId == 0u && (demo & 0x04u) != 0u) {
+        const uint8_t acmMask = __atomic_load_n(&gWifi.connWmmAcmMask, __ATOMIC_ACQUIRE);
+        hlosTid = wmmTidForTrafficClass(trafficClass, acmMask);
+    }
     uint32_t *desc = reinterpret_cast<uint32_t *>(gWifi.dpTcl0.ringVa) + gWifi.dpTcl0.hp;
-    encodeTclDataCmd(desc, bufIova, slot + 1u, static_cast<uint16_t>(len), static_cast<uint8_t>(vdevId), vdevId == kApVdev ? 2u : 0u, isEapol);
+    encodeTclDataCmd(desc, bufIova, slot + 1u, static_cast<uint16_t>(len), static_cast<uint8_t>(vdevId),
+                     vdevId == kApVdev ? 2u : 0u, isEapol, hlosTid, csumBits);
     if (vdevId == kApVdev) tclForApVdev(desc, static_cast<uint8_t>(vdevId));
     wifiCleanInvDcache(desc, 32u);
 
     gWifi.dpTcl0.hp = nextHp;
     srngWriteDoorbell(gWifi.dpTcl0, gWifi.dpTcl0.hp);
     gWifi.dpTxOk++;
-    if (!isEapol && vdevId == 0u) gWifi.en0LastDataMs = wifiNowMs();
-    if (isEapol && vdevId == 0u) gWifi.eapolTxCount++;
+    if (vdevId == 0u) {
+        if (csumBits != 0u) {
+            if (csumBits & kTclCsumIp4)  __atomic_fetch_add(&gWifi.dpPerf.txCsumIp4,  1u, __ATOMIC_RELAXED);
+            if (csumBits & kTclCsumTcp4) __atomic_fetch_add(&gWifi.dpPerf.txCsumTcp4, 1u, __ATOMIC_RELAXED);
+            if (csumBits & kTclCsumUdp4) __atomic_fetch_add(&gWifi.dpPerf.txCsumUdp4, 1u, __ATOMIC_RELAXED);
+            if (csumBits & kTclCsumTcp6) __atomic_fetch_add(&gWifi.dpPerf.txCsumTcp6, 1u, __ATOMIC_RELAXED);
+            if (csumBits & kTclCsumUdp6) __atomic_fetch_add(&gWifi.dpPerf.txCsumUdp6, 1u, __ATOMIC_RELAXED);
+        }
+        if (isEapol) {
+            __atomic_fetch_add(&gWifi.dpPerf.txTid[4], 1u, __ATOMIC_RELAXED);
+            gWifi.eapolTxCount++;
+        } else {
+            const uint32_t acBucket = (hlosTid == 1u) ? 1u : (hlosTid == 5u) ? 2u : (hlosTid == 6u) ? 3u : 0u;
+            __atomic_fetch_add(&gWifi.dpPerf.txTid[acBucket], 1u, __ATOMIC_RELAXED);
+            gWifi.en0LastDataMs = wifiNowMs();
+        }
+        if (isSingleCopy) __atomic_fetch_add(&gWifi.dpPerf.txScopy, 1u, __ATOMIC_RELAXED);
+    }
     IOLockUnlock(gWifi.txLock);
     return 0;
+}
+
+int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t *outSlot, uint32_t vdevId) {
+    return wifiTxEthSubmit(frame, len, frame, len, nullptr, nullptr, forceEapol, outSlot, vdevId, 0u, 0u, false);
 }
 
 void wifiApplyPostConnectParams();
@@ -3634,17 +3750,60 @@ void wifiHandleEapolRx(const uint8_t *eth, uint32_t ethLen) {
     }
 }
 
-void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = false) {
+void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = false,
+                       bool directReo = false, uint16_t hintMsduLen = 0u) {
     if (cookie == 0u || cookie > kDpRxCount) return;
     uint32_t idx = cookie - 1u;
     uint8_t *buf = gWifi.hw.dmaVa + kOffDpRxBufs + static_cast<uint64_t>(idx) * kDpBufStride;
-    wifiCleanInvDcache(buf, kDpBufStride);
+    const uint32_t demo = __atomic_load_n(&gWifi.demoMask, __ATOMIC_ACQUIRE);
+    const bool targetedRx = (demo & 0x02u) != 0u;
+    const uint32_t phase1 = targetedRx ? rxCachePhase1Len(directReo ? hintMsduLen : 0u, kDpBufStride)
+                                       : kDpBufStride;
+    {
+        const uint64_t t0 = mach_continuous_time();
+        wifiCleanInvDcache(buf, phase1);
+        const uint64_t t1 = mach_continuous_time();
+        __atomic_fetch_add(&gWifi.dpPerf.rxLines, cacheLineCount(buf, phase1), __ATOMIC_RELAXED);
+        if (t1 > t0) __atomic_fetch_add(&gWifi.dpPerf.rxCacheNs, wifiTicksToNs(t1 - t0), __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&gWifi.dpPerf.rxPkts, 1u, __ATOMIC_RELAXED);
     if (gWifi.rxNoSender && apTakesStranger(buf)) {   // before AirDrop's, whose frames also come undecoded
+        if (targetedRx) __atomic_fetch_add(&gWifi.dpPerf.rx1ph, 1u, __ATOMIC_RELAXED);
         rxdmaReplenishCookie(cookie);
         return;
     }
 
     RxPktTlvInfo tlv = decodeRxPktTlvs(buf);
+    if (tlv.msduDone && !tlv.hasErr && tlv.rawW2c != 0u) {
+        const uint32_t sc = __atomic_load_n(&gWifi.dpPerf.w2cSampleCnt, __ATOMIC_RELAXED);
+        if (sc < 4u) {
+            bool seen = false;
+            for (uint32_t si = 0u; si < sc; ++si) {
+                if (__atomic_load_n(&gWifi.dpPerf.w2cSample[si], __ATOMIC_RELAXED) == tlv.rawW2c) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                __atomic_store_n(&gWifi.dpPerf.w2cSample[sc], tlv.rawW2c, __ATOMIC_RELAXED);
+                __atomic_store_n(&gWifi.dpPerf.w2cSampleCnt, sc + 1u, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    if (targetedRx) {
+        const uint32_t needEnd = rxCacheReadEnd(tlv, kDpBufStride);
+        if (needEnd > phase1) {
+            const uint32_t tailLen = needEnd - phase1;
+            const uint64_t t0 = mach_continuous_time();
+            wifiCleanInvDcache(buf + phase1, tailLen);
+            const uint64_t t1 = mach_continuous_time();
+            __atomic_fetch_add(&gWifi.dpPerf.rxLines, cacheLineCount(buf + phase1, tailLen), __ATOMIC_RELAXED);
+            if (t1 > t0) __atomic_fetch_add(&gWifi.dpPerf.rxCacheNs, wifiTicksToNs(t1 - t0), __ATOMIC_RELAXED);
+            __atomic_fetch_add(&gWifi.dpPerf.rx2ph, 1u, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&gWifi.dpPerf.rx1ph, 1u, __ATOMIC_RELAXED);
+        }
+    }
     if (tlv.msduDone && !tlv.hasErr && tlv.decapFmt == 0u &&
         tlv.msduLen >= opd2515_awdl::kAwdlRawDataHdrLen &&
         (tlv.ethOffset + tlv.msduLen) <= kDpBufStride) {
@@ -3722,7 +3881,7 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
             // EAPOL-Key is handled below by the driver's host-tested RSN engine.
             gWifi.stateDeadlineMs = wifiNowMs() + 180000ULL;
             if (gWifi.cb.onRxEth) {
-                gWifi.cb.onRxEth(eth, ethLen);
+                gWifi.cb.onRxEth(eth, ethLen, 0u, 0u);
                 delivered++;
             }
         } else if (eth[12] == 0x88u && eth[13] == 0x8eu) {
@@ -3730,7 +3889,16 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
         } else if (gWifi.staState == OPD_STA_UP && gWifi.cb.onRxEth) {
             gWifi.en0LastDataMs = wifiNowMs();
             __atomic_store_n(&gLastRxMs, wifiNowMs(), __ATOMIC_RELAXED);
-            gWifi.cb.onRxEth(eth, ethLen);
+            const RxCsumVerdict v = evaluateRxCsum(tlv, directReo, eth, ethLen);
+            if (v.hwFail) {
+                __atomic_fetch_add(&gWifi.dpPerf.rxCsumHwFail, 1u, __ATOMIC_RELAXED);
+            } else if (v.flags == 0u) {
+                __atomic_fetch_add(&gWifi.dpPerf.rxCsumSkip, 1u, __ATOMIC_RELAXED);
+            } else {
+                if (v.flags & kRxCsumIpGood)    __atomic_fetch_add(&gWifi.dpPerf.rxCsumOkIp, 1u, __ATOMIC_RELAXED);
+                if (v.flags & kRxCsumPseudoHdr) __atomic_fetch_add(&gWifi.dpPerf.rxCsumOkL4, 1u, __ATOMIC_RELAXED);
+            }
+            gWifi.cb.onRxEth(eth, ethLen, v.flags, v.value);
             delivered++;
         } else if (gWifi.staState == OPD_STA_KEYS && gWifi.dpRxKeysNonEapolLogged < 4u) {
             gWifi.dpRxKeysNonEapolLogged++;
@@ -3859,7 +4027,10 @@ void dpPollReoRing(SrngRing &r, bool isExc, uint32_t &delivered) {
 
         if (!ri.isLinkDesc) {
             if (dropDup) rxdmaReplenishCookie(ri.swCookie);
-            else         dpProcessRxCookie(ri.swCookie, delivered, isExc);
+            else {
+                const bool directReo = !isExc;
+                dpProcessRxCookie(ri.swCookie, delivered, isExc, directReo, directReo ? ri.msduLen : 0u);
+            }
         } else if (ri.swCookie >= 1u && ri.swCookie <= kWbmLinkCount) {
             (void)dpDrainLinkDescChain(desc[0], desc[1], ri.swCookie, !dropDup, isExc, delivered);
         }
@@ -3993,11 +4164,130 @@ bool wifiSetStaKeepalive(uint32_t intervalSec) {
 }
 
 __attribute__((noinline))
+bool wifiSendWmmParams() {
+    const uint32_t demo = __atomic_load_n(&gWifi.demoMask, __ATOMIC_ACQUIRE);
+    const bool realEdca = (demo & 0x08u) != 0u;
+    WmmEdcaParams chosen = {};
+    uint8_t src = 0u;
+    if (realEdca) {
+        if (gWifi.lock) IOLockLock(gWifi.lock);
+        chosen = gWifi.connWmm;
+        src = gWifi.connWmmSrc;
+        if (gWifi.lock) IOLockUnlock(gWifi.lock);
+        if (!chosen.valid) {
+            chosen = defaultStaWmmParams();
+            src = 0u;
+        }
+    } else {
+        chosen = legacyFlatWmmParams();
+    }
+    const char *modeName = realEdca ? (src != 0u ? "ap" : "default") : "flat";
+    uint8_t wmmBuf[124];
+    const uint32_t wmmLen = buildWmiVdevSetWmmParamsCmd(wmmBuf, 0u, &chosen);
+    const bool ok = wmiSendCmd(kWmiCmdVdevSetWmmParams, wmmBuf, wmmLen);
+    if (ok) {
+        __atomic_store_n(&gWifi.connWmmAcmMask, realEdca ? chosen.acmMask : 0u, __ATOMIC_RELEASE);
+    }
+    sm8845_usbcon_printf("[wifi] WMM %s(src=%u ok=%u acm=0x%x): BE=%u/%u/%u/%u BK=%u/%u/%u/%u",
+                         modeName, src, ok ? 1u : 0u, realEdca ? chosen.acmMask : 0u,
+                         chosen.ac[0].cwmin, chosen.ac[0].cwmax, chosen.ac[0].aifs, chosen.ac[0].txop,
+                         chosen.ac[1].cwmin, chosen.ac[1].cwmax, chosen.ac[1].aifs, chosen.ac[1].txop);
+    sm8845_usbcon_printf(" VI=%u/%u/%u/%u VO=%u/%u/%u/%u\r\n",
+                         chosen.ac[2].cwmin, chosen.ac[2].cwmax, chosen.ac[2].aifs, chosen.ac[2].txop,
+                         chosen.ac[3].cwmin, chosen.ac[3].cwmax, chosen.ac[3].aifs, chosen.ac[3].txop);
+    return ok;
+}
+
+__attribute__((noinline))
+void wifiResetPerfTelemetry() {
+    auto &p = gWifi.dpPerf;
+    __atomic_store_n(&p.txCsumIp4, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.txCsumTcp4, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.txCsumUdp4, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.txCsumTcp6, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.txCsumUdp6, 0ULL, __ATOMIC_RELAXED);
+    for (uint32_t i = 0u; i < 5u; ++i) __atomic_store_n(&p.txTid[i], 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.txScopy, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.rxCsumOkIp, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.rxCsumOkL4, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.rxCsumHwFail, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.rxCsumSkip, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.rxRefillLines, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.rx1ph, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.rx2ph, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.rxLines, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.rxCacheNs, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.rxPkts, 0ULL, __ATOMIC_RELAXED);
+    for (uint32_t i = 0u; i < 4u; ++i) __atomic_store_n(&p.w2cSample[i], 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.w2cSampleCnt, 0u, __ATOMIC_RELEASE);
+}
+
+__attribute__((noinline))
+void wifiDumpPerfTelemetry(bool resetAfter) {
+    const uint32_t demo = __atomic_load_n(&gWifi.demoMask, __ATOMIC_ACQUIRE);
+    const bool realEdca = (demo & 0x08u) != 0u;
+    WmmEdcaParams w = {};
+    uint8_t src = 0u;
+    if (realEdca) {
+        if (gWifi.lock) IOLockLock(gWifi.lock);
+        w = gWifi.connWmm;
+        src = gWifi.connWmmSrc;
+        if (gWifi.lock) IOLockUnlock(gWifi.lock);
+        if (!w.valid) {
+            w = defaultStaWmmParams();
+            src = 0u;
+        }
+    } else {
+        w = legacyFlatWmmParams();
+    }
+    const char *wmmSrcName = realEdca ? (src != 0u ? "ap" : "default") : "flat";
+    const auto &p = gWifi.dpPerf;
+    sm8845_usbcon_printf("[wifi-dp] demo=0x%x%s wmm=%s(src=%u acm=0x%x pend=%u)",
+                         demo, resetAfter ? " reset=1" : "", wmmSrcName, src,
+                         __atomic_load_n(&gWifi.connWmmAcmMask, __ATOMIC_ACQUIRE),
+                         __atomic_load_n(&gWifi.pendWmmRefresh, __ATOMIC_ACQUIRE) ? 1u : 0u);
+    sm8845_usbcon_printf(" BE=%u/%u/%u/%u BK=%u/%u/%u/%u",
+                         w.ac[0].cwmin, w.ac[0].cwmax, w.ac[0].aifs, w.ac[0].txop,
+                         w.ac[1].cwmin, w.ac[1].cwmax, w.ac[1].aifs, w.ac[1].txop);
+    sm8845_usbcon_printf(" VI=%u/%u/%u/%u VO=%u/%u/%u/%u\r\n",
+                         w.ac[2].cwmin, w.ac[2].cwmax, w.ac[2].aifs, w.ac[2].txop,
+                         w.ac[3].cwmin, w.ac[3].cwmax, w.ac[3].aifs, w.ac[3].txop);
+    sm8845_usbcon_printf("[wifi-dp] txCsum[ip4=%llu,tcp4=%llu,udp4=%llu,tcp6=%llu,udp6=%llu]",
+                         (unsigned long long)__atomic_load_n(&p.txCsumIp4, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.txCsumTcp4, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.txCsumUdp4, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.txCsumTcp6, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.txCsumUdp6, __ATOMIC_RELAXED));
+    sm8845_usbcon_printf(" txTid[be=%llu,bk=%llu,vi=%llu,vo=%llu,eapol=%llu] txScopy=%llu\r\n",
+                         (unsigned long long)__atomic_load_n(&p.txTid[0], __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.txTid[1], __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.txTid[2], __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.txTid[3], __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.txTid[4], __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.txScopy, __ATOMIC_RELAXED));
+    sm8845_usbcon_printf("[wifi-dp] rxCsum[okIp=%llu,okL4=%llu,hwFail=%llu,skip=%llu]",
+                         (unsigned long long)__atomic_load_n(&p.rxCsumOkIp, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.rxCsumOkL4, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.rxCsumHwFail, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.rxCsumSkip, __ATOMIC_RELAXED));
+    sm8845_usbcon_printf(" rxCache[refillLines=%llu,rx1ph=%llu,rx2ph=%llu,rxLines=%llu,rxCacheNs=%llu,rxPkts=%llu]",
+                         (unsigned long long)__atomic_load_n(&p.rxRefillLines, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.rx1ph, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.rx2ph, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.rxLines, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.rxCacheNs, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&p.rxPkts, __ATOMIC_RELAXED));
+    sm8845_usbcon_printf(" w2cSample=%08x,%08x,%08x,%08x\r\n",
+                         __atomic_load_n(&p.w2cSample[0], __ATOMIC_RELAXED),
+                         __atomic_load_n(&p.w2cSample[1], __ATOMIC_RELAXED),
+                         __atomic_load_n(&p.w2cSample[2], __ATOMIC_RELAXED),
+                         __atomic_load_n(&p.w2cSample[3], __ATOMIC_RELAXED));
+}
+
+__attribute__((noinline))
 void wifiApplyPostConnectParams() {
     gFollow.linkUp(gWifi.connBwMhz);
-    uint8_t wmmBuf[124];
-    uint32_t wmmLen = buildWmiVdevSetWmmParamsCmd(wmmBuf, 0u);
-    bool wmmOk = wmiSendCmd(kWmiCmdVdevSetWmmParams, wmmBuf, wmmLen);
+    bool wmmOk = wifiSendWmmParams();
     bool kaOk = wifiSetStaKeepalive(30u); // stock wifi_live_state.txt: gStaKeepAlivePeriod=30, Method=1 (NULL)
     // Wave 3A T3.2 E3-verified: auto-enable WCN7750 STA Power Save (200 ms inactivity timeout)
     // to eliminate ~124.5-151.7 mW med / ~274.9-378.1 mW mean lit-idle CAM overhead (runtime override: `s6 wifi ps off`).
@@ -6368,6 +6658,12 @@ bool wifiDoDisconnect() {
     gWifi.connHeOps = 0u;
     gWifi.connBwMhz = 20u;
     gWifi.saeRxState = 0u;
+    if (gWifi.lock) IOLockLock(gWifi.lock);
+    gWifi.connWmm = {};
+    gWifi.connWmmSrc = 0u;
+    if (gWifi.lock) IOLockUnlock(gWifi.lock);
+    __atomic_store_n(&gWifi.connWmmAcmMask, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifi.pendWmmRefresh, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.staPsEnabled, false, __ATOMIC_RELEASE);
 #endif
     IOLockLock(gWifi.lock);
@@ -6562,6 +6858,7 @@ void wifiDoConnect(const PendingConnectReq &req) {
             gWifi.connCaps    = ap.caps ? ap.caps : 0x0431u;
             gWifi.connBeaconInt = ap.beaconInt ? ap.beaconInt : 100u;
             auto sec = opd2515_wpa2::parseApSecurity(ap.ie, ap.ieLen);
+            wifiInitConnWmmLocked(ap.ie, ap.ieLen);
             gWifi.radio.join(sec.oldKind);
             const bool enterpriseEap = sec.hasAkmEap && req.passLen == 0u;
             gWifi.connEnterprise = enterpriseEap;
@@ -7419,6 +7716,11 @@ static void runQueueStep() {
                 (void)wifiSetStaPowersave(wantOn);
             }
         }
+        if (__atomic_exchange_n(&gWifi.pendWmmRefresh, false, __ATOMIC_ACQ_REL)) {
+            if (gWifi.staState == OPD_STA_UP && gWifi.vdevUp) {
+                (void)wifiSendWmmParams();
+            }
+        }
 
         wifiFollowTick();
 
@@ -7766,6 +8068,34 @@ extern "C" int opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len) {
     return wifiTxEthFrame(frame, len, false);
 }
 
+extern "C" int opd2515_wifi_tx_eth_ex(const uint8_t *frame, uint32_t len, uint32_t csumReq, uint8_t trafficClass) {
+    return wifiTxEthSubmit(frame, len, frame, len, nullptr, nullptr, false, nullptr, 0u, csumReq, trafficClass, false);
+}
+
+extern "C" int opd2515_wifi_tx_eth_copy(const uint8_t *hdr16, uint32_t hdrLen, uint32_t totalLen,
+                                        uint32_t csumReq, uint8_t trafficClass,
+                                        Opd2515TxCopyFn copyFn, void *copyCtx) {
+    if (!copyFn) return EINVAL;
+    return wifiTxEthSubmit(hdr16, hdrLen, nullptr, totalLen, copyFn, copyCtx, false, nullptr, 0u, csumReq, trafficClass, true);
+}
+
+extern "C" uint32_t opd2515_wifi_demo_mask(void) {
+    return __atomic_load_n(&gWifi.demoMask, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void opd2515_wifi_tune_demo(uint32_t mask) {
+    const bool doReset = (mask & 0x20u) != 0u;
+    const uint32_t nextMask = mask & 0x1fu;
+    const uint32_t prevMask = __atomic_exchange_n(&gWifi.demoMask, nextMask, __ATOMIC_ACQ_REL);
+    if (((prevMask ^ nextMask) & 0x08u) != 0u) {
+        __atomic_store_n(&gWifi.pendWmmRefresh, true, __ATOMIC_RELEASE);
+    }
+    wifiDumpPerfTelemetry(doReset);
+    if (doReset) {
+        wifiResetPerfTelemetry();
+    }
+}
+
 extern "C" void opd2515_wifi_tune_follow(uint32_t on) { gFollow.on = on; }
 
 extern "C" void opd2515_wifi_reset_state(void) {
@@ -7783,6 +8113,8 @@ extern "C" void opd2515_wifi_reset_state(void) {
     __atomic_store_n(&gWifi.dbglogEnabled, true, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.staPsEnabled, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.pendStaPsOp, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifi.connWmmAcmMask, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifi.pendWmmRefresh, false, __ATOMIC_RELEASE);
     gFollow.firmwareStarts();
     gWifi.htcReady = false;
     gWifi.wmiSvcReady = false;
@@ -7863,6 +8195,8 @@ extern "C" void opd2515_wifi_reset_state(void) {
     if (gWifi.lock) {
         IOLockLock(gWifi.lock);
         memset(gWifi.awdlHwPeers, 0, sizeof(gWifi.awdlHwPeers));
+        gWifi.connWmm = {};
+        gWifi.connWmmSrc = 0u;
         gWifi.pendScan.pending = false;
         gWifi.pendConn.pending = false;
         gWifi.awdlOffTxHead = gWifi.awdlOffTxTail = gWifi.awdlOffTxCount = 0u;
@@ -7871,6 +8205,8 @@ extern "C" void opd2515_wifi_reset_state(void) {
         IOLockUnlock(gWifi.lock);
     } else {
         memset(gWifi.awdlHwPeers, 0, sizeof(gWifi.awdlHwPeers));
+        gWifi.connWmm = {};
+        gWifi.connWmmSrc = 0u;
         gWifi.pendScan.pending = false;
         gWifi.pendConn.pending = false;
         gWifi.awdlOffTxHead = gWifi.awdlOffTxTail = gWifi.awdlOffTxCount = 0u;
@@ -8395,6 +8731,21 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         __atomic_store_n(&gWifi.diagDumpQuota, 0u, __ATOMIC_RELEASE);
         bool ok = wifiSetDbglogEnable(false);
         sm8845_usbcon_printf("[wifi] WPSS dbglog OFF -> %u\r\n", ok ? 1u : 0u);
+        return true;
+    }
+    if (strcmp(subcmd, "perf") == 0 || strncmp(subcmd, "perf ", 5) == 0) {
+        if (subcmd[4] == ' ') {
+            const char *p = subcmd + 5;
+            while (*p == ' ') p++;
+            uint32_t m = 0u;
+            if (!parseHexOrDecU32(&p, &m) || *p != '\0' || m > 63u) {
+                sm8845_usbcon_printf("[wifi] usage: s6 wifi perf [0..63 | 0x00..0x3f]\r\n");
+                return true;
+            }
+            opd2515_wifi_tune_demo(m);
+        } else {
+            wifiDumpPerfTelemetry(false);
+        }
         return true;
     }
     if (strcmp(subcmd, "diag") == 0 || strncmp(subcmd, "diag ", 5) == 0) {

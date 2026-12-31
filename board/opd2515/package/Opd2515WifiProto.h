@@ -1312,20 +1312,102 @@ inline bool parseWmiDiagContainerNext(const uint8_t *tlvs, uint32_t tlvLen,
 
 // ---- WMI_VDEV_SET_WMM_PARAMS_CMD (0x500d, 124 B, stock_trace.jsonl seq 971) ----
 // Outer TLV 0x00c7 len=120: vdev_id + 4x wmi_wmm_vparams (TLV 0x00c7 len=24) for BE/BK/VI/VO.
-inline uint32_t buildWmiVdevSetWmmParamsCmd(uint8_t out[124], uint32_t vdevId) {
-    static constexpr uint32_t kTxop[4] = { 0u, 0u, 0x5eu, 0x2fu }; // BE, BK, VI, VO
+struct WmmAcParam {
+    uint32_t cwmin;
+    uint32_t cwmax;
+    uint32_t aifs;
+    uint32_t txop;
+    uint32_t acm;
+};
+
+struct WmmEdcaParams {
+    bool       valid;
+    uint8_t    paramSetCnt;
+    uint8_t    acmMask;   // bit0=BE, bit1=BK, bit2=VI, bit3=VO
+    WmmAcParam ac[4];     // 0=BE, 1=BK, 2=VI, 3=VO
+};
+
+// IEEE 802.11-2020 Table 9-155 / WMM Spec 2.2.2 STA default EDCA parameters
+inline WmmEdcaParams defaultStaWmmParams() {
+    WmmEdcaParams p = {};
+    p.valid = true;
+    p.ac[0] = { 15u, 1023u, 3u,  0u, 0u }; // BE
+    p.ac[1] = { 15u, 1023u, 7u,  0u, 0u }; // BK
+    p.ac[2] = {  7u,   15u, 2u, 94u, 0u }; // VI
+    p.ac[3] = {  3u,    7u, 2u, 47u, 0u }; // VO
+    return p;
+}
+
+// Legacy flat 3/7/2 baseline retained solely for Demo A/B comparison
+inline WmmEdcaParams legacyFlatWmmParams() {
+    WmmEdcaParams p = {};
+    p.valid = true;
+    p.ac[0] = { 3u, 7u, 2u,  0u, 0u };
+    p.ac[1] = { 3u, 7u, 2u,  0u, 0u };
+    p.ac[2] = { 3u, 7u, 2u, 94u, 0u };
+    p.ac[3] = { 3u, 7u, 2u, 47u, 0u };
+    return p;
+}
+
+// Parse WMM Parameter Element (Vendor IE 221, OUI 00:50:f2, type=0x02, subtype=0x01, version=0x01, len>=24).
+inline bool parseWmmParamIe(const uint8_t *ies, uint32_t ieLen, WmmEdcaParams *out) {
+    if (out) *out = WmmEdcaParams{};
+    if (!ies || !out || ieLen < 26u) return false;
+    static constexpr uint8_t kWmmParamHdr[6] = { 0x00u, 0x50u, 0xf2u, 0x02u, 0x01u, 0x01u };
+    for (uint32_t o = 0u; o + 2u <= ieLen; ) {
+        const uint8_t tag  = ies[o];
+        const uint8_t elen = ies[o + 1u];
+        if (elen > ieLen - o - 2u) break;
+        const uint8_t *b = ies + o + 2u;
+        o += 2u + elen;
+        if (tag != 221u || elen < 24u || memcmp(b, kWmmParamHdr, 6u) != 0) continue;
+
+        WmmEdcaParams tmp = {};
+        tmp.paramSetCnt = static_cast<uint8_t>(b[6] & 0x0fu);
+        uint8_t seen = 0u;
+        bool ok = true;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint8_t *rec = b + 8u + i * 4u;
+            const uint32_t aci   = (rec[0] >> 5) & 0x03u;
+            const uint32_t acm   = (rec[0] >> 4) & 0x01u;
+            uint32_t aifsn       = rec[0] & 0x0fu;
+            if (aifsn < 2u) aifsn = 2u;
+            const uint32_t ecwMin = rec[1] & 0x0fu;
+            const uint32_t ecwMax = (rec[1] >> 4) & 0x0fu;
+            if (ecwMin > ecwMax || (seen & (1u << aci)) != 0u) {
+                ok = false;
+                break;
+            }
+            seen |= static_cast<uint8_t>(1u << aci);
+            const uint32_t txop = static_cast<uint32_t>(rec[2]) | (static_cast<uint32_t>(rec[3]) << 8);
+            tmp.ac[aci] = { (1u << ecwMin) - 1u, (1u << ecwMax) - 1u, aifsn, txop, acm };
+            if (acm != 0u) tmp.acmMask |= static_cast<uint8_t>(1u << aci);
+        }
+        if (ok && seen == 0x0fu) {
+            tmp.valid = true;
+            *out = tmp;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline uint32_t buildWmiVdevSetWmmParamsCmd(uint8_t out[124], uint32_t vdevId,
+                                            const WmmEdcaParams *params = nullptr) {
+    const WmmEdcaParams def = defaultStaWmmParams();
+    const WmmEdcaParams &p = (params && params->valid) ? *params : def;
     memset(out, 0, 124u);
     wrLe32(out + 0x00u, makeTlvHdr(kTlvWmmParams, 0x78u));
     wrLe32(out + 0x04u, vdevId);
     for (uint32_t ac = 0u; ac < 4u; ++ac) {
         const uint32_t off = 0x08u + ac * 0x1cu;
         wrLe32(out + off + 0x00u, makeTlvHdr(kTlvWmmParams, 0x18u));
-        wrLe32(out + off + 0x04u, 3u);         // cwmin
-        wrLe32(out + off + 0x08u, 7u);         // cwmax
-        wrLe32(out + off + 0x0cu, 2u);         // aifs
-        wrLe32(out + off + 0x10u, kTxop[ac]);  // txoplimit
-        wrLe32(out + off + 0x14u, 0u);         // acm
-        wrLe32(out + off + 0x18u, 0u);         // no_ack
+        wrLe32(out + off + 0x04u, p.ac[ac].cwmin);
+        wrLe32(out + off + 0x08u, p.ac[ac].cwmax);
+        wrLe32(out + off + 0x0cu, p.ac[ac].aifs);
+        wrLe32(out + off + 0x10u, p.ac[ac].txop);
+        wrLe32(out + off + 0x14u, p.ac[ac].acm ? 1u : 0u);
+        wrLe32(out + off + 0x18u, 0u); // no_ack
     }
     return 124u;
 }

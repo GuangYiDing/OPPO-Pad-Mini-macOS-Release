@@ -735,6 +735,14 @@ public:
             (unsigned long long)fTxCalls, bsdIfnet());
     }
 
+    IOReturn getChecksumSupport(UInt32 *checksumMask, UInt32 checksumFamily, bool) override {
+        if (fIsAwdl || checksumFamily != kChecksumFamilyTCPIP || !checksumMask) {
+            return kIOReturnUnsupported;
+        }
+        *checksumMask = kChecksumIP | kChecksumTCP | kChecksumUDP | kChecksumTCPIPv6 | kChecksumUDPIPv6;
+        return kIOReturnSuccess;
+    }
+
     IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
     IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
     IOReturn setMulticastList(IOEthernetAddress *, UInt32) override { return kIOReturnSuccess; }

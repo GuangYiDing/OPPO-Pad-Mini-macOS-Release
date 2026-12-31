@@ -453,6 +453,47 @@ inline uint32_t buildHttRxRingSelectionCfg(uint32_t out[29], uint16_t rxBufSize,
 
 // ---- Hardware Descriptor Codecs ----
 
+// XNU mbuf_csum_request_flags_t mirror (bsd/sys/kpi_mbuf.h, static_assert'd in Opd2515WifiNet.cpp)
+constexpr uint32_t kTxCsumReqIp      = 0x0001u;
+constexpr uint32_t kTxCsumReqTcp     = 0x0002u;
+constexpr uint32_t kTxCsumReqUdp     = 0x0004u;
+constexpr uint32_t kTxCsumReqTcpIpv6 = 0x0020u;
+constexpr uint32_t kTxCsumReqUdpIpv6 = 0x0040u;
+
+// TCL_DATA_CMD info2 (desc[4]) hardware checksum offload bits (dp_tx_hw_enqueue_be @ 0x3ae7ac: #0x1f0000)
+constexpr uint32_t kTclCsumIp4  = 1u << 16;
+constexpr uint32_t kTclCsumUdp4 = 1u << 17;
+constexpr uint32_t kTclCsumUdp6 = 1u << 18;
+constexpr uint32_t kTclCsumTcp4 = 1u << 19;
+constexpr uint32_t kTclCsumTcp6 = 1u << 20;
+constexpr uint32_t kTclCsumMask = kTclCsumIp4 | kTclCsumUdp4 | kTclCsumUdp6 | kTclCsumTcp4 | kTclCsumTcp6;
+
+inline uint32_t tclTxCsumBits(uint32_t reqFlags, bool isEapol, bool allowOffload) {
+    if (isEapol || !allowOffload) return 0u;
+    uint32_t bits = 0u;
+    if ((reqFlags & kTxCsumReqIp) != 0u)      bits |= kTclCsumIp4;
+    if ((reqFlags & kTxCsumReqUdp) != 0u)     bits |= kTclCsumUdp4;
+    if ((reqFlags & kTxCsumReqUdpIpv6) != 0u) bits |= kTclCsumUdp6;
+    if ((reqFlags & kTxCsumReqTcp) != 0u)     bits |= kTclCsumTcp4;
+    if ((reqFlags & kTxCsumReqTcpIpv6) != 0u) bits |= kTclCsumTcp6;
+    return bits;
+}
+
+// WMM TX TID mapping from XNU MBUF_TC_* (0=BE->0, 1=BK->1, 2=VI->5, 3=VO->6).
+// acmMask bits: bit0=BE, bit1=BK, bit2=VI, bit3=VO.
+// IEEE 802.11-2020 admission control downgrade: VO(3)->VI(2)->BE(0)->BK(1), else 0.
+inline uint8_t wmmTidForTrafficClass(uint32_t tc, uint8_t acmMask = 0u) {
+    static constexpr uint8_t kTidForAc[4] = { 0u, 1u, 5u, 6u };
+    uint32_t ac = (tc <= 3u) ? tc : 0u;
+    if ((acmMask & (1u << ac)) != 0u) {
+        if (ac == 3u && (acmMask & (1u << 2u)) == 0u) ac = 2u;
+        else if ((ac == 3u || ac == 2u) && (acmMask & (1u << 0u)) == 0u) ac = 0u;
+        else if ((ac == 3u || ac == 2u || ac == 0u) && (acmMask & (1u << 1u)) == 0u) ac = 1u;
+        else return 0u;
+    }
+    return kTidForAc[ac];
+}
+
 // TCL_DATA_CMD (8 words / 32B) verified from dp_tx_hw_enqueue_be @ 0x3ae714..0x3ae800
 inline void encodeTclDataCmd(uint32_t desc[8],
                              uint64_t bufIova,
@@ -460,7 +501,9 @@ inline void encodeTclDataCmd(uint32_t desc[8],
                              uint16_t dataLen,
                              uint8_t  vdevId,
                              uint8_t  bankId,
-                             bool     isEapol) {
+                             bool     isEapol,
+                             uint8_t  hlosTid = 0u,
+                             uint32_t csumEnBits = 0u) {
     desc[0] = static_cast<uint32_t>(bufIova);
     desc[1] = static_cast<uint32_t>((bufIova >> 32) & 0xffu) |
               ((kRbmTxSw0 & 0xfu) << 8) |
@@ -468,11 +511,12 @@ inline void encodeTclDataCmd(uint32_t desc[8],
     // info0: buf_type=0 (direct MSDU), bank_id[7:2], eapol/special flags
     desc[2] = (static_cast<uint32_t>(bankId & 0x3fu) << 2) | (isEapol ? 0x00000300u : 0u);
     desc[3] = 0u; // info1: meta_data_from_sw
-    desc[4] = static_cast<uint32_t>(dataLen); // info2: data_length[15:0] (SW csum)
+    // info2: data_length[15:0] | csum_en[20:16]
+    desc[4] = static_cast<uint32_t>(dataLen) | (isEapol ? 0u : (csumEnBits & kTclCsumMask));
     // info3: hlos_tid_overwrite(bit0) | eapol_prio(bits 2:1 = 0x6 per dp_tx_hw_enqueue_be @ 0x3ae7f4)
     //        | hlos_tid[7:4] | vdev_id[31:24]
     uint32_t info3 = (static_cast<uint32_t>(vdevId) << 24);
-    info3 |= isEapol ? 0x00000067u : 0x00000001u; // hlos_tid_overwrite=1: tid=6+eapol(0x67) or tid=0 BE(0x01)
+    info3 |= isEapol ? 0x00000067u : (0x00000001u | (static_cast<uint32_t>(hlosTid & 0x0fu) << 4));
     desc[5] = info3;
     desc[6] = 0u; // info4: search_index / cache_set_num
     desc[7] = 0u; // info5
@@ -610,12 +654,20 @@ struct RxPktTlvInfo {
     uint8_t  l3Pad;
     uint8_t  decapFmt;   // 2 = ETHERNET
     uint32_t ethOffset;  // 0x78 + l3Pad
+    uint32_t rawW2c;     // rx_msdu_end +0x2c diagnostic snapshot
     bool     msduDone;
     bool     decryptedOk;
     bool     hasErr;
+    bool     ipv4;       // +0x2c bit 10
+    bool     ipv6;       // +0x2c bit 11 (hal_rx_get_proto_params_be @ 0x433fc0)
+    bool     tcp;        // +0x2c bit 12 (hal_rx_get_proto_params_be @ 0x433fa4)
+    bool     udp;        // +0x2c bit 13 (hal_rx_get_proto_params_be @ 0x433fb0, hal_rx_get_udp_proto_be @ 0x433728)
+    bool     ipFrag;     // +0x2c bit 14 (hal_rx_tlv_csum_err_get_be @ 0x43400c)
+    bool     l4CsumFail; // +0x38 bit 18 (hal_rx_tlv_csum_err_get_be @ 0x434000)
+    bool     ipCsumFail; // +0x38 bit 19 (hal_rx_tlv_csum_err_get_be @ 0x433ff4)
 };
 
-// rx_pkt_tlvs (120B at RX DMA buffer start) verified from hal_rx_*_be @ 0x4331e4..0x433f84
+// rx_pkt_tlvs (120B at RX DMA buffer start) verified from hal_rx_*_be @ 0x4331e4..0x434014
 inline RxPktTlvInfo decodeRxPktTlvs(const uint8_t *rxBuf) {
     auto rd32 = [](const uint8_t *p) -> uint32_t {
         uint32_t v;
@@ -633,11 +685,111 @@ inline RxPktTlvInfo decodeRxPktTlvs(const uint8_t *rxBuf) {
     t.l3Pad       = static_cast<uint8_t>((w10 >> 26) & 0x3u);
     t.decapFmt    = static_cast<uint8_t>((w2c >> 8) & 0x3u);
     t.ethOffset   = kRxPktTlvSize + t.l3Pad;
+    t.rawW2c      = w2c;
     t.msduDone    = ((w3c >> 31) & 1u) != 0u;
     t.decryptedOk = (w3c & 0x00001c00u) == 0u;
     // Check mpdu_len_err(27), mic_err(28), decrypt_err(29), fcs_err(31)
     t.hasErr      = (w38 & 0xb8000000u) != 0u;
+    t.ipv4        = ((w2c >> 10) & 1u) != 0u;
+    t.ipv6        = ((w2c >> 11) & 1u) != 0u;
+    t.tcp         = ((w2c >> 12) & 1u) != 0u;
+    t.udp         = ((w2c >> 13) & 1u) != 0u;
+    t.ipFrag      = ((w2c >> 14) & 1u) != 0u;
+    t.l4CsumFail  = ((w38 >> 18) & 1u) != 0u;
+    t.ipCsumFail  = ((w38 >> 19) & 1u) != 0u;
     return t;
+}
+
+// XNU mbuf_csum_performed_flags_t mirror (bsd/sys/kpi_mbuf.h, static_assert'd in Opd2515WifiNet.cpp)
+constexpr uint32_t kRxCsumDidIp     = 0x0100u;
+constexpr uint32_t kRxCsumIpGood    = 0x0200u;
+constexpr uint32_t kRxCsumDidData   = 0x0400u;
+constexpr uint32_t kRxCsumPseudoHdr = 0x0800u;
+
+struct RxCsumVerdict {
+    uint32_t flags;
+    uint32_t value;
+    bool     hwFail;
+};
+
+// Fail-closed RX hardware checksum verdict cross-checked against wire Ethernet/IP/L4 headers.
+inline RxCsumVerdict evaluateRxCsum(const RxPktTlvInfo &tlv, bool directReo,
+                                    const uint8_t *eth, uint32_t ethLen) {
+    if (!directReo || !eth || ethLen < 14u) return { 0u, 0u, false };
+    if (!tlv.msduDone || tlv.hasErr || tlv.decapFmt != 2u || tlv.ipFrag) return { 0u, 0u, false };
+
+    const uint16_t ethType = static_cast<uint16_t>((static_cast<uint16_t>(eth[12]) << 8) | eth[13]);
+    if (ethType == 0x0800u) {
+        if (!tlv.ipv4 || tlv.ipv6 || ethLen < 34u) return { 0u, 0u, false };
+        const uint8_t *ip = eth + 14u;
+        if (ip[0] != 0x45u) return { 0u, 0u, false }; // require IPv4 with IHL==5 (no IP options)
+        const uint16_t ipTot = static_cast<uint16_t>((static_cast<uint16_t>(ip[2]) << 8) | ip[3]);
+        if (ipTot < 20u || 14u + static_cast<uint32_t>(ipTot) > ethLen) return { 0u, 0u, false };
+        const uint16_t frag = static_cast<uint16_t>((static_cast<uint16_t>(ip[6]) << 8) | ip[7]);
+        if ((frag & 0x3fffu) != 0u) return { 0u, 0u, false }; // MF or fragment offset
+        if (tlv.ipCsumFail) return { 0u, 0u, true };
+
+        uint32_t flags = kRxCsumDidIp | kRxCsumIpGood;
+        uint32_t val = 0u;
+        const uint8_t proto = ip[9];
+        if (proto == 6u && tlv.tcp && !tlv.udp && ipTot >= 40u) {
+            const uint32_t tcpHdrLen = static_cast<uint32_t>((ip[32] >> 4) & 0x0fu) * 4u;
+            if (tcpHdrLen >= 20u && 20u + tcpHdrLen <= ipTot) {
+                if (tlv.l4CsumFail) return { 0u, 0u, true };
+                flags |= kRxCsumDidData | kRxCsumPseudoHdr;
+                val = 0xffffu;
+            }
+        } else if (proto == 17u && tlv.udp && !tlv.tcp && ipTot >= 28u) {
+            const uint16_t udpLen = static_cast<uint16_t>((static_cast<uint16_t>(ip[24]) << 8) | ip[25]);
+            if (udpLen >= 8u && 20u + static_cast<uint32_t>(udpLen) <= ipTot && (ip[26] | ip[27]) != 0u) {
+                if (tlv.l4CsumFail) return { 0u, 0u, true };
+                flags |= kRxCsumDidData | kRxCsumPseudoHdr;
+                val = 0xffffu;
+            }
+        }
+        return { flags, val, false };
+    }
+
+    if (ethType == 0x86ddu) {
+        if (!tlv.ipv6 || tlv.ipv4 || ethLen < 54u) return { 0u, 0u, false };
+        const uint8_t *ip6 = eth + 14u;
+        if ((ip6[0] >> 4) != 6u) return { 0u, 0u, false };
+        const uint16_t payLen = static_cast<uint16_t>((static_cast<uint16_t>(ip6[4]) << 8) | ip6[5]);
+        if (54u + static_cast<uint32_t>(payLen) > ethLen) return { 0u, 0u, false };
+        const uint8_t nextHdr = ip6[6];
+        if (nextHdr == 6u && tlv.tcp && !tlv.udp && payLen >= 20u) {
+            const uint32_t tcpHdrLen = static_cast<uint32_t>((ip6[52] >> 4) & 0x0fu) * 4u;
+            if (tcpHdrLen < 20u || tcpHdrLen > payLen) return { 0u, 0u, false };
+            if (tlv.l4CsumFail) return { 0u, 0u, true };
+            return { kRxCsumDidData | kRxCsumPseudoHdr, 0xffffu, false };
+        }
+        if (nextHdr == 17u && tlv.udp && !tlv.tcp && payLen >= 8u) {
+            const uint16_t udpLen = static_cast<uint16_t>((static_cast<uint16_t>(ip6[44]) << 8) | ip6[45]);
+            if (udpLen < 8u || udpLen > payLen) return { 0u, 0u, false };
+            // RFC 8200: never mark UDPv6 zero checksum as hardware-verified
+            if ((eth[60] | eth[61]) == 0u) return { 0u, 0u, tlv.l4CsumFail };
+            if (tlv.l4CsumFail) return { 0u, 0u, true };
+            return { kRxCsumDidData | kRxCsumPseudoHdr, 0xffffu, false };
+        }
+    }
+    return { 0u, 0u, false };
+}
+
+// Targeted RX cache-invalidate length for phase 1 (64B-aligned; 120B TLV + up to 3B l3Pad = 123B).
+inline uint32_t rxCachePhase1Len(uint16_t hintMsduLen, uint32_t stride) {
+    const uint32_t minLen = (stride < 128u) ? stride : 128u;
+    if (hintMsduLen == 0u) return minLen;
+    const uint32_t need = 123u + static_cast<uint32_t>(hintMsduLen);
+    if (need > stride) return minLen;
+    const uint32_t aligned = (need + 63u) & ~63u;
+    return (aligned > stride) ? stride : aligned;
+}
+
+// Exact end offset of readable RX frame bytes after phase-1 TLV decode (0 if invalid/err/overflow).
+inline uint32_t rxCacheReadEnd(const RxPktTlvInfo &tlv, uint32_t stride) {
+    if (!tlv.msduDone || tlv.hasErr || tlv.msduLen == 0u) return 0u;
+    if (tlv.ethOffset > stride || tlv.msduLen > stride - tlv.ethOffset) return 0u;
+    return tlv.ethOffset + tlv.msduLen;
 }
 
 // Who sent a frame and to whom, as it was on the air. Also there when the hardware knows nobody of that address, when a frame is left

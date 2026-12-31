@@ -18,6 +18,7 @@
 #include "Opd2515WifiProto.h"
 #include "Opd2515WifiScan.h"
 #include "Opd2515Wpa2.h"
+#include "Opd2515WifiAp.h"
 
 #include <cassert>
 #include <cstdio>
@@ -2302,15 +2303,53 @@ static void testWifiDiagAndVrmAgg() {
         uint8_t wmm[124] = {};
         assert(buildWmiVdevSetWmmParamsCmd(wmm, 0u) == 124u);
         assert(rdLe32(wmm + 0x00u) == 0x00c70078u && rdLe32(wmm + 0x04u) == 0u);
-        const uint32_t wantTxop[4] = { 0u, 0u, 0x5eu, 0x2fu };
+        const WmmEdcaParams defWmm = defaultStaWmmParams();
+        const uint32_t wantCwMin[4] = { 15u, 15u, 7u, 3u };
+        const uint32_t wantCwMax[4] = { 1023u, 1023u, 15u, 7u };
+        const uint32_t wantAifs[4]  = { 3u, 7u, 2u, 2u };
+        const uint32_t wantTxop[4]  = { 0u, 0u, 0x5eu, 0x2fu };
         for (uint32_t ac = 0u; ac < 4u; ++ac) {
             const uint32_t off = 0x08u + ac * 0x1cu;
+            assert(defWmm.ac[ac].cwmin == wantCwMin[ac] && defWmm.ac[ac].cwmax == wantCwMax[ac] &&
+                   defWmm.ac[ac].aifs == wantAifs[ac] && defWmm.ac[ac].txop == wantTxop[ac] &&
+                   defWmm.ac[ac].acm == 0u);
             assert(rdLe32(wmm + off + 0x00u) == 0x00c70018u);
-            assert(rdLe32(wmm + off + 0x04u) == 3u && rdLe32(wmm + off + 0x08u) == 7u && rdLe32(wmm + off + 0x0cu) == 2u);
+            assert(rdLe32(wmm + off + 0x04u) == wantCwMin[ac] &&
+                   rdLe32(wmm + off + 0x08u) == wantCwMax[ac] &&
+                   rdLe32(wmm + off + 0x0cu) == wantAifs[ac]);
             assert(rdLe32(wmm + off + 0x10u) == wantTxop[ac]);
             assert(rdLe32(wmm + off + 0x14u) == 0u && rdLe32(wmm + off + 0x18u) == 0u);
         }
         assert(rdLe32(wmm + 0x78u) == 0u);
+
+        // Explicit legacy flat baseline (A/B mode) preserves 3/7/2 + {0,0,0x5e,0x2f}
+        const WmmEdcaParams flatWmm = legacyFlatWmmParams();
+        assert(buildWmiVdevSetWmmParamsCmd(wmm, 0u, &flatWmm) == 124u);
+        for (uint32_t ac = 0u; ac < 4u; ++ac) {
+            const uint32_t off = 0x08u + ac * 0x1cu;
+            assert(rdLe32(wmm + off + 0x00u) == 0x00c70018u);
+            assert(rdLe32(wmm + off + 0x04u) == 3u && rdLe32(wmm + off + 0x08u) == 7u &&
+                   rdLe32(wmm + off + 0x0cu) == 2u && rdLe32(wmm + off + 0x10u) == wantTxop[ac]);
+            assert(rdLe32(wmm + off + 0x14u) == 0u && rdLe32(wmm + off + 0x18u) == 0u);
+        }
+
+        // Invalid WmmEdcaParams falls back safely to defaultStaWmmParams(); valid custom ACM propagates
+        WmmEdcaParams badWmm = {};
+        badWmm.valid = false;
+        badWmm.ac[0].cwmin = 999u;
+        uint8_t wmmDef[124] = {};
+        assert(buildWmiVdevSetWmmParamsCmd(wmmDef, 1u) == 124u);
+        assert(buildWmiVdevSetWmmParamsCmd(wmm, 1u, &badWmm) == 124u);
+        assert(std::memcmp(wmm, wmmDef, 124u) == 0);
+
+        WmmEdcaParams customWmm = defWmm;
+        customWmm.ac[2].acm = 1u;
+        customWmm.ac[3].acm = 1u;
+        assert(buildWmiVdevSetWmmParamsCmd(wmm, 0u, &customWmm) == 124u);
+        assert(rdLe32(wmm + 0x08u + 0u * 0x1cu + 0x14u) == 0u);
+        assert(rdLe32(wmm + 0x08u + 1u * 0x1cu + 0x14u) == 0u);
+        assert(rdLe32(wmm + 0x08u + 2u * 0x1cu + 0x14u) == 1u);
+        assert(rdLe32(wmm + 0x08u + 3u * 0x1cu + 0x14u) == 1u);
 
         uint8_t psP[16] = {}, psM[12] = {};
         assert(buildWmiStaPsParamCmd(psP, 0u, 3u, 0xc8u) == 16u);
@@ -3390,12 +3429,428 @@ static void testConsoleLineInLog() {
     for (const char *other : { "stats", "temp", "status", "leave", "joined", "scan 5180", "ps on" }) assert(std::strcmp(opd2515_wmi::loggedConsoleLine(other), other) == 0);
 }
 
+// Independent vector tests for WMM EDCA IE parser, WMM TID/ACM mapping, TCL TX csum/TID encoding,
+// RX TLV protocol/csum-err decode, fail-closed RX csum verdict, and targeted RX cache helpers.
+static void testDpCsumWmmAndCacheHelpers() {
+    // 1. parseWmmParamIe(): loopback against SoftAP opd2515_ap::putWmm + full buildBss beacon
+    {
+        uint8_t buf[64] = {};
+        opd2515_ap::Out o(buf, sizeof(buf));
+        opd2515_ap::putWmm(o);
+        const uint32_t n = o.done();
+        assert(n == 26u);
+
+        WmmEdcaParams parsed = {};
+        assert(parseWmmParamIe(buf, n, &parsed));
+        const WmmEdcaParams def = defaultStaWmmParams();
+        assert(parsed.valid && parsed.paramSetCnt == 0u && parsed.acmMask == 0u);
+        for (uint32_t ac = 0u; ac < 4u; ++ac) {
+            assert(parsed.ac[ac].cwmin == def.ac[ac].cwmin);
+            assert(parsed.ac[ac].cwmax == def.ac[ac].cwmax);
+            assert(parsed.ac[ac].aifs  == def.ac[ac].aifs);
+            assert(parsed.ac[ac].txop  == def.ac[ac].txop);
+            assert(parsed.ac[ac].acm   == def.ac[ac].acm);
+        }
+
+        // Full SoftAP beacon IE stream loopback (skip 24B 802.11 hdr + 12B fixed params = 36B)
+        opd2515_ap::ApConfig cfg = {};
+        std::memcpy(cfg.ssid, "LabAP", 5u);
+        cfg.ssidLen = 5u;
+        cfg.chan = opd2515_ap::apChannel(5180u);
+        uint8_t bcn[512] = {};
+        const uint32_t bcnLen = opd2515_ap::buildBss(bcn, sizeof(bcn), cfg, nullptr);
+        assert(bcnLen > 36u);
+        WmmEdcaParams fromBcn = {};
+        assert(parseWmmParamIe(bcn + 36u, bcnLen - 36u, &fromBcn));
+        assert(fromBcn.valid && fromBcn.paramSetCnt == 0u && fromBcn.acmMask == 0u);
+        for (uint32_t ac = 0u; ac < 4u; ++ac) {
+            assert(fromBcn.ac[ac].cwmin == def.ac[ac].cwmin && fromBcn.ac[ac].cwmax == def.ac[ac].cwmax &&
+                   fromBcn.ac[ac].aifs == def.ac[ac].aifs && fromBcn.ac[ac].txop == def.ac[ac].txop);
+        }
+    }
+
+    // 2. parseWmmParamIe(): shuffled ACI order, non-zero paramSetCnt, ACM mask, aifsn<2 clamp, WMM Info skip
+    {
+        // WMM Info IE (subtype 0x00, len 7) followed by shuffled WMM Param IE (VO, BE, BK, VI)
+        const uint8_t stream[] = {
+            // WMM Info IE (must be skipped, NOT parsed as Param IE)
+            221u, 7u, 0x00u, 0x50u, 0xf2u, 0x02u, 0x00u, 0x01u, 0x80u,
+            // WMM Param IE (subtype 0x01, version 0x01, qosInfo=0x85 -> paramSetCnt=5)
+            221u, 24u, 0x00u, 0x50u, 0xf2u, 0x02u, 0x01u, 0x01u, 0x85u, 0x00u,
+            // VO (ACI=3, ACM=1, AIFSN=1 -> clamped to 2), ECWmin=0/ECWmax=0 (cw=0/0), TXOP=0x0102
+            0x71u, 0x00u, 0x02u, 0x01u,
+            // BE (ACI=0, ACM=0, AIFSN=0 -> clamped to 2), ECWmin=4/ECWmax=10 (15/1023), TXOP=0x0000
+            0x00u, 0xa4u, 0x00u, 0x00u,
+            // BK (ACI=1, ACM=0, AIFSN=9), ECWmin=15/ECWmax=15 (32767/32767), TXOP=0x1234
+            0x29u, 0xffu, 0x34u, 0x12u,
+            // VI (ACI=2, ACM=1, AIFSN=2), ECWmin=3/ECWmax=4 (7/15), TXOP=0x005e
+            0x52u, 0x43u, 0x5eu, 0x00u,
+        };
+        WmmEdcaParams p = {};
+        assert(!parseWmmParamIe(stream, 9u, &p) && !p.valid); // WMM Info alone rejected
+        assert(parseWmmParamIe(stream, sizeof(stream), &p));
+        assert(p.valid && p.paramSetCnt == 5u && p.acmMask == 0x0cu);
+        assert(p.ac[0].cwmin == 15u && p.ac[0].cwmax == 1023u && p.ac[0].aifs == 2u && p.ac[0].txop == 0u && p.ac[0].acm == 0u);
+        assert(p.ac[1].cwmin == 32767u && p.ac[1].cwmax == 32767u && p.ac[1].aifs == 9u && p.ac[1].txop == 0x1234u && p.ac[1].acm == 0u);
+        assert(p.ac[2].cwmin == 7u && p.ac[2].cwmax == 15u && p.ac[2].aifs == 2u && p.ac[2].txop == 0x5eu && p.ac[2].acm == 1u);
+        assert(p.ac[3].cwmin == 0u && p.ac[3].cwmax == 0u && p.ac[3].aifs == 2u && p.ac[3].txop == 0x0102u && p.ac[3].acm == 1u);
+
+        // Negative cases: duplicate ACI, ecwMin > ecwMax, truncated IE, nullptr
+        uint8_t badDup[26] = {
+            221u, 24u, 0x00u, 0x50u, 0xf2u, 0x02u, 0x01u, 0x01u, 0x00u, 0x00u,
+            0x03u, 0xa4u, 0x00u, 0x00u, // ACI=0
+            0x03u, 0xa4u, 0x00u, 0x00u, // duplicate ACI=0
+            0x42u, 0x43u, 0x5eu, 0x00u,
+            0x62u, 0x32u, 0x2fu, 0x00u,
+        };
+        assert(!parseWmmParamIe(badDup, sizeof(badDup), &p) && !p.valid);
+
+        uint8_t badEcw[26] = {
+            221u, 24u, 0x00u, 0x50u, 0xf2u, 0x02u, 0x01u, 0x01u, 0x00u, 0x00u,
+            0x03u, 0x34u, 0x00u, 0x00u, // ecwMin=4 > ecwMax=3
+            0x27u, 0xa4u, 0x00u, 0x00u,
+            0x42u, 0x43u, 0x5eu, 0x00u,
+            0x62u, 0x32u, 0x2fu, 0x00u,
+        };
+        assert(!parseWmmParamIe(badEcw, sizeof(badEcw), &p) && !p.valid);
+
+        uint8_t badShort[25] = {
+            221u, 23u, 0x00u, 0x50u, 0xf2u, 0x02u, 0x01u, 0x01u, 0x00u, 0x00u,
+            0x03u, 0xa4u, 0x00u, 0x00u,
+            0x27u, 0xa4u, 0x00u, 0x00u,
+            0x42u, 0x43u, 0x5eu, 0x00u,
+            0x62u, 0x32u, 0x2fu,
+        };
+        assert(!parseWmmParamIe(badShort, sizeof(badShort), &p) && !p.valid);
+        assert(!parseWmmParamIe(badDup, 25u, &p) && !p.valid); // elen=24 exceeds remaining 23B
+        assert(!parseWmmParamIe(nullptr, 26u, &p) && !p.valid);
+        assert(!parseWmmParamIe(badDup, sizeof(badDup), nullptr));
+    }
+
+    // 3. wmmTidForTrafficClass(): normal + full ACM downgrade matrix
+    {
+        assert(wmmTidForTrafficClass(0u) == 0u);
+        assert(wmmTidForTrafficClass(1u) == 1u);
+        assert(wmmTidForTrafficClass(2u) == 5u);
+        assert(wmmTidForTrafficClass(3u) == 6u);
+        assert(wmmTidForTrafficClass(4u) == 0u);
+        assert(wmmTidForTrafficClass(0xffffffffu) == 0u);
+
+        // VO ACM only (0x08): VO -> VI (5)
+        assert(wmmTidForTrafficClass(3u, 0x08u) == 5u);
+        assert(wmmTidForTrafficClass(2u, 0x08u) == 5u);
+        assert(wmmTidForTrafficClass(0u, 0x08u) == 0u);
+        assert(wmmTidForTrafficClass(1u, 0x08u) == 1u);
+        // VO|VI ACM (0x0c): VO,VI -> BE (0)
+        assert(wmmTidForTrafficClass(3u, 0x0cu) == 0u);
+        assert(wmmTidForTrafficClass(2u, 0x0cu) == 0u);
+        assert(wmmTidForTrafficClass(0u, 0x0cu) == 0u);
+        assert(wmmTidForTrafficClass(1u, 0x0cu) == 1u);
+        // VO|VI|BE ACM (0x0d): VO,VI,BE -> BK (1)
+        assert(wmmTidForTrafficClass(3u, 0x0du) == 1u);
+        assert(wmmTidForTrafficClass(2u, 0x0du) == 1u);
+        assert(wmmTidForTrafficClass(0u, 0x0du) == 1u);
+        assert(wmmTidForTrafficClass(1u, 0x0du) == 1u);
+        // All 4 ACM (0x0f): fallback to 0
+        for (uint32_t tc = 0u; tc < 4u; ++tc) assert(wmmTidForTrafficClass(tc, 0x0fu) == 0u);
+        // Individual non-top ACM bits
+        assert(wmmTidForTrafficClass(0u, 0x01u) == 1u && wmmTidForTrafficClass(3u, 0x01u) == 6u);
+        assert(wmmTidForTrafficClass(1u, 0x02u) == 0u && wmmTidForTrafficClass(0u, 0x02u) == 0u);
+        assert(wmmTidForTrafficClass(2u, 0x04u) == 0u && wmmTidForTrafficClass(3u, 0x04u) == 6u);
+        assert(wmmTidForTrafficClass(0u, 0x03u) == 0u && wmmTidForTrafficClass(1u, 0x03u) == 0u);
+    }
+
+    // 4. tclTxCsumBits() + encodeTclDataCmd() TID/CSUM/EAPOL invariants
+    {
+        assert(tclTxCsumBits(kTxCsumReqIp, false, true) == kTclCsumIp4);
+        assert(tclTxCsumBits(kTxCsumReqTcp, false, true) == kTclCsumTcp4);
+        assert(tclTxCsumBits(kTxCsumReqUdp, false, true) == kTclCsumUdp4);
+        assert(tclTxCsumBits(kTxCsumReqTcpIpv6, false, true) == kTclCsumTcp6);
+        assert(tclTxCsumBits(kTxCsumReqUdpIpv6, false, true) == kTclCsumUdp6);
+        assert(tclTxCsumBits(kTxCsumReqIp | kTxCsumReqTcp, false, true) == (kTclCsumIp4 | kTclCsumTcp4));
+        assert(tclTxCsumBits(kTxCsumReqIp | kTxCsumReqUdp, false, true) == (kTclCsumIp4 | kTclCsumUdp4));
+        const uint32_t allReq = kTxCsumReqIp | kTxCsumReqTcp | kTxCsumReqUdp |
+                                kTxCsumReqTcpIpv6 | kTxCsumReqUdpIpv6;
+        assert(tclTxCsumBits(allReq, false, true) == kTclCsumMask);
+        assert(tclTxCsumBits(0xffff0018u, false, true) == 0u); // unknown bits ignored
+        assert(tclTxCsumBits(allReq, true, true) == 0u);       // EAPOL forces 0
+        assert(tclTxCsumBits(allReq, false, false) == 0u);     // !allowOffload forces 0
+
+        // Default 7-arg call unchanged (AWDL/AP compatibility)
+        uint32_t d[8] = {};
+        encodeTclDataCmd(d, 0x100000000ULL, 7u, 1514u, 1u, 2u, false);
+        assert(((d[1] >> 12) & 0xfffffu) == 7u);
+        assert(d[2] == (2u << 2) && d[4] == 1514u && d[5] == ((1u << 24) | 0x00000001u));
+
+        // Explicit TID + CSUM bits (and masking of non-CSUM bits)
+        encodeTclDataCmd(d, 0x100000000ULL, 7u, 1514u, 0u, 0u, false, 5u, 0xffffffffu);
+        assert(d[4] == (1514u | kTclCsumMask));
+        assert(d[5] == (0x00000001u | (5u << 4)));
+
+        encodeTclDataCmd(d, 0x100000000ULL, 8u, 120u, 0u, 0u, false, 6u, kTclCsumTcp6);
+        assert(d[4] == (120u | kTclCsumTcp6));
+        assert(d[5] == (0x00000001u | (6u << 4)));
+
+        // EAPOL MUST suppress CSUM bits and force 0x00000067u even if caller passes hlosTid/csumEnBits
+        encodeTclDataCmd(d, 0x100000000ULL, 9u, 113u, 2u, 3u, true, 5u, kTclCsumMask);
+        assert(d[2] == ((3u << 2) | 0x00000300u));
+        assert(d[4] == 113u);
+        assert(d[5] == ((2u << 24) | 0x00000067u));
+    }
+
+    // 5. decodeRxPktTlvs(): exact vendor .ko bit positions (+0x2c bits 10..14, +0x38 bits 18..19)
+    {
+        auto makeRawTlv = [](uint32_t w2c, uint32_t w38) -> RxPktTlvInfo {
+            uint8_t buf[kRxPktTlvSize] = {};
+            const uint32_t w28 = 100u;
+            const uint32_t w3c = 0x80000000u; // msduDone=1, decryptedOk=1
+            std::memcpy(buf + 0x28u, &w28, 4u);
+            std::memcpy(buf + 0x2cu, &w2c, 4u);
+            std::memcpy(buf + 0x38u, &w38, 4u);
+            std::memcpy(buf + 0x3cu, &w3c, 4u);
+            return decodeRxPktTlvs(buf);
+        };
+        const uint32_t decapEth = 2u << 8;
+        {
+            const RxPktTlvInfo t = makeRawTlv(decapEth | (1u << 10), 0u);
+            assert(t.rawW2c == (decapEth | (1u << 10)) && t.ipv4 && !t.ipv6 && !t.tcp && !t.udp && !t.ipFrag);
+            assert(!t.l4CsumFail && !t.ipCsumFail && !t.hasErr);
+        }
+        {
+            const RxPktTlvInfo t = makeRawTlv(decapEth | (1u << 11) | (1u << 12), 1u << 18);
+            assert(!t.ipv4 && t.ipv6 && t.tcp && !t.udp && !t.ipFrag && t.l4CsumFail && !t.ipCsumFail && !t.hasErr);
+        }
+        {
+            const RxPktTlvInfo t = makeRawTlv(decapEth | (1u << 10) | (1u << 13) | (1u << 14), 1u << 19);
+            assert(t.ipv4 && !t.ipv6 && !t.tcp && t.udp && t.ipFrag && !t.l4CsumFail && t.ipCsumFail && !t.hasErr);
+        }
+    }
+
+    // 6. evaluateRxCsum(): fail-closed truth table across IPv4/IPv6/TCP/UDP/ICMP/ARP/EAPOL/VLAN/errors
+    {
+        auto baseTlv = [](bool v4, bool v6, bool tcp, bool udp, bool frag = false,
+                          bool ipFail = false, bool l4Fail = false) -> RxPktTlvInfo {
+            RxPktTlvInfo t = {};
+            t.msduLen = 100u;
+            t.decapFmt = 2u;
+            t.ethOffset = kRxPktTlvSize;
+            t.msduDone = true;
+            t.decryptedOk = true;
+            t.ipv4 = v4;
+            t.ipv6 = v6;
+            t.tcp = tcp;
+            t.udp = udp;
+            t.ipFrag = frag;
+            t.ipCsumFail = ipFail;
+            t.l4CsumFail = l4Fail;
+            return t;
+        };
+
+        // Build minimal IPv4 Ethernet frame (14B Eth + 20B IPv4 + l4Len)
+        auto mkIpv4 = [](uint8_t proto, uint16_t ipTot, uint16_t fragField = 0u, uint8_t vihl = 0x45u) {
+            std::vector<uint8_t> f(14u + ipTot, 0u);
+            f[12] = 0x08u; f[13] = 0x00u;
+            f[14] = vihl;
+            f[16] = static_cast<uint8_t>(ipTot >> 8);
+            f[17] = static_cast<uint8_t>(ipTot & 0xffu);
+            f[20] = static_cast<uint8_t>(fragField >> 8);
+            f[21] = static_cast<uint8_t>(fragField & 0xffu);
+            f[23] = proto;
+            if (proto == 6u && ipTot >= 40u) {
+                f[14u + 32u] = 0x50u; // TCP header len = 20B
+            } else if (proto == 17u && ipTot >= 28u) {
+                const uint16_t udpLen = static_cast<uint16_t>(ipTot - 20u);
+                f[14u + 24u] = static_cast<uint8_t>(udpLen >> 8);
+                f[14u + 25u] = static_cast<uint8_t>(udpLen & 0xffu);
+                f[14u + 26u] = 0x12u; f[14u + 27u] = 0x34u; // non-zero csum
+            }
+            return f;
+        };
+
+        // Build minimal IPv6 Ethernet frame (14B Eth + 40B IPv6 + payLen)
+        auto mkIpv6 = [](uint8_t nextHdr, uint16_t payLen) {
+            std::vector<uint8_t> f(54u + payLen, 0u);
+            f[12] = 0x86u; f[13] = 0xddu;
+            f[14] = 0x60u;
+            f[18] = static_cast<uint8_t>(payLen >> 8);
+            f[19] = static_cast<uint8_t>(payLen & 0xffu);
+            f[20] = nextHdr;
+            if (nextHdr == 6u && payLen >= 20u) {
+                f[14u + 52u] = 0x50u; // TCP data offset = 20B
+            } else if (nextHdr == 17u && payLen >= 8u) {
+                f[14u + 44u] = static_cast<uint8_t>(payLen >> 8);
+                f[14u + 45u] = static_cast<uint8_t>(payLen & 0xffu);
+                f[60] = 0xabu; f[61] = 0xcdu; // non-zero UDPv6 csum at eth[60..61]
+            }
+            return f;
+        };
+
+        // IPv4 TCP valid
+        auto v4Tcp = mkIpv4(6u, 40u);
+        {
+            const RxCsumVerdict v = evaluateRxCsum(baseTlv(true, false, true, false), true, v4Tcp.data(), static_cast<uint32_t>(v4Tcp.size()));
+            assert(v.flags == (kRxCsumDidIp | kRxCsumIpGood | kRxCsumDidData | kRxCsumPseudoHdr));
+            assert(v.value == 0xffffu && !v.hwFail);
+        }
+        // IPv4 TCP directReo=false, decapFmt!=2, msduDone=false, hasErr=true -> fail closed
+        {
+            RxPktTlvInfo t = baseTlv(true, false, true, false);
+            RxCsumVerdict v = evaluateRxCsum(t, false, v4Tcp.data(), static_cast<uint32_t>(v4Tcp.size()));
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+            t.decapFmt = 0u;
+            v = evaluateRxCsum(t, true, v4Tcp.data(), static_cast<uint32_t>(v4Tcp.size()));
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+            t.decapFmt = 2u; t.msduDone = false;
+            v = evaluateRxCsum(t, true, v4Tcp.data(), static_cast<uint32_t>(v4Tcp.size()));
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+            t.msduDone = true; t.hasErr = true;
+            v = evaluateRxCsum(t, true, v4Tcp.data(), static_cast<uint32_t>(v4Tcp.size()));
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+        }
+        // IPv4 UDP valid + UDPv4 zero-csum (RFC 768 -> IP good only, no L4 DID_DATA)
+        auto v4Udp = mkIpv4(17u, 32u);
+        {
+            RxCsumVerdict v = evaluateRxCsum(baseTlv(true, false, false, true), true, v4Udp.data(), static_cast<uint32_t>(v4Udp.size()));
+            assert(v.flags == (kRxCsumDidIp | kRxCsumIpGood | kRxCsumDidData | kRxCsumPseudoHdr) && v.value == 0xffffu && !v.hwFail);
+            v4Udp[14u + 26u] = 0u; v4Udp[14u + 27u] = 0u;
+            v = evaluateRxCsum(baseTlv(true, false, false, true), true, v4Udp.data(), static_cast<uint32_t>(v4Udp.size()));
+            assert(v.flags == (kRxCsumDidIp | kRxCsumIpGood) && v.value == 0u && !v.hwFail);
+        }
+        // IPv4 ICMP -> IP good only
+        auto v4Icmp = mkIpv4(1u, 28u);
+        {
+            const RxCsumVerdict v = evaluateRxCsum(baseTlv(true, false, false, false), true, v4Icmp.data(), static_cast<uint32_t>(v4Icmp.size()));
+            assert(v.flags == (kRxCsumDidIp | kRxCsumIpGood) && v.value == 0u && !v.hwFail);
+        }
+        // IPv4 HW failures (ipCsumFail / l4CsumFail)
+        {
+            RxCsumVerdict v = evaluateRxCsum(baseTlv(true, false, true, false, false, true, false), true, v4Tcp.data(), static_cast<uint32_t>(v4Tcp.size()));
+            assert(v.flags == 0u && v.value == 0u && v.hwFail);
+            v = evaluateRxCsum(baseTlv(true, false, true, false, false, false, true), true, v4Tcp.data(), static_cast<uint32_t>(v4Tcp.size()));
+            assert(v.flags == 0u && v.value == 0u && v.hwFail);
+            auto v4Udp2 = mkIpv4(17u, 32u);
+            v = evaluateRxCsum(baseTlv(true, false, false, true, false, false, true), true, v4Udp2.data(), static_cast<uint32_t>(v4Udp2.size()));
+            assert(v.flags == 0u && v.value == 0u && v.hwFail);
+        }
+        // IPv4 fragment (TLV + wire MF + wire offset), IP options (ihl=6), truncated lengths
+        {
+            RxCsumVerdict v = evaluateRxCsum(baseTlv(true, false, true, false, true), true, v4Tcp.data(), static_cast<uint32_t>(v4Tcp.size()));
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+            auto v4Mf = mkIpv4(6u, 40u, 0x2000u);
+            v = evaluateRxCsum(baseTlv(true, false, true, false), true, v4Mf.data(), static_cast<uint32_t>(v4Mf.size()));
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+            auto v4Off = mkIpv4(6u, 40u, 0x0001u);
+            v = evaluateRxCsum(baseTlv(true, false, true, false), true, v4Off.data(), static_cast<uint32_t>(v4Off.size()));
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+            auto v4Opt = mkIpv4(6u, 44u, 0u, 0x46u);
+            v = evaluateRxCsum(baseTlv(true, false, true, false), true, v4Opt.data(), static_cast<uint32_t>(v4Opt.size()));
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+            v = evaluateRxCsum(baseTlv(true, false, true, false), true, v4Tcp.data(), static_cast<uint32_t>(v4Tcp.size()) - 1u);
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+        }
+        // IPv6 TCP valid (NO DidIp/IpGood!) + l4CsumFail
+        auto v6Tcp = mkIpv6(6u, 20u);
+        {
+            RxCsumVerdict v = evaluateRxCsum(baseTlv(false, true, true, false), true, v6Tcp.data(), static_cast<uint32_t>(v6Tcp.size()));
+            assert(v.flags == (kRxCsumDidData | kRxCsumPseudoHdr) && v.value == 0xffffu && !v.hwFail);
+            assert((v.flags & (kRxCsumDidIp | kRxCsumIpGood)) == 0u);
+            v = evaluateRxCsum(baseTlv(false, true, true, false, false, false, true), true, v6Tcp.data(), static_cast<uint32_t>(v6Tcp.size()));
+            assert(v.flags == 0u && v.value == 0u && v.hwFail);
+        }
+        // IPv6 UDP valid + UDPv6 zero-csum (RFC 8200: NEVER mark verified!) + l4CsumFail
+        auto v6Udp = mkIpv6(17u, 16u);
+        {
+            RxCsumVerdict v = evaluateRxCsum(baseTlv(false, true, false, true), true, v6Udp.data(), static_cast<uint32_t>(v6Udp.size()));
+            assert(v.flags == (kRxCsumDidData | kRxCsumPseudoHdr) && v.value == 0xffffu && !v.hwFail);
+            v = evaluateRxCsum(baseTlv(false, true, false, true, false, false, true), true, v6Udp.data(), static_cast<uint32_t>(v6Udp.size()));
+            assert(v.flags == 0u && v.value == 0u && v.hwFail);
+            // Zero UDPv6 checksum at eth[60..61]
+            v6Udp[60] = 0u; v6Udp[61] = 0u;
+            v = evaluateRxCsum(baseTlv(false, true, false, true, false, false, false), true, v6Udp.data(), static_cast<uint32_t>(v6Udp.size()));
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+            v = evaluateRxCsum(baseTlv(false, true, false, true, false, false, true), true, v6Udp.data(), static_cast<uint32_t>(v6Udp.size()));
+            assert(v.flags == 0u && v.value == 0u && v.hwFail);
+        }
+        // IPv6 extension headers (Fragment=44, Hop-by-Hop=0), ICMPv6 (58), truncated payLen -> fail closed
+        {
+            auto v6Frag = mkIpv6(44u, 24u);
+            RxCsumVerdict v = evaluateRxCsum(baseTlv(false, true, true, false), true, v6Frag.data(), static_cast<uint32_t>(v6Frag.size()));
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+            auto v6Hbh = mkIpv6(0u, 24u);
+            v = evaluateRxCsum(baseTlv(false, true, false, true), true, v6Hbh.data(), static_cast<uint32_t>(v6Hbh.size()));
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+            auto v6Icmp = mkIpv6(58u, 16u);
+            v = evaluateRxCsum(baseTlv(false, true, false, false), true, v6Icmp.data(), static_cast<uint32_t>(v6Icmp.size()));
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+            v = evaluateRxCsum(baseTlv(false, true, true, false), true, v6Tcp.data(), static_cast<uint32_t>(v6Tcp.size()) - 1u);
+            assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+        }
+        // Non-IP EtherTypes (ARP, EAPOL, 802.1Q VLAN) & nullptr/short frames -> fail closed
+        {
+            const uint16_t nonIpTypes[] = { 0x0806u, 0x888eu, 0x8100u };
+            for (uint16_t et : nonIpTypes) {
+                uint8_t f[64] = {};
+                f[12] = static_cast<uint8_t>(et >> 8);
+                f[13] = static_cast<uint8_t>(et & 0xffu);
+                const RxCsumVerdict v = evaluateRxCsum(baseTlv(true, false, true, false), true, f, sizeof(f));
+                assert(v.flags == 0u && v.value == 0u && !v.hwFail);
+            }
+            const RxCsumVerdict vNull = evaluateRxCsum(baseTlv(true, false, true, false), true, nullptr, 64u);
+            assert(vNull.flags == 0u && vNull.value == 0u && !vNull.hwFail);
+            uint8_t tiny[13] = {};
+            const RxCsumVerdict vTiny = evaluateRxCsum(baseTlv(true, false, true, false), true, tiny, sizeof(tiny));
+            assert(vTiny.flags == 0u && vTiny.value == 0u && !vTiny.hwFail);
+        }
+    }
+
+    // 7. rxCachePhase1Len() & rxCacheReadEnd()
+    {
+        assert(rxCachePhase1Len(0u, 2048u) == 128u);
+        assert(rxCachePhase1Len(1u, 2048u) == 128u);
+        assert(rxCachePhase1Len(5u, 2048u) == 128u);
+        assert(rxCachePhase1Len(6u, 2048u) == 192u);
+        assert(rxCachePhase1Len(60u, 2048u) == 192u);
+        assert(rxCachePhase1Len(69u, 2048u) == 192u);
+        assert(rxCachePhase1Len(70u, 2048u) == 256u);
+        assert(rxCachePhase1Len(1514u, 2048u) == 1664u);
+        assert(rxCachePhase1Len(1925u, 2048u) == 2048u);
+        assert(rxCachePhase1Len(1926u, 2048u) == 128u); // overflow falls back to 128B
+        assert(rxCachePhase1Len(0xffffu, 2048u) == 128u);
+        assert(rxCachePhase1Len(0u, 64u) == 64u);
+        assert(rxCachePhase1Len(10u, 150u) == 150u); // clamped to non-64B stride
+
+        RxPktTlvInfo t = {};
+        t.msduDone = true;
+        t.ethOffset = 120u;
+        t.msduLen = 1514u;
+        assert(rxCacheReadEnd(t, 2048u) == 1634u);
+
+        t.ethOffset = 122u;
+        t.msduLen = 1926u;
+        assert(rxCacheReadEnd(t, 2048u) == 2048u); // exact stride boundary
+        t.msduLen = 1927u;
+        assert(rxCacheReadEnd(t, 2048u) == 0u);    // overflow
+        t.msduLen = 0u;
+        assert(rxCacheReadEnd(t, 2048u) == 0u);    // zero len
+        t.msduLen = 100u;
+        t.hasErr = true;
+        assert(rxCacheReadEnd(t, 2048u) == 0u);    // hasErr
+        t.hasErr = false;
+        t.msduDone = false;
+        assert(rxCacheReadEnd(t, 2048u) == 0u);    // !msduDone
+        t.msduDone = true;
+        t.ethOffset = 2049u;
+        assert(rxCacheReadEnd(t, 2048u) == 0u);    // ethOffset > stride (no underflow)
+    }
+}
+
 int main() {
     testWifiSuspendCommands();
     wifi_queue_test::testDisconnectOrdering();
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();
     testConsoleLineInLog();
+    testDpCsumWmmAndCacheHelpers();
     testBootAndRestartTickets();
     testWpssRestart();
     testWifiRecovery();

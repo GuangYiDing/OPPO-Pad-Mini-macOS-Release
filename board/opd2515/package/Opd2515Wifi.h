@@ -91,9 +91,11 @@ struct Opd2515WifiNetCallbacks {
     void (*onScanDone)(bool cacheUpdated);
     void (*onConnectDone)(int result);
     void (*onLinkLost)(int reason);
-    void (*onRxEth)(const uint8_t *frame, uint32_t len);
+    void (*onRxEth)(const uint8_t *frame, uint32_t len, uint32_t csumFlags, uint32_t csumVal);
     void (*onFlushRx)(void);
 };
+
+typedef int (*Opd2515TxCopyFn)(void *ctx, uint8_t *dst, uint32_t len);
 
 // Hotspot (access point beside the station), called by the Wi-Fi worker thread
 struct Opd2515WifiApEvents {
@@ -169,6 +171,12 @@ bool opd2515_wifi_teardown_pending(void);
 int opd2515_wifi_soc_sleep(int asleep);   // let the Wi-Fi processor power down (1), get it back (0)
 void opd2515_wifi_net_sleep(int sleeping);
 int  opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len);
+int  opd2515_wifi_tx_eth_ex(const uint8_t *frame, uint32_t len, uint32_t csumReq, uint8_t trafficClass);
+int  opd2515_wifi_tx_eth_copy(const uint8_t *hdr16, uint32_t hdrLen, uint32_t totalLen,
+                              uint32_t csumReq, uint8_t trafficClass,
+                              Opd2515TxCopyFn copyFn, void *copyCtx);
+uint32_t opd2515_wifi_demo_mask(void);
+void opd2515_wifi_tune_demo(uint32_t mask);
 int  opd2515_wifi_ap_start(const uint8_t *ssid, uint32_t ssidLen, const char *pass, uint32_t passLen, uint32_t mhz);   // 0 or an errno value
 void opd2515_wifi_ap_stop(void);
 void opd2515_wifi_ap_state(OpdHotspotState *out);

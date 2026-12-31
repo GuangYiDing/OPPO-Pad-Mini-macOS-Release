@@ -5,6 +5,7 @@
 // Uses Opd2515WifiScan.h (shared with tests/wifi_host_test.cpp) for all Apple80211
 // wire ABI layouts, capability bitmap, and scan result timestamp/IE framing.
 #include "Opd2515Wifi.h"
+#include "Opd2515WifiDpProto.h"
 #include "Opd2515WifiRecoveryProto.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
@@ -38,6 +39,18 @@ extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 namespace {
 
 using namespace opd2515_a80211;
+
+static_assert(MBUF_CSUM_REQ_IP == opd2515_dp::kTxCsumReqIp, "TX IP csum flag");
+static_assert(MBUF_CSUM_REQ_TCP == opd2515_dp::kTxCsumReqTcp, "TX TCP csum flag");
+static_assert(MBUF_CSUM_REQ_UDP == opd2515_dp::kTxCsumReqUdp, "TX UDP csum flag");
+static_assert(MBUF_CSUM_REQ_TCPIPV6 == opd2515_dp::kTxCsumReqTcpIpv6, "TX TCPv6 csum flag");
+static_assert(MBUF_CSUM_REQ_UDPIPV6 == opd2515_dp::kTxCsumReqUdpIpv6, "TX UDPv6 csum flag");
+static_assert(MBUF_CSUM_DID_IP == opd2515_dp::kRxCsumDidIp, "RX DID_IP csum flag");
+static_assert(MBUF_CSUM_IP_GOOD == opd2515_dp::kRxCsumIpGood, "RX IP_GOOD csum flag");
+static_assert(MBUF_CSUM_DID_DATA == opd2515_dp::kRxCsumDidData, "RX DID_DATA csum flag");
+static_assert(MBUF_CSUM_PSEUDO_HDR == opd2515_dp::kRxCsumPseudoHdr, "RX PSEUDO_HDR csum flag");
+static_assert(MBUF_TC_BE == 0 && MBUF_TC_BK == 1 && MBUF_TC_VI == 2 && MBUF_TC_VO == 3,
+              "MBUF_TC_* matches WMM trafficClass contract");
 
 constexpr uint32_t kScanTypeCached = 3u;
 
@@ -386,7 +399,7 @@ void onFlushRx() {
     }
 }
 
-void onRxEth(const uint8_t *frame, uint32_t len) {
+void onRxEth(const uint8_t *frame, uint32_t len, uint32_t csumFlags, uint32_t csumVal) {
     if (!gNet.ifp) gNet.ifp = static_cast<ifnet_t>(opd2515_ethernet_ifnet());
     if (!gNet.ifp || !frame || len < 14u || len > 2048u) return;
 
@@ -419,6 +432,9 @@ void onRxEth(const uint8_t *frame, uint32_t len) {
     noteArpDhcp(frame, len, false);
     mbuf_pkthdr_setlen(m, len);
     mbuf_pkthdr_setrcvif(m, gNet.ifp);
+    if (csumFlags != 0u) {
+        (void)mbuf_set_csum_performed(m, static_cast<mbuf_csum_performed_flags_t>(csumFlags), csumVal);
+    }
     // Critical for macOS IPConfiguration ARP/DHCP detection: tap /dev/bpf BEFORE stripping 14B Ethernet header!
     bpf_tap_in(gNet.ifp, DLT_EN10MB, m, nullptr, 0);
     mbuf_pkthdr_setheader(m, mbuf_data(m));
@@ -433,6 +449,10 @@ void onRxEth(const uint8_t *frame, uint32_t len) {
     if (gNet.rxPendingPkts >= 64u) onFlushRx();
 }
 
+int wifiNetMbufCopy(void *ctx, uint8_t *dst, uint32_t len) {
+    return mbuf_copydata(static_cast<mbuf_t>(ctx), 0, len, dst);
+}
+
 // ---- BSD en0 TX entry (called from Opd2515Ethernet::outputPacket) ----
 int wifiNetOutput(void *mbufPtr) {
     mbuf_t m = static_cast<mbuf_t>(mbufPtr);
@@ -445,17 +465,68 @@ int wifiNetOutput(void *mbufPtr) {
         if (gNet.ifp) ifnet_stat_increment_out(gNet.ifp, stat.packets, stat.bytes, stat.errors);
         return EINVAL;
     }
-    ensureLocks();
-    IOLockLock(gNet.txLock);
+    mbuf_csum_request_flags_t csumReq = 0;
+    u_int32_t csumVal = 0;
+    (void)mbuf_get_csum_requested(m, &csumReq, &csumVal);
+    const mbuf_traffic_class_t rawTc = mbuf_get_traffic_class(m);
+    const uint8_t tc = (rawTc >= MBUF_TC_BE && rawTc <= MBUF_TC_VO) ? static_cast<uint8_t>(rawTc) : 0u;
     int rc = EINVAL;
-    if (mbuf_copydata(m, 0, len, gNet.txBuf) == 0) {
-        noteArpDhcp(gNet.txBuf, static_cast<uint32_t>(len), true);
-        rc = opd2515_wifi_tx_eth(gNet.txBuf, static_cast<uint32_t>(len));
+    if ((opd2515_wifi_demo_mask() & 0x10u) != 0u) {
+        uint8_t hdr16[16] = {};
+        const uint32_t hdrLen = (len < sizeof(hdr16)) ? static_cast<uint32_t>(len) : static_cast<uint32_t>(sizeof(hdr16));
+        if (mbuf_copydata(m, 0, hdrLen, hdr16) == 0) {
+            const uint32_t arpCnt  = __atomic_load_n(&gNet.arpLogCnt, __ATOMIC_RELAXED);
+            const uint32_t dhcpCnt = __atomic_load_n(&gNet.dhcpLogCnt, __ATOMIC_RELAXED);
+            const uint32_t icmpCnt = __atomic_load_n(&gNet.icmpLogCnt, __ATOMIC_RELAXED);
+            if (len >= 34u && (arpCnt < 16u || dhcpCnt < 20u || icmpCnt < 12u)) {
+                const uint16_t ethType = static_cast<uint16_t>((hdr16[12] << 8) | hdr16[13]);
+                bool wantNote = (ethType == 0x0806u && len >= 42u && arpCnt < 16u);
+                if (!wantNote && ethType == 0x0800u && (dhcpCnt < 20u || icmpCnt < 12u)) {
+                    uint8_t ipPeek[24] = {};
+                    const uint32_t ipAvail = static_cast<uint32_t>(len - 14u);
+                    const uint32_t ipNeed = ipAvail < sizeof(ipPeek) ? ipAvail : static_cast<uint32_t>(sizeof(ipPeek));
+                    if (ipNeed >= 10u && mbuf_copydata(m, 14, ipNeed, ipPeek) == 0) {
+                        const uint8_t proto = ipPeek[9];
+                        if (proto == 1u && icmpCnt < 12u) {
+                            wantNote = true;
+                        } else if (proto == 17u && dhcpCnt < 20u) {
+                            const uint32_t ihl = static_cast<uint32_t>(ipPeek[0] & 0x0fu) * 4u;
+                            if (ihl != 20u) {
+                                wantNote = true;
+                            } else if (ipNeed >= 24u) {
+                                const uint16_t sp = static_cast<uint16_t>((ipPeek[20] << 8) | ipPeek[21]);
+                                const uint16_t dp = static_cast<uint16_t>((ipPeek[22] << 8) | ipPeek[23]);
+                                wantNote = (sp == 67u || sp == 68u) && (dp == 67u || dp == 68u);
+                            }
+                        }
+                    }
+                }
+                if (wantNote) {
+                    ensureLocks();
+                    IOLockLock(gNet.txLock);
+                    if (mbuf_copydata(m, 0, len, gNet.txBuf) == 0) {
+                        noteArpDhcp(gNet.txBuf, static_cast<uint32_t>(len), true);
+                    }
+                    IOLockUnlock(gNet.txLock);
+                }
+            }
+            rc = opd2515_wifi_tx_eth_copy(hdr16, hdrLen, static_cast<uint32_t>(len),
+                                          static_cast<uint32_t>(csumReq), tc,
+                                          wifiNetMbufCopy, m);
+        }
+    } else {
+        ensureLocks();
+        IOLockLock(gNet.txLock);
+        if (mbuf_copydata(m, 0, len, gNet.txBuf) == 0) {
+            noteArpDhcp(gNet.txBuf, static_cast<uint32_t>(len), true);
+            rc = opd2515_wifi_tx_eth_ex(gNet.txBuf, static_cast<uint32_t>(len),
+                                        static_cast<uint32_t>(csumReq), tc);
+        }
+        IOLockUnlock(gNet.txLock);
     }
-    IOLockUnlock(gNet.txLock);
     mbuf_freem(m);
-    if (rc == 0) gNet.txDelivered++;
-    else gNet.txErrors++;
+    if (rc == 0) __atomic_fetch_add(&gNet.txDelivered, 1u, __ATOMIC_RELAXED);
+    else __atomic_fetch_add(&gNet.txErrors, 1u, __ATOMIC_RELAXED);
     const OpdIfOutputStat stat = opd_if_output_stat(rc == 0);
     if (gNet.ifp) ifnet_stat_increment_out(gNet.ifp, stat.packets, stat.bytes, stat.errors);
     return rc;
