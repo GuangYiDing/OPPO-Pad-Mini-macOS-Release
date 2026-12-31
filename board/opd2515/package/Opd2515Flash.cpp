@@ -8,7 +8,7 @@
 //   - Five-layer hardware/software safety guardrails enforced via Opd2515FlashProto.h:
 //       1) Hard cap <= 250 mA (below 300 mA DT max), 2) STATUS1/2/3 fault & OTST/THERM derate/refuse,
 //       3) Auto-off software watchdog (default 180s, max 600s; 0 wakeups when OFF),
-//       4) Forced OFF on display sleep, 5) Lockless emergency OFF on reboot/shutdown/panic.
+//       4) Forced OFF before a deep sleep and when the cover closes, and on display sleep if torch.dark is 0, 5) Lockless emergency OFF on reboot/shutdown/panic.
 
 #include "Opd2515FlashProto.h"
 #include "Opd2515HwMon.h"
@@ -96,7 +96,7 @@ struct FlashState {
     volatile uint8_t *chnVa;
 
     bool              active;
-    bool              displaySleeping;
+    TorchDark         dark;
     uint32_t          curMa;
     uint32_t          curLevel;
     uint32_t          timeoutSec;
@@ -320,14 +320,14 @@ int applyTorchLocked(uint32_t reqMa, uint32_t reqTimeoutSec, bool logLine) {
         return -2;
     }
 
-    const TorchPlan plan = buildTorchPlan(reqMa, reqTimeoutSec, gF.displaySleeping, gF.ownerOk, gF.id, h);
+    const TorchPlan plan = buildTorchPlan(reqMa, reqTimeoutSec, gF.dark.screenOff, gF.ownerOk, gF.id, h);
     if (!plan.enable || plan.reason != kFlashOk) {
         gF.rejectCount++;
         gF.lastReject = plan.reason;
         if (logLine) {
             sm8845_usbcon_printf("[flash] REFUSED reason=%u st1=0x%02x st2=0x%02x st3=0x%02x sleep=%u own=%u\r\n",
                                  plan.reason, h.status1, h.status2, h.status3,
-                                 gF.displaySleeping ? 1u : 0u, gF.ownerOk ? 1u : 0u);
+                                 gF.dark.screenOff ? 1u : 0u, gF.ownerOk ? 1u : 0u);
         }
         return -3;
     }
@@ -339,6 +339,13 @@ int applyTorchLocked(uint32_t reqMa, uint32_t reqTimeoutSec, bool logLine) {
     // 4. Enable MODULE_EN (0x46 = 0x80)
     // 5. Ensure STROBE_SEL = 0x01 (SW) on ch0 (0x4a) & ch3 (0x4d)
     // 6. Enable STROBE_CTRL (0x4e = 0x09)
+    ensureWatchdogStartedLocked();
+    if (!gF.wdogRunning) {   // no light without the one who switches it off
+        gF.rejectCount++;
+        if (logLine) sm8845_usbcon_printf("[flash] REFUSED: no watchdog\r\n");
+        return -5;
+    }
+
     uint8_t ires = 0x0fu;
     (void)spmiRead8(gF.obsVa, kRegLedIres, &ires);
     ires |= plan.iresOrMask;
@@ -371,7 +378,6 @@ int applyTorchLocked(uint32_t reqMa, uint32_t reqTimeoutSec, bool logLine) {
     gF.timeoutSec = plan.clampedTimeoutSec;
     gF.onSinceMs  = flashNowMs();
     gF.onCount++;
-    ensureWatchdogStartedLocked();
     IOLockWakeup(gF.lock, &gF.active, false);
 
     if (logLine) {
@@ -379,6 +385,14 @@ int applyTorchLocked(uint32_t reqMa, uint32_t reqTimeoutSec, bool logLine) {
                              gF.curMa, gF.curLevel, plan.itargetCode, gF.timeoutSec, modEn, strobe);
     }
     return 0;
+}
+
+void darkOffLocked(const char *why, bool must) {
+    if (!gF.active || !gF.dark.goesOut(must)) return;
+    uint8_t modEn = 0u, strobe = 0u;
+    const int rc = hardwareTorchOffLocked(&modEn, &strobe);
+    if (rc == 0) gF.sleepOffCount++;
+    sm8845_usbcon_printf("[flash] %s forced OFF rc=%d modEn=0x%02x strobe=0x%02x\r\n", why, rc, modEn, strobe);
 }
 
 __attribute__((noinline))
@@ -559,16 +573,23 @@ extern "C" void opd2515_flash_format_status(char *buf, uint32_t buf_len) {
 extern "C" void opd2515_flash_set_screen_off(int off) {
     if (!gF.lock) return;
     IOLockLock(gF.lock);
-    gF.displaySleeping = (off != 0);
-    if (off != 0 && gF.active) {
-        uint8_t modEn = 0u, strobe = 0u;
-        const int rc = hardwareTorchOffLocked(&modEn, &strobe);
-        if (rc == 0) gF.sleepOffCount++;
-        IOLockUnlock(gF.lock);
-        sm8845_usbcon_printf("[flash] display sleep forced OFF rc=%d modEn=0x%02x strobe=0x%02x\r\n",
-                             rc, modEn, strobe);
-        return;
-    }
+    gF.dark.screenOff = (off != 0);
+    darkOffLocked("display sleep", false);
+    IOLockUnlock(gF.lock);
+}
+
+extern "C" void opd2515_flash_torch_dark(uint32_t on) {
+    if (!gF.lock) return;
+    IOLockLock(gF.lock);
+    gF.dark.keepOn = on != 0u;
+    darkOffLocked("torch.dark", false);
+    IOLockUnlock(gF.lock);
+}
+
+extern "C" void opd2515_flash_put_out(const char *why) {
+    if (!gF.lock) return;
+    IOLockLock(gF.lock);
+    darkOffLocked(why, true);
     IOLockUnlock(gF.lock);
 }
 
@@ -582,4 +603,8 @@ extern "C" void opd2515_flash_emergency_off(void) {
     gF.active = false;
     gF.curMa = 0u;
     gF.curLevel = 0u;
+}
+
+extern "C" void opd2515_flash_last_core_off(void) {   // nobody else runs any more: takes no lock
+    if (gF.active) opd2515_flash_emergency_off();
 }

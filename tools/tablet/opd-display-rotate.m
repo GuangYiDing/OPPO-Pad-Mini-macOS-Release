@@ -21,34 +21,14 @@
 
 typedef CGError (*SLSSetDisplayRotationFn)(CGDirectDisplayID display, uint32_t rotation);
 
-static CGDirectDisplayID resolveBuiltinDisplayID(void) {
-    CGDirectDisplayID ids[16] = {0};
-    uint32_t count = 0;
-    if (CGGetOnlineDisplayList(16, ids, &count) == kCGErrorSuccess && count > 0) {
-        for (uint32_t i = 0; i < count; i++) {
-            if (CGDisplayIsBuiltin(ids[i])) return ids[i];
-        }
-    }
-    return CGMainDisplayID();
-}
+#define OPD_DISPLAY_SCALE_EMBEDDED
+#include "opd-display-scale.m"
+#undef OPD_DISPLAY_SCALE_EMBEDDED
 
 static double now_ms(void) {
     static mach_timebase_info_data_t tb = {0, 0};
     if (tb.denom == 0) mach_timebase_info(&tb);
     return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom / 1e6;
-}
-
-static void snapshotDisplayScaleAndHz(CGDirectDisplayID d, double *outEff, double *outHz) {
-    if (outEff) *outEff = 0.0;
-    if (outHz) *outHz = 0.0;
-    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return;
-    size_t w = CGDisplayModeGetWidth(cur), h = CGDisplayModeGetHeight(cur);
-    double hz = CGDisplayModeGetRefreshRate(cur);
-    CGDisplayModeRelease(cur);
-    size_t shortSide = w < h ? w : h;
-    if (outEff) *outEff = shortSide ? (1680.0 / (double)shortSide) : 0.0;
-    if (outHz) *outHz = (hz > 0.0 && isfinite(hz)) ? hz : 0.0;
 }
 
 static void printDisplayStatus(const char *tag, CGDirectDisplayID d) {
@@ -65,10 +45,9 @@ static void printDisplayStatus(const char *tag, CGDirectDisplayID d) {
         hz = CGDisplayModeGetRefreshRate(cur);
         CGDisplayModeRelease(cur);
     }
-    size_t shortSide = w < h ? w : h;
-    double eff = shortSide ? (1680.0 / (double)shortSide) : 0.0;
+    double eff = opdEffectiveScale(w, h);
     double backing = (w > 0) ? ((double)pw / (double)w) : 0.0;
-    printf("[%s] id=0x%x rot=%.0f bounds=(%.0f,%.0f %.0fx%.0f) mode=%zux%zu pt (%zux%zu px @ %.1f Hz, backing=%.2fx, eff=%.2fx)\n",
+    printf("[%s] id=0x%x rot=%.0f bounds=(%.0f,%.0f %.0fx%.0f) mode=%zux%zu pt (%zux%zu px @ %.1f Hz, backing=%.3fx, eff=%.3fx)\n",
            tag, d, rot,
            bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height,
            w, h, pw, ph, hz, backing, eff);
@@ -93,20 +72,22 @@ static id loadMPDisplay(CGDirectDisplayID d, BOOL verbose) {
     if ([mgr respondsToSelector:selWithID]) {
         mp = ((id (*)(id, SEL, int))objc_msgSend)(mgr, selWithID, (int)d);
     }
-    if (!mp && [mgr respondsToSelector:NSSelectorFromString(@"mainDisplay")]) {
+    if (!mp && d == CGMainDisplayID() && [mgr respondsToSelector:NSSelectorFromString(@"mainDisplay")]) {
         mp = ((id (*)(id, SEL))objc_msgSend)(mgr, NSSelectorFromString(@"mainDisplay"));
     }
-    if (mp && verbose) {
+    SEL displayID = NSSelectorFromString(@"displayID");
+    if (![mp respondsToSelector:displayID]) return nil;
+    CGDirectDisplayID mpID = ((CGDirectDisplayID (*)(id, SEL))objc_msgSend)(mp, displayID);
+    if (mpID != d) return nil;
+    if (verbose) {
         BOOL canRot = NO, hasSens = NO;
-        int mpOrient = -1, mpID = -1;
+        int mpOrient = -1;
         if ([mp respondsToSelector:NSSelectorFromString(@"canChangeOrientation")])
             canRot = ((BOOL (*)(id, SEL))objc_msgSend)(mp, NSSelectorFromString(@"canChangeOrientation"));
         if ([mp respondsToSelector:NSSelectorFromString(@"hasRotationSensor")])
             hasSens = ((BOOL (*)(id, SEL))objc_msgSend)(mp, NSSelectorFromString(@"hasRotationSensor"));
         if ([mp respondsToSelector:NSSelectorFromString(@"orientation")])
             mpOrient = ((int (*)(id, SEL))objc_msgSend)(mp, NSSelectorFromString(@"orientation"));
-        if ([mp respondsToSelector:NSSelectorFromString(@"displayID")])
-            mpID = ((int (*)(id, SEL))objc_msgSend)(mp, NSSelectorFromString(@"displayID"));
         printf("[mp] MPDisplay id=0x%x canChangeOrientation=%d orientation=%d hasRotationSensor=%d\n",
                mpID, canRot ? 1 : 0, mpOrient, hasSens ? 1 : 0);
         fflush(stdout);
@@ -114,83 +95,16 @@ static id loadMPDisplay(CGDirectDisplayID d, BOOL verbose) {
     return mp;
 }
 
-static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz) {
-    if (targetEff <= 0.5) return 0;
-    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return -1;
-    size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
-    double curHz = CGDisplayModeGetRefreshRate(cur);
-    BOOL landscape = (cw > ch);
-    CGDisplayModeRelease(cur);
-
-    double desiredHz = (targetHz > 0.0 && isfinite(targetHz))
-        ? targetHz
-        : ((curHz > 0.0 && isfinite(curHz)) ? curHz : 0.0);
-
-    size_t shortTarget = (size_t)llround(1680.0 / targetEff);
-    size_t longTarget  = (size_t)llround(2520.0 / targetEff);
-    size_t tw = landscape ? longTarget : shortTarget;
-    size_t th = landscape ? shortTarget : longTarget;
-
-    if (cw == tw && ch == th &&
-        (targetHz <= 0.0 || !isfinite(targetHz) ||
-         (curHz > 0.0 && isfinite(curHz) && fabs(curHz - targetHz) <= 0.5))) {
-        printf("[scale] already at %zux%zu pt @ %.1f Hz (eff=%.2fx)\n", tw, th, curHz, targetEff);
-        return 0;
-    }
-
-    NSDictionary *opts = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
-    CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
-    if (!modes) return -1;
-
-    CGDisplayModeRef best = NULL;
-    double bestDiff = 1e9;
-    double bestHzDiff = 1e9;
-    double bestHz = -1.0;
-    for (CFIndex i = 0; i < CFArrayGetCount(modes); i++) {
-        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
-        size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
-        size_t pw = CGDisplayModeGetPixelWidth(m);
-        if (pw != w * 2) continue;
-        if ((landscape && w <= h) || (!landscape && h <= w)) continue;
-        double diff = fabs((double)w - (double)tw) + fabs((double)h - (double)th);
-        double hz = CGDisplayModeGetRefreshRate(m);
-        double hzDiff = (desiredHz > 0.0) ? fabs(hz - desiredHz) : 0.0;
-        BOOL better = NO;
-        if (!best || diff < bestDiff - 0.01) {
-            better = YES;
-        } else if (fabs(diff - bestDiff) <= 0.01) {
-            if (desiredHz > 0.0) {
-                if (hzDiff < bestHzDiff - 0.01 ||
-                    (fabs(hzDiff - bestHzDiff) <= 0.01 && hz > bestHz)) {
-                    better = YES;
-                }
-            } else if (hz > bestHz) {
-                better = YES;
-            }
-        }
-        if (better) {
-            bestDiff = diff;
-            bestHzDiff = hzDiff;
-            bestHz = hz;
-            best = m;
+static CGDirectDisplayID touchProbeDisplay(void) {
+    // The standalone probe also works on other built-in screens and external-only hosts.
+    CGDirectDisplayID ids[16] = {0};
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(16, ids, &count) == kCGErrorSuccess) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (CGDisplayIsBuiltin(ids[i])) return ids[i];
         }
     }
-    int rc = -2;
-    if (best && bestDiff <= 4.0) {
-        CGDisplayConfigRef cfg = NULL;
-        CGBeginDisplayConfiguration(&cfg);
-        CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);
-        CGError err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-        printf("[scale] restored %zux%zu pt @ %.1f Hz (diff=%.0f) -> err=%d\n",
-               CGDisplayModeGetWidth(best), CGDisplayModeGetHeight(best),
-               CGDisplayModeGetRefreshRate(best), bestDiff, err);
-        rc = (err == kCGErrorSuccess) ? 0 : (int)err;
-    } else {
-        fprintf(stderr, "[scale] no HiDPI mode near %zux%zu (bestDiff=%.1f)\n", tw, th, bestDiff);
-    }
-    CFRelease(modes);
-    return rc;
+    return CGMainDisplayID();
 }
 
 @interface OPDTouchProbeView : NSView
@@ -201,7 +115,7 @@ static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz) {
 @implementation OPDTouchProbeView
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)logEvent:(const char *)kind event:(NSEvent *)ev {
-    CGDirectDisplayID d = resolveBuiltinDisplayID();
+    CGDirectDisplayID d = touchProbeDisplay();
     CGRect b = CGDisplayBounds(d);
     double rot = CGDisplayRotation(d);
     NSPoint nsLoc = [NSEvent mouseLocation];
@@ -224,7 +138,7 @@ static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz) {
 static int runTouchProbe(double seconds, int maxEvents) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    CGDirectDisplayID d = resolveBuiltinDisplayID();
+    CGDirectDisplayID d = touchProbeDisplay();
     printDisplayStatus("probe-start", d);
     NSScreen *scr = [NSScreen mainScreen];
     NSRect frame = scr ? scr.frame : NSMakeRect(0, 0, 672, 1008);
@@ -270,7 +184,20 @@ static int runTouchProbe(double seconds, int maxEvents) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc >= 2 && strcmp(argv[1], "probe-touch") == 0) {
+            double sec = (argc >= 3 && argv[2][0] != '-') ? atof(argv[2]) : 8.0;
+            int maxEv = 0;
+            for (int i = 2; i < argc; i++) {
+                if (strncmp(argv[i], "--max-events=", 13) == 0) maxEv = atoi(argv[i] + 13);
+            }
+            return runTouchProbe(sec, maxEv);
+        }
+
         CGDirectDisplayID d = resolveBuiltinDisplayID();
+        if (!d) {
+            fprintf(stderr, "OPD2515 built-in display unavailable\n");
+            return 1;
+        }
         if (argc < 2 || strcmp(argv[1], "status") == 0) {
             printDisplayStatus("status", d);
             (void)loadMPDisplay(d, YES);
@@ -278,15 +205,6 @@ int main(int argc, const char *argv[]) {
             void *fn = sls ? dlsym(sls, "SLSSetDisplayRotation") : NULL;
             printf("[sls] SLSSetDisplayRotation=%s\n", fn ? "AVAILABLE" : "MISSING");
             return 0;
-        }
-
-        if (strcmp(argv[1], "probe-touch") == 0) {
-            double sec = (argc >= 3 && argv[2][0] != '-') ? atof(argv[2]) : 8.0;
-            int maxEv = 0;
-            for (int i = 2; i < argc; i++) {
-                if (strncmp(argv[i], "--max-events=", 13) == 0) maxEv = atoi(argv[i] + 13);
-            }
-            return runTouchProbe(sec, maxEv);
         }
 
         int targetDeg = -1;
@@ -314,9 +232,11 @@ int main(int argc, const char *argv[]) {
             return 2;
         }
 
-        double prevScale = 0.0;
-        double prevHz = 0.0;
-        snapshotDisplayScaleAndHz(d, &prevScale, &prevHz);
+        OPDModeGuard preferenceUnchanged = opdRotationPreferenceGuard(opdDisplayUUID(d), ^{
+            return opdSavedDesktopDisplaySets();
+        });
+        OPDModeSnapshot before = opdSnapshotDisplayMode(d);
+        int prevDeg = (int)llround(CGDisplayRotation(d));
         printDisplayStatus("before", d);
         double t0 = now_ms();
         int rc = 0;
@@ -332,6 +252,7 @@ int main(int argc, const char *argv[]) {
                 fprintf(stderr, "[mp] setOrientation: missing\n");
                 return 3;
             }
+            if (!isOPD2515Display(d)) return 3;
             ((void (*)(id, SEL, int))objc_msgSend)(mp, selSet, targetDeg);
         } else if (strcmp(api, "sls") == 0) {
             void *sls = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW);
@@ -340,6 +261,7 @@ int main(int argc, const char *argv[]) {
                 fprintf(stderr, "[sls] SLSSetDisplayRotation not found\n");
                 return 3;
             }
+            if (!isOPD2515Display(d)) return 3;
             CGError err = fn(d, (uint32_t)targetDeg);
             printf("[sls] SLSSetDisplayRotation(0x%x, %d) -> err=%d\n", d, targetDeg, err);
             rc = (err == kCGErrorSuccess) ? 0 : (int)err;
@@ -354,10 +276,17 @@ int main(int argc, const char *argv[]) {
         usleep(120000);
         printDisplayStatus("after", d);
 
-        double wantScale = explicitScale > 0.5 ? explicitScale : (keepScale ? prevScale : 0.0);
-        if (wantScale > 0.5) {
-            applyScale(d, wantScale, prevHz);
+        if (rc == 0 && (explicitScale > 0.5 || keepScale || (before.width && before.height))) {
+            CGError err = explicitScale > 0.5
+                ? opdRestoreHiDPIScale(d, explicitScale, before.hz, 0, 0, kCGConfigureForSession)
+                : opdRestoreRotatedMode(d, before, prevDeg, (int)llround(CGDisplayRotation(d)), preferenceUnchanged);
+            // Plain rotation also works on 1x-only modes with no HiDPI equivalent.
+            if (err == kCGErrorRangeCheck && !before.hiDPI && !keepScale && explicitScale <= 0.5) return 0;
             printDisplayStatus("after-scale", d);
+            if (err != kCGErrorSuccess) {
+                fprintf(stderr, "[scale] failed to restore mode @ %.1f Hz, err=%d\n", before.hz, err);
+                return 4;
+            }
         }
         return rc;
     }

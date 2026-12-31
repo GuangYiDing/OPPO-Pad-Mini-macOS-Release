@@ -9,18 +9,22 @@
 
 #pragma once
 
+#import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <OpenDirectory/OpenDirectory.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/hid/IOHIDManager.h>
 #import <Security/Security.h>
+#import <os/log.h>
 
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach_vm.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
-#include <map>
 #include <cerrno>
 #include <cstring>
 #include <string>
@@ -156,15 +160,231 @@ inline bool deleteFaceVault() {
     return (unlink(kFaceVaultPath) == 0 || errno == ENOENT);
 }
 
-inline bool faceAssetsReady(bool requireLiveness = true) {
-    if (access(kFaceWorkerPath, X_OK) != 0) return false;
-    std::string yunet = std::string(kFaceModelsDir) + "/yunet.mnn";
-    std::string sface = std::string(kFaceModelsDir) + "/sface.mnn";
-    if (access(yunet.c_str(), R_OK) != 0 || access(sface.c_str(), R_OK) != 0) return false;
-    if (requireLiveness) {
-        std::string live = std::string(kFaceModelsDir) + "/minifasnet.mnn";
-        if (access(live.c_str(), R_OK) != 0) return false;
+inline bool faceWorkerReady() {
+    return access(kFaceWorkerPath, X_OK) == 0;
+}
+
+inline bool faceModelsReady(bool requireLiveness = true) {
+    struct stat st = {};
+    for (size_t i = 0; i < opd_unlock::kFaceModelCount; ++i) {
+        const auto &spec = opd_unlock::kFaceModelSpecs[i];
+        if (!requireLiveness && std::strcmp(spec.filename, "minifasnet.mnn") == 0) {
+            continue;
+        }
+        std::string p = std::string(kFaceModelsDir) + "/" + spec.filename;
+        if (lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+            static_cast<uint64_t>(st.st_size) != spec.expectedSize) {
+            return false;
+        }
     }
+    return true;
+}
+
+inline bool faceAssetsReady(bool requireLiveness = true) {
+    return faceWorkerReady() && faceModelsReady(requireLiveness);
+}
+
+// Symlink-safe, single-pass SHA-256-verified installation of the 3 pinned open-source
+// MNN face models into /Library/Application Support/org.unixnu.OPDFace/models/.
+// Never trusts caller-supplied hashes or filenames; rolls back all staged temp files on any error.
+inline bool installFaceModelsFromDir(const std::string &srcDir,
+                                     std::string &errCode,
+                                     std::string &errDetail) {
+    errCode.clear();
+    errDetail.clear();
+    if (!opd_unlock::isSafeFaceModelStagingDir(srcDir)) {
+        errCode = "invalid_staging_dir";
+        errDetail = "staging dir path rejected";
+        return false;
+    }
+
+    int srcDirFd = open(srcDir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (srcDirFd < 0) {
+        errCode = "staging_dir_unavailable";
+        errDetail = std::string("open staging dir failed: ") + std::strerror(errno);
+        return false;
+    }
+
+    // Safely open/create /Library/Application Support/org.unixnu.OPDFace/models with O_NOFOLLOW.
+    int appSupFd = open("/Library/Application Support", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (appSupFd < 0) {
+        close(srcDirFd);
+        errCode = "dest_parent_unavailable";
+        errDetail = std::string("open /Library/Application Support failed: ") + std::strerror(errno);
+        return false;
+    }
+    if (mkdirat(appSupFd, "org.unixnu.OPDFace", 0755) != 0 && errno != EEXIST) {
+        int e = errno;
+        close(appSupFd);
+        close(srcDirFd);
+        errCode = "dest_mkdir_failed";
+        errDetail = std::string("mkdir org.unixnu.OPDFace failed: ") + std::strerror(e);
+        return false;
+    }
+    int faceDirFd = openat(appSupFd, "org.unixnu.OPDFace", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(appSupFd);
+    if (faceDirFd < 0) {
+        close(srcDirFd);
+        errCode = "dest_dir_invalid";
+        errDetail = std::string("open org.unixnu.OPDFace failed: ") + std::strerror(errno);
+        return false;
+    }
+    if (geteuid() == 0) {
+        (void)fchown(faceDirFd, 0, 0);
+    }
+    (void)fchmod(faceDirFd, 0755);
+
+    if (mkdirat(faceDirFd, "models", 0755) != 0 && errno != EEXIST) {
+        int e = errno;
+        close(faceDirFd);
+        close(srcDirFd);
+        errCode = "dest_mkdir_failed";
+        errDetail = std::string("mkdir models failed: ") + std::strerror(e);
+        return false;
+    }
+    int modelsDirFd = openat(faceDirFd, "models", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(faceDirFd);
+    if (modelsDirFd < 0) {
+        close(srcDirFd);
+        errCode = "dest_dir_invalid";
+        errDetail = std::string("open models dir failed: ") + std::strerror(errno);
+        return false;
+    }
+    if (geteuid() == 0) {
+        (void)fchown(modelsDirFd, 0, 0);
+    }
+    (void)fchmod(modelsDirFd, 0755);
+
+    uint8_t nonceBytes[8] = {};
+    if (!randomBytes(nonceBytes, sizeof(nonceBytes))) {
+        close(modelsDirFd);
+        close(srcDirFd);
+        errCode = "rng_failed";
+        errDetail = "failed to generate staging nonce";
+        return false;
+    }
+    char nonceHex[17] = {};
+    for (size_t i = 0; i < sizeof(nonceBytes); ++i) {
+        std::snprintf(nonceHex + i * 2u, 3u, "%02x", static_cast<unsigned>(nonceBytes[i]));
+    }
+
+    std::vector<std::string> stagedNames;
+    stagedNames.reserve(opd_unlock::kFaceModelCount);
+    auto cleanupStaged = [&]() {
+        for (const auto &tmpName : stagedNames) {
+            (void)unlinkat(modelsDirFd, tmpName.c_str(), 0);
+        }
+    };
+
+    std::vector<uint8_t> ioBuf(64u * 1024u);
+    for (size_t i = 0; i < opd_unlock::kFaceModelCount; ++i) {
+        const auto &spec = opd_unlock::kFaceModelSpecs[i];
+        int srcFd = openat(srcDirFd, spec.filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (srcFd < 0) {
+            cleanupStaged();
+            close(modelsDirFd);
+            close(srcDirFd);
+            errCode = "model_missing";
+            errDetail = std::string("missing ") + spec.filename;
+            return false;
+        }
+        struct stat st = {};
+        if (fstat(srcFd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            static_cast<uint64_t>(st.st_size) != spec.expectedSize) {
+            close(srcFd);
+            cleanupStaged();
+            close(modelsDirFd);
+            close(srcDirFd);
+            errCode = "model_size_mismatch";
+            errDetail = std::string(spec.filename) + " size mismatch";
+            return false;
+        }
+
+        std::string tmpName = std::string(".tmp.") + spec.filename + "." + nonceHex;
+        int dstFd = openat(modelsDirFd, tmpName.c_str(),
+                           O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (dstFd < 0) {
+            int e = errno;
+            close(srcFd);
+            cleanupStaged();
+            close(modelsDirFd);
+            close(srcDirFd);
+            errCode = "model_io_error";
+            errDetail = std::string("create temp failed: ") + std::strerror(e);
+            return false;
+        }
+        stagedNames.push_back(tmpName);
+        if (geteuid() == 0) {
+            (void)fchown(dstFd, 0, 0);
+        }
+        (void)fchmod(dstFd, 0644);
+
+        CC_SHA256_CTX shaCtx;
+        CC_SHA256_Init(&shaCtx);
+        uint64_t totalWritten = 0ULL;
+        bool ioOk = true;
+        while (true) {
+            ssize_t r = read(srcFd, ioBuf.data(), ioBuf.size());
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0) { ioOk = false; break; }
+            if (r == 0) break;
+            if (totalWritten + static_cast<uint64_t>(r) > spec.expectedSize) {
+                ioOk = false;
+                break;
+            }
+            CC_SHA256_Update(&shaCtx, ioBuf.data(), static_cast<CC_LONG>(r));
+            size_t off = 0;
+            while (off < static_cast<size_t>(r)) {
+                ssize_t w = write(dstFd, ioBuf.data() + off, static_cast<size_t>(r) - off);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) { ioOk = false; break; }
+                off += static_cast<size_t>(w);
+            }
+            if (!ioOk) break;
+            totalWritten += static_cast<uint64_t>(r);
+        }
+        close(srcFd);
+        const bool synced = ioOk && (fsync(dstFd) == 0);
+        const bool closed = (close(dstFd) == 0);
+        if (!ioOk || !synced || !closed) {
+            cleanupStaged();
+            close(modelsDirFd);
+            close(srcDirFd);
+            errCode = "model_io_error";
+            errDetail = std::string("failed writing ") + spec.filename;
+            return false;
+        }
+
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {};
+        CC_SHA256_Final(digest, &shaCtx);
+        if (!opd_unlock::faceModelDigestMatches(spec, totalWritten, digest)) {
+            cleanupStaged();
+            close(modelsDirFd);
+            close(srcDirFd);
+            errCode = "model_hash_mismatch";
+            errDetail = std::string(spec.filename) + " SHA-256 verification failed";
+            return false;
+        }
+    }
+
+    // All 3 files passed exact size + pinned SHA-256 + fsync; commit atomically.
+    for (size_t i = 0; i < opd_unlock::kFaceModelCount; ++i) {
+        const auto &spec = opd_unlock::kFaceModelSpecs[i];
+        if (renameat(modelsDirFd, stagedNames[i].c_str(), modelsDirFd, spec.filename) != 0) {
+            int e = errno;
+            for (size_t j = i; j < stagedNames.size(); ++j) {
+                (void)unlinkat(modelsDirFd, stagedNames[j].c_str(), 0);
+            }
+            close(modelsDirFd);
+            close(srcDirFd);
+            errCode = "model_commit_failed";
+            errDetail = std::string("rename ") + spec.filename + " failed: " + std::strerror(e);
+            return false;
+        }
+    }
+
+    close(modelsDirFd);
+    close(srcDirFd);
     return true;
 }
 
@@ -230,25 +450,201 @@ inline std::string resolveBuiltinDisplayUuidFromIORegistry() {
     return out;
 }
 
+// The cave precedes SkyLight's __TEXT by 0x300, in the previous image's padding.
+// Ask Mach to copy each range so an absent or unreadable mapping fails closed.
+inline bool readMappedBytes(uintptr_t address, void *dest, size_t length) {
+    mach_vm_size_t copied = 0;
+    return mach_vm_read_overwrite(mach_task_self(), address, length,
+                                  reinterpret_cast<mach_vm_address_t>(dest), &copied) == KERN_SUCCESS &&
+           copied == length;
+}
+
+inline bool mappedImageMatches(uintptr_t textBase, intptr_t slide, uintptr_t textVmaddr,
+                               size_t requiredTextSize, const std::array<uint8_t, 16> &expectedUuid) {
+    if (!textBase || textBase > UINTPTR_MAX - requiredTextSize) return false;
+    mach_header_64 header{};
+    if (!readMappedBytes(textBase, &header, sizeof(header)) || header.magic != MH_MAGIC_64 ||
+        !header.ncmds || header.sizeofcmds > 1024 * 1024 ||
+        textBase > UINTPTR_MAX - sizeof(header) - header.sizeofcmds ||
+        header.ncmds > header.sizeofcmds / sizeof(load_command)) return false;
+    std::vector<uint8_t> commands(header.sizeofcmds);
+    if (!readMappedBytes(textBase + sizeof(header), commands.data(), commands.size())) return false;
+    bool uuidMatches = false, textCoversFixups = false;
+    size_t offset = 0;
+    for (uint32_t i = 0; i < header.ncmds; ++i) {
+        load_command cmd{};
+        if (commands.size() - offset < sizeof(cmd)) return false;
+        const auto *bytes = commands.data() + offset;
+        std::memcpy(&cmd, bytes, sizeof(cmd));
+        if (cmd.cmdsize < sizeof(cmd) || cmd.cmdsize > commands.size() - offset) return false;
+        if (cmd.cmd == LC_UUID) {
+            uuid_command uuid{};
+            if (cmd.cmdsize < sizeof(uuid)) return false;
+            std::memcpy(&uuid, bytes, sizeof(uuid));
+            if (std::memcmp(uuid.uuid, expectedUuid.data(), expectedUuid.size()) != 0) return false;
+            uuidMatches = true;
+        } else if (cmd.cmd == LC_SEGMENT_64) {
+            segment_command_64 seg{};
+            if (cmd.cmdsize < sizeof(seg)) return false;
+            std::memcpy(&seg, bytes, sizeof(seg));
+            // Subcache __TEXT.fileoff is nonzero. Match the slid virtual
+            // address to the mapped Mach header.
+            if (std::strncmp(seg.segname, SEG_TEXT, sizeof(seg.segname)) == 0) {
+                textCoversFixups = seg.vmaddr == textVmaddr &&
+                                   seg.vmaddr + static_cast<uintptr_t>(slide) == textBase &&
+                                   seg.vmsize >= requiredTextSize;
+            }
+        }
+        offset += cmd.cmdsize;
+    }
+    return uuidMatches && textCoversFixups && offset == commands.size();
+}
+
+inline bool mappedSkyLightHasFractionalBacking(uintptr_t textBase, intptr_t slide) {
+    constexpr uintptr_t textVmaddr = 0x1826af000;
+    constexpr uintptr_t hookOffset = 0x18291e45c - textVmaddr;
+    constexpr uintptr_t ioSurfaceOffset = 0x1826efaa4 - textVmaddr;
+    constexpr uintptr_t metalTextureOffset = 0x182886990 - textVmaddr;
+    constexpr uintptr_t clearScissorOffset = 0x18292aa4c - textVmaddr;
+    constexpr uintptr_t caveDistance = textVmaddr - 0x1826aed00;
+    std::array<uint8_t, 8> clearScissor{};
+    constexpr size_t requiredTextSize = clearScissorOffset + clearScissor.size();
+    // SkyLight 26C5035r LC_UUID 331822b1-1c9f-367b-add2-310ddeeff7c9.
+    constexpr std::array<uint8_t, 16> expectedUuid = {
+        0x33, 0x18, 0x22, 0xb1, 0x1c, 0x9f, 0x36, 0x7b,
+        0xad, 0xd2, 0x31, 0x0d, 0xde, 0xef, 0xf7, 0xc9
+    };
+    if (textBase < caveDistance ||
+        !mappedImageMatches(textBase, slide, textVmaddr, requiredTextSize, expectedUuid)) return false;
+
+    uint32_t hook = 0, ioSurfaceStore = 0, metalTextureStore = 0;
+    std::array<uint8_t, 160> cave{};
+    return readMappedBytes(textBase + hookOffset, &hook, sizeof(hook)) &&
+           readMappedBytes(textBase - caveDistance, cave.data(), cave.size()) &&
+           readMappedBytes(textBase + ioSurfaceOffset, &ioSurfaceStore, sizeof(ioSurfaceStore)) &&
+           readMappedBytes(textBase + metalTextureOffset, &metalTextureStore, sizeof(metalTextureStore)) &&
+           readMappedBytes(textBase + clearScissorOffset, clearScissor.data(), clearScissor.size()) &&
+           opd_unlock::fractionalDisplayCodeMatches(hook, cave, ioSurfaceStore, metalTextureStore, clearScissor);
+}
+
+inline bool mappedQuartzCoreHasFractionalBacking(uintptr_t textBase, intptr_t slide) {
+    constexpr uintptr_t textVmaddr = 0x18de24000;
+    constexpr uintptr_t textFileOffset = 0x5a24000; // dyld_shared_cache_arm64e.03
+    constexpr uintptr_t layersRoiOffset = 0x5b6d028;
+    // QuartzCore 26C5035r LC_UUID 3d77a93f-c7f5-367c-9234-35d19bc44944.
+    constexpr std::array<uint8_t, 16> expectedUuid = {
+        0x3d, 0x77, 0xa9, 0x3f, 0xc7, 0xf5, 0x36, 0x7c,
+        0x92, 0x34, 0x35, 0xd1, 0x9b, 0xc4, 0x49, 0x44
+    };
+    opd_unlock::QuartzCoreFractionalCode code;
+    constexpr size_t requiredTextSize = layersRoiOffset - textFileOffset + code.layersRoi.size();
+    auto read = [&](uintptr_t cacheOffset, auto &bytes) {
+        return readMappedBytes(textBase + (cacheOffset - textFileOffset), bytes.data(), bytes.size());
+    };
+    return mappedImageMatches(textBase, slide, textVmaddr, requiredTextSize, expectedUuid) &&
+           read(0x5acaad0, code.guard) && read(0x5acab60, code.body) &&
+           read(0x5b3c5d4, code.clipBounds) && read(0x5b3cac8, code.dirtyShape) &&
+           read(0x5abed94, code.imageGuard) && read(0x5abedd8, code.imageScale) &&
+           read(0x5b6cad4, code.layerGuard) && read(0x5b6cb1c, code.layerScale) &&
+           read(layersRoiOffset, code.layersRoi) && read(0x5abc7e0, code.framingScale) &&
+           opd_unlock::quartzCoreFractionalCodeMatches(code);
+}
+
+// The daemon need not link AppKit. Its __TEXT shares QuartzCore's .03
+// subcache slide. Check AppKit's own Mach header before reading _updateLayer.
+inline bool mappedAppKitHasFractionalBacking(intptr_t slide) {
+    constexpr uintptr_t textVmaddr = 0x18a3cd000;
+    constexpr uintptr_t thresholdOffset = 0x18b0e675c - textVmaddr;
+    // AppKit LC_UUID 988cb63b-b03c-318e-a135-19764aff636f.
+    constexpr std::array<uint8_t, 16> expectedUuid = {
+        0x98, 0x8c, 0xb6, 0x3b, 0xb0, 0x3c, 0x31, 0x8e,
+        0xa1, 0x35, 0x19, 0x76, 0x4a, 0xff, 0x63, 0x6f
+    };
+    uintptr_t textBase = 0;
+    std::array<uint8_t, 4> threshold{};
+    constexpr size_t requiredTextSize = thresholdOffset + threshold.size();
+    return !__builtin_add_overflow(textVmaddr, slide, &textBase) &&
+           mappedImageMatches(textBase, slide, textVmaddr, requiredTextSize, expectedUuid) &&
+           readMappedBytes(textBase + thresholdOffset, threshold.data(), threshold.size()) &&
+           opd_unlock::appKitFractionalCodeMatches(threshold);
+}
+
+// Require all 36 fractional HiDPI entries in the ADT and their replacements
+// in the live SkyLight, QuartzCore and AppKit mappings.
+inline bool currentSlotSupportsFractionalDisplayBacking() {
+    io_registry_entry_t chosen = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/chosen");
+    if (!chosen) return false;
+    CFTypeRef property = IORegistryEntryCreateCFProperty(chosen, CFSTR("text-fixups"), kCFAllocatorDefault, 0);
+    IOObjectRelease(chosen);
+    if (!property) return false;
+
+    if (CFGetTypeID(property) == CFStringGetTypeID()) {
+        CFDataRef utf8 = CFStringCreateExternalRepresentation(kCFAllocatorDefault,
+            static_cast<CFStringRef>(property), kCFStringEncodingUTF8, 0);
+        CFRelease(property);
+        if (!utf8) return false;
+        property = utf8;
+    }
+    bool supported = false;
+    if (CFGetTypeID(property) == CFDataGetTypeID()) {
+        const auto data = static_cast<CFDataRef>(property);
+        const auto bytes = reinterpret_cast<const char *>(CFDataGetBytePtr(data));
+        if (bytes) {
+            supported = opd_unlock::adtTextFixupsSupportsFractionalHiDpi(
+                std::string_view(bytes, static_cast<size_t>(CFDataGetLength(data))));
+        }
+    }
+    CFRelease(property);
+    if (!supported) return false;
+
+    constexpr std::string_view skyLight = "/System/Library/PrivateFrameworks/SkyLight.framework/";
+    constexpr std::string_view quartzCore = "/System/Library/Frameworks/QuartzCore.framework/";
+    bool skyLightVerified = false, quartzCoreAndAppKitVerified = false;
+    const auto count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        const std::string_view path(name);
+        const auto leaf = path.substr(path.rfind('/') + 1);
+        if (leaf == "SkyLight" && path.substr(0, skyLight.size()) == skyLight) {
+            skyLightVerified = mappedSkyLightHasFractionalBacking(
+                reinterpret_cast<uintptr_t>(_dyld_get_image_header(i)), _dyld_get_image_vmaddr_slide(i));
+        } else if (leaf == "QuartzCore" && path.substr(0, quartzCore.size()) == quartzCore) {
+            const auto slide = _dyld_get_image_vmaddr_slide(i);
+            quartzCoreAndAppKitVerified = mappedQuartzCoreHasFractionalBacking(
+                reinterpret_cast<uintptr_t>(_dyld_get_image_header(i)), slide) &&
+                mappedAppKitHasFractionalBacking(slide);
+        }
+        if (skyLightVerified && quartzCoreAndAppKitVerified) return true;
+    }
+    return false;
+}
+
+enum class WsSyncStatus { Ok, SkippedStableCompat, Failed };
+
 // Sync macOS system-wide /Library/Preferences/com.apple.windowserver.displays.plist
 // ("DisplaySets" & "DisplayAnyUserSets") via native CFPreferences so WindowServer's
 // pre-login / cold-boot & SACSwitchToLoginWindow display configuration strictly matches
 // the desktop orientation AND HiDPI resolution/scale (preventing tiny 1x loginwindow UI
 // and forced mode 0 <-> 4 display reconfigures on lock/unlock).
 // Strictly scoped to the built-in display UUID so external DP/HDMI monitors are NEVER mutated.
-inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg,
-                                                  uint32_t scaleMilli = 0u,
-                                                  bool *outChanged = nullptr,
-                                                  const std::string &builtinUuidHint = {}) {
+inline WsSyncStatus syncSystemWindowServerDisplayRotation(const opd_unlock::DisplayAlignState &state,
+                                                          bool *outChanged = nullptr) {
     if (outChanged) *outChanged = false;
-    const int targetRot = static_cast<int>(opd_unlock::normalizeDisplayRotationDeg(static_cast<int>(rotDeg)));
-    const uint32_t targetScale = opd_unlock::clampDisplayScaleMilli(scaleMilli);
-    const std::string builtinUuid = !builtinUuidHint.empty()
-                                        ? builtinUuidHint
+    const int targetRot = static_cast<int>(opd_unlock::normalizeDisplayRotationDeg(static_cast<int>(state.rotationDeg)));
+    const uint32_t targetScale = opd_unlock::clampDisplayScaleMilli(state.scaleMilli);
+    const std::string builtinUuid = !state.builtinDisplayUuid.empty()
+                                        ? state.builtinDisplayUuid
                                         : resolveBuiltinDisplayUuidFromIORegistry();
+    if (builtinUuid.empty()) {
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] Skipping WindowServer sync without a built-in display UUID");
+        return WsSyncStatus::Failed;
+    }
     @autoreleasepool {
         CFStringRef domain = CFSTR("com.apple.windowserver.displays");
-        CFPreferencesSynchronize(domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+        if (!CFPreferencesSynchronize(domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost)) {
+            return WsSyncStatus::Failed;
+        }
 
         auto copyMutableDict = [&](CFStringRef key) -> NSMutableDictionary * {
             CFPropertyListRef raw = CFPreferencesCopyValue(key, domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
@@ -264,72 +660,90 @@ inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg,
 
         NSMutableDictionary *anyUserSets = copyMutableDict(CFSTR("DisplayAnyUserSets"));
         NSMutableDictionary *displaySets = copyMutableDict(CFSTR("DisplaySets"));
-        if (!displaySets && anyUserSets) {
-            displaySets = CFBridgingRelease(CFPropertyListCreateDeepCopy(
-                kCFAllocatorDefault, (__bridge CFPropertyListRef)anyUserSets,
-                kCFPropertyListMutableContainersAndLeaves));
-        }
-        if (!displaySets && !anyUserSets) {
-            return false;
-        }
+        if (!displaySets) return WsSyncStatus::Failed;
 
-        // Collect all valid CurrentInfo candidates per display UUID from DisplayAnyUserSets
-        // and pick the preferred desktop HiDPI config via opd_unlock::selectPreferredDisplayCandidateIndex
-        // (MRU-first, single-display, matching desktop scaleMilli — never letting trailing stale 1x entries win).
-        NSMutableDictionary<NSString *, NSDictionary *> *bestInfoByUuid = [NSMutableDictionary dictionary];
-        if (anyUserSets) {
-            NSArray *configs = anyUserSets[@"Configs"];
-            if ([configs isKindOfClass:[NSArray class]]) {
-                struct UuidPool {
-                    std::vector<opd_unlock::DisplayConfigCandidate> metas;
-                    std::vector<NSDictionary *> dicts;
-                };
-                std::map<std::string, UuidPool> pools;
-                uint32_t cfgIdx = 0u;
-                for (id cfgObj in configs) {
-                    const uint32_t thisIdx = cfgIdx++;
-                    if (![cfgObj isKindOfClass:[NSDictionary class]]) continue;
-                    NSArray *dcs = cfgObj[@"DisplayConfig"];
-                    if (![dcs isKindOfClass:[NSArray class]]) continue;
-                    const uint32_t dispCount = static_cast<uint32_t>(dcs.count);
-                    for (id dcObj in dcs) {
-                        if (![dcObj isKindOfClass:[NSDictionary class]]) continue;
-                        NSString *uuid = dcObj[@"UUID"];
-                        NSDictionary *ci = dcObj[@"CurrentInfo"];
-                        if (![uuid isKindOfClass:[NSString class]] || ![ci isKindOfClass:[NSDictionary class]]) continue;
-                        const std::string uuidStr([uuid UTF8String] ?: "");
-                        if (!opd_unlock::shouldPatchWindowServerDisplayEntry(uuidStr, builtinUuid, dispCount)) continue;
-                        NSNumber *w = ci[@"Wide"];
-                        NSNumber *h = ci[@"High"];
-                        NSNumber *sc = ci[@"Scale"];
-                        if (![w isKindOfClass:[NSNumber class]] || ![h isKindOfClass:[NSNumber class]]) continue;
-                        if (w.intValue <= 100 || h.intValue <= 100) continue;
-                        opd_unlock::DisplayConfigCandidate cand;
-                        cand.wide         = static_cast<uint32_t>(w.intValue);
-                        cand.high         = static_cast<uint32_t>(h.intValue);
-                        cand.scale        = ([sc isKindOfClass:[NSNumber class]] && sc.intValue > 0)
-                                                ? static_cast<uint32_t>(sc.intValue)
-                                                : 1u;
-                        cand.displayCount = dispCount;
-                        cand.configIndex  = thisIdx;
-                        auto &pool = pools[std::string([uuid UTF8String])];
-                        pool.metas.push_back(cand);
-                        pool.dicts.push_back(ci);
-                    }
-                }
-                for (const auto &kv : pools) {
-                    const int pick = opd_unlock::selectPreferredDisplayCandidateIndex(kv.second.metas, targetScale);
-                    if (pick >= 0 && static_cast<size_t>(pick) < kv.second.dicts.size()) {
-                        NSString *nsUuid = [NSString stringWithUTF8String:kv.first.c_str()];
-                        if (nsUuid) {
-                            bestInfoByUuid[nsUuid] = kv.second.dicts[static_cast<size_t>(pick)];
-                        }
-                    }
+        // Never clone DisplayAnyUserSets into a missing DisplaySets: it can include
+        // external displays and CurrentInfo dictionaries belonging to another slot.
+        const bool allowFractionalScale = currentSlotSupportsFractionalDisplayBacking();
+        std::vector<opd_unlock::DisplayConfigCandidate> candidates;
+        std::vector<NSDictionary *> infos;
+        auto number = [](NSNumber *value) {
+            if (![value isKindOfClass:NSNumber.class] ||
+                CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+            return value.doubleValue;
+        };
+        auto logicalLength = [&](NSNumber *value) -> uint32_t {
+            const double points = number(value);
+            if (!std::isfinite(points) || points <= 0 || points > UINT32_MAX || points != std::trunc(points)) return 0u;
+            return static_cast<uint32_t>(points);
+        };
+        auto parseInfo = [&](NSDictionary *info) -> opd_unlock::DisplayConfigCandidate {
+            if (![info isKindOfClass:NSDictionary.class]) return {};
+            // Keep the axes even if Scale is corrupt, for same-size repair.
+            return {logicalLength(info[@"Wide"]), logicalLength(info[@"High"]), number(info[@"Scale"])};
+        };
+        auto usable = [&](const opd_unlock::DisplayConfigCandidate &c) {
+            const auto [shortPt, longPt] = std::minmax(c.wide, c.high);
+            return opd_unlock::validLogicalDisplaySize(shortPt, longPt) && c.scaleValid() &&
+                   (allowFractionalScale || c.scale == std::trunc(c.scale));
+        };
+        NSArray *configs = anyUserSets[@"Configs"];
+        if ([configs isKindOfClass:[NSArray class]]) {
+            uint32_t cfgIdx = 0u;
+            for (id cfgObj in configs) {
+                const uint32_t thisIdx = cfgIdx++;
+                if (![cfgObj isKindOfClass:[NSDictionary class]]) continue;
+                NSArray *dcs = cfgObj[@"DisplayConfig"];
+                if (![dcs isKindOfClass:[NSArray class]]) continue;
+                const uint32_t dispCount = static_cast<uint32_t>(dcs.count);
+                for (id dcObj in dcs) {
+                    if (![dcObj isKindOfClass:[NSDictionary class]]) continue;
+                    NSString *uuid = dcObj[@"UUID"];
+                    NSDictionary *ci = dcObj[@"CurrentInfo"];
+                    if (![uuid isKindOfClass:[NSString class]] || ![ci isKindOfClass:[NSDictionary class]]) continue;
+                    if (!opd_unlock::shouldPatchWindowServerDisplayEntry([uuid UTF8String] ?: "", builtinUuid, dispCount)) continue;
+                    auto candidate = parseInfo(ci);
+                    if (!usable(candidate)) continue;
+                    candidate.displayCount = dispCount;
+                    candidate.configIndex = thisIdx;
+                    candidates.push_back(candidate);
+                    infos.push_back(ci);
                 }
             }
         }
-
-        auto patchSet = [&](NSMutableDictionary *root, BOOL syncCurrentInfo) -> BOOL {
+        const auto target = opd_unlock::computeDisplayScaleTarget(
+            targetScale, false, 0.0, state.logicalShortPt, state.logicalLongPt);
+        auto effectiveScale = [](uint32_t shortPt) {
+            return shortPt ? (1680000u + shortPt / 2u) / shortPt : 0u;
+        };
+        const bool explicitOneX = state.scaleMilli == 1000u;
+        auto candidateForSize = [&](uint32_t wide, uint32_t high, uint32_t scale) -> NSDictionary * {
+            const auto [shortPt, longPt] = std::minmax(wide, high);
+            if (!opd_unlock::validLogicalDisplaySize(shortPt, longPt)) return nil;
+            if (allowFractionalScale || explicitOneX) {
+                const int pick = opd_unlock::selectPreferredDisplayCandidateIndex(
+                    candidates, scale, 1680u, allowFractionalScale, shortPt, longPt);
+                if (pick >= 0 && candidates[pick].scale == scale / 1000.0) return infos[pick];
+                if (explicitOneX) return nil;
+            }
+            const int legacy = opd_unlock::selectLegacyDisplayRepairIndex(candidates, shortPt, longPt);
+            return legacy >= 0 ? infos[legacy] : nil;
+        };
+        const uint32_t requestedScale = targetScale ? targetScale : effectiveScale(target.width);
+        NSDictionary *bestInfo = candidateForSize(target.width, target.height, requestedScale);
+        const double bestScale = parseInfo(bestInfo).scale;
+        auto matchesTarget = [&](const opd_unlock::DisplayConfigCandidate &info) {
+            if (!target.width) return true;
+            if (std::min(info.wide, info.high) != target.width ||
+                std::max(info.wide, info.high) != target.height) return false;
+            if (explicitOneX) return info.scale == 1.0;
+            return info.scale == 2.0 || (allowFractionalScale && info.scale == requestedScale / 1000.0);
+        };
+        bool foundPanel = false;
+        WsSyncStatus status = WsSyncStatus::Ok;
+        auto patchSet = [&](NSMutableDictionary *root, bool systemSet) -> BOOL {
             if (!root) return NO;
             BOOL mutated = NO;
             NSMutableArray *configs = root[@"Configs"];
@@ -347,27 +761,39 @@ inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg,
                     if (!opd_unlock::shouldPatchWindowServerDisplayEntry(uuidStr, builtinUuid, dispCount)) {
                         continue;
                     }
-                    NSNumber *curRot = dc[@"Rotation"];
-                    if (![curRot isKindOfClass:[NSNumber class]] || curRot.intValue != targetRot) {
+                    if (state.hasRotation && number(dc[@"Rotation"]) != targetRot) {
                         dc[@"Rotation"] = @(targetRot);
                         mutated = YES;
                     }
-                    if (syncCurrentInfo) {
-                        NSDictionary *wantCi = ([uuid isKindOfClass:[NSString class]]) ? bestInfoByUuid[uuid] : nil;
-                        if (wantCi) {
-                            NSDictionary *curCi = dc[@"CurrentInfo"];
-                            if (![curCi isEqual:wantCi]) {
-                                dc[@"CurrentInfo"] = [wantCi mutableCopy];
-                                mutated = YES;
+                    if (!systemSet) continue;
+                    foundPanel = true;
+                    for (NSString *key in @[@"CurrentInfo", @"UnmirrorInfo"]) {
+                        NSDictionary *existing = dc[key];
+                        if (!existing && [key isEqualToString:@"UnmirrorInfo"]) continue;
+                        auto info = parseInfo(existing);
+                        const bool valid = usable(info);
+                        // Preserve unrelated metadata and never downgrade an already native mode.
+                        if (valid && matchesTarget(info) && (!bestInfo || bestScale == 2.0 || info.scale == bestScale)) {
+                            continue;
+                        }
+                        NSDictionary *replacement = bestInfo;
+                        if (!replacement && !valid) {
+                            replacement = candidateForSize(info.wide, info.high, effectiveScale(std::min(info.wide, info.high)));
+                            if (!replacement) {
+                                // Discard all staged DisplaySets edits, including rotation.
+                                status = allowFractionalScale ? WsSyncStatus::Failed : WsSyncStatus::SkippedStableCompat;
+                                return NO;
                             }
-                            NSDictionary *curUm = dc[@"UnmirrorInfo"];
-                            if ([curUm isKindOfClass:[NSDictionary class]]) {
-                                NSNumber *uw = curUm[@"Wide"];
-                                if ([uw isKindOfClass:[NSNumber class]] && uw.intValue > 100 && ![curUm isEqual:wantCi]) {
-                                    dc[@"UnmirrorInfo"] = [wantCi mutableCopy];
-                                    mutated = YES;
-                                }
-                            }
+                        }
+                        if (replacement) {
+                            dc[key] = [replacement mutableCopy];
+                            info = parseInfo(replacement);
+                            mutated = YES;
+                        }
+                        // A successful same-size repair may still miss the requested mode.
+                        if (!matchesTarget(info)) {
+                            status = WsSyncStatus::Failed;
+                            return NO;
                         }
                     }
                 }
@@ -375,12 +801,13 @@ inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg,
             return mutated;
         };
 
-        BOOL dsChanged = patchSet(displaySets, YES);
-        BOOL auChanged = patchSet(anyUserSets, NO);
-        if (!dsChanged && !auChanged) {
-            return true;
-        }
-        if (displaySets && dsChanged) {
+        // Both keys are deep copies. A rejected mode must also discard any staged rotation.
+        const BOOL dsChanged = patchSet(displaySets, true);
+        if (!foundPanel) return WsSyncStatus::Failed;
+        if (status != WsSyncStatus::Ok) return status;
+        const BOOL auChanged = patchSet(anyUserSets, false);
+        if (status != WsSyncStatus::Ok || (!dsChanged && !auChanged)) return status;
+        if (dsChanged) {
             CFPreferencesSetValue(CFSTR("DisplaySets"), (__bridge CFPropertyListRef)displaySets,
                                   domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
         }
@@ -388,9 +815,11 @@ inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg,
             CFPreferencesSetValue(CFSTR("DisplayAnyUserSets"), (__bridge CFPropertyListRef)anyUserSets,
                                   domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
         }
-        bool syncOk = CFPreferencesSynchronize(domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost) ? true : false;
-        if (outChanged) *outChanged = (dsChanged || auChanged);
-        return syncOk;
+        if (!CFPreferencesSynchronize(domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost)) {
+            return WsSyncStatus::Failed;
+        }
+        if (outChanged) *outChanged = true;
+        return status;
     }
 }
 

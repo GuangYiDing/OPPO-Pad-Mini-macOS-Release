@@ -12,7 +12,7 @@ public enum OPDUpdaterConstants {
     public static let githubRepo = "GuangYiDing/OPPO-Pad-Mini-macOS-Release"
     public static let githubReleasesAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases"
     public static let githubCommitsAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commits"
-    public static let updaterVersion = "2.2.1"
+    public static let updaterVersion = "2.2.2"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "NCZGHKR266"
@@ -532,12 +532,39 @@ public struct OPDRollbackRecord: Codable, Equatable, Sendable {
     }
 }
 
+/// A loaded KeepAlive job remains eligible during launchd throttling, even
+/// when it does not have a PID yet. Never bootstrap an unloaded service.
+enum OPDJobActivation {
+    case start, skip, failed
+
+    static func afterPrint(exitCode: Int32, error: String) -> Self {
+        if exitCode == 0 { return .start }
+        if exitCode == 113 || error.contains("Could not find") { return .skip }
+        return .failed
+    }
+}
+
 public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
     public var pendingCommit: OPDPendingCommitRecord?
     public var lastRollback: OPDRollbackRecord?
     public var lastCommittedRelease: String?
     public var lastCommittedGitSha: String?
     public var installedCompanionSha256: [String: String]
+    // A committed archive and a successfully activated service are different facts.
+    public var pendingReload: Set<String>?
+
+    public mutating func recordInstalled(_ hashes: [String: String]) {
+        installedCompanionSha256.merge(hashes) { _, new in new }
+        if !hashes.isEmpty {
+            pendingReload = (pendingReload ?? []).union(hashes.keys)
+        }
+    }
+
+    public mutating func activatePending(_ activate: (Set<String>) throws -> Void) rethrows {
+        guard let pendingReload else { return }
+        try activate(pendingReload)
+        self.pendingReload = nil
+    }
 
     public init(
         pendingCommit: OPDPendingCommitRecord? = nil,
@@ -613,6 +640,30 @@ public struct OPDCheckResult: Codable, Equatable, Sendable {
     public var blockers: [OPDGateBlocker]
     public var diffPlan: OPDDiffPlan
     public var assetUrls: [String: String]
+
+    /// A repair must never turn an up-to-date (or newer) build into a downgrade.
+    public func canRepairCompanions(on status: OPDUpdaterStatus) -> Bool {
+        let current = status.buildInfo
+        let git = current.git.lowercased()
+        let target = manifest.gitSha.lowercased()
+        let guardInfo = status.bootGuard
+        // A cleared SDAM cell is normal after promotion; a failed read is not.
+        let fields = Set(guardInfo.raw.split(whereSeparator: { $0.isWhitespace }))
+        let stableBoot = guardInfo.sdamOk && fields.contains("state=" + guardInfo.state) &&
+            fields.contains("slot=" + guardInfo.slot) && fields.contains("pending=0") &&
+            !guardInfo.pending && !guardInfo.tripped &&
+            ((guardInfo.state == "valid" && guardInfo.slot == "stable") ||
+             (guardInfo.state == "empty" && guardInfo.slot == "none"))
+        return stableBoot && blockers.allSatisfy { $0.code == .builderNotReady } &&
+            source == "github_releases" && signatureVerified && !updateAvailable &&
+            manifest.release == current.release && manifest.channel == "stable" &&
+            !manifest.companions.isEmpty && status.pendingCommit == nil &&
+            status.currentSlot == "stable" &&
+            status.defaultEntry == "macos-stable" &&
+            git.range(of: "^[0-9a-f]{8,40}$", options: .regularExpression) != nil &&
+            target.range(of: "^[0-9a-f]{8,40}$", options: .regularExpression) != nil &&
+            (target.hasPrefix(git) || git.hasPrefix(target))
+    }
 
     public init(
         source: String,
@@ -2146,5 +2197,255 @@ public enum OPDSleepdBundleValidator {
             return nil
         }
         return ValidatedPaths(binary: binary, installer: installer)
+    }
+}
+
+/// Declarative companion kit member mapping shared between `opd-updater` and Gate C host tests.
+public struct OPDKitMemberSpec: Equatable, Sendable {
+    public let name: String
+    public let target: String
+    public let codeID: String?
+    public let mode: mode_t?
+    public let optional: Bool
+    public let ensureParentDir: Bool
+
+    public init(_ target: String,
+                codeID: String? = nil,
+                mode: mode_t? = nil,
+                name: String? = nil,
+                optional: Bool = false,
+                ensureParentDir: Bool = false) {
+        self.target = target
+        self.name = name ?? URL(fileURLWithPath: target).lastPathComponent
+        self.codeID = codeID
+        self.mode = mode
+        self.optional = optional
+        self.ensureParentDir = ensureParentDir
+    }
+}
+
+public enum OPDKitManifestRules {
+    public static let unlockSupportDir = "/Library/Application Support/org.unixnu.OPDUnlock"
+    public static let faceSupportDir = "/Library/Application Support/org.unixnu.OPDFace"
+
+    public static func members(for id: String, installPath: String, bundleId: String) -> [OPDKitMemberSpec] {
+        switch id {
+        case "OPDUnlock":
+            return [
+                OPDKitMemberSpec("/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle", codeID: "org.unixnu.OPDUnlockPlugin"),
+                OPDKitMemberSpec("\(unlockSupportDir)/opd-unlockd", codeID: "opd-unlockd", mode: 0o700),
+                OPDKitMemberSpec("/usr/local/bin/opd-unlock-ctl", codeID: "opd-unlock-ctl", mode: 0o755),
+                OPDKitMemberSpec("\(unlockSupportDir)/restore_authdb.sh", mode: 0o700),
+                OPDKitMemberSpec("/Library/LaunchDaemons/org.unixnu.opd-unlockd.plist", mode: 0o644),
+                OPDKitMemberSpec("\(faceSupportDir)/opd-face-worker",
+                                 codeID: "opd-face-worker",
+                                 mode: 0o755,
+                                 optional: true,
+                                 ensureParentDir: true),
+            ]
+        case "OPDPenBridge":
+            return [
+                OPDKitMemberSpec("/Applications/OPDPenBridge.app", codeID: "org.unixnu.opd-pen-bridge"),
+                OPDKitMemberSpec("~/Library/LaunchAgents/org.unixnu.opd-pen-bridge.plist", mode: 0o644),
+            ]
+        case "OPDCamera":
+            return [
+                OPDKitMemberSpec("~/Library/OPDCamera/OPDCamera.systemextension", codeID: "org.unixnu.opd-camera"),
+                OPDKitMemberSpec("~/Library/LaunchAgents/org.unixnu.opd-camera.plist",
+                                 mode: 0o644,
+                                 name: "org.unixnu.opd-camera.user.plist"),
+            ]
+        case "opd-hw-check":
+            return [OPDKitMemberSpec("~/bin/opd-hw-check", codeID: "opd-hw-check", mode: 0o755)]
+        default:
+            return [OPDKitMemberSpec(installPath, codeID: bundleId)]
+        }
+    }
+}
+
+/// Symlink-safe creation of a single leaf directory (e.g. `/Library/Application Support/org.unixnu.OPDFace`)
+/// inside an already-existing non-symlink parent directory before atomic `renameatx_np`.
+public enum OPDKitDirectoryEnsure {
+    public static func ensureLeafDirectory(at dirURL: URL, mode: mode_t = 0o755, applyRootOwner: Bool = false) throws {
+        let std = dirURL.standardizedFileURL
+        let leaf = std.lastPathComponent
+        guard !leaf.isEmpty, leaf != ".", leaf != "..", !leaf.contains("/") else {
+            throw POSIXError(.EINVAL)
+        }
+        let parentPath = std.deletingLastPathComponent().path
+        let normalizedParent: String
+        if parentPath == "/var" || parentPath == "/tmp" || parentPath.hasPrefix("/var/") || parentPath.hasPrefix("/tmp/") {
+            normalizedParent = "/private" + parentPath
+        } else {
+            normalizedParent = parentPath
+        }
+        let parentFd = open(normalizedParent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard parentFd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT)
+        }
+        defer { close(parentFd) }
+
+        if mkdirat(parentFd, leaf, mode) != 0 && errno != EEXIST {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let leafFd = openat(parentFd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard leafFd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOTDIR)
+        }
+        defer { close(leafFd) }
+        if applyRootOwner && geteuid() == 0 {
+            guard fchown(leafFd, 0, 0) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
+            }
+        }
+        guard fchmod(leafFd, mode) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
+        }
+    }
+}
+
+// MARK: - Fail-Closed fsck_msdos -n Post-Write Verification Evaluator
+
+public enum OPDFsckMsdosVerdict: Equatable, Sendable {
+    case clean
+    case benignVolumeLabelLFNWarning
+    case failed
+}
+
+/// Strict fail-closed evaluator for `/sbin/fsck_msdos -n` post-write verification.
+///
+/// Legacy dual-boot ESPs formatted before #340 (or touched by macOS FSKit `msdos` /
+/// mtools 4.0.51 under `LC_ALL=C`) carry an LFN directory entry on the FAT32 volume
+/// label. Legacy `/sbin/fsck_msdos -n` flags ONLY that entry with:
+///   `Warning: Invalid long filename entry for volume label`
+///   `Remove?` / `: no`
+/// and exits non-zero (206 or 8) even when Phase 1/2/3 find zero FAT errors, zero
+/// file/directory corruption, zero orphan clusters, and zero bad clusters.
+///
+/// Fail-closed invariant: every non-empty output line MUST match the strict allowlist,
+/// all 3 phases MUST run in order to completion, the Phase 3 summary MUST report zero
+/// bad clusters, and ANY other warning/error/prompt/stderr/unrecognized line returns `.failed`.
+public enum OPDFsckMsdosEvaluator {
+    private static let phase1Header = "** Phase 1 - Preparing FAT"
+    private static let phase2Header = "** Phase 2 - Checking Directories"
+    private static let phase3Header = "** Phase 3 - Checking for Orphan Clusters"
+    private static let noWriteWarning = "Warning: (NO WRITE)"
+    private static let benignVolumeLabelWarning = "Warning: Invalid long filename entry for volume label"
+    // Matches `Warning: 12 files, 480000 KiB free (120000 clusters)` (or without `Warning: `),
+    // while strictly rejecting any `, X KiB bad (Y clusters)` suffix.
+    private static let cleanSummaryRegex = #"^(?:Warning:\s+)?\d+\s+files,\s+\d+\s+(?:bytes?|[KMGT]i?B)\s+free\s+\(\d+\s+clusters\)$"#
+
+    public static func evaluate(exitCode: Int32, stdout: String, stderr: String) -> OPDFsckMsdosVerdict {
+        if exitCode == 0 {
+            return .clean
+        }
+        // Only known non-fatal fsck_msdos -n check-failed exit codes may be classified as benign
+        // (macOS fsck_msdos returns 206 or BSD FSCK_EXIT_CHECK_FAILED=8 when answering "no" to
+        // a non-fatal prompt; crashes, signals, or other exit statuses always fail closed).
+        guard exitCode == 8 || exitCode == 206 else {
+            return .failed
+        }
+        if !stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .failed
+        }
+
+        enum Phase: Int {
+            case preamble = 0
+            case phase1 = 1
+            case phase2 = 2
+            case phase3 = 3
+        }
+
+        var phase: Phase = .preamble
+        var sawDeviceHeader = false
+        var sawBenignWarning = false
+        var sawCleanSummary = false
+        var awaitingRemovePrompt = false
+        var awaitingNoAnswer = false
+
+        let normalized = stdout
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        for rawLine in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+
+            if awaitingNoAnswer {
+                if line == ": no" || line == "no" {
+                    awaitingNoAnswer = false
+                    continue
+                }
+                return .failed
+            }
+
+            if awaitingRemovePrompt {
+                if line == "Remove?" {
+                    awaitingRemovePrompt = false
+                    awaitingNoAnswer = true
+                    continue
+                }
+                if line == "Remove? no" || line == "Remove?: no" || line == "Remove? [yn] no" {
+                    awaitingRemovePrompt = false
+                    continue
+                }
+                awaitingRemovePrompt = false
+            }
+
+            if line == phase1Header {
+                guard phase == .preamble else { return .failed }
+                phase = .phase1
+                continue
+            }
+            if line == phase2Header {
+                guard phase == .phase1 else { return .failed }
+                phase = .phase2
+                continue
+            }
+            if line == phase3Header {
+                guard phase == .phase2 else { return .failed }
+                phase = .phase3
+                continue
+            }
+
+            switch phase {
+            case .preamble:
+                if !sawDeviceHeader && line.hasPrefix("** ") && line.count > 3 {
+                    sawDeviceHeader = true
+                    continue
+                }
+                if line == noWriteWarning {
+                    continue
+                }
+                return .failed
+
+            case .phase1:
+                // Phase 1 must be completely clean (no FAT errors, warnings, or prompts).
+                return .failed
+
+            case .phase2:
+                if line == benignVolumeLabelWarning {
+                    sawBenignWarning = true
+                    awaitingRemovePrompt = true
+                    continue
+                }
+                return .failed
+
+            case .phase3:
+                if !sawCleanSummary &&
+                    line.range(of: cleanSummaryRegex, options: .regularExpression) != nil {
+                    sawCleanSummary = true
+                    continue
+                }
+                return .failed
+            }
+        }
+
+        guard phase == .phase3,
+              sawBenignWarning,
+              sawCleanSummary,
+              !awaitingNoAnswer else {
+            return .failed
+        }
+        return .benignVolumeLabelLFNWarning
     }
 }

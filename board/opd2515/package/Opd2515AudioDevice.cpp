@@ -34,6 +34,7 @@
 #include "Opd2515AudioVolume.h"
 #include "Opd2515MicGain.h"
 #include "Opd2515MicSource.h"
+#include "Opd2515RprocProto.h"
 
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" {
@@ -47,6 +48,8 @@ void opd2515_audio_dp_set_present(int present, const char *name);
 int  opd2515_audio_dp_is_running(void);
 void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
 void opd2515_audio_set_mic_block(uint32_t samples);
+int  opd2515_audio_use(uint32_t who);     // Opd2515Rproc.cpp
+void opd2515_audio_leave(uint32_t who);
 }
 
 extern kmod_info_t g_kernel_kmod_info;
@@ -102,7 +105,12 @@ volatile uint64_t gMicPeriods = 0;
 
 volatile int      gStage      = 0;
 volatile uint32_t gClients    = 0;
-volatile uint32_t gRunning    = 0;
+volatile uint32_t gSpkRunning = 0;
+volatile uint32_t gMicRunning = 0;
+static inline uint32_t builtInAudioRunning(void) {
+    return (__atomic_load_n(&gSpkRunning, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&gMicRunning, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u;
+}
 volatile uint64_t gStarts     = 0;
 volatile uint64_t gPeriods    = 0;
 volatile uint64_t gSound      = 0;
@@ -291,6 +299,7 @@ public:
     bool volMute = false;
 
     uint32_t channels() const { return isInput ? kMicChannels : kChannels; }
+    uint32_t use() const { return isDp ? opd2515_rproc::kSoundDp : isInput ? opd2515_rproc::kSoundMic : opd2515_rproc::kSoundPlay; }
     bool initDevice(bool input, bool dp = false);
     void free() override;
     bool start(IOService *provider) override;
@@ -485,11 +494,10 @@ void Opd2515AudioDevice::forceStop() {
 }
 
 IOReturn Opd2515AudioDevice::startIO() {
+    if (gone) return kIOReturnNotAttached;   // changes under ownLock only, which is held here
+    // The sound chain may rest: startTime comes after its start, so the first samples are later by that time and none of them is lost.
+    (void)opd2515_audio_use(use());
     IOLockLock(lock);
-    if (gone) {
-        IOLockUnlock(lock);
-        return kIOReturnNotAttached;
-    }
     if (!running) {
         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
         bzero(ring->getBytesNoCopy(), ring->getLength());
@@ -523,12 +531,14 @@ IOReturn Opd2515AudioDevice::startIO() {
             sm8845_usbcon_printf("[audio] DP IO STARTED (plug=%u '%s' vol=%u/64%s)\r\n",
                                  dpPlug, dpName, volRaw, volMute ? " MUTED" : "");
         } else {
-            gRunning = running ? 1u : 0u;
+            if (isInput) __atomic_store_n(&gMicRunning, running ? 1u : 0u, __ATOMIC_RELEASE);
+            else         __atomic_store_n(&gSpkRunning, running ? 1u : 0u, __ATOMIC_RELEASE);
             gStarts = gStarts + 1u;
         }
     }
     const bool ok = running;
     IOLockUnlock(lock);
+    if (!ok) opd2515_audio_leave(use());
     return ok ? kIOReturnSuccess : kIOReturnNoResources;
 }
 
@@ -546,8 +556,10 @@ IOReturn Opd2515AudioDevice::stopIO() {
                                  static_cast<unsigned long long>(gDpPeriods),
                                  static_cast<unsigned long long>(gDpSound));
         } else {
-            gRunning = 0u;
+            if (isInput) __atomic_store_n(&gMicRunning, 0u, __ATOMIC_RELEASE);
+            else         __atomic_store_n(&gSpkRunning, 0u, __ATOMIC_RELEASE);
         }
+        opd2515_audio_leave(use());
     }
     IOLockUnlock(lock);
     return kIOReturnSuccess;
@@ -781,7 +793,7 @@ int cmdAudio(const char *line) {
     sm8845_usbcon_printf("\r\n[audio] stage=%d clients=%u running=%u starts=%llu periods=%llu sound=%llu late=%llu sel=%llu(bad=%llu) maps=%llu vol=%u/64 mute=%u\r\n"
                          "[audio] mic: published=%u periods=%llu pushed=%llu popped=%llu dropped=%llu flushed=%llu avail=%u nz=%llu peak=%u\r\n"
                          "[audio] dp:  published=%u plug=%u clients=%u running=%u starts=%llu periods=%llu sound=%llu late=%llu name='%s'\r\n",
-                         gStage, gClients, gRunning,
+                         gStage, gClients, builtInAudioRunning(),
                          static_cast<unsigned long long>(gStarts), static_cast<unsigned long long>(gPeriods),
                          static_cast<unsigned long long>(gSound), static_cast<unsigned long long>(gLate),
                          static_cast<unsigned long long>(gSelectors), static_cast<unsigned long long>(gBadSel),
@@ -999,9 +1011,9 @@ extern "C" void opd2515_audio_get_hwmon(uint32_t *outClients, uint32_t *outRunni
                                         uint8_t *outSpkActive, uint8_t *outMicActive,
                                         uint32_t *outRate, uint64_t *outBadSel) {
     if (outClients) *outClients = gClients;
-    if (outRunning) *outRunning = gRunning;
-    if (outSpkActive) *outSpkActive = (gSpeakerDev && gSpeakerDev->running) ? 1u : 0u;
-    if (outMicActive) *outMicActive = (gMicDev && gMicDev->running) ? 1u : 0u;
+    if (outRunning) *outRunning = builtInAudioRunning();
+    if (outSpkActive) *outSpkActive = __atomic_load_n(&gSpkRunning, __ATOMIC_ACQUIRE) != 0u ? 1u : 0u;
+    if (outMicActive) *outMicActive = __atomic_load_n(&gMicRunning, __ATOMIC_ACQUIRE) != 0u ? 1u : 0u;
     if (outRate) *outRate = kRate;
     if (outBadSel) *outBadSel = gBadSel;
 }

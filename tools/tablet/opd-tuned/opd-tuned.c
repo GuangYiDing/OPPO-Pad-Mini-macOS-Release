@@ -45,6 +45,7 @@ static const OpdKnob knobs[] = {
     { "cpu.temp",        0, 101, 0,  "s6 tune cpu.temp %ld" },
     { "cpu.off",         0, 125, 0,  "s6 tune cpu.off %ld" },        // where the tablet switches itself off, 0 = 120 C
     { "case.more",       0, 5, 0,    "s6 tune case.more %ld" },      // C the case may get hotter before it slows the tablet down
+    { "battery.empty",   0, 1, 0,    "s6 tune battery.empty %ld" },  // 1 = the tablet goes off in order when the battery is empty
     { "cpu.ahead",       0, 1, 1,    "s6 tune cpu.ahead %ld" },
     { "cpu.ramp",        0, 160, 0,  "s6 tune cpu.ramp %ld" },
     { "cpu.bg",          0, 3322, 0, "s6 tune cpu.bg %ld" },
@@ -59,6 +60,9 @@ static const OpdKnob knobs[] = {
     { "screen.aodto",    0, 1439, 0, "s6 tune screen.aodto %ld" },   // to this one, both the same = all day
     { "screen.aodsleep", 0, 1, 0,    "s6 tune screen.aodsleep %ld" },// and it goes on while the tablet sleeps
     { "screen.aod",      0, 3, 0,    "s6 tune screen.aod %ld" },     // a clock on the dark screen: 1 dim, 2 bright, 3 by the light
+    { "wifi.follow",     0, 1, 0,    "s6 tune wifi.follow %ld" },    // 1 = the connection goes along when the router moves to another channel
+    { "thermal.macos",   0, 1, 0,    "s6 tune thermal.macos %ld" },  // macOS and its programs learn how hot the tablet is (default OFF per Hot-Toggle First)
+    { "torch.dark",      0, 1, 0,    "s6 tune torch.dark %ld" },     // 1 = the torch stays on when the screen goes dark (default OFF per Hot-Toggle First)
 };
 enum { kKnobs = sizeof(knobs) / sizeof(knobs[0]) };
 static OpdKept kept[kKnobs];

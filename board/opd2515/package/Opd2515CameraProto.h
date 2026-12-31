@@ -94,12 +94,14 @@ constexpr uint32_t kFrontBinH           = 1224u;
 constexpr uint32_t kFrontFullW          = 3264u;
 constexpr uint32_t kFrontFullH          = 2448u;
 constexpr uint32_t kFrontDefaultVts     = 2500u;
+constexpr uint32_t kFrontLinePs         = 20000000u; // time of one line, measured: 20.0 us
 constexpr uint32_t kFrontBinVts30       = 1666u; // 1666 * 20.0 us/line = 33.32 ms (30.0 fps, >1224+440 blanking)
 constexpr uint32_t kRearBinW            = 2104u;
 constexpr uint32_t kRearBinH            = 1560u;
 constexpr uint32_t kRearFullW           = 4160u;
 constexpr uint32_t kRearFullH           = 3120u;
 constexpr uint32_t kRearDefaultVts      = 3200u;
+constexpr uint32_t kRearLinePs          = 15625000u; // time of one line, measured: 15.625 us
 constexpr uint32_t kRearBinVts30        = 2132u; // 2132 * 15.625 us/line = 33.31 ms (30.0 fps, >1560+570 blanking)
 
 // Ring buffer geometry
@@ -423,27 +425,6 @@ static inline uint32_t pickNextRingSlot(uint32_t curArmed, uint32_t curPublished
     return (curArmed + 1u) % numSlots;
 }
 
-// Sequence-protected ring slot picker (for CSID1080/TFE0 catch-up & 2-address re-arm):
-// Advances *ioQueued past `excludeSlot` (or numSlots for none) and any slot announced within the
-// last `keepRecent` sequences so active userspace readers never experience frame tearing.
-static inline uint32_t pickNextRingSlotProtected(uint32_t *ioQueued,
-                                                 uint32_t numSlots,
-                                                 const uint64_t *slotSeq,
-                                                 uint64_t curSeq,
-                                                 uint32_t excludeSlot,
-                                                 uint32_t keepRecent) {
-    if (!ioQueued || numSlots == 0u) return 0u;
-    uint32_t b = (*ioQueued) % numSlots;
-    for (uint32_t k = 0u; k + 1u < numSlots; ++k) {
-        const bool recent = (slotSeq != nullptr && slotSeq[b] != 0ULL &&
-                             curSeq >= slotSeq[b] && (curSeq - slotSeq[b]) < keepRecent);
-        if (b != excludeSlot && !recent) break;
-        b = (++(*ioQueued)) % numSlots;
-    }
-    ++(*ioQueued);
-    return b;
-}
-
 // Check whether TFE0 WM[23] DMA has written both the first 64 bytes and last 64 bytes of a frame slot
 // (replacing the 0xa5 sentinel stamped before queueing the buffer).
 static inline bool isRingBufferFrameWhole(const uint8_t *slotBase,
@@ -465,14 +446,47 @@ static inline bool isRingBufferFrameWhole(const uint8_t *slotBase,
 // Shared ring geometry (Phase 3 DMA + Phase 4 IOUserClient clientMemoryForType(0)).
 // Layout in the single IOBufferMemoryDescriptor:
 //   [0x0000000 .. 0x0001000) : Opd2515CamShmHeader (4 KiB metadata page)
-//   [0x0001000 .. 0x4001000) : 4 x 16 MiB RAW10 DMA slots mapped contiguously at IOVA 0x10000000..0x14000000
+//   [0x0001000 .. 0x4001000) : 64 MiB DMA ring mapped contiguously at IOVA 0x10000000..0x14000000.
+//     - kCamModeBinned (mode=0): 4 x 4 MiB slots (0/4/8/12 MiB) — 100% ABI-compatible with legacy pre-#388
+//       OPDCamera.systemextension clients that hardcode 4 MiB slot stride AND dynamic #388+ clients.
+//     - kCamModeFull   (mode=1): 4 x 16 MiB slots (0/16/32/48 MiB) for unbinned 13MP/8MP streaming.
 constexpr uint32_t kCamShmMagic         = 0x43414d31u; // "CAM1"
 constexpr uint32_t kCamShmVersion       = 1u;
 constexpr uint32_t kCamShmHeaderBytes   = 0x1000u;     // 4 KiB
-constexpr uint32_t kCamSlotBytes        = 0x1000000u;  // 16 MiB per slot (covers 4160x3120 RAW10 = 16,224,000 B)
-constexpr uint32_t kCamRingDmaBytes     = kCamRingSlots * kCamSlotBytes; // 64 MiB (32 L3 tables)
+constexpr uint32_t kCamSlotBytesBinned  = 0x400000u;   // 4 MiB per slot (covers 2104x1560 RAW10 + 64 KiB guard)
+constexpr uint32_t kCamSlotBytesFull    = 0x1000000u;  // 16 MiB per slot (covers 4160x3120 RAW10 = 16,224,000 B)
+constexpr uint32_t kCamSlotBytes        = kCamSlotBytesFull;
+constexpr uint32_t kCamRingDmaBytes     = kCamRingSlots * kCamSlotBytesFull;   // 64 MiB (32 L3 tables)
 constexpr uint32_t kCamShmTotalBytes    = kCamShmHeaderBytes + kCamRingDmaBytes;
+constexpr uint32_t kCamShmMinTotalBytes = kCamShmHeaderBytes + kCamRingSlots * kCamSlotBytesBinned; // 16 MiB + 4 KiB
 constexpr uint8_t  kCamBufFillByte      = 0xa5u;
+
+static inline uint32_t activeSlotBytesForMode(bool fullRes) {
+    return fullRes ? kCamSlotBytesFull : kCamSlotBytesBinned;
+}
+
+static inline uint32_t sanitizeSlotBytes(uint32_t slotBytes) {
+    return (slotBytes == kCamSlotBytesFull) ? kCamSlotBytesFull : kCamSlotBytesBinned;
+}
+
+static inline uint64_t slotByteOffset(uint32_t slot, uint32_t slotBytes) {
+    return static_cast<uint64_t>(kCamShmHeaderBytes) +
+           static_cast<uint64_t>(slot % kCamRingSlots) * static_cast<uint64_t>(sanitizeSlotBytes(slotBytes));
+}
+
+static inline uint32_t slotDmaIova(uint32_t slot, uint32_t slotBytes) {
+    return kCamIovaBase + (slot % kCamRingSlots) * sanitizeSlotBytes(slotBytes);
+}
+
+static inline uint32_t resolveClientSlotBytes(uint32_t headerSlotBytes, uint64_t shmSize) {
+    if (headerSlotBytes >= kCamSlotBytesBinned &&
+        (headerSlotBytes & 0xfffu) == 0u &&
+        static_cast<uint64_t>(kCamShmHeaderBytes) +
+            static_cast<uint64_t>(kCamRingSlots) * static_cast<uint64_t>(headerSlotBytes) <= shmSize) {
+        return headerSlotBytes;
+    }
+    return kCamSlotBytesBinned;
+}
 
 // IOUserClient externalMethod selectors (Phase 4 CMIOExtension <-> Opd2515CameraUserClient).
 enum CamUcSelector : uint32_t {
@@ -493,7 +507,7 @@ struct Opd2515CamShmHeader {
     uint32_t stride;        // RAW10 16-byte aligned row stride (2048/4080 or 2640/5200)
     uint32_t blackLevel;    // 65 (SC820CS) or 64 (SC1320CS)
     uint32_t slotCount;     // kCamRingSlots (4)
-    uint32_t slotBytes;     // kCamSlotBytes (0x1000000)
+    uint32_t slotBytes;     // active slot stride: 0x400000 (binned) or 0x1000000 (full-res)
     uint32_t dataOffset;    // kCamShmHeaderBytes (0x1000)
     uint32_t latestSlot;    // index [0..3] of newest complete frame
     uint64_t frameSeq;      // monotonically increasing frame sequence number

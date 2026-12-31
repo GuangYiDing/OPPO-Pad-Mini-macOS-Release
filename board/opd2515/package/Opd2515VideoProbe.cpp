@@ -9,7 +9,7 @@
 //   - apps-SMMU:    1 shared 4 KiB live CB (ArmSmmu4KLive) in [8..77], ACTLR=0x103,
 //                   4 NS SIDs {0x1940, 0x1943, 0x1944, 0x1a20} in SMRs >= 10
 //   - Firmware:     vpu40_1v.mbn (PAS 9, carveout 0x9c800000 / 8 MiB) + 2x MP_VIDEO_VAR(cp=1,5)
-//   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status | video keep [0|1] | video anew [0|1] | video clk
+//   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status | video keep [0|1] | video anew [0|1] | video large [0|1] | video clk
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -53,6 +53,7 @@ extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out
 extern volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped;
 extern volatile uint32_t vt_host_anew, vt_host_keep;
 extern vtwire::KeepCounts *vt_host_kept;
+extern volatile uint32_t vt_host_large;
 extern volatile uint32_t vt_host_ten_bit_frames, vt_host_widened_frames, vt_host_frames_too_large;
 extern volatile uint32_t vt_host_errors, vt_host_error_stage, vt_host_replies, vt_host_encoder_drains;
 extern volatile uint32_t vt_host_unknown, vt_host_last_unknown;
@@ -1234,6 +1235,13 @@ static int parseVideoCmd(const char *line) {
     if (strcmp(line, "video status") == 0 || strcmp(line, "video vt status") == 0) {
         dispatchVideo(kCmdStatus); return 1;
     }
+    if (strncmp(line, "video large", 11) == 0) {   // video large [0|1]: films above 4096x2304 on the video core (VtHost.cpp, startSession); from the next session on
+        const char *a = line + 11;
+        while (*a == ' ') ++a;
+        if ((*a == '0' || *a == '1') && !a[1]) vt_host_large = static_cast<uint32_t>(*a - '0');
+        sm8845_usbcon_printf("\r\n[video] above 4096x2304 in hardware: %s\r\n", vt_host_large ? "on" : "off");
+        return 1;
+    }
     if (strcmp(line, "video vt on") == 0)     { dispatchVideo(kCmdVtOn);   return 1; }
     if (strncmp(line, "video anew", 10) == 0) {   // video anew [0|1]: a jump after a drain gets a new decoder session (VtHost.cpp, beginsAnew)
         const char *a = line + 10;
@@ -1350,9 +1358,12 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b) {
     *b = {};
     bytes = (bytes + 4095u) & ~UINT64_C(4095);
     const uint64_t limit = UINT64_C(1) << gV.mmu.arena.config.output_bits;
+    // No task, so no kernel mapping: XNU maps at most 96 MiB of pageable memory at once on arm64 (IOLib.cpp, kIOPageableMaxAllocSize), and
+    // the decoder's bin buffer of a 7680x4320 stream is 190 MiB, the motion vectors of a 3840x2160 HEVC stream with 16 reference pictures
+    // 127. Only the VPU reads and writes these; prepare() wires fresh pages, zeroed.
     IOBufferMemoryDescriptor *mem = (limit >= (UINT64_C(1) << 36))
         ? IOBufferMemoryDescriptor::inTaskWithOptions(
-              kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryPageable, bytes, 4096u)
+              nullptr, static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryPageable, bytes, 4096u)
         : IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
               kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), bytes, (limit - 1ULL) & ~UINT64_C(4095));
     auto refused = [&](int step, int res) {
@@ -1365,11 +1376,11 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b) {
     if (!mem) { refused(1, 0); return -ENOMEM; }
     IOReturn wired = mem->prepare();
     if (wired != kIOReturnSuccess) { refused(2, static_cast<int>(wired)); mem->release(); return -ENOMEM; }
-    bzero(mem->getBytesNoCopy(), static_cast<size_t>(bytes));
+    if (void *mapped = mem->getBytesNoCopy()) bzero(mapped, static_cast<size_t>(bytes));   // the physical mask's, not zeroed
     uint32_t iova = 0;
     int rc = mapPrepared(mem, 0, bytes, 4096u, &iova);
     if (rc != 0) { refused(3, rc); mem->complete(); mem->release(); return rc; }
-    *b = { mem, iova, 0, bytes, mem->getBytesNoCopy(), nullptr };
+    *b = { mem, iova, 0, bytes, nullptr, nullptr };
     native_video_stats[17] = native_video_stats[17] + 1;
     return 0;
 }

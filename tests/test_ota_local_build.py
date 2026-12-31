@@ -1799,5 +1799,230 @@ class OtaToolchainSelfContainedTests(unittest.TestCase):
             self.assertEqual(built_mf, (ws / "toolchain/bin/mformat").resolve())
 
 
+class LegacyWorkspaceMigrationTests(unittest.TestCase):
+    def test_default_workspace_is_space_free(self) -> None:
+        self.assertEqual(olb.DEFAULT_WORKSPACE, Path("/Library/OPDUpdater/builder"))
+        self.assertFalse(any(ch.isspace() for ch in str(olb.DEFAULT_WORKSPACE)))
+
+    def test_auto_migration_preserves_verified_root_and_rewrites_links_and_wrappers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opd-mig-") as td:
+            root = Path(td)
+            legacy = root / "Application Support" / "OPDUpdater" / "builder"
+            target = root / "OPDUpdater" / "builder"
+
+            # Populate realistic legacy workspace including VerifiedRoot owner key,
+            # internal symlinks, generated wrapper scripts, and stale spaced caches.
+            vroot_key = (
+                legacy / "work" / "UniXNU" / olb.ROOT_POLICY_REL / "OS" / "trusted-key.bin"
+            )
+            vroot_key.parent.mkdir(parents=True)
+            vroot_key.write_bytes(b"VROOTKEY_OWNER_RSA3072_ANCHOR_12345")
+
+            kc_src = legacy / "apple-cache" / "kernelcache.decompressed"
+            kc_src.parent.mkdir(parents=True)
+            kc_src.write_bytes(b"KC_DATA")
+            kc_link = legacy / "work" / "UniXNU" / olb.IPSW_KC_REL
+            kc_link.parent.mkdir(parents=True)
+            os.symlink(str(kc_src.resolve()), kc_link)
+
+            iig_bin = legacy / "toolchain" / "clt-xnu" / "bin" / "iig-bin"
+            iig_bin.parent.mkdir(parents=True)
+            iig_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            iig_bin.chmod(0o755)
+            iig_wrap = legacy / "toolchain" / "clt-xnu" / "bin" / "iig"
+            iig_wrap.write_text(
+                f"#!/bin/sh\nRES={shlex.quote(str(legacy / 'toolchain/LLVM/res'))}\n"
+                f"exec {shlex.quote(str(iig_bin))} \"$@\"\n",
+                encoding="utf-8",
+            )
+            iig_wrap.chmod(0o755)
+
+            local_toml = legacy / "work" / "UniXNU" / "unixnu.local.toml"
+            local_toml.write_text(
+                f'[build]\ndevice = "{legacy}/src/current/board/opd2515"\n'
+                f'clang_bin = "{legacy}/toolchain/LLVM/bin"\n',
+                encoding="utf-8",
+            )
+
+            stale_avail = legacy / "work" / "UniXNU" / "build" / "availability"
+            stale_avail.mkdir(parents=True)
+            (stale_avail / "CMakeCache.txt").write_text(
+                f"CMAKE_HOME_DIRECTORY:INTERNAL={legacy}/work/UniXNU/refer/AvailabilityVersions\n",
+                encoding="utf-8",
+            )
+            tree_avail = (
+                legacy / "work" / "UniXNU" / olb.RUNTIME_REL.parent / "tree" / "build" / "availability"
+            )
+            tree_avail.mkdir(parents=True)
+            (tree_avail / "CMakeCache.txt").write_text(
+                f"CMAKE_HOME_DIRECTORY:INTERNAL={legacy}/work/UniXNU/out/tree/refer/AvailabilityVersions\n",
+                encoding="utf-8",
+            )
+            defconfig_stamp = (
+                legacy / "work" / "UniXNU" / olb.RUNTIME_REL.parent / "tree" / ".ota_defconfig_sha"
+            )
+            defconfig_stamp.parent.mkdir(parents=True, exist_ok=True)
+            defconfig_stamp.write_text('{"inputs":"old"}\n', encoding="utf-8")
+
+            # 1. Read-only check (`for_mutation=False`) resolves legacy WITHOUT migrating it.
+            ro_ws = olb.resolve_workspace_path(
+                target, env={}, default_ws=target, legacy_ws=legacy, for_mutation=False
+            )
+            self.assertEqual(ro_ws, legacy)
+            self.assertFalse(target.exists())
+
+            # 2. Mutating build/init (`for_mutation=True`) migrates legacy -> target atomically.
+            rw_ws = olb.resolve_workspace_path(
+                target, env={}, default_ws=target, legacy_ws=legacy, for_mutation=True
+            )
+            self.assertEqual(rw_ws, target)
+            self.assertTrue(target.is_dir() and not target.is_symlink())
+            self.assertTrue(legacy.is_symlink())
+            self.assertEqual(Path(os.readlink(legacy)), target.resolve())
+
+            # VerifiedRoot owner key preserved byte-for-byte
+            migrated_key = target / "work" / "UniXNU" / olb.ROOT_POLICY_REL / "OS" / "trusted-key.bin"
+            self.assertEqual(migrated_key.read_bytes(), b"VROOTKEY_OWNER_RSA3072_ANCHOR_12345")
+
+            # Internal symlink rewritten to space-free target
+            migrated_kc_link = target / "work" / "UniXNU" / olb.IPSW_KC_REL
+            self.assertTrue(migrated_kc_link.is_symlink())
+            self.assertEqual(Path(os.readlink(migrated_kc_link)), (target / "apple-cache" / "kernelcache.decompressed").resolve())
+            self.assertNotIn("Application Support", os.readlink(migrated_kc_link))
+
+            # Wrapper script & local toml rewritten & executable mode preserved
+            migrated_iig = target / "toolchain" / "clt-xnu" / "bin" / "iig"
+            self.assertNotIn("Application Support", migrated_iig.read_text(encoding="utf-8"))
+            self.assertTrue(os.access(migrated_iig, os.X_OK))
+            migrated_toml = target / "work" / "UniXNU" / "unixnu.local.toml"
+            self.assertNotIn("Application Support", migrated_toml.read_text(encoding="utf-8"))
+
+            # Stale spaced caches cleared (both top-level build/ and out-of-tree tree/build/)
+            self.assertFalse((target / "work" / "UniXNU" / "build" / "availability").exists())
+            self.assertFalse(
+                (target / "work" / "UniXNU" / olb.RUNTIME_REL.parent / "tree" / "build" / "availability").exists()
+            )
+            self.assertFalse(
+                (target / "work" / "UniXNU" / olb.RUNTIME_REL.parent / "tree" / ".ota_defconfig_sha").exists()
+            )
+
+            # 3. Subsequent calls are idempotent and return space-free target
+            again = olb.resolve_workspace_path(
+                target, env={}, default_ws=target, legacy_ws=legacy, for_mutation=True
+            )
+            self.assertEqual(again, target)
+
+    def test_older_daemon_passing_legacy_workspace_still_auto_migrates(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opd-mig-old-") as td:
+            root = Path(td)
+            legacy = root / "Application Support" / "OPDUpdater" / "builder"
+            target = root / "OPDUpdater" / "builder"
+            (legacy / "work" / "UniXNU").mkdir(parents=True)
+
+            # Older v2.2.1 opd-updaterd passes `--workspace <legacy>` without OPD_OTA_BUILDER_ROOT
+            got = olb.resolve_workspace_path(
+                legacy, env={}, default_ws=target, legacy_ws=legacy, for_mutation=True
+            )
+            self.assertEqual(got, target)
+            self.assertTrue((target / "work" / "UniXNU").is_dir())
+            self.assertTrue(legacy.is_symlink())
+
+            # Run #2 from the same older daemon passing `--workspace <legacy>` (now a compat symlink!)
+            # MUST still resolve to space-free `target` for both mutation and read-only check!
+            got2_mut = olb.resolve_workspace_path(
+                legacy, env={}, default_ws=target, legacy_ws=legacy, for_mutation=True
+            )
+            got2_ro = olb.resolve_workspace_path(
+                legacy, env={}, default_ws=target, legacy_ws=legacy, for_mutation=False
+            )
+            self.assertEqual(got2_mut, target)
+            self.assertEqual(got2_ro, target)
+
+    def test_migration_handles_bootstrap_only_toolchain_and_symlinked_parent_without_double_prefix(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opd-mig-edge-") as td:
+            real_root = Path(td).resolve()
+            # Simulate macOS `/var -> /private/var` by creating a shorter symlink alias to `real_root`.
+            alias_parent = real_root / "a"
+            alias_parent.mkdir()
+            alias_root = alias_parent / "v"
+            os.symlink(str(real_root), alias_root)
+
+            legacy_alias = alias_root / "Application Support" / "OPDUpdater" / "builder"
+            legacy_real = real_root / "Application Support" / "OPDUpdater" / "builder"
+            target_alias = alias_root / "OPDUpdater" / "builder"
+            target_real = real_root / "OPDUpdater" / "builder"
+
+            (legacy_real / "work" / "UniXNU").mkdir(parents=True)
+            # Wrapper embeds BOTH the resolved real path (like bison's `.resolve()`) and the alias path.
+            bison_wrap = legacy_real / "toolchain" / "bison" / "bin" / "bison"
+            bison_wrap.parent.mkdir(parents=True)
+            bison_wrap.write_text(
+                f"#!/bin/sh\nexport BISON_PKGDATADIR='{legacy_real}/toolchain/bison/share/bison'\n"
+                f"exec '{legacy_alias}/toolchain/bison/bin/bison-bin' \"$@\"\n",
+                encoding="utf-8",
+            )
+            bison_wrap.chmod(0o755)
+
+            # Pre-seed target with a bootstrap-only `toolchain/bin/zstd` (as created by `ensure-zstd`)
+            seeded_zstd = target_real / "toolchain" / "bin" / "zstd"
+            seeded_zstd.parent.mkdir(parents=True)
+            seeded_zstd.write_bytes(b"SEEDED_ZSTD_BIN")
+            seeded_zstd.chmod(0o755)
+
+            migrated, _notes = olb.migrate_legacy_workspace(legacy_alias, target_alias)
+            self.assertTrue(migrated)
+            self.assertTrue((target_real / "work" / "UniXNU").is_dir())
+            # Preserved zstd from bootstrap-only seed
+            self.assertEqual((target_real / "toolchain" / "bin" / "zstd").read_bytes(), b"SEEDED_ZSTD_BIN")
+            # Wrapper rewritten cleanly with ZERO double-prefix corruption
+            rewritten = (target_real / "toolchain" / "bison" / "bin" / "bison").read_text(encoding="utf-8")
+            self.assertNotIn("Application Support", rewritten)
+            self.assertEqual(
+                rewritten,
+                f"#!/bin/sh\nexport BISON_PKGDATADIR='{target_real}/toolchain/bison/share/bison'\n"
+                f"exec '{target_real}/toolchain/bison/bin/bison-bin' \"$@\"\n",
+            )
+
+    def test_migration_fails_closed_if_target_has_unexpected_files(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opd-mig-conflict-") as td:
+            root = Path(td)
+            legacy = root / "Application Support" / "OPDUpdater" / "builder"
+            target = root / "OPDUpdater" / "builder"
+            (legacy / "work" / "UniXNU").mkdir(parents=True)
+            target.mkdir(parents=True)
+            (target / "user-custom-file.txt").write_text("keep", encoding="utf-8")
+
+            with self.assertRaises(RuntimeError):
+                olb.migrate_legacy_workspace(legacy, target)
+            self.assertTrue((legacy / "work" / "UniXNU").is_dir())
+            self.assertTrue((target / "user-custom-file.txt").is_file())
+
+    def test_migration_fails_closed_if_target_toolchain_has_non_bootstrap_contents(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opd-mig-tc-conflict-") as td:
+            root = Path(td)
+            legacy = root / "Application Support" / "OPDUpdater" / "builder"
+            target = root / "OPDUpdater" / "builder"
+            (legacy / "work" / "UniXNU").mkdir(parents=True)
+
+            # A real LLVM installation or custom file inside target/toolchain/ MUST NOT be wiped!
+            llvm_dir = target / "toolchain" / "LLVM-23.1.5-macOS-ARM64" / "bin"
+            llvm_dir.mkdir(parents=True)
+            (llvm_dir / "clang").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            with self.assertRaises(RuntimeError):
+                olb.migrate_legacy_workspace(legacy, target)
+            self.assertTrue((legacy / "work" / "UniXNU").is_dir())
+            self.assertTrue((llvm_dir / "clang").is_file())
+
+            # Extra non-zstd file inside target/toolchain/bin/ MUST also fail closed.
+            shutil.rmtree(target / "toolchain" / "LLVM-23.1.5-macOS-ARM64")
+            (target / "toolchain" / "bin").mkdir(parents=True)
+            (target / "toolchain" / "bin" / "custom-tool").write_text("keep", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                olb.migrate_legacy_workspace(legacy, target)
+            self.assertTrue((target / "toolchain" / "bin" / "custom-tool").is_file())
+
+
+
 if __name__ == "__main__":
     unittest.main()

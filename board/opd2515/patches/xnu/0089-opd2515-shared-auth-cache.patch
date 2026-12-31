@@ -1,0 +1,136 @@
+Map the shared cache's pages with signed pointers once for all programs, not once per program (boot argument shared-auth, on).
+
+Every program that starts asks for the shared cache (shared_region_check_np()), and for every section with signed pointers
+vm_shared_region_auth_remap() lays a private mapping over the shared one. That cuts the task's map, takes the range out of the page tables that
+all tasks share, and each page a program touches there is a fault of its own. Apple's processors need it: tasks can have different user keys, and
+a pointer signed for one is wrong for another. This port runs on the PAC of the Arm architecture with one set of keys for the whole boot
+(BCM2837.h: HAS_NATIVE_PAC), so all these mappings hold the same bytes and no key protection is lost without them.
+
+What goes is a second wall. Programs with another region id (web content, a team id, an entitlement) had these pages in memory of their own. Now
+all programs that sign share them, and copy-on-write alone keeps a program from changing them for others, as with the unsigned data sections.
+
+Now the shared map itself has these sections signed, copy-on-write like before. arm64 programs run with their keys off: an authenticated branch
+takes the address as it is, a signature in it would be a crash. They keep the private mapping, with plain pointers. shared-auth=0 brings back a
+private mapping for all. vm.shared_region_auth_remaps counts the private mappings made since the start.
+
+The idea and both halves of it are yzddmr6's (yzddmr6/onepluspad-2pro-macos ea234f8a4 and, for arm64 programs, 8278d3757; APSL-2.0). The boot
+argument is from juniorWee/y700-gen5-macos (0131-shared-auth-cache.patch, 3aedc8a), which took the change over from there.
+
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 62fdd67..c59c21f 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -751,6 +751,10 @@ log_stack_execution_failure(addr64_t vaddr, vm_prot_t prot)
+  */
+ int shared_region_unnest_logging = 1;
+ 
++extern uint64_t shared_region_auth_remaps;
++SYSCTL_QUAD(_vm, OID_AUTO, shared_region_auth_remaps, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &shared_region_auth_remaps, "authenticated sections of the shared cache mapped privately into a task");
++
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_unnest_logging, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_unnest_logging, 0, "");
+ 
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 451f335..faca7da 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -80,6 +80,22 @@
+ #include <arm/misc_protos.h>
+ #endif
+ 
++#if HAS_NATIVE_PAC
++/*
++ * On Apple's processors tasks can have different user keys, so every task gets a mapping of its own for the pages with signed pointers. With the
++ * PAC of the Arm architecture this kernel has one set of keys for all: PAC_INIT_KEY_STATE makes it once per boot, cswitch.s does not change
++ * it (CSWITCH_JOP_KEYS is 0), ml_enable_user_jop_key() does nothing. All those mappings hold the same bytes. So these pages are signed
++ * in the shared map, copy-on-write as before, for all tasks that sign pointers.
++ *
++ * Boot argument shared-auth=0: a private mapping for every task, as before.
++ */
++static TUNABLE(bool, shared_region_common_auth, "shared-auth", true);
++#else /* HAS_NATIVE_PAC */
++static const bool shared_region_common_auth = false;
++#endif /* HAS_NATIVE_PAC */
++
++uint64_t shared_region_auth_remaps; /* sysctl vm.shared_region_auth_remaps */
++
+ /*
+  * the following codes are used in the  subclass
+  * of the DBG_MACH_SHAREDREGION class
+@@ -1287,6 +1303,11 @@ vm_shared_region_auth_remap(vm_shared_region_t sr)
+ 		return KERN_SUCCESS;
+ 	}
+ 
++	/* The shared map has them signed already. A task that does not sign pointers (arm64) still needs them unsigned. */
++	if (shared_region_common_auth && use_ptr_auth) {
++		goto done;
++	}
++
+ 	/*
+ 	 * Remap any sections with pointer authentications into the private map.
+ 	 */
+@@ -1366,6 +1387,7 @@ vm_shared_region_auth_remap(vm_shared_region_t sr)
+ 			printf("%s(): mach_vm_map_kernel() failed\n", __func__);
+ 			goto done;
+ 		}
++		os_atomic_inc(&shared_region_auth_remaps, relaxed);
+ 		assertf(map_addr == si->si_slid_address,
+ 		    "map_addr=0x%llx si_slid_address=0x%llx tmp_entry=%p\n",
+ 		    (uint64_t)map_addr,
+@@ -2623,6 +2645,7 @@ vm_shared_region_slide_mapping(
+ 	vm_map_kernel_flags_t   vmk_flags;
+ 	vm_map_offset_t         map_addr;
+ 	void                    *slide_info_entry = NULL;
++	uint64_t                jop_key = 0;    /* 0: the pager does not sign */
+ 	int                     error;
+ 
+ 	assert(sr->sr_slide_in_progress);
+@@ -2710,11 +2733,34 @@ vm_shared_region_slide_mapping(
+ 		 * will need to take a reference to it.
+ 		 */
+ 		si->si_shared_region = sr;
+-		kr = KERN_SUCCESS;
+-		goto done;
++		if (!shared_region_common_auth) {
++			kr = KERN_SUCCESS;
++			goto done;
++		}
++		/*
++		 * What was just recorded belongs to the shared region from here on; vm_shared_region_auth_remap() needs it for the tasks that do
++		 * not sign pointers. The pager of the shared mapping gets a copy that is its own (no si_shared_region): the mapping lives in the
++		 * shared region, a reference back would keep both forever.
++		 */
++		vm_shared_region_slide_info_t recorded = si;
++		si = NULL;
++		slide_info_entry = kalloc_data((vm_size_t)slide_info_size, Z_WAITOK);
++		if (slide_info_entry == NULL) {
++			kr = KERN_RESOURCE_SHORTAGE;
++			goto done;
++		}
++		memcpy(slide_info_entry, recorded->si_slide_info_entry, (size_t)slide_info_size);
++		si = kalloc_type(struct vm_shared_region_slide_info,
++		    Z_WAITOK | Z_NOFAIL);
++		*si = *recorded;
++		si->si_slide_info_entry = slide_info_entry;
++		si->si_shared_region = NULL;
++		vm_object_reference(si->si_slide_object);
++		jop_key = ml_default_jop_pid();
++	} else {
++		si->si_shared_region = NULL;
++		si->si_ptrauth = FALSE;
+ 	}
+-	si->si_shared_region = NULL;
+-	si->si_ptrauth = FALSE;
+ #endif /* __has_feature(ptrauth_calls) */
+ 
+ 	/*
+@@ -2739,7 +2785,7 @@ vm_shared_region_slide_mapping(
+ 	 */
+ 
+ 	/* create a "shared_region" sliding pager */
+-	sr_pager = shared_region_pager_setup(VME_OBJECT(tmp_entry), VME_OFFSET(tmp_entry), si, 0);
++	sr_pager = shared_region_pager_setup(VME_OBJECT(tmp_entry), VME_OFFSET(tmp_entry), si, jop_key);
+ 	if (sr_pager == MEMORY_OBJECT_NULL) {
+ 		kr = KERN_RESOURCE_SHORTAGE;
+ 		goto done;

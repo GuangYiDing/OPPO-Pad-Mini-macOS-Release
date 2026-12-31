@@ -25,8 +25,18 @@ uint32_t opd2515_flash_get_torch_level(void);
 uint32_t opd2515_flash_get_torch_ma(void);
 void     opd2515_flash_format_status(char *buf, uint32_t buf_len);
 
-// Display sleep notification: forces torch OFF immediately when screen turns off.
+// Display sleep notification: no new torch while the screen is off. One that burns goes on till its time is over, or goes OFF at once with
+// torch.dark 0.
 void opd2515_flash_set_screen_off(int off);
+
+// `s6 tune torch.dark`: 1 (default) = the torch stays on when the screen goes dark, 0 = it goes off with the screen.
+void opd2515_flash_torch_dark(uint32_t on);
+
+// Forces the torch OFF whatever torch.dark says: a deep sleep begins, where its watchdog does not run, or the cover closes.
+void opd2515_flash_put_out(const char *why);
+
+// The same from the last core on its way into the sleep: no lock.
+void opd2515_flash_last_core_off(void);
 
 // Lockless emergency shutoff invoked on reboot/shutdown/panic.
 void opd2515_flash_emergency_off(void);

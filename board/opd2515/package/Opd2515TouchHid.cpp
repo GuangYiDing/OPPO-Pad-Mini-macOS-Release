@@ -40,6 +40,7 @@
 #include "Opd2515TouchProto.h"
 #include "Opd2515TouchGesture.h"
 #include "Opd2515KbdProto.h"
+#include "Opd2515Rproc.h"
 #include "Opd2515Sensors.h"
 #include "Opd2515StylusProto.h"
 
@@ -765,6 +766,7 @@ public:
                     setProperty("Opd2515DisplayRotation", static_cast<unsigned long long>(dec.cfg.displayRotation & 3u), 32);
                     __atomic_store_n(&opd2515_touch_rotation, dec.cfg.displayRotation & 3u, __ATOMIC_RELEASE);
                     opd2515_buttons_set_display_rotation(dec.cfg.displayRotation, dec.cfg.dynamicVolumeKeys ? 1 : 0);
+                    opd2515_rproc_notify_display_rotation(dec.cfg.displayRotation);
                 }
             }
             if ((dec.applyMask & opd2515_touch::kCtrlApplyMode) != 0u) {

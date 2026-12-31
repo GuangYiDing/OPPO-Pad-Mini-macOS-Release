@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../board/opd2515/package/Opd2515Tfa9866Cnt.h"
+#include "../board/opd2515/package/Opd2515Sensors.h"
 #include "../board/opd2515/package/qcom/ShengAudioReach.h"
 #include "../board/opd2515/package/qcom/ShengGpr.h"
 
@@ -545,6 +546,243 @@ static void testRotationSwapAndCalKey() {
     assert(!isValidAcdbTfaCalKey(99u));
 }
 
+static void testSmartPaBootGate() {
+    auto readyInputs = []() {
+        SmartPaBootInputs in{};
+        in.gprUp          = true;
+        in.soundReady     = true;
+        in.sleeping       = false;
+        in.micBusy        = false;
+        in.wpssReady      = true;
+        in.sensorsSettled = true;
+        in.fwPresent      = true;
+        in.smartPaActive  = false;
+        return in;
+    };
+
+    // 1. Unarmed gate stays inert and never requests VFS probes
+    {
+        SmartPaBootGate g{};
+        assert(!g.isActive());
+        assert(!g.shouldProbeVfs(0u));
+        assert(g.step(100000u, readyInputs()) == SmartPaBootAction::Wait);
+    }
+
+    // 2. Normal cold-boot barrier: waits for mic/WPSS/sensors/fw, then enforces 3000ms settle window
+    {
+        SmartPaBootGate g{};
+        g.arm(1000u);
+        assert(g.isActive());
+        assert(g.shouldProbeVfs(1000u));
+        g.noteVfsProbed(1000u);
+        assert(!g.shouldProbeVfs(1500u));
+        assert(!g.shouldProbeVfs(1999u));
+        assert(g.shouldProbeVfs(2000u));
+
+        // Still blocked while peers/fw are coming up
+        SmartPaBootInputs in = readyInputs();
+        in.micBusy = true;
+        assert(g.step(2000u, in) == SmartPaBootAction::Wait);
+        in.micBusy = false;
+        in.wpssReady = false;
+        assert(g.step(3000u, in) == SmartPaBootAction::Wait);
+        in.wpssReady = true;
+        in.sensorsSettled = false;
+        assert(g.step(4000u, in) == SmartPaBootAction::Wait);
+        in.sensorsSettled = true;
+        in.fwPresent = false;
+        assert(g.step(5000u, in) == SmartPaBootAction::Wait);
+
+        // All peers + fw ready at t=6000 -> enters Settling, must not fire until t=9000
+        in.fwPresent = true;
+        assert(g.step(6000u, in) == SmartPaBootAction::Wait);
+        assert(g.state == SmartPaBootGate::State::Settling);
+        assert(g.step(8999u, in) == SmartPaBootAction::Wait);
+        assert(g.step(9000u, in) == SmartPaBootAction::Start);
+        assert(!g.isActive());
+        // Must never fire a second time
+        assert(g.step(20000u, in) == SmartPaBootAction::Wait);
+    }
+
+    // 3. Transient dip during settle window resets settle clock cleanly
+    {
+        SmartPaBootGate g{};
+        g.arm(100u);
+        SmartPaBootInputs in = readyInputs();
+        assert(g.step(1000u, in) == SmartPaBootAction::Wait); // Settling since 1000
+        assert(g.step(3500u, in) == SmartPaBootAction::Wait); // 2500ms < 3000ms
+        in.sleeping = true;
+        assert(g.step(3600u, in) == SmartPaBootAction::Wait); // reset to Waiting
+        assert(g.state == SmartPaBootGate::State::Waiting);
+        in.sleeping = false;
+        assert(g.step(4000u, in) == SmartPaBootAction::Wait); // fresh Settling since 4000
+        assert(g.step(6999u, in) == SmartPaBootAction::Wait);
+        assert(g.step(7000u, in) == SmartPaBootAction::Start);
+    }
+
+    // 4. WPSS disabled/absent grace: waits until 15000ms grace, then 3000ms settle -> Start at 18000ms
+    {
+        SmartPaBootGate g{};
+        g.arm(0u);
+        SmartPaBootInputs in = readyInputs();
+        in.wpssReady = false;
+        assert(g.shouldProbeVfs(0u));
+        g.noteVfsProbed(0u);
+        assert(!g.shouldProbeVfs(999u));
+        assert(g.shouldProbeVfs(1000u));
+
+        assert(g.step(14999u, in) == SmartPaBootAction::Wait);
+        assert(g.state == SmartPaBootGate::State::Waiting);
+        assert(g.step(15000u, in) == SmartPaBootAction::Wait); // enters Settling
+        assert(g.state == SmartPaBootGate::State::Settling);
+        assert(g.step(17999u, in) == SmartPaBootAction::Wait);
+        assert(g.step(18000u, in) == SmartPaBootAction::Start);
+    }
+
+    // After a confirmed WPSS start, losing the peer must never count as absence.
+    // The 15s grace is only for machines where WPSS was never requested.
+    {
+        SmartPaBootGate g{};
+        g.arm(0u);
+        auto in = readyInputs();
+        assert(g.step(13000u, in) == SmartPaBootAction::Wait);
+        in.wpssReady = false;
+        assert(g.step(16000u, in) == SmartPaBootAction::Wait);
+        assert(g.step(20000u, in) == SmartPaBootAction::Wait);
+    }
+
+    // .310 _a ESP stable, 3adc06cd-27ac5ab6: WPSS AFTER_POWERUP
+    // replied res=0 err=0, SNS started, mic=2 before S2_START. The timings
+    // below exercise host policy boundaries, not measured hardware latency.
+    {
+        assert(smartPaSsctlOk(true, 0, 0));
+        assert(!smartPaSsctlOk(false, 0, 0));
+        assert(!smartPaSsctlOk(true, 1, 0));
+        assert(!smartPaSsctlOk(true, 0, 1));
+        SmartPaBootGate g{};
+        g.arm(0);
+        auto in = readyInputs();
+        g.wpssChanged();
+        in.wpssReady = false; // failed handshake is not a disabled WPSS
+        assert(g.step(15000, in) == SmartPaBootAction::Wait);
+        assert(g.step(19000, in) == SmartPaBootAction::Wait);
+        in.wpssReady = true;
+        assert(g.step(20000, in) == SmartPaBootAction::Wait);
+        g.wpssChanged(); // stop + restart, no intervening step
+        assert(g.step(23000, in) == SmartPaBootAction::Wait);
+        assert(g.step(25999, in) == SmartPaBootAction::Wait);
+        assert(g.step(26000, in) == SmartPaBootAction::Start);
+    }
+    {
+        // A late registry can still trigger INIT_ATTACH on the shared SMMU.
+        assert(!opd2515_sensors_can_start_audio(OPD_SNS_PENDING, 0, 0, 0));
+        assert(!opd2515_sensors_can_start_audio(OPD_SNS_PENDING, 1, 0, 0));
+        assert(!opd2515_sensors_can_start_audio(OPD_SNS_PENDING, 1, 1, 0));
+        assert(opd2515_sensors_can_start_audio(OPD_SNS_STARTED, 1, 1, 0));
+        assert(!opd2515_sensors_can_start_audio(OPD_SNS_STARTED, 0, 1, 0));
+        assert(!opd2515_sensors_can_start_audio(OPD_SNS_STARTED, 1, 1, 1));
+        assert(opd2515_sensors_can_start_audio(OPD_SNS_DISABLED, 0, 0, 0));
+        assert(!opd2515_sensors_can_start_audio(OPD_SNS_DISABLED, 1, 0, 1));
+    }
+    {
+        // Even with opd-sns=0, a manual SNS operation and the boot worker
+        // must arbitrate after the last readiness snapshot.
+        SmartPaBootFence snsFirst{}, audioFirst{};
+        assert(opd2515_sensors_can_start_audio(OPD_SNS_DISABLED, 0, 0, 0));
+        assert(snsFirst.cancel() && !snsFirst.claim());
+        assert(audioFirst.claim() && !audioFirst.cancel());
+        audioFirst.finish();
+        assert(audioFirst.cancel());
+
+        // Both INIT_ATTACH failure and worker exit must preserve the shared
+        // bank while either PD can still issue DMA (L-20).
+        uint32_t changing = 0;
+        assert(opd2515_frpc_begin_change(&changing));
+        assert(!opd2515_frpc_begin_change(&changing));
+        opd2515_frpc_end_change(&changing);
+        assert(opd2515_frpc_begin_change(&changing));
+        assert(opd2515_frpc_can_unmap(0, 0, 0, 0));
+        for (unsigned mask = 1; mask < 16; ++mask)
+            assert(!opd2515_frpc_can_unmap(mask & 1, mask & 2, mask & 4, mask & 8));
+        opd2515_frpc_end_change(&changing);
+    }
+    {
+        // Manual power-down or sleep wins before claim. During a transition
+        // neither sysctl nor sleep can report completion until the worker exits.
+        SmartPaBootFence before{}, during{};
+        assert(before.cancel() && !before.claim() && !before.busy());
+        volatile uint32_t key = 3, rotation = 0;
+        assert(during.storeSettingLocked(&key, 0) && key == 0);
+        assert(during.claim() && during.busy() && !during.claim());
+        assert(!during.storeSettingLocked(&key, 2) && key == 0);
+        assert(!during.storeSettingLocked(&rotation, 1) && rotation == 0);
+        assert(!during.cancel() && during.busy());
+        during.finish();
+        assert(during.storeSettingLocked(&key, 2) && key == 2);
+        assert(!during.busy() && during.cancel() && !during.claim());
+    }
+    {
+        SmartPaBootGate g{};
+        g.arm(0);
+        auto in = readyInputs();
+        assert(g.step(0, in) == SmartPaBootAction::Wait);
+        in.soundReady = false;
+        assert(g.step(3000, in) == SmartPaBootAction::Wait);
+        in.soundReady = true;
+        assert(g.step(6000, in) == SmartPaBootAction::Wait);
+        in.commandsPending = true;
+        assert(g.step(9000, in) == SmartPaBootAction::Wait);
+        assert(g.step(45000, in) == SmartPaBootAction::GiveUp);
+    }
+
+    // Upstream PR #122, .500 _b ESP next: four WPSS recoveries with
+    // SSCTL replies and continuing sensor samples. Replay that state order
+    // within the policy window. No .500 SmartPA timing is inferred.
+    {
+        SmartPaBootGate g{};
+        g.arm(0);
+        auto in = readyInputs();
+        assert(g.step(1000, in) == SmartPaBootAction::Wait);
+        for (unsigned n = 1; n <= 4; ++n) {
+            g.wpssChanged();
+            const uint64_t resumed = 1000 + 4000 * n;
+            assert(g.step(resumed, in) == SmartPaBootAction::Wait);
+            assert(g.step(resumed + 2999, in) == SmartPaBootAction::Wait);
+        }
+        assert(g.step(20000, in) == SmartPaBootAction::Start);
+    }
+
+    // 5. Missing firmware gives up cleanly at 45000ms and stops polling
+    {
+        SmartPaBootGate g{};
+        g.arm(500u);
+        SmartPaBootInputs in = readyInputs();
+        in.fwPresent = false;
+        assert(g.step(45499u, in) == SmartPaBootAction::Wait);
+        assert(g.isActive());
+        assert(g.step(45500u, in) == SmartPaBootAction::GiveUp);
+        assert(!g.isActive());
+        assert(!g.shouldProbeVfs(50000u));
+        assert(g.step(60000u, in) == SmartPaBootAction::Wait);
+    }
+
+    // 6. Manual cancel or already-active short-circuits permanently
+    {
+        SmartPaBootGate g1{};
+        g1.arm(0u);
+        g1.cancel();
+        assert(!g1.isActive());
+        assert(g1.step(10000u, readyInputs()) == SmartPaBootAction::Wait);
+
+        SmartPaBootGate g2{};
+        g2.arm(0u);
+        SmartPaBootInputs in = readyInputs();
+        in.smartPaActive = true;
+        assert(g2.step(1000u, in) == SmartPaBootAction::Wait);
+        assert(!g2.isActive());
+    }
+}
+
 int main() {
     testCrc32Golden();
     testCntParser();
@@ -554,6 +792,7 @@ int main() {
     testAudioReachS2Builders();
     testGprReplyMatching();
     testRotationSwapAndCalKey();
-    printf("PASS: tfa9866_cnt_host_test (all 8 SmartPA S2 suites OK)\n");
+    testSmartPaBootGate();
+    printf("PASS: tfa9866_cnt_host_test (all 9 SmartPA S2 suites OK)\n");
     return 0;
 }

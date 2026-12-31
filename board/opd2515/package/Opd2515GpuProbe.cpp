@@ -42,6 +42,7 @@ void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int  opd2515_qmp_send(const char *msg);
 uint8_t opd2515_thermal_get_pressure(void);
+uint32_t opd2515_power_mode_get(void);
 void    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassiveDeciC,
                                        int32_t *outCoolDeciC, const uint32_t **outCapTable);
 uint32_t opd2515_thermal_get_profile_gen(void);
@@ -49,6 +50,8 @@ int32_t opd2515_thermal_get_gpu_deci(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" void opd2515_gpu_quiet_over(void);
+extern "C" void opd2515_power_report_gpu_look(uint64_t now, uint64_t spanNs, uint64_t busyNs, uint32_t step);   // Opd2515PowerReport.cpp
+extern "C" void opd2515_power_report_gpu_off(void);
 extern "C" int reboot_kernel(int howto, char *message);   // bsd/kern/kern_shutdown.c: files written, volumes unmounted, then the restart
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
@@ -1765,6 +1768,20 @@ static bool gpuIsUiActive(uint64_t nowAbs) {
     return false;
 }
 
+static bool gpuIsHandsOff(uint64_t nowAbs) {
+    if (opd2515_buttons_is_screen_off()) return true;
+    const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
+    const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+    auto recent = [&](uint64_t t, uint64_t ms) -> bool {
+        if (t == 0ULL) return false;
+        if (nowAbs <= t) return true;
+        uint64_t ns = 0ULL;
+        absolutetime_to_nanoseconds(nowAbs - t, &ns);
+        return ns < ms * NSEC_PER_MSEC;
+    };
+    return !recent(touchAbs, 3000ULL) && !recent(hidAbs, 3000ULL);
+}
+
 extern "C" int opd2515_power_saver_on(void);   // Opd2515ThermalPower.cpp
 static volatile uint32_t gGpuMemPref = 0u;   // s6 tune gpu.mem
 
@@ -1935,6 +1952,7 @@ void gpuDcvsTick() {
     const int32_t gpuDeci = checkTherm ? opd2515_thermal_get_gpu_deci() : opd2515_power::kTsensInvalidDeciC;
 
     const uint32_t prevOpp = gDcvs.curOpp;
+    opd2515_power_report_gpu_look(nowAbs, spanNs, busyNs, prevOpp);
     const uint32_t prevBwIdx = __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE);
     const bool prevMinBw = (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u);
 
@@ -1974,9 +1992,11 @@ void gpuDcvsTick() {
     }
 
     const uint32_t utilPct = uiActive ? 50u : __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE);
+    const bool handsOff = !uiActive && gpuIsHandsOff(nowAbs) &&
+                          (opd2515_power_mode_get() != opd2515_power::kPowerFree);
     const uint32_t nextOpp = opd2515_power::gpuDcvsStep(
         gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press,
-        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, bwGxCapOpp, gMinMhz);
+        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, bwGxCapOpp, gMinMhz, handsOff);
     __atomic_store_n(&gGpuBusyPct, gDcvs.lastBusyPct, __ATOMIC_RELEASE);
 
     const bool effMinBw = opd2515_power::gpuLeastBwStays(__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u, prevMinBw,
@@ -4205,6 +4225,7 @@ void parkTurn() {
     assert_wait_timeout(parkEvent(), THREAD_UNINT, 100, NSEC_PER_MSEC);
     (void)thread_block(THREAD_CONTINUE_NULL);
     if (__atomic_load_n(&gParkWant, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gParkWaiters, __ATOMIC_ACQUIRE) != 0u) gpuUnpark();
+    opd2515_power_report_gpu_off();   // since the last look it was off, on its way there or on its way back
 }
 
 volatile uint32_t gCcLive = 0u;
@@ -5138,6 +5159,18 @@ void opd2515_gpu_agx_stat(void *line) {
 void opd2515_gpu_tune_max(uint32_t mhz) { gCapMhz = mhz; }
 void opd2515_gpu_tune_min(uint32_t mhz) { gMinMhz = mhz; }
 void opd2515_gpu_tune_mem(uint32_t preference) { gGpuMemPref = preference; }
+
+// The clocks in MHz, [0] = off; 0 = not known yet.
+uint32_t opd2515_gpu_clocks(uint32_t *mhz, uint32_t most) {
+    const uint32_t n = __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) && gNumGpu <= most ? gNumGpu : 0u;
+    for (uint32_t i = 0u; i < n; ++i) mhz[i] = gGpuMhz[i];
+    return n;
+}
+// 1 = gpuDcvsTick() looks at the busy time, 0 = nobody does, 2 = the GPU is off: not up yet, or for a sleep, on the way down and up again too.
+uint32_t opd2515_gpu_looks(void) {
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || __atomic_load_n(&gParkState, __ATOMIC_ACQUIRE) != 0u) return 2u;
+    return __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ? 1u : 0u;
+}
 
 void opd2515_gpu_set_dcvs(int on) {
     __atomic_store_n(&gGpuDcvsWant, on ? 1u : 0u, __ATOMIC_RELEASE);

@@ -39,10 +39,13 @@ The following upstream components and derived works are licensed under
 - **UniXNU-iceland** (`https://github.com/mzakamin-hub/UniXNU-iceland`)
   - `Copyright (c) 2026, UniXNU-iceland contributors. All rights reserved.`
   - Portions adapted in: `board/opd2515/package/{Opd2515AgxAccelerator.cpp,Opd2515AudioDevice.cpp,Opd2515AudioVolume.h,OriginalUsbXhciABI.h}`.
+  - Also adapted: `board/opd2515/package/{Opd2515ThermalMac.cpp,Opd2515ThermalLevel.h}`, from `package/power/IcelandThermalLevel.cpp` of
+    `https://github.com/zhangxucheng018/UniXNU-iceland`.
 - **onepluspad-2pro-macos** (`https://github.com/yzddmr6/onepluspad-2pro-macos`)
   - `Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.`
   - `drivers/soc/power/PowerSource.cpp` there is adapted from UniXNU-xiaomipad8pro `Sm8750Battery.cpp`: `Copyright (c) 2026 Leo Zhang.`
-  - Portions adapted in: `board/opd2515/package/Opd2515Battery.cpp` (battery pack and bank objects), `board/opd2515/patches/xnu/0054-opd2515-kqueue-owner-probe.patch` (`APSL-2.0`), `board/opd2515/package/Opd2515MicSource.h`.
+  - Portions adapted in: `board/opd2515/package/Opd2515Battery.cpp` (battery pack and bank objects), `board/opd2515/patches/xnu/0054-opd2515-kqueue-owner-probe.patch` (`APSL-2.0`), `board/opd2515/package/Opd2515MicSource.h`, `board/opd2515/package/Opd2515IrqSleep.h` (the sleep of a thread that waits for an interrupt),
+    `board/opd2515/patches/xnu/0089-opd2515-shared-auth-cache.patch` (`APSL-2.0`; by way of `https://github.com/juniorWee/y700-gen5-macos`, whose boot argument it has).
 - **TianoCore EDK2** (`https://github.com/tianocore/edk2`)
   - `Copyright (c) 2019, TianoCore and contributors. All rights reserved.`
   - Used to build `releases/efi/UniXNU.efi` and `releases/efi/DarwinBoot.efi`.
@@ -266,4 +269,8 @@ source (`docs/BUILD_FROM_SOURCE.md`) or builds optional companion tools:
 - **Mesa / Freedreno Turnip** (inside `AdrenoMetal` builds) — `MIT`.
 - **gbl_root_canoe** (`https://github.com/SuperTurtleDev/gbl_root_canoe`, fork `https://github.com/GuangYiDing/gbl_root_canoe`) — `GPL-3.0-only` (full text in [`LICENSES/GPL-3.0-only.txt`](LICENSES/GPL-3.0-only.txt)).
 - **librime** (`BSD-3-Clause`) & **rime-ice** (`GPL-3.0-only`) — used only when a user locally builds the optional `tools/tablet/OPDInputMethod/` Chinese IME.
-- **Alibaba MNN 2.9.2** (`https://github.com/alibaba/MNN`, `Apache-2.0`) — statically linked into the optional local 2D Face Unlock helper (`opd-face-worker`, built from `tools/tablet/OPDFace/` and bundled in `releases/companion/OPDUnlock-kit.tar.zst`). Face recognition / liveness model weights (`.mnn` / `.onnx`) are **not** redistributed in this repository.
+- **Alibaba MNN 2.9.2** (`https://github.com/alibaba/MNN`, `Apache-2.0`) — statically linked into the optional local 2D Face Unlock helper (`opd-face-worker`, built from `tools/tablet/OPDFace/` and bundled in `releases/companion/OPDUnlock-kit.tar.zst`).
+- **Open-source 2D Face Unlock MNN model weights** (not committed to Git; distributed as an optional SHA-256-verified Release archive `opd2515-face-models-v1.tar.gz` for one-click download in `OPDTouchControl`):
+  - **OpenCV Zoo YuNet** (`face_detection_yunet_2023mar`, `MIT`) — `yunet.mnn`
+  - **OpenCV Zoo SFace** (`face_recognition_sface_2021dec`, `Apache-2.0`) — `sface.mnn`
+  - **Silent-Face-Anti-Spoofing MiniFASNetV2** (`Apache-2.0`) — `minifasnet.mnn`

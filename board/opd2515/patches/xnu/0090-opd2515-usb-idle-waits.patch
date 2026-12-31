@@ -1,0 +1,59 @@
+usbcon: look less often while nothing moves on the cable.
+
+The console's thread looked at the controller every 4 ms for ever, also without a cable and with the display off: about 220 wakeups a
+second. While no computer uses the port it now looks every 16 ms after two seconds without an event, about 60 times a second. With a computer
+on the cable nothing changes. The polling after a panic is not touched.
+
+kern.opd2515_usb_idle=0 brings the 4 ms back at once, also for the network card on the cable (Opd2515UsbNet.cpp).
+kern.opd2515_usbcon_rounds and kern.opd2515_usbnet_rounds count the wakeups of the two threads.
+
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+index 832531e..cf9d126 100644
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -2225,6 +2225,33 @@ SYSCTL_PROC(_kern, OID_AUTO, opd2515_usbcon_reconnect,
+     0, 0, sysctl_opd2515_usbcon_reconnect, "I",
+     "OPD2515 DWC3 USB console soft-reconnect trigger (1=reconnect)");
+ 
++/*
++ * How long usbcon_thread() sleeps while nothing moves on the cable. For two seconds after the last event or byte it looks every 4 ms, after that
++ * every 16 ms, at the multiples of 16 ms at which the drivers' pollers meet as well (Opd2515LpmProto.h, kQuietGridMs).
++ * Not longer: a host that has just been plugged in begins with a reset of 10 ms or more and leaves 10 ms or more before its first request
++ * (USB 2.0, 7.1.7.5, TDRST and TRSTRCY). bus_reset() has to be done in between, because it takes back the transfer which waits for that request;
++ * that costs 2 ms. While a computer uses the port it costs 2 ms more for every open transfer, so the 4 ms stay then.
++ * After a panic nobody comes here, sm8845_usbcon_panic_poll() looks by itself.
++ */
++int opd2515_usb_idle = 0;               /* default OFF per Hot-Toggle First; also for Opd2515UsbNet.cpp */
++uint64_t opd2515_usbnet_rounds;         /* that one's */
++static uint64_t usbcon_rounds;
++static uint64_t usbcon_last_io;         /* us */
++SYSCTL_INT(_kern, OID_AUTO, opd2515_usb_idle, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd2515_usb_idle, 0,
++    "OPD2515 USB console and network look less often while nothing comes (0=never)");
++SYSCTL_QUAD(_kern, OID_AUTO, opd2515_usbcon_rounds, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &usbcon_rounds, "wakeups of the USB console thread");
++SYSCTL_QUAD(_kern, OID_AUTO, opd2515_usbnet_rounds, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd2515_usbnet_rounds, "wakeups of the USB network thread");
++
++static uint32_t
++usbcon_idle_ms(void)
++{
++	uint64_t now = now_us();
++	if (opd2515_usb_idle == 0 || u.configured || now - usbcon_last_io < 2000000ULL) {
++		return 4u;
++	}
++	return 16u - (uint32_t)(now / 1000u % 16u);
++}
++
+ static void
+ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ {
+@@ -2298,8 +2325,10 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ 			usbcon_soft_reconnect("sysctl");
+ 		}
+ 
+-		uint32_t ms = (n || moved) ? 1u : 4u;
++		uint32_t ms = (n || moved) ? 1u : usbcon_idle_ms();
++		usbcon_rounds++;
+ 		if (n || moved) {
++			usbcon_last_io = now_us();
+ 			if (os_atomic_load(&usbcon_quiet_until, relaxed) != 0) {
+ 				os_atomic_store(&usbcon_quiet_until, 0ull, release);
+ 			}

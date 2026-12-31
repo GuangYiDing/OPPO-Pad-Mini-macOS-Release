@@ -16,6 +16,9 @@ enum qcom_iris_buffer {
     QcomIrisBufTypeMax,
 };
 enum qcom_iris_codec {QcomIrisCodecH264 = 0, QcomIrisCodecHevc, QcomIrisCodecVp9, QcomIrisCodecAv1};
+/* The largest picture, 8192x4352, in blocks of 16x16. OPPO's driver for this chip (msm_vidc_alor.c) has the same number for all sessions
+ * together, MAX_MBPF. */
+enum {QcomIrisMaxBlocks = 8192 * 4352 / 256};
 /* What the calculator reads of a session. Decoder: src is the coded size (the bitstream resolution), dst the NV12 output format
  * (width aligned to 128, height to 32). Encoder: src the NV12 input format (the same alignment), dst the coded size. */
 struct qcom_iris_buffer_query {
@@ -27,7 +30,7 @@ struct qcom_iris_buffer_query {
     uint32_t output_min_count;    /* buffers[BUF_OUTPUT].min_count */
     uint32_t num_vpp_pipe;        /* 4 on SM8550 */
     bool ten_bit;                 /* decoder: a 10-bit stream, output P010 and reference pictures QC10C; encoder: P010 in, HEVC Main 10 */
-    uint32_t max_mbpf;            /* platform_inst_cap_sm8550 max_mbpf */
+    uint32_t max_mbpf;            /* platform_inst_cap_sm8550 max_mbpf: QcomIrisMaxBlocks */
     uint32_t stage;               /* fw_caps[STAGE] */
     uint32_t b_frames, ltr_count; /* encoder fw_caps[B_FRAME], fw_caps[LTR_COUNT] */
     uint32_t rc_type;             /* encoder hfi_rc_type (enum hfi_rate_control) */

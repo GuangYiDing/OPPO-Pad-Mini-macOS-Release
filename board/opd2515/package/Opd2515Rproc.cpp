@@ -87,6 +87,10 @@ static bool opd2515_rails_resolved();
 
 namespace {
 
+opd2515_tfa9866_cnt::SmartPaBootGate gSmartPaBoot; // worker only
+opd2515_tfa9866_cnt::SmartPaBootFence gSmartPaBootFence;
+bool gWpssAfterSsctlDone = false; // worker only
+
 constexpr uint64_t kSmemPhys       = 0x81d00000ULL;
 constexpr uint64_t kSmemSize       = 0x00200000ULL;
 constexpr uint64_t kTcsrMutex3Phys = 0x01f43000ULL;
@@ -336,6 +340,10 @@ bool enqueueCmd(uint32_t cmd, uint32_t *ticket = nullptr) {
             const uint32_t next = gWpssTickets.issue();
             if (ticket) *ticket = next;
         }
+        // A queued manual override wins even before the worker dequeues it.
+        if (cmd == kCmdTfaS2Start || cmd == kCmdTfaS2Stop || cmd == kCmdAudioStop ||
+            cmd == kCmdTfaDown || cmd == kCmdTfaRst || cmd == kCmdTfaInit || cmd == kCmdTfaWrite)
+            (void)gSmartPaBootFence.cancel();
         gCmdCount++;
         ok = true;
     } else {
@@ -1414,7 +1422,7 @@ void ensureGprChannelRegistered();
 void ensureAdspGlinkSsrRegistered();
 bool ensureWpssIpcrtrRegistered();
 void notifyAdspGlinkSsr(const char *subsysName);
-void notifyAdspSsctl(const char *subsysName, uint32_t event, uint32_t driven);
+bool notifyAdspSsctl(const char *subsysName, uint32_t event, uint32_t driven);
 
 void runAdspBringup() {
     sm8845_usbcon_printf("\r\n[rproc] === ADSP PAS Bring-Up (PAS 36+1, 0x9f080000/0x9f100000, IPCC client 3) ===\r\n");
@@ -1588,6 +1596,8 @@ void runAdspBringup() {
 FwImg gWpssImg;
 
 bool startWpssFirmware() {
+    gSmartPaBoot.wpssChanged();
+    if (!gEdges[OPD_EDGE_WPSS].glinkStarted) gWpssAfterSsctlDone = false;
     sm8845_usbcon_printf("\r\n[rproc] === WCN7750 WPSS PAS Bring-Up (PAS 6, 0x99f00000, IPCC client 17) ===\r\n");
     if (!ensureMapped() || !ensureIrqs()) return false;
     EdgeState &e = gEdges[OPD_EDGE_WPSS];
@@ -1790,7 +1800,8 @@ bool startWpssFirmware() {
                          e.glink.rx_messages, e.glink.tx_messages, e.glink.unknown_names);
     if (linked) {
         // Notify ADSP SSCTL AFTER_POWERUP("wpss") so ADSP re-attaches pt[15] (WPSS<->ADSP) cleanly.
-        notifyAdspSsctl("wpss", opd2515_rproc::kSsctlAfterPowerup, opd2515_rproc::kSsctlDrivenForced);
+        gWpssAfterSsctlDone = notifyAdspSsctl("wpss", opd2515_rproc::kSsctlAfterPowerup,
+                                               opd2515_rproc::kSsctlDrivenForced);
     }
     return linked;
 }
@@ -1884,6 +1895,10 @@ struct AudioPipeState {
     volatile uint64_t sinkOverruns = 0;
 };
 AudioPipeState gAud;
+
+static inline bool smartPaActive() {
+    return __atomic_load_n(&gAud.smartPaActive, __ATOMIC_ACQUIRE);
+}
 
 // A6.2 Independent DisplayPort Audio (DISPLAY_PORT-RX-0) state on ADSP AudioReach
 struct DpAudioPipeState {
@@ -2006,6 +2021,7 @@ void opd2515DpAudioSink(const int16_t *frames, uint32_t count) {
 
 void gprStateCb(void *, int up) {
     gGprUp = (up != 0);
+    if (!up) gAud.mapHandle = 0;   // it does not know the buffer any more when it comes back: the next start maps it again
 }
 
 typedef void (*ArReadDoneCb)(uint64_t addr, uint32_t bytes, uint32_t status);
@@ -2132,15 +2148,18 @@ void notifyAdspGlinkSsr(const char *subsysName) {
 }
 
 __attribute__((noinline))
-void notifyAdspSsctl(const char *subsysName, uint32_t event, uint32_t driven) {
-    if (!gEdges[OPD_EDGE_ADSP].glinkStarted) return;
+bool notifyAdspSsctl(const char *subsysName, uint32_t event, uint32_t driven) {
+    if (!gEdges[OPD_EDGE_ADSP].glinkStarted) return false;
     uint16_t txn = 0u;
     const int rc = opd2515_sensors_ssctl_begin(subsysName, event, driven, &txn);
-    if (rc == -19) return; // ADSP IPCRTR / SSCTL (0x002b) not yet discovered
+    if (rc == -19) {
+        sm8845_usbcon_printf("[rproc] ADSP SSCTL unavailable (%s, ev=%u)\r\n", subsysName, event);
+        return false;
+    }
     if (rc != 0) {
         sm8845_usbcon_printf("[rproc] WARNING: ADSP SSCTL('%s', ev=%u) send failed rc=%d\r\n",
                              subsysName, event, rc);
-        return;
+        return false;
     }
     const uint64_t t0 = mach_absolute_time();
     pumpEdgeSends(gEdges[OPD_EDGE_ADSP]);
@@ -2151,8 +2170,9 @@ void notifyAdspSsctl(const char *subsysName, uint32_t event, uint32_t driven) {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
     sm8845_usbcon_printf("[rproc] ADSP SSCTL('%s', ev=%u) txn=%u -> %s (res=%u err=%u, %llu ms)\r\n",
-                         subsysName, event, txn, ok ? "OK" : "TIMEOUT",
+                         subsysName, event, txn, !ok ? "TIMEOUT" : (res || err ? "ERROR" : "OK"),
                          res, err, (unsigned long long)(ns / 1000000ULL));
+    return opd2515_tfa9866_cnt::smartPaSsctlOk(ok, res, err);
 }
 
 bool sendArSyncMs(const uint8_t *pkt, uint32_t n, const char *label, uint32_t timeoutMs, ArAnswer *outAns = nullptr) {
@@ -2620,7 +2640,7 @@ void audioGraphsDown(bool keepBuffer) {
     if (!keepBuffer) audioSmmuDown();
     bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
     gAud.inFlight = 0;
-    gAud.smartPaActive = false;
+    __atomic_store_n(&gAud.smartPaActive, false, __ATOMIC_RELEASE);
 }
 
 void runAudioStop() {
@@ -2711,7 +2731,9 @@ bool runAudioStart() {
 
 fail:
     sm8845_usbcon_printf("[rproc] AudioReach playback start FAILED; rolling back cleanly...\r\n");
-    runAudioStop();
+    // The buffer and its address space stay, as in a rest: another graph may use them, the program that waited may have an open stream by now, and
+    // a graph whose end the DSP did not answer still writes there (L-19). The next start goes on with them.
+    audioGraphsDown(true);
     return false;
 }
 
@@ -3177,6 +3199,8 @@ void wpssIpcrtrRecvCb(void *, const uint8_t *data, uint32_t len) {
 
 void runWpssStop() {
     sm8845_usbcon_printf("\r\n[rproc] === Clean WPSS Stop (SSCTL -> SMP2P -> PAS_SHUTDOWN(6) -> glink_ssr -> AOSS) ===\r\n");
+    gSmartPaBoot.wpssChanged();
+    gWpssAfterSsctlDone = false;
     // 1. Notify ADSP BEFORE_SHUTDOWN("wpss") (Linux sysmon_stop order)
     notifyAdspSsctl("wpss", opd2515_rproc::kSsctlBeforeShutdown, opd2515_rproc::kSsctlDrivenForced);
     EdgeState &e = gEdges[OPD_EDGE_WPSS];
@@ -3734,37 +3758,55 @@ void runTfaSingleOp(bool isWrite) {
 }
 
 bool gAmpsFromCnt = false;   // the amplifiers hold the closed loop's registers (another format): runTfaInit() before the open loop
+volatile uint32_t gTfaDisplayRot = 0u; // display rotation 0..3 (x 90 deg) from opd2515_rproc_notify_display_rotation
+opd2515_tfa9866::SlotsState gTfaSlots; // open loop slots; rproc worker only
+extern volatile uint32_t gSoundSleep;  // the system sleeps (defined with the sound rest below)
 
 void runTfaInit() {
     gAmpsFromCnt = false;
+    bool slotsOk = true;   // both amplifiers answered as TFA9866 and read back the 0x20 and 0x21 they were given
+    const uint32_t rot = __atomic_load_n(&gTfaDisplayRot, __ATOMIC_ACQUIRE);
+    const bool swapped = opd2515_tfa9866::slotsSwappedForDisplayRotation(rot);
     sm8845_usbcon_printf("\r\n[rproc] === TFA98xx@34/35 Safe Auto-Detect Init (left PWDN + MUTED) ===\r\n");
     BbI2c bus;
     if (!bus.begin()) { sm8845_usbcon_printf("[rproc] tfa init: bus not idle\r\n"); bus.end(); return; }
+    gTfaSlots = opd2515_tfa9866::SlotsState{};
     static const uint8_t kAddrs[2] = { 0x34u, 0x35u };
     for (unsigned idx = 0; idx < 2u; ++idx) {
         uint8_t a = kAddrs[idx];
         int32_t rev = bus.read16(a, 0x03u);
         if (rev < 0) {
             sm8845_usbcon_printf("[rproc]   0x%02x: NO ANSWER\r\n", a);
+            slotsOk = false;
             continue;
         }
         gTfaRev[idx] = static_cast<uint16_t>(rev);
+        slotsOk = slotsOk && rev == opd2515_tfa9866::kChipRev9866;
         if (rev == opd2515_tfa9866::kChipRev9866) {
             // Pure TFA9866 (0xf3==0x0000, verified on OPD2515 Boot #60 & Issue #105):
             // Soft-reset preserves factory TFA9866 OTP (AUD 0x02=0x0008 48kHz, 0x5f=0x00c0, 0x76=0xf000).
             // Configure 32fs (1.536 MHz) 2-slot 16-bit I2S with per-amp L/R play slot:
             //   0x34 (Left)  -> 0x21 = 0x0007 (Slot 0)
             //   0x35 (Right) -> 0x21 = 0x0107 (Slot 1)
+            // At display rotations 90 and 180 the two amplifiers exchange slots (slotsSwappedForDisplayRotation).
             opd2515_tfa9866::Tfa9866TdmConfig tdm{};
-            if (!opd2515_tfa9866::tdmConfigForAddr(a, &tdm)) {
+            if (!opd2515_tfa9866::tdmConfigForAddr(a, swapped, &tdm)) {
                 sm8845_usbcon_printf("[rproc]   0x%02x: TFA9866 unmapped I2C addr (skipped)\r\n", a);
+                slotsOk = false;
                 continue;
             }
             bus.write16(a, opd2515_tfa9866::kRegControl0, 0x0002u); // soft reset (restores 0xf261 PWDN=1 + factory OTP)
             IODelay(2000);
-            bus.write16(a, opd2515_tfa9866::kRegTdm0, tdm.reg20); // 32fs (1.536 MHz), 16-bit slots, 2 slots, TDMEN=1
-            bus.write16(a, opd2515_tfa9866::kRegTdm1, tdm.reg21); // slot this amplifier plays
-            bus.write16(a, opd2515_tfa9866::kRegTdm2, tdm.reg22); // slot it would send on (sending is off)
+            bool wrote = bus.write16(a, opd2515_tfa9866::kRegTdm0, tdm.reg20); // 32fs (1.536 MHz), 16-bit slots, 2 slots, TDMEN=1
+            wrote = bus.write16(a, opd2515_tfa9866::kRegTdm1, tdm.reg21) && wrote; // slot this amplifier plays
+            wrote = bus.write16(a, opd2515_tfa9866::kRegTdm2, tdm.reg22) && wrote; // slot it would send on (sending is off)
+            const int32_t rb20 = bus.read16(a, opd2515_tfa9866::kRegTdm0);
+            const int32_t rb21 = bus.read16(a, opd2515_tfa9866::kRegTdm1);
+            const uint16_t play = opd2515_tfa9866::kTdm1PlayMask;
+            gTfaSlots.amp[idx] = true;
+            if (!wrote || rb20 != tdm.reg20 || rb21 < 0 || (static_cast<uint16_t>(rb21) & play) != (tdm.reg21 & play)) {
+                slotsOk = false;
+            }
             bus.write16(a, opd2515_tfa9866::kRegStatus0, 0xffffu); // clear latched status flags
             bus.write16(a, opd2515_tfa9866::kRegIntClear, 0xffffu); // clear latched interrupts
             sm8845_usbcon_printf("[rproc]   0x%02x: TFA9866 (REV=0x%04x) initialized (32fs 16b I2S, tdm21=0x%04x slot=%u, PWDN)\r\n",
@@ -3787,7 +3829,77 @@ void runTfaInit() {
                                  a, rev & 0xffff);
         }
     }
+    gTfaSlots.ready = gTfaSlots.amp[0] || gTfaSlots.amp[1];
+    gTfaSlots.applied = slotsOk ? (swapped ? 1 : 0) : -1;
     bus.end();
+}
+
+// Sets the slot one TFA9866 plays (0x21 [11:8], 0x22 [3:0]) and checks 0x21 in the read-back; two tries.
+bool tfaSetSlot(BbI2c &bus, uint8_t a, bool swapped) {
+    opd2515_tfa9866::Tfa9866TdmConfig tdm{};
+    if (!opd2515_tfa9866::tdmConfigForAddr(a, swapped, &tdm)) return false;
+    for (int tries = 0; tries < 2; ++tries) {
+        if (!bus.update16(a, opd2515_tfa9866::kRegTdm1, opd2515_tfa9866::kTdm1PlayMask, tdm.reg21) ||
+            !bus.update16(a, opd2515_tfa9866::kRegTdm2, opd2515_tfa9866::kTdm2SlotMask, tdm.reg22)) continue;
+        const int32_t rb = bus.read16(a, opd2515_tfa9866::kRegTdm1);
+        const uint16_t mask = opd2515_tfa9866::kTdm1PlayMask;
+        if (rb >= 0 && (static_cast<uint16_t>(rb) & mask) == (tdm.reg21 & mask)) return true;
+    }
+    return false;
+}
+
+// Moves the open loop's amplifiers to the slots of the present display rotation; playback goes on. The closed loop
+// keeps the container's registers and turns the channels in the DSP instead (tfaApplyRotation).
+// Runs on every pass of the rproc loop and returns at once unless slotsNeedWrite(); a failed attempt is retried later.
+// If an amplifier fails, both go back to the slots they had, so they never play the same slot.
+__attribute__((noinline))
+void runTfaSlots() {
+    const uint32_t rot = __atomic_load_n(&gTfaDisplayRot, __ATOMIC_ACQUIRE);
+    const uint64_t now = rprocNowMs();
+    const bool sleeping = __atomic_load_n(&gSoundSleep, __ATOMIC_ACQUIRE) != 0u;
+    if (!opd2515_tfa9866::slotsNeedWrite(gTfaSlots, gAmpsFromCnt, sleeping, rot, now)) return;
+    const bool swapped = opd2515_tfa9866::slotsSwappedForDisplayRotation(rot);
+    static const uint8_t kAddrs[2] = { opd2515_tfa9866::kLeftAddr, opd2515_tfa9866::kRightAddr };
+    BbI2c bus;
+    if (!bus.begin()) {
+        bus.end();
+        opd2515_tfa9866::slotsAttempted(gTfaSlots, rot, false, gTfaSlots.applied, now);
+        sm8845_usbcon_printf("[rproc] tfa slots: bus not idle, again in %llu ms\r\n",
+                             static_cast<unsigned long long>(gTfaSlots.retryAtMs - now));
+        return;
+    }
+    const int prevApplied = gTfaSlots.applied;
+    bool ok = true;
+    for (unsigned idx = 0; idx < 2u; ++idx) {
+        if (gTfaSlots.amp[idx] && !tfaSetSlot(bus, kAddrs[idx], swapped)) ok = false;
+    }
+    bool back = false;
+    if (!ok && prevApplied >= 0) {
+        back = true;
+        const bool prevSwapped = prevApplied != 0;
+        for (unsigned idx = 0; idx < 2u; ++idx) {
+            if (gTfaSlots.amp[idx] && !tfaSetSlot(bus, kAddrs[idx], prevSwapped)) back = false;
+        }
+    }
+    opd2515_tfa9866::slotsAttempted(gTfaSlots, rot, ok, back ? prevApplied : -1, now);
+    int32_t tdm21[2] = { -1, -1 };
+    for (unsigned idx = 0; idx < 2u; ++idx) {
+        if (gTfaSlots.amp[idx]) tdm21[idx] = bus.read16(kAddrs[idx], opd2515_tfa9866::kRegTdm1);
+    }
+    bus.end();
+    const char *res = ok ? "applied" : (back ? "FAILED, previous slots kept" : "FAILED, slots unknown");
+    sm8845_usbcon_printf("[rproc] tfa slots: rot=%udeg swap=%u %s\r\n", rot * 90u, swapped ? 1u : 0u, res);
+    for (unsigned idx = 0; idx < 2u; ++idx) {
+        if (gTfaSlots.amp[idx] && tdm21[idx] >= 0) {
+            sm8845_usbcon_printf("[rproc]   0x%02x: tdm21=0x%04x\r\n", kAddrs[idx], static_cast<unsigned>(tdm21[idx]));
+        } else if (gTfaSlots.amp[idx]) {
+            sm8845_usbcon_printf("[rproc]   0x%02x: tdm21 read failed\r\n", kAddrs[idx]);
+        }
+    }
+    if (!ok) {
+        sm8845_usbcon_printf("[rproc] tfa slots: again in %llu ms\r\n",
+                             static_cast<unsigned long long>(gTfaSlots.retryAtMs - now));
+    }
 }
 
 void runTfaPower(bool up) {
@@ -4255,7 +4367,7 @@ void tfaTeardownGraphsKeepSmmu() {
     bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
     gAud.nextSlot = 0u;
     gAud.inFlight = 0u;
-    gAud.smartPaActive = false;
+    __atomic_store_n(&gAud.smartPaActive, false, __ATOMIC_RELEASE);
     gTfaS2.rotApplied = false;
     gTfaS2.appliedSwapped = false;
     gTfaS2.appliedOrient = 0;
@@ -4453,6 +4565,7 @@ void runTfaS2Start() {
 
         // 9. Program both TFA9866 amps (0x34/0x35) with full tfa98xx.cnt bitfields (64fs, 32-bit, VI TX ON) & power up
         gAmpsFromCnt = true;
+        opd2515_tfa9866::slotsAsleep(gTfaSlots);
         if (!tfaProgramAmpsFromCnt(cntBuf, cntLen, true)) goto rollback;
 
         // 10. Open + Config + Prepare + Start Playback FE (WR_SHMEM 16b -> PCM_DEC -> PCM_CNV 24b Q27 -> TFA_RX)
@@ -4476,7 +4589,7 @@ void runTfaS2Start() {
     bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
     gAud.nextSlot = 0u;
     gAud.inFlight = 0u;
-    gAud.smartPaActive = true;
+    __atomic_store_n(&gAud.smartPaActive, true, __ATOMIC_RELEASE);
     if (__atomic_load_n(&gTfaS2.sensorOrientPacked, __ATOMIC_ACQUIRE) == 0u) {
         int32_t curO = opd2515_sensors_get_orient(nullptr);
         if (curO >= 0 && curO <= 3) {
@@ -4627,12 +4740,17 @@ void runTfaS2CmdProbe() {
 // ---- CTL_KERN sysctl interface for userspace Smart PA toggle & status (L-12 compliant) ----
 int sysctlSmartPaEnable(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
 #pragma unused(oidp, arg1, arg2)
-    int val = gAud.smartPaActive ? 1 : 0;
+    int val = smartPaActive() ? 1 : 0;
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr) return err;
+    // Never acknowledge "off" during an uncommitted boot transition.
+    if (!gSmartPaBootFence.cancel()) return EBUSY;
     const bool want = (val != 0);
-    if (want == gAud.smartPaActive) return 0;
     if (gCmdApiLock) IOLockLock(gCmdApiLock);
+    if (want == smartPaActive()) {
+        if (gCmdApiLock) IOLockUnlock(gCmdApiLock);
+        return 0;
+    }
     uint32_t seq0 = __atomic_load_n(&gTfaS2.ctrlDoneSeq, __ATOMIC_ACQUIRE);
     int rc = 0;
     if (enqueueCmd(want ? kCmdTfaS2Start : kCmdTfaS2Stop)) {
@@ -4641,7 +4759,8 @@ int sysctlSmartPaEnable(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
             if (__atomic_load_n(&gTfaS2.ctrlDoneSeq, __ATOMIC_ACQUIRE) != seq0) break;
             IOSleep(20);
         }
-        if (want && !gAud.smartPaActive) rc = EIO;
+        if (__atomic_load_n(&gTfaS2.ctrlDoneSeq, __ATOMIC_ACQUIRE) == seq0) rc = ETIMEDOUT;
+        else if (want != smartPaActive()) rc = EIO;
     } else {
         rc = EBUSY;
     }
@@ -4652,13 +4771,14 @@ int sysctlSmartPaEnable(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
 int sysctlSmartPaStatus(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
 #pragma unused(oidp, arg1, arg2)
     if (req->newptr) return EPERM;
+    const bool active = smartPaActive();
     const bool rotAuto = (__atomic_load_n(&gTfaS2.overrideOrientPacked, __ATOMIC_ACQUIRE) == 0u);
-    const uint32_t ck = gAud.smartPaActive ? gTfaS2.appliedCalKey : __atomic_load_n(&gTfaS2.calKey, __ATOMIC_ACQUIRE);
+    const uint32_t ck = active ? gTfaS2.appliedCalKey : __atomic_load_n(&gTfaS2.calKey, __ATOMIC_ACQUIRE);
     char buf[192] = {};
     snprintf(buf, sizeof(buf),
              "active=%u mode=%s r0=%d/%d(%s) api=%u.%u.%u rot=%d(%s,swap=%u,upd=%u) calkey=%u",
-             gAud.smartPaActive ? 1u : 0u,
-             gAud.smartPaActive ? "closed-loop-64fs" : "open-loop-32fs",
+             active ? 1u : 0u,
+             active ? "closed-loop-64fs" : "open-loop-32fs",
              gAud.r0LeftMohm, gAud.r0RightMohm, gAud.r0FromFile ? "file" : "default",
              gTfaS2.hasApiVer ? gTfaS2.apiVer[0] : 0u,
              gTfaS2.hasApiVer ? gTfaS2.apiVer[1] : 0u,
@@ -4666,6 +4786,13 @@ int sysctlSmartPaStatus(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
              gTfaS2.appliedOrient * 90, rotAuto ? "auto" : "manual",
              gTfaS2.appliedSwapped ? 1u : 0u, gTfaS2.rotUpdates, ck);
     return sysctl_handle_string(oidp, buf, sizeof(buf), req);
+}
+
+bool storeSmartPaSetting(volatile uint32_t *setting, uint32_t value) {
+    IOSimpleLockLock(gCmdLock);
+    const bool stored = gSmartPaBootFence.storeSettingLocked(setting, value);
+    IOSimpleLockUnlock(gCmdLock);
+    return stored;
 }
 
 int sysctlSmartPaRot(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
@@ -4682,8 +4809,8 @@ int sysctlSmartPaRot(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysct
     } else {
         return EINVAL;
     }
-    __atomic_store_n(&gTfaS2.overrideOrientPacked, newPacked, __ATOMIC_RELEASE);
-    if (!gAud.smartPaActive) return 0;
+    if (!storeSmartPaSetting(&gTfaS2.overrideOrientPacked, newPacked)) return EBUSY;
+    if (!smartPaActive()) return 0;
     if (gCmdApiLock) IOLockLock(gCmdApiLock);
     uint32_t seq0 = __atomic_load_n(&gTfaS2.rotDoneSeq, __ATOMIC_ACQUIRE);
     int rc = 0;
@@ -4708,8 +4835,8 @@ int sysctlSmartPaCalKey(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
     if (val < 0 || !opd2515_tfa9866_cnt::isValidAcdbTfaCalKey(static_cast<uint32_t>(val))) {
         return EINVAL;
     }
-    __atomic_store_n(&gTfaS2.calKey, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
-    if (!gAud.smartPaActive) return 0;
+    if (!storeSmartPaSetting(&gTfaS2.calKey, static_cast<uint32_t>(val))) return EBUSY;
+    if (!smartPaActive()) return 0;
     if (gCmdApiLock) IOLockLock(gCmdApiLock);
     uint32_t seq0 = __atomic_load_n(&gTfaS2.calKeyDoneSeq, __ATOMIC_ACQUIRE);
     int rc = 0;
@@ -4777,6 +4904,7 @@ void registerSmartPaSysctls() {
 }
 
 void runTfaResetOp() {
+    gTfaSlots = opd2515_tfa9866::SlotsState{};   // only a new runTfaInit() writes slots again
     uint32_t lvl = __atomic_load_n(&gTfaArgVal, __ATOMIC_ACQUIRE) ? 1u : 0u;
     static const uint32_t kGpios[2] = { 129u, 164u };
     for (uint32_t gpio : kGpios) {
@@ -4817,42 +4945,145 @@ void serviceStartupDelay(uint32_t ms) {
     waitUntil(ms, [] { return false; });
 }
 
-// ---- The sound chain rests while the system sleeps (Opd2515RprocProto.h, SoundRest) ----
-// The audio DSP can only sleep without a running graph, and it hung for good when the bus votes went away while it still worked.
+// ---- The sound chain rests while nobody uses it and while the system sleeps (Opd2515RprocProto.h, SoundRest) ----
+// The audio DSP can only sleep without a running graph, and it hung for good when the bus votes went away while it still worked. A rest takes
+// down the graphs, the bit clock and the amplifiers. The DSP keeps the buffer and its address space, so a stream that meets a rest is harmless.
 opd2515_rproc::SoundRest gSoundRest;
-volatile uint32_t gSoundSleep = 0, gSoundReady = 0;   // the system sleeps; the chain was up once
+volatile uint32_t gSoundRestOn = 0u;                                   // s6 tune sound.rest (default OFF per Hot-Toggle First)
+volatile uint32_t gSoundSleep = 0, gSoundReady = 0, gSoundQuiet = 0;   // the system sleeps; the chain was up once; all is down for this sleep
 uint64_t gSoundRetryMs = 0, gMicRetryMs = 0;
+uint32_t gSoundRests = 0, gSoundStarts = 0, gSoundFails = 0, gSoundUpMs = 0;
+volatile uint32_t gSoundWaits[2] = {}, gSoundWaitMs[2] = {}, gSoundWaitMax[2] = {}, gSoundLate[2] = {};   // programs that met a rest: playing, recording
 
-void soundRestTick() {   // worker thread only, like every other change of the graphs
+// ---- Non-blocking boot-time SmartPA S2 readiness gate (Opd2515Tfa9866Cnt.h) ----
+bool gSmartPaBootFwCached = false;
+
+__attribute__((noinline))
+void smartPaAutoStartTick() { // worker thread only
+    if (!gSmartPaBoot.isActive()) return;
+    if (gSmartPaBootFence.closed()) {
+        gSmartPaBoot.cancel();
+        return;
+    }
+    const uint64_t now = rprocNowMs();
+    if (gSmartPaBoot.shouldProbeVfs(now)) {
+        gSmartPaBoot.noteVfsProbed(now);
+        gSmartPaBootFwCached = tfaVfsFileExists("tfa98xx.cnt") &&
+                               tfaVfsFileExists("acdb_cal.acdb") &&
+                               tfaVfsFileExists("libtfadsp_sb7_0_rx.so") &&
+                               tfaVfsFileExists("libtfadsp_sb7_0_tx.so");
+    }
+    const bool snsSettled = opd2515_sensors_boot_settled() != 0;
+    const uint32_t slave = __atomic_load_n(&gEdges[OPD_EDGE_WPSS].slaveBits, __ATOMIC_ACQUIRE);
+    const int micSt = opd2515_mic_state();
+    opd2515_tfa9866_cnt::SmartPaBootInputs in{};
+    in.gprUp          = gGprUp;
+    in.soundReady     = (gSoundReady != 0u) && isAudioRunning();
+    in.sleeping       = (__atomic_load_n(&gSoundSleep, __ATOMIC_ACQUIRE) != 0u) || gSoundRest.play;
+    in.micBusy        = (micSt == 1);
+    in.wpssReady      = gWpssAfterSsctlDone && gEdges[OPD_EDGE_WPSS].glinkStarted &&
+                        (slave & (kSmp2pReady | kSmp2pFatal)) == kSmp2pReady;
+    in.sensorsSettled = snsSettled;
+    in.fwPresent      = gSmartPaBootFwCached;
+    in.smartPaActive  = smartPaActive();
+
+    // Do not overtake a queued WPSS restart. Only the decision is locked.
+    const uint64_t decisionMs = rprocNowMs();
+    IOSimpleLockLock(gCmdLock);
+    in.commandsPending = gCmdCount != 0u;
+    const auto action = gSmartPaBoot.step(decisionMs, in);
+    const bool claimed = action == opd2515_tfa9866_cnt::SmartPaBootAction::Start && gSmartPaBootFence.claim();
+    IOSimpleLockUnlock(gCmdLock);
+    switch (action) {
+    case opd2515_tfa9866_cnt::SmartPaBootAction::Start:
+        if (!claimed) break;
+        sm8845_usbcon_printf("[rproc] smartpa=1: peers settled (mic=%d wpss=%u sns=%u); starting SmartPA S2...\r\n",
+                             micSt, in.wpssReady ? 1u : 0u, in.sensorsSettled ? 1u : 0u);
+        runTfaS2Start();
+        gSmartPaBootFence.finish();
+        break;
+    case opd2515_tfa9866_cnt::SmartPaBootAction::GiveUp:
+        sm8845_usbcon_printf("[rproc] smartpa=1: firmware/peers not ready after %llums (fw=%u wpss=%u sns=%u mic=%d); staying on open-loop\r\n",
+                             (unsigned long long)opd2515_tfa9866_cnt::kSmartPaBootTimeoutMs,
+                             in.fwPresent ? 1u : 0u, in.wpssReady ? 1u : 0u,
+                             in.sensorsSettled ? 1u : 0u, micSt);
+        break;
+    case opd2515_tfa9866_cnt::SmartPaBootAction::Wait:
+        break;
+    }
+}
+
+// From a rest to a path that plays: first the graphs, with silence, then the amplifiers.
+bool soundPathUp() {
+    if (!runAudioStart()) return false;
+    if (gAmpsFromCnt) runTfaInit();   // a sleep ends the closed loop
+    else opd2515_tfa9866::slotsAwake(gTfaSlots);
+    runTfaPower(true);
+    return true;
+}
+
+// `rproc audio start` and the test tone: a rest has switched the amplifiers off as well.
+bool audioStartByHand() { return gSoundRest.play ? soundPathUp() : runAudioStart(); }
+
+__attribute__((noinline))
+void soundRestStep(bool sleeping) {
     using opd2515_rproc::SoundStep;
-    if (!gSoundReady || !gEdges[OPD_EDGE_ADSP].glinkStarted || !gGprUp) return;
-    const bool sleeping = __atomic_load_n(&gSoundSleep, __ATOMIC_ACQUIRE) != 0u;
-    const bool running = __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u;
-    switch (gSoundRest.step(sleeping, static_cast<uint32_t>(opd2515_mic_state()), running)) {
+    opd2515_rproc::SoundNow now = {};
+    now.ms = rprocNowMs();
+    now.sleeping = sleeping;
+    now.rest = __atomic_load_n(&gSoundRestOn, __ATOMIC_ACQUIRE) != 0u;
+    now.busy = gAud.smartPaActive || __atomic_load_n(&gAud.beepFramesLeft, __ATOMIC_ACQUIRE) != 0u;
+    now.running = __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u;
+    now.micState = static_cast<uint32_t>(opd2515_mic_state());
+    now.micFlows = opd2515_mic_flows() != 0;
+    now.users = __atomic_load_n(&gSoundRest.users, __ATOMIC_SEQ_CST);
+    switch (gSoundRest.step(now)) {
     case SoundStep::StopMic:
         gMicRetryMs = 0;
         opd2515_mic_want(0);
         break;
     case SoundStep::StartMic:
-        if (rprocNowMs() < gMicRetryMs) break;
-        gMicRetryMs = rprocNowMs() + 10000u;
+        if (now.ms < gMicRetryMs) break;
+        gMicRetryMs = now.ms + 10000u;
         opd2515_mic_want(1);
         break;
     case SoundStep::StopPlay:
+        opd2515_tfa9866::slotsAsleep(gTfaSlots);
         runTfaPower(false);
         audioGraphsDown(true);
+        gSoundRests++;
+        gSoundRetryMs = gMicRetryMs = 0;
+        sm8845_usbcon_printf("[rproc] sound rests (%s)\r\n", sleeping ? "system sleep" : "nobody plays or records");
         break;
     case SoundStep::StartPlay:
-        if (rprocNowMs() < gSoundRetryMs) break;
-        if (runAudioStart()) {
-            if (gAmpsFromCnt) runTfaInit();   // a sleep ends the closed loop
-            runTfaPower(true);
+        if (now.ms < gSoundRetryMs) break;
+        if (soundPathUp()) {
+            gSoundStarts++;
+            gSoundUpMs = static_cast<uint32_t>(rprocNowMs() - now.ms);
         } else {
+            gSoundFails++;
             gSoundRetryMs = rprocNowMs() + 5000u;
         }
         break;
     case SoundStep::None: break;
     }
+}
+
+void soundRestTick() {   // worker thread only, like every other change of the graphs
+    gSoundRest.hear();
+    const bool sleeping = __atomic_load_n(&gSoundSleep, __ATOMIC_ACQUIRE) != 0u;
+    if (gSoundReady && gEdges[OPD_EDGE_ADSP].glinkStarted && gGprUp) soundRestStep(sleeping);
+    if (sleeping && opd2515_rproc::SoundRest::quiet(static_cast<uint32_t>(opd2515_mic_state()), __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u)) {
+        __atomic_store_n(&gSoundQuiet, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+__attribute__((noinline))
+void soundRestStatus() {
+    sm8845_usbcon_printf("[rproc] audio: rest on=%u down=0x%x users=0x%x mic=%d rests=%u starts=%u fails=%u micfails=%u up=%ums; "
+                         "waited play=%u last=%ums max=%ums late=%u, mic=%u last=%ums max=%ums late=%u\r\n",
+                         gSoundRestOn, gSoundRest.down, gSoundRest.users, opd2515_mic_state(), gSoundRests, gSoundStarts, gSoundFails, opd2515_mic_fails(), gSoundUpMs,
+                         gSoundWaits[0], gSoundWaitMs[0], gSoundWaitMax[0], gSoundLate[0], gSoundWaits[1], gSoundWaitMs[1], gSoundWaitMax[1], gSoundLate[1]);
 }
 
 void rprocThread(void *, wait_result_t) {
@@ -4891,15 +5122,8 @@ void rprocThread(void *, wait_result_t) {
             unsigned smartpaBoot = 0;
             PE_parse_boot_argn("smartpa", &smartpaBoot, sizeof(smartpaBoot));
             if (smartpaBoot == 1u && gGprUp) {
-                for (unsigned w = 0u; w < 25u; ++w) {
-                    if (tfaVfsFileExists("tfa98xx.cnt")) break;
-                    serviceStartupDelay(1000u);
-                }
-                if (tfaVfsFileExists("tfa98xx.cnt")) {
-                    runTfaS2Start();
-                } else {
-                    sm8845_usbcon_printf("[rproc] smartpa=1: firmware absent after 25s; staying on open-loop\r\n");
-                }
+                gSmartPaBootFwCached = false;
+                gSmartPaBoot.arm(rprocNowMs());
             }
         }
     }
@@ -4933,9 +5157,9 @@ void rprocThread(void *, wait_result_t) {
         case kCmdTfaDown:     runTfaPower(false); break;
         case kCmdTfaRst:      runTfaResetOp(); break;
         case kCmdAudioProbe:  runAudioGraphProbe(); break;
-        case kCmdAudioStart:  (void)runAudioStart(); break;
-        case kCmdAudioStop:   runAudioStop(); break;
-        case kCmdAudioStatus: runAudioStatus(); break;
+        case kCmdAudioStart:  (void)audioStartByHand(); break;
+        case kCmdAudioStop:   gSoundRest.play = false; runAudioStop(); break;   // stays off
+        case kCmdAudioStatus: runAudioStatus(); soundRestStatus(); break;
         case kCmdSpeakerUp:
             if (!gEdges[OPD_EDGE_ADSP].glinkStarted) runAdspBringup();
             waitUntil(4000, [] { return gGprUp; });
@@ -4949,7 +5173,7 @@ void rprocThread(void *, wait_result_t) {
             if (ms < 100u) ms = 100u;
             if (ms > 5000u) ms = 5000u;
             if (!__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) {
-                if (!runAudioStart()) break;
+                if (!audioStartByHand()) break;
             }
             uint32_t fr = ms * 48u;
             gAud.beepTotalFrames = fr;
@@ -4972,12 +5196,14 @@ void rprocThread(void *, wait_result_t) {
         case kCmdTfaS2Cmd:      runTfaS2CmdProbe(); break;
         default: break;
         }
+        runTfaSlots();
 
         if (__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) {
             audioPumpTick();
         }
         dpAudioTick();
         soundRestTick();
+        smartPaAutoStartTick();
 
         bool hasQueuedCmd = false;
         if (gCmdLock) {
@@ -4989,9 +5215,10 @@ void rprocThread(void *, wait_result_t) {
         for (unsigned i = 0; i < gClientCount; ++i) pending |= (gClients[i].count != 0);
         const bool dpFast = (__atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE) == 2u) ||
                             (__atomic_load_n(&gDpAud.allowed, __ATOMIC_ACQUIRE) && opd2515_audio_dp_is_running());
-        uint32_t waitMs = hasQueuedCmd ? 0u
+        const uint32_t soundMs = gSoundRest.waitMs(gSoundRestOn != 0u);
+        uint32_t waitMs = (hasQueuedCmd || soundMs == 0u) ? 0u
                         : ((__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) || dpFast) ? 5u
-                        : (pending ? 200u : (gSoundRest.play || gSoundRest.mic ? 1000u : 5000u)));
+                        : (pending ? 200u : ((gSmartPaBoot.isActive() && soundMs > 1000u) ? 1000u : soundMs)));
         uint32_t bits = waitEvents(waitMs);
         if (pending) bits |= kEvSend;
         if (bits) serviceEvents(bits);
@@ -5135,12 +5362,18 @@ int cmdRproc(const char *line) {
             const char *p = arg + 8;
             while (*p == ' ' || *p == '\t') p++;
             if (strcmp(p, "auto") == 0) {
-                __atomic_store_n(&gTfaS2.overrideOrientPacked, 0u, __ATOMIC_RELEASE);
+                if (!storeSmartPaSetting(&gTfaS2.overrideOrientPacked, 0u)) {
+                    sm8845_usbcon_printf("[rproc] SmartPA boot transition busy, retry later\r\n");
+                    return 1;
+                }
                 cmd = kCmdTfaS2Rot;
             } else {
                 uint32_t deg = 0u;
                 if (parseDecTok(&p, &deg) && (deg == 0u || deg == 90u || deg == 180u || deg == 270u)) {
-                    __atomic_store_n(&gTfaS2.overrideOrientPacked, (deg / 90u) + 1u, __ATOMIC_RELEASE);
+                    if (!storeSmartPaSetting(&gTfaS2.overrideOrientPacked, (deg / 90u) + 1u)) {
+                        sm8845_usbcon_printf("[rproc] SmartPA boot transition busy, retry later\r\n");
+                        return 1;
+                    }
                     cmd = kCmdTfaS2Rot;
                 } else {
                     sm8845_usbcon_printf("\r\n[rproc] usage: rproc tfa rot [auto|0|90|180|270]\r\n");
@@ -5152,7 +5385,7 @@ int cmdRproc(const char *line) {
             const uint32_t sns = __atomic_load_n(&gTfaS2.sensorOrientPacked, __ATOMIC_ACQUIRE);
             sm8845_usbcon_printf(
                 "\r\n[rproc] tfa rot: active=%u applied=%ddeg(swap=%u,upd=%u) override=%s sensor=%ddeg\r\n",
-                gAud.smartPaActive ? 1u : 0u, gTfaS2.appliedOrient * 90,
+                smartPaActive() ? 1u : 0u, gTfaS2.appliedOrient * 90,
                 gTfaS2.appliedSwapped ? 1u : 0u, gTfaS2.rotUpdates,
                 ovr ? "manual" : "auto",
                 (sns >= 1u && sns <= 4u) ? static_cast<int>((sns - 1u) * 90u) : -1);
@@ -5166,7 +5399,10 @@ int cmdRproc(const char *line) {
                 sm8845_usbcon_printf("\r\n[rproc] usage: rproc tfa calkey <0|2|3|4|5|7>\r\n");
                 return 1;
             }
-            __atomic_store_n(&gTfaS2.calKey, key, __ATOMIC_RELEASE);
+            if (!storeSmartPaSetting(&gTfaS2.calKey, key)) {
+                sm8845_usbcon_printf("[rproc] SmartPA boot transition busy, retry later\r\n");
+                return 1;
+            }
             cmd = kCmdTfaS2CalKey;
         } else {
             sm8845_usbcon_printf("\r\n[rproc] tfa calkey: req=%u applied=%u (valid: 0,2,3,4,5,7)\r\n",
@@ -5741,15 +5977,52 @@ extern "C" int opd2515_smem_peek(uint16_t remote, uint16_t item, uint32_t *words
     return static_cast<int>(size);
 }
 
-// The system goes to sleep (1): stop the graphs now, also under a client that did not stop. It is back (0): start them again.
+// A program is about to play or record (SoundUse). Waits until the chain is up if it rests, so the program's own clock starts after that.
+// Not up in time (the worker restarts another processor, the DSP does not answer): it starts all the same and is heard as soon as the chain is up.
+// Without the audio part of the DSP there is nothing to wait for.
+extern "C" int opd2515_audio_use(uint32_t who) {
+    if (gSoundRest.use(who)) return 0;
+    const uint32_t mic = (who & opd2515_rproc::kSoundMic) != 0u ? 1u : 0u, limit = mic ? 3000u : 1500u;
+    const uint64_t start = rprocNowMs();
+    uint32_t ms = 0;
+    wakeWorker(kEvCmd);
+    while (!gSoundRest.up(who) && ms < limit && gGprUp && __atomic_load_n(&gSoundSleep, __ATOMIC_ACQUIRE) == 0u) {
+        IOSleep(2);
+        ms = static_cast<uint32_t>(rprocNowMs() - start);
+    }
+    const bool late = ms >= limit;
+    gSoundWaits[mic] = gSoundWaits[mic] + 1u;
+    gSoundWaitMs[mic] = ms;
+    if (ms > gSoundWaitMax[mic]) gSoundWaitMax[mic] = ms;
+    if (!late) return 0;
+    gSoundLate[mic] = gSoundLate[mic] + 1u;
+    sm8845_usbcon_printf("[rproc] sound: not up after %u ms, the program starts anyway (users=0x%x)\r\n", ms, gSoundRest.users);
+    return -60;
+}
+
+extern "C" void opd2515_audio_leave(uint32_t who) { gSoundRest.leave(who); }
+
+extern "C" void opd2515_audio_tune_rest(uint32_t on) {
+    __atomic_store_n(&gSoundRestOn, on, __ATOMIC_RELEASE);
+    gSoundRest.call();
+    wakeWorker(kEvCmd);
+}
+
+// The system goes to sleep (1): stop the graphs now, also under a client that did not stop. It is back (0): start them again for who needs them.
+// Only the worker can say that all is down: while it opens the chain, nothing seems to run either.
 extern "C" int opd2515_audio_sleep(int sleeping) {
+    if (sleeping) {
+        (void)gSmartPaBootFence.cancel();
+        __atomic_store_n(&gSoundQuiet, 0u, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&gSoundSleep, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
     if (!gSoundReady) return 0;
     if (sleeping) opd2515_mic_clocks_off();
+    gSoundRest.call();
     wakeWorker(kEvCmd);
     if (!sleeping) return 0;
     for (uint32_t ms = 0; ms < 4000u; ms += 10u) {
-        if (opd2515_rproc::SoundRest::quiet(static_cast<uint32_t>(opd2515_mic_state()), __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u)) return 0;
+        if (!gSmartPaBootFence.busy() && __atomic_load_n(&gSoundQuiet, __ATOMIC_ACQUIRE) != 0u) return 0;
         IOSleep(10);
     }
     return -60;
@@ -6033,7 +6306,8 @@ extern "C" int opd2515_adsp_send_gpr_raw(const uint8_t *pkt, uint32_t len) {
 }
 
 extern "C" int opd2515_adsp_get_audio_dma(uint8_t **out_dma_va, uint64_t *out_dsp_addr, uint32_t *out_map_handle) {
-    if (!gAud.dmaVa || !gAud.mapHandle) return -19;
+    // The buffer outlives the playback chain, but the microphone needs that chain's bit clock too.
+    if (!gAud.dmaVa || !gAud.mapHandle || __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) == 0u) return -19;
     if (out_dma_va)     *out_dma_va = gAud.dmaVa;
     if (out_dsp_addr)   *out_dsp_addr = kAudioDspAddr;
     if (out_map_handle) *out_map_handle = gAud.mapHandle;
@@ -6148,13 +6422,25 @@ extern "C" void opd2515_rproc_dp_audio_get_stats(uint32_t *out_state, uint64_t *
     if (out_errs)  *out_errs  = gDpAud.writeErrs;
 }
 
+// A manual sensor attach/detach must win the same race as the SmartPA toggle.
+extern "C" int opd2515_smartpa_cancel_boot(void) {
+    return gSmartPaBootFence.cancel() ? 1 : 0;
+}
+
 extern "C" void opd2515_rproc_notify_orientation(int32_t orient) {
     if (orient < 0 || orient > 3) return;
     __atomic_store_n(&gTfaS2.sensorOrientPacked, static_cast<uint32_t>(orient) + 1u, __ATOMIC_RELEASE);
-    if (!gAud.smartPaActive) return;
+    if (!smartPaActive()) return;
     if (__atomic_load_n(&gTfaS2.overrideOrientPacked, __ATOMIC_ACQUIRE) != 0u) return;
     if (gTfaS2.rotApplied && gTfaS2.appliedOrient == orient) return;
     if (enqueueCmd(kCmdTfaS2Rot)) wakeWorker(kEvCmd);
+}
+
+// The rproc loop compares the rotation with the slots the amplifiers hold on every pass (runTfaSlots), so a change
+// cannot be dropped like a command in the bounded ring; the wake-up only makes it prompt.
+extern "C" void opd2515_rproc_notify_display_rotation(uint32_t rot) {
+    if (__atomic_exchange_n(&gTfaDisplayRot, rot & 3u, __ATOMIC_ACQ_REL) == (rot & 3u)) return;
+    wakeWorker(kEvCmd);
 }
 
 extern "C" void opd2515_rproc_init(void) {

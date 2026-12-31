@@ -176,16 +176,115 @@ static void testOffThatFails() {
     EXPECT_EQ(tries.pauseMs(), 500u);
 }
 
+// A torch and its watchdog, which looks twice a second, with the driver's own decisions.
+struct Torch {
+    TorchDark   dark;
+    FlashHealth health = { 0x00u, 0x00u, 0x00u };
+    bool        burns = false;
+    uint64_t    ms = 1000ULL, onSinceMs = 0ULL;
+    uint32_t    limitSec = 0u;
+
+    FlashRejectReason on(uint32_t sec) {
+        const FlashIdentity id = { 0x01u, 0x18u, 0x07u };
+        const TorchPlan p = buildTorchPlan(100u, sec, dark.screenOff, true, id, health);
+        if (p.enable) { burns = true; onSinceMs = ms; limitSec = p.clampedTimeoutSec; }
+        return p.reason;
+    }
+    void screen(bool off)  { dark.screenOff = off; if (dark.goesOut(false)) burns = false; }
+    void setting(bool on_) { dark.keepOn = on_;    if (dark.goesOut(false)) burns = false; }
+    void deepSleep()       { if (dark.goesOut(true)) burns = false; }
+    void coverCloses()     { if (dark.goesOut(true)) burns = false; screen(true); }
+    void pass(uint32_t sec) {
+        for (const uint64_t end = ms + sec * 1000ULL; ms < end; ms += 500ULL) {
+            const bool faulty = (health.status2 & kSt2ThermMask) != 0u || hasLed0Fault(health.status1);
+            if (burns && (isWatchdogExpired(ms, onSinceMs, limitSec) || faulty)) burns = false;
+        }
+    }
+};
+
+static void testTorchBehindADarkScreen() {
+    // The power key: dark, lit, dark again (with torch.dark enabled). The light stays, and none of it makes the three minutes longer.
+    Torch key;
+    key.setting(true);
+    EXPECT_EQ(key.on(0u), kFlashOk);
+    key.pass(60u); key.screen(true);
+    EXPECT_TRUE(key.burns);
+    key.pass(60u); key.screen(false); key.pass(30u); key.screen(true);
+    EXPECT_TRUE(key.burns);
+    key.pass(29u);
+    EXPECT_TRUE(key.burns);          // 179 s after it was switched on
+    key.pass(2u);
+    EXPECT_TRUE(!key.burns);
+    EXPECT_EQ(key.on(0u), kFlashErrDisplaySleep);   // and nothing lights it in the dark
+    key.screen(false);
+    EXPECT_EQ(key.on(0u), kFlashOk);
+
+    // Default off: as before, it goes out with the screen; also when the setting changes in the dark.
+    Torch off;
+    EXPECT_TRUE(!off.dark.keepOn);
+    EXPECT_EQ(off.on(0u), kFlashOk);
+    EXPECT_TRUE(off.burns);
+    off.screen(true);
+    EXPECT_TRUE(!off.burns);
+    Torch changed;
+    changed.setting(true);
+    (void)changed.on(0u); changed.screen(true); changed.setting(false);
+    EXPECT_TRUE(!changed.burns);
+
+    // Heat (each of the three bits) and a broken LED put it out in the dark within a second.
+    static const FlashHealth kBad[] = { { 0x00u, 0x10u, 0x00u }, { 0x00u, 0x20u, 0x00u }, { 0x00u, 0x40u, 0x00u }, { 0x01u, 0x00u, 0x00u }, { 0x80u, 0x00u, 0x00u } };
+    for (const FlashHealth &bad : kBad) {
+        Torch hot;
+        hot.setting(true);
+        (void)hot.on(0u); hot.screen(true); hot.pass(10u);
+        EXPECT_TRUE(hot.burns);
+        hot.health = bad;
+        hot.pass(1u);
+        EXPECT_TRUE(!hot.burns);
+    }
+
+    // A battery that sags: no new torch. One that burns keeps its limit, dark or lit, as before.
+    Torch low;
+    low.setting(true);
+    (void)low.on(60u); low.screen(true);
+    low.health.status2 = kSt2VphDroopMask;
+    low.pass(59u);
+    EXPECT_TRUE(low.burns);
+    low.pass(2u);
+    EXPECT_TRUE(!low.burns);
+    low.screen(false);
+    EXPECT_EQ(low.on(60u), kFlashErrVphDroop);
+
+    // A deep sleep, with every state of screen and setting: always out.
+    for (unsigned i = 0u; i < 4u; ++i) {
+        Torch t;
+        (void)t.on(kTorchMaxSec);
+        t.dark.screenOff = (i & 1u) != 0u;
+        t.dark.keepOn = (i & 2u) != 0u;
+        t.deepSleep();
+        EXPECT_TRUE(!t.burns);
+        // The cover closes on it, also behind a screen that the power key had made dark before.
+        Torch c;
+        (void)c.on(kTorchMaxSec);
+        c.dark.screenOff = (i & 1u) != 0u;
+        c.dark.keepOn = (i & 2u) != 0u;
+        c.coverCloses();
+        EXPECT_TRUE(!c.burns);
+        EXPECT_EQ(c.on(0u), kFlashErrDisplaySleep);
+    }
+}
+
 int main() {
     testOffThatFails();
     testStockAndroidTorchDiffVector();
     testHardSafetyClampsAndLevels();
     testFaultAndGuardrailRefusals();
     testOffWatchdogAndFlashTimer();
+    testTorchBehindADarkScreen();
     if (gFail != 0) {
         std::fprintf(stderr, "flash_host_test: %d failure(s)\n", gFail);
         return 1;
     }
-    std::printf("flash_host_test: ALL 4 SUITES PASSED (PM8550 MVFlash 4-CH E3 verified)\n");
+    std::printf("flash_host_test: ALL 5 SUITES PASSED (PM8550 MVFlash 4-CH E3 verified)\n");
     return 0;
 }

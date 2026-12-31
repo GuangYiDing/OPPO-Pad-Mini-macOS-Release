@@ -55,6 +55,13 @@ static int kernelReady(void) {
     return sysctlbyname("kern.opd2515.sleep_status", text, &len, NULL, 0) == 0 && strncmp(text, "stage=2 ", 8) == 0;
 }
 
+// The torch may burn on behind a dark screen, but not in a sleep. It goes off by itself after some minutes.
+static int torchOn(void) {
+    int level = 0;
+    size_t len = sizeof(level);
+    return sysctlbyname("kern.opd2515.torch_level", &level, &len, NULL, 0) == 0 && level > 0;
+}
+
 static int onBattery(void) {
     CFTypeRef info = IOPSCopyPowerSourcesInfo();
     if (!info) return 0;
@@ -155,6 +162,7 @@ int main(int argc, char **argv) {
             if (!kernelReady()) { say("stays awake", "the kernel has no deep sleep (kern.opd2515.sleep_status)"); continue; }
             if (!ac && !onBattery()) { say("stays awake", "external power"); continue; }
             if (busy(who, sizeof(who))) { say("stays awake", who); continue; }
+            if (torchOn()) { say("stays awake", "the torch is on"); continue; }
             if (usbDevice()) { say("stays awake", "a USB device is connected"); continue; }
             if (dry) { say("would sleep", ""); continue; }
             freeAudio();

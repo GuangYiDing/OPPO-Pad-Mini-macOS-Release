@@ -31,17 +31,21 @@
 #include "../OPDFace/OPDFaceCore.h"
 #include "../OPDUnlock/OPDCurtainPolicy.h"
 #include "../OPDUnlock/OPDIdleDisplayStatus.h"
+#include "OPDRawHdIsp.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 
 using namespace opd2515_cam;
 using namespace opd2515_cam_client;
 using namespace opd2515_isp;
+using namespace opd2515_hd;
 
 // Drift guards: OPDCameraFormatList.h constants must equal the SDK FourCC values.
 static_assert(opdcamera::kOpdCameraTransportBuiltIn == static_cast<uint32_t>(kIOAudioDeviceTransportTypeBuiltIn),
@@ -73,24 +77,44 @@ public:
         return client_.getCaps(out);
     }
 
-    bool acquireStream(CamId cam, uint32_t mode, OPDCameraStreamSource *owner, CamStreamInfo *outInfo) {
+    uint32_t clampMode(uint32_t reqMode) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!client_.isOpen() && !client_.open()) return kCamModeBinned;
+        return client_.supportsFullRes() ? reqMode : kCamModeBinned;
+    }
+
+    bool acquireStream(CamId cam, uint32_t reqMode, OPDCameraStreamSource *owner,
+                       CamStreamInfo *outInfo, uint32_t *outActualMode = nullptr) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!client_.open()) {
+            return false;
+        }
+        const uint32_t mode = client_.supportsFullRes() ? reqMode : kCamModeBinned;
         if (faceBridgeActive_) {
             // Desktop CMIO client preempts lockscreen face bridge cleanly.
             faceBridgeActive_ = false;
             client_.stopStream(activeCam_);
         }
-        if (activeOwner_ != nullptr && (activeOwner_ != owner || activeMode_ != mode || activeCam_ != cam)) {
+        if (activeOwner_ == owner && activeCam_ == cam && activeMode_ == mode) {
+            if (outInfo) *outInfo = activeInfo_;
+            if (outActualMode) *outActualMode = activeMode_;
+            return true;
+        }
+        if (activeOwner_ != nullptr) {
             // Preempt previous device or switch sensor mode cleanly (single CSID0/TFE0 pipeline)
             client_.stopStream(activeCam_);
             activeOwner_ = nullptr;
         }
-        if (!client_.startStream(cam, outInfo, mode)) {
+        CamStreamInfo info = {};
+        if (!client_.startStream(cam, &info, mode)) {
             return false;
         }
         activeCam_   = cam;
         activeMode_  = mode;
+        activeInfo_  = info;
         activeOwner_ = owner;
+        if (outInfo) *outInfo = info;
+        if (outActualMode) *outActualMode = mode;
         return true;
     }
 
@@ -107,11 +131,15 @@ public:
         if (activeOwner_ != nullptr || faceBridgeActive_) {
             return false; // never preempt desktop camera apps or overlap bridge sessions
         }
-        if (!client_.startStream(kCamFront, outInfo)) {
+        CamStreamInfo info = {};
+        if (!client_.startStream(kCamFront, &info, kCamModeBinned)) {
             return false;
         }
         activeCam_        = kCamFront;
+        activeMode_       = kCamModeBinned;
+        activeInfo_       = info;
         faceBridgeActive_ = true;
+        if (outInfo) *outInfo = info;
         return true;
     }
 
@@ -133,8 +161,8 @@ public:
         return client_.waitFrame(lastSeq, timeoutMs, ev);
     }
 
-    const uint8_t *slotData(uint32_t slotIdx) {
-        return client_.slotData(slotIdx);
+    const uint8_t *slotData(uint32_t slotIdx, uint32_t expectedSlotBytes = 0u) {
+        return client_.slotData(slotIdx, expectedSlotBytes);
     }
 
     const Opd2515CamShmHeader *header() {
@@ -151,6 +179,7 @@ private:
     OPDCameraClient          client_;
     CamId                    activeCam_        = kCamFront;
     uint32_t                 activeMode_       = kCamModeBinned;
+    CamStreamInfo            activeInfo_       = {};
     OPDCameraStreamSource   *activeOwner_      = nullptr;
     bool                     faceBridgeActive_ = false;
 };
@@ -314,8 +343,14 @@ private:
         props.activeFormatIndex = @(_activeFormatIdx);
     }
     if ([properties containsObject:CMIOExtensionPropertyStreamFrameDuration]) {
-        std::lock_guard<std::mutex> plk(_poolMu);
-        const bool isFull = (desiredModeForFormat(_camId, _outW, _outH) == kCamModeFull);
+        uint32_t w = 0u, h = 0u;
+        {
+            std::lock_guard<std::mutex> plk(_poolMu);
+            w = _outW;
+            h = _outH;
+        }
+        const uint32_t effMode = HardwareCoordinator::shared().clampMode(desiredModeForFormat(_camId, w, h));
+        const bool isFull = (effMode == kCamModeFull);
         CMTime dur = CMTimeMake(1, isFull ? 20 : 30);
         props.frameDuration = CFBridgingRelease(CMTimeCopyAsDictionary(dur, kCFAllocatorDefault));
     }
@@ -350,6 +385,7 @@ private:
     const bool mirrorX        = false;   // as from a Mac's own camera: programs mirror the front picture in their own preview, the others in a call get it as it is
     uint64_t lastSeq = 0ULL;
     opd2515_isp::hd::initHdIspState(&_isp);
+    std::unique_ptr<HdPipeline> rows; // OPDRawHdIsp.h, made when the first picture of 1920x1080 or 1280x720 is wanted
 
     while (_running.load(std::memory_order_relaxed)) {
         if (!HardwareCoordinator::shared().isOwner(self)) {
@@ -361,15 +397,17 @@ private:
             reqOutW = _outW;
             reqOutH = _outH;
         }
-        const uint32_t wantMode = desiredModeForFormat(_camId, reqOutW, reqOutH);
+        const uint32_t wantMode = HardwareCoordinator::shared().clampMode(
+            desiredModeForFormat(_camId, reqOutW, reqOutH));
         if (wantMode != _activeHwMode) {
             CamStreamInfo newInfo = {};
-            if (HardwareCoordinator::shared().acquireStream(_camId, wantMode, self, &newInfo)) {
+            uint32_t actualMode = kCamModeBinned;
+            if (HardwareCoordinator::shared().acquireStream(_camId, wantMode, self, &newInfo, &actualMode)) {
                 _hwInfo = newInfo;
-                _activeHwMode = wantMode;
+                _activeHwMode = actualMode;
                 lastSeq = 0ULL;
                 os_log(gLog, "cam=%u live-switched sensor mode -> %u (%ux%u)",
-                       static_cast<unsigned>(_camId), wantMode, _hwInfo.width, _hwInfo.height);
+                       static_cast<unsigned>(_camId), actualMode, _hwInfo.width, _hwInfo.height);
             } else {
                 usleep(20000);
                 continue;
@@ -383,9 +421,12 @@ private:
             usleep(10000);
             continue;
         }
+        if (!HardwareCoordinator::shared().isOwner(self)) {
+            break; // preempted while blocked in waitFrame; never read another stream's slot stride
+        }
         lastSeq = ev.seq;
 
-        const uint8_t *raw = HardwareCoordinator::shared().slotData(ev.slotIdx);
+        const uint8_t *raw = HardwareCoordinator::shared().slotData(ev.slotIdx, _hwInfo.slotBytes);
         if (!raw) continue;
 
         CVPixelBufferRef pb = nullptr;
@@ -403,11 +444,6 @@ private:
         const uint32_t hwW = _hwInfo.width;
         const uint32_t hwH = _hwInfo.height;
         const uint32_t hwStride = _hwInfo.stride;
-        if (_unpacked.size() < static_cast<size_t>(hwW) * hwH) {
-            _unpacked.resize(static_cast<size_t>(hwW) * hwH);
-        }
-        uint16_t *bayerPtr = _unpacked.data();
-
         if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
             uint8_t *dstY  = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
             uint8_t *dstUV = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
@@ -416,45 +452,66 @@ private:
             const uint32_t rotCw = computeUprightRotationCw(_camId, ev.displayRotDeg);
 
             constexpr size_t kSlices = 6;
-            dispatch_apply(kSlices, ispQueue, ^(size_t s) {
-                const uint32_t y0 = static_cast<uint32_t>((s * hwH) / kSlices);
-                const uint32_t y1 = (s + 1 == kSlices) ? hwH : static_cast<uint32_t>(((s + 1) * hwH) / kSlices);
-                opd2515_isp::hd::unpackRaw10Slice(raw, hwW, hwH, hwStride, blackLevel, bayerPtr, y0, y1);
-            });
-
             AwbAccum sliceAwb[kSlices] = {};
             AwbAccum *sliceAwbPtr = sliceAwb;
             const IspState ispSnap = _isp;
             const IspState *ispSnapPtr = &ispSnap;
 
-            if (opd2515_isp::hd::isDirect1To1Path(hwW, hwH, rotCw, outW, outH)) {
-                dispatch_apply(kSlices, ispQueue, ^(size_t s) {
-                    const uint32_t y0 = (static_cast<uint32_t>((s * outH) / kSlices)) & ~1u;
-                    const uint32_t y1 = (s + 1 == kSlices)
-                        ? outH : ((static_cast<uint32_t>(((s + 1) * outH) / kSlices)) & ~1u);
-                    opd2515_isp::hd::demosaicDirect1To1ToNv12Slice(
-                        bayerPtr, hwW, hwH, rotCw, dstY, yStride, dstUV, uvStride,
-                        y0, y1, ispSnapPtr, &sliceAwbPtr[s], mirrorX);
+            HdPipeline *pipe = nullptr;
+            if (isHdFormat(outW, outH)) {
+                if (!rows) rows.reset(new (std::nothrow) HdPipeline());
+                if (rows && rows->prepare(hwW, hwH, hwStride, blackLevel, rotCw, mirrorX, outW, outH)) pipe = rows.get();
+            }
+            if (pipe) {
+                // 1920x1080 and 1280x720: row by row, and only the part of the frame that is shown
+                static_assert(kHdSlices <= kSlices, "each slice has its colour sums");
+                const HdFrame frame = pipe->frame(raw, ispSnap);
+                const HdFrame *framePtr = &frame;
+                fillHdBars(pipe->plan, dstY, yStride, dstUV, uvStride);
+                dispatch_apply(kHdSlices, ispQueue, ^(size_t s) {
+                    renderHdSlice(pipe->plan, *framePtr, static_cast<uint32_t>(s), kHdSlices, &pipe->scratch[s],
+                                  dstY, yStride, dstUV, uvStride, &sliceAwbPtr[s]);
                 });
             } else {
-                const size_t rgbBytes = static_cast<size_t>(hwW) * hwH * 3u;
-                if (_rgbScratch.size() < rgbBytes) _rgbScratch.resize(rgbBytes);
-                uint8_t *rgbPtr = _rgbScratch.data();
-
+                if (_unpacked.size() < static_cast<size_t>(hwW) * hwH) {
+                    _unpacked.resize(static_cast<size_t>(hwW) * hwH);
+                }
+                uint16_t *bayerPtr = _unpacked.data();
                 dispatch_apply(kSlices, ispQueue, ^(size_t s) {
                     const uint32_t y0 = static_cast<uint32_t>((s * hwH) / kSlices);
                     const uint32_t y1 = (s + 1 == kSlices) ? hwH : static_cast<uint32_t>(((s + 1) * hwH) / kSlices);
-                    opd2515_isp::hd::demosaicBayerToRgb888Slice(
-                        bayerPtr, hwW, hwH, rgbPtr, y0, y1, ispSnapPtr, &sliceAwbPtr[s]);
+                    opd2515_isp::hd::unpackRaw10Slice(raw, hwW, hwH, hwStride, blackLevel, bayerPtr, y0, y1);
                 });
-                dispatch_apply(kSlices, ispQueue, ^(size_t s) {
-                    const uint32_t y0 = (static_cast<uint32_t>((s * outH) / kSlices)) & ~1u;
-                    const uint32_t y1 = (s + 1 == kSlices)
-                        ? outH : ((static_cast<uint32_t>(((s + 1) * outH) / kSlices)) & ~1u);
-                    opd2515_isp::hd::scaleRotateRgb888ToNv12Slice(
-                        rgbPtr, hwW, hwH, rotCw, dstY, yStride, dstUV, uvStride,
-                        outW, outH, y0, y1, mirrorX);
-                });
+
+                if (opd2515_isp::hd::isDirect1To1Path(hwW, hwH, rotCw, outW, outH)) {
+                    dispatch_apply(kSlices, ispQueue, ^(size_t s) {
+                        const uint32_t y0 = (static_cast<uint32_t>((s * outH) / kSlices)) & ~1u;
+                        const uint32_t y1 = (s + 1 == kSlices)
+                            ? outH : ((static_cast<uint32_t>(((s + 1) * outH) / kSlices)) & ~1u);
+                        opd2515_isp::hd::demosaicDirect1To1ToNv12Slice(
+                            bayerPtr, hwW, hwH, rotCw, dstY, yStride, dstUV, uvStride,
+                            y0, y1, ispSnapPtr, &sliceAwbPtr[s], mirrorX);
+                    });
+                } else {
+                    const size_t rgbBytes = static_cast<size_t>(hwW) * hwH * 3u;
+                    if (_rgbScratch.size() < rgbBytes) _rgbScratch.resize(rgbBytes);
+                    uint8_t *rgbPtr = _rgbScratch.data();
+
+                    dispatch_apply(kSlices, ispQueue, ^(size_t s) {
+                        const uint32_t y0 = static_cast<uint32_t>((s * hwH) / kSlices);
+                        const uint32_t y1 = (s + 1 == kSlices) ? hwH : static_cast<uint32_t>(((s + 1) * hwH) / kSlices);
+                        opd2515_isp::hd::demosaicBayerToRgb888Slice(
+                            bayerPtr, hwW, hwH, rgbPtr, y0, y1, ispSnapPtr, &sliceAwbPtr[s]);
+                    });
+                    dispatch_apply(kSlices, ispQueue, ^(size_t s) {
+                        const uint32_t y0 = (static_cast<uint32_t>((s * outH) / kSlices)) & ~1u;
+                        const uint32_t y1 = (s + 1 == kSlices)
+                            ? outH : ((static_cast<uint32_t>(((s + 1) * outH) / kSlices)) & ~1u);
+                        opd2515_isp::hd::scaleRotateRgb888ToNv12Slice(
+                            rgbPtr, hwW, hwH, rotCw, dstY, yStride, dstUV, uvStride,
+                            outW, outH, y0, y1, mirrorX);
+                    });
+                }
             }
 
             const opd2515_isp::hd::ActiveRect ar =
@@ -542,7 +599,8 @@ private:
         startH = _outH;
     }
     const uint32_t mode = desiredModeForFormat(_camId, startW, startH);
-    if (!HardwareCoordinator::shared().acquireStream(_camId, mode, self, &_hwInfo)) {
+    uint32_t actualMode = kCamModeBinned;
+    if (!HardwareCoordinator::shared().acquireStream(_camId, mode, self, &_hwInfo, &actualMode)) {
         _startCount.fetch_sub(1);
         os_log_error(gLog, "startStream failed for cam=%u mode=%u", static_cast<unsigned>(_camId), mode);
         if (outError) {
@@ -550,9 +608,9 @@ private:
         }
         return NO;
     }
-    _activeHwMode = mode;
-    os_log(gLog, "startStream OK cam=%u mode=%u %ux%u stride=%u -> NV12 %ux%u",
-           static_cast<unsigned>(_camId), mode, _hwInfo.width, _hwInfo.height, _hwInfo.stride, startW, startH);
+    _activeHwMode = actualMode;
+    os_log(gLog, "startStream OK cam=%u mode=%u(req=%u) %ux%u stride=%u -> NV12 %ux%u",
+           static_cast<unsigned>(_camId), actualMode, mode, _hwInfo.width, _hwInfo.height, _hwInfo.stride, startW, startH);
     _running.store(true, std::memory_order_relaxed);
     _worker = std::thread([self]() {
         @autoreleasepool {
@@ -786,7 +844,7 @@ static int runSelfTest(const char *which) {
         CamFrameEvent ev = {};
         if (cli.waitFrame(seq, 250u, &ev) == 0) {
             seq = ev.seq;
-            const uint8_t *raw = cli.slotData(ev.slotIdx);
+            const uint8_t *raw = cli.slotData(ev.slotIdx, info.slotBytes);
             if (raw) {
                 const uint32_t rot = computeUprightRotationCw(cam, ev.displayRotDeg);
                 debayerRaw10ToNv12(raw, info.width, info.height, info.stride,
@@ -1032,7 +1090,7 @@ void handleFaceBridgeClient(int cfd) {
         }
         lastSeq = ev.seq;
 
-        const uint8_t *raw = HardwareCoordinator::shared().slotData(ev.slotIdx);
+        const uint8_t *raw = HardwareCoordinator::shared().slotData(ev.slotIdx, info.slotBytes);
         const Opd2515CamShmHeader *shm = HardwareCoordinator::shared().header();
         if (!raw || !shm || shm->activeCam != kCamFront) continue;
 

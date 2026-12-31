@@ -155,13 +155,32 @@ class FirmwarePinsTests(unittest.TestCase):
 
     def test_repository_keeps_coloros_17_gpu_firmware_pins(self) -> None:
         pins = firmware_pins.read_pins(ROOT / "board/opd2515/configs/gpu-firmware.pins")
-        # Baseline 16.0.8.310(CN01) + ColorOS 17.0.0.104(CN01) exact (sha256, size) pairs.
+        # Baseline 16.0.8.310(CN01) + ColorOS 17.0.0.104(CN01) + 17.0.2.300(CN01)
+        # exact (sha256, size) pairs. 17.0.2.300 keeps the 17.0.0.104 GMU/SQE blobs and
+        # changes only the ZAP shader, so only the ZAP pin is added for that build.
         expected = (
             ("16.0.8.310(CN01)", "gen80900_gmu.bin", "13c46730ff4a0e1e5ce9afe5e98c3600854d151caef81dc7c9cc38ce47b5bdcf", 111686),
             ("16.0.8.310(CN01)", "gen80900_sqe.fw", "c5d6aa500f7c1f3b64bbb185dbf61f82fb34d923932e9b754864878abd27d2e5", 122452),
             ("17.0.0.104(CN01)", "gen80900_gmu.bin", "259c6a9f3b59333da4d99a966dc313853b571989b35022464ceb38e9aaef4e8c", 114231),
             ("17.0.0.104(CN01)", "gen80900_sqe.fw", "3fd1691917e673b7fecfe8d9ac23799f7e96b647b9a28543a1dfae0718b578c1", 124948),
             ("17.0.0.104(CN01)", "gen80900_zap.mbn", "3fb47f2205187b36c06ef9dcbd92905e1c1fee8af92828ab7394ff914ea5296e", 12088),
+            ("17.0.2.300(CN01)", "gen80900_zap.mbn", "94d41d3c29c206f979f40551542cf502adbd9dcb30cabb9d88e0f82f554b0df5", 12088),
+        )
+        for version, fname, digest, size in expected:
+            with self.subTest(coloros=version, file=fname):
+                self.assertIn((digest, size), pins[fname])
+                self.assertTrue(firmware_pins.matches_pin(pins[fname], digest, size))
+                self.assertFalse(firmware_pins.matches_pin(pins[fname], digest, size - 1))
+                self.assertFalse(firmware_pins.matches_pin(pins[fname], digest, size + 1))
+
+    def test_repository_keeps_coloros_17_wifi_bdf_pins(self) -> None:
+        pins = firmware_pins.read_pins(ROOT / "board/opd2515/configs/wifi-bdf.pins")
+        # Baseline 16.0.8.310(CN01) + ColorOS 17.0.2.300(CN01) exact (sha256, size) pairs.
+        # 17.0.2.300 changes bdwlan.elf only; regdb.bin remains the 16.0.8.310 blob.
+        expected = (
+            ("16.0.8.310(CN01)", "bdwlan.elf", "0c9ba425cf0fdc86dec94f23768d1c6d1674e87d7c883eacf00c6050de4eccb7", 125396),
+            ("16.0.8.310(CN01)", "regdb.bin", "0f7694c257c15496546798277fbf960ca72a0d134197b85c7bd26d9e952062b5", 24278),
+            ("17.0.2.300(CN01)", "bdwlan.elf", "e79f48a79fd2ea952e1a6f1cdfd4c2bfc15f38a99cce864d218797f84dc83fb2", 125396),
         )
         for version, fname, digest, size in expected:
             with self.subTest(coloros=version, file=fname):

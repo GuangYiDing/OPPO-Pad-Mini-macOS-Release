@@ -9,6 +9,7 @@ void closesWithPicturesInside() {
     for (const bool coming : {false, true}) {
         gHolds = !coming;
         Guest g;
+        g.layers = 1;
         assert(!g.start(1, 7680, 4320));
         for (int64_t n = 0; n < 12; ++n) g.give(1, n, n, !n);
         assert(g.answered(g.send(1, cc("dinv"), {}), 0));
@@ -152,6 +153,50 @@ void finishesTwice() {
         assert(g.soon(g.send(1, cc("dfin"), {}), 0));
     }
 }
+
+// A dfin of a film the device has no buffers for its pictures for: it refuses the drain. Asked again without a pause, the worker kept a core
+// busy till the two seconds of the dfin were over (the tablet, 2026-12-28: 290063 times after a few such films).
+void finishesBeforeTheSizeIsKnown() {
+    gSizeUnknown = true;
+    Guest g;
+    assert(!g.start(1, 3840, 2160));
+    for (int64_t n = 0; n < 4; ++n) g.give(1, n, n, !n);
+    const unsigned before = stops();
+    const uint64_t r = g.send(1, cc("dfin"), {});
+    ahead(200);   // FinishDrainMs
+    usleep(300000);
+    assert(!g.answered(r, 0));
+    const unsigned asked = stops() - before;
+    if (!asked || asked > 10) fprintf(stderr, "asked for the drain %u times in half a second\n", asked);
+    assert(asked && asked <= 10);
+    ahead(2000);
+    assert(g.soon(r, 0) && g.handed(0, 4, 0));   // and the two seconds end it as before
+    g.end(1);
+    gSizeUnknown = false;
+}
+
+// A dfin of a film whose pictures' queue takes long to start (8K on the tablet: about a second to the first picture). No picture could come so far, so it is
+// not drained at once: the film goes on without a key picture afterwards, and what a drain takes from the decoder is missing from then on.
+void finishesWhileTheQueueStarts() {
+    gHolds = true;
+    gQueueTakes = 900;
+    Guest g;
+    assert(!g.start(1, 3840, 2160));
+    for (int64_t n = 0; n < 3; ++n) g.give(1, n, n, !n);
+    const unsigned before = stops();
+    const uint64_t r = g.send(1, cc("dfin"), {});
+    usleep(100000);
+    if (stops() != before) fprintf(stderr, "drained before a picture could come\n");
+    assert(stops() == before && !g.answered(r, 0));
+    ahead(200);   // FinishDrainMs: nothing came by itself, now it is asked for
+    usleep(100000);
+    assert(stops() == before + 1);
+    ahead(2000);
+    assert(g.soon(r, 0));
+    g.end(1);
+    gQueueTakes = 0;
+    gHolds = false;
+}
 }
 
 int main() {
@@ -163,5 +208,7 @@ int main() {
     closesTwice();
     closesAgainAfterTwoSeconds();
     finishesTwice();
+    finishesBeforeTheSizeIsKnown();
+    finishesWhileTheQueueStarts();
     printf("PASS: vt_host_close_host_test (a close with pictures inside, before they are taken, during a synchronous frame, twice; two finishes in a row)\n");
 }

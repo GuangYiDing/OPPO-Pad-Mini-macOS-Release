@@ -7,6 +7,8 @@
 
 #import <Foundation/Foundation.h>
 #import <SystemConfiguration/SystemConfiguration.h>
+#import <CoreGraphics/CGSession.h>
+#import <IOKit/IOKitLib.h>
 #import <os/log.h>
 #include <dlfcn.h>
 #include <libproc.h>
@@ -657,6 +659,43 @@ int requestedIdleMode(const std::string &req) {
     return mode.intValue;
 }
 
+bool parseDisplayStateUpdate(const std::string &req, DisplayStateUpdate &update) {
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:req.data() length:req.size()];
+        NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![dict isKindOfClass:NSDictionary.class] || ![dict[@"cmd"] isEqual:@"sync_display_state"]) return false;
+        auto readBool = [&](NSString *key, auto &dest) {
+            NSNumber *number = dict[key];
+            if (!number) return true;
+            if (![number isKindOfClass:NSNumber.class] ||
+                CFGetTypeID((__bridge CFTypeRef)number) != CFBooleanGetTypeID()) return false;
+            dest = static_cast<bool>(number.boolValue);
+            return true;
+        };
+        auto readU32 = [&](NSString *key, auto &dest) {
+            NSNumber *number = dict[key];
+            if (!number) return true;
+            if (![number isKindOfClass:NSNumber.class] ||
+                CFGetTypeID((__bridge CFTypeRef)number) != CFNumberGetTypeID() ||
+                CFNumberIsFloatType((__bridge CFNumberRef)number) ||
+                number.longLongValue < 0 || number.unsignedLongLongValue > UINT32_MAX) return false;
+            dest = number.unsignedIntValue;
+            return true;
+        };
+        NSString *uuid = dict[@"builtinDisplayUuid"];
+        if (uuid && ![uuid isKindOfClass:NSString.class]) return false;
+        if (uuid.length) update.builtinDisplayUuid = uuid.UTF8String ?: "";
+        return readBool(@"persistScale", update.persistScale) &&
+               readU32(@"scaleMilli", update.scaleMilli) &&
+               readU32(@"logicalShortPt", update.logicalShortPt) &&
+               readU32(@"logicalLongPt", update.logicalLongPt) &&
+               readU32(@"rotationDeg", update.rotationDeg) &&
+               readBool(@"autoRotateEnable", update.autoRotateEnable) &&
+               readBool(@"rotationLocked", update.rotationLocked) &&
+               readBool(@"dynamicVolumeKeys", update.dynamicVolumeKeys);
+    }
+}
+
 std::string buildStatusJson() {
     VaultEnvelope env;
     bool vaultExists = (access(kVaultPath, F_OK) == 0);
@@ -689,7 +728,11 @@ std::string buildStatusJson() {
     resp += ",\"faceRequireLiveness\":" + jsonBool(!faceEnrolled || faceEnv.requireLiveness);
     resp += ",\"faceTemplateCount\":" + std::to_string(faceEnrolled ? faceEnv.templateCount : 0u);
     resp += ",\"faceRamArmed\":" + jsonBool(faceRamArmed);
-    resp += ",\"faceAssetsReady\":" + jsonBool(faceAssetsReady(faceEnrolled ? faceEnv.requireLiveness : true));
+    const bool workerOk = faceWorkerReady();
+    const bool modelsOk = faceModelsReady(faceEnrolled ? faceEnv.requireLiveness : true);
+    resp += ",\"faceWorkerReady\":" + jsonBool(workerOk);
+    resp += ",\"faceModelsReady\":" + jsonBool(modelsOk);
+    resp += ",\"faceAssetsReady\":" + jsonBool(workerOk && modelsOk);
     resp += ",\"faceConsecutiveFails\":" + std::to_string(gFaceRamSession.consecutiveFails());
     resp += ",\"defaultMode\":\"" + json_detail::escape(vaultOk ? env.defaultMode : "pin") + "\"";
     resp += ",\"handedness\":\"" + json_detail::escape(vaultOk ? env.handedness : "center") + "\"";
@@ -699,8 +742,11 @@ std::string buildStatusJson() {
     resp += ",\"triesUntilNextLock\":" + std::to_string(dec.triesUntilNextLock);
     resp += ",\"forceNativePassword\":" + jsonBool(dec.forceNativePassword);
     resp += ",\"displayStatePresent\":" + jsonBool(dstPresent);
+    resp += ",\"hasRotation\":" + jsonBool(dstPresent && dst.hasRotation);
     resp += ",\"displayRotationDeg\":" + std::to_string(dstPresent ? dst.rotationDeg : 0u);
     resp += ",\"displayScaleMilli\":" + std::to_string(dstPresent ? dst.scaleMilli : 2500u);
+    resp += ",\"logicalShortPt\":" + std::to_string(dst.logicalShortPt);
+    resp += ",\"logicalLongPt\":" + std::to_string(dst.logicalLongPt);
     resp += ",\"autoRotateEnable\":" + jsonBool(dstPresent ? dst.autoRotateEnable : true);
     resp += ",\"rotationLocked\":" + jsonBool(dstPresent ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(dstPresent ? dst.dynamicVolumeKeys : true);
@@ -709,14 +755,27 @@ std::string buildStatusJson() {
     return resp;
 }
 
-std::string buildDisplayStateJson() {
-    DisplayAlignState dst;
-    bool present = loadDisplayState(dst);
+std::string displaySyncFailure(const std::string &error, bool jsonSaved = false, const std::string &detail = "") {
+    std::string resp = "{\"ok\":false,\"error\":\"" + json_detail::escape(error) + "\"";
+    if (!detail.empty()) resp += ",\"detail\":\"" + json_detail::escape(detail) + "\"";
+    return resp + ",\"jsonSaved\":" + jsonBool(jsonSaved) + ",\"wsSync\":\"failed\"}";
+}
+
+std::string buildDisplayStateJson(const DisplayAlignState &dst, std::optional<WsSyncStatus> sync = std::nullopt) {
+    if (sync == WsSyncStatus::Failed) return displaySyncFailure("windowserver_sync_failed", true);
+    const bool present = dst.hasSaved;
     std::string resp = "{";
     resp += "\"ok\":true";
+    if (sync) {
+        const char *status = *sync == WsSyncStatus::SkippedStableCompat ? "skipped_stable_compat" : "ok";
+        resp += ",\"jsonSaved\":true,\"wsSync\":\"" + std::string(status) + "\"";
+    }
     resp += ",\"present\":" + jsonBool(present);
+    resp += ",\"hasRotation\":" + jsonBool(present && dst.hasRotation);
     resp += ",\"rotationDeg\":" + std::to_string(present ? dst.rotationDeg : 0u);
     resp += ",\"scaleMilli\":" + std::to_string(present ? dst.scaleMilli : 2500u);
+    resp += ",\"logicalShortPt\":" + std::to_string(dst.logicalShortPt);
+    resp += ",\"logicalLongPt\":" + std::to_string(dst.logicalLongPt);
     resp += ",\"autoRotateEnable\":" + jsonBool(present ? dst.autoRotateEnable : true);
     resp += ",\"rotationLocked\":" + jsonBool(present ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(present ? dst.dynamicVolumeKeys : true);
@@ -729,6 +788,123 @@ std::string errJson(const std::string &code, const std::string &detail = "") {
     if (!detail.empty()) r += ",\"detail\":\"" + json_detail::escape(detail) + "\"";
     r += "}";
     return r;
+}
+
+// Verifies that an Aqua-session keyboardHost peer belongs to the ACTIVE foreground
+// console GUI session (onConsole == true, uid == ownerUid, audit == kCGSSessionAuditIDKey)
+// AND that the console session is verifiably locked (IOConsoleLocked == true,
+// CGSSessionScreenIsLocked == true, and kCGSessionLoginDoneKey == true; fail-closed if
+// any key is omitted, ambiguous, or malformed) so an unlocked session, a switched-out
+// background user, another UID, or a non-GUI SSH audit session can never pass.
+KeyboardHostSessionMatch readKeyboardHostSessionMatch(uid_t peerUid, uint32_t peerAudit, uid_t ownerUid) {
+    KeyboardHostSessionMatch m{};
+    m.uidMatchesOwner = (peerUid >= kFirstPersonUid && peerUid == ownerUid);
+    if (!m.uidMatchesOwner || peerAudit == 0u) {
+        return m;
+    }
+    @autoreleasepool {
+        io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
+        if (!root) return m;
+        id lockedObj = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+            root, CFSTR("IOConsoleLocked"), kCFAllocatorDefault, kNilOptions));
+        id usersObj = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+            root, CFSTR("IOConsoleUsers"), kCFAllocatorDefault, kNilOptions));
+        IOObjectRelease(root);
+
+        auto readBool = [](id obj, bool &out) -> bool {
+            if (![obj isKindOfClass:[NSNumber class]]) return false;
+            NSNumber *n = (NSNumber *)obj;
+            CFTypeRef ref = (__bridge CFTypeRef)n;
+            if (CFGetTypeID(ref) == CFBooleanGetTypeID()) {
+                out = n.boolValue;
+                return true;
+            }
+            if (CFGetTypeID(ref) == CFNumberGetTypeID() &&
+                !CFNumberIsFloatType((CFNumberRef)ref) &&
+                ([n isEqual:@0] || [n isEqual:@1])) {
+                out = n.boolValue;
+                return true;
+            }
+            return false;
+        };
+        auto readU32 = [](id obj, uint32_t &out) -> bool {
+            if (![obj isKindOfClass:[NSNumber class]]) return false;
+            NSNumber *n = (NSNumber *)obj;
+            CFTypeRef ref = (__bridge CFTypeRef)n;
+            if (CFGetTypeID(ref) != CFNumberGetTypeID()) return false;
+            if (CFNumberIsFloatType((CFNumberRef)ref)) return false;
+            long long v = n.longLongValue;
+            if (v < 0 || v >= static_cast<long long>(UINT32_MAX)) return false;
+            out = static_cast<uint32_t>(v);
+            return true;
+        };
+
+        bool ioLocked = false;
+        if (!readBool(lockedObj, ioLocked) || ![usersObj isKindOfClass:[NSArray class]]) {
+            return m;
+        }
+        NSArray *users = (NSArray *)usersObj;
+        unsigned foregroundCount = 0;
+        NSDictionary *fgMatch = nil;
+        for (id entry in users) {
+            if (![entry isKindOfClass:[NSDictionary class]]) {
+                return KeyboardHostSessionMatch{};
+            }
+            NSDictionary *u = (NSDictionary *)entry;
+            bool onConsole = false;
+            uint32_t uid = 0;
+            uint32_t audit = 0;
+            if (!readBool(u[@"kCGSSessionOnConsoleKey"], onConsole) ||
+                !readU32(u[@"kCGSSessionUserIDKey"], uid)) {
+                return KeyboardHostSessionMatch{};
+            }
+            if (onConsole) {
+                if (++foregroundCount > 1) {
+                    return KeyboardHostSessionMatch{};
+                }
+                if (uid == static_cast<uint32_t>(ownerUid) &&
+                    readU32(u[@"kCGSSessionAuditIDKey"], audit)) {
+                    fgMatch = u;
+                }
+            }
+        }
+        if (!fgMatch) {
+            return m;
+        }
+        uint32_t fgAudit = 0;
+        if (!readU32(fgMatch[@"kCGSSessionAuditIDKey"], fgAudit) || fgAudit == 0u) {
+            return m;
+        }
+        ConsoleLockEvidence ev{};
+        ev.ioConsoleLocked = ioLocked;
+        if (id sLockedObj = fgMatch[@"CGSSessionScreenIsLocked"]) {
+            bool sLocked = false;
+            if (!readBool(sLockedObj, sLocked)) {
+                return KeyboardHostSessionMatch{};
+            }
+            ev.hasSessionScreenLocked = true;
+            ev.sessionScreenLocked = sLocked;
+        }
+        if (id loginDoneObj = fgMatch[@"kCGSessionLoginDoneKey"]) {
+            bool loginDone = false;
+            if (!readBool(loginDoneObj, loginDone)) {
+                return KeyboardHostSessionMatch{};
+            }
+            ev.hasLoginDone = true;
+            ev.loginDone = loginDone;
+        }
+        // Cross-check active console user from SystemConfiguration so fast-user
+        // switch / loginwindow handoffs never falsely match a departing session.
+        uid_t scUid = UINT32_MAX;
+        NSString *scName = CFBridgingRelease(SCDynamicStoreCopyConsoleUser(nullptr, &scUid, nullptr));
+        if (!scName || [scName isEqualToString:@"loginwindow"] || scUid != ownerUid) {
+            return m;
+        }
+        m.consoleLocked = consoleLockEvidenceConfirmed(ev);
+        m.onConsole = true;
+        m.auditMatchesConsole = (fgAudit == peerAudit);
+        return m;
+    }
 }
 
 bool isVerifiedCurtainOwner(const PeerInfo &peer, uint32_t *outOwnerUid = nullptr) {
@@ -1196,6 +1372,28 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return "{\"ok\":true" + idleDisplayFields() + "}";
         }
     }
+    if (cmd == "install_face_models") {
+        if (!peer.may.root && !peer.may.controlCentre) {
+            return errJson("unauthorized");
+        }
+        std::string srcDir;
+        if (!json_detail::findJsonString(req, "dir", srcDir) || srcDir.empty()) {
+            return errJson("bad_request", "missing staging dir");
+        }
+        static std::mutex gFaceInstallMutex;
+        std::lock_guard<std::mutex> installLock(gFaceInstallMutex);
+        std::string errCode;
+        std::string errDetail;
+        if (!installFaceModelsFromDir(srcDir, errCode, errDetail)) {
+            os_log(OS_LOG_DEFAULT,
+                   "[opd-unlockd] install_face_models failed: %{public}s (%{public}s) pid=%d",
+                   errCode.c_str(), errDetail.c_str(), peer.pid);
+            return errJson(errCode, errDetail);
+        }
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] install_face_models PASS (3 MNN models verified, pid=%d)", peer.pid);
+        std::lock_guard<std::mutex> stLock(gStateMutex);
+        return buildStatusJson();
+    }
     std::lock_guard<std::mutex> lock(gStateMutex);
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
 
@@ -1204,45 +1402,29 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "get_display_state") {
-        return buildDisplayStateJson();
+        DisplayAlignState dst;
+        loadDisplayState(dst);
+        return buildDisplayStateJson(dst);
     }
 
     if (cmd == "sync_display_state") {
         if (!peer.may.root && !peer.may.controlCentre) {
-            return errJson("unauthorized");
+            return displaySyncFailure("unauthorized");
+        }
+        DisplayStateUpdate update;
+        if (!parseDisplayStateUpdate(req, update)) {
+            return displaySyncFailure("bad_request", false, "invalid display state");
         }
         DisplayAlignState prev;
         bool hadPrev = loadDisplayState(prev);
-        DisplayAlignState next = hadPrev ? prev : DisplayAlignState{};
-
-        uint64_t u64 = 0;
-        bool b = false;
-        if (json_detail::findJsonU64(req, "rotationDeg", u64)) {
-            next.rotationDeg = normalizeDisplayRotationDeg(static_cast<int>(u64));
-        }
-        if (json_detail::findJsonU64(req, "scaleMilli", u64)) {
-            next.scaleMilli = clampDisplayScaleMilli(static_cast<uint32_t>(u64));
-        }
-        if (json_detail::findJsonBool(req, "autoRotateEnable", b)) {
-            next.autoRotateEnable = b;
-        }
-        if (json_detail::findJsonBool(req, "rotationLocked", b)) {
-            next.rotationLocked = b;
-        }
-        if (json_detail::findJsonBool(req, "dynamicVolumeKeys", b)) {
-            next.dynamicVolumeKeys = b;
-        }
-        std::string builtinUuid;
-        if (json_detail::findJsonString(req, "builtinDisplayUuid", builtinUuid) && !builtinUuid.empty()) {
-            next.builtinDisplayUuid = builtinUuid;
-        } else if (next.builtinDisplayUuid.empty()) {
+        DisplayAlignState next = displayStateForSync(prev, update);
+        if (next.builtinDisplayUuid.empty()) {
             next.builtinDisplayUuid = resolveBuiltinDisplayUuidFromIORegistry();
         }
-        next.hasSaved = true;
 
         if (!hadPrev || !displayAlignStatesEqual(prev, next)) {
             if (!saveDisplayState(next)) {
-                return errJson("display_state_save_failed");
+                return displaySyncFailure("display_state_save_failed");
             }
             os_log(OS_LOG_DEFAULT,
                    "[opd-unlockd] sync_display_state rot=%u scale=%u autoRot=%d locked=%d dynVol=%d (pid=%d)",
@@ -1250,13 +1432,13 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                    (int)next.rotationLocked, (int)next.dynamicVolumeKeys, peer.pid);
         }
         bool wsChanged = false;
-        bool wsOk = syncSystemWindowServerDisplayRotation(next.rotationDeg, next.scaleMilli, &wsChanged, next.builtinDisplayUuid);
-        if (wsChanged || !wsOk) {
+        const auto wsSync = syncSystemWindowServerDisplayRotation(next, &wsChanged);
+        if (wsChanged || wsSync != WsSyncStatus::Ok) {
             os_log(OS_LOG_DEFAULT,
-                   "[opd-unlockd] sync_windowserver_displays rot=%u scale=%u ok=%d changed=%d",
-                   next.rotationDeg, next.scaleMilli, wsOk ? 1 : 0, wsChanged ? 1 : 0);
+                   "[opd-unlockd] sync_windowserver_displays rot=%u scale=%u status=%d changed=%d",
+                   next.rotationDeg, next.scaleMilli, static_cast<int>(wsSync), wsChanged ? 1 : 0);
         }
-        return buildDisplayStateJson();
+        return buildDisplayStateJson(next, wsSync);
     }
 
     if (cmd == "apply_kernel_rot") {
@@ -1269,6 +1451,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         uint32_t rotDeg = hasSaved ? dst.rotationDeg : 0u;
         if (json_detail::findJsonU64(req, "rotationDeg", u64)) {
             rotDeg = normalizeDisplayRotationDeg(static_cast<int>(u64));
+        } else if (!dst.hasRotation) {
+            return errJson("bad_request", "no rotation snapshot");
         }
         bool ok = gHidGuard.writeRotation(rotDeg,
                                           hasSaved ? dst.autoRotateEnable : true,
@@ -1370,13 +1554,63 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return errJson("bad_request", "missing secret");
         }
         const bool isCurtainOwner = isVerifiedCurtainOwner(peer);
-        if (!mayTrySecret(peer.may) && !isCurtainOwner) {
+        if (!mayTrySecret(peer.may) && !peer.may.keyboardHost && !isCurtainOwner) {
             // Not an attempt. If this is the lock screen after all, at a place we do not know, it goes to the macOS password (verify_native).
             secureZeroString(rawSecret);
             os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s refused: uid=%u program=%{public}s",
                    cmd.c_str(), peer.uid, peer.program.c_str());
             return "{\"ok\":false,\"error\":\"helper_unrecognised\",\"forceNativePassword\":true}";
         }
+        const bool isKeyboardHostOnly = peer.may.keyboardHost && !mayTrySecret(peer.may) && !isCurtainOwner;
+        if (isKeyboardHostOnly) {
+            // Reject unlocked, off-console, or non-GUI audit peers before touching the vault.
+            const KeyboardHostSessionMatch preVaultMatch =
+                readKeyboardHostSessionMatch(peer.uid, peer.audit, static_cast<uid_t>(peer.uid));
+            if (!keyboardHostSessionAuthorized(preVaultMatch)) {
+                secureZeroString(rawSecret);
+                os_log_error(OS_LOG_DEFAULT,
+                             "[opd-unlockd] %{public}s refused pre-vault: keyboardHost uid=%u audit=%u locked=%d onConsole=%d auditOk=%d",
+                             cmd.c_str(), peer.uid, peer.audit,
+                             (int)preVaultMatch.consoleLocked, (int)preVaultMatch.onConsole,
+                             (int)preVaultMatch.auditMatchesConsole);
+                return "{\"ok\":false,\"error\":\"lock_host_inactive\"}";
+            }
+        }
+
+        VaultEnvelope env;
+        if (!loadVault(env)) {
+            secureZeroString(rawSecret);
+            return "{\"ok\":false,\"error\":\"vault_corrupt\",\"forceNativePassword\":true}";
+        }
+
+        uid_t ownerUid = UINT32_MAX;
+        KeyboardHostSessionMatch sessionMatch{};
+        if (isKeyboardHostOnly) {
+            struct passwd pwBuf{};
+            struct passwd *ownerPw = nullptr;
+            char strBuf[1024];
+            if (getpwnam_r(env.username.c_str(), &pwBuf, strBuf, sizeof(strBuf), &ownerPw) == 0 &&
+                ownerPw != nullptr) {
+                ownerUid = ownerPw->pw_uid;
+                sessionMatch = readKeyboardHostSessionMatch(peer.uid, peer.audit, ownerUid);
+            }
+        }
+        const SecretVerifyAccess access = checkSecretVerifyAccess(
+            peer.may, isCurtainOwner, sessionMatch);
+        if (access == SecretVerifyAccess::LockHostInactive) {
+            secureZeroString(rawSecret);
+            os_log_error(OS_LOG_DEFAULT,
+                         "[opd-unlockd] %{public}s refused: keyboardHost uid=%u audit=%u locked=%d onConsole=%d uidOk=%d auditOk=%d",
+                         cmd.c_str(), peer.uid, peer.audit,
+                         (int)sessionMatch.consoleLocked, (int)sessionMatch.onConsole,
+                         (int)sessionMatch.uidMatchesOwner, (int)sessionMatch.auditMatchesConsole);
+            return "{\"ok\":false,\"error\":\"lock_host_inactive\"}";
+        }
+        if (access == SecretVerifyAccess::HelperUnrecognised) {
+            secureZeroString(rawSecret);
+            return "{\"ok\":false,\"error\":\"helper_unrecognised\",\"forceNativePassword\":true}";
+        }
+
         LockoutState lst = loadLockout();
         LockoutDecision pre = evaluateLockout(lst, now);
         if (!pre.allowed) {
@@ -1389,11 +1623,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return r;
         }
 
-        VaultEnvelope env;
-        if (!loadVault(env)) {
-            secureZeroString(rawSecret);
-            return "{\"ok\":false,\"error\":\"vault_corrupt\",\"forceNativePassword\":true}";
-        }
         std::string hwUuid = getHardwareUuid();
         if (hwUuid.empty()) {
             secureZeroString(rawSecret);
@@ -1447,6 +1676,23 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return "{\"ok\":false,\"error\":\"system_password_changed\",\"forceNativePassword\":true,\"faceRamArmed\":false}";
         }
 
+        // Re-verify active foreground console lock + audit session BEFORE any
+        // state mutation (face-RAM arm / lockout reset) and BEFORE releasing the
+        // decrypted password to a keyboardHost peer: if the user unlocked or
+        // switched off console during PBKDF2, fail closed with zero side effects.
+        const KeyboardHostSessionMatch postMatch = isKeyboardHostOnly
+            ? readKeyboardHostSessionMatch(peer.uid, peer.audit, ownerUid)
+            : KeyboardHostSessionMatch{};
+        const bool keyboardMayReceive = isKeyboardHostOnly && keyboardHostSessionAuthorized(postMatch);
+        if (isKeyboardHostOnly && !keyboardMayReceive) {
+            secureZeroString(plainPass);
+            os_log(OS_LOG_DEFAULT,
+                   "[opd-unlockd] %{public}s OK but password withheld (peer=keyboardHost uid=%u audit=%u locked=%d onConsole=%d auditOk=%d)",
+                   cmd.c_str(), peer.uid, peer.audit,
+                   (int)postMatch.consoleLocked, (int)postMatch.onConsole, (int)postMatch.auditMatchesConsole);
+            return "{\"ok\":false,\"error\":\"lock_host_inactive\"}";
+        }
+
         gFaceRamSession.arm(env.username, plainPass, now);
         recordSuccessfulAuth(lst, now);
         saveLockout(lst);
@@ -1468,13 +1714,16 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                 kickIdleDisplayMonitor();
             }
         }
+
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s OK for user=%{public}s (peer=%{public}s)",
                cmd.c_str(), env.username.c_str(),
-               peer.may.lockScreen ? "SecurityAgentHelper" : (isCurtainOwner ? "curtain" : "root"));
+               peer.may.lockScreen ? "SecurityAgentHelper" : (isCurtainOwner ? "curtain" : (isKeyboardHostOnly ? "keyboardHost" : "root")));
 
         std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(env.username) + "\"";
-        // ONLY release decrypted password to verified SecurityAgentHelper-arm64 (never to normal userland apps!)
-        if (peer.may.lockScreen) {
+        // ONLY release decrypted password to verified SecurityAgentHelper-arm64,
+        // or to the owner's OPDTouchControl keyboard host while the Aqua session
+        // is verifiably locked.
+        if (peer.may.lockScreen || keyboardMayReceive) {
             resp += ",\"password\":\"" + json_detail::escape(plainPass) + "\"";
         }
         resp += "}";
@@ -1888,11 +2137,11 @@ int main() {
         DisplayAlignState bootDst;
         if (loadDisplayState(bootDst)) {
             bool wsChanged = false;
-            bool wsOk = syncSystemWindowServerDisplayRotation(bootDst.rotationDeg, bootDst.scaleMilli, &wsChanged, bootDst.builtinDisplayUuid);
-            if (wsChanged || !wsOk) {
+            const auto wsSync = syncSystemWindowServerDisplayRotation(bootDst, &wsChanged);
+            if (wsChanged || wsSync != WsSyncStatus::Ok) {
                 os_log(OS_LOG_DEFAULT,
-                       "[opd-unlockd] startup sync_windowserver_displays rot=%u scale=%u ok=%d changed=%d",
-                       bootDst.rotationDeg, bootDst.scaleMilli, wsOk ? 1 : 0, wsChanged ? 1 : 0);
+                       "[opd-unlockd] startup sync_windowserver_displays rot=%u scale=%u status=%d changed=%d",
+                       bootDst.rotationDeg, bootDst.scaleMilli, static_cast<int>(wsSync), wsChanged ? 1 : 0);
             }
         }
     }

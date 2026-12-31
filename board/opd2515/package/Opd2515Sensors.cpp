@@ -26,6 +26,7 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern "C" int  opd2515_vfs_fw_open(const char *path, void **handle, uint64_t *size);
 extern "C" int  opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 extern "C" void opd2515_vfs_fw_close(void *handle);
+extern "C" void opd2515_flash_put_out(const char *why);   // Opd2515Flash.cpp
 extern "C" void opd2515_dpu_als_backlight_pct(int pct);
 extern "C" void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv);
 extern "C" void opd2515_dpu_als_backlight_cancel(void);
@@ -238,6 +239,8 @@ struct SensorState {
     volatile uint32_t frpcSeq;
     volatile uint32_t frpcAttached;
     volatile uint32_t frpcThreadRunning;
+    volatile uint32_t autoStartPhase;
+    volatile uint32_t manualAttach;
     volatile uint32_t frpcStopReq;
     volatile uint32_t frpcOutstanding;
     AudioFrpcState *audFrpc;
@@ -311,6 +314,7 @@ static void hallActionWorker(void *, wait_result_t) {
     for (;;) {
         int32_t req = __atomic_exchange_n(&gSns->hallPendingOff, -1, __ATOMIC_ACQ_REL);
         if (req >= 0) {
+            if (req) opd2515_flash_put_out("cover");   // the light may lie against cloth now, also behind a screen that was dark before
             opd2515_buttons_set_screen_off(req ? 1 : 0, "hall");
             continue;
         }
@@ -1303,6 +1307,34 @@ static void loadRegArchiveIfNeeded() {
                          usedPath, (unsigned long long)sz, rdLe32(buf + 8u));
 }
 
+// Serialize setup with both sensor exit paths. The AudioPD worker publishes
+// threadRunning before it can enter setup. Check it first, then the flags
+// that can outlive that worker (attached PD and an outstanding invocation).
+static uint32_t gFrpcMapChanging = 0u;
+
+static bool prepareFrpcMapping(bool audio) {
+    if (!opd2515_frpc_begin_change(&gFrpcMapChanging)) {
+        sm8845_usbcon_printf("[sns] FastRPC mapping busy (audio=%u)\r\n", audio ? 1u : 0u);
+        return false;
+    }
+    const bool ok = frpcSmmuUp() && (!audio || frpcAudioSmrUp());
+    opd2515_frpc_end_change(&gFrpcMapChanging);
+    return ok;
+}
+
+static void dropSensorMappingIfIdle() {
+    if (!opd2515_frpc_begin_change(&gFrpcMapChanging)) return;
+    AudioFrpcState *a = __atomic_load_n(&gSns->audFrpc, __ATOMIC_ACQUIRE);
+    const uint32_t running = a ? __atomic_load_n(&a->threadRunning, __ATOMIC_ACQUIRE) : 0u;
+    const uint32_t attached = a ? __atomic_load_n(&a->attached, __ATOMIC_ACQUIRE) : 0u;
+    const uint32_t outstanding = a ? __atomic_load_n(&a->outstanding, __ATOMIC_ACQUIRE) : 0u;
+    if (opd2515_frpc_can_unmap(__atomic_load_n(&gSns->frpcOutstanding, __ATOMIC_ACQUIRE),
+                              running, attached, outstanding)) {
+        frpcSmmuDown();
+    }
+    opd2515_frpc_end_change(&gFrpcMapChanging);
+}
+
 // ---- FastRPC Background Reverse-Tunnel Thread ----
 static void frpcWorkerThread(void *, wait_result_t) {
     loadRegArchiveIfNeeded();
@@ -1314,7 +1346,7 @@ static void frpcWorkerThread(void *, wait_result_t) {
         thread_terminate(current_thread());
         return;
     }
-    if (!frpcSmmuUp()) {
+    if (!prepareFrpcMapping(false)) {
         __atomic_store_n(&gSns->frpcThreadRunning, 0u, __ATOMIC_RELEASE);
         thread_terminate(current_thread());
         return;
@@ -1326,7 +1358,7 @@ static void frpcWorkerThread(void *, wait_result_t) {
     int32_t r = frpcInvoke(0u, kFrpcHandleInit, kFrpcRmidAttach, &attachIn, 1u, nullptr, 0u, 0u, 1u, 3000u, false);
     if (r != 0) {
         sm8845_usbcon_printf("[sns] frpc INIT_ATTACH(PD=2) FAILED rc=%d\r\n", r);
-        if (!__atomic_load_n(&gSns->frpcOutstanding, __ATOMIC_ACQUIRE)) frpcSmmuDown();
+        dropSensorMappingIfIdle();
         __atomic_store_n(&gSns->frpcThreadRunning, 0u, __ATOMIC_RELEASE);
         thread_terminate(current_thread());
         return;
@@ -1430,11 +1462,8 @@ static void frpcWorkerThread(void *, wait_result_t) {
     sm8845_usbcon_printf("[sns] frpc worker exiting (reqs=%u opens=%u miss=%u reads=%u bytes=%u outstanding=%u)\r\n",
                          gSns->frpcReqsServed, gSns->frpcOpens, gSns->frpcOpenFails,
                          gSns->frpcReads, gSns->frpcReadBytes, gSns->frpcOutstanding);
-    if (!__atomic_load_n(&gSns->frpcOutstanding, __ATOMIC_ACQUIRE) &&
-        (!gSns->audFrpc || !__atomic_load_n(&gSns->audFrpc->attached, __ATOMIC_ACQUIRE))) {
-        frpcSmmuDown();
-        __atomic_store_n(&gSns->frpcAttached, 0u, __ATOMIC_RELEASE);
-    }
+    __atomic_store_n(&gSns->frpcAttached, 0u, __ATOMIC_RELEASE);
+    dropSensorMappingIfIdle();
     __atomic_store_n(&gSns->frpcThreadRunning, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
@@ -1799,7 +1828,7 @@ static void audioFrpcWorkerThread(void *, wait_result_t) {
         thread_terminate(current_thread());
         return;
     }
-    if (!frpcSmmuUp() || !frpcAudioSmrUp()) {
+    if (!prepareFrpcMapping(true)) {
         __atomic_store_n(&a->lastErr, -12, __ATOMIC_RELEASE);
         __atomic_store_n(&a->threadRunning, 0u, __ATOMIC_RELEASE);
         thread_terminate(current_thread());
@@ -2089,12 +2118,13 @@ static void printRead() {
 }
 
 static void launchFrpcAttach() {
-    if (__atomic_load_n(&gSns->frpcThreadRunning, __ATOMIC_ACQUIRE)) {
+    uint32_t idle = 0u;
+    if (!__atomic_compare_exchange_n(&gSns->frpcThreadRunning, &idle, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         sm8845_usbcon_printf("[sns] frpc worker already running (attached=%u)\r\n", gSns->frpcAttached);
         return;
     }
     __atomic_store_n(&gSns->frpcStopReq, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gSns->frpcThreadRunning, 1u, __ATOMIC_RELEASE);
     thread_t th = nullptr;
     if (kernel_thread_start(frpcWorkerThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
@@ -2139,6 +2169,7 @@ static void snsAutoStartThread(void *, wait_result_t) {
             }
             if (gSns->slots[kKindAccel].found || gSns->slots[kKindDevOrient].found) {
                 snsStartDefault(10u);
+                __atomic_store_n(&gSns->autoStartPhase, OPD_SNS_STARTED, __ATOMIC_RELEASE);
             }
         }
         break;
@@ -2181,7 +2212,11 @@ extern "C" void opd2515_sensors_init(void) {
         thread_t ath = nullptr;
         if (kernel_thread_start(snsAutoStartThread, nullptr, &ath) == KERN_SUCCESS) {
             thread_deallocate(ath);
+        } else {
+            sm8845_usbcon_printf("[sns] auto-start thread creation failed\r\n");
         }
+    } else {
+        __atomic_store_n(&gSns->autoStartPhase, OPD_SNS_DISABLED, __ATOMIC_RELEASE);
     }
 }
 
@@ -2201,11 +2236,18 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
                                  i, r.svc, r.svc, r.inst, r.node, r.port,
                                  r.svc == kQmiSvcSnsClient ? "  <-- SNS_CLIENT_SVC" : "");
         }
-    } else if (strcmp(sub, "attach") == 0) {
-        launchFrpcAttach();
-    } else if (strcmp(sub, "detach") == 0) {
-        __atomic_store_n(&gSns->frpcStopReq, 1u, __ATOMIC_RELEASE);
-        sm8845_usbcon_printf("[sns] frpc detach requested\r\n");
+    } else if (strcmp(sub, "attach") == 0 || strcmp(sub, "detach") == 0) {
+        if (!opd2515_smartpa_cancel_boot()) {
+            sm8845_usbcon_printf("[sns] SmartPA boot transition busy, retry later\r\n");
+            return 1;
+        }
+        __atomic_store_n(&gSns->manualAttach, 1u, __ATOMIC_RELEASE);
+        if (strcmp(sub, "attach") == 0) {
+            launchFrpcAttach();
+        } else {
+            __atomic_store_n(&gSns->frpcStopReq, 1u, __ATOMIC_RELEASE);
+            sm8845_usbcon_printf("[sns] frpc detach requested\r\n");
+        }
     } else if (strcmp(sub, "probe") == 0) {
         snsProbeAllSuids();
     } else if (strcmp(sub, "start") == 0 || strncmp(sub, "start ", 6) == 0) {
@@ -2368,8 +2410,9 @@ extern "C" void opd2515_sensors_get_health(uint8_t *out_ipcrtr_up, uint8_t *out_
 extern "C" int opd2515_sensors_start_audio_pd(uint32_t pd) {
     if (!gSns) return -19;
     if (!gSns->audFrpc) {
-        gSns->audFrpc = static_cast<AudioFrpcState *>(IOMallocZero(sizeof(AudioFrpcState)));
-        if (!gSns->audFrpc) return -12;
+        auto *created = static_cast<AudioFrpcState *>(IOMallocZero(sizeof(AudioFrpcState)));
+        if (!created) return -12;
+        __atomic_store_n(&gSns->audFrpc, created, __ATOMIC_RELEASE);
     }
     AudioFrpcState *a = gSns->audFrpc;
     if (__atomic_load_n(&a->ready, __ATOMIC_ACQUIRE)) return 0;
@@ -2512,4 +2555,13 @@ extern "C" int opd2515_sensors_set_hall_enable(int enable) {
     gSns->hallState.enabled = (enable != 0);
     if (gSnsLock) IOLockUnlock(gSnsLock);
     return 1;
+}
+
+extern "C" int opd2515_sensors_boot_settled(void) {
+    if (!gSns) return 0;
+    return opd2515_sensors_can_start_audio(
+        __atomic_load_n(&gSns->autoStartPhase, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gSns->frpcThreadRunning, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gSns->frpcAttached, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gSns->manualAttach, __ATOMIC_ACQUIRE));
 }

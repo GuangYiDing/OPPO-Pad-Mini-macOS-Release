@@ -95,6 +95,7 @@ LEGACY_PATCH_DIRS = (
 )
 
 HIGH_RISK_PATHS = (
+    ".github/ai_model_policy.json",
     ".github/workflows/",
     ".agents/skills/",
     "AGENTS.md",
@@ -102,6 +103,7 @@ HIGH_RISK_PATHS = (
     "scripts/preflight_audit.py",
     "scripts/check_pr_hygiene.py",
     "scripts/check_pr_policy.py",
+    "scripts/sync_ai_model_policy.py",
     "scripts/collab_guard.py",
     "scripts/setup_build.sh",
     "board/opd2515/board.toml",
@@ -119,8 +121,11 @@ GATE_C_PREFIXES = (
     "patches/",
 )
 GATE_C_EXACT = {
+    ".github/ai_model_policy.json",
     ".github/workflows/pr-ci.yml",
     ".github/workflows/pr-policy.yml",
+    ".github/workflows/reusable-ai-model-policy.yml",
+    ".github/workflows/sync-ai-models.yml",
     ".github/workflows/issue-claim.yml",
 }
 
@@ -149,8 +154,15 @@ GATE_C_MACOS_EXACT = {
     "scripts/firmware_pins.py",
     "tests/test_ota_pipeline.py",
     "tests/test_opd_linkd.py",
+    "tests/test_unixnu_kernel_patches.py",  # Includes the macOS rotation CLI probe.
+    "tests/unlock_host_test.cpp",  # Also compiled as Objective-C++ on macOS.
     "tests/corefp_shim_host_test.c",
     "board/opd2515/configs/unixnu.toml.template",
+    "board/opd2515/package/Opd2515IdleDisplayProto.h",
+    "board/opd2515/package/Opd2515KbdProto.h",
+    "board/opd2515/package/Opd2515OrientProto.h",
+    "board/opd2515/package/Opd2515TouchGesture.h",
+    "board/opd2515/package/Opd2515TouchProto.h",
 }
 
 RE_SMMU_BYPASS = re.compile(r"\bS2CR\s*\[\s*0\s*\]\s*=\s*0x0*10000\b", re.IGNORECASE)

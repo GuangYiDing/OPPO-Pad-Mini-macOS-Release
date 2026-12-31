@@ -21,7 +21,7 @@
 |---|---|
 | `board/sm8845/` | SM8845P 公共 DTSI、内核配置片段与 SoC 级 XNU 补丁 |
 | `board/opd2515/` | OPD2515 `board.toml`、DTS、驱动源码（`package/`）、`unixnu.lock`、固件 `.pins` 与 XNU 补丁（`patches/xnu/`） |
-| `tools/tablet/` | 随行应用与工具源码：`OPDTouchControl`、`OPDUpdater`、`OPDCamera`、`OPDUnlock`、`OPDPenBridge`、`OPDInputMethod`、`opd-hw-check.c`、`opd-colorspace`、`opd-tuned`、`opd-hotspot` |
+| `tools/tablet/` | 随行应用与工具源码：`OPDTouchControl`、`OPDUpdater`、`OPDCamera`、`OPDUnlock`、`OPDPenBridge`、`OPDInputMethod`、`opd-hw-check.c`、`opd-colorspace`、`opd-tuned`、`opd-hotspot`、`opd-early` |
 | `tests/` | 宿主机同源 C/C++/Swift/Python 单元测试（Gate C，直接 `#include` 生产源码并以 ASan/UBSan 编译） |
 | `scripts/setup_build.sh` | 一键拉取 OPD2515 `UniXNU` Fork（`opd2515` 分支，锁 `ec9c337`）并初始化子模块 |
 | `scripts/extract_vendor_fw.sh` | 100% 只读从本机原厂 Android 提取运行期与构建期专有固件并对照 `.pins` 校验 |
@@ -42,6 +42,7 @@
   brew install python@3.12 llvm lld zstd mtools dtc cmake unifdef android-platform-tools blacktop/tap/ipsw
   ```
   > **Python 版本提醒**：macOS 自带 `/usr/bin/python3` 通常为 `3.9`（缺少标准库 `tomllib`），而 `./unixnu` 需要 **Python ≥ 3.11**。请确保终端里 `python3 --version` ≥ `3.11`（例如 `export PATH="/opt/homebrew/opt/python@3.12/bin:/opt/homebrew/opt/llvm/bin:$PATH"`）。
+- **Android 随行组件测试的主机依赖**：请确认 `java` 与 `javac` 来自可用的 JDK。macOS 自带的同名占位程序不能证明 JDK 已安装。使用 Android SDK Build-Tools 34.0.0 时，建议优先采用 JDK 17。[#464](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/464) 报告者在同一台 Mac 上使用 JDK 27 时遇到 R8 8.2.2 异常，改用 JDK 17 后通过。其他 JDK 版本的兼容性仍需分别验证。
 - **全新从零编译 GPU 插件额外依赖**（仅从未装过、需要从源码编译 Mesa Turnip + `NativeAdrenoMetal` 的新用户需要；**已有 `v0.1.0`–`v0.4.0` 的存量用户可直接 3 秒复用自己 `p17` 的 `.gpuaddon`/`.trustcache`，无需安装以下依赖**）：
   ```bash
   brew install bison glslang shaderc spirv-tools meson ninja
@@ -289,6 +290,10 @@ clang -arch arm64e -O2 -Wall tools/tablet/opd-sleepd/opd-sleepd.c -framework Cor
 # 9. opd-hotspot（可选：个人热点，在控制中心里开关；安装后默认关闭）
 clang -arch arm64e -O2 -Wall tools/tablet/opd-hotspot/opd-hotspot.c -framework vmnet -framework IOKit -framework CoreFoundation -o out/opd-hotspot
 # 在平板上：sudo sh tools/tablet/opd-hotspot/install.sh install out/opd-hotspot    （撤销：install.sh remove）
+
+# 10. opd-early（可选：开机后手势、虚拟键盘和手写笔程序随桌面一起启动，不再等系统重新打开上次的窗口；不用编译）
+#    只对 LaunchAgents 里的 org.unixnu.opd-touch-ui 和 org.unixnu.opd-pen-bridge 有效，对“登录项”里的 App 无效
+# 在平板上：sudo sh tools/tablet/opd-early/install.sh    （撤销：install.sh remove）
 ```
 
 > 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。这些脚本和 `scripts/package_companions.sh`（OPDCamera-kit、opd-hw-check）在钥匙串里有多个团队的 `Developer ID Application` 时，优先用 `tools/tablet/OPDUpdater/OPDUpdaterCore.swift` 中 `expectedTeamID` 那个团队的证书（顺序见 `scripts/codesign_identity.sh`）。`scripts/package_companions.sh` 打发布包时只用这个团队的证书或显式设置的 `OPD_CODESIGN_ID`（`"-"` 为 ad-hoc），找不到就报错停下，因为 opd-updater 拒收别的团队签名或 ad-hoc 签名的包。
@@ -307,7 +312,7 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
 ```
 
 初始化会自动：
-1. 在默认工作区 `/Library/Application Support/OPDUpdater/builder/` 克隆 `GuangYiDing/UniXNU`（`opd2515` 分支）；
+1. 在无空格默认工作区 `/Library/OPDUpdater/builder/` 克隆 `GuangYiDing/UniXNU`（`opd2515` 分支）；若存量设备仍使用旧默认路径 `/Library/Application Support/OPDUpdater/builder/`，首次执行 `init-builder` 或本机在线 OTA 构建时会自动原子迁移至 `/Library/OPDUpdater/builder/`（完整保留 VerifiedRoot 签名密钥、Apple KernelCache、固件与工具链缓存并留兼容软链接，避免含空格路径导致 `AvailabilityVersions` 编译失败，参见 [#78](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/78)、[#438](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/438)）；
 2. 通过 HTTP Range 从 Apple 官方 CDN 拉取并校验 `26C5035r` 的 `k114cap` Erase 身份所指定的 KernelCache（当前为 `kernelcache.release.mac17j`，默认 SHA-256 锁定 `d1003b51…`；参见 [#78](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/78)）；
 3. 导入或复用 5 个构建期固件。未指定 `--repo-dir` 时，初始化仅检查固件文件是否存在，不能据此认定已通过 `.pins` 校验。
 

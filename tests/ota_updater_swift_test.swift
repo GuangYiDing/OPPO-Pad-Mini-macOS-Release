@@ -269,6 +269,25 @@ private func testDualSlotUnixnuTomlPatcher() {
 }
 
 private func testDeferredCommitAndRollbackStateMachine() {
+    expect(OPDJobActivation.afterPrint(exitCode: 0, error: "") == .start,
+           "A loaded job without a PID must be kicked again")
+    expect(OPDJobActivation.afterPrint(exitCode: 113, error: "Could not find service") == .skip,
+           "Do not enable an unloaded agent")
+    expect(OPDJobActivation.afterPrint(exitCode: 9, error: "") == .failed,
+           "A timed-out launchctl probe must keep activation pending")
+    var receipts = OPDUpdaterPersistentState()
+    receipts.recordInstalled(["OPDTouchControl": "new", "OPDUnlock": "new"])
+    do {
+        try receipts.activatePending { _ in throw POSIXError(.ETIMEDOUT) }
+        expect(false, "A failed activation must be reported")
+    } catch {
+        expect(receipts.installedCompanionSha256["OPDTouchControl"] == "new", "Keep the swapped disk receipt")
+    }
+    var retried = Set<String>()
+    receipts.activatePending { retried = $0 }
+    expect(retried == ["OPDTouchControl", "OPDUnlock"], "Retry must include the IPC endpoints")
+    receipts.activatePending { _ in expect(false, "Successful activation must not repeat") }
+
     let pending = OPDPendingCommitRecord(release: "v0.3.3", gitSha: "abcd1234", stagedAt: "2026-12-20T00:00:00Z", pendingDir: "/tmp/p", companions: [])
 
     // 1. Rebooted into matching new kernel on next slot -> commitNow
@@ -1080,6 +1099,207 @@ func testSleepdBundleSymlinkValidation() {
     expect(OPDSleepdBundleValidator.validateAppBundle(dirBinApp) == nil, "directory at opd-sleepd binary must be rejected")
 }
 
+func testUnlockKitFaceWorkerAndDirectoryEnsure() {
+    let members = OPDKitManifestRules.members(
+        for: "OPDUnlock",
+        installPath: "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle",
+        bundleId: "org.unixnu.OPDUnlockPlugin"
+    )
+    let worker = members.first(where: { $0.name == "opd-face-worker" })
+    expect(worker != nil, "OPDUnlock kit must include opd-face-worker")
+    expect(worker?.target == "/Library/Application Support/org.unixnu.OPDFace/opd-face-worker",
+           "opd-face-worker installs into /Library/Application Support/org.unixnu.OPDFace/")
+    expect(worker?.codeID == "opd-face-worker", "opd-face-worker enforces Developer ID identifier")
+    expect(worker?.mode == 0o755, "opd-face-worker mode must be 0755")
+    expect(worker?.optional == true, "opd-face-worker must remain optional for legacy kits")
+    expect(worker?.ensureParentDir == true, "opd-face-worker must ensure org.unixnu.OPDFace parent dir")
+    expect(OPDKitOwnership.ownerFor(targetPath: worker!.target) == OPDKitOwner(uid: 0, gid: 0),
+           "opd-face-worker target must normalize to root:wheel")
+
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("opd-dir-ensure-\(UUID().uuidString)")
+    try! fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+
+    // 1. Creates missing leaf dir cleanly & is idempotent on repeat
+    let leaf = tmp.appendingPathComponent("org.unixnu.OPDFace")
+    try! OPDKitDirectoryEnsure.ensureLeafDirectory(at: leaf, mode: 0o755, applyRootOwner: false)
+    var isDir: ObjCBool = false
+    expect(fm.fileExists(atPath: leaf.path, isDirectory: &isDir) && isDir.boolValue, "leaf dir created")
+    try! OPDKitDirectoryEnsure.ensureLeafDirectory(at: leaf, mode: 0o755, applyRootOwner: false)
+
+    // 2. Rejects symlink at leaf path
+    let outside = tmp.appendingPathComponent("outside")
+    try! fm.createDirectory(at: outside, withIntermediateDirectories: true)
+    let symLeaf = tmp.appendingPathComponent("sym-leaf")
+    try! fm.createSymbolicLink(at: symLeaf, withDestinationURL: outside)
+    var threwLeaf = false
+    do {
+        try OPDKitDirectoryEnsure.ensureLeafDirectory(at: symLeaf, mode: 0o755, applyRootOwner: false)
+    } catch {
+        threwLeaf = true
+    }
+    expect(threwLeaf, "symlink leaf directory must be rejected")
+
+    // 3. Rejects symlink at parent path (O_NOFOLLOW_ANY)
+    let symParent = tmp.appendingPathComponent("sym-parent")
+    try! fm.createSymbolicLink(at: symParent, withDestinationURL: outside)
+    var threwParent = false
+    do {
+        try OPDKitDirectoryEnsure.ensureLeafDirectory(at: symParent.appendingPathComponent("child"), mode: 0o755, applyRootOwner: false)
+    } catch {
+        threwParent = true
+    }
+    expect(threwParent, "symlink parent directory must be rejected")
+}
+
+private func testFsckMsdosEvaluator() {
+    // 1. Clean exit code 0
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 0, stdout: "** /dev/rdisk7\n", stderr: "") == .clean,
+           "exitCode 0 must be clean")
+
+    // 2. Exact real macOS 27.3 / Issue #463 benign legacy volume-label LFN warning (exit 206 & exit 8)
+    let benignOutput = """
+    ** /dev/rdisk7
+    ** Phase 1 - Preparing FAT
+    ** Phase 2 - Checking Directories
+    Warning: Invalid long filename entry for volume label
+    Remove?
+    : no
+    ** Phase 3 - Checking for Orphan Clusters
+    Warning: 12 files, 480000 KiB free (120000 clusters)
+    """
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 206, stdout: benignOutput, stderr: "") == .benignVolumeLabelLFNWarning,
+           "Issue #463 exact macOS 27 fsck_msdos -n rc=206 volume-label LFN warning must be tolerated")
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 8, stdout: benignOutput, stderr: "") == .benignVolumeLabelLFNWarning,
+           "BSD FSCK_EXIT_CHECK_FAILED=8 volume-label LFN warning must be tolerated")
+
+    // Single-line `Remove? no` format and summary without `Warning:` prefix
+    let singleLinePrompt = """
+    ** /dev/rdisk7
+    ** Phase 1 - Preparing FAT
+    ** Phase 2 - Checking Directories
+    Warning: Invalid long filename entry for volume label
+    Remove? no
+    ** Phase 3 - Checking for Orphan Clusters
+    0 files, 36280 KiB free (72561 clusters)
+    """
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 206, stdout: singleLinePrompt, stderr: "") == .benignVolumeLabelLFNWarning,
+           "single-line Remove? no volume-label LFN warning must be tolerated")
+
+    // Preamble with `Warning: (NO WRITE)` when device is opened read-only
+    let noWritePreamble = """
+    ** /dev/rdisk7
+    Warning: (NO WRITE)
+    ** Phase 1 - Preparing FAT
+    ** Phase 2 - Checking Directories
+    Warning: Invalid long filename entry for volume label
+    Remove?
+    : no
+    ** Phase 3 - Checking for Orphan Clusters
+    Warning: 12 files, 480000 KiB free (120000 clusters)
+    """
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 206, stdout: noWritePreamble, stderr: "") == .benignVolumeLabelLFNWarning,
+           "preamble Warning: (NO WRITE) with benign volume-label LFN warning must be tolerated")
+
+    // 3. Fail-closed negative vectors (MUST all return .failed)
+    // 3a. Unexpected exit code (e.g. signal/crash/I/O error) even with benign stdout
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 1, stdout: benignOutput, stderr: "") == .failed,
+           "unexpected exit code 1 must fail closed")
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 139, stdout: benignOutput, stderr: "") == .failed,
+           "crash exit code 139 must fail closed")
+
+    // 3b. Non-empty stderr
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 206, stdout: benignOutput, stderr: "Can't open /dev/rdisk7: Permission denied\n") == .failed,
+           "non-empty stderr must fail closed")
+
+    // 3c. Bad clusters reported in Phase 3 summary
+    let badClusters = """
+    ** /dev/rdisk7
+    ** Phase 1 - Preparing FAT
+    ** Phase 2 - Checking Directories
+    Warning: Invalid long filename entry for volume label
+    Remove?
+    : no
+    ** Phase 3 - Checking for Orphan Clusters
+    Warning: 12 files, 480000 KiB free (120000 clusters), 4 KiB bad (1 clusters)
+    """
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 206, stdout: badClusters, stderr: "") == .failed,
+           "bad clusters in Phase 3 summary must fail closed")
+
+    // 3d. Invalid LFN for a real file/directory (NOT volume label!)
+    let realFileLfn = """
+    ** /dev/rdisk7
+    ** Phase 1 - Preparing FAT
+    ** Phase 2 - Checking Directories
+    Warning: Invalid long filename entry for /EFI/UniXNU/Payloads/kernel-next.macho
+    Remove?
+    : no
+    ** Phase 3 - Checking for Orphan Clusters
+    Warning: 12 files, 480000 KiB free (120000 clusters)
+    """
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 206, stdout: realFileLfn, stderr: "") == .failed,
+           "LFN error on a real file must fail closed")
+
+    // 3e. Phase 1 FAT mismatch alongside benign volume-label warning
+    let fatMismatch = """
+    ** /dev/rdisk7
+    ** Phase 1 - Preparing FAT
+    FATs don't match
+    ** Phase 2 - Checking Directories
+    Warning: Invalid long filename entry for volume label
+    Remove?
+    : no
+    ** Phase 3 - Checking for Orphan Clusters
+    Warning: 12 files, 480000 KiB free (120000 clusters)
+    """
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 206, stdout: fatMismatch, stderr: "") == .failed,
+           "Phase 1 FAT mismatch must fail closed")
+
+    // 3f. Phase 3 orphan cluster alongside benign volume-label warning
+    let orphanCluster = """
+    ** /dev/rdisk7
+    ** Phase 1 - Preparing FAT
+    ** Phase 2 - Checking Directories
+    Warning: Invalid long filename entry for volume label
+    Remove?
+    : no
+    ** Phase 3 - Checking for Orphan Clusters
+    Lost cluster chain at cluster 42
+    1 Cluster(s) lost
+    Clear?
+    : no
+    Warning: 12 files, 480000 KiB free (120000 clusters)
+    """
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 206, stdout: orphanCluster, stderr: "") == .failed,
+           "Phase 3 orphan cluster must fail closed")
+
+    // 3g. Truncated output (Phase 3 missing)
+    let truncated = """
+    ** /dev/rdisk7
+    ** Phase 1 - Preparing FAT
+    ** Phase 2 - Checking Directories
+    Warning: Invalid long filename entry for volume label
+    Remove?
+    : no
+    """
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 206, stdout: truncated, stderr: "") == .failed,
+           "truncated fsck output missing Phase 3 must fail closed")
+
+    // 3h. Dangling Remove? without preceding volume-label warning
+    let danglingRemove = """
+    ** /dev/rdisk7
+    ** Phase 1 - Preparing FAT
+    ** Phase 2 - Checking Directories
+    Remove?
+    : no
+    ** Phase 3 - Checking for Orphan Clusters
+    Warning: 12 files, 480000 KiB free (120000 clusters)
+    """
+    expect(OPDFsckMsdosEvaluator.evaluate(exitCode: 206, stdout: danglingRemove, stderr: "") == .failed,
+           "dangling Remove? without volume-label warning must fail closed")
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -1097,6 +1317,8 @@ struct OtaUpdaterSwiftTestMain {
         testKitOwnershipNormalization()
         testKitOwnerRecursiveAssignment()
         testSleepdBundleSymlinkValidation()
-        print("PASS: ota_updater_swift_test (14/14 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory, Git main early-adopter channel, kit ownership normalization, recursive kit-owner assignment, sleepd symlink/TOCTOU validation 100% GREEN)")
+        testUnlockKitFaceWorkerAndDirectoryEnsure()
+        testFsckMsdosEvaluator()
+        print("PASS: ota_updater_swift_test (16/16 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory, Git main early-adopter channel, kit ownership normalization, recursive kit-owner assignment, sleepd symlink/TOCTOU validation, OPDUnlock face-worker & leaf dir ensure, fsck_msdos fail-closed LFN evaluator 100% GREEN)")
     }
 }

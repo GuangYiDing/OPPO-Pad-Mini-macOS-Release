@@ -142,6 +142,7 @@ struct OPDTouchSettingsView: View {
 struct OPDKeyboardSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var kbd: OPDKeyboardController
+    var onOpenUnlockSettings: (() -> Void)? = nil
 
     var body: some View {
         Form {
@@ -266,6 +267,23 @@ struct OPDKeyboardSettingsView: View {
 
                 Button(OPDL10n.s(en: "Restore Shortcut Bar Defaults", zh: "恢复快捷条默认设置")) {
                     kbd.resetShortcutBarDefaults()
+                }
+            }
+
+            Section(OPDL10n.s(en: "Lock Screen Floating PIN & Keyboard", zh: "锁屏悬浮 PIN 与键盘")) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(OPDL10n.s(en: "Native lock-screen Liquid Glass PIN & compact QWERTY", zh: "原生锁屏液态玻璃 PIN 与紧凑密码键盘"))
+                        Text(OPDL10n.s(en: "Configure summon triggers, PIN mapping, and lock-screen mode under Face & Touch Unlock.", zh: "唤起方式、PIN 映射与锁屏模式请前往「面容与触控解锁」配置。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let onOpenUnlockSettings {
+                        Button(OPDL10n.s(en: "Open Settings…", zh: "前往设置…")) {
+                            onOpenUnlockSettings()
+                        }
+                    }
                 }
             }
         }
@@ -417,7 +435,7 @@ private struct OPDIdleDisplaySection: View {
                       enabled == nil || actual == (enabled == true ? 2 : 0) else {
                     mode = previous
                     switch error {
-                    case "unauthorized": feedback = "请从当前登录用户的「应用程序」打开控制面板后重试。"
+                    case "unauthorized": feedback = OPDL10n.idleDisplayUnauthorized
                     case "idle_display_save_failed": feedback = "无法保存息屏偏好，已恢复原设置。"
                     case "idle_display_restore_pending": feedback = "无法保存息屏偏好，正在重试恢复原设置。请稍后重新读取。"
                     case "idle_display_write_failed": feedback = "无法更改内核息屏设置，请稍后重试。"
@@ -643,18 +661,18 @@ private struct OPDProMotionSection: View {
             )
         case 1:
             return OPDL10n.s(
-                en: "Default: drops panel to 60 Hz (when ceiling > 60 Hz) after 1.5 s idle and slows GRAM transfer to 10 Hz after 250 ms. Instant wake on touch/input.",
-                zh: "默认推荐：静止 250 ms 将画面传输降至 10 Hz，1.5 秒无动画将面板降至 60 Hz（系统上限 > 60 Hz 时）；触控或键鼠输入 0 延迟恢复上限。"
+                en: "Default: drops panel to 60 Hz after 1.5 s still, slows GRAM transfer to 10 Hz after 250 ms, and paces untouched background animations to 30 fps after 3 s without input (instant wake on touch/input; 60 fps floor during video/audio playback).",
+                zh: "默认推荐：静止 250 ms 将画面传输降至 10 Hz，1.5 秒无动画将面板降至 60 Hz，3 秒无输入将后台静默动画步调降至 30 fps（触控/键鼠 0 延迟恢复上限，音视频播放自动保底 60 fps）。"
             )
         case 2:
             return OPDL10n.s(
-                en: "Battery Saver: 60 Hz idle panel (when ceiling > 60 Hz) + 5 Hz still GRAM transfer + 30 fps idle compositor pacing (instant ceiling wake on touch/input; 60 fps floor during HW-decoded video).",
-                zh: "省电优先：静止 1.5 秒面板降至 60 Hz（上限 > 60 Hz 时）+ 5 Hz 静止传输 + 800 ms 无输入降至 30 fps 合成步调（触控/键鼠 0 延迟恢复上限，硬件解码视频自动保底 60 fps），60 Hz 上限下也能显著省电。"
+                en: "Battery Saver: 60 Hz idle panel (when ceiling > 60 Hz) + 5 Hz still GRAM transfer + 30 fps idle compositor pacing (instant ceiling wake on touch/input; 60 fps floor during video/audio playback).",
+                zh: "省电优先：静止 1.5 秒面板降至 60 Hz（上限 > 60 Hz 时）+ 5 Hz 静止传输 + 800 ms 无输入降至 30 fps 合成步调（触控/键鼠 0 延迟恢复上限，音视频播放自动保底 60 fps），60 Hz 上限下也能显著省电。"
             )
         default:
             return OPDL10n.s(
-                en: "Reading Ultra Saver: 60 Hz idle panel (when ceiling > 60 Hz) + 2 Hz still GRAM transfer + 24 fps idle pacing for static documents/code reading (instant wake on input; 60 fps floor during HW-decoded video).",
-                zh: "阅读极致：静止面板降至 60 Hz（上限 > 60 Hz 时）+ 2 Hz 静止传输 + 24 fps 空闲步调，适合静态看文档/代码阅读（触控/键鼠瞬间恢复上限，硬件解码视频自动保底 60 fps）。"
+                en: "Reading Ultra Saver: 60 Hz idle panel (when ceiling > 60 Hz) + 2 Hz still GRAM transfer + 24 fps idle pacing for static documents/code reading (instant wake on input; 60 fps floor during video/audio playback).",
+                zh: "阅读极致：静止面板降至 60 Hz（上限 > 60 Hz 时）+ 2 Hz 静止传输 + 24 fps 空闲步调，适合静态看文档/代码阅读（触控/键鼠瞬间恢复上限，音视频播放自动保底 60 fps）。"
             )
         }
     }
@@ -727,6 +745,9 @@ struct OPDDisplaySensorsSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var telemetry: OPDTelemetryStore
     @State private var scaleStatus: String = ""
+    @State private var selectedFactor: Double?
+    @State private var savingScale = false
+    @State private var scaleSaveWarning: String?
 
     var body: some View {
         Form {
@@ -770,14 +791,20 @@ struct OPDDisplaySensorsSettingsView: View {
 
             Section(OPDL10n.s(en: "HiDPI Scaling (8.8\" 1680×2520)", zh: "HiDPI 缩放倍率（8.8\" 1680×2520）")) {
                 HStack(spacing: 10) {
-                    Button(OPDL10n.s(en: "2.0× More Space", zh: "2.0× 更多空间")) { applyHiDpiScale(2.0) }
-                    Button(OPDL10n.s(en: "2.5× Recommended", zh: "2.5× 推荐甜点")) { applyHiDpiScale(2.5) }
-                    Button(OPDL10n.s(en: "2.625× Larger Text", zh: "2.625× 更大字体")) { applyHiDpiScale(2.625) }
+                    scaleButton(2.0, OPDL10n.s(en: "2.0× More Space", zh: "2.0× 更多空间"))
+                    scaleButton(2.5, OPDL10n.s(en: "2.5× Recommended", zh: "2.5× 推荐甜点"))
+                    scaleButton(2.625, OPDL10n.s(en: "2.625× Larger Text", zh: "2.625× 更大字体"))
                 }
+                .disabled(savingScale)
                 if !scaleStatus.isEmpty {
                     Text(scaleStatus)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                if let scaleSaveWarning {
+                    Label(scaleSaveWarning, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
             }
 
@@ -802,107 +829,1147 @@ struct OPDDisplaySensorsSettingsView: View {
             telemetry.refreshSwitchesFromKernel()
             refreshScaleStatus()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            refreshScaleStatus()
+        }
+    }
+
+    private func scaleButton(_ factor: Double, _ title: String) -> some View {
+        let selected = selectedFactor == factor
+        return Button(title) { applyHiDpiScale(factor) }
+            .buttonStyle(.bordered)
+            .tint(selected ? Color.accentColor : Color.secondary)
+            .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func refreshScaleStatus() {
-        let d = CGDirectDisplayID(store.bridge.builtinDisplayID)
-        guard let cur = CGDisplayCopyDisplayMode(d) else { return }
-        let w = cur.width, h = cur.height
-        let eff = w > 0 ? 1680.0 / Double(min(w, h)) : 0
-        scaleStatus = String(format: OPDL10n.s(en: "Current: %zux%zu pt @ %.0f Hz (valid %.2f×)", zh: "当前：%zux%zu pt @ %.0f Hz（有效 %.2f×）"), w, h, cur.refreshRate, eff)
+        let current = OPDPanelScale.currentMode(store.bridge.builtinDisplayID)
+        selectedFactor = OPDDisplayScaleCore.selectedPreset(for: current)
+        scaleStatus = current.map(OPDPanelScale.status) ?? OPDPanelScale.unavailable
     }
 
     private func applyHiDpiScale(_ factor: Double) {
-        let d = CGDirectDisplayID(store.bridge.builtinDisplayID)
-        guard let cur = CGDisplayCopyDisplayMode(d) else { return }
-        let (tw, th) = OPDDisplayScaleCore.targetLogicalSize(
-            factor: factor,
-            landscape: cur.width > cur.height
-        )
-        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
-        guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else { return }
-        let candidates = modes.map {
-            OPDDisplayModeCandidate(
-                width: $0.width,
-                height: $0.height,
-                pixelWidth: $0.pixelWidth,
-                refreshRate: $0.refreshRate
-            )
-        }
-        guard let bestIndex = OPDDisplayScaleCore.selectBestHiDpiModeIndex(
-            candidates: candidates,
-            targetWidth: tw,
-            targetHeight: th,
-            preferredRefreshRate: cur.refreshRate
-        ) else {
-            scaleStatus = OPDL10n.s(en: "\(tw)×\(th) HiDPI mode not found", zh: "未找到 \(tw)×\(th) HiDPI 模式")
-            return
-        }
-        let best = modes[bestIndex]
-        var cfg: CGDisplayConfigRef?
-        let beginErr = CGBeginDisplayConfiguration(&cfg)
-        guard beginErr == .success, let cfg else {
-            scaleStatus = "切换失败 err=\(beginErr.rawValue)"
-            return
-        }
-        let cfgErr = CGConfigureDisplayWithDisplayMode(cfg, d, best, nil)
-        guard cfgErr == .success else {
-            CGCancelDisplayConfiguration(cfg)
-            scaleStatus = "切换失败 err=\(cfgErr.rawValue)"
-            return
-        }
-        let err = CGCompleteDisplayConfiguration(cfg, .permanently)
-        if err == .success {
+        scaleSaveWarning = nil
+        switch OPDPanelScale.apply(factor, to: store.bridge.builtinDisplayID) {
+        case .applied(let current):
+            selectedFactor = OPDDisplayScaleCore.selectedPreset(for: current)
+            scaleStatus = OPDPanelScale.status(current)
+            savingScale = true
+            OPDPanelScale.persist(current, using: store.bridge) { jsonSaved, wsSync in
+                savingScale = false
+                scaleSaveWarning = OPDPanelScale.saveWarning(jsonSaved: jsonSaved, wsSync: wsSync)
+            }
+        case .failed(let message):
             refreshScaleStatus()
-        } else {
-            scaleStatus = OPDL10n.s(en: "Switching failed err=\(err.rawValue)", zh: "切换失败 err=\(err.rawValue)")
+            scaleStatus = message
         }
+    }
+}
+
+/// Shared Core Graphics transaction for Settings and Onboarding.
+enum OPDPanelScale {
+    enum ApplyResult {
+        case applied(OPDDisplayModeCandidate)
+        case failed(String)
+    }
+
+    static var unavailable: String {
+        OPDL10n.s(en: "OPD2515 built-in display unavailable", zh: "无法读取 OPD2515 内屏")
+    }
+
+    static func saveWarning(jsonSaved: Bool, wsSync: String?) -> String? {
+        guard jsonSaved else {
+            return OPDL10n.s(en: "Scaling applied. OPDUnlock could not confirm the save.",
+                             zh: "缩放已生效，但 OPDUnlock 未确认保存。")
+        }
+        switch wsSync {
+        case "ok": return nil
+        case "failed":
+            return OPDL10n.s(en: "Preference saved. WindowServer could not sync the login screen.",
+                             zh: "缩放偏好已保存。WindowServer 同步登录屏失败。")
+        case "skipped_stable_compat":
+            return OPDL10n.s(en: "Preference saved. Login-screen sync skipped for Stable compatibility.",
+                             zh: "缩放偏好已保存。为兼容 Stable，已跳过登录屏同步。")
+        default:
+            return OPDL10n.s(en: "Preference saved. Login-screen sync is unconfirmed.",
+                             zh: "缩放偏好已保存。登录屏同步结果未确认。")
+        }
+    }
+
+    static func persist(_ mode: OPDDisplayModeCandidate, using bridge: OPDTouchBridge,
+                        completion: @escaping (Bool, String?) -> Void) {
+        let short = min(mode.width, mode.height)
+        let long = max(mode.width, mode.height)
+        let factor = OPDDisplayScaleCore.panelShortEdgePixels / Double(short)
+        bridge.persistDisplayScaleMilli(UInt32((factor * 1000).rounded()),
+                                        logicalShortPt: UInt32(short), logicalLongPt: UInt32(long),
+                                        completion: completion)
+    }
+
+    private static func isPanel(_ d: CGDirectDisplayID) -> Bool {
+        d != kCGNullDirectDisplay && CGDisplayIsBuiltin(d) != 0 &&
+            CGDisplayVendorNumber(d) == 0x0610 && CGDisplayModelNumber(d) == 0x2515
+    }
+
+    private static func snapshot(_ mode: CGDisplayMode) -> OPDDisplayModeCandidate {
+        OPDDisplayModeCandidate(
+            width: mode.width, height: mode.height,
+            pixelWidth: mode.pixelWidth, pixelHeight: mode.pixelHeight,
+            refreshRate: mode.refreshRate
+        )
+    }
+
+    static func currentMode(_ d: CGDirectDisplayID) -> OPDDisplayModeCandidate? {
+        guard isPanel(d), let mode = CGDisplayCopyDisplayMode(d) else { return nil }
+        return snapshot(mode)
+    }
+
+    static func status(_ mode: OPDDisplayModeCandidate) -> String {
+        let backing = OPDDisplayScaleCore.backingScale(width: mode.width, pixelWidth: mode.pixelWidth)
+        let shortEdge = min(mode.width, mode.height)
+        let effective = shortEdge > 0 ? OPDDisplayScaleCore.panelShortEdgePixels / Double(shortEdge) : 0
+        return String(format: OPDL10n.s(
+            en: "%zux%zu pt · %zux%zu px @ %.1f Hz · backing %.3f× · effective %.3f×",
+            zh: "%zux%zu pt · %zux%zu px @ %.1f Hz · 渲染 %.3f× · 有效 %.3f×"
+        ), mode.width, mode.height, mode.pixelWidth, mode.pixelHeight, mode.refreshRate, backing, effective)
+    }
+
+    static func apply(_ factor: Double, to d: CGDirectDisplayID) -> ApplyResult {
+        guard let current = currentMode(d) else { return .failed(unavailable) }
+        let (tw, th) = OPDDisplayScaleCore.targetLogicalSize(
+            factor: factor, landscape: current.width > current.height
+        )
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(d, options) as? [CGDisplayMode] else {
+            return .failed(unavailable)
+        }
+        let candidates = modes.map(snapshot)
+        guard let index = OPDDisplayScaleCore.selectBestHiDpiModeIndex(
+            candidates: candidates, targetWidth: tw, targetHeight: th,
+            preferredRefreshRate: current.refreshRate
+        ) else {
+            return .failed(OPDL10n.s(en: "\(tw)×\(th) HiDPI mode not found", zh: "未找到 \(tw)×\(th) HiDPI 模式"))
+        }
+
+        func failure(_ error: CGError) -> ApplyResult {
+            .failed(OPDL10n.s(en: "Display switch failed (\(error.rawValue))", zh: "显示模式切换失败（\(error.rawValue)）"))
+        }
+
+        var config: CGDisplayConfigRef?
+        let begin = CGBeginDisplayConfiguration(&config)
+        guard begin == .success, let config else { return failure(begin) }
+        guard isPanel(d) else {
+            CGCancelDisplayConfiguration(config)
+            return .failed(unavailable)
+        }
+        let configured = CGConfigureDisplayWithDisplayMode(config, d, modes[index], nil)
+        guard configured == .success else {
+            CGCancelDisplayConfiguration(config)
+            return failure(configured)
+        }
+        let completed = CGCompleteDisplayConfiguration(config, .permanently)
+        guard completed == .success else { return failure(completed) }
+        guard let actual = currentMode(d) else { return .failed(unavailable) }
+        if OPDDisplayScaleCore.shouldReapplyMode(current: actual, target: candidates[index]) {
+            return .failed(OPDL10n.s(en: "Display mode mismatch · ", zh: "显示模式不匹配 · ") + status(actual))
+        }
+        return .applied(actual)
     }
 }
 
 // MARK: - 3b. Face & Touch Unlock
 
+extension Notification.Name {
+    static let opdUnlockSettingsClearTransientEditor = Notification.Name("OPDUnlockSettingsClearTransientEditor")
+}
+
 @available(macOS 26.0, *)
 struct OPDUnlockMainSettingsView: View {
+    private enum FocusField: Hashable {
+        case macosPassword
+        case newPin
+    }
+
     @ObservedObject var store: TouchControlStore
+    @ObservedObject var unlockStore: OPDUnlockSettingsStore
     @ObservedObject var kbd: OPDKeyboardController
-    @State private var unlockExpanded = true
+
+    @State private var editor: OPDUnlockEditorMode = .none
+    @State private var editorGeneration: UInt64 = 0
+    @State private var enableFullscreenOnSave: Bool = false
+    @State private var macosPassword: String = ""
+    @State private var newPin: String = ""
+    @State private var recordedPattern: [Int] = []
+    @State private var localMsg: String = ""
+    @State private var localErr: Bool = false
+    @FocusState private var focusedField: FocusField?
+
+    private var isNativeLockStyle: Bool {
+        !unlockStore.authdbEnabled || unlockStore.preferNativeAquaLockScreen
+    }
+
+    private var hasVaultSecret: Bool {
+        unlockStore.pinEnabled || unlockStore.patternEnabled
+    }
+
+    private var isAuthEditorActive: Bool {
+        editor == .enableAuth || editor == .disableAuth || (editor == .pin && enableFullscreenOnSave)
+    }
+
+    private var isCredentialEditorActive: Bool {
+        (editor == .pin && !enableFullscreenOnSave) || editor == .pattern || editor == .syncPassword
+    }
+
+    private var isFaceEditorActive: Bool {
+        editor == .enableFace || editor == .disableFaceLiveness || editor == .deleteFace
+    }
+
+    private var sharedCredentialSummaryTitle: String {
+        if unlockStore.pinEnabled && unlockStore.patternEnabled {
+            return OPDL10n.s(
+                en: "\(unlockStore.pinLength)-digit PIN & 3×3 pattern active",
+                zh: "已启用 \(unlockStore.pinLength) 位数字 PIN 与九宫格手势"
+            )
+        }
+        if unlockStore.pinEnabled {
+            return OPDL10n.s(
+                en: "\(unlockStore.pinLength)-digit numeric PIN active",
+                zh: "已启用 \(unlockStore.pinLength) 位数字 PIN"
+            )
+        }
+        if unlockStore.patternEnabled {
+            return OPDL10n.s(en: "3×3 unlock pattern active", zh: "已启用九宫格解锁手势")
+        }
+        return OPDL10n.s(en: "No PIN or pattern configured yet", zh: "尚未设置 PIN 码或九宫格手势")
+    }
+
+    private var lockKeyboardStyleDescription: String {
+        switch kbd.lockScreenKeyboardStyle {
+        case .liquidPopover:
+            return OPDL10n.s(
+                en: "Centered dark Liquid Glass 4-row compact keyboard directly above the password field (120Hz morph with PIN).",
+                zh: "居中暗色液态玻璃 4 行紧凑全键盘，紧贴密码框上方且不遮挡（与 PIN 共用 120Hz 液态融变）。"
+            )
+        case .split:
+            return OPDL10n.s(
+                en: "Classic two-wing split thumb keyboard with a clear center channel for the native password box (does not alter desktop layout).",
+                zh: "经典双翼分体拇指键盘，中间留白通道不遮挡原生密码框（不影响桌面键盘布局）。"
+            )
+        case .floating:
+            return OPDL10n.s(
+                en: "Classic draggable floating mini keyboard (does not alter desktop layout).",
+                zh: "经典可自由拖动的迷你悬浮键盘（不影响桌面键盘布局）。"
+            )
+        }
+    }
+
+    private var sharedCredentialSummarySubtitle: String {
+        if hasVaultSecret {
+            return OPDL10n.s(
+                en: "Shared by both the native lock floating panel and OPD full-screen lock — entering it unlocks with your mapped macOS password.",
+                zh: "原生锁屏悬浮面板与 OPD 全屏锁屏共用此处设置的同一套密码映射，输对后自动解锁系统。"
+            )
+        }
+        return OPDL10n.s(
+            en: "Used by both native lock floating panel and full-screen lock. Until configured, native lock shows the compact QWERTY keyboard.",
+            zh: "设置后将同时用于原生锁屏悬浮面板与全屏锁屏；未设置时原生锁屏仅弹出紧凑全键盘。"
+        )
+    }
 
     var body: some View {
         Form {
-            Section(OPDL10n.s(en: "Face Unlock, 120Hz Curtain & Touch Passcode", zh: "面容解锁、120Hz 锁屏帷幕与触控密码")) {
-                OPDUnlockControlCard(
-                    unlockStore: store.unlockStore,
-                    expanded: $unlockExpanded,
-                    onDismissPanel: {},
-                    onRequestKeyboard: { explicit in
-                        if explicit {
-                            kbd.toggle()
-                        } else if !kbd.isVisible && !(kbd.silenceOnExternalKeyboard && store.hasExternalHardwareKeyboard) {
-                            kbd.show(animated: true)
+            // MARK: 1. Lock Screen Style (exclusive choice + mode-specific controls)
+            Section(OPDL10n.s(en: "Lock Screen Style", zh: "锁屏方式")) {
+                if !unlockStore.daemonReachable {
+                    Label(
+                        OPDL10n.s(
+                            en: "opd-unlockd daemon is offline; native lock screen falls back to the compact QWERTY keyboard.",
+                            zh: "opd-unlockd 守护进程未连接，原生锁屏仍可使用紧凑全键盘输入系统密码。"
+                        ),
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                }
+
+                HStack(alignment: .top, spacing: 10) {
+                    lockStyleOptionCard(
+                        icon: "lock.rectangle.on.rectangle.fill",
+                        title: OPDL10n.s(en: "Native Lock · Floating", zh: "原生锁屏（悬浮面板）"),
+                        subtitle: OPDL10n.s(
+                            en: "Keeps native wallpaper & clock; double-tap or tap left button for floating PIN, pattern or QWERTY.",
+                            zh: "保留系统壁纸与时钟；锁屏后双击密码框或点左侧按钮弹出悬浮 PIN / 手势 / 全键盘。"
+                        ),
+                        selected: isNativeLockStyle
+                    ) {
+                        selectNativeLockStyle()
+                    }
+
+                    lockStyleOptionCard(
+                        icon: "lock.shield.fill",
+                        title: OPDL10n.s(en: "OPD Full-Screen Lock", zh: "OPD 全屏触控锁屏"),
+                        subtitle: OPDL10n.s(
+                            en: "Dedicated full-screen keypad with 120Hz Curtain Lock, one-handed layout & 2D Face Unlock.",
+                            zh: "大按钮全屏界面，支持 120Hz 帷幕热锁屏、单手偏置与 2D 面容解锁。"
+                        ),
+                        selected: !isNativeLockStyle
+                    ) {
+                        selectFullscreenLockStyle()
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 2)
+
+                if isAuthEditorActive {
+                    inlineEditorDrawer
+                }
+
+                if isNativeLockStyle {
+                    Toggle(
+                        OPDL10n.s(en: "Use PIN / pattern quick unlock on lock screen", zh: "锁屏使用 PIN / 手势快速解锁"),
+                        isOn: $kbd.lockScreenUsePin
+                    )
+                    if !kbd.lockScreenUsePin {
+                        Text(
+                            OPDL10n.s(
+                                en: "PIN / pattern is skipped on the native lock screen; only the full keyboard below will appear for your macOS password.",
+                                zh: "已关闭 PIN / 手势：原生锁屏仅弹出下方所选的全键盘输入完整系统密码。"
+                            )
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    Picker(
+                        OPDL10n.s(en: "Lock-screen full keyboard style", zh: "锁屏全键盘样式"),
+                        selection: $kbd.lockScreenKeyboardStyle
+                    ) {
+                        Text(OPDL10n.s(en: "Liquid Popover", zh: "液态悬浮卡")).tag(OPDLockScreenKeyboardStyle.liquidPopover)
+                        Text(OPDL10n.s(en: "Split Thumb", zh: "分体拇指")).tag(OPDLockScreenKeyboardStyle.split)
+                        Text(OPDL10n.s(en: "Floating Mini", zh: "悬浮迷你")).tag(OPDLockScreenKeyboardStyle.floating)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(lockKeyboardStyleDescription)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Toggle(
+                        OPDL10n.s(en: "Double-tap native password field to summon", zh: "双击原生密码框弹出锁屏面板"),
+                        isOn: $kbd.lockFieldDoubleTapEnabled
+                    )
+                    Toggle(
+                        OPDL10n.s(en: "Show left quick-summon button on lock screen", zh: "锁屏左侧显示快捷呼出按钮"),
+                        isOn: $kbd.showLockToggleCapsule
+                    )
+                    Toggle(
+                        OPDL10n.s(en: "Auto-hide lock triggers when external keyboard is connected", zh: "外接物理键盘时自动隐藏锁屏呼出入口"),
+                        isOn: $kbd.hideLockControlsOnExternalKeyboard
+                    )
+
+                    if !kbd.lockFieldDoubleTapEnabled && !kbd.showLockToggleCapsule {
+                        Label(
+                            OPDL10n.s(
+                                en: "Both double-tap and left button are off; native lock screen will use system input only.",
+                                zh: "双击密码框与左侧呼出按钮均已关闭，原生锁屏将仅保留系统原生输入方式。"
+                            ),
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    }
+
+                    Text(
+                        OPDL10n.s(
+                            en: "On cold boot before first login (root LoginWindow), PIN is disabled and only the full QWERTY keyboard is shown.",
+                            zh: "冷开机首次登录（root 登录窗）自动禁用 PIN，仅弹出全键盘输入系统密码。"
+                        )
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                    if unlockStore.authdbEnabled {
+                        HStack {
+                            Text(
+                                OPDL10n.s(
+                                    en: "Full-screen AuthDB plugin remains registered in the background for instant switching.",
+                                    zh: "全屏锁屏登录插件仍在后台保留，可随时一键切回。"
+                                )
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(OPDL10n.s(en: "Disable Plugin", zh: "停用登录插件")) {
+                                openEditor(.disableAuth)
+                            }
+                            .controlSize(.small)
                         }
                     }
-                )
-                .background(Color.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .environment(\.colorScheme, .dark)
-                .padding(.vertical, 4)
+                } else {
+                    Toggle(
+                        OPDL10n.s(en: "120Hz smooth curtain lock (0ms resume)", zh: "120Hz 丝滑帷幕热锁屏（零切会话）"),
+                        isOn: Binding(
+                            get: { unlockStore.preferHotCurtainLock },
+                            set: { unlockStore.setPreferHotCurtainLock($0) }
+                        )
+                    )
+
+                    Picker(
+                        OPDL10n.s(en: "One-handed bias", zh: "单手偏置"),
+                        selection: Binding(
+                            get: { unlockStore.handedness },
+                            set: { unlockStore.updatePrefs(handedness: $0) }
+                        )
+                    ) {
+                        Text(OPDL10n.s(en: "Left", zh: "偏左")).tag("left")
+                        Text(OPDL10n.s(en: "Center", zh: "居中")).tag("center")
+                        Text(OPDL10n.s(en: "Right", zh: "偏右")).tag("right")
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack(spacing: 8) {
+                        Button(OPDL10n.s(en: "Hard Lock Now", zh: "彻底硬锁")) {
+                            OPDUnlockDaemonClient.triggerLockScreen(forceHardLock: true)
+                        }
+                        Spacer()
+                        Button(OPDL10n.s(en: "Disable Full-Screen Lock", zh: "停用全屏锁屏"), role: .destructive) {
+                            openEditor(.disableAuth)
+                        }
+                    }
+                }
             }
 
+            // MARK: 2. Shared PIN & Pattern Vault (used across ALL lock modes)
+            Section(OPDL10n.s(en: "Shared PIN & Pattern (All Lock Modes)", zh: "PIN 码与九宫格手势（全模式共用）")) {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: hasVaultSecret ? "key.fill" : "key")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(hasVaultSecret ? Color.accentColor : .secondary)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(sharedCredentialSummaryTitle)
+                            .font(.subheadline.weight(.medium))
+                        Text(sharedCredentialSummarySubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    if isNativeLockStyle && !kbd.lockScreenUsePin {
+                        Text(OPDL10n.s(en: "QWERTY Only", zh: "原生锁屏仅全键盘"))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(hasVaultSecret ? OPDL10n.s(en: "Shared", zh: "共用生效") : OPDL10n.s(en: "Not Set", zh: "未设置"))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(hasVaultSecret ? .green : .secondary)
+                    }
+                }
+
+                if unlockStore.failCount > 0 || unlockStore.forceNativePassword {
+                    Label(
+                        unlockStore.forceNativePassword
+                            ? OPDL10n.s(en: "Locked after failed attempts: unlock once with your macOS password", zh: "错误次数过多已锁定：请先用系统密码解锁一次")
+                            : OPDL10n.s(en: "Failed attempts: \(unlockStore.failCount)", zh: "累计验证失败 \(unlockStore.failCount) 次"),
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                }
+
+                HStack {
+                    Text(OPDL10n.s(en: "Default unlock panel", zh: "默认解锁方式"))
+                    Spacer()
+                    HStack(spacing: 6) {
+                        sharedModeChip(
+                            title: OPDL10n.s(en: "PIN", zh: "PIN 密码"),
+                            icon: "circle.grid.3x3.fill",
+                            active: unlockStore.defaultMode == "pin",
+                            enabled: unlockStore.pinEnabled
+                        ) {
+                            unlockStore.updatePrefs(defaultMode: "pin")
+                        }
+                        sharedModeChip(
+                            title: OPDL10n.s(en: "3×3 Pattern", zh: "九宫格手势"),
+                            icon: "point.3.connected.trianglepath.dotted",
+                            active: unlockStore.defaultMode == "pattern",
+                            enabled: unlockStore.patternEnabled
+                        ) {
+                            unlockStore.updatePrefs(defaultMode: "pattern")
+                        }
+                    }
+                }
+
+                Toggle(
+                    OPDL10n.s(en: "Gesture privacy mode (hide connecting lines)", zh: "手势隐私模式（隐藏九宫格连线）"),
+                    isOn: Binding(
+                        get: { unlockStore.hidePattern },
+                        set: { unlockStore.updatePrefs(hidePattern: $0) }
+                    )
+                )
+
+                HStack(spacing: 8) {
+                    Button {
+                        openEditor(.pin, enableFullscreen: false)
+                    } label: {
+                        Label(
+                            unlockStore.pinEnabled ? OPDL10n.s(en: "Change PIN", zh: "修改 PIN") : OPDL10n.s(en: "Set PIN", zh: "设置 PIN"),
+                            systemImage: "circle.grid.3x3.fill"
+                        )
+                    }
+
+                    Button {
+                        openEditor(.pattern, enableFullscreen: false)
+                    } label: {
+                        Label(
+                            unlockStore.patternEnabled ? OPDL10n.s(en: "Change Pattern", zh: "修改手势") : OPDL10n.s(en: "Record Pattern", zh: "录制手势"),
+                            systemImage: "point.3.connected.trianglepath.dotted"
+                        )
+                    }
+
+                    Button {
+                        openEditor(.syncPassword, enableFullscreen: false)
+                    } label: {
+                        Label(OPDL10n.s(en: "Sync Password", zh: "同步系统密码"), systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .help(OPDL10n.s(en: "Re-encrypt the shared PIN vault after changing your macOS login password", zh: "修改 macOS 登录密码后重新同步 PIN 映射"))
+                }
+
+                if isCredentialEditorActive {
+                    inlineEditorDrawer
+                }
+
+                if !unlockStore.feedbackText.isEmpty && editor == .none {
+                    Label(
+                        unlockStore.feedbackText,
+                        systemImage: unlockStore.feedbackIsError ? "xmark.circle.fill" : "checkmark.circle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(unlockStore.feedbackIsError ? .red : .green)
+                }
+            }
+
+            // MARK: 3. Face Unlock (2D)
+            Section(OPDL10n.s(en: "Face Unlock (2D)", zh: "面容解锁（2D）")) {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "faceid")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(unlockStore.faceEnabled ? Color.green : .secondary)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(OPDL10n.s(en: "2D Face Unlock", zh: "2D 面容解锁"))
+                        Text(
+                            unlockStore.faceEnrolled
+                                ? (isNativeLockStyle
+                                   ? OPDL10n.s(
+                                       en: "\(unlockStore.faceTemplateCount) poses enrolled · Active when switched to OPD Full-Screen or Curtain lock.",
+                                       zh: "已录 \(unlockStore.faceTemplateCount) 组多角度特征 · 切至 OPD 全屏或帷幕锁屏后生效。"
+                                   )
+                                   : OPDL10n.s(
+                                       en: "\(unlockStore.faceTemplateCount) poses enrolled · Active on OPD Full-Screen / Curtain lock.",
+                                       zh: "已录 \(unlockStore.faceTemplateCount) 组多角度特征 · 已在全屏 / 帷幕锁屏生效。"
+                                   ))
+                                : OPDL10n.s(
+                                    en: "Available in OPD Full-Screen and 120Hz Curtain lock modes.",
+                                    zh: "仅在 OPD 全屏或 120Hz 帷幕锁屏模式下可用。"
+                                )
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    if unlockStore.faceEnrolled {
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { unlockStore.faceEnabled },
+                                set: { wantOn in
+                                    if wantOn {
+                                        openEditor(.enableFace)
+                                    } else {
+                                        unlockStore.updateFacePrefs(enabled: false)
+                                    }
+                                }
+                            )
+                        )
+                        .labelsHidden()
+                    }
+                }
+
+                if unlockStore.faceEnrolled {
+                    Toggle(
+                        OPDL10n.s(en: "Anti-spoofing liveness check", zh: "活体防伪保护（防照片 / 屏幕）"),
+                        isOn: Binding(
+                            get: { unlockStore.faceRequireLiveness },
+                            set: { wantOn in
+                                if wantOn {
+                                    unlockStore.updateFacePrefs(requireLiveness: true)
+                                } else {
+                                    openEditor(.disableFaceLiveness)
+                                }
+                            }
+                        )
+                    )
+                }
+
+                if !unlockStore.faceAssetsReady {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !unlockStore.faceWorkerReady {
+                            Label(
+                                OPDL10n.s(
+                                    en: "Face inference engine (opd-face-worker) is not installed yet. Update OPDUnlock via System Update first.",
+                                    zh: "尚未安装面容推理引擎（opd-face-worker），请先在「系统更新」中更新 OPDUnlock 随行套件。"
+                                ),
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        } else if !unlockStore.faceModelsReady {
+                            Text(OPDL10n.s(
+                                en: "Local 2D Face Unlock requires open-source MNN models (~18 MB, 100% offline inference, SHA-256 verified).",
+                                zh: "本地 2D 面容解锁需要开源 MNN 模型（约 18 MB，100% 本地离线推理，安装前自动校验 SHA-256）。"
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                            if unlockStore.faceModelsBusy {
+                                HStack(spacing: 8) {
+                                    ProgressView(value: unlockStore.faceModelsProgress > 0 ? unlockStore.faceModelsProgress : 0.05)
+                                        .progressViewStyle(.linear)
+                                    if unlockStore.faceModelsCanCancel {
+                                        Button(OPDL10n.s(en: "Cancel", zh: "取消")) {
+                                            unlockStore.cancelFaceModelDownload()
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                }
+                                if !unlockStore.faceModelsStatusText.isEmpty {
+                                    Text(unlockStore.faceModelsStatusText)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        unlockStore.downloadAndInstallFaceModels()
+                                    } label: {
+                                        Label(
+                                            OPDL10n.s(en: "Download Models (~18 MB)", zh: "一键下载面容模型（约 18 MB）"),
+                                            systemImage: "arrow.down.circle.fill"
+                                        )
+                                    }
+                                    Button {
+                                        unlockStore.pickAndImportFaceModels()
+                                    } label: {
+                                        Label(OPDL10n.s(en: "Import Local", zh: "本地导入"), systemImage: "folder")
+                                    }
+                                }
+                            }
+
+                            if !unlockStore.faceModelsError.isEmpty {
+                                Text(unlockStore.faceModelsError)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+
+                if unlockStore.faceAssetsReady || unlockStore.faceEnrolled {
+                    HStack(spacing: 8) {
+                        if unlockStore.faceAssetsReady {
+                            Button {
+                                OPDFaceEnrollWindowController.shared.present(unlockStore: unlockStore)
+                            } label: {
+                                Label(
+                                    unlockStore.faceEnrolled
+                                        ? OPDL10n.s(en: "Re-enroll Face", zh: "重新录入面容")
+                                        : OPDL10n.s(en: "Set Up Face Unlock", zh: "设置面容解锁"),
+                                    systemImage: "faceid"
+                                )
+                            }
+                        }
+
+                        if unlockStore.faceEnrolled {
+                            Spacer()
+                            Button(role: .destructive) {
+                                openEditor(.deleteFace)
+                            } label: {
+                                Label(OPDL10n.s(en: "Delete Face", zh: "删除面容"), systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+
+                if isFaceEditorActive {
+                    inlineEditorDrawer
+                }
+            }
+
+            // MARK: 4. Cold-Boot Auto-Login
             Section(OPDL10n.s(en: "Cold-Boot Auto-Login", zh: "冷开机自动登录")) {
                 HStack {
                     Text(OPDL10n.s(en: "Cold-boot auto-login (opd-unlockd)", zh: "冷开机自动登录（opd-unlockd）"))
                     Spacer()
-                    Text(store.unlockStore.autoLoginEnabled ? OPDL10n.s(en: "Enabled", zh: "已开启") : OPDL10n.s(en: "Disabled", zh: "未开启"))
-                        .foregroundStyle(store.unlockStore.autoLoginEnabled ? .green : .secondary)
+                    Text(unlockStore.autoLoginEnabled ? OPDL10n.s(en: "Enabled", zh: "已开启") : OPDL10n.s(en: "Disabled", zh: "未开启"))
+                        .foregroundStyle(unlockStore.autoLoginEnabled ? .green : .secondary)
                 }
-                Text(OPDL10n.s(en: "To modify cold start automatic login, please execute `sudo opd-unlock-ctl autologin on|off` in the terminal.", zh: "修改冷启自动登录请在终端执行 `sudo opd-unlock-ctl autologin on|off`。"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(
+                    OPDL10n.s(
+                        en: "To toggle cold-boot auto-login, run `sudo opd-unlock-ctl autologin on|off` in Terminal. When disabled, the cold-boot root LoginWindow uses full QWERTY only.",
+                        zh: "修改冷启自动登录请在终端执行 `sudo opd-unlock-ctl autologin on|off`。未开启自动登录时，冷开机登录窗（root 会话）会禁用 PIN，仅使用全键盘输入系统密码。"
+                    )
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
         .onAppear {
-            store.unlockStore.refresh()
+            unlockStore.refresh()
+        }
+        .onDisappear {
+            closeEditor()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .opdUnlockSettingsClearTransientEditor)) { _ in
+            if editor != .none { closeEditor() }
+        }
+        .onChange(of: editor) { _, next in
+            if next == .none {
+                focusedField = nil
+            } else {
+                DispatchQueue.main.async {
+                    focusedField = .macosPassword
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers & Subviews
+
+    private func selectNativeLockStyle() {
+        enableFullscreenOnSave = false
+        if isAuthEditorActive { closeEditor() }
+        if unlockStore.authdbEnabled {
+            unlockStore.setPreferNativeAquaLockScreen(true)
+        }
+    }
+
+    private func selectFullscreenLockStyle() {
+        if unlockStore.authdbEnabled {
+            enableFullscreenOnSave = false
+            if isAuthEditorActive { closeEditor() }
+            unlockStore.setPreferNativeAquaLockScreen(false)
+        } else if hasVaultSecret {
+            if editor != .enableAuth {
+                openEditor(.enableAuth, enableFullscreen: false)
+            }
+        } else {
+            if !(editor == .pin && enableFullscreenOnSave) {
+                openEditor(.pin, enableFullscreen: true)
+            }
+        }
+    }
+
+    private func openEditor(_ target: OPDUnlockEditorMode, enableFullscreen: Bool = false) {
+        if editor == target && enableFullscreenOnSave == enableFullscreen {
+            closeEditor()
+            return
+        }
+        editorGeneration &+= 1
+        enableFullscreenOnSave = enableFullscreen
+        editor = target
+        macosPassword = ""
+        newPin = ""
+        recordedPattern = []
+        localMsg = ""
+        localErr = false
+    }
+
+    private func closeEditor() {
+        editorGeneration &+= 1
+        focusedField = nil
+        editor = .none
+        enableFullscreenOnSave = false
+        macosPassword = ""
+        newPin = ""
+        recordedPattern = []
+        localMsg = ""
+        localErr = false
+    }
+
+    private func requestKeyboard(explicit: Bool) {
+        if explicit {
+            kbd.toggle()
+        } else if !kbd.isVisible && !(kbd.silenceOnExternalKeyboard && store.hasExternalHardwareKeyboard) {
+            kbd.show(animated: true)
+        }
+    }
+
+    @ViewBuilder
+    private func lockStyleOptionCard(
+        icon: String,
+        title: String,
+        subtitle: String,
+        selected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: icon)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(selected ? Color.accentColor : .secondary)
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.45))
+                }
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(11)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(selected ? Color.accentColor.opacity(0.11) : Color.primary.opacity(0.035))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(
+                        selected ? Color.accentColor.opacity(0.75) : Color.primary.opacity(0.10),
+                        lineWidth: selected ? 1.5 : 0.75
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func sharedModeChip(
+        title: String,
+        icon: String,
+        active: Bool,
+        enabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(active ? Color.white : (enabled ? Color.primary : Color.secondary.opacity(0.5)))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                active ? Color.accentColor : Color.primary.opacity(0.07),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+
+    private var inlineEditorTitle: String {
+        switch editor {
+        case .pin:
+            if enableFullscreenOnSave {
+                return OPDL10n.s(en: "Set a 4–8 digit PIN to enable OPD Full-Screen Lock", zh: "先设置 4–8 位数字 PIN，保存后将启用 OPD 全屏锁屏")
+            }
+            return OPDL10n.s(en: "Set / change shared numeric PIN (4–8 digits)", zh: "设置 / 修改共用数字 PIN（4–8 位）")
+        case .pattern:
+            return OPDL10n.s(en: "Record shared 3×3 unlock pattern", zh: "录制共用 3×3 九宫格解锁手势")
+        case .syncPassword:
+            return OPDL10n.s(en: "Re-encrypt shared PIN vault with your current macOS password", zh: "修改系统密码后重新加密同步共用密码库")
+        case .enableAuth:
+            return OPDL10n.s(en: "Verify your macOS password to enable OPD Full-Screen Lock", zh: "校验系统密码以启用 OPD 全屏触控锁屏")
+        case .disableAuth:
+            return OPDL10n.s(en: "Verify your macOS password to disable OPD Full-Screen Lock plugin", zh: "校验系统密码以停用 OPD 全屏锁屏插件")
+        case .enableFace:
+            return OPDL10n.s(en: "Verify your macOS password to enable Face Unlock", zh: "校验系统密码以启用面容解锁")
+        case .disableFaceLiveness:
+            return OPDL10n.s(en: "Verify your macOS password to disable anti-spoofing liveness check", zh: "校验系统密码以关闭活体防伪保护（不建议）")
+        case .deleteFace:
+            return OPDL10n.s(en: "Verify your macOS password to delete Face Unlock data", zh: "校验系统密码以删除面容数据")
+        case .none:
+            return ""
+        }
+    }
+
+    @ViewBuilder
+    private var inlineEditorDrawer: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(inlineEditorTitle)
+                .font(.subheadline.weight(.semibold))
+
+            HStack(spacing: 6) {
+                SecureField(
+                    "",
+                    text: $macosPassword,
+                    prompt: Text(OPDL10n.s(en: "Enter your current macOS login password", zh: "输入当前 macOS 登录密码校验"))
+                )
+                .labelsHidden()
+                .textFieldStyle(.plain)
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .focused($focusedField, equals: .macosPassword)
+                .onSubmit {
+                    if editor == .pin || editor == .syncPassword {
+                        focusedField = .newPin
+                    } else {
+                        commitInlineEditor()
+                    }
+                }
+
+                if !macosPassword.isEmpty {
+                    Button {
+                        macosPassword = ""
+                        focusedField = .macosPassword
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(OPDL10n.s(en: "Clear password", zh: "清空已输入密码"))
+                }
+
+                Button {
+                    focusedField = .macosPassword
+                    requestKeyboard(explicit: true)
+                } label: {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 24)
+                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help(OPDL10n.s(en: "Show virtual keyboard", zh: "呼出虚拟键盘"))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color(nsColor: .textBackgroundColor))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(
+                                focusedField == .macosPassword ? Color.accentColor : Color.primary.opacity(0.16),
+                                lineWidth: focusedField == .macosPassword ? 1.5 : 0.75
+                            )
+                    )
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                focusedField = .macosPassword
+                requestKeyboard(explicit: false)
+            }
+
+            if editor == .pin || editor == .syncPassword {
+                HStack(spacing: 6) {
+                    SecureField(
+                        "",
+                        text: $newPin,
+                        prompt: Text(OPDL10n.s(en: "Enter a 4–8 digit numeric PIN", zh: "输入 4–8 位纯数字 PIN"))
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .focused($focusedField, equals: .newPin)
+                    .onSubmit {
+                        commitInlineEditor()
+                    }
+
+                    if !newPin.isEmpty {
+                        Button {
+                            newPin = ""
+                            focusedField = .newPin
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(OPDL10n.s(en: "Clear PIN", zh: "清空已输入 PIN"))
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(
+                                    focusedField == .newPin ? Color.accentColor : Color.primary.opacity(0.16),
+                                    lineWidth: focusedField == .newPin ? 1.5 : 0.75
+                                )
+                        )
+                )
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    focusedField = .newPin
+                    requestKeyboard(explicit: false)
+                }
+            }
+
+            if editor == .pattern {
+                HStack {
+                    Spacer()
+                    OPDMiniPatternRecorder(recordedNodes: $recordedPattern)
+                        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .environment(\.colorScheme, .dark)
+                    Spacer()
+                }
+                Text(
+                    recordedPattern.count >= 4
+                        ? OPDL10n.s(en: "\(recordedPattern.count) nodes recorded", zh: "已录制 \(recordedPattern.count) 个节点")
+                        : OPDL10n.s(en: "Connect at least 4 nodes", zh: "请至少连接 4 个节点")
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            if !localMsg.isEmpty {
+                Text(localMsg)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(localErr ? .red : .green)
+            }
+
+            HStack {
+                Button(OPDL10n.s(en: "Cancel", zh: "取消")) {
+                    closeEditor()
+                }
+                Spacer()
+                Button(
+                    unlockStore.busy
+                        ? OPDL10n.s(en: "Verifying…", zh: "校验中…")
+                        : (editor == .disableAuth ? OPDL10n.s(en: "Confirm Disable", zh: "确认停用") : OPDL10n.s(en: "Confirm & Save", zh: "确认保存"))
+                ) {
+                    commitInlineEditor()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(unlockStore.busy)
+            }
+        }
+        .padding(12)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.primary.opacity(0.09), lineWidth: 0.75)
+        )
+    }
+
+    private func commitInlineEditor() {
+        guard !unlockStore.busy else { return }
+        localMsg = ""
+        localErr = false
+        guard !macosPassword.isEmpty else {
+            localErr = true
+            localMsg = OPDL10n.s(en: "Please enter your current macOS login password first", zh: "请先输入当前 macOS 登录密码")
+            return
+        }
+        let pw = macosPassword
+        let gen = editorGeneration
+        switch editor {
+        case .pin, .syncPassword:
+            let digits = newPin.filter { $0.isASCII && $0.isNumber }
+            guard digits.count >= 4 && digits.count <= 8 && digits == newPin else {
+                localErr = true
+                localMsg = OPDL10n.s(en: "PIN must be 4–8 digits", zh: "PIN 需为 4–8 位纯数字")
+                return
+            }
+            let wantFullscreen = enableFullscreenOnSave && editor == .pin
+            unlockStore.savePin(pin: digits, password: pw, autoEnable: wantFullscreen) { ok, msg in
+                if ok {
+                    if wantFullscreen {
+                        unlockStore.setPreferNativeAquaLockScreen(false)
+                    }
+                    if editorGeneration == gen { closeEditor() }
+                } else if editorGeneration == gen {
+                    localErr = true
+                    localMsg = msg
+                }
+            }
+        case .pattern:
+            guard recordedPattern.count >= 4 else {
+                localErr = true
+                localMsg = OPDL10n.s(en: "Pattern requires at least 4 connected nodes", zh: "手势至少需连接 4 个节点")
+                return
+            }
+            unlockStore.savePattern(nodes: recordedPattern, password: pw, autoEnable: false) { ok, msg in
+                if ok {
+                    if editorGeneration == gen { closeEditor() }
+                } else if editorGeneration == gen {
+                    localErr = true
+                    localMsg = msg
+                }
+            }
+        case .enableAuth:
+            unlockStore.enableUnlock(password: pw) { ok, msg in
+                if ok {
+                    unlockStore.setPreferNativeAquaLockScreen(false)
+                    if editorGeneration == gen { closeEditor() }
+                } else if editorGeneration == gen {
+                    localErr = true
+                    localMsg = msg
+                }
+            }
+        case .disableAuth:
+            unlockStore.disableUnlock(password: pw) { ok, msg in
+                if ok {
+                    if editorGeneration == gen { closeEditor() }
+                } else if editorGeneration == gen {
+                    localErr = true
+                    localMsg = msg
+                }
+            }
+        case .enableFace:
+            unlockStore.updateFacePrefs(enabled: true, password: pw) { ok, msg in
+                if ok {
+                    if editorGeneration == gen { closeEditor() }
+                } else if editorGeneration == gen {
+                    localErr = true
+                    localMsg = msg
+                }
+            }
+        case .disableFaceLiveness:
+            unlockStore.updateFacePrefs(requireLiveness: false, password: pw) { ok, msg in
+                if ok {
+                    if editorGeneration == gen { closeEditor() }
+                } else if editorGeneration == gen {
+                    localErr = true
+                    localMsg = msg
+                }
+            }
+        case .deleteFace:
+            unlockStore.deleteFace(password: pw) { ok, msg in
+                if ok {
+                    if editorGeneration == gen { closeEditor() }
+                } else if editorGeneration == gen {
+                    localErr = true
+                    localMsg = msg
+                }
+            }
+        case .none:
+            break
         }
     }
 }
@@ -986,8 +2053,8 @@ struct OPDPowerSystemSettingsView: View {
             }
 
             Section(OPDL10n.s(en: "Menu Bar Status", zh: "菜单栏状态指示")) {
-                Toggle(OPDL10n.s(en: "Show power & temperature in menu bar", zh: "菜单栏显示精简功耗与温度"), isOn: $telemetry.showMenuBarMetrics)
-                Text(OPDL10n.s(en: "Shows simplified power and temperature in the menu bar (samples every 3 s, paused when idle/locked).", zh: "开启后按 3 秒低频采样并在息屏/锁屏时自动暂停。"))
+                Toggle(OPDL10n.s(en: "Show power & shell temperature in menu bar", zh: "菜单栏显示精简功耗与壳体温度"), isOn: $telemetry.showMenuBarMetrics)
+                Text(OPDL10n.s(en: "Shows simplified power and chassis shell temperature in the menu bar (samples every 3 s, paused when idle/locked).", zh: "开启后在菜单栏显示功耗与壳体温度，按 3 秒低频采样并在息屏/锁屏时自动暂停。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

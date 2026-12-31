@@ -32,7 +32,7 @@ kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t) { return KERN_
 // It reads the header out of a stream's first buffer, then asks for the CAPTURE queue. Every picture comes back flagged as not decoded: the
 // guest's surfaces are not part of these tests.
 namespace {
-enum : uint32_t { GFmt = 4, SFmt = 5, Querybuf = 9, SCtrl = 28, EnumFramesizes = 74, DecoderCmd = 96, Capture = 9, Output = 10 };
+enum : uint32_t { GFmt = 4, SFmt = 5, Querybuf = 9, SCtrl = 28, EnumFramesizes = 74, Streamon = 18, DecoderCmd = 96, Capture = 9, Output = 10 };
 enum : int { Eio = 5, Enomem = 12, Einval = 22 };
 struct Buffer { uint32_t index, type, bytesused, flags, field, pad; int64_t sec; uint32_t more[14], used, length, rest[14]; };
 static_assert(sizeof(Buffer) == 88 + 64);
@@ -49,6 +49,8 @@ bool gDisplayOrder;                       // it has no display delay control
 bool gStopHangs;                          // a drain it begins and never ends
 bool gStopWaits;                          // one it begins ends with endStops
 unsigned gStops;                          // drains asked for
+unsigned gQueueTakes;                     // ms until the pictures' queue has started: the buffers are wired and mapped first, 300 MB for 8K
+bool gSizeUnknown;                        // it never says how large the pictures are, gives none and refuses a drain (IrisMedia.cpp: no CAPTURE)
 unsigned gCutShort;                       // sessions closed during one
 unsigned gBackTakes;                      // microseconds to take a buffer for a picture back
 bool gKeepsInputs;                        // the buffers of the compressed pictures are not given back (sendInputs)
@@ -57,6 +59,7 @@ bool gKeepsBack;                          // the last two pictures stay inside t
 unsigned gOpenings;                       // sessions opened
 bool gDecodes;                            // the pictures come back decoded (the guest has no pixel buffer for them: handed over without)
 constexpr uint32_t InputBytes = 4096;     // a buffer for a compressed picture
+int (*gInstead)(uint32_t session, uint32_t code, const uint32_t *words);   // a test's own answer to a call; -1: as usual
 void (*gSink)(void *, const uint8_t *, uint32_t);
 void *gSinkContext;
 
@@ -106,6 +109,9 @@ bool fedOnce(size_t at, int64_t from, int64_t to) {
 unsigned stops() { std::lock_guard<std::recursive_mutex> l(gDevice); return gStops; }
 size_t openSessions() { std::lock_guard<std::recursive_mutex> l(gDevice); return gOpen.size(); }
 }
+extern volatile uint32_t vt_host_large;
+// The device of this model decodes every size.
+const uint32_t gLargeAtFirst = [] { const uint32_t was = vt_host_large; vt_host_large = 1; return was; }();
 unsigned iris_media_devices(void) { return 2; }
 bool iris_media_is_up(unsigned) { return true; }
 const char *iris_media_card(unsigned device) { return device ? "iris encoder" : "iris decoder"; }
@@ -135,15 +141,21 @@ int iris_media_ioctl(unsigned, uint32_t session, uint32_t code, void *payload, u
     Stream &s = gOpen.at(session);
     if (s.failed && code == DecoderCmd) return Eio;   // IrisMedia.cpp: nothing more goes to a stream that failed
     uint32_t *w = static_cast<uint32_t *>(payload);
+    if (const int own = gInstead ? gInstead(session, code, w) : -1; own >= 0) return own;
     if (code == SFmt) {
         s.width = w[2];
         s.height = w[3];
     } else if (code == GFmt) {
         if (!s.read) return Einval;   // IrisMedia.cpp: not before the firmware has told the pictures' size
         w[2] = s.width; w[3] = s.height; w[4] = cc("010P");
+    } else if (code == Streamon && w[0] == Capture) {
+        opdHostClockAhead += gQueueTakes * UINT64_C(1000000);
     } else if (code == Querybuf) {
         static_cast<Buffer *>(payload)->length = InputBytes;
     } else if (code == SCtrl && gDisplayOrder) {
+        return Einval;
+    } else if (code == DecoderCmd && w[0] == 1 && gSizeUnknown) {
+        ++gStops;
         return Einval;
     } else if (code == DecoderCmd && w[0] == 1 && ++gStops && gStopHangs) {
         s.draining = true;
@@ -165,6 +177,7 @@ static int queued(uint32_t session, void *buffer, IOMemoryDescriptor *memory) {
     if (b.type != Output) return 0;
     const uint8_t *bytes = static_cast<const uint8_t *>(static_cast<IOBufferMemoryDescriptor *>(memory)->getBytesNoCopy());
     gFed.push_back({b.sec, (bytes[5] & 7u) - 1u});   // the NAL unit's header, after its start code
+    if (gSizeUnknown) return tell(1, session, &b, sizeof b), 0;
     if (!s.read) { const uint32_t change = 5; tell(2, session, &change, 4); s.read = true; }
     if (gKeepsInputs) s.inputs.push_back(b);
     else tell(1, session, &b, sizeof b);
@@ -211,6 +224,7 @@ struct Guest {
     bool saysTimes = true;                                     // false: the samples say no time (ffmpeg)
     uint64_t request = 0;
     std::vector<uint8_t> sets;   // the hvcC's arrays of parameter sets, one
+    uint8_t layers = 5;          // the temporal layers it says
     std::atomic<bool> busy{false}, closed{false};   // busy: Demts wait in `later` till work(); closed: the dinv is answered
     std::atomic<int64_t> busyFrom{INT64_MIN};       // those of the frames from this one on
     std::vector<std::vector<uint8_t>> later;
@@ -284,7 +298,7 @@ struct Guest {
     int32_t start(uint8_t id, uint32_t width, uint32_t height, uint32_t coded = cc("hvc1")) {
         std::vector<uint8_t> hvcC(23), codec(4), d(78);
         hvcC[16] = 0xfd; hvcC[17] = hvcC[18] = 0xfa;   // 4:2:0, 10 bits
-        hvcC[21] = 5 << 3 | 3;                         // five temporal layers, lengths of 4 bytes
+        hvcC[21] = uint8_t(layers << 3 | 3);           // the temporal layers, lengths of 4 bytes
         hvcC[22] = !sets.empty();
         hvcC.insert(hvcC.end(), sets.begin(), sets.end());
         d[24] = uint8_t(width >> 8); d[25] = uint8_t(width); d[26] = uint8_t(height >> 8); d[27] = uint8_t(height);

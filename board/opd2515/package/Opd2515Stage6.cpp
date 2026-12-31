@@ -15,6 +15,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
 #include "Opd2515WpssProto.h"
+#include "Opd2515RprocProto.h"
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <string.h>
@@ -2176,7 +2177,7 @@ struct MicCapState {
     uint32_t lastWcdDev = 1u;
 };
 MicCapState gMicCap;
-volatile bool gMicRests = false;   // stopped by a system sleep, not by `s6 mic stop`
+volatile bool gMicRests = false;   // stopped by a system sleep or because nobody records, not by `s6 mic stop`
 
 void micCapReadDoneCb(uint64_t addr, uint32_t bytes, uint32_t status) {
     if (!__atomic_load_n(&gMicCap.active, __ATOMIC_ACQUIRE)) return;
@@ -2247,7 +2248,24 @@ static uint32_t popcount32(uint32_t v) {
     return c;
 }
 
-void runMicCapture(bool liveContinuous) {
+bool gMicGraphs = false;   // the DSP may have them open
+
+// Back end first.
+void micGraphsDown(uint32_t tok) {
+    uint8_t pkt[GPR_MAX_PACKET];
+    uint32_t st = 0, op = 0;
+    static const uint32_t kDown[2] = { AR_SG_MIC, AR_SG_CAPTURE };
+    for (uint32_t sg : kDown) {
+        uint32_t n = ar_graph_command(pkt, sizeof(pkt), kMicCapPort, ++tok, AR_OP_GRAPH_STOP, sg);
+        (void)opd2515_adsp_send_gpr_sync(pkt, n, "STOP(mic)", &st, &op);
+        n = ar_graph_command(pkt, sizeof(pkt), kMicCapPort, ++tok, AR_OP_GRAPH_CLOSE, sg);
+        (void)opd2515_adsp_send_gpr_sync(pkt, n, "CLOSE(mic)", &st, &op);
+    }
+    gMicGraphs = false;
+}
+
+// False: it did not come as far as recording. What is still open then is closed by micRecord().
+bool runMicCapture(bool liveContinuous) {
     uint32_t amic     = __atomic_load_n(&gMicCap.amicSel,  __ATOMIC_ACQUIRE);
     uint32_t intfType = __atomic_load_n(&gMicCap.intfType, __ATOMIC_ACQUIRE);
     uint32_t intfIdx  = __atomic_load_n(&gMicCap.intfIdx,  __ATOMIC_ACQUIRE);
@@ -2265,29 +2283,30 @@ void runMicCapture(bool liveContinuous) {
                          intfType, intfIdx, chMask, nch, flags, liveContinuous ? "LIVE" : "2s test");
     if (opd2515_adsp_trigger_boot() != 0) {
         sm8845_usbcon_printf("[s6] mic cap REFUSED: ADSP not up\r\n");
-        return;
+        return false;
     }
     if (opd2515_adsp_get_audio_dma(&gMicCap.dmaVa, &gMicCap.dspAddr, &gMicCap.mapHandle) != 0) {
         sm8845_usbcon_printf("[s6] mic cap REFUSED: AudioReach CB7 DMA not active (start speakers first)\r\n");
-        return;
+        return false;
     }
     if (opd2515_rpmh_vrm_vote("L15B_E0", 1800u, 5u, 1) != 0 ||
         opd2515_rpmh_vrm_vote("L1F_E0",  1200u, 5u, 1) != 0 ||
         opd2515_rpmh_vrm_vote("B1B_E0",     0u, 7u, 1) != 0) {
         sm8845_usbcon_printf("[s6] mic cap REFUSED: RPMh rail vote failed\r\n");
-        return;
+        return false;
     }
     Window rstW, va, txm, swr, lpi;
     if (!rstW.open(kTlmmPhys + 186ULL * 0x1000ULL, 0x1000) ||
         !va.open(kVaMacroPhys, 0x4000) || !txm.open(kTxMacroPhys, 0x4000) ||
         !swr.open(kSwr2Phys, 0x10000) || !lpi.open(kLpiTlmmPhys, 0x10000)) {
         rstW.close(); va.close(); txm.close(); swr.close(); lpi.close();
-        return;
+        return false;
     }
 
     if (!micPrmVoteAll(true)) {
+        (void)micPrmVoteAll(false);
         rstW.close(); va.close(); txm.close(); swr.close(); lpi.close();
-        return;
+        return false;
     }
 
     uint32_t wcdDev = gMicCap.lastWcdDev;
@@ -2354,8 +2373,9 @@ void runMicCapture(bool liveContinuous) {
         }
         if (!wcdDev) {
             sm8845_usbcon_printf("[s6] mic cap FAILED: WCD9378 not enumerated on swr2\r\n");
+            mmioWr32(rstW.va, 0x04u, 0u);
             rstW.close(); va.close(); txm.close(); swr.close(); lpi.close();
-            return;
+            return false;
         }
         gMicCap.lastWcdDev = wcdDev;
     }
@@ -2363,6 +2383,7 @@ void runMicCapture(bool liveContinuous) {
     uint8_t pkt[GPR_MAX_PACKET];
     uint32_t tok = 800u, st = 0, op = 0;
     const ArFormat fmt = { 48000u, 16u, static_cast<uint16_t>(nch) };
+    gMicGraphs = true;
     uint32_t n = ar_open_mic_device(pkt, sizeof(pkt), kMicCapPort, ++tok);
     bool ok = (opd2515_adsp_send_gpr_sync(pkt, n, "OPEN(mic)", &st, &op) == 0);
     n = ar_open_capture_stream(pkt, sizeof(pkt), kMicCapPort, ++tok);
@@ -2607,8 +2628,9 @@ void runMicCapture(bool liveContinuous) {
     ok = ok && (opd2515_adsp_send_gpr_sync(pkt, n, "START(cap)", &st, &op) == 0);
     if (!ok) {
         sm8845_usbcon_printf("[s6] mic cap FAILED during WCD9378/AudioReach setup\r\n");
+        if (!skipHwInit) mmioWr32(rstW.va, 0x04u, 0u);   // back into reset, as at the end of a recording
         rstW.close(); va.close(); txm.close(); swr.close(); lpi.close();
-        return;
+        return false;
     }
 
     gMicCap.donePeriods = 0; gMicCap.askedPeriods = 0; gMicCap.errCount = 0;
@@ -2630,7 +2652,9 @@ void runMicCapture(bool liveContinuous) {
         (void)opd2515_adsp_send_gpr_raw(pkt, n);
     }
     n = ar_graph_command(pkt, sizeof(pkt), kMicCapPort, ++tok, AR_OP_GRAPH_START, AR_SG_MIC);
-    (void)opd2515_adsp_send_gpr_sync(pkt, n, "START(mic)", &st, &op);
+    // An answer that is only late does no harm, the blocks tell. Refused and without a block it would "record" silence until somebody stops it.
+    const bool started = opd2515_adsp_send_gpr_sync(pkt, n, "START(mic)", &st, &op) == 0 || __atomic_load_n(&gMicCap.donePeriods, __ATOMIC_ACQUIRE) != 0u;
+    if (!started) __atomic_store_n(&gMicCap.stopReq, 1u, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("[s6] mic diag: cb7_fsr=0x%x swr(14/101c/1224/1424)=%x/%x/%x/%x txm(00/04/100..10c/400/404/430)=%x/%x/%x,%x,%x,%x/%x/%x/%x va(00/04/08/80)=%x/%x/%x/%x\r\n",
                          opd2515_adsp_get_cb7_fsr(),
                          mmioRd32(swr.va, 0x0014u), mmioRd32(swr.va, 0x101cu),
@@ -2641,7 +2665,9 @@ void runMicCapture(bool liveContinuous) {
                          mmioRd32(txm.va, 0x400u), mmioRd32(txm.va, 0x404u), mmioRd32(txm.va, 0x430u),
                          mmioRd32(va.va, 0x00u), mmioRd32(va.va, 0x04u), mmioRd32(va.va, 0x08u), mmioRd32(va.va, 0x80u));
 
-    if (liveContinuous) {
+    if (!started) {
+        sm8845_usbcon_printf("[s6] mic cap FAILED: START(mic) refused\r\n");
+    } else if (liveContinuous) {
         sm8845_usbcon_printf("[s6] WCD9378 LIVE -> streaming into macOS \"Mic\" (use `s6 mic stop` to halt)\r\n");
         while (!__atomic_load_n(&gMicCap.stopReq, __ATOMIC_ACQUIRE)) {
             IOSleep(100);
@@ -2656,21 +2682,16 @@ void runMicCapture(bool liveContinuous) {
     __atomic_store_n(&gMicCap.active, 0u, __ATOMIC_RELEASE);
     opd2515_adsp_set_read_done_cb(nullptr);
     IOSleep(40);
-    static const uint32_t kDown[2] = { AR_SG_MIC, AR_SG_CAPTURE };
-    for (uint32_t sg : kDown) {
-        n = ar_graph_command(pkt, sizeof(pkt), kMicCapPort, ++tok, AR_OP_GRAPH_STOP, sg);
-        (void)opd2515_adsp_send_gpr_sync(pkt, n, "STOP(mic)", &st, &op);
-        n = ar_graph_command(pkt, sizeof(pkt), kMicCapPort, ++tok, AR_OP_GRAPH_CLOSE, sg);
-        (void)opd2515_adsp_send_gpr_sync(pkt, n, "CLOSE(mic)", &st, &op);
-    }
+    micGraphsDown(tok);
     uint64_t mean = gMicCap.sampleCount ? (gMicCap.absSum / gMicCap.sampleCount) : 0ULL;
     sm8845_usbcon_printf("[s6] WCD9378 mic capture done: periods=%u/%u errs=%u samples=%llu peak=%d (ch0=%d ch1=%d) mean=%llu nonZero=%llu\r\n",
                          gMicCap.donePeriods, gMicCap.askedPeriods, gMicCap.errCount,
                          (unsigned long long)gMicCap.sampleCount, gMicCap.peak,
                          gMicCap.peakCh0, gMicCap.peakCh1,
                          (unsigned long long)mean, (unsigned long long)gMicCap.nonZero);
-    if (gMicRests) mmioWr32(rstW.va, 0x04u, 0u);   // the codec waits in reset; every start pulses it anyway
+    if (gMicRests || (!started && !skipHwInit)) mmioWr32(rstW.va, 0x04u, 0u);   // the codec waits in reset; every start pulses it anyway
     rstW.close(); va.close(); txm.close(); swr.close(); lpi.close();
+    return started;
 }
 
 // ============================================================================
@@ -3004,22 +3025,48 @@ char gWifiDpArg[160] = {};
 volatile uint32_t gS6Cmd = kS6None;
 volatile uint32_t gS6Busy = 0;
 volatile uint32_t gMicLiveBusy = 0;
-volatile uint32_t gMicByHand = 0;   // recordings from the console (s6 mic)
+volatile uint32_t gMicFails = 0;
 
-void micLiveWorker(void *, wait_result_t) {
-    runMicCapture(true);
-    if (gMicRests && gMicPrmVoted) (void)micPrmVoteAll(false);   // the LPASS macro and codec clocks too, or the DSP cannot sleep
+// What macOS records with: the defaults of MicCapState or the last `s6 mic live`. The other recordings from the console are tests, with a setup of
+// their own.
+struct MicSetup { uint32_t amicSel, intfType, intfIdx, chMask, capFlags; };
+MicSetup gMicSetup = { 0u, 1u, 4u, 3u, 0u };
+
+void micSetup(const MicSetup &m) {
+    __atomic_store_n(&gMicCap.intfType, m.intfType, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMicCap.intfIdx,  m.intfIdx, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMicCap.chMask,   m.chMask, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMicCap.amicSel,  m.amicSel, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMicCap.capFlags, m.capFlags, __ATOMIC_RELEASE);
+}
+
+// One recording, from the start to the end, for the holder of gMicLiveBusy: a second one would work on the same graphs.
+void micRecord(bool live, bool byHand) {
+    if (byHand) (void)opd2515_audio_use(opd2515_rproc::kSoundMicByHand);   // not up: runMicCapture() refuses
+    else micSetup(gMicSetup);
+    const bool recorded = runMicCapture(live);
+    if (!recorded) {
+        // Nothing may stay of a failed start: a graph that is still open can refuse the next one, and with the clocks on the DSP cannot sleep.
+        gMicFails = gMicFails + 1u;
+        if (gMicGraphs) micGraphsDown(900u);
+    }
+    if (byHand) opd2515_audio_leave(opd2515_rproc::kSoundMicByHand);
+    if ((gMicRests || !recorded) && gMicPrmVoted) (void)micPrmVoteAll(false);   // the LPASS macro and codec clocks too, or the DSP cannot sleep
     __atomic_store_n(&gMicLiveBusy, 0u, __ATOMIC_RELEASE);
+}
+
+void micLiveWorker(void *byHand, wait_result_t) {
+    micRecord(true, byHand != nullptr);
     thread_terminate(current_thread());
 }
 
-bool launchMicLive() {
+bool launchMicLive(bool byHand) {
     if (__atomic_exchange_n(&gMicLiveBusy, 1u, __ATOMIC_ACQ_REL) != 0u) {
         sm8845_usbcon_printf("\r\n[s6] mic live already running (use `s6 mic stop`)\r\n");
         return false;
     }
     thread_t th = nullptr;
-    if (kernel_thread_start(micLiveWorker, nullptr, &th) == KERN_SUCCESS) {
+    if (kernel_thread_start(micLiveWorker, byHand ? &gMicCap : nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
         return true;
     }
@@ -3045,9 +3092,11 @@ void s6Worker(void *, wait_result_t) {
     case kS6MicSwr:      runMicSwrEnumProbe(); break;
     case kS6MicCapture:
     case kS6MicLive:
-        __atomic_fetch_add(&gMicByHand, 1u, __ATOMIC_ACQ_REL);   // a system sleep waits for this one too
-        runMicCapture(c == kS6MicLive);
-        __atomic_fetch_sub(&gMicByHand, 1u, __ATOMIC_ACQ_REL);
+        if (__atomic_exchange_n(&gMicLiveBusy, 1u, __ATOMIC_ACQ_REL) != 0u) {   // a system sleep waits for this one too
+            sm8845_usbcon_printf("[s6] mic cap REFUSED: the microphone records already (`s6 mic stop`)\r\n");
+            break;
+        }
+        micRecord(c == kS6MicLive, true);
         break;
     case kS6WifiM3:      runWifiM3Only(); break;
     case kS6WifiMode:    runWifiModeOnly(); break;
@@ -3197,6 +3246,7 @@ int cmdS6(const char *line) {
                strncmp(arg, "wifi hwmode ", 12) == 0 || strncmp(arg, "wifi ant ", 9) == 0 ||
                strcmp(arg, "wifi wakeup") == 0 || strcmp(arg, "wifi regcc") == 0 ||
                strcmp(arg, "wifi temp") == 0 || strcmp(arg, "wifi stats") == 0 ||
+               strcmp(arg, "wifi rate") == 0 || strncmp(arg, "wifi rate ", 10) == 0 ||
                strcmp(arg, "wifi sar") == 0 || strncmp(arg, "wifi sar ", 9) == 0 ||
                strcmp(arg, "wifi tsf") == 0 || strncmp(arg, "wifi tsf ", 9) == 0 ||
                strcmp(arg, "wifi awdl") == 0 || strncmp(arg, "wifi awdl ", 10) == 0 ||
@@ -3208,6 +3258,7 @@ int cmdS6(const char *line) {
                strcmp(arg, "wifi he") == 0 || strncmp(arg, "wifi he ", 8) == 0 ||
                strcmp(arg, "wifi sae") == 0 || strncmp(arg, "wifi sae ", 9) == 0 ||
                strncmp(arg, "wifi join ", 10) == 0 ||
+               strcmp(arg, "wifi follow") == 0 || strncmp(arg, "wifi follow ", 12) == 0 ||
                strcmp(arg, "wifi leave") == 0 || strcmp(arg, "wifi status") == 0) {
         if (__atomic_load_n(&gS6Busy, __ATOMIC_ACQUIRE) != 0u) {   // its argument is still in use, and nobody would wipe this one
             sm8845_usbcon_printf("\r\n[s6] worker busy\r\n");
@@ -3272,12 +3323,9 @@ int cmdS6(const char *line) {
     } else if (strcmp(arg, "mic live") == 0 || strncmp(arg, "mic live ", 9) == 0) {
         uint32_t a = 0u;
         if (arg[8] == ' ' && arg[9] >= '0' && arg[9] <= '4') a = static_cast<uint32_t>(arg[9] - '0');
-        __atomic_store_n(&gMicCap.intfType, 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gMicCap.intfIdx,  4u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gMicCap.chMask,   a == 0u ? 3u : 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gMicCap.amicSel,  a, __ATOMIC_RELEASE);
-        __atomic_store_n(&gMicCap.capFlags, 2u, __ATOMIC_RELEASE); // 24-bit HW EP (stock backend_conf.xml)
-        (void)launchMicLive();
+        gMicSetup = { a, 1u, 4u, a == 0u ? 3u : 1u, 2u };   // 24-bit HW EP (stock backend_conf.xml)
+        micSetup(gMicSetup);
+        (void)launchMicLive(true);
         return 1;
     } else if (opd2515_stage7_handle_s6_cmd(arg)) {
         return 1;
@@ -3369,9 +3417,12 @@ extern "C" void opd2515_wifi_dump_smmu_status(const char *tag) {
 
 // 0 off, 1 starting or stopping, 2 records.
 extern "C" int opd2515_mic_state(void) {
-    if (__atomic_load_n(&gMicLiveBusy, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gMicByHand, __ATOMIC_ACQUIRE) == 0u) return 0;
-    return __atomic_load_n(&gMicCap.active, __ATOMIC_ACQUIRE) ? 2 : 1;
+    if (__atomic_load_n(&gMicLiveBusy, __ATOMIC_ACQUIRE) == 0u) return 0;
+    return __atomic_load_n(&gMicCap.active, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gMicCap.stopReq, __ATOMIC_ACQUIRE) ? 2 : 1;
 }
+
+extern "C" int opd2515_mic_flows(void) { return opd2515_mic_state() == 2 && __atomic_load_n(&gMicCap.donePeriods, __ATOMIC_ACQUIRE) != 0u; }
+extern "C" uint32_t opd2515_mic_fails(void) { return gMicFails; }
 
 // Before a system sleep: a recording that was stopped by hand leaves the LPASS macro and codec clocks on, and with them the DSP awake.
 extern "C" void opd2515_mic_clocks_off(void) {
@@ -3380,13 +3431,13 @@ extern "C" void opd2515_mic_clocks_off(void) {
 
 extern "C" void opd2515_mic_want(int on) {
     gMicRests = on == 0;
-    if (on) (void)launchMicLive();
+    if (on) (void)launchMicLive(false);
     else __atomic_store_n(&gMicCap.stopReq, 1u, __ATOMIC_RELEASE);
 }
 
 extern "C" void opd2515_stage6_autostart_mic(void) {
     sm8845_usbcon_printf("[s6] auto-starting built-in WCD9378 dual mic (Stage 6c)...\r\n");
-    (void)launchMicLive();
+    (void)launchMicLive(false);
 }
 
 extern "C" void opd2515_stage6_init(void) {

@@ -361,25 +361,89 @@ static inline bool decodeQmiRespResult(const uint8_t *data,
     return false;
 }
 
-// The sound chain around a system sleep. The microphone graph goes first and comes back last: it writes into the buffer and uses the bit clock
-// of the playback chain. One step per call, from the thread that owns the graphs; only what ran before is started again.
+// The sound chain rests while nobody uses it and while the system sleeps. The microphone graph goes first and comes back last: it writes into
+// the buffer and uses the bit clock of the playback chain. One step per call, from the thread that owns the graphs. Only what was taken down
+// here is started again; a playback chain that somebody stopped by hand stays off.
 enum class SoundStep : uint8_t { None, StopMic, StopPlay, StartPlay, StartMic };
+
+// Who uses the chain. Everybody needs the playback chain, kSoundMic the running microphone too; a recording from the console starts its own.
+enum SoundUse : uint32_t { kSoundPlay = 1u, kSoundMic = 2u, kSoundMicByHand = 4u, kSoundDp = 8u };
+static constexpr uint32_t kSoundIdleMs = 5000u;   // Linux waits as long before it powers a finished stream's path down (pmdown_time)
+
+struct SoundNow {
+    uint64_t ms;
+    bool sleeping;       // the system sleeps or is about to
+    bool rest;           // it may rest while nobody uses it; off = it does so only while the system sleeps
+    bool busy;           // needed by something that is no program: the test tone, the closed loop of the amplifiers (a rest would end it)
+    bool running;        // the playback chain is up
+    uint32_t micState;   // 0 off, 1 starting or stopping, 2 records
+    bool micFlows;       // the microphone has delivered since its start
+    uint32_t users;      // SoundRest::users, read before this step
+};
+
 struct SoundRest {
-    bool play, mic;   // stopped for the sleep, to be started after it
-    // mic: 0 off, 1 starting or stopping, 2 records. running: the playback chain is up.
-    SoundStep step(bool sleeping, uint32_t micState, bool running) {
-        if (sleeping) {
-            if (micState == 2u) { mic = true; return SoundStep::StopMic; }
-            if (micState != 0u || !running) return SoundStep::None;
-            play = true;
-            return SoundStep::StopPlay;
-        }
-        if (play && !running) return SoundStep::StartPlay;   // both again until they run; the caller spaces the attempts
-        play = false;
-        if (micState == 2u) mic = false;
-        return mic && micState == 0u ? SoundStep::StartMic : SoundStep::None;
+    bool play, mic;                  // taken down here, to be started again
+    uint64_t playIdle, micIdle;      // since when nobody needs it; 0 = somebody does
+    volatile uint32_t users, down;   // SoundUse; what is down or about to go down (kSoundPlay, kSoundMic)
+    volatile uint32_t calls, heard;  // changes the owner should look at now; how many of them it has seen
+
+    // Any thread. Starting to use the chain and taking it down can meet: the user says so first and then looks at `down`, the owner marks `down`
+    // first and then looks at `users`. So one of the two always sees the other. True: it is up and stays up until leave().
+    bool use(uint32_t who) {
+        __atomic_fetch_or(&users, who, __ATOMIC_SEQ_CST);
+        if (up(who)) return true;
+        call();
+        return false;
     }
+    void leave(uint32_t who) { __atomic_fetch_and(&users, ~who, __ATOMIC_SEQ_CST); }
+    bool up(uint32_t who) const { return (__atomic_load_n(&down, __ATOMIC_SEQ_CST) & (kSoundPlay | (who & kSoundMic))) == 0u; }
+
+    // A wake-up alone gets lost: while the owner waits for an answer of the DSP, in a stop for instance, it takes every wake-up that comes. So the
+    // change is counted as well, and the owner does not go to sleep before it has looked. Any thread: change, call(), wake. The owner: hear(), look.
+    void call() { __atomic_fetch_add(&calls, 1u, __ATOMIC_SEQ_CST); }
+    void hear() { __atomic_store_n(&heard, __atomic_load_n(&calls, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST); }
+    // How long the owner may wait for a wake-up while the chain is down.
+    uint32_t waitMs(bool rest) const { return __atomic_load_n(&calls, __ATOMIC_SEQ_CST) != heard ? 0u : (waits(rest) ? 1000u : 5000u); }
+
+    SoundStep step(const SoundNow &n) {
+        const bool needMic = !n.sleeping && (!n.rest || (n.users & kSoundMic) != 0u);
+        const bool needPlay = !n.sleeping && (!n.rest || n.busy || n.users != 0u);
+        const bool micByHand = !n.sleeping && (n.users & kSoundMicByHand) != 0u;
+        const bool records = n.micState == 2u, flows = records && n.micFlows;
+        if (n.running) play = false;
+        if (flows && !micByHand) mic = false;
+        mark(kSoundPlay, play);
+        mark(kSoundMic, mic && !flows);
+        playIdle = needPlay ? 0u : (playIdle != 0u ? playIdle : n.ms + 1u);
+        micIdle = needMic || micByHand ? 0u : (micIdle != 0u ? micIdle : n.ms + 1u);
+
+        if (records && over(micIdle, n)) {
+            if (claim(kSoundMic, kSoundMic | kSoundMicByHand, n.sleeping)) { mic = true; return SoundStep::StopMic; }
+            micIdle = 0u;   // somebody came at this moment
+        }
+        if (n.running && n.micState == 0u && over(playIdle, n)) {
+            if (claim(kSoundPlay, ~0u, n.sleeping)) { play = true; return SoundStep::StopPlay; }
+            playIdle = 0u;
+        }
+        if (play && needPlay) return SoundStep::StartPlay;   // both again until they run; the caller spaces the attempts
+        return mic && needMic && n.running && n.micState == 0u ? SoundStep::StartMic : SoundStep::None;
+    }
+    // Something waits for its next attempt. Resting with nobody there is no reason to look again soon.
+    bool waits(bool rest) const { return (play || mic) && (!rest || __atomic_load_n(&users, __ATOMIC_SEQ_CST) != 0u); }
     static bool quiet(uint32_t micState, bool running) { return micState == 0u && !running; }
+
+private:
+    static bool over(uint64_t idle, const SoundNow &n) { return idle != 0u && (n.sleeping || n.ms + 1u - idle >= kSoundIdleMs); }
+    void mark(uint32_t part, bool on) {
+        if (on) __atomic_fetch_or(&down, part, __ATOMIC_SEQ_CST);
+        else __atomic_fetch_and(&down, ~part, __ATOMIC_SEQ_CST);
+    }
+    bool claim(uint32_t part, uint32_t by, bool force) {
+        const uint32_t before = __atomic_fetch_or(&down, part, __ATOMIC_SEQ_CST);
+        if (force || (__atomic_load_n(&users, __ATOMIC_SEQ_CST) & by) == 0u) return true;
+        if ((before & part) == 0u) __atomic_fetch_and(&down, ~part, __ATOMIC_SEQ_CST);
+        return false;
+    }
 };
 
 } // namespace opd2515_rproc

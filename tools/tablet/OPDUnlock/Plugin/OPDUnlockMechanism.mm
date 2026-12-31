@@ -26,11 +26,12 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <atomic>
+#include <memory>
 #include <string>
 
 #include "OPDUnlockCore.h"
 #include "OPDIdleDisplayStatus.h"
-#include "Opd2515OrientProto.h"
 #include "OPDUnlockBridge.h"
 #include "../../OPDFace/OPDFaceCore.h"
 
@@ -99,7 +100,13 @@ bool daemonRpc(const std::string &reqJson, std::string &respJson) {
 
 typedef CGError (*SLSSetDisplayRotationFn)(CGDirectDisplayID display, uint32_t rotation);
 
+bool isVerifiedOpdBuiltinDisplay(CGDirectDisplayID d) {
+    return d != kCGNullDirectDisplay && CGDisplayIsBuiltin(d) != 0 &&
+           CGDisplayVendorNumber(d) == 0x0610 && CGDisplayModelNumber(d) == 0x2515;
+}
+
 CGError callSLSSetDisplayRotation(CGDirectDisplayID d, uint32_t deg) {
+    if (!isVerifiedOpdBuiltinDisplay(d)) return kCGErrorIllegalArgument;
     static SLSSetDisplayRotationFn fn = nullptr;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -111,147 +118,164 @@ CGError callSLSSetDisplayRotation(CGDirectDisplayID d, uint32_t deg) {
 }
 
 uint32_t readLiveDisplayRotationDeg(CGDirectDisplayID d) {
+    if (d == kCGNullDirectDisplay) return 0u;
     return normalizeDisplayRotationDeg(static_cast<int>(llround(CGDisplayRotation(d))));
 }
 
-void snapshotLiveScaleMilliAndHz(CGDirectDisplayID d, uint32_t *outScaleMilli, double *outHz) {
-    if (outScaleMilli) *outScaleMilli = 0u;
-    if (outHz) *outHz = 0.0;
+DisplayScaleTarget snapshotLivePortraitMode(CGDirectDisplayID d) {
+    if (d == kCGNullDirectDisplay) return {};
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return;
-    size_t w = CGDisplayModeGetWidth(cur), h = CGDisplayModeGetHeight(cur);
-    double hz = CGDisplayModeGetRefreshRate(cur);
+    if (!cur) return {};
+    const size_t w = CGDisplayModeGetWidth(cur), h = CGDisplayModeGetHeight(cur);
+    const double hz = validRefreshRate(CGDisplayModeGetRefreshRate(cur));
     CGDisplayModeRelease(cur);
-    size_t shortSide = (w < h) ? w : h;
-    if (outScaleMilli && shortSide > 0u) {
-        double eff = 1680.0 / static_cast<double>(shortSide);
-        *outScaleMilli = clampDisplayScaleMilli(static_cast<uint32_t>(llround(eff * 1000.0)));
-    }
-    if (outHz) *outHz = (hz > 0.0 && isfinite(hz)) ? hz : 0.0;
+    if (!w || !h || w > UINT32_MAX || h > UINT32_MAX) return {};
+    return {static_cast<uint32_t>(std::min(w, h)), static_cast<uint32_t>(std::max(w, h)), hz};
 }
 
 uint32_t readLiveEffectiveScaleMilli(CGDirectDisplayID d) {
-    uint32_t scaleMilli = 0u;
-    snapshotLiveScaleMilliAndHz(d, &scaleMilli, nullptr);
-    return scaleMilli;
+    const uint32_t shortPt = snapshotLivePortraitMode(d).width;
+    return shortPt ? clampDisplayScaleMilli(static_cast<uint32_t>(llround(1680000.0 / shortPt))) : 0u;
 }
 
-void applyHiDPIScaleForSession(CGDirectDisplayID d, uint32_t targetScaleMilli, double targetHz) {
-    if (targetScaleMilli < 1000u) return;
+DisplayModeCandidate describeDisplayMode(CGDisplayModeRef mode) {
+    return {CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode),
+            CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode),
+            CGDisplayModeGetRefreshRate(mode)};
+}
+
+DisplayScaleAlignmentResult applyHiDPIScaleForSession(CGDirectDisplayID d, const DisplayScaleTarget &target) {
+    using Result = DisplayScaleAlignmentResult;
+    if (!isVerifiedOpdBuiltinDisplay(d)) return Result::PermanentSkip;
+    if (!target.width || !target.height) return Result::RetryableFailure;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return;
-    size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
-    double curHz = CGDisplayModeGetRefreshRate(cur);
-    bool landscape = (cw > ch);
+    if (!cur) return Result::RetryableFailure;
+    const auto current = describeDisplayMode(cur);
     CGDisplayModeRelease(cur);
-
-    double desiredHz = (targetHz > 0.0 && isfinite(targetHz))
-        ? targetHz
-        : ((curHz > 0.0 && isfinite(curHz)) ? curHz : 0.0);
-
-    double targetEff = static_cast<double>(targetScaleMilli) / 1000.0;
-    size_t shortTarget = static_cast<size_t>(llround(1680.0 / targetEff));
-    size_t longTarget  = static_cast<size_t>(llround(2520.0 / targetEff));
-    size_t tw = landscape ? longTarget : shortTarget;
-    size_t th = landscape ? shortTarget : longTarget;
-    if (cw == tw && ch == th &&
-        (targetHz <= 0.0 || !isfinite(targetHz) ||
-         (curHz > 0.0 && isfinite(curHz) && fabs(curHz - targetHz) <= 0.5))) {
-        return;
-    }
 
     NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
-    if (!modes) return;
-
-    CGDisplayModeRef best = nullptr;
-    double bestDiff = 1e9;
-    double bestHzDiff = 1e9;
-    double bestHz = -1.0;
-    for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
-        CGDisplayModeRef m = reinterpret_cast<CGDisplayModeRef>(
-            const_cast<void *>(CFArrayGetValueAtIndex(modes, i)));
-        size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
-        size_t pw = CGDisplayModeGetPixelWidth(m);
-        if (pw != w * 2u) continue;
-        if ((landscape && w <= h) || (!landscape && h <= w)) continue;
-        double diff = fabs(static_cast<double>(w) - static_cast<double>(tw)) +
-                      fabs(static_cast<double>(h) - static_cast<double>(th));
-        double hz = CGDisplayModeGetRefreshRate(m);
-        double hzDiff = (desiredHz > 0.0) ? fabs(hz - desiredHz) : 0.0;
-        bool better = false;
-        if (!best || diff < bestDiff - 0.01) {
-            better = true;
-        } else if (fabs(diff - bestDiff) <= 0.01) {
-            if (desiredHz > 0.0) {
-                if (hzDiff < bestHzDiff - 0.01 ||
-                    (fabs(hzDiff - bestHzDiff) <= 0.01 && hz > bestHz)) {
-                    better = true;
-                }
-            } else if (hz > bestHz) {
-                better = true;
-            }
-        }
-        if (better) {
-            bestDiff = diff;
-            bestHzDiff = hzDiff;
-            bestHz = hz;
-            best = m;
-        }
+    if (!modes) return Result::RetryableFailure;
+    auto modeAt = [modes](CFIndex index) {
+        return reinterpret_cast<CGDisplayModeRef>(const_cast<void *>(CFArrayGetValueAtIndex(modes, index)));
+    };
+    const CFIndex count = CFArrayGetCount(modes);
+    std::vector<DisplayModeCandidate> candidates;
+    candidates.reserve(static_cast<size_t>(count));
+    for (CFIndex i = 0; i < count; ++i) {
+        candidates.push_back(describeDisplayMode(modeAt(i)));
     }
-    if (best && bestDiff <= 4.0) {
-        CGDisplayConfigRef cfg = nullptr;
-        if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
-            CGConfigureDisplayWithDisplayMode(cfg, d, best, nullptr);
-            CGError err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-            pluginLog("Align HiDPI mode %zux%zu @ %.1f Hz (target=%u/1000) -> err=%d",
-                      CGDisplayModeGetWidth(best), CGDisplayModeGetHeight(best),
-                      CGDisplayModeGetRefreshRate(best),
-                      targetScaleMilli, static_cast<int>(err));
+
+    const int index = chooseDisplayScaleTarget(candidates, target);
+    if (index < 0) {
+        CFRelease(modes);
+        // During rotation a nonempty list can still contain only the old orientation.
+        return Result::RetryableFailure;
+    }
+    const auto &best = candidates[index];
+    if (!shouldReapplyDisplayMode(current, best)) {
+        CFRelease(modes);
+        return Result::AlreadyMatched;
+    }
+
+    if (!isVerifiedOpdBuiltinDisplay(d)) {
+        CFRelease(modes);
+        return Result::PermanentSkip;
+    }
+    CGDisplayConfigRef cfg = nullptr;
+    CGError err = CGBeginDisplayConfiguration(&cfg);
+    if (err == kCGErrorSuccess && !cfg) err = kCGErrorFailure;
+    if (err == kCGErrorSuccess) {
+        if (!isVerifiedOpdBuiltinDisplay(d)) {
+            CGCancelDisplayConfiguration(cfg);
+            CFRelease(modes);
+            return Result::PermanentSkip;
+        }
+        err = CGConfigureDisplayWithDisplayMode(cfg, d, modeAt(index), nullptr);
+        if (err == kCGErrorSuccess) {
+            err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+        } else {
+            CGCancelDisplayConfiguration(cfg);
         }
     }
     CFRelease(modes);
+    if (err != kCGErrorSuccess) {
+        pluginLog("Align HiDPI mode %zux%zu (%zux%zu px) failed err=%d",
+                  best.width, best.height, best.pixelWidth, best.pixelHeight, static_cast<int>(err));
+        return Result::RetryableFailure;
+    }
+
+    CGDisplayModeRef applied = CGDisplayCopyDisplayMode(d);
+    if (!applied) {
+        pluginLog("HiDPI mode unavailable after commit");
+        return Result::RetryableFailure;
+    }
+    const auto actual = describeDisplayMode(applied);
+    CGDisplayModeRelease(applied);
+    if (shouldReapplyDisplayMode(actual, best)) {
+        pluginLog("HiDPI readback %zux%zu (%zux%zu px) @ %.4f Hz, expected %zux%zu (%zux%zu px) @ %.4f Hz",
+                  actual.width, actual.height, actual.pixelWidth, actual.pixelHeight, actual.refreshRate,
+                  best.width, best.height, best.pixelWidth, best.pixelHeight, best.refreshRate);
+        return Result::RetryableFailure;
+    }
+    pluginLog("Verified HiDPI mode %zux%zu (%zux%zu px) @ %.1f Hz",
+              actual.width, actual.height, actual.pixelWidth, actual.pixelHeight, actual.refreshRate);
+    return Result::AppliedVerified;
 }
 
 CGDirectDisplayID resolveBuiltinDisplayID(void) {
     CGDirectDisplayID ids[16] = {};
     uint32_t count = 0u;
-    const CGDirectDisplayID mainId = CGMainDisplayID();
-    if (CGGetOnlineDisplayList(16u, ids, &count) != kCGErrorSuccess || count == 0u) {
-        return mainId;
-    }
-    std::vector<opd2515_orient::OnlineDisplayInfo> list;
-    list.reserve(count);
-    for (uint32_t i = 0u; i < count; ++i) {
-        CGDirectDisplayID d = ids[i];
-        opd2515_orient::OnlineDisplayInfo info = {};
-        info.displayId        = static_cast<uint32_t>(d);
-        info.isBuiltin        = CGDisplayIsBuiltin(d) ? true : false;
-        info.isMain           = (d == mainId);
-        info.isInMirrorSet    = CGDisplayIsInMirrorSet(d) ? true : false;
-        info.mirrorsDisplayId = static_cast<uint32_t>(CGDisplayMirrorsDisplay(d));
-        info.rotationDeg      = opd2515_orient::normalizeDisplayRotDeg(static_cast<int32_t>(llround(CGDisplayRotation(d))));
-        uint32_t curW = static_cast<uint32_t>(CGDisplayPixelsWide(d));
-        uint32_t curH = static_cast<uint32_t>(CGDisplayPixelsHigh(d));
-        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(d);
-        if (mode) {
-            const size_t pw = CGDisplayModeGetPixelWidth(mode);
-            const size_t ph = CGDisplayModeGetPixelHeight(mode);
-            if (pw > 0u && ph > 0u) {
-                curW = static_cast<uint32_t>(pw);
-                curH = static_cast<uint32_t>(ph);
-            }
-            CGDisplayModeRelease(mode);
+    if (CGGetOnlineDisplayList(16u, ids, &count) == kCGErrorSuccess) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (isVerifiedOpdBuiltinDisplay(ids[i])) return ids[i];
         }
-        opd2515_orient::unrotateDisplayDims(curW, curH, info.rotationDeg, &info.nativeWidth, &info.nativeHeight);
-        list.push_back(info);
     }
-    return static_cast<CGDirectDisplayID>(
-        opd2515_orient::selectBuiltinDisplayId(list.data(), list.size(), static_cast<uint32_t>(mainId)));
+    return kCGNullDirectDisplay;
+}
+
+// Only the active flag is touched off the main queue. Delayed alignment and
+// notification blocks retain this state independently of the mechanism's lifetime.
+struct DisplayAlignmentSession {
+    std::atomic<bool> active{true};
+    uint32_t rotationRetries = 0u;
+    DisplayScaleRetryState scaleRetries;
+    DisplayScaleTarget lockedPortrait;
+
+    // Capture before any rotation transaction, which can itself drop the rate.
+    void lockScale(CGDirectDisplayID d, const DisplayAlignState &saved) {
+        const auto live = snapshotLivePortraitMode(d);
+        // A rotation-only snapshot must preserve both axes, including custom aspect ratios.
+        const auto requested = computeLockscreenDisplayTarget(saved, 0u, 0u, live.refreshRate);
+        lockedPortrait = requested.width ? requested : live;
+    }
+};
+
+void alignSessionDisplayScale(std::shared_ptr<DisplayAlignmentSession> session, CGDirectDisplayID d, bool initial) {
+    if (!session->active || !session->scaleRetries.begin()) return;
+    // Retry a missing rotation-only snapshot until the first live mode is available.
+    if (!initial && !session->lockedPortrait.width && isVerifiedOpdBuiltinDisplay(d)) {
+        session->lockScale(d, {});
+    }
+    // Rotation can settle between the initial transaction and any retry.
+    const uint32_t degrees = readLiveDisplayRotationDeg(d);
+    auto target = session->lockedPortrait;
+    if (degrees == 90u || degrees == 270u) std::swap(target.width, target.height);
+    const auto result = applyHiDPIScaleForSession(d, target);
+    const uint32_t delayMs = session->scaleRetries.finish(result, initial);
+    if (!delayMs || !session->active) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (!session->active) return;
+        session->scaleRetries.resume();
+        // Re-resolve the built-in display and recheck the live backing before attempting a write.
+        alignSessionDisplayScale(session, resolveBuiltinDisplayID(), false);
+    });
 }
 
 NSRect currentBuiltinDisplayFrame(void) {
     CGDirectDisplayID d = resolveBuiltinDisplayID();
+    // An external-only session still needs a login window.
+    if (d == kCGNullDirectDisplay) d = CGMainDisplayID();
     for (NSScreen *scr in [NSScreen screens]) {
         NSNumber *num = scr.deviceDescription[@"NSScreenNumber"];
         if (num && num.unsignedIntValue == static_cast<uint32_t>(d)) {
@@ -309,9 +333,7 @@ struct OPDUnlockMechCtx {
     opd_unlock::PendingFaceUnlockHold pendingFaceHold;
     uint64_t pendingFaceGen = 0ULL;
     opd_face::FaceWakePolicy faceWakePolicy;
-    DisplayAlignState targetDisplayState;
-    uint32_t realignRetries;
-    uint32_t scaleRealignRetries;
+    std::shared_ptr<DisplayAlignmentSession> displaySession = std::make_shared<DisplayAlignmentSession>();
     std::vector<id<OPDUnlockProvider>> extraProviders;
 };
 
@@ -553,6 +575,7 @@ static void completeUnlock(OPDUnlockMechCtx *m,
         secureZeroString(password);
         return;
     }
+    m->displaySession->active = false;
     m->pendingFaceHold.clear();
     m->pendingFaceGen++;
     m->faceScanGen++;
@@ -639,25 +662,23 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
     DisplayAlignState savedDisplay;
     {
         bool hasDisp = false;
-        uint64_t rot = 0, sc = 2500;
+        uint64_t sc = 0;
         bool autoRot = true, locked = false, dynVol = true;
         if (json_detail::findJsonBool(statusResp, "displayStatePresent", hasDisp) && hasDisp) {
-            (void)json_detail::findJsonU64(statusResp, "displayRotationDeg", rot);
+            (void)readDisplayRotationJson(statusResp, "displayRotationDeg", savedDisplay);
             (void)json_detail::findJsonU64(statusResp, "displayScaleMilli", sc);
             (void)json_detail::findJsonBool(statusResp, "autoRotateEnable", autoRot);
             (void)json_detail::findJsonBool(statusResp, "rotationLocked", locked);
             (void)json_detail::findJsonBool(statusResp, "dynamicVolumeKeys", dynVol);
             savedDisplay.hasSaved          = true;
-            savedDisplay.rotationDeg       = normalizeDisplayRotationDeg(static_cast<int>(rot));
             savedDisplay.scaleMilli        = clampDisplayScaleMilli(static_cast<uint32_t>(sc));
+            readDisplayLogicalSizeJson(statusResp, savedDisplay);
             savedDisplay.autoRotateEnable  = autoRot;
             savedDisplay.rotationLocked    = locked;
             savedDisplay.dynamicVolumeKeys = dynVol;
         }
     }
-    m->targetDisplayState = savedDisplay;
-    m->realignRetries = 0u;
-    m->scaleRealignRetries = 0u;
+    auto displaySession = m->displaySession;
 
     // Parse Face Unlock status & arm sleep/wake low-power policy
     m->faceEnabled = false;
@@ -682,18 +703,15 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
 
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!invokeAlive->load(std::memory_order_acquire) || m->completed.load(std::memory_order_acquire)) return;
+        if (!displaySession->active) return;
         // 3. Strictly align loginwindow built-in display rotation & HiDPI scale to the pre-shutdown/pre-lock
         //    desktop orientation BEFORE creating OPDUnlockWindow so the very first frame is aligned.
         CGDirectDisplayID mainDisp = resolveBuiltinDisplayID();
         uint32_t liveDeg = readLiveDisplayRotationDeg(mainDisp);
-        uint32_t liveScaleMilli = 0u;
-        double savedHz = 0.0;
-        snapshotLiveScaleMilliAndHz(mainDisp, &liveScaleMilli, &savedHz);
         uint32_t targetDeg = computeLockscreenTargetRotation(savedDisplay, static_cast<int>(liveDeg));
-        uint32_t targetScaleMilli = computeLockscreenTargetScaleMilli(savedDisplay, liveScaleMilli);
 
-        if (savedDisplay.hasSaved) {
-            bool rotated = false;
+        if (savedDisplay.hasSaved && mainDisp != kCGNullDirectDisplay) {
+            displaySession->lockScale(mainDisp, savedDisplay);
             if (targetDeg != liveDeg) {
                 CGError rotErr = callSLSSetDisplayRotation(mainDisp, targetDeg);
                 uint32_t afterDeg = readLiveDisplayRotationDeg(mainDisp);
@@ -702,20 +720,14 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
                 if (rotErr == 1014) {
                     // WindowServer blocks SLSSetDisplayRotation on loginwindow sessions;
                     // pre-login alignment is driven by system DisplaySets synced by opd-unlockd.
-                    m->realignRetries = 2u;
+                    displaySession->rotationRetries = 2u;
                 }
-                rotated = (rotErr == kCGErrorSuccess);
                 liveDeg = afterDeg;
             }
-            uint32_t curScaleMilli = 0u;
-            double curHz = 0.0;
-            snapshotLiveScaleMilliAndHz(mainDisp, &curScaleMilli, &curHz);
-            int32_t scaleDiff = static_cast<int32_t>(curScaleMilli) - static_cast<int32_t>(targetScaleMilli);
-            bool hzDropped = rotated && savedHz > 0.0 && (curHz <= 0.0 || fabs(curHz - savedHz) > 0.5);
-            if (targetScaleMilli >= 1000u && (scaleDiff > 25 || scaleDiff < -25 || hzDropped)) {
-                applyHiDPIScaleForSession(mainDisp, targetScaleMilli, savedHz);
-            }
-            // Keep kernel Opd2515DisplayRotation + dynamic volume keys aligned during lockscreen
+            alignSessionDisplayScale(displaySession, mainDisp, true);
+        }
+        if (savedDisplay.hasRotation && mainDisp != kCGNullDirectDisplay) {
+            // Keep kernel Opd2515DisplayRotation + dynamic volume keys aligned during lockscreen.
             uint32_t kernelRot = liveDeg;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                 std::string resp;
@@ -972,43 +984,30 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
             (void)note;
             if (!mechAlive->load(std::memory_order_acquire)) return;
             OPDUnlockWindow *w = weakWin;
-            if (!w || m->completed.load(std::memory_order_acquire)) return;
+            if (!w || !displaySession->active || m->completed.load(std::memory_order_acquire)) return;
             CGDirectDisplayID d = resolveBuiltinDisplayID();
             uint32_t curDeg = readLiveDisplayRotationDeg(d);
-            double savedHz = 0.0;
-            snapshotLiveScaleMilliAndHz(d, nullptr, &savedHz);
-            bool rotated = false;
-            if (m->targetDisplayState.hasSaved && m->realignRetries < 2u) {
-                uint32_t wantDeg = normalizeDisplayRotationDeg(static_cast<int>(m->targetDisplayState.rotationDeg));
-                if (curDeg != wantDeg) {
-                    m->realignRetries++;
+            if (d != kCGNullDirectDisplay && savedDisplay.hasSaved) {
+                // A late-arriving panel needs the same pre-rotation snapshot as at startup.
+                const bool initial = !displaySession->lockedPortrait.width;
+                if (initial) displaySession->lockScale(d, savedDisplay);
+                const uint32_t wantDeg = computeLockscreenTargetRotation(savedDisplay, static_cast<int>(curDeg));
+                if (curDeg != wantDeg && displaySession->rotationRetries < 2u) {
+                    ++displaySession->rotationRetries;
                     CGError err = callSLSSetDisplayRotation(d, wantDeg);
                     pluginLog("Re-aligned display after screen-param drift: %u -> %u deg (err=%d try=%u)",
-                              curDeg, wantDeg, static_cast<int>(err), m->realignRetries);
+                              curDeg, wantDeg, static_cast<int>(err), displaySession->rotationRetries);
                     if (err == 1014) {
-                        m->realignRetries = 2u;
+                        displaySession->rotationRetries = 2u;
                     }
-                    rotated = (err == kCGErrorSuccess);
                     curDeg = readLiveDisplayRotationDeg(d);
                 }
-            }
-            if (m->targetDisplayState.hasSaved &&
-                m->targetDisplayState.scaleMilli >= 1000u &&
-                m->scaleRealignRetries < 2u) {
-                uint32_t curScaleMilli = 0u;
-                double curHz = 0.0;
-                snapshotLiveScaleMilliAndHz(d, &curScaleMilli, &curHz);
-                int32_t scaleDiff = static_cast<int32_t>(curScaleMilli) -
-                                    static_cast<int32_t>(m->targetDisplayState.scaleMilli);
-                bool hzDropped = rotated && savedHz > 0.0 && (curHz <= 0.0 || fabs(curHz - savedHz) > 0.5);
-                if (scaleDiff > 25 || scaleDiff < -25 || hzDropped) {
-                    m->scaleRealignRetries++;
-                    applyHiDPIScaleForSession(d, m->targetDisplayState.scaleMilli, savedHz);
-                }
+                alignSessionDisplayScale(displaySession, d, initial);
             }
             NSRect f = currentBuiltinDisplayFrame();
             [w setFrame:f display:YES];
             w.contentView.frame = NSMakeRect(0, 0, f.size.width, f.size.height);
+            if (d == kCGNullDirectDisplay || !savedDisplay.hasRotation) return;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                 std::string resp;
                 daemonRpc("{\"cmd\":\"apply_kernel_rot\",\"rotationDeg\":" +
@@ -1035,6 +1034,7 @@ static OSStatus opdMechDeactivate(AuthorizationMechanismRef inMechanism) {
     OPDUnlockMechCtx *m = static_cast<OPDUnlockMechCtx *>(inMechanism);
     pluginLog("DEACTIVATE mech=%s", m->mechId);
     m->deactivated.store(true, std::memory_order_release);
+    m->displaySession->active = false;
     cancelFaceScanAsync(m);
     dispatch_async(dispatch_get_main_queue(), ^{
         m->faceScanGen++;
@@ -1049,6 +1049,7 @@ static OSStatus opdMechDestroy(AuthorizationMechanismRef inMechanism) {
     OPDUnlockMechCtx *m = static_cast<OPDUnlockMechCtx *>(inMechanism);
     pluginLog("DESTROY mech=%s", m->mechId);
     if (m->alive) m->alive->store(false, std::memory_order_release);
+    m->displaySession->active = false;
     cancelFaceScanAsync(m);
     releaseTouchAsync(m);
     // Critical: on Allow, authd invokes Destroy directly without Deactivate.

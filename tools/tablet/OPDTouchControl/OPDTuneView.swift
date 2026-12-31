@@ -464,6 +464,15 @@ struct OPDTuneSettingsView: View {
                 return Text(base)
             }
 
+            Section(OPDL10n.s(en: "Empty Battery", zh: "电池放空")) {
+                Toggle(OPDL10n.s(en: "Shut down in order when the battery is empty (experimental)", zh: "电池放空时有序关机（试验）"), isOn: Binding(get: { tune[.batteryEmpty] == 1 }, set: { tune.set(.batteryEmpty, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "Without a charger and below 3.3 V for 20 seconds, the tablet goes to sleep. If the battery is still empty then, programs are told to quit, files are written and the tablet switches off, instead of losing power at some point. Documents you have not saved are not saved for you.",
+                    zh: "没接充电器、电压低于 3.3 V 满 20 秒，平板先睡眠。如果电池还是空的，就让程序退出、写完文件再关机，而不是用到突然断电。没保存的文稿不会替你保存。"
+                ))
+            }
+            .disabled(!tune.serviceInstalled)
+
             Section(OPDL10n.s(en: "Graphics & Memory", zh: "图形与内存")) {
                 choice(OPDL10n.s(en: "GPU max clock", zh: "GPU 最高频率"), .gpuMax, zero: OPDL10n.s(en: "Unlimited (1225 MHz)", zh: "不限制（1225 MHz）"), [1150, 1075, 1025, 975, 925, 891, 826, 795, 732, 646, 500, 403], mhz)
                 choice(OPDL10n.s(en: "GPU active min clock", zh: "GPU 工作时最低频率"), .gpuMin, zero: OPDL10n.s(en: "Auto", zh: "自动"), [403, 500, 646, 826, 975, 1225], mhz)
@@ -489,6 +498,11 @@ struct OPDTuneSettingsView: View {
                 note(OPDL10n.s(
                     en: "Apps such as Stats see the CPU, GPU, battery and chassis sensors, as on a Mac. In Stats, turn on HID sensors and restart it. Nothing is measured for it: an app gets what the drivers know, at most once per second.",
                     zh: "Stats 等软件会看到处理器、GPU、电池和机身的传感器，和在 Mac 上一样。在 Stats 里要先打开 HID 传感器，再重启它。不会为此多测一次：软件来读时，给它驱动已有的数值，最多每秒更新一次。"
+                ))
+                Toggle(OPDL10n.s(en: "Tell macOS and apps how hot the tablet is", zh: "告诉 macOS 和软件现在有多热"), isOn: Binding(get: { tune[.thermalSystem] == 1 }, set: { tune.set(.thermalSystem, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "When it is hot, apps that support this reduce background work and effects on their own. Does not change the CPU and GPU clock rules.",
+                    zh: "发热时，支持的软件会自己减少后台工作和特效。不改变处理器和 GPU 的频率规则。"
                 ))
             }
             .disabled(!tune.serviceInstalled)
@@ -535,6 +549,19 @@ struct OPDTuneSettingsView: View {
                 note(OPDL10n.s(
                     en: "\"One large line\" shows the battery level only while charging or at 20% or less; \"Hours above minutes\" always shows it. If the screen turns off outside the chosen hours, the clock appears the next time it turns off within them.",
                     zh: "「一行大字」只在充电或电量不高于 20 % 时显示电量，「上下两行」一直显示。如果熄屏时不在所选时间内，要等到时间内再次熄屏才会出现时钟。"
+                ))
+            }
+            .disabled(!tune.serviceInstalled)
+
+            Section(OPDL10n.s(en: "Wi-Fi", zh: "Wi-Fi")) {
+                Toggle(OPDL10n.s(en: "Stay connected when the router changes its channel", zh: "路由器换信道时保持连接"), isOn: Binding(get: { tune[.wifiFollow] == 1 }, set: { tune.set(.wifiFollow, $0 ? 1 : 0) }))
+            }
+
+            Section(OPDL10n.s(en: "Flashlight", zh: "手电筒")) {
+                Toggle(OPDL10n.s(en: "Keep the flashlight on when the screen turns off", zh: "熄屏后手电筒继续亮"), isOn: Binding(get: { tune[.torchDark] == 1 }, set: { tune.set(.torchDark, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "It turns itself off after 3 minutes, as with the screen on. The tablet does not start automatic deep sleep before that.",
+                    zh: "和亮屏时一样，开灯 3 分钟后自己关。灯亮着时，平板不会自动深睡。"
                 ))
             }
             .disabled(!tune.serviceInstalled)

@@ -1265,6 +1265,121 @@ static void testPowerModes() {
     assert(cpuMhz(kPowerNone, 0u) == 3321u && cpuMhz(kPowerNone, 1u) == 3801u && cpuMhz(kPowerFree, 0u) == 3321u && cpuMhz(kPowerFree, 1u) == 3801u);
     assert(cpuMhz(kPowerStock, 0u) == 2361u && cpuMhz(kPowerStock, 1u) == 2227u);
     assert(cpuMhz(kPowerSaver, 0u) == 1900u && cpuMhz(kPowerSaver, 1u) == 1862u);
+    // Gentle Stock app-launch burst ceiling: lifted bursts stay <= kStockBurstCapKhz (2.61/2.84 GHz);
+    // only kPowerFree / kPowerNone unlock 3.32 / 3.80 GHz; explicit holdKhz override still honored.
+    {
+        ScmiPerfLevel perfL[6] = {
+            { 0, 384000 }, { 1, 1900800 }, { 2, 2361600 }, { 3, 2611200 }, { 4, 2841600 }, { 5, 3321600 }
+        };
+        ScmiPerfLevel primeL[7] = {
+            { 0, 384000 }, { 1, 1862400 }, { 2, 2227200 }, { 3, 2841600 }, { 4, 3091200 }, { 5, 3436800 }, { 6, 3801600 }
+        };
+        CpuBounce bp = {}, bx = {};
+        const uint32_t stockPerfLift  = powerModeTopIdx(kPowerStock, perfL, 6u, 0u, kStockHoldKhz[0], bp, 2u, 12u, true);
+        const uint32_t stockPrimeLift = powerModeTopIdx(kPowerStock, primeL, 7u, 1u, kStockHoldKhz[1], bx, 2u, 12u, true);
+        assert(perfL[stockPerfLift].khz == 2611200u);
+        assert(primeL[stockPrimeLift].khz == 2841600u);
+        // Full 3.32 / 3.80 GHz unlocked in Free mode:
+        const uint32_t freePerfLift  = powerModeTopIdx(kPowerFree, perfL, 6u, 0u, kStockHoldKhz[0], bp, 2u, 12u, true);
+        const uint32_t freePrimeLift = powerModeTopIdx(kPowerFree, primeL, 7u, 1u, kStockHoldKhz[1], bx, 2u, 12u, true);
+        assert(perfL[freePerfLift].khz == 3321600u && primeL[freePrimeLift].khz == 3801600u);
+        // Explicit user holdKhz override higher than kStockBurstCapKhz is still respected:
+        const uint32_t overridePrime = powerModeTopIdx(kPowerStock, primeL, 7u, 1u, 3091200u, bx, 2u, 12u, true);
+        assert(primeL[overridePrime].khz == 3091200u);
+        // Stock interactive burst die ceiling is 84.0 C vs 95.0 C in Free/None:
+        const ThermalPolicyParams &balPol = thermalPolicyParams(kThermalProfileBalanced);
+        assert(interactiveBurstMaxDieDeciC(balPol, 0u, kPowerStock) == 840);
+        assert(interactiveBurstMaxDieDeciC(balPol, 0u, kPowerFree) == 950);
+        assert(interactiveBurstMaxDieDeciC(thermalPolicyTuned(balPol, 75u, 0u, 0u), 75u, kPowerStock) == 760);
+        // computeCpuDomainBurstCaps strictly bounds maxBoostIdx to modeIdx in Stock mode:
+        const CpuDomainBurstCaps stockCaps = computeCpuDomainBurstCaps(
+            primeL, 7u, 1u, 5u, 5u, 0u, 0u, stockPrimeLift, 0u, false, false, false, true, true, false, 500);
+        assert(stockCaps.effShellCap == stockPrimeLift && stockCaps.maxBoostIdx == stockPrimeLift);
+
+        // Active-core-aware StockLoadEnvelope:
+        // - Tier 0 (<=2.2 cores): unlocks Prime 3.44 GHz (topSust, strictly < 3.80 GHz) & Perf 2.84 GHz with zero bounce penalty
+        // - Tier 1 (2.2..4.5 cores): escalates in 2 ticks -> hold 2.48/3.00 GHz, burst 2.61/3.25 GHz
+        // - Tier 2 (>4.5 cores): direct 0->2 escalation in 2 ticks -> hold 2.19/2.48 GHz, burst 2.48/2.84 GHz
+        // - Relaxation requires 150 ms hysteresis (brief quiet dips do not oscillate); resetNow clears immediately.
+        StockLoadEnvelope env = {};
+        assert(env.tier == 0u && env.holdKhz(0u) == 2841600u && env.holdKhz(1u) == 3436800u);
+        assert(env.burstKhz(0u) == 2841600u && env.burstKhz(1u) == 3436800u);
+        // Single tick spike does not escalate (debounce 2 ticks):
+        assert(env.step(5000u, 12u, false) == 0u);
+        // Second consecutive tick > 4500 escalates directly 0 -> 2:
+        assert(env.step(5000u, 12u, false) == 2u);
+        assert(env.holdKhz(0u) == 2188800u && env.holdKhz(1u) == 2476800u);
+        assert(env.burstKhz(0u) == 2476800u && env.burstKhz(1u) == 2841600u);
+        // Staying in hysteresis band (3801..4500) keeps Tier 2:
+        for (int i = 0; i < 20; ++i) assert(env.step(4000u, 12u, false) == 2u);
+        // Dropping <= 3800 relaxes 2 -> 1 after 150 ms, interrupted by a busy pulse resets timer:
+        for (int i = 0; i < 10; ++i) assert(env.step(3000u, 12u, false) == 2u); // 120 ms < 150 ms
+        assert(env.step(4200u, 12u, false) == 2u); // busy pulse clears relaxMs
+        for (int i = 0; i < 12; ++i) assert(env.step(3000u, 12u, false) == 2u); // 144 ms < 150 ms
+        assert(env.step(3000u, 12u, false) == 1u); // 156 ms -> Tier 1
+        assert(env.holdKhz(0u) == 2476800u && env.holdKhz(1u) == 2995200u);
+        assert(env.burstKhz(0u) == 2611200u && env.burstKhz(1u) == 3244800u);
+        // Relax 1 -> 0 after 150 ms <= 1800:
+        for (int i = 0; i < 12; ++i) assert(env.step(1000u, 12u, false) == 1u);
+        assert(env.step(1000u, 12u, false) == 0u);
+        // PowerModeTopIdx with Tier 0 envelope holds Prime at 3.44 GHz even when unlifted (zero 400ms bounce cliff!):
+        CpuBounce b0 = {};
+        for (int i = 0; i < 100; ++i) {
+            const uint32_t idx = powerModeTopIdx(kPowerStock, primeL, 7u, 1u, env.holdKhz(1u), b0, 5u, 12u, false, env.burstKhz(1u));
+            assert(primeL[idx].khz == 3436800u);
+        }
+        // Reset on screen-off/mode-switch returns immediately to Tier 0:
+        env.step(5500u, 12u, false);
+        assert(env.step(5500u, 12u, false) == 2u);
+        assert(env.step(5500u, 12u, true) == 0u && env.tier == 0u);
+        // Mixed-tier spike (2300 then 5000) escalates only to Tier 1 (not Tier 2), then 2 ticks >4500 reach Tier 2:
+        env.reset();
+        assert(env.step(2200u, 12u, false) == 0u); // exact boundary <= 2200 stays Tier 0
+        assert(env.step(2201u, 12u, false) == 0u); // tick 1 > 2200
+        assert(env.step(5000u, 12u, false) == 1u); // tick 2 > 4500 -> escalates to min(1,2) = Tier 1
+        assert(env.step(4500u, 12u, false) == 1u); // exact boundary <= 4500 stays Tier 1
+        assert(env.step(4501u, 12u, false) == 1u); // tick 1 > 4500
+        assert(env.step(4501u, 12u, false) == 2u); // tick 2 > 4500 -> Tier 2
+        // Interleaved spike resets upStreak (5000, 1000, 5000 stays Tier 0):
+        env.reset();
+        assert(env.step(5000u, 12u, false) == 0u);
+        assert(env.step(1000u, 12u, false) == 0u);
+        assert(env.step(5000u, 12u, false) == 0u);
+        // Exact relaxation boundaries (3801 stays Tier 2; 1801 stays Tier 1) and large dtMs (UINT32_MAX) overflow safety:
+        env.reset();
+        env.step(5000u, 12u, false);
+        assert(env.step(5000u, 12u, false) == 2u);
+        assert(env.step(3801u, 200u, false) == 2u);
+        assert(env.step(3800u, 0xffffffffu, false) == 1u);
+        assert(env.step(1801u, 200u, false) == 1u);
+        assert(env.step(1800u, 0xffffffffu, false) == 0u);
+        // Invalid tier >= 3 normalizes cleanly (no absorbing state) and out-of-range domain falls back safely:
+        env.tier = 9u;
+        assert(env.step(3800u, 150u, false) == 1u);
+        assert(env.holdKhz(kScmiMaxDomains) == kStockHoldKhz[0] && env.burstKhz(kScmiMaxDomains) == kStockBurstCapKhz[0]);
+        // Shrinking maxIdx-limitIdx gap across Tier 2 -> Tier 1 clamps st.down so output never dips below limitIdx:
+        CpuBounce bClamp = {};
+        bClamp.down = 3u;
+        const uint32_t clampedIdx = cpuBounceStep(bClamp, 18u, 17u, 17u, 12u, false);
+        assert(clampedIdx == 17u && bClamp.down == 1u);
+        // End-to-end Tier 2 -> Tier 1 glide via powerModeTopIdx never dips below Tier 1 hold:
+        ScmiPerfLevel perfFull[7] = {
+            { 0, 384000 }, { 1, 2188800 }, { 2, 2265600 }, { 3, 2361600 }, { 4, 2476800 }, { 5, 2611200 }, { 6, 2841600 }
+        };
+        CpuBounce bGlide = {};
+        for (int i = 0; i < 40; ++i) {
+            (void)powerModeTopIdx(kPowerStock, perfFull, 7u, 0u, 2188800u, bGlide, 4u, 12u, false, 2476800u);
+        }
+        assert(bGlide.down == 3u); // Tier 2: 2476.8 (idx 4) -> 2188.8 (idx 1)
+        const uint32_t tier1Idx = powerModeTopIdx(kPowerStock, perfFull, 7u, 0u, 2476800u, bGlide, 4u, 12u, false, 2611200u);
+        assert(perfFull[tier1Idx].khz == 2476800u && bGlide.down == 1u);
+        // isAllCoreHot: 2-core (1 Perf + 1 Prime, sumBusyPm=1800) stays uncapped unless user explicitly overrode freq mcap:
+        assert(!isAllCoreHot(900u, 900u, 1800u, 700, false));
+        assert(isAllCoreHot(900u, 900u, 1800u, 700, true));
+        assert(!isAllCoreHot(900u, 900u, 3999u, 700, false));
+        assert(isAllCoreHot(900u, 900u, 4000u, 650, false));
+        assert(!isAllCoreHot(900u, 900u, 4000u, 649, false));
+    }
     // The same for the GPU, by the pressure of the case: the saver's limit is there without any pressure.
     static constexpr uint32_t kGpuMhz[] = { 0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225 };
     const auto gpuMhz = [](const uint32_t *caps, uint8_t pressure) {
@@ -2185,8 +2300,8 @@ static void testAndroidDvfsAlignment() {
     assert(leg.dieHotDeciC  < bal.dieHotDeciC  && bal.dieHotDeciC  < prf.dieHotDeciC  && prf.dieHotDeciC  < fre.dieHotDeciC);
     assert(bal.dieSoftDeciC == 860 && bal.dieCoolDeciC == 900 && bal.dieHotDeciC == 940);
     assert(prf.dieSoftDeciC == 880 && prf.dieCoolDeciC == 920 && prf.dieHotDeciC == 950);
-    assert(thermalCeilFloorKhz(kThermalProfileBalanced, 0u) == 2361600u &&
-           thermalCeilFloorKhz(kThermalProfileBalanced, 1u) == 2227200u &&
+    assert(thermalCeilFloorKhz(kThermalProfileBalanced, 0u) == 1900800u &&
+           thermalCeilFloorKhz(kThermalProfileBalanced, 1u) == 1996800u &&
            thermalCeilFloorKhz(kThermalProfilePerf, 0u) == 2361600u &&
            thermalCeilFloorKhz(kThermalProfileFree, 1u) == 2227200u &&
            thermalCeilFloorKhz(kThermalProfileLegacy, 0u) == kThermalCeilFloorKhz &&
@@ -2452,6 +2567,22 @@ static void testPhase2M2WakeBurstAndMultiTierDdr() {
     // Yields immediately on pressure >= 2 or screenOff
     for (int i = 0; i < 4; ++i) (void)activeRenderFloorKhz(rst, 12u, true, false, 0u, false, true);
     assert(activeRenderFloorKhz(rst, 12u, true, false, 2u, false, true) == 0u);
+    // 2f. Hands-off background flips (recentInput=false) MUST NOT arm 1996.8 MHz Perf floor!
+    rst.init();
+    for (int i = 0; i < 12; ++i) {
+        assert(activeRenderFloorKhz(rst, 12u, true, false, 0u, false, true, 1996800u, false) == 0u);
+    }
+    assert(!rst.active && rst.flipStreak == 0u);
+    // Interactive flips (recentInput=true) still arm in 4 ticks and decay cleanly once recentInput expires.
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t khz = activeRenderFloorKhz(rst, 12u, true, false, 0u, false, true, 1996800u, true);
+        if (i < 3) assert(khz == 0u);
+        else assert(khz == 1996800u);
+    }
+    for (int i = 0; i < 14; ++i) {
+        (void)activeRenderFloorKhz(rst, 12u, true, false, 0u, false, true, 1996800u, false);
+    }
+    assert(activeRenderFloorKhz(rst, 12u, true, false, 0u, false, true, 1996800u, false) == 0u);
 
     // 3. M2-B: 4-tier DDR/LLCC scaling (4.8 / 9.6 / 12.8 / 16.5 GB/s) + UFS >= 9.6 GB/s P0 invariant
     DdrMultiTierConfig dcfg = {};
@@ -2573,6 +2704,45 @@ static void testPhase2M2WakeBurstAndMultiTierDdr() {
         wOpp = gpuDcvsStep(kGpuOpp, gWake, 0ULL, 16000000ULL, false, false, 500, false, 0u, 1100ULL + i * 16ULL, 85u);
     }
     assert(wOpp == 1u);
+
+    // 4d. Hands-off GPU DCVS efficiency: partial-load untouched background animation (~588 MHz-eq)
+    //     keeps 85% target utilization instead of dropping to 55% and overshooting to 1225 MHz,
+    //     while genuine 100% GPU compute still climbs smoothly all the way to maxOpp (1225 MHz).
+    {
+        GpuDcvsState gHand{};
+        gHand.init(17u, 17u, 5u); // start at 1225 MHz like E4_idle_fps_30
+        uint32_t hoOpp = 17u;
+        // 48% busy at 1225 MHz = 588 MHz-eq: handsOff=true (util=85% -> ~691 MHz) steps down well below 1225 MHz!
+        for (int i = 0; i < 30; ++i) {
+            const uint64_t curMhz = kGpuOpp[hoOpp];
+            const uint64_t busyNs = (588ULL * 16000000ULL) / curMhz;
+            hoOpp = gpuDcvsStep(kGpuOpp, gHand, busyNs > 16000000ULL ? 16000000ULL : busyNs,
+                                16000000ULL, true, false, 650, false, 0u, 2000ULL + i * 16ULL,
+                                85u, 860, 810, nullptr, 0u, 0u, true);
+        }
+        assert(kGpuOpp[hoOpp] <= 891u && kGpuOpp[hoOpp] >= 589u);
+        // Contrast: handsOff=false (interactive/recent input) climbs higher under activeRender 55% util
+        GpuDcvsState gInt{};
+        gInt.init(17u, 17u, 5u);
+        uint32_t intOpp = 17u;
+        for (int i = 0; i < 30; ++i) {
+            const uint64_t curMhz = kGpuOpp[intOpp];
+            const uint64_t busyNs = (588ULL * 16000000ULL) / curMhz;
+            intOpp = gpuDcvsStep(kGpuOpp, gInt, busyNs > 16000000ULL ? 16000000ULL : busyNs,
+                                 16000000ULL, true, false, 650, false, 0u, 2000ULL + i * 16ULL,
+                                 85u, 860, 810, nullptr, 0u, 0u, false);
+        }
+        assert(kGpuOpp[intOpp] > kGpuOpp[hoOpp]);
+        // Sustained 100% 3D compute (OPDMark) still reaches maxOpp=17 even with handsOff=true
+        GpuDcvsState gBench{};
+        gBench.init(1u, 17u, 5u);
+        uint32_t bOpp = 1u;
+        for (int i = 0; i < 12; ++i) {
+            bOpp = gpuDcvsStep(kGpuOpp, gBench, 16000000ULL, 16000000ULL, true, false, 650,
+                               false, 0u, 3000ULL + i * 16ULL, 85u, 860, 810, nullptr, 0u, 0u, true);
+        }
+        assert(bOpp == 17u);
+    }
 
     // 5. M3-1 rev2: Hardware-UI-Gated Prime UI hint (0 during headless compute & screen-off; 1 on active UI)
     assert(computePrimeUiHint(false, false, false, false) == 0u); // headless 8c compute / lit-idle -> 0

@@ -1171,11 +1171,14 @@ public struct OPDKeyboardModeState: Equatable, Sendable {
     /// Mode to display on a fresh popup (`show()` while hidden).
     @discardableResult
     public mutating func modeForFreshShow(isLockScreen: Bool) -> OPDKeyboardPresentationMode {
-        if !isLockScreen, temporarilyExpandedFromBar, defaultMode == .bar {
+        // The native PIN and password popovers share a compact floating host.
+        // Only a desktop popup can consume a pending return to the shortcut bar.
+        if isLockScreen { return .floating }
+        if temporarilyExpandedFromBar, defaultMode == .bar {
             presentationMode = .bar
             temporarilyExpandedFromBar = false
         }
-        return Self.sanitized(presentationMode, isLockScreen: isLockScreen)
+        return presentationMode
     }
 
     /// Whether tapping dismiss (`⌨↓`) should collapse back to `.bar` instead of hiding.
@@ -1186,5 +1189,533 @@ public struct OPDKeyboardModeState: Equatable, Sendable {
         presentationMode = .bar
         temporarilyExpandedFromBar = false
         return true
+    }
+}
+
+// MARK: - 10. Manual-Dismiss Focus Suppression, Viewport Hit-Rect & Tap-Grounded Re-Arm Policy
+
+/// Computes the visible, padded hit-test rectangle for a focused editable element.
+/// - Clips tall scrollable editors (e.g., 7,240 pt TextEdit/Notes documents) to `screenFrame`
+///   instead of discarding them.
+/// - Uses asymmetric padding (`24 pt` horizontal, `44 pt` vertical) for compact single-line
+///   or Electron composer inputs (`height <= 80 pt`) whose outer visual box extends below the
+///   inner `<textarea>`, and `16 pt` padding for taller multi-line editors.
+public func opdVisibleInputHitRect(focusedFrame: CGRect, screenFrame: CGRect) -> CGRect {
+    guard !focusedFrame.isEmpty,
+          focusedFrame.size.width > 0, focusedFrame.size.height > 0,
+          focusedFrame.origin.x.isFinite, focusedFrame.origin.y.isFinite,
+          focusedFrame.size.width.isFinite, focusedFrame.size.height.isFinite else {
+        return .zero
+    }
+    let visible: CGRect
+    if !screenFrame.isEmpty &&
+        screenFrame.origin.x.isFinite && screenFrame.origin.y.isFinite &&
+        screenFrame.width.isFinite && screenFrame.height.isFinite {
+        let clipped = focusedFrame.intersection(screenFrame)
+        if clipped.isEmpty || clipped.isNull { return .zero }
+        visible = clipped
+    } else {
+        visible = focusedFrame
+    }
+    if visible.height <= 80 {
+        return visible.insetBy(dx: -24, dy: -44)
+    }
+    return visible.insetBy(dx: -16, dy: -16)
+}
+
+/// Rejects full-window or landscape full-width Chromium/Electron `AXGroup` wrapper views
+/// (e.g. `1260×728` content wrapper or `1260×46` Chrome toolbar) that falsely advertise
+/// settable `AXSelectedTextRange` / `AXValue` / `AXSelectedText`, while preserving
+/// legitimate portrait-width single-line composers.
+public func opdIsOversizedContainerGroup(frame: CGRect, screenFrame: CGRect) -> Bool {
+    guard !frame.isEmpty, !screenFrame.isEmpty,
+          frame.origin.x.isFinite, frame.origin.y.isFinite,
+          frame.width.isFinite, frame.height.isFinite,
+          screenFrame.width.isFinite, screenFrame.height.isFinite,
+          screenFrame.width > 0, screenFrame.height > 0 else { return false }
+    if screenFrame.width >= 900 && frame.width >= screenFrame.width * 0.85 {
+        return true
+    }
+    return frame.width >= screenFrame.width * 0.70 && frame.height >= screenFrame.height * 0.55
+}
+
+/// Interactive non-editable AX controls that must override padded `pointInValidRect`
+/// when hit-tested directly (or stopped on during ancestor walk), so tapping buttons/
+/// popups/toolbar controls adjacent to a compact composer never pops the keyboard.
+public let opdNonEditableInteractiveRoles: Set<String> = [
+    "AXButton",
+    "AXCheckBox",
+    "AXRadioButton",
+    "AXPopUpButton",
+    "AXMenuButton",
+    "AXMenuItem",
+    "AXMenuBarItem",
+    "AXSlider",
+    "AXToolbar",
+    "AXTabGroup",
+    "AXProgressIndicator",
+    "AXSplitter",
+    "AXGrowArea",
+    "AXColorWell",
+]
+
+/// Root window/container roles that terminate ancestor walks and cannot themselves be
+/// editable, but MUST NOT override padded `pointInValidRect` inside `opdResolveTapHitEditable`.
+public let opdWindowRootRoles: Set<String> = [
+    "AXApplication",
+    "AXWindow",
+    "AXSheet",
+    "AXDrawer",
+]
+
+/// Roles that terminate ancestor walks in both focused-element and hit-test lookups.
+public let opdAncestorWalkStopRoles: Set<String> = [
+    "AXWindow",
+    "AXApplication",
+    "AXSheet",
+    "AXDrawer",
+    "AXWebArea",
+    "AXScrollArea",
+    "AXDocument",
+]
+
+/// Union of interactive non-editable controls and window root roles (used to skip
+/// non-editable elements in `inspectElementOffMain`).
+public let opdNonEditableControlRoles: Set<String> = opdNonEditableInteractiveRoles.union(opdWindowRootRoles)
+
+/// Determines whether an `AXComboBox` is a real text-editable combo box (e.g., AppKit
+/// `NSComboBox` or `<input role="combobox">`) versus a read-only dropdown/select menu
+/// (e.g., WebKit/MUI `<Select>` exposing `AXComboBox` with `AXHasPopup == true` and no
+/// `AXEditable` / valid `AXInsertionPointLineNumber`).
+public func opdIsComboBoxEditable(
+    axEditable: Bool?,
+    hasPopup: Bool?,
+    insertionPointLineNumber: Int?
+) -> Bool {
+    if let ed = axEditable { return ed }
+    if hasPopup == true { return false }
+    if let line = insertionPointLineNumber { return line >= 0 && line != Int.max }
+    return true
+}
+
+/// Returns `true` only when an interactive button tap moved focus from a known baseline
+/// (`prevHash != 0`) to a genuinely distinct editable field, returning `false` when no
+/// prior baseline exists or when the focus change is just the same element drifting its
+/// `CFHash` (identical PID, compatible role, overlapping frame within `16 pt` center / `32×24 pt` size delta).
+public func opdIsGenuineNewFocusOnButton(
+    prevHash: UInt,
+    prevPID: Int32,
+    prevRole: String,
+    prevFrame: CGRect,
+    newHash: UInt,
+    newPID: Int32,
+    newRole: String,
+    newFrame: CGRect
+) -> Bool {
+    guard prevHash != 0, newHash != 0, newHash != prevHash else { return false }
+    if prevPID == newPID && prevPID != 0 &&
+        !prevFrame.isEmpty && !newFrame.isEmpty &&
+        (prevRole.isEmpty || newRole.isEmpty || prevRole == newRole) {
+        let inter = prevFrame.intersection(newFrame)
+        if !inter.isNull && !inter.isEmpty &&
+            abs(prevFrame.midX - newFrame.midX) <= 16 &&
+            abs(prevFrame.midY - newFrame.midY) <= 16 &&
+            abs(prevFrame.width - newFrame.width) <= 32 &&
+            abs(prevFrame.height - newFrame.height) <= 24 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Resolves whether a user tap should count as hitting an editable control.
+/// Never lets padded `pointInValidRect` override a live AX hit-test that positively
+/// landed on a known non-editable interactive control (e.g., `AXButton` near a composer).
+public func opdResolveTapHitEditable(
+    axHitEditable: Bool,
+    axHitRole: String,
+    axStopRole: String = "",
+    pointInValidRect: Bool,
+    nonEditableControlRoles: Set<String>
+) -> Bool {
+    if axHitEditable { return true }
+    if (!axHitRole.isEmpty && nonEditableControlRoles.contains(axHitRole)) ||
+        (!axStopRole.isEmpty && nonEditableControlRoles.contains(axStopRole)) {
+        return false
+    }
+    return pointInValidRect
+}
+
+public func opdShouldStopHitTestAncestorWalk(
+    role: String,
+    stopRoles: Set<String>,
+    nonEditableControlRoles: Set<String>
+) -> Bool {
+    stopRoles.contains(role) || nonEditableControlRoles.contains(role)
+}
+
+/// Focused roles considered AX-opaque when the frontmost app exposes no editable
+/// `AXFocusedUIElement` (e.g., Qt 6 WeChat, Soda Music).
+public let opdAxOpaqueFocusedRoles: Set<String> = [
+    "",
+    "AXWindow",
+    "AXApplication",
+    "AXUnknown",
+]
+
+/// Direct (`depth == 0`) hit-test roles allowed to enter the controlled I-beam cursor
+/// fallback when the app's focused element is also AX-opaque.
+/// - Excludes `AXWebArea` so tapping read-only selectable web text in Safari/Chrome/Electron
+///   never triggers false popups when `AXFocusedUIElement` is empty or `AXWindow`.
+/// - Retains `AXScrollArea` specifically for AX-opaque custom-rendered inputs (such as
+///   Soda Music's search field) whose `depth == 0` hit-test returns `AXScrollArea` with an
+///   empty `AXFocusedUIElement`.
+public let opdAxOpaqueHitRoles: Set<String> = [
+    "",
+    "AXWindow",
+    "AXApplication",
+    "AXUnknown",
+    "AXScrollArea",
+]
+
+/// Classifies whether a tap miss is eligible for the controlled AX-opaque I-beam fallback.
+public func opdIsAxOpaqueFallbackCandidate(
+    effectiveEditable: Bool,
+    focusedRole: String,
+    hitRole: String,
+    axOpaqueFocusedRoles: Set<String> = opdAxOpaqueFocusedRoles,
+    axOpaqueHitRoles: Set<String> = opdAxOpaqueHitRoles
+) -> Bool {
+    guard !effectiveEditable else { return false }
+    return axOpaqueFocusedRoles.contains(focusedRole) && axOpaqueHitRoles.contains(hitRole)
+}
+
+/// Decides whether automatic hide is permitted for the currently active app.
+/// Manual opens always block auto-hide for that app; I-beam opens block non-tap
+/// AX-recheck hides (since AX-opaque apps never report editable AX focus) while still
+/// permitting explicit tap-based or `skipAxRecheck` hides.
+public func opdShouldAllowAutoHideForActiveApp(
+    openedManuallyInPID: Int32,
+    openedByIBeamInPID: Int32,
+    activePID: Int32,
+    hasTapLocation: Bool,
+    skipAxRecheck: Bool
+) -> Bool {
+    if openedManuallyInPID != 0 && openedManuallyInPID == activePID {
+        return false
+    }
+    if !skipAxRecheck && !hasTapLocation && openedByIBeamInPID != 0 && openedByIBeamInPID == activePID {
+        return false
+    }
+    return true
+}
+
+/// Decision returned when `NSWorkspace.didActivateApplicationNotification` arrives for a new PID.
+public struct OPDFrontAppSwitchDecision: Equatable, Sendable {
+    public let preserveCommittedState: Bool
+    public let preserveInFlightTapProbes: Bool
+}
+
+/// Preserves freshly committed cross-app tap/I-beam state when `didActivate` arrives late,
+/// and preserves in-flight single/double-tap probes initiated right before activation so
+/// tapping directly into an unfocused Split View app never gets cancelled mid-flight.
+public func opdDecideFrontAppSwitch(
+    newPID: Int32,
+    lastFocusedPID: Int32,
+    lastShownPID: Int32,
+    openedByIBeamInPID: Int32,
+    now: Double,
+    lastTapDownTime: Double,
+    hasInFlightDoubleTap: Bool,
+    hasInFlightTapProbe: Bool,
+    recentTapWindowSec: Double = 0.25
+) -> OPDFrontAppSwitchDecision {
+    let preserveCommitted = (newPID != 0) &&
+        (lastFocusedPID == newPID || lastShownPID == newPID || openedByIBeamInPID == newPID)
+    let dt = now - lastTapDownTime
+    let recentTap = dt >= 0 && dt < recentTapWindowSec
+    let preserveInFlight = recentTap && (hasInFlightDoubleTap || hasInFlightTapProbe)
+    return OPDFrontAppSwitchDecision(
+        preserveCommittedState: preserveCommitted,
+        preserveInFlightTapProbes: preserveInFlight
+    )
+}
+
+/// Computes the anti-flicker delay before running the auto-hide AX sanity check.
+/// Defers hide requests arriving inside the post-auto-show grace window instead of
+/// dropping them silently.
+public func opdAutoHideDelay(
+    now: Double,
+    lastAutoShowTime: Double,
+    skipAxRecheck: Bool,
+    baseDelaySec: Double = 0.28,
+    postShowGraceSec: Double = 0.80
+) -> Double {
+    if skipAxRecheck { return baseDelaySec }
+    return max(baseDelaySec, (lastAutoShowTime + postShowGraceSec) - now)
+}
+
+/// Pure, zero-AppKit state machine governing post-dismiss focus suppression and
+/// blank-space bounce filtering:
+/// - Manual dismiss keeps the host app's text caret alive (zero synthetic Esc/blur) while
+///   suppressing redundant auto-popups on the same focused element (matched by hash OR
+///   `(pid, role, overlapping frame)` so Chromium/Electron `CFHash` drift cannot bypass it).
+/// - Within `quietWindowSec` after manual dismiss, any non-tap focus event (`ax_focus`,
+///   `activate`, `deactivate_focus`) for the same app with no new user tap is suppressed.
+/// - Tapping blank space / non-editable controls NEVER pops up the keyboard and keeps
+///   suppression armed across transient Electron blur->refocus bounces.
+/// - Tapping directly on an editable control (confirmed by AX hit-test, visible hit-rect,
+///   or AX-opaque I-beam fallback) after `cooldownSec` (with `autoPopupEnabled == true`)
+///   clears suppression and immediately re-shows the keyboard.
+/// - Tapping a DIFFERENT editable field clears suppression immediately even within cooldown.
+public struct OPDFocusSuppressionState: Equatable, Sendable {
+    public private(set) var suppressedPID: Int32 = 0
+    public private(set) var suppressedElementHash: UInt = 0
+    public private(set) var suppressedRole: String = ""
+    public private(set) var suppressedFrame: CGRect = .zero
+    public private(set) var manualDismissTime: Double = -10.0
+    public private(set) var lastBlankTapTime: Double = -10.0
+    public private(set) var lastBlankTapWasInteractiveControl: Bool = false
+
+    public init() {}
+
+    public var isSuppressed: Bool { suppressedElementHash != 0 || suppressedPID != 0 }
+
+    public mutating func noteManualDismiss(
+        pid: Int32,
+        focusedHash: UInt,
+        role: String,
+        focusedFrame: CGRect,
+        timestamp: Double
+    ) {
+        if focusedHash == 0 && pid == 0 {
+            clear()
+            return
+        }
+        suppressedPID = pid
+        suppressedElementHash = focusedHash
+        suppressedRole = role
+        suppressedFrame = focusedFrame
+        manualDismissTime = timestamp
+    }
+
+    public func matchesSuppressed(
+        pid: Int32,
+        elemHash: UInt,
+        role: String,
+        elemFrame: CGRect
+    ) -> Bool {
+        guard isSuppressed else { return false }
+        if pid != 0 && suppressedPID != 0 && pid != suppressedPID {
+            return false
+        }
+        if elemHash != 0 && suppressedElementHash != 0 && elemHash == suppressedElementHash {
+            return true
+        }
+        if !suppressedFrame.isEmpty && !elemFrame.isEmpty &&
+            (suppressedRole.isEmpty || role.isEmpty || suppressedRole == role) {
+            let inter = suppressedFrame.intersection(elemFrame)
+            if !inter.isNull && !inter.isEmpty &&
+                abs(suppressedFrame.midX - elemFrame.midX) <= 16 &&
+                abs(suppressedFrame.midY - elemFrame.midY) <= 16 &&
+                abs(suppressedFrame.width - elemFrame.width) <= 32 &&
+                abs(suppressedFrame.height - elemFrame.height) <= 24 {
+                return true
+            }
+        }
+        if suppressedElementHash == 0 && suppressedPID != 0 && pid == suppressedPID && elemHash == 0 {
+            return true
+        }
+        return false
+    }
+
+    /// Evaluates a verified user tap outside the keyboard panel.
+    /// Returns `true` if this tap is allowed to show (or re-show) the keyboard.
+    @discardableResult
+    public mutating func evaluateUserTap(
+        tapHitEditable: Bool,
+        pid: Int32,
+        hitElementHash: UInt,
+        hitRole: String = "",
+        hitFrame: CGRect = .zero,
+        timestamp: Double,
+        tapTimestamp: Double? = nil,
+        hitWasInteractiveControl: Bool = false,
+        isNewFocusedElement: Bool = false,
+        autoPopupEnabled: Bool,
+        cooldownSec: Double = 0.35
+    ) -> Bool {
+        guard autoPopupEnabled else { return false }
+        if !tapHitEditable {
+            // An interactive button tap (Search / Reply / Compose) that genuinely moves focus
+            // onto a brand-new editable field while unsuppressed should pop immediately, even
+            // if the tap probe observed the new field before `ax_focus` or cancelled it.
+            if hitWasInteractiveControl && isNewFocusedElement &&
+                (!isSuppressed || !matchesSuppressed(pid: pid, elemHash: hitElementHash, role: hitRole, elemFrame: hitFrame)) {
+                lastBlankTapTime = -10.0
+                lastBlankTapWasInteractiveControl = false
+                clear()
+                return true
+            }
+            lastBlankTapTime = timestamp
+            lastBlankTapWasInteractiveControl = hitWasInteractiveControl
+            return false
+        }
+        if isSuppressed {
+            let isSame = matchesSuppressed(pid: pid, elemHash: hitElementHash, role: hitRole, elemFrame: hitFrame)
+            let effectiveTapTime = tapTimestamp ?? timestamp
+            if !isSame || (effectiveTapTime - manualDismissTime) >= cooldownSec - 1e-9 {
+                lastBlankTapTime = -10.0
+                lastBlankTapWasInteractiveControl = false
+                clear()
+                return true
+            }
+            // Keep quiet-window protection active across cooldown-rejected re-taps so
+            // Chromium CFHash + layout-shift bounces cannot bypass suppression.
+            lastBlankTapTime = timestamp
+            lastBlankTapWasInteractiveControl = false
+            return false
+        }
+        lastBlankTapTime = -10.0
+        lastBlankTapWasInteractiveControl = false
+        return true
+    }
+
+    /// Evaluates a non-tap focus notification (`AXFocusedUIElementChanged`, app activation,
+    /// Tab navigation). Returns `true` if auto-show must stay suppressed.
+    public mutating func shouldSuppressNonTapAutoShow(
+        pid: Int32,
+        elemHash: UInt,
+        role: String,
+        elemFrame: CGRect,
+        isNewFocusedElement: Bool,
+        timestamp: Double,
+        lastTapPoint: CGPoint?,
+        lastTapTime: Double,
+        screenFrame: CGRect,
+        quietWindowSec: Double = 0.85,
+        blankTapBounceWindowSec: Double = 0.60
+    ) -> Bool {
+        // 1) Post-dismiss quiet window: block spontaneous Chromium/Electron ax_focus/activate
+        //    bounces (even with CFHash drift) on the same or overlapping bar when the user has
+        //    NOT tapped an editable control since dismissing, while allowing genuinely distinct
+        //    non-overlapping fields opened via Cmd+L / Tab / Reply button.
+        if isSuppressed && (timestamp - manualDismissTime) < quietWindowSec {
+            let sameApp = (pid == 0 || suppressedPID == 0 || pid == suppressedPID)
+            let tapLandedOutsideTarget: Bool = {
+                guard let pt = lastTapPoint else { return false }
+                let supHit = opdVisibleInputHitRect(focusedFrame: suppressedFrame, screenFrame: screenFrame)
+                let elemHit = opdVisibleInputHitRect(focusedFrame: elemFrame, screenFrame: screenFrame)
+                let inSup = !supHit.isEmpty && supHit.contains(pt)
+                let inElem = !elemHit.isEmpty && elemHit.contains(pt)
+                return (!supHit.isEmpty || !elemHit.isEmpty) && !inSup && !inElem
+            }()
+            let noEditableTapSinceDismiss = (lastTapTime <= manualDismissTime) ||
+                (lastBlankTapTime >= lastTapTime - 0.05) ||
+                tapLandedOutsideTarget
+            let sameOrOverlappingBar = matchesSuppressed(pid: pid, elemHash: elemHash, role: role, elemFrame: elemFrame) ||
+                (!suppressedFrame.isEmpty && (elemFrame.isEmpty || suppressedFrame.intersects(elemFrame))) ||
+                (suppressedFrame.isEmpty && suppressedElementHash == 0 && elemHash == 0)
+            if sameApp && noEditableTapSinceDismiss && sameOrOverlappingBar {
+                return true
+            }
+        }
+
+        // 2) Active suppression check.
+        if isSuppressed {
+            if matchesSuppressed(pid: pid, elemHash: elemHash, role: role, elemFrame: elemFrame) {
+                return true
+            }
+            // Genuine focus move to a different field or different app clears suppression,
+            // then falls through to Step 3 so a recent non-button blank tap still filters
+            // programmatic refocus bounces.
+            clear()
+        }
+
+        // 3) Unsuppressed blank-tap bounce filter: suppress spontaneous/programmatic refocus
+        //    right after tapping a non-editable non-button blank area (e.g., Antigravity middle
+        //    chat pane programmatically re-focusing its composer `AXTextArea`), even if
+        //    `isNewFocusedElement == true`. Interactive control taps (`AXButton`, Reply/Search)
+        //    or taps inside the input's padded hit rect still pop normally!
+        if (timestamp - lastBlankTapTime) < blankTapBounceWindowSec &&
+            (!isNewFocusedElement || !lastBlankTapWasInteractiveControl) {
+            let tapInElem: Bool = {
+                guard let pt = lastTapPoint, (timestamp - lastTapTime) < blankTapBounceWindowSec else {
+                    return false
+                }
+                let hitRect = opdVisibleInputHitRect(focusedFrame: elemFrame, screenFrame: screenFrame)
+                return !hitRect.isEmpty && hitRect.contains(pt)
+            }()
+            if !tapInElem {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Called when AX reports non-editable focus. Preserves suppression across a brief
+    /// blank-tap or post-dismiss bounce window so Electron blur -> immediate refocus of the
+    /// dismissed composer cannot bypass suppression.
+    public mutating func noteNonEditableFocus(
+        timestamp: Double,
+        bounceWindowSec: Double = 0.60,
+        quietWindowSec: Double = 0.85
+    ) {
+        if (timestamp - lastBlankTapTime) < bounceWindowSec ||
+            (timestamp - manualDismissTime) < quietWindowSec {
+            return
+        }
+        clear()
+    }
+
+    public mutating func clear() {
+        suppressedPID = 0
+        suppressedElementHash = 0
+        suppressedRole = ""
+        suppressedFrame = .zero
+    }
+
+    public mutating func resetAll() {
+        clear()
+        manualDismissTime = -10.0
+        lastBlankTapTime = -10.0
+        lastBlankTapWasInteractiveControl = false
+    }
+}
+
+/// Per-gesture gate for AX-opaque double-tap cursor probing: ensures the initial mouseDown
+/// waits for finger lift, the first post-lift followup emits `.mouseMoved` once for that
+/// gesture ID, and subsequent followups on the same gesture evaluate the fresh cursor.
+public struct OPDDoubleTapProbeGate: Equatable, Sendable {
+    public enum Action: Equatable, Sendable {
+        case ignoreInitialDown
+        case probeNow
+        case evaluateFreshCursor
+    }
+
+    public private(set) var currentGestureID: UInt64 = 0
+    public private(set) var probedGestureID: UInt64 = 0
+
+    public init() {}
+
+    public mutating func beginNewGesture() -> UInt64 {
+        currentGestureID &+= 1
+        if currentGestureID == 0 { currentGestureID = 1 }
+        return currentGestureID
+    }
+
+    public mutating func nextOpaqueAction(gestureID: UInt64, isFollowup: Bool, isPostLift: Bool) -> Action {
+        guard gestureID != 0, gestureID == currentGestureID, isFollowup, isPostLift else {
+            return .ignoreInitialDown
+        }
+        if probedGestureID != gestureID {
+            probedGestureID = gestureID
+            return .probeNow
+        }
+        return .evaluateFreshCursor
+    }
+
+    public mutating func reset() {
+        probedGestureID = 0
     }
 }

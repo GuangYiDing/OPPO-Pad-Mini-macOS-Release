@@ -32,12 +32,14 @@
 #include <miscfs/devfs/devfs.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 
 #include "Opd2515Rproc.h"
 #include "Opd2515BtProto.h"
+#include "Opd2515BtIrq.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void IOSleep(unsigned int milliseconds);
@@ -53,6 +55,10 @@ extern int opd2515_fw_read_slot_file(const char *part_base, const char *path,
 extern void opd2515_fw_free_buf(uint8_t *buf, uint32_t size);
 extern void opd2515_bt_publish_service(const uint8_t mac[6], uint32_t speed);
 extern void opd2515_bt_default_mac(uint8_t out[6]);
+extern int  armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                              uint32_t *readback, uint64_t *router);          /* UniXNU drivers/ArmCpu */
+extern int  armcpu_spi_mask(uint32_t intid, bool masked);
+extern uint64_t armcpu_spi_count(uint32_t intid);
 
 extern struct sysctl_oid_list sysctl__kern_children;
 
@@ -156,6 +162,18 @@ static volatile uint32_t gStatOpens = 0u, gStatQbtReads = 0u;
 static volatile uint32_t gStatRxBytes = 0u, gStatTxBytes = 0u;
 static volatile uint32_t gStatRxDrops = 0u, gStatRfrHold = 0u, gStatTxFail = 0u;
 static uint32_t gLastActivityMs = 0u;
+
+/* The UART's interrupt (Opd2515BtIrq.h): default OFF per Hot-Toggle First; enable via `bt irq 3` or boot arg `bt_irq=3`. */
+static OpdBtIrq gIrq = { .want = OPD_BT_IRQ_OFF };
+static volatile uint64_t gIrqAt, gIrqLongest, gIrqSpent, gIrqLatest;   /* ticks: when it came, the handler's time, until the worker ran */
+static uint32_t gIrqGic;       /* what the interrupt controller made of it: bit 0 group 1, 1 open, 2 edge, from 8 on the priority (level: 0xa003) */
+static uint64_t gIrqRoute;     /* and the processor it goes to */
+
+/* After the request itself has been left. */
+static void bt_worker_wake(void) {
+    opd_bt_irq_kick(&gIrq);
+    wakeup(&gWorkerWake);
+}
 
 /* ---- Ring helpers ---- */
 static void rx_push_locked(const uint8_t *b, uint32_t n) {
@@ -391,6 +409,62 @@ static uint32_t ibs_now_ms_cb(void *ctx) {
 static void ibs_pause_us_cb(void *ctx, uint32_t us) {
 #pragma unused(ctx)
     IODelay(us);
+}
+
+/* ---- The UART's interrupt (Opd2515BtIrq.h) ---- */
+static uint32_t irq_rd_cb(void *ctx, uint32_t reg) {
+#pragma unused(ctx)
+    return bt_rd32(gSe, reg);
+}
+static void irq_wr_cb(void *ctx, uint32_t reg, uint32_t v) {
+#pragma unused(ctx)
+    bt_wr32(gSe, reg, v);
+}
+static void irq_line_cb(void *ctx, bool open) {
+#pragma unused(ctx)
+    (void)armcpu_spi_mask(OPD_BT_IRQ_INTID, !open);
+}
+static void irq_wake_cb(void *ctx) {
+#pragma unused(ctx)
+    thread_wakeup((event_t)&gWorkerWake);
+}
+static void irq_expect_cb(void *ctx, uint32_t ms) {
+#pragma unused(ctx)
+    (void)assert_wait_timeout((event_t)&gWorkerWake, THREAD_UNINT, ms, NSEC_PER_MSEC);
+}
+static void irq_forget_cb(void *ctx) {
+#pragma unused(ctx)
+    (void)clear_wait(current_thread(), THREAD_AWAKENED);
+}
+static bool irq_block_cb(void *ctx) {
+#pragma unused(ctx)
+    return thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT;
+}
+static int  irq_attach_cb(void *ctx);
+static bool irq_asked_cb(void *ctx);
+static void irq_rest_cb(void *ctx, uint32_t ms);
+
+static const OpdBtIrqOps kIrqOps = {
+    .rd = irq_rd_cb, .wr = irq_wr_cb, .attach = irq_attach_cb, .line = irq_line_cb,
+    .asked = irq_asked_cb, .rest = irq_rest_cb,
+    .expect = irq_expect_cb, .forget = irq_forget_cb, .block = irq_block_cb, .wake = irq_wake_cb,
+    .pause_us = ibs_pause_us_cb, .now_ms = ibs_now_ms_cb,
+};
+
+/* On the boot CPU. It leaves the UART alone, which may have no power. */
+static void bt_on_irq(void *arg) {
+#pragma unused(arg)
+    const uint64_t from = mach_absolute_time();
+    gIrqAt = from;
+    opd_bt_irq_fired(&gIrq, &kIrqOps, NULL);
+    const uint64_t took = mach_absolute_time() - from;
+    gIrqSpent = gIrqSpent + took;
+    if (took > gIrqLongest) gIrqLongest = took;
+}
+
+static int irq_attach_cb(void *ctx) {
+#pragma unused(ctx)
+    return armcpu_spi_attach(OPD_BT_IRQ_INTID, false, bt_on_irq, NULL, &gIrqGic, &gIrqRoute);   /* false: level */
 }
 
 /* ---- H4+IBS-aware bring-up command/response exchange (no truncation, ignores 0xFF logs) ---- */
@@ -872,6 +946,7 @@ static OpdBtCrash gCrash;
 
 __attribute__((noinline))
 static void bt_hw_shutdown(void) {
+    opd_bt_irq_stop(&gIrq, &kIrqOps, NULL);
     gHwReady = false;
     gVerOk = false;
     opd_bt_ibs_reset(&gIbs, false, bt_now_ms());
@@ -1383,7 +1458,7 @@ static int bt_cdev_open(dev_t dev, int flags, int devtype, struct proc *p) {
     if (!gCtrlUp && !gBootReq) {
         gCtrlFailed = false;
         gBootReq = true;
-        wakeup(&gWorkerWake);
+        bt_worker_wake();
     }
     while (!gCtrlUp && !gCtrlFailed && err == 0) {
         err = msleep((void *)&gCtrlUp, gBtLock, PZERO | PCATCH, "opd2515-bt-open", &ts);
@@ -1397,7 +1472,7 @@ static int bt_cdev_open(dev_t dev, int flags, int devtype, struct proc *p) {
         gRxHead = gRxLen = gTxHead = gTxLen = 0u;
         gStatOpens++;
         bzero(gTermios, sizeof(gTermios));
-        wakeup(&gWorkerWake);
+        bt_worker_wake();
     }
     lck_mtx_unlock(gBtLock);
     sm8845_usbcon_printf("[bt] /dev/cu.BLTH open -> rc=%d (opens=%u)\r\n", err, gStatOpens);
@@ -1411,7 +1486,7 @@ static int bt_cdev_close(dev_t dev, int flags, int devtype, struct proc *p) {
     gRxHead = gRxLen = gTxHead = gTxLen = 0u;
     wakeup(&gRxLen);
     wakeup(&gTxLen);
-    wakeup(&gWorkerWake);
+    bt_worker_wake();
     selwakeup(&gRsel);
     selwakeup(&gWsel);
     lck_mtx_unlock(gBtLock);
@@ -1447,7 +1522,7 @@ static int bt_cdev_read(dev_t dev, struct uio *uio, int ioflag) {
         lck_mtx_lock(gBtLock);
         if (err) break;
     }
-    if (moved) wakeup(&gWorkerWake); /* release GENI auto-RFR promptly */
+    if (moved) bt_worker_wake(); /* release GENI auto-RFR promptly */
     lck_mtx_unlock(gBtLock);
     return err;
 }
@@ -1476,7 +1551,7 @@ static int bt_cdev_write(dev_t dev, struct uio *uio, int ioflag) {
             gTxBuf[(gTxHead + gTxLen) % OPD_BT_FIFO_SZ] = tmp[i];
             gTxLen++;
         }
-        wakeup(&gWorkerWake);
+        bt_worker_wake();
         lck_mtx_unlock(gBtLock);
     }
     return 0;
@@ -1517,7 +1592,7 @@ static int bt_cdev_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, struct 
     case 0x80047410u: { /* TIOCFLUSH */
         int v = 0;
         memcpy(&v, data, sizeof(v));
-        if (v == 0 || (v & FREAD)) { gRxHead = gRxLen = 0u; wakeup(&gWorkerWake); }
+        if (v == 0 || (v & FREAD)) { gRxHead = gRxLen = 0u; bt_worker_wake(); }
         if (v == 0 || (v & FWRITE)) { gTxHead = gTxLen = 0u; wakeup(&gTxLen); }
         break;
     }
@@ -1581,7 +1656,7 @@ static int qbt_sysctl_handler(struct sysctl_oid *oidp, void *arg1, int arg2, str
         if (!gCtrlUp) {
             gCtrlFailed = false;
             gBootReq = true;
-            wakeup(&gWorkerWake);
+            bt_worker_wake();
         }
         while (!gCtrlUp && !gCtrlFailed && err == 0) {
             err = msleep((void *)&gCtrlUp, gBtLock, PZERO | PCATCH, "opd2515-qbt", &ts);
@@ -1635,16 +1710,53 @@ static OpdBtWork bt_work_locked(void) {
     return (OpdBtWork){ .ctrl_up = gCtrlUp, .tx_off = opd_bt_txguard_should_skip_tx(&gTxGuard), .boot = gBootReq, .stop = gStopReq, .scan = gScanReq, .sco_flow = gScoFcReq };
 }
 
+static bool bt_worker_asked_locked(bool hostTxPaused) {
+    const OpdBtWork w = bt_work_locked();
+    return opd_bt_work_waits(&w, gTxLen, hostTxPaused) || gResetReq || gCrashAsk || gNvmDumpReq || gFreshClient || gTxGuard.recover_pending;
+}
+
 static void bt_worker_sleep_ms(uint32_t ms, bool hostTxPaused) {
     struct timespec ts;
     ts.tv_sec = (long)(ms / 1000u);
     ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
     lck_mtx_lock(gBtLock);
-    const OpdBtWork w = bt_work_locked();
-    if (!opd_bt_work_waits(&w, gTxLen, hostTxPaused) && !gResetReq && !gCrashAsk && !gNvmDumpReq && !gFreshClient && !gTxGuard.recover_pending) {
+    if (!bt_worker_asked_locked(hostTxPaused)) {
         (void)msleep(&gWorkerWake, gBtLock, PZERO, "opd2515-bt-w", &ts);
     }
     lck_mtx_unlock(gBtLock);
+}
+
+/* ctx: hostTxPaused */
+static bool irq_asked_cb(void *ctx) {
+    lck_mtx_lock(gBtLock);
+    const bool asked = bt_worker_asked_locked(*(const bool *)ctx);
+    lck_mtx_unlock(gBtLock);
+    return asked;
+}
+static void irq_rest_cb(void *ctx, uint32_t ms) {
+    bt_worker_sleep_ms(ms, *(const bool *)ctx);
+}
+
+/* After a turn that brought nothing. stepMs: without the interrupt. mostMs: opd_bt_irq_most_ms(). */
+__attribute__((noinline))
+static void bt_worker_sleep(uint32_t stepMs, uint32_t mostMs, bool hostTxPaused) {
+    const bool gaveUp = gIrq.gave_up, refused = gIrq.refused;
+    const uint32_t slept = opd_bt_irq_sleep(&gIrq, &kIrqOps, &hostTxPaused, stepMs, mostMs,
+                                            opd_bt_irq_level(gRxDepth), gStatRxBytes);
+    if (gIrq.refused && !refused) {
+        sm8845_usbcon_printf("[bt] no interrupt (0x%x): looking every few ms\r\n", (uint32_t)gIrq.rc);
+    }
+    if (gIrq.mode != OPD_BT_IRQ_USE) return;
+    if (slept == OPD_BT_SLEPT_IRQ) {
+        const uint64_t waited = mach_absolute_time() - gIrqAt;
+        if (waited > gIrqLatest) gIrqLatest = waited;
+    } else if (slept == OPD_BT_SLEPT_LOST) {
+        sm8845_usbcon_printf("[bt] an interrupt was lost (%u): looking every %u ms until one comes\r\n", gIrq.lost, stepMs);
+    }
+    if (gIrq.gave_up && !gaveUp) {
+        sm8845_usbcon_printf("[bt] interrupts: lost=%u late=%u empty=%u, not used any more until the controller starts anew\r\n",
+                             gIrq.lost, gIrq.late, gIrq.empty);
+    }
 }
 
 /* ---- Platform sleep ----
@@ -1677,7 +1789,7 @@ int opd2515_bt_sleep(int sleeping) {
     __atomic_store_n(&gRestAsk, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
     if (!sleeping) return 0;
     if (!gBtLock) return -1;
-    wakeup(&gWorkerWake);
+    bt_worker_wake();
     for (unsigned k = 0, idle = 0; k < 2000u && idle < 150u && __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) == 0u; ++k) {
         idle = __atomic_load_n(&gStartsAgain, __ATOMIC_ACQUIRE) != 0u ? 0u : idle + 1u;   /* its clock may not go in the middle of a start */
         IOSleep(2);
@@ -1724,6 +1836,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
     static uint8_t tmp[256];
     static uint8_t madvCmd[OPD_BT_CHIP_Q_PKT_MAX];
     for (;;) {
+        opd_bt_irq_turn(&gIrq);
         if (__atomic_load_n(&gRestAsk, __ATOMIC_ACQUIRE) != 0u) bt_rest_worker();
         if (gNvmDumpReq) {
             gNvmDumpReq = false;
@@ -1771,6 +1884,12 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
         }
         if (gTxGuard.recover_pending && !gStopReq) {
             bt_hw_recover("tx-fuse", false);
+            continue;
+        }
+        if (gCtrlUp && gHwReady && !gStopReq && opd_bt_le_refused_take(&gEngine, bt_now_ms())) {
+            sm8845_usbcon_printf("\r\n[bt] the controller refuses the legacy LE commands (first extended one since its reset: 0x%04x), #%u: started again\r\n",
+                                 gEngine.le_first_ext, gEngine.le_resets);
+            bt_hw_recover("legacy LE commands refused", true);
             continue;
         }
         if (gStopReq && gCtrlUp) {
@@ -1952,7 +2071,8 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                     !opd_bt_lerdy_waiting(&gEngine) && !opd_bt_lesec_waiting(&gEngine)) {
                     waitMs = 100u;
                 }
-                bt_worker_sleep_ms(waitMs, hostTxPaused);
+                const bool steps = hostTxPaused || rfrHeld || opd2515_lpm_is_sleeping();   /* the FIFO stays full, or it shall be slow */
+                bt_worker_sleep(waitMs, steps ? 0u : opd_bt_irq_most_ms(&gEngine, now), hostTxPaused);
             }
         } else {
             bt_worker_sleep_ms(100u, false);
@@ -1961,6 +2081,29 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
 }
 
 /* ---- Serial console `bt` command ---- */
+__attribute__((noinline))
+static void bt_irq_show(void) {
+    uint64_t longest = 0u, spent = 0u, latest = 0u;
+    absolutetime_to_nanoseconds(gIrqLongest, &longest);
+    absolutetime_to_nanoseconds(gIrqSpent, &spent);
+    absolutetime_to_nanoseconds(gIrqLatest, &latest);
+    uint32_t overrunPending = 0u, rxWatermark = 0u;
+    if (gBtLock) lck_mtx_lock(gBtLock);
+    if (gHwReady && gSe) {
+        overrunPending = (bt_rd32(gSe, OPD_BT_S_IRQ_STATUS) & OPD_BT_S_RX_OVERRUN) != 0u ? 1u : 0u;
+        rxWatermark = bt_rd32(gSe, OPD_BT_RX_WATERMARK);
+    }
+    if (gBtLock) lck_mtx_unlock(gBtLock);
+    sm8845_usbcon_printf(
+        "[bt] irq: mode=%u wanted=%u (0 off, 1 shut, 2 counted, 3 used) rc=0x%x taken=%u lost=%u late=%u doubt=%u empty=%u gaveUp=%u streams=%u(%u) overruns=%u (%u not counted yet), worker: wakes=%u at %u ms\r\n",
+        gIrq.mode, gIrq.want, (uint32_t)gIrq.rc, gIrq.taken, gIrq.lost, gIrq.late, gIrq.doubt ? 1u : 0u, gIrq.empty,
+        gIrq.gave_up ? 1u : 0u, gIrq.streams, gIrq.stream ? 1u : 0u, gIrq.overruns,
+        overrunPending, gIrq.wakes, bt_now_ms());
+    sm8845_usbcon_printf("[bt] irq handler: longest %llu ns, all %llu us; the worker ran %llu us after it at most; line %u: %llu, gic=0x%x route=0x%llx level=%u\r\n",
+                         longest, spent / 1000u, latest / 1000u, OPD_BT_IRQ_INTID, armcpu_spi_count(OPD_BT_IRQ_INTID), gIrqGic, gIrqRoute,
+                         rxWatermark);
+}
+
 static int cmd_bt(const char *line) {
     if (!line || strncmp(line, "bt", 2) != 0 || (line[2] != '\0' && line[2] != ' ')) return 0;
     const char *arg = line + 2;
@@ -1995,9 +2138,10 @@ static int cmd_bt(const char *line) {
             gEngine.sco_conn_hdl, gEngine.sco_conn_status, gEngine.sco_air_mode,
             gEngine.sco_tx_pkt_len, gEngine.sco_rx_pkt_len, gEngine.sco_nocp);
         sm8845_usbcon_printf(
-            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x sleeps=%u crashes=%u\r\n",
+            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x sleeps=%u crashes=%u leRefused=%u(resets=%u not=%u ext=0x%04x)\r\n",
             gTxGuard.consec_fail, gTxGuard.trips, gTxGuard.recoveries,
-            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u, gRestCount, gCrash.seen);
+            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u, gRestCount, gCrash.seen,
+            gEngine.le_refused, gEngine.le_resets, gEngine.le_reset_not, gEngine.le_first_ext);
         sm8845_usbcon_printf(
             "[bt] assist: lerdy(on=%u injLen=%u injPhy=%u realLen=%u realPhy=%u host=%u) lesec(ms=%u inj=%u lateDrop=%u) lefix=0x%x lefeat=%u madvDis=%u ibsEn=%u mbn=%u h4rx=(%u,%u,%u,%u,%u,%u)\r\n",
             gEngine.lerdy_enabled ? 1u : 0u, gEngine.lerdy_inj_len, gEngine.lerdy_inj_phy,
@@ -2013,35 +2157,54 @@ static int cmd_bt(const char *line) {
             }
             sm8845_usbcon_printf("\r\n");
         }
+        bt_irq_show();
+        return 1;
+    } else if (strcmp(arg, "irq") == 0) {
+        sm8845_usbcon_printf("\r\n");
+        bt_irq_show();
+        return 1;
+    } else if (strncmp(arg, "irq ", 4) == 0 && arg[4] >= '0' && arg[4] <= '3' && arg[5] == '\0') {
+        gIrqLongest = gIrqSpent = gIrqLatest = 0u;
+        opd_bt_irq_choose(&gIrq, (uint32_t)(arg[4] - '0'));
+        bt_worker_wake();
+        sm8845_usbcon_printf("\r\n[bt] irq: %u, the counters start at 0\r\n", gIrq.want);
         return 1;
     } else if (strcmp(arg, "up") == 0) {
         gCtrlFailed = false;
         gBootReq = true;
-        wakeup(&gWorkerWake);
+        bt_worker_wake();
         sm8845_usbcon_printf("\r\n[bt] bring-up requested\r\n");
         return 1;
     } else if (strcmp(arg, "down") == 0) {
         gStopReq = true;
-        wakeup(&gWorkerWake);
+        bt_worker_wake();
         sm8845_usbcon_printf("\r\n[bt] shutdown requested\r\n");
         return 1;
     } else if (strcmp(arg, "reset") == 0) {
+        gEngine.le_provoke = 0u;   /* nothing of `bt refuse` stays, and the pauses begin at the front */
+        gEngine.le_resets = 0u;
         gResetReq = true;
-        wakeup(&gWorkerWake);
+        bt_worker_wake();
         sm8845_usbcon_printf("\r\n[bt] hardware reset requested\r\n");
         return 1;
     } else if (strcmp(arg, "crash") == 0) {
         gCrashAsk = true;
-        wakeup(&gWorkerWake);
+        bt_worker_wake();
+        return 1;
+    } else if (strcmp(arg, "refuse") == 0) {
+        gEngine.le_provoke = OPD_BT_LE_PROVOKE_RESETS;   /* when bluetoothd has reset it after this start */
+        gResetReq = true;
+        bt_worker_wake();
+        sm8845_usbcon_printf("\r\n[bt] started again, and then made to refuse the legacy LE commands\r\n");
         return 1;
     } else if (strcmp(arg, "nvm") == 0) {
         gNvmDumpReq = true;
-        wakeup(&gWorkerWake);
+        bt_worker_wake();
         sm8845_usbcon_printf("\r\n[bt] ornnv10.bin read-only dump requested\r\n");
         return 1;
     } else if (strcmp(arg, "scan") == 0) {
         gScanReq = true;
-        wakeup(&gWorkerWake);
+        bt_worker_wake();
         sm8845_usbcon_printf("\r\n[bt] 4s passive LE scan requested\r\n");
         return 1;
     } else if (strcmp(arg, "vsc") == 0 || strcmp(arg, "vsc clear") == 0) {
@@ -2113,7 +2276,7 @@ static int cmd_bt(const char *line) {
     } else if (strcmp(arg, "madv 0") == 0 || strcmp(arg, "madv 1") == 0) {
         gEngine.madv_disabled = (arg[5] == '0') ? 1u : 0u;
         gEngine.madv_dirty = 1u;
-        wakeup(&gWorkerWake);
+        bt_worker_wake();
         sm8845_usbcon_printf("\r\n[bt] madv_disabled=%u\r\n", (unsigned)gEngine.madv_disabled);
         return 1;
     } else if (strncmp(arg, "lefix ", 6) == 0) {
@@ -2153,7 +2316,7 @@ static int cmd_bt(const char *line) {
         }
         gLeTestMask = m;
         gLeTestReq = true;
-        wakeup(&gWorkerWake);
+        bt_worker_wake();
         sm8845_usbcon_printf("\r\n[bt] letest queued (mask=0x%03x)\r\n", m);
         return 1;
     } else if (strncmp(arg, "lefeat ", 7) == 0 && arg[7] >= '0' && arg[7] <= '3' && arg[8] == '\0') {
@@ -2179,7 +2342,7 @@ static int cmd_bt(const char *line) {
             return 1;
         } else if (strcmp(sa, "fc 0") == 0 || strcmp(sa, "fc 1") == 0) {
             gScoFcReq = (sa[3] == '1') ? 1 : 0;
-            wakeup(&gWorkerWake);
+            bt_worker_wake();
             sm8845_usbcon_printf("\r\n[bt] sco 0x0C2F flow_control=%d queued\r\n", gScoFcReq);
             return 1;
         }
@@ -2188,7 +2351,7 @@ static int cmd_bt(const char *line) {
                              gScoNvmTag28 ? 1u : 0u, gEngine.sco_flow_ctrl_en);
         return 1;
     }
-    sm8845_usbcon_printf("\r\n[bt] usage: bt [status|up|down|reset|nvm|scan|trace|vsc [clear]|sco <0..4|nvm 0|1|fc 0|1>]\r\n");
+    sm8845_usbcon_printf("\r\n[bt] usage: bt [status|irq [0..3]|up|down|reset|nvm|scan|trace|vsc [clear]|sco <0..4|nvm 0|1|fc 0|1>]\r\n");
     return 1;
 }
 
@@ -2248,6 +2411,9 @@ void opd2515_bt_init(void) {
     if (PE_parse_boot_argn("bt_sco_nvm", &scoNvmArg, sizeof(scoNvmArg))) {
         gScoNvmTag28 = (scoNvmArg != 0u);
     }
+
+    uint32_t irqArg = 0u;
+    if (PE_parse_boot_argn("bt_irq", &irqArg, sizeof(irqArg))) gIrq.want = irqArg;
 
     sm8845_usbcon_register_cmd(cmd_bt);
 

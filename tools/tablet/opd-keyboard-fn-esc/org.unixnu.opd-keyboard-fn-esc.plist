@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.unixnu.opd-keyboard-fn-esc</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/opd-keyboard-fn-esc</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>15</integer>
+	<key>LimitLoadToSessionType</key>
+	<array>
+		<string>Aqua</string>
+		<string>LoginWindow</string>
+	</array>
+	<key>StandardOutPath</key>
+	<string>/tmp/opd-keyboard-fn-esc.log</string>
+	<key>StandardErrorPath</key>
+	<string>/tmp/opd-keyboard-fn-esc.log</string>
+</dict>
+</plist>

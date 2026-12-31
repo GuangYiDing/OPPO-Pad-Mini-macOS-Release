@@ -35,6 +35,31 @@ void opd2515_sensors_audio_pd_stats(uint32_t *out_reqs, uint32_t *out_opens,
                                     uint32_t *out_miss, uint32_t *out_reads,
                                     uint32_t *out_bytes);
 
+// Registry absence is transient while the sensor thread polls for 60 s.
+// Only explicit opt-out or completed automatic setup can release the gate.
+enum { OPD_SNS_PENDING = 0, OPD_SNS_STARTED = 1, OPD_SNS_DISABLED = 2 };
+static inline int opd2515_sensors_can_start_audio(uint32_t phase, uint32_t running,
+                                                   uint32_t attached, uint32_t manual) {
+    if (manual) return 0;
+    return phase == OPD_SNS_DISABLED || (phase == OPD_SNS_STARTED && running && attached);
+}
+int opd2515_sensors_boot_settled(void);
+int opd2515_smartpa_cancel_boot(void);
+
+// Both FastRPC workers use one context bank. No waiting or lock held across
+// RPCs. A losing setup fails closed and a losing teardown leaves the map up.
+static inline int opd2515_frpc_begin_change(uint32_t *changing) {
+    uint32_t expected = 0u;
+    return __atomic_compare_exchange_n(changing, &expected, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static inline void opd2515_frpc_end_change(uint32_t *changing) {
+    __atomic_store_n(changing, 0u, __ATOMIC_RELEASE);
+}
+static inline int opd2515_frpc_can_unmap(uint32_t sensorOutstanding, uint32_t audioRunning,
+                                        uint32_t audioAttached, uint32_t audioOutstanding) {
+    return !sensorOutstanding && !audioRunning && !audioAttached && !audioOutstanding;
+}
+
 #ifdef __cplusplus
 }
 #endif

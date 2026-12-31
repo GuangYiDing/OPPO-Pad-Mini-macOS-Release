@@ -276,6 +276,8 @@ void settingsChange(void *, struct qcom_iris_session *is, const struct qcom_iris
         return;
     }
     m->haveInfo = true;
+    m->width = info->coded_width;   /* a stream may grow: largePicture counts what it is now */
+    m->height = info->coded_height;
     noteEvent(m, EvtEvent, EventSourceChange);
 }
 void sessionFailed(void *, struct qcom_iris_session *is, uint32_t error) {
@@ -376,6 +378,20 @@ void encoderSizes(Media *m) {
     if (m->outSize < 262144u) m->outSize = 262144u;
 }
 uint32_t encoderLine(const Media *m) { return m->encTenBit ? m->encStride * 2 : m->encStride; }
+uint32_t blocks(const Media &m) { return alignUp(m.width, 16) / 16 * (alignUp(m.height, 16) / 16); }
+/* A picture above 4096x2304. The firmware decodes H.264, HEVC and AV1 up to 8192x4352, VP9 no further than 4K (msm_vidc_alor.c), and one
+ * stream of 7680x4320 needs up to 2 of the 2.9 GiB the VPU can address: such streams start only while they stay within one largest picture
+ * together. Without that a second one fails once it plays. Smaller films do not count: a seek starts the film again, and it must not fail for
+ * one opened beside it meanwhile (up to 0.8 GiB for one of 4K). Nor is a smaller picture ever refused. */
+int largePicture(const Media *m) {
+    constexpr uint32_t Blocks4k = 4096 / 16 * (2304 / 16);
+    uint32_t all = blocks(*m);
+    if (all <= Blocks4k) return 0;
+    if (m->codec == QcomIrisCodecVp9) return Einval;
+    for (const Media &other : gTable)
+        if (&other != m && other.used && other.codecSet && !other.encoder && blocks(other) > Blocks4k) all += blocks(other);
+    return all > QcomIrisMaxBlocks ? Ebusy : 0;
+}
 int setFormat(Media *m, V4l2Format *f) {
     if (m->encoder) {
         if (m->inputOn || m->outputOn) return Ebusy;
@@ -427,15 +443,16 @@ int setFormat(Media *m, V4l2Format *f) {
     else if (f->pixelformat == FourccAv1) m->codec = QcomIrisCodecAv1;
     else return Einval;
     if (f->width < MinWidth || f->height < MinHeight || f->width > MaxWidth || f->height > MaxHeight) return Einval;
-    m->codecSet = true;
     m->width = f->width;
     m->height = f->height;
+    if (const int e = largePicture(m)) return e;
+    m->codecSet = true;
     int r = openIris(m);
     if (!r && qcom_iris_decoder_set_format(&m->iris, m->width, m->height)) r = Einval;
     if (r) { closeIris(m); m->codecSet = false; return r; }
     const struct qcom_iris_buffer_query q = {.encoder = false, .codec = m->codec, .src_width = m->width, .src_height = m->height,
                                              .dst_width = alignUp(m->width, 128), .dst_height = alignUp(m->height, 32),
-                                             .num_vpp_pipe = m->iris.num_vpp_pipe};
+                                             .num_vpp_pipe = m->iris.num_vpp_pipe, .max_mbpf = QcomIrisMaxBlocks};
     m->inSize = alignUp(qcom_iris_buffer_size(&q, QcomIrisBufInput), 4096);
     f->num_planes = 1;
     f->planes[0].sizeimage = m->inSize;

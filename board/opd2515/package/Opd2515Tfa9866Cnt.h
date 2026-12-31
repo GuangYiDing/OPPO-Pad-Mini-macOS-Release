@@ -728,4 +728,144 @@ static inline bool gprReplyRingFindSince(const GprSyncReplyRing *r, uint32_t sin
     return false;
 }
 
+// Boot-time SmartPA is a single optional transition. The worker owns the
+// timer. Sleep and user controls can prevent a start, or observe one already
+// in progress, without holding a lock across VFS or ADSP calls.
+struct SmartPaBootFence {
+    enum : uint32_t { Available, Switching, Closed };
+    uint32_t state = Available;
+
+    bool claim() {
+        uint32_t expected = Available;
+        return __atomic_compare_exchange_n(&state, &expected, Switching, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    bool cancel() {
+        uint32_t expected = Available;
+        return __atomic_compare_exchange_n(&state, &expected, Closed, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || expected == Closed;
+    }
+    // Caller serializes this with claim() under the command lock. Refuse a
+    // write after the worker might already have sampled the old setting.
+    bool storeSettingLocked(volatile uint32_t *setting, uint32_t value) const {
+        if (busy()) return false;
+        __atomic_store_n(setting, value, __ATOMIC_RELEASE);
+        return true;
+    }
+    void finish() { __atomic_store_n(&state, Closed, __ATOMIC_RELEASE); }
+    bool busy() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == Switching; }
+    bool closed() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == Closed; }
+};
+
+static inline bool smartPaSsctlOk(bool replied, uint16_t result, uint16_t error) {
+    return replied && result == 0u && error == 0u;
+}
+
+constexpr uint64_t kSmartPaBootPollMs      = 1000ULL;
+constexpr uint64_t kSmartPaBootSettleMs    = 3000ULL;
+constexpr uint64_t kSmartPaBootWpssGraceMs = 15000ULL;
+constexpr uint64_t kSmartPaBootTimeoutMs   = 45000ULL;
+
+enum class SmartPaBootAction : uint8_t {
+    Wait   = 0,
+    Start  = 1,
+    GiveUp = 2,
+};
+
+struct SmartPaBootInputs {
+    bool gprUp;          // ADSP adsp_apps GPR channel is UP
+    bool soundReady;     // open-loop speaker chain is running
+    bool sleeping;       // system is entering/in dark sleep
+    bool micBusy;        // WCD9378 mic is starting or stopping (state == 1)
+    bool wpssReady;      // WPSS PAS + GLINK + SSCTL(AFTER_POWERUP) settled
+    bool sensorsSettled; // sensor auto-start completed or explicitly disabled
+    bool fwPresent;      // required Smart PA runtime firmware present on VFS
+    bool smartPaActive;  // closed-loop already active
+    bool commandsPending; // let queued worker commands run first
+};
+
+struct SmartPaBootGate {
+    enum class State : uint8_t {
+        Idle      = 0,
+        Waiting   = 1,
+        Settling  = 2,
+        Done      = 3,
+        Cancelled = 4,
+    };
+
+    State    state         = State::Idle;
+    bool     wpssSeen      = false;
+    bool     probedOnce    = false;
+    uint64_t armedMs       = 0ULL;
+    uint64_t settleStartMs = 0ULL;
+    uint64_t lastProbeMs   = 0ULL;
+
+    void arm(uint64_t nowMs) {
+        state         = State::Waiting;
+        wpssSeen      = false;
+        probedOnce    = false;
+        armedMs       = nowMs;
+        settleStartMs = 0ULL;
+        lastProbeMs   = 0ULL;
+    }
+
+    // stop -> start can run within a single worker command, between ticks.
+    void wpssChanged() {
+        wpssSeen = true;
+        if (state == State::Settling) state = State::Waiting;
+    }
+
+    void cancel() {
+        state = State::Cancelled;
+    }
+
+    bool isActive() const {
+        return state == State::Waiting || state == State::Settling;
+    }
+
+    bool shouldProbeVfs(uint64_t nowMs) const {
+        if (!isActive()) return false;
+        if (!probedOnce) return true;
+        return (nowMs >= lastProbeMs) && ((nowMs - lastProbeMs) >= kSmartPaBootPollMs);
+    }
+
+    void noteVfsProbed(uint64_t nowMs) {
+        probedOnce  = true;
+        lastProbeMs = nowMs;
+    }
+
+    SmartPaBootAction step(uint64_t nowMs, const SmartPaBootInputs &in) {
+        if (!isActive()) return SmartPaBootAction::Wait;
+        if (in.smartPaActive) {
+            state = State::Done;
+            return SmartPaBootAction::Wait;
+        }
+        const uint64_t elapsed = (nowMs >= armedMs) ? (nowMs - armedMs) : 0ULL;
+        if (elapsed >= kSmartPaBootTimeoutMs) {
+            state = State::Done;
+            return SmartPaBootAction::GiveUp;
+        }
+        if (in.wpssReady) wpssSeen = true;
+        const bool wpssOk = in.wpssReady || (!wpssSeen && elapsed >= kSmartPaBootWpssGraceMs);
+        const bool allReady = !in.commandsPending && in.gprUp && in.soundReady && !in.sleeping &&
+                              !in.micBusy && wpssOk && in.sensorsSettled && in.fwPresent;
+        if (!allReady) {
+            state         = State::Waiting;
+            settleStartMs = 0ULL;
+            return SmartPaBootAction::Wait;
+        }
+        if (state == State::Waiting) {
+            state         = State::Settling;
+            settleStartMs = nowMs;
+            return SmartPaBootAction::Wait;
+        }
+        const uint64_t settled = (nowMs >= settleStartMs) ? (nowMs - settleStartMs) : 0ULL;
+        if (settled >= kSmartPaBootSettleMs) {
+            state = State::Done;
+            return SmartPaBootAction::Start;
+        }
+        return SmartPaBootAction::Wait;
+    }
+};
+
 } // namespace opd2515_tfa9866_cnt

@@ -11,12 +11,14 @@ public struct OPDDisplayModeCandidate: Equatable, Sendable {
     public let width: Int
     public let height: Int
     public let pixelWidth: Int
+    public let pixelHeight: Int
     public let refreshRate: Double
 
-    public init(width: Int, height: Int, pixelWidth: Int, refreshRate: Double) {
+    public init(width: Int, height: Int, pixelWidth: Int, pixelHeight: Int, refreshRate: Double) {
         self.width = width
         self.height = height
         self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
         self.refreshRate = refreshRate
     }
 }
@@ -34,75 +36,109 @@ public enum OPDDisplayScaleCore {
     /// - `2.5`   -> `1008x672` (landscape) / `672x1008` (portrait)
     /// - `2.625` -> `960x640`  (landscape) / `640x960`  (portrait)
     public static func targetLogicalSize(factor: Double, landscape: Bool) -> (width: Int, height: Int) {
+        let scaleMilli: UInt32
         if abs(factor - 2.0) < 0.01 {
-            return landscape ? (1260, 840) : (840, 1260)
+            scaleMilli = 2000
         } else if abs(factor - 2.5) < 0.01 {
-            return landscape ? (1008, 672) : (672, 1008)
+            scaleMilli = 2500
+        } else if abs(factor - 2.625) < 0.01 || !(1.0...4.0).contains(factor) {
+            scaleMilli = 2625
         } else {
-            return landscape ? (960, 640) : (640, 960)
+            scaleMilli = UInt32((factor * 1000).rounded())
+        }
+        return targetLogicalSize(scaleMilli: scaleMilli, landscape: landscape)
+    }
+
+    /// Older display records may only contain scaleMilli. Derive both axes if either is missing.
+    public static func targetLogicalSize(
+        scaleMilli: UInt32, landscape: Bool, logicalShortPt: Int = 0, logicalLongPt: Int = 0
+    ) -> (width: Int, height: Int) {
+        if logicalShortPt >= 320, logicalShortPt <= logicalLongPt, logicalLongPt <= 4096 {
+            return landscape ? (logicalLongPt, logicalShortPt) : (logicalShortPt, logicalLongPt)
+        }
+        guard (1000...4000).contains(scaleMilli) else { return (0, 0) }
+        let scale = UInt64(scaleMilli)
+        let short = Int((1680 * 1000 + scale / 2) / scale)
+        let long = Int((2520 * 1000 + scale / 2) / scale)
+        return landscape ? (long, short) : (short, long)
+    }
+
+    /// Only the six OPD2515 presets can use a 1:1 panel backing.
+    public static func nativeBackingSize(width: Int, height: Int) -> (width: Int, height: Int)? {
+        switch (width, height) {
+        case (840, 1260), (672, 1008), (640, 960): return (1680, 2520)
+        case (1260, 840), (1008, 672), (960, 640): return (2520, 1680)
+        default: return nil
         }
     }
 
-    /// Selects the index of the best matching 2x HiDPI display mode candidate.
-    ///
-    /// Rules:
-    /// 1. Strictly filters to `width == targetWidth && height == targetHeight && pixelWidth == targetWidth * 2`.
-    /// 2. If `preferredRefreshRate > 0` (and finite), prefers candidates minimizing
-    ///    `abs(refreshRate - preferredRefreshRate)`.
-    /// 3. Whenever candidates are within `0.01` Hz of the minimum refresh-rate error (or when
-    ///    `preferredRefreshRate <= 0`), prefers the higher `refreshRate`, breaking exact ties
-    ///    by earlier array index.
+    public static func backingScale(width: Int, pixelWidth: Int) -> Double {
+        guard width > 0, pixelWidth > 0 else { return 0 }
+        return Double(pixelWidth) / Double(width)
+    }
+
+    /// Pass nil when the OPD2515 panel is unavailable. Both backing axes must match.
+    public static func selectedPreset(for mode: OPDDisplayModeCandidate?) -> Double? {
+        guard let mode, let native = nativeBackingSize(width: mode.width, height: mode.height) else {
+            return nil
+        }
+        let pixels = (mode.pixelWidth, mode.pixelHeight)
+        guard pixels == native || pixels == (mode.width * 2, mode.height * 2) else { return nil }
+        return panelShortEdgePixels / Double(min(mode.width, mode.height))
+    }
+
+    private static func validRefreshRate(_ hz: Double) -> Bool {
+        hz.isFinite && hz > 0
+    }
+
+    /// Prefer native backing over legacy 2x before ranking refresh rates.
+    /// Within 0.01 Hz of the minimum error, pick the highest Hz, then the earliest index.
     public static func selectBestHiDpiModeIndex(
         candidates: [OPDDisplayModeCandidate],
         targetWidth: Int,
         targetHeight: Int,
         preferredRefreshRate: Double
     ) -> Int? {
-        guard targetWidth > 0, targetHeight > 0 else { return nil }
-        let requiredPixelWidth = targetWidth * 2
-
-        let matchingIndices = candidates.indices.filter { idx in
-            let c = candidates[idx]
-            return c.width == targetWidth && c.height == targetHeight && c.pixelWidth == requiredPixelWidth
+        guard targetWidth > 0, targetHeight > 0,
+              targetWidth <= Int.max / 2, targetHeight <= Int.max / 2 else { return nil }
+        let logicalMatches = candidates.indices.filter {
+            candidates[$0].width == targetWidth && candidates[$0].height == targetHeight
         }
-        guard !matchingIndices.isEmpty else { return nil }
-
-        let hasPreference = preferredRefreshRate.isFinite && preferredRefreshRate > 0
-        if !hasPreference {
-            var bestIdx = matchingIndices[0]
-            var bestRate = candidates[bestIdx].refreshRate.isFinite ? candidates[bestIdx].refreshRate : -Double.infinity
-            for idx in matchingIndices.dropFirst() {
-                let rate = candidates[idx].refreshRate.isFinite ? candidates[idx].refreshRate : -Double.infinity
-                if rate > bestRate {
-                    bestIdx = idx
-                    bestRate = rate
-                }
+        func matchingBacking(_ width: Int, _ height: Int) -> [Int] {
+            logicalMatches.filter {
+                candidates[$0].pixelWidth == width && candidates[$0].pixelHeight == height
             }
-            return bestIdx
         }
+        var matchingIndices = nativeBackingSize(width: targetWidth, height: targetHeight).map {
+            matchingBacking($0.width, $0.height)
+        } ?? []
+        if matchingIndices.isEmpty {
+            matchingIndices = matchingBacking(targetWidth * 2, targetHeight * 2)
+        }
+        guard var bestIdx = matchingIndices.first else { return nil }
 
+        let preferred = validRefreshRate(preferredRefreshRate) ? preferredRefreshRate : 0
         var minDiff = Double.infinity
-        for idx in matchingIndices {
-            let rate = candidates[idx].refreshRate
-            let diff = rate.isFinite ? abs(rate - preferredRefreshRate) : Double.infinity
-            if diff < minDiff {
-                minDiff = diff
+        if preferred > 0 {
+            for idx in matchingIndices {
+                let rate = candidates[idx].refreshRate
+                if validRefreshRate(rate) { minDiff = min(minDiff, abs(rate - preferred)) }
             }
         }
 
-        var bestIdx: Int?
-        var bestRate = -Double.infinity
+        // Compare rates directly: 120.01 - 120 rounds slightly above 0.01.
+        // Without a preference the interval spans all rates.
+        let band = minDiff + refreshRateTieToleranceHz
+        let lo = preferred - band
+        let hi = preferred + band
+        // Keep the first mode in this tier if every refresh rate is unknown.
+        var bestRate = 0.0
         for idx in matchingIndices {
             let rate = candidates[idx].refreshRate
-            let diff = rate.isFinite ? abs(rate - preferredRefreshRate) : Double.infinity
-            let withinTolerance = minDiff.isFinite
-                ? (diff - minDiff <= refreshRateTieToleranceHz)
-                : true
-            guard withinTolerance else { continue }
-            let comparableRate = rate.isFinite ? rate : -Double.infinity
-            if bestIdx == nil || comparableRate > bestRate {
+            guard validRefreshRate(rate), rate >= lo, rate <= hi else { continue }
+            if rate > bestRate {
                 bestIdx = idx
-                bestRate = comparableRate
+                bestRate = rate
             }
         }
         return bestIdx
@@ -112,28 +148,23 @@ public enum OPDDisplayScaleCore {
     /// logical dimensions must still be re-selected to restore the pre-rotation refresh rate.
     public static let refreshRateDriftThresholdHz: Double = 0.5
 
-    /// Returns `true` when the active display mode needs re-application after a rotation or
-    /// scale reconciliation: either the logical dimensions differ from `(targetWidth, targetHeight)`,
-    /// or `preferredRefreshRate` is positive & finite and the active refresh rate drifted by more
-    /// than `refreshRateDriftThresholdHz` (for example 144 Hz -> 60 Hz after display rotation).
+    /// Compare against the selected candidate, including its available backing and refresh rate.
     public static func shouldReapplyMode(
-        currentWidth: Int,
-        currentHeight: Int,
-        currentRefreshRate: Double,
-        targetWidth: Int,
-        targetHeight: Int,
-        preferredRefreshRate: Double
+        current: OPDDisplayModeCandidate,
+        target: OPDDisplayModeCandidate
     ) -> Bool {
-        if currentWidth != targetWidth || currentHeight != targetHeight {
+        if current.width != target.width || current.height != target.height ||
+           current.pixelWidth != target.pixelWidth || current.pixelHeight != target.pixelHeight {
             return true
         }
-        guard preferredRefreshRate.isFinite && preferredRefreshRate > 0 else {
+        guard validRefreshRate(target.refreshRate) else {
             return false
         }
-        guard currentRefreshRate.isFinite && currentRefreshRate > 0 else {
+        guard validRefreshRate(current.refreshRate) else {
             return true
         }
-        return abs(currentRefreshRate - preferredRefreshRate) > refreshRateDriftThresholdHz
+        return current.refreshRate < target.refreshRate - refreshRateDriftThresholdHz ||
+               current.refreshRate > target.refreshRate + refreshRateDriftThresholdHz
     }
 
     /// Maps the current logical display dimensions `(width, height)` to the nearest supported

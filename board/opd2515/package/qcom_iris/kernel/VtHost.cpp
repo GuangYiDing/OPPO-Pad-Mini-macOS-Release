@@ -77,10 +77,14 @@ volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_ho
 volatile uint32_t vt_host_anew = 1;   // video anew: a jump after a drain gets a new device session (beginsAnew)
 volatile uint64_t vt_host_fast_until;   // mach_absolute_time up to which a session works as fast as it goes (WorkPace), for the CPU's lowest clock
 volatile uint32_t vt_host_keep = 1;   // video keep: the pool's surfaces stay ready for the device (VtKeep.h); 0: made ready for each picture
+// video large: the device decodes pictures above 4096x2304 (startSession). 0 (default): macOS's own decoder does, if it has one. That one is quicker
+// after a jump in an 8K HEVC film; the device plays 8K H.264 and AV1, which it can not (measured, both at the highest clock).
+volatile uint32_t vt_host_large = 0u;
 KeepCounts *vt_host_kept;             // allocated with the first program that decodes
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
 volatile uint32_t vt_host_ten_bit_frames, vt_host_widened_frames;   // given to a Main 10 encoder: with ten bits, with eight (widened)
+volatile uint32_t vt_host_frames_decoded;     // handed over by a decoder: how the display knows a film (Opd2515DispIdle.h)
 volatile uint32_t vt_host_frames_hidden;      // AV1 and VP9: given in a sample that shows nothing (VtHidden.h)
 volatile uint32_t vt_host_frames_too_large;   // refused: more than the decoder's input buffer holds
 volatile uint32_t vt_host_error_stage;
@@ -569,7 +573,7 @@ struct Session {
     uint32_t statIn = 0, statOut = 0, statDropped = 0;
     bool begun = false;             // a frame came since the dsta: AV1's first is a sync sample, whatever it looks like (syncSample)
     uint64_t lastOutAt = 0;
-    uint64_t backAt = 0;            // when the device last gave a picture back, decoded or not (the worker's)
+    uint64_t backAt = 0;            // when the device last gave a picture back, decoded or not, or refused a drain, or began to take buffers for them (the worker's)
     uint8_t shed = 0;          // temporal layers given up below keptLayer's own choice because the session fell behind
     uint64_t shedAfter = 0;    // the next shedding not before this (mach_absolute_time)
     unsigned failures = 0;      // device sessions the device failed since it last gave a frame back (MaxFailures)
@@ -620,8 +624,9 @@ struct Session {
     uint64_t encDrainAt = 0;    // when the finish waited for drains the encoder; 0: it did
     // The device session failed: every frame was handed back, and the next ones are refused until esta makes a new one.
     bool encFailed = false;
-    // A MediaEvtError came for the device session: kept here as well, as the event ring may have been full.
-    bool deviceFailed = false;
+    // A MediaEvtError came for the device session: kept here as well, as the event ring may have been full. A decoder's also when the buffers for
+    // its pictures could not be had. pictured: it has given a picture.
+    bool deviceFailed = false, pictured = false;
     // The stream's parameter sets (Annex B NAL units, without start codes) and whether the guest has the description made of them.
     uint8_t sps[256] = {}, pps[256] = {}, vps[256] = {};
     uint32_t spsSize = 0, ppsSize = 0, vpsSize = 0;
@@ -1265,6 +1270,7 @@ __attribute__((noinline)) bool setUpCapture(Session *s, bool change = false) {
     r = ioctl(s, IocStreamon, &type, 4, 0);
     if (r) { failed(53, r); return false; }
     s->captureStreaming = true;
+    s->backAt = mach_absolute_time();   // no picture could come before this: finishDrainAt counts from here
     IOLog("vt: capture %ux%u stride %u, %u buffers%s\n", s->captureWidth, s->captureHeight, s->captureStride, s->captureCount,
           s->captureP010 ? ", P010" : "");
     return true;
@@ -1411,6 +1417,7 @@ __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t fra
         if (sendDemt(s, e, message, request, frame, sync)) pictureOut(s);
         ++s->statOut;
         s->lastOutAt = mach_absolute_time();
+        __atomic_fetch_add(&vt_host_frames_decoded, 1u, __ATOMIC_RELAXED);
         return true;
     }
     // Dbuf: a pixel buffer for the frame -- not while the guest is not answering (DbufPauseMs after one went unanswered: each
@@ -1459,6 +1466,7 @@ __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t fra
     if (sendDemt(s, e, message, emit, frame, sync)) pictureOut(s);
     ++s->statOut;
     s->lastOutAt = mach_absolute_time();
+    __atomic_fetch_add(&vt_host_frames_decoded, 1u, __ATOMIC_RELAXED);
     return false;
 }
 
@@ -1681,7 +1689,8 @@ __attribute__((noinline)) void handOverDropped(Session *s, int64_t frame, bool w
 // handed over as dropped -- not failed: a failed frame kills the lock screen's player (11-04, an evicted session's). Not waited for, as emitFrame's Demt is not: each was a round trip to the player's process (40 ms for the lock screen's), and
 // the guest's answers cannot come while its thread is in a send to this side (selector 3) waiting for the worker.
 // `wait` as sendDemt's: false on the guest's own thread (a close), which gives up at the first that does not get across.
-__attribute__((noinline)) void dropOutstanding(Session *s, bool wait = true) {
+// `error`: failed with it after all (a large picture's, workerMain).
+__attribute__((noinline)) void dropOutstanding(Session *s, bool wait = true, int32_t error = 0) {
     for (;;) {
         IOLockLock(s->lock);
         if (!s->outstandingCount) { IOLockUnlock(s->lock); return; }
@@ -1693,8 +1702,8 @@ __attribute__((noinline)) void dropOutstanding(Session *s, bool wait = true) {
         Writer e(message, sizeof message);
         e.header(cc("Demt"), FlagHostRequest, s->uuid, request);
         e.s64(cc(",frm"), frame);
-        e.s32(cc(",err"), 0);
-        e.u32(cc(",inf"), (sync ? 0 : 1) | 2);   // kVTDecodeInfo_Asynchronous | kVTDecodeInfo_FrameDropped
+        e.s32(cc(",err"), error);
+        e.u32(cc(",inf"), (sync ? 0 : 1) | (error ? 0 : 2));   // kVTDecodeInfo_Asynchronous | kVTDecodeInfo_FrameDropped
         const bool sent = sendDemt(s, e, message, request, frame, sync, wait);
         if (sent) vt_host_frames_dropped = vt_host_frames_dropped + 1;
         else if (!wait) return;
@@ -1827,7 +1836,11 @@ __attribute__((noinline)) void answerFinish(Session *s) {
         IOLockUnlock(s->lock);
         const int r = decoderCommand(s, DecCmdStop);
         IOLockLock(s->lock);
-        if (r) { failed(55, r); s->draining = false; }
+        if (r) {   // no buffers for the pictures yet (IrisMedia.cpp): asked again after FinishDrainMs, not at once
+            failed(55, r);
+            s->draining = false;
+            s->backAt = mach_absolute_time();
+        }
         return;
     }
     if (s->pendingFrames && mach_absolute_time() < s->finishDeadline) return;
@@ -1996,10 +2009,13 @@ void workerMain(void *argument, wait_result_t) {
             // Let go: what still waits and what is inside the codec handed over (dropped), the device session closed. The next
             // frame that is a sync sample starts a new one (queueFrame); those before it are dropped.
             const bool evicted = !idle;
+            // A large film the device gave no picture of: as failed. Dropped frames are no error to the player, and it would show black where
+            // macOS's own decoder had played the film before the device took any of this size.
+            const int32_t error = s->deviceFailed && !s->pictured && largePicture(s->width, s->height) ? -12911 : 0;   // kVTVideoDecoderMalfunctionErr
             discardInputs(s, nullptr, 0);
             while (s->outstandingCount) {   // again for one that came while the lock was let go
                 IOLockUnlock(s->lock);
-                dropOutstanding(s);
+                dropOutstanding(s, true, error);
                 IOLockLock(s->lock);
                 discardInputs(s, nullptr, 0);
             }
@@ -2023,7 +2039,11 @@ void workerMain(void *argument, wait_result_t) {
         if (e.kind == MediaEvtEvent && e.type == EventSourceChange) {
             // While CAPTURE streams the pictures from before still come, into the buffers there are, up to one marked LAST.
             if (s->captureStreaming) s->streamChange = true;
-            else setUpCapture(s);
+            else if (!setUpCapture(s) && largePicture(s->width, s->height)) {   // no picture will come, and no error either
+                IOLockLock(s->lock);
+                s->deviceFailed = s->evict = true;
+                IOLockUnlock(s->lock);
+            }
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < OutputBuffers) {
             IOLockLock(s->lock);
             s->output[e.index].queued = false;
@@ -2031,6 +2051,7 @@ void workerMain(void *argument, wait_result_t) {
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
             s->capture[e.index].queued = false;
             s->backAt = mach_absolute_time();
+            if (e.bytesused && !(e.flags & BufFlagError)) s->pictured = true;
             bool handedOver = false;
             const Session::FrameTime &given = s->frameTimes[uint64_t(e.sec) % FrameTimes];
             const bool blank = !e.bytesused && given.frame == e.sec && given.blank;
@@ -3213,6 +3234,7 @@ void teardown(Session *s, bool ending) {
     s->idleDrained = false;
     s->statIn = s->statOut = s->statDropped = 0;
     s->lastOutAt = s->backAt = 0;
+    s->pictured = false;
     s->shed = 0;
     s->shedAfter = 0;
     while (s->inputTail != s->inputHead) {
@@ -3647,7 +3669,8 @@ bool resumeSession(Session *s) {
 // Room for `self`'s device session (deviceRoom): the least recently fed other sessions told to let
 // theirs go, and waited for -- briefly, and by looking in gTable only: the session may be another process's, gone at any time
 // outside gTableLock. Its worker lets go at its next turn and waits on nothing of this thread's. `force`: the device refused
-// `self`, the least recently fed other session goes whatever the counts. Whether any went.
+// `self`, the least recently fed other session goes whatever the counts; whether any went. Without it: whether there is room enough. For a large
+// picture only an idle one goes, not one that plays.
 bool makeRoom(Session *self, bool force = false) {
     bool any = false;
     uint64_t idleTicks;
@@ -3661,7 +3684,7 @@ bool makeRoom(Session *self, bool force = false) {
         for (Session *s : gTable) {
             if (!s || s == self || !s->open || !s->workerRunning || s->evict) continue;
             ++open;
-            blocks += pictureBlocks(s->width, s->height);
+            blocks += roomBlocks(s->width, s->height);
             if (!oldest || s->lastInputAt < oldest->lastInputAt) oldest = s;
             const bool drainable = s->outstandingCount <= EvictFrames && s->inputHead == s->inputTail;
             if (drainable && (!oldestDone || s->lastInputAt < oldestDone->lastInputAt)) oldestDone = s;
@@ -3677,8 +3700,9 @@ bool makeRoom(Session *self, bool force = false) {
         // Never one with more than EvictFrames still to hand over, but for a device refusal: the player shows a clip seconds
         // after reading it in, and a clip on screen whose frames all came back without pixels killed it (11-04 on the reference device, v3:
         // dropped or failed alike). With no room at all, the least recently fed of those, idle or not (it starts again).
-        const DeviceRoom room = deviceRoom(open, blocks, pictureBlocks(self->width, self->height));
-        Session *victim = force && !any ? oldest : room == DeviceRoom::None ? oldestDone : room == DeviceRoom::Tight ? oldestIdle : nullptr;
+        const DeviceRoom room = deviceRoom(open, blocks, roomBlocks(self->width, self->height));
+        const bool large = largePicture(self->width, self->height);
+        Session *victim = force && !any ? oldest : room == DeviceRoom::None && !large ? oldestDone : room != DeviceRoom::Enough ? oldestIdle : nullptr;
         if (victim) {
             IOLockLock(victim->lock);
             victim->evict = true;
@@ -3689,7 +3713,7 @@ bool makeRoom(Session *self, bool force = false) {
                   (now - victim->lastInputAt) * EvictIdleMs / idleTicks);
         }
         IOLockUnlock(gTableLock);
-        if (!victim) return any;
+        if (!victim) return force ? any : room == DeviceRoom::Enough;
         any = true;
         for (unsigned waited = 0; waited < 500 + EvictDrainMs; waited += 2) {
             bool registered = false;
@@ -3729,9 +3753,17 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     s->height = d.height;
     s->parametersSent = false;
     s->pendingFrames = 0;
+    // HEVC in layers of that size is macOS's moving wallpapers, 4480x3088 at 240 pictures a second: more than the device decodes in time, and a
+    // frame that fails stops the lock screen's player for good. macOS's own decoder keeps those.
+    // Refused with the answer such a film has always had here, after which VideoToolbox takes that one.
+    const bool large = largePicture(d.width, d.height);
+    const int noRoom = large ? -12904 : -12911;
+    if (large && ((fresh && !vt_host_large) || s->temporalLayers >= 2)) return noRoom;   // the switch: for the next film, not at a jump in one that plays
     s->device = decoderDevice();
     if (s->device == ~0u) return -12906;
-    makeRoom(s);
+    // Where deviceRoom sees no room -- others play, one of 4K and one of 1920x1080, or five -- a large one might get no memory once it plays, and it
+    // is too late for another decoder then. One that goes on tries.
+    if (!makeRoom(s) && large && fresh) return noRoom;
     int r = iris_media_open(s->device, &s->v4l2);
     if (r) { failed(1, r); return -12911; }
     s->open = true;
@@ -3754,8 +3786,9 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     f.pixelformat = pixfmt;
     f.num_planes = 1;
     f.planes[0].sizeimage = OutputBytes;
-    r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
-    if (r) { failed(3, r); return refuse(-12911); }
+    // EBUSY (16) for a large picture: another has the room. One closed just before keeps its share till the firmware has answered.
+    for (unsigned waited = 0; (r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f)) == 16 && large && waited < 200; waited += 10) IOSleep(10);
+    if (r) { failed(3, r); return refuse(noRoom); }
     // Decode order (display delay 0): every frame out as soon as decoded, as Apple's host gives them (a device without it says
     // EINVAL: display order, every dfrm answered at once as before).
     // vt-order=0 keeps the device's display order (pictures held back until later ones arrive, the tail out at a drain).
@@ -3777,8 +3810,8 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     if (r) {
         failed(5, r);
         refuse(0);
-        if (fresh && makeRoom(s, true)) return startSession(s, m, n, false);
-        return -12911;
+        if (fresh && !large && makeRoom(s, true)) return startSession(s, m, n, false);   // a large one takes no other's place by force
+        return noRoom;
     }
     s->outputStreaming = true;
     s->stopping = false;
@@ -3966,6 +3999,8 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
                     nanoseconds_to_absolutetime(1000000000ULL, &second);
                     s->resumeAfter = s->lastInputAt + second;
                 }
+                // A large film's place may be taken for as long as the other one plays: the player hears of it, instead of a picture that stands still.
+                if (largePicture(s->width, s->height)) return refuseFrame(s, frame, -12911);
                 handOverDropped(s, frame, false);
                 vt_host_frames_in = vt_host_frames_in + 1;
                 return 0;

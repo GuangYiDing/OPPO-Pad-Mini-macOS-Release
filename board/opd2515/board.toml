@@ -155,6 +155,14 @@ timeout = 3
 #    replace `orr w3, w22, w8, lsl #12` with `mov w3, w22` so CADeviceIsVirtualized=1 does not set
 #    copy_surface flag bit 12 (0x1000), which otherwise forces HW-only M2Scaler (absent) and disables
 #    MetalContext::copy_surface GPU fallback, causing Display Mirroring to freeze.
+# 2b. QuartzCore VirtualDisplay::clone_update (26C5035r dyld_shared_cache_arm64e.03 +0x5b20454..+0x5b204a7):
+#    replace `dst->copy_iosurface(src, 0x8000, ...)` (which calls absent HW IOSurfaceAccelerator ->
+#    CA::IOSAManager::create_new_iosa_manager -> SIGABRT when AirPlay / VirtualDisplay mirrors the
+#    Built-in IOMFBDisplay, i.e. "Optimize for Built-in Display") with an autorelease-pool-scoped
+#    `IOMFBDisplay::copy_surface(masterDisplay, dst, src, 0x800, 0, NULL, NULL, NULL, 1.0f)`
+#    (`bl 0x5de2920`) + `CA::OGL::MetalContext::finish()` (`bl 0x5c8ecfc`) + `objc_autoreleasePoolPop`
+#    (`bl 0x7d08d10`), draining every autoreleased MTLCommandBuffer/MTLTexture immediately so
+#    NativeAdrenoMetal's command buffer pool never leaks or hits maxCommandBufferCount.
 # 3. QuartzCore IOMFBDisplay::use_assembly_surface() const (26C5035r
 #    dyld_shared_cache_arm64e.03 +0x5de5d24, VA 0x18e1e5d24): replace `tbnz w9, #0, 0x18e1e5d84`
 #    (09030037, CA_DISABLE_DISPLAY_SCALING) with `b 0x18e1e5d84` (18000014 -> `mov w0, #1`).
@@ -169,6 +177,33 @@ timeout = 3
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
   "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
+  "dyld_shared_cache_arm64e.03,5b20454,20020054e10300aaf00240f9f10317aa,60030054fa0300aa31a28794f90300aa",
+  "dyld_shared_cache_arm64e.03,5b20464,71e8e1f2301ac1da088e4bf800102e1e,e00316aae10317aae2031aaa03008152",
+  "dyld_shared_cache_arm64e.03,5b20474,e00317aa0200905203008052040080d2,04008052050080d2060080d2070080d2",
+  "dyld_shared_cache_arm64e.03,5b20484,050080d2060080d23054f9f210093fd7,00102e1e26090b9480000036c0ae40f9",
+  "dyld_shared_cache_arm64e.03,5b20494,6001003768bb2ed0082541f91f0500b1,000040f919ba0594e00319aa1ca28794",
+  "dyld_shared_cache_arm64e.03,5b204a4,41040054,07000014",
+  # 2d. QuartzCore CA::OGL::MetalContext::get_surface (26C5035r dyld_shared_cache_arm64e.03 +0x5ca8a34):
+  #     change read-only WindowServer::Surface texture usage from 0x11 (ShaderRead|PixelFormatView)
+  #     to 0x15 (ShaderRead|RenderTarget|PixelFormatView). get_surface() caches a single MTLTexture
+  #     at [surface+0xb0] for both source (w20=0) and destination (w20=1) roles; when mirror master
+  #     flips (e.g. AirPlay Window Mode -> Mirror Mode -> auto-promote Built-in), a VirtualDisplay
+  #     surface first cached as source (0x11) is reused as copy destination, causing NativeAdrenoMetal
+  #     to refuse renderCommandEncoder with Refused(AttachmentUsage { BGRA8Unorm }) and freeze.
+  "dyld_shared_cache_arm64e.03,5ca8a34,22028052,a2028052",
+  # 2c. SkyLight CompositorMetal::CopyIOSurfaceToIOSurface (26C5035r dyld_shared_cache_arm64e.01
+  #     +0x24e9040..+0x24e906f, +0x24e917c, +0x24e91e4): when WSScalerSupported() is false (no
+  #     Apple HW M2Scaler), Apple's untested Metal fallback path creates +1 retained src/dst
+  #     MTLTextures via newTextureWithDescriptor:iosurface:plane: and NEVER calls objc_release(),
+  #     leaking two ~32 MiB IOSurfaces every frame in AirPlay Window/App presentation mode until
+  #     WindowServer accumulates ~3.7 GiB of pinned IOSurfaces and aborts in PrepareForUse().
+  #     Skip the always-false WSScalerSupported check and repurpose its dead branch as release
+  #     trampolines that call objc_release(srcTex) + objc_release(dstTex) on both success & error.
+  "dyld_shared_cache_arm64e.01,24e9040,9cb5f997e003003457b6f997a00300b4,20000014e00315aaa2165e95e00314aa",
+  "dyld_shared_cache_arm64e.01,24e9050,55b6f997f60300aae00315aa415c5e95,a0165e957a000014e00315aa9d165e95",
+  "dyld_shared_cache_arm64e.01,24e9060,0800639ee00315aa7a465e950000639e,e00314aa9b165e95600a40f98e000014",
+  "dyld_shared_cache_arm64e.01,24e917c,550900b4340900b4,f5f6ffb4d4f6ffb4",
+  "dyld_shared_cache_arm64e.01,24e91e4,16000014,98ffff17",
   "dyld_shared_cache_arm64e.03,5de5d24,09030037,18000014",
   "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
   # CoreUI CUICreateDisplayShapeAndComputeCornerRadius (26C5035r):
@@ -198,6 +233,13 @@ text_fixups = [
   "dyld_shared_cache_arm64e.01,246c614,e00313aa2efeff9720010034603640fd,60ca40fd0820601e2d010054610a546d",
   "dyld_shared_cache_arm64e.01,246c624,613e40fd481f00b002c145fd2108621e,2020621e01d06c1e02306e1e21cc621e",
   "dyld_shared_cache_arm64e.01,246c634,0004421f,0008611e",
+  # SkyLight WS::Displays::AspectRatio::AspectRatio (26C5035r dyld_shared_cache_arm64e.01 +0x2518c74):
+  # Suppress synthetic legacy 4:3 letterbox modes (640x480, 800x600, 1024x768, 1280x960 / landscape
+  # 960x1280, 1344x1008, 1600x1200) injected onto non-4:3 displays when DisplayProductID-2515 is absent
+  # (Issue #338). Replaces `cmp x8, #4` (1f1100f1) — the sole entry of the 4:3 synthesis block — with
+  # `b +0x8c` (23000014 -> +0x2518d00 `add x20, x20, #8`). Native 2:3 scaled modes on OPD2515 and all
+  # native EDID / native-aspect modes on external DP displays remain unaffected.
+  "dyld_shared_cache_arm64e.01,2518c74,1f1100f1,23000014",
   # SkyLight ATLM cursor corner restriction (26C5035r):
   # 1. get_simplified_corner_path (+0x24c06e4..+0x24c0773, 9 chunks): build each of the 4 corner
   #    exclusion polygons from its exact CoreUI corner endpoints (pts[0], pts[1], pts[9]) scaled to
@@ -258,6 +300,107 @@ text_fixups = [
   #    touching CLinkD (port 49633).
   "rapportd,f77cc,c1050054,61000054",
   "rapportd,1290b4,e0031aaa,e0031faa",
+  # WiFiCloudSyncEngine -[WiFiCloudSyncEngineCore readStoreValueForKey:] (26C5035r dyld_shared_cache_arm64e.40 +0x6d0ffe0, +0x6d10078):
+  # `mov w5, #1` -> `mov w5, #0` (waitUntilDone:YES -> NO) on both performSelector:onThread:withObject:waitUntilDone: calls.
+  # Each entry starts 8 bytes earlier and also matches `mov x2, ...; mov x4, ...` and the `bl` after it; only the w5 word changes.
+  # Deadlock with YES: __WiFiCloudSyncEngineProcessCloudChangeEvent runs on the client thread (WiFiAgent `Cloud Sync Engine`)
+  # and waits forever on a semaphore of 4 before each dispatch to `com.apple.wifi.wcse.kvs_events`. Each worker signals it
+  # only after its last readStoreValueForKey: returns, so with 4 workers waiting for the client thread a 5th iCloud KVS
+  # change notification blocks both sides.
+  # NO is safe here, from the disassembly of this build:
+  # - No result is read early. The method returns nothing; the withObject: argument is the stored dictionary, fetched
+  #   before the call, or the key itself when the store has no dictionary for it (a removed network).
+  #   relayReadStoreValueAction: hands it to the add/remove network callbacks on the client thread.
+  # - Foundation retains the receiver and the argument until the selector has run, with either waitUntilDone value.
+  # - The engine is reached through -context, which is NOT retained, and the worker drops its own CFRetain once it is done.
+  #   The engine still outlives the queued call: WiFiAgent is the only client in the system image and creates one
+  #   CWWiFiCloudSyncEngine wrapper on that thread. The wrapper's dealloc is what CFReleases the engine, and WiFiAgent
+  #   never releases the wrapper (-[CWWiFiAgent dealloc] skips the ivar). -relayCloudEvent: is queued by the framework
+  #   itself with NO and the same -context, so it relies on the same lifetime.
+  # A client that releases the engine or its wrapper at run time would break the last point; recheck WiFiAgent when the build changes.
+  # The clientQueue branch (dispatch_sync) is unchanged; WiFiAgent schedules the engine on a run loop and does not use it.
+  "dyld_shared_cache_arm64e.40,6d0ffd8,e20314aae40315aa25008052e7223d94,e20314aae40315aa05008052e7223d94",
+  "dyld_shared_cache_arm64e.40,6d10070,e20315aae40314aa25008052c1223d94,e20315aae40314aa05008052c1223d94",
+  # AudioAccessoryServices -[BTAudioRoutingRequest _ensureXPCStarted] (26C5035r dyld_shared_cache_arm64e.17 +0x162dcac):
+  # `mov x0, x20; bl _objc_msgSend$_handleServerDied; ldr w8, [x21, #0xd60]; cmp w8, #0x32` -> the bl becomes a nop.
+  # This is the branch for "no console user" (login window). There is no server that could die, but the notification
+  # makes audiomxd rebuild its connection and send the state again at once, which takes this branch again without end.
+  # The caller still gets the "No user logged in" error and no connection is kept, so the next state change after
+  # login connects to audioaccessoryd. The interruption and invalidation handlers still report a real server death.
+  "dyld_shared_cache_arm64e.17,162dcac,e00314aa14599895a8624db91fc90071,e00314aa1f2003d5a8624db91fc90071",
+  # SkyLight fractional HiDPI (26C5035r .01 UUID 7c9b5fa1-846d-3cde-85d2-750588409133,
+  # RX base VA 0x180400000). At emplace VA 0x18291e45c branch to 160 B of RX padding
+  # at 0x1826aed00..0x1826aed9f, replay mov v3.16b, v8.16b, then return to Mode::Mode
+  # at 0x18291e460. All guard misses pass the original arguments through.
+  # Require a 2x override (w28 == 2, w6 == 0), a non-null built-in SLCADisplay (x24,
+  # bit 2 at +0xad8), vendor/model 0x0610/0x2515 at +0x428, and both panel and CA
+  # timing dimensions 1680x2520. Map 1344x2016 to s0 = 2.5f and 1280x1920 to
+  # s0 = 2.625f, with native w2/w3 = 1680/2520 and pipe scales s1 = s2 = 1.0f.
+  # Fractional HiDPI uses 14 SkyLight, 21 QuartzCore and 1 AppKit fixup (80/128 total with the 44 above).
+  "dyld_shared_cache_arm64e.01,22aed00,00000000000000000000000000000000,031da84e9f0b0071a104005486040035",
+  "dyld_shared_cache_arm64e.01,22aed10,00000000000000000000000000000000,780400b408636b3928041036081742f9",
+  "dyld_shared_cache_arm64e.01,22aed20,00000000000000000000000000000000,09c280d2a9a2c4f21f0109eb81030054",
+  "dyld_shared_cache_arm64e.01,22aed30,00000000000000000000000000000000,a80341f91f411af121030054a8af40f9",
+  "dyld_shared_cache_arm64e.01,22aed40,00000000000000000000000000000000,1f6127f1c1020054e801391e1f411a71",
+  "dyld_shared_cache_arm64e.01,22aed50,00000000000000000000000000000000,61020054c801391e1f61277101020054",
+  "dyld_shared_cache_arm64e.01,22aed60,00000000000000000000000000000000,5f0015f1a10000547f801ff181010054",
+  "dyld_shared_cache_arm64e.01,22aed70,00000000000000000000000000000000,0090201e060000145f0014f101010054",
+  "dyld_shared_cache_arm64e.01,22aed80,00000000000000000000000000000000,7f001ef1c100005400b0201e02d28052",
+  "dyld_shared_cache_arm64e.01,22aed90,00000000000000000000000000000000,033b815201102e1e02102e1eb1bd0914",
+  "dyld_shared_cache_arm64e.01,251e45c,031da84e,2942f617",
+  # WSCompositeDestination stores the scale at +0x68. Keep the original float
+  # instead of s0 rounded down by fcvtzu/ucvtf (2.5f and 2.625f would both become 2.0f).
+  # CreateWithIOSurface    VA 0x1826efaa4: str s11, [x20, #0x68]
+  # CreateWithMetalTexture VA 0x182886990: str s8,  [x23, #0x68]
+  "dyld_shared_cache_arm64e.01,22efaa4,806a00bd,8b6a00bd",
+  "dyld_shared_cache_arm64e.01,2486990,e06a00bd,e86a00bd",
+  # QuartzCore CA::OGL::capture_backdrop (26C5035r .03 UUID 12c09024-bd03-321f-989a-28512b5971dd,
+  # RX base 0x188400000, QuartzCore __TEXT 0x18de24000). The fractional path enters
+  # 0x18decab60 with x28 = 0. Translate A and B separately, scale finite axes by
+  # float(Renderer.device_scale), and use 1.0 for each infinite axis. When both
+  # axes are infinite, keep the translated shape and skip the scale call.
+  # Save A in x28 and [sp, #0x2d0], then loop for B from [group, #0x2a8]. Reuse
+  # the original exterior intersection at 0x18decaa9c and its edge replication flag.
+  # The guard at 0x18decaad0 sends a NULL intersection to the same A cleanup as
+  # a failed second pass. Other paths retain their NULL exit at 0x18decac48.
+  "dyld_shared_cache_arm64e.03,5acaad0,e00314aa37008052f4bb40f9f80f41f9,b40800b4e00314aa37008052f4bb40f9",
+  "dyld_shared_cache_arm64e.03,5acab60,f44310919f7e06a9e1c31191987efe97,e10a5b2919a20a94c00300b4fb0300aa",
+  "dyld_shared_cache_arm64e.03,5acab70,89224d293f01086b28c1881ae9731f32,f4431091e1c31191957efe97892a4d29",
+  "dyld_shared_cache_arm64e.03,5acab80,2001271e0101271e2034a04e0004044e,e8731f32e01a40fd0040621e02102e1e",
+  "dyld_shared_cache_arm64e.03,5acab90,813640fd21a4200f21d8614e0802f092,5f01086b019c221e3f01086b009c221e",
+  "dyld_shared_cache_arm64e.03,5acaba0,020d084e411ca06e823240fd42a4200f,4081487a48010054e0031baae1031f2a",
+  "dyld_shared_cache_arm64e.03,5acabb0,42d8614e0804e092030d084e601c626e,e2031f2af2a00a94f60300aae0031baa",
+  "dyld_shared_cache_arm64e.03,5acabc0,e21a40fd03106e1e4020631e80020054,fb0316aafe5eff97db0000b49cf6ffb5",
+  "dyld_shared_cache_arm64e.03,5acabd0,0802f0920401679e83e4e16e6304084e,fc031baafc6b01f9205741f920fcffb5",
+  "dyld_shared_cache_arm64e.03,5acabe0,4508601e061ca04ea604086ec01ca36e,7cfbffb4e06b41f9f55eff97d8ffff17",
+  # QuartzCore CA::OGL::Renderer::render (26C5035r, VA 0x18df3c5d4).
+  # Convert clip_bounds from pixels to points for fractional scales too.
+  # Branch to 0x18df3c704 at 1.0x. Fall through with device_scale in d2
+  # for the existing zero check at 0x18df3c5e4 and reciprocal calculation.
+  "dyld_shared_cache_arm64e.03,5b3c5d4,48f342391f05007141090054621a40fd,621a40fd03106e1e4020631e20090054",
+  # SkyLight MetalContext::ClearScissor (26C5035r, VA 0x18292aa4c).
+  # Round both fractional extents up to cover the final row and column.
+  "dyld_shared_cache_arm64e.01,252aa4c,4300791e6400791e,4300691e6400691e",
+  # QuartzCore Renderer::render, guarded sparse dirty shape (VA 0x18df3cac8).
+  # Use device_scale for finite bounds and preserve the infinite-bounds path.
+  "dyld_shared_cache_arm64e.03,5b3cac8,03106e1e4020631e800200540802f092,2020631ea00200544820601e2d080054",
+  "dyld_shared_cache_arm64e.03,5b3cad8,0401679e83e4e06e6304084e4508611e,610a5b292800022ae8000035e01340f9",
+  "dyld_shared_cache_arm64e.03,5b3cae8,261ca14ea604086ec11ca36e4508601e,4040621e0140201e23d90894a00700b5",
+  "dyld_shared_cache_arm64e.03,5b3caf8,061ca04ea604086ec01ca36e0304185e,380000140090c24f2190c24f07000014",
+  # QuartzCore prepare_layer_image, prepare_layer and prepare_layers_roi.
+  # Load the floating-point device_scale for fractional layer geometry.
+  "dyld_shared_cache_arm64e.03,5abed94,885243391f050071610fff5488d240b9,88d240b96800003488524339480f0736",
+  "dyld_shared_cache_arm64e.03,5abedd8,0001621e,801a40fd",
+  "dyld_shared_cache_arm64e.03,5b6cad4,88524339f9031aaa1f050071c1b6ff54,88d240b96800003488524339a8b00736",
+  "dyld_shared_cache_arm64e.03,5b6cb1c,0001621e,801a40fd",
+  "dyld_shared_cache_arm64e.03,5b6d028,a85243391f050071,a01a40fd06000014",
+  # prepare_layer_image framing: use device_scale as the geometryScale divisor.
+  "dyld_shared_cache_arm64e.03,5abc7e0,e202621e,821a40fd",
+  # AppKit -[NSCGSWindow _updateLayer] (VA 0x18b0e675c): fmov d0, #2.0 -> #2.625.
+  # At 2.5x and 2.625x keep the window root layer out of box-filter rasterization.
+  # Otherwise QuartzCore collect_surfaces stops at that surface (bit 2 at +0x9c),
+  # cutting off cross-window Liquid Glass / BentoBackdrop capture.
+  "dyld_shared_cache_arm64e.03,2ce675c,0010601e,00b0601e",
 ]
 # Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
 # owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,

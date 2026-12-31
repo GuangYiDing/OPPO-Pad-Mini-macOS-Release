@@ -358,7 +358,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         panelOk = opd2515_dpu_panel_transition(true, epoch);
         opd2515_sensors_set_sleep(1);      // Pause continuous IMU/ALS streams while screen is off (Hall stays active)
         opd2515_penchg_set_screen_on(0);   // Switch MT5806 to slow scan while screen is off
-        opd2515_flash_set_screen_off(1);   // Force rear torch OFF on display sleep
+        opd2515_flash_set_screen_off(1);   // No new torch in the dark; one that burns goes OFF too if torch.dark is 0
         opd2515_camera_set_screen_off(1);  // Power down camera rails on display sleep
         opd2515_dp_set_screen_off(1);      // Pause external DP stream & audio cleanly on sleep
         screenChanged();

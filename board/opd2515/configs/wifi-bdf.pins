@@ -9,3 +9,7 @@
 
 0c9ba425cf0fdc86dec94f23768d1c6d1674e87d7c883eacf00c6050de4eccb7 125396 bdwlan.elf
 0f7694c257c15496546798277fbf960ca72a0d134197b85c7bd26d9e952062b5 24278 regdb.bin
+
+# ColorOS OPD2515_17.0.2.300(CN01), extracted read-only from /odm/etc/wifi/wcn7750/ (2026-12-29).
+# regdb.bin is unchanged from the 16.0.8.310 baseline above; only bdwlan.elf changed in this build.
+e79f48a79fd2ea952e1a6f1cdfd4c2bfc15f38a99cce864d218797f84dc83fb2 125396 bdwlan.elf

@@ -24,3 +24,7 @@ faf5692a085d6e41a93d86273b14fbc7146af45b1d8a0299e3115edb8c05ed95     12088   gen
 259c6a9f3b59333da4d99a966dc313853b571989b35022464ceb38e9aaef4e8c    114231   gen80900_gmu.bin
 3fd1691917e673b7fecfe8d9ac23799f7e96b647b9a28543a1dfae0718b578c1    124948   gen80900_sqe.fw
 3fb47f2205187b36c06ef9dcbd92905e1c1fee8af92828ab7394ff914ea5296e     12088   gen80900_zap.mbn
+
+# ColorOS OPD2515_17.0.2.300(CN01), extracted read-only from /vendor/firmware/ (2026-12-29).
+# GMU/SQE are byte-identical to 17.0.0.104 above; only the ZAP shader changed in this build.
+94d41d3c29c206f979f40551542cf502adbd9dcb30cabb9d88e0f82f554b0df5     12088   gen80900_zap.mbn

@@ -2109,12 +2109,15 @@ def _ota_gpu_tar_env(
         # to fail with `unable to run program "zstd -d -qq"` on `.tar.zst` companion kits.
         ws_from_unixnu = unixnu_dir.resolve().parent.parent
         raw_env_ws = tar_env.get("OPD_OTA_BUILDER_ROOT", "").strip()
-        ws_from_env = Path(raw_env_ws).resolve() if raw_env_ws else Path("/Library/Application Support/OPDUpdater/builder")
+        ws_from_env = Path(raw_env_ws).resolve() if raw_env_ws else Path("/Library/OPDUpdater/builder")
+        legacy_ws = Path("/Library/Application Support/OPDUpdater/builder")
         extra_bins = [
             str(ws_from_unixnu / "work/toolchain/bin"),
             str(ws_from_unixnu / "toolchain/bin"),
             str(ws_from_env / "work/toolchain/bin"),
             str(ws_from_env / "toolchain/bin"),
+            str(legacy_ws / "work/toolchain/bin"),
+            str(legacy_ws / "toolchain/bin"),
             "/opt/homebrew/bin",
             "/usr/local/bin",
         ]
