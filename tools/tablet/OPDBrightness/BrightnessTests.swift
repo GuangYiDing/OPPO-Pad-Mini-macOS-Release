@@ -87,6 +87,32 @@ enum BrightnessTests {
         _ = try poll(15.5, 906, 34)
         _ = try poll(15.6, 736, 36)
         try verify(try poll(15.9, 736, 36), "fresh touch sweep after missing mouse-up")
+
+        for delayedTail in [false, true] {
+            tracker.reset()
+            _ = try poll(16, 949, 1)
+            tracker.mouseDown(at: start, time: 16.01)
+            tracker.mouseDragged(to: middle)
+            _ = try poll(16.1, 1265, 17)
+            _ = try poll(16.2, 703, 147)
+            _ = try poll(16.3, 1370, 204)
+            _ = try poll(16.4, 1195, 255)
+            let last: Int32 = delayedTail ? 1090 : 1195
+            try verify(try !poll(16.8, last, 255) && !poll(16.9, last, 256), "no save while scrubbing")
+            tracker.mouseUp(at: end, time: 17)
+            try verify(try poll(17.2, last, 256) == !delayedTail, "held scrub and unrequested tail")
+        }
+        tracker.reset()
+        _ = try poll(18, 949, 1)
+        tracker.mouseDown(at: start, time: 18.01)
+        tracker.mouseDragged(to: middle)
+        _ = try poll(18.1, 1054, 3)
+        _ = try poll(18.2, 949, 5)
+        _ = try poll(18.5, 703, 5)
+        _ = try poll(18.6, 1195, 5)
+        _ = try poll(18.7, 984, 7)
+        tracker.mouseUp(at: end, time: 18.8)
+        try verify(try !poll(19, 984, 7), "unrequested motion during a pause dominates travel")
     }
 
     static func run() throws {
@@ -265,6 +291,28 @@ enum BrightnessTests {
         try verify(!inactive.0 && inactive.2 == 0, "disabled throughout")
         let drift = try replay(.control, trace + [sample(dbv: 1089, requests: 86)])
         try verify(!drift.0, "reverse to origin")
+        // A deliberate scrub can cross the starting level several times.
+        // Only the final level should survive, including on touch-only panels.
+        let scrub = [sample(dbv: 949, requests: 1), sample(dbv: 1265, requests: 17),
+                     sample(dbv: 703, requests: 147), sample(dbv: 1370, requests: 204),
+                     sample(dbv: 1195, requests: 255), sample(dbv: 1195, requests: 305)]
+        try verify(try replay(.control, scrub).0, "touch scrub with a distinct final level")
+        try verify(try replay(.settings, scrub, gesture: true).0, "pointer scrub")
+        try verify(try !replay(.control, scrub, releasedIn: .settings).0, "scrub switched panels")
+        try verify(try !replay(.control, scrub + [sample(dbv: 978, requests: 311)]).0, "near origin")
+        try verify(try !replay(.control, scrub + [sample(dbv: 1090, requests: 305)]).0, "unrequested return")
+        let noise = [sample(dbv: 950, requests: 1), sample(dbv: 986, requests: 8),
+                     sample(dbv: 950, requests: 13), sample(dbv: 986, requests: 20)]
+        try verify(try !replay(.control, noise).0, "narrow back-and-forth noise")
+        let jitter = (0..<8).map { sample(dbv: $0.isMultiple(of: 2) ? 949 : 984, requests: Int32($0 + 1)) }
+        try verify(try !replay(.control, jitter).0, "long one-percent oscillation")
+        let tail = [sample(dbv: 1090, requests: 305), sample(dbv: 1090, requests: 306)]
+        try verify(try !replay(.control, scrub + tail).0, "count alone cannot claim a previous step")
+        let tiny = [sample(dbv: 1090, requests: 305), sample(dbv: 1091, requests: 306)]
+        try verify(try !replay(.control, scrub + tiny).0, "a tiny final step cannot confirm a tail")
+        let weak = [sample(dbv: 950, requests: 1), sample(dbv: 1265, requests: 2),
+                    sample(dbv: 703, requests: 3), sample(dbv: 1195, requests: 4)]
+        try verify(try !replay(.control, weak).0, "sparse unconfirmed reversals")
         let midOff = try replay(.control, trace + [sample(false, dbv: 736, requests: 77)])
         try verify(!midOff.0, "disabled while moving")
         let noMotion = try replay(.control, trace.map { a in var b = a; b[3] = 736; return b })

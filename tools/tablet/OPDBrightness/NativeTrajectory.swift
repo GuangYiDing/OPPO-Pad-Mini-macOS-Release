@@ -42,15 +42,34 @@ struct NativeTrajectory {
         var requests: UInt32 = 0
         var motionSteps = 0
         var totalDistance: Int32 = 0
+        var nativeSteps = 0
+        var nativeDistance: Int32 = 0
+        var observedDistance: Int32 = 0
+        var nativeLow: Int32 = 3515
+        var nativeHigh: Int32 = 0
+        var lastStepRequested = false
         var lastDBV: Int32
         var context: DisplayContext?
         var horizontal = false
 
-        mutating func add(_ s: BrightnessState, at time: TimeInterval, delta: UInt32) {
+        mutating func add(_ s: BrightnessState, from previous: Int32, at time: TimeInterval, delta: UInt32) {
             if delta > 0 {
                 increments += 1
                 requests += delta
                 lastChange = time
+            }
+            // A count-only sample cannot retroactively claim an unrequested
+            // step, even after a long pause with the pointer held down.
+            if s.dbv != previous {
+                let step = abs(s.dbv - previous)
+                observedDistance += step // include unrequested travel through pauses
+                lastStepRequested = delta > 0 && step >= 30
+                if lastStepRequested {
+                    nativeSteps += 1
+                    nativeDistance += step
+                    nativeLow = min(nativeLow, previous, s.dbv)
+                    nativeHigh = max(nativeHigh, previous, s.dbv)
+                }
             }
             // Hardware can apply the last request a fraction of a frame later.
             if s.dbv != lastDBV && time - lastChange <= 0.20 {
@@ -65,7 +84,14 @@ struct NativeTrajectory {
             // timer interval. The no-event fallback requires two distinct rising
             // request observations AND two actual applied panel changes.
             let moved = abs(lastDBV - initial.dbv)
-            guard moved >= 30, moved * 2 >= totalDistance else { return false }
+            guard moved >= 30 else { return false }
+            if moved * 2 < totalDistance {
+                // Scrubs need at least three visible native steps spanning
+                // ~3 percentage points and travelling ~6. Repeated narrow
+                // jitter cannot qualify just by accumulating distance.
+                return requests >= 6 && nativeSteps >= 3 && nativeHigh - nativeLow >= 105 &&
+                       nativeDistance >= 210 && nativeDistance * 2 >= observedDistance && lastStepRequested
+            }
             if horizontal && requests >= 2 && motionSteps > 0 { return true }
             return increments >= 2 && requests >= 3 && motionSteps >= 2
         }
@@ -151,7 +177,7 @@ struct NativeTrajectory {
             motion = Motion(initial: old, began: time, lastChange: time, lastDBV: old.dbv)
         }
         guard var burst = motion else { return false }
-        burst.add(state, at: time, delta: delta)
+        burst.add(state, from: old.dbv, at: time, delta: delta)
         if horizontal { burst.horizontal = true }
         let silence = time - burst.lastChange
         // Never enumerate windows in an idle loop. Probe at qualification and
