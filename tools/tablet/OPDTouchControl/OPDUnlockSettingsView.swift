@@ -532,6 +532,36 @@ final class OPDUnlockSettingsStore: ObservableObject {
         }
     }
 
+    @Published private(set) var lockIdle = OPDLockIdleSelection()
+    // Serialize writes AND status reads so rapid taps reach the daemon in UI order.
+    private let settingsQueue = DispatchQueue(label: "org.unixnu.OPDUnlock.settings", qos: .userInitiated)
+
+    private func applySettings(_ response: [String: Any]?) {
+        lockIdle.accept(response)
+        apply(response)
+    }
+
+    func setLockIdleAutoOff(_ seconds: Int) {
+        guard OPDLockIdleSelection.choices.contains(seconds) else { return }
+        settingsQueue.async {
+            let response = OPDUnlockDaemonClient.send(["cmd": "set_lock_idle", "lockIdleAutoOffSec": seconds])
+            DispatchQueue.main.async {
+                if response?["ok"] as? Bool == true {
+                    self.applySettings(response)
+                    self.feedbackIsError = false
+                    self.feedbackText = ""
+                } else {
+                    self.refresh()
+                    self.feedbackIsError = true
+                    self.feedbackText = OPDL10n.s(
+                        en: "Failed to update lock screen auto-off: \(Self.formatDaemonError(response))",
+                        zh: "修改锁屏自动息屏失败：\(Self.formatDaemonError(response))"
+                    )
+                }
+            }
+        }
+    }
+
     func refresh() {
         let latestPreferNative = OPDUnlockDaemonClient.preferNativeAquaLockScreen
         if preferNativeAquaLockScreen != latestPreferNative {
@@ -541,10 +571,10 @@ final class OPDUnlockSettingsStore: ObservableObject {
         if preferHotCurtainLock != latestCurtain {
             preferHotCurtainLock = latestCurtain
         }
-        Task.detached(priority: .userInitiated) {
+        settingsQueue.async {
             let resp = OPDUnlockDaemonClient.send(["cmd": "status"])
-            await MainActor.run {
-                self.apply(resp)
+            DispatchQueue.main.async {
+                self.applySettings(resp)
             }
         }
     }
@@ -1582,6 +1612,10 @@ struct OPDUnlockControlCard: View {
                         }
                     }
 
+                    OPDLockIdlePicker(unlockStore: unlockStore)
+                        .controlSize(.small)
+                        .foregroundStyle(.white)
+
                     // Face Unlock section (iOS Face ID style enrollment + low-power sleep-aware unlock)
                     Rectangle()
                         .fill(Color.white.opacity(0.14))
@@ -2118,5 +2152,44 @@ struct OPDUnlockControlCard: View {
             .background(Color.white.opacity(0.16), in: Capsule())
         }
         .buttonStyle(.plain)
+    }
+}
+
+// Shared by the main settings page and the compact unlock card.
+struct OPDLockIdlePicker: View {
+    @ObservedObject var unlockStore: OPDUnlockSettingsStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Picker(OPDL10n.s(en: "Lock screen auto-off", zh: "锁屏无操作息屏"),
+                   selection: Binding(get: { unlockStore.lockIdle.seconds },
+                                      set: { unlockStore.setLockIdleAutoOff($0) })) {
+                ForEach(OPDLockIdleSelection.choices, id: \.self) { sec in
+                    Text(sec == 0 ? OPDL10n.s(en: "System", zh: "跟随系统")
+                         : OPDL10n.s(en: "\(sec)s", zh: "\(sec)秒")).tag(sec)
+                }
+            }
+            .pickerStyle(.menu)
+            Text(hint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var hint: String {
+        let coldBoot = OPDL10n.s(en: " Inactive before first login after startup.", zh: "冷开机首次登录前不生效。")
+        if !unlockStore.daemonReachable || !unlockStore.lockIdle.available {
+            return OPDL10n.s(en: "Idle Auto-Screen-Off is currently unavailable.", zh: "闲置自动息屏当前不可用。") + coldBoot
+        }
+        if !unlockStore.lockIdle.enabled {
+            return OPDL10n.s(en: "Enable Idle Auto-Screen-Off in Power & System.",
+                             zh: "请先在「电源与系统」开启闲置自动息屏。") + coldBoot
+        }
+        if unlockStore.lockIdle.seconds == 0 {
+            return OPDL10n.s(en: "Curtain lock uses 12s. Native lock follows macOS.",
+                             zh: "热帷幕默认 12 秒，原生锁屏跟随系统。") + coldBoot
+        }
+        return OPDL10n.s(en: "Only applies while locked.", zh: "仅锁屏时生效。") + coldBoot
     }
 }

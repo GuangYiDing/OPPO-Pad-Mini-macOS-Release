@@ -21,6 +21,19 @@ private func check(_ cond: Bool, _ msg: String, file: StaticString = #file, line
 @main
 struct LockScreenPolicySwiftTest {
     static func main() {
+        var idle = OPDLockIdleSelection()
+        idle.accept(["ok": true, "lockIdleAutoOffSec": 5])
+        idle.accept(["ok": false, "lockIdleAutoOffSec": 30])
+        idle.accept(nil)
+        check(idle.seconds == 5, "failed write and failed refresh preserve confirmed choice")
+        idle.accept(["ok": true, "lockIdleAutoOffSec": 12])
+        check(idle.seconds == 5, "reject non-selectable timeout")
+        idle.accept(["ok": true, "lockIdleAutoOffSec": 0])
+        check(idle.seconds == 0, "refresh restores daemon default")
+        idle.accept(["ok": true, "lockIdleAutoOffSec": 5, "idleDisplayAvailable": false, "idleDisplayEnabled": true])
+        check(!idle.available, "saved mode 2 cannot imply an available kernel")
+        idle.accept(["ok": true, "lockIdleAutoOffSec": 5, "idleDisplayAvailable": true, "idleDisplayEnabled": false])
+        check(idle.available && !idle.enabled, "disabled differs from unavailable")
         testPreferenceDefaultAndToggle()
         testSessionSnapshotParsing()
         testDecisionMatrixAndLockRouting()
