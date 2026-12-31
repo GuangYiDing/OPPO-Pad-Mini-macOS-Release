@@ -953,6 +953,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                OPDCurtainLockController.shared.reconcileExternalHardLock()
                 // Back on the console: any lock-cycle reply still in flight is
                 // stale, so end the cycle before the session state can change.
                 self?.noteLockCycleEnded()
@@ -1097,6 +1098,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             self.sleepHold.unlocked()
+            OPDCurtainLockController.shared.reconcileExternalHardLock()
             OPDCurtainLockController.shared.restoreCurtainFocus()
             self.noteLockCycleEnded()
             self.kbdController?.leaveNativeLockScreen()

@@ -1315,6 +1315,8 @@ final class OPDCurtainLockController: NSObject {
 
     // During deep sleep the Aqua session can signal "locked" without
     // SecurityAgent taking ownership. Keep the opaque curtain in that case.
+    private var handoff = OPDCurtainHandoff()
+
     func reconcileExternalHardLock() {
         guard isLocked else { return }
         checkHandoff(generation: lockGeneration, attempt: 0)
@@ -1324,17 +1326,17 @@ final class OPDCurtainLockController: NSObject {
         guard isLocked, generation == lockGeneration else { return }
         let session = OPDSessionLockSnapshot.fromCGSessionDictionary(
             CGSessionCopyCurrentDictionary() as? [String: Any])
-        guard case .valid(false, _) = session else {
-            if attempt == 0 { logMetric("curtain_retained_no_handoff") }
-            return
-        }
+        let onConsole: Bool?
+        if case .valid(let active, _) = session { onConsole = active }
+        else { onConsole = nil }
         var info = stat()
         let absent = lstat("/var/run/opd-unlock-curtain.state", &info) == -1 && errno == ENOENT
-        guard OPDCurtainHandoff.canDismiss(onConsole: false, markerAbsent: absent,
-                                           generation: generation, current: lockGeneration) else {
-            // SecurityAgent's touch_acquire can follow the session switch.
-            // Bounded retries only on an actual switch, never on routine sleep.
-            if attempt < 6 {
+        guard handoff.observe(onConsole: onConsole, markerAbsent: absent,
+                              generation: generation, current: lockGeneration) else {
+            // Session changes and SecurityAgent touch_acquire can arrive in either order.
+            // Keep positive evidence across the retry window, until this lock ends.
+            if attempt == 0 { logMetric("curtain_retained_no_handoff") }
+            if onConsole != true && attempt < 6 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50 << attempt)) { [weak self] in
                     self?.checkHandoff(generation: generation, attempt: attempt + 1)
                 }

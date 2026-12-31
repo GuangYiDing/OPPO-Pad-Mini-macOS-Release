@@ -958,10 +958,16 @@ public enum OPDCurtainMetricsCalc {
 
 // A sleep-time lock notification alone is not a LoginWindow handoff.
 // Require both a foreground session change and release by opd-unlockd.
-enum OPDCurtainHandoff {
-    static func canDismiss(onConsole: Bool?, markerAbsent: Bool,
+struct OPDCurtainHandoff {
+    private var awayGeneration: UInt64?
+
+    mutating func observe(onConsole: Bool?, markerAbsent: Bool,
                            generation: UInt64, current: UInt64) -> Bool {
-        onConsole == false && markerAbsent && generation == current
+        guard generation == current, let onConsole else { return false }
+        if !onConsole { awayGeneration = generation }
+        guard awayGeneration == generation, markerAbsent else { return false }
+        awayGeneration = nil
+        return true
     }
 }
 
