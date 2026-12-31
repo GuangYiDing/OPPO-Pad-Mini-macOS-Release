@@ -182,16 +182,20 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         cls._td = tempfile.TemporaryDirectory(prefix="opd-ota-e2e-")
         cls.td = Path(cls._td.name)
         cls.bin_path = cls.td / "opd-updater"
+        cls._compile_updater(UPDATER_DIR / "main.swift", cls.bin_path)
+
+    @staticmethod
+    def _compile_updater(main: Path, binary: Path) -> None:
         sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
         cmd = [
             "swiftc", "-parse-as-library", "-O", "-sdk", sdk,
             str(UPDATER_DIR.parent / "OPDTouchControl" / "OPDL10n.swift"),
             str(UPDATER_DIR / "OPDUpdaterCore.swift"),
             str(UPDATER_DIR / "OPDUpdaterSystem.swift"),
-            str(UPDATER_DIR / "main.swift"),
+            str(main),
             "-framework", "Foundation", "-framework", "CryptoKit",
             "-framework", "IOKit", "-framework", "Security",
-            "-o", str(cls.bin_path),
+            "-o", str(binary),
         ]
         subprocess.run(cmd, check=True)
 
@@ -219,7 +223,6 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         support = {"OPD_OTA_SUPPORT_DIR": str(self.td / "support")}
         custom = dict(support, OPD_OTA_BUILDER_ROOT=str(self.td / "custom"))
         for overrides, flags, expected in (
-            ({}, [], "/Library/OPDUpdater/builder"),
             (support, [], str(self.td / "support/builder")),
             (custom, [], str(self.td / "custom")),
             (custom, ["--workspace", str(self.td / "explicit")], str(self.td / "explicit")),
@@ -227,6 +230,47 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 args = json.loads(subprocess.check_output(cmd + flags, env={**env, **overrides}, timeout=15))
                 self.assertEqual(args[args.index("--workspace") + 1], expected)
+
+    def test_default_workspace_and_offline_legacy_zstd(self) -> None:
+        # Redirect only the bridge's filesystem probes to a temp tree, including system tools.
+        main = self.td / "probe.swift"
+        main.write_text("""
+import Foundation
+extension OPDLocalBuilderBridge {
+    struct FileManager {
+        static let `default` = FileManager()
+        let root = CommandLine.arguments[1]
+        func fileExists(atPath path: String, isDirectory: UnsafeMutablePointer<ObjCBool>? = nil) -> Bool {
+            Foundation.FileManager.default.fileExists(atPath: root + path, isDirectory: isDirectory)
+        }
+        func isExecutableFile(atPath path: String) -> Bool {
+            Foundation.FileManager.default.isExecutableFile(atPath: root + path)
+        }
+    }
+}
+@main struct Probe {
+    static func main() {
+        print(OPDLocalBuilderBridge.workspaceURL.path)
+        print((try? OPDLocalBuilderBridge.findOrBootstrapZstd(for: "kit.tar.zst")) ?? "missing")
+    }
+}
+""", encoding="utf-8")
+        probe = self.td / "probe"
+        self._compile_updater(main, probe)
+        env = {"OPD_OTA_MOCK_ESP_DIR": str(self.td), "PATH": ""}
+        default = "/Library/OPDUpdater/builder"
+        legacy = "/Library/Application Support/OPDUpdater/builder"
+        for sub in ("work/toolchain/bin/zstd", "toolchain/bin/zstd"):
+            with self.subTest(sub=sub), tempfile.TemporaryDirectory() as root:
+                tool = Path(root + legacy) / sub
+                tool.parent.mkdir(parents=True)
+                tool.touch(mode=0o755)
+                lines = subprocess.check_output([probe, root], env=env, text=True).splitlines()
+                self.assertEqual(lines, [default, f"{legacy}/{sub}"])
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root + legacy) / "work/UniXNU/out").mkdir(parents=True)
+            lines = subprocess.check_output([probe, root], env=env, text=True).splitlines()
+            self.assertEqual(lines, [legacy, "missing"])
 
     def test_init_builder_drains_both_pipes_before_exit(self) -> None:
         # A verbose clone can fill stderr before the helper closes stdout.

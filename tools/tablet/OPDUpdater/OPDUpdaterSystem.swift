@@ -1083,6 +1083,8 @@ public enum OPDLocalBuilderBridge {
         let remediation: String?
     }
 
+    private static let legacyWorkspace = URL(fileURLWithPath: OPDUpdaterConstants.supportDir + "/builder", isDirectory: true)
+
     public static var workspaceURL: URL {
         if let ov = ProcessInfo.processInfo.environment["OPD_OTA_BUILDER_ROOT"], !ov.isEmpty {
             return URL(fileURLWithPath: ov)
@@ -1090,8 +1092,13 @@ public enum OPDLocalBuilderBridge {
         if let support = ProcessInfo.processInfo.environment["OPD_OTA_SUPPORT_DIR"], !support.isEmpty {
             return URL(fileURLWithPath: support).appendingPathComponent("builder")
         }
-        // Keep the kernel checkout outside Application Support. Make needs a space-free path.
-        return URL(fileURLWithPath: "/Library/OPDUpdater/builder")
+        // Keep existing UniXNU output and policies. A toolchain cache alone is not an installation.
+        var isDir: ObjCBool = false
+        let checkout = legacyWorkspace.appendingPathComponent("work/UniXNU", isDirectory: true)
+        if FileManager.default.fileExists(atPath: checkout.path, isDirectory: &isDir), isDir.boolValue {
+            return legacyWorkspace
+        }
+        return URL(fileURLWithPath: "/Library/OPDUpdater/builder", isDirectory: true)
     }
 
     public static func findOrBootstrapZstd(for archiveName: String) throws -> String {
@@ -1102,7 +1109,8 @@ public enum OPDLocalBuilderBridge {
                 wsURL.appendingPathComponent("work/toolchain/bin/zstd").path,
                 wsURL.appendingPathComponent("toolchain/bin/zstd").path,
                 // Existing installations may still have zstd in the old workspace.
-                "/Library/Application Support/OPDUpdater/builder/toolchain/bin/zstd",
+                legacyWorkspace.appendingPathComponent("work/toolchain/bin/zstd").path,
+                legacyWorkspace.appendingPathComponent("toolchain/bin/zstd").path,
                 "/opt/homebrew/bin/zstd",
                 "/usr/local/bin/zstd",
                 "/usr/bin/zstd",

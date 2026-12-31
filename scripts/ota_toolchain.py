@@ -1876,15 +1876,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="OPD2515 self-contained OTA toolchain helper")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_z = sub.add_parser("ensure-zstd", help="Locate or bootstrap pinned open-source zstd binary")
-    p_z.add_argument(
-        "--workspace",
-        type=Path,
-        default=Path("/Library/OPDUpdater/builder"),
-    )
+    p_z.add_argument("--workspace", type=Path)
     args = ap.parse_args(argv)
     if args.cmd == "ensure-zstd":
-        ws = args.workspace.resolve()
+        ws = (args.workspace or Path("/Library/OPDUpdater/builder")).resolve()
         existing = discover_tool(ws, "zstd")
+        if not existing and args.workspace is None:
+            existing = discover_tool(Path("/Library/Application Support/OPDUpdater/builder"), "zstd")
         if existing:
             print(str(existing))
             return 0

@@ -60,6 +60,7 @@ import ota_toolchain as otc
 
 # The kernel build needs a space-free checkout path, even after resolving symlinks.
 DEFAULT_WORKSPACE = Path("/Library/OPDUpdater/builder")
+LEGACY_WORKSPACE = Path("/Library/Application Support/OPDUpdater/builder")
 DEFAULT_IPSW_URL = (
     "https://updates.cdn-apple.com/2026FallSeed/"
     "53df7654-4865-4259-8dae-30177b76f104/"
@@ -1397,7 +1398,7 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_chk = sub.add_parser("check", help="Check local builder readiness")
-    p_chk.add_argument("--workspace", type=Path, default=Path(os.environ.get("OPD_OTA_BUILDER_ROOT") or str(DEFAULT_WORKSPACE)))
+    p_chk.add_argument("--workspace", type=Path)
     p_chk.add_argument("--pins-dir", type=Path, default=None)
     p_chk.add_argument("--json", action="store_true")
 
@@ -1408,7 +1409,7 @@ def main() -> int:
     p_kc.add_argument("--progress-ndjson", action="store_true")
 
     p_init = sub.add_parser("init", help="Initialize local self-hosted OTA builder workspace")
-    p_init.add_argument("--workspace", type=Path, default=Path(os.environ.get("OPD_OTA_BUILDER_ROOT") or str(DEFAULT_WORKSPACE)))
+    p_init.add_argument("--workspace", type=Path)
     p_init.add_argument("--repo-dir", type=Path, default=None)
     p_init.add_argument("--fw-dir", type=Path, default=None)
     p_init.add_argument("--esp-dir", type=Path, default=None, help="Mounted p17 ESP directory to import gpuaddon/trustcache/data seed")
@@ -1424,7 +1425,7 @@ def main() -> int:
     p_bld = sub.add_parser("build", help="Extract verified source tarball and build local ESP kernel payloads")
     p_bld.add_argument("--camera-kit", type=Path)
     p_bld.add_argument("--source-tarball", type=Path, required=True)
-    p_bld.add_argument("--workspace", type=Path, default=Path(os.environ.get("OPD_OTA_BUILDER_ROOT") or str(DEFAULT_WORKSPACE)))
+    p_bld.add_argument("--workspace", type=Path)
     p_bld.add_argument("--out-dir", type=Path, required=True)
     p_bld.add_argument("--unixnu-commit", default="")
     p_bld.add_argument("--release", default="")
@@ -1433,6 +1434,16 @@ def main() -> int:
     p_bld.add_argument("--json", action="store_true")
 
     args = ap.parse_args()
+
+    if args.cmd in ("check", "init", "build") and args.workspace is None:
+        override = os.environ.get("OPD_OTA_BUILDER_ROOT")
+        if override:
+            args.workspace = Path(override)
+        elif (LEGACY_WORKSPACE / "work/UniXNU").is_dir():
+            # Keep the installation's existing output and policies, even on re-init.
+            args.workspace = LEGACY_WORKSPACE
+        else:
+            args.workspace = DEFAULT_WORKSPACE
 
     if args.cmd == "check":
         res = check_builder(args.workspace, args.pins_dir)

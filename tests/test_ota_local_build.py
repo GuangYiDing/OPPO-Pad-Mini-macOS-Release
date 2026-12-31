@@ -409,18 +409,22 @@ class OtaDefconfigCacheTests(unittest.TestCase):
 
 class BuilderWorkspaceTests(unittest.TestCase):
     def test_builder_cli_workspace_precedence(self) -> None:
+        legacy = "/Library/Application Support/OPDUpdater/builder"
         for cmd, handler, args in (
             ("check", "check_builder", []),
             ("init", "init_builder", []),
             ("build", "build_from_source_tarball", ["--source-tarball", "src.tar.gz", "--out-dir", "out"]),
         ):
-            for root, flags, expected in (
-                ("", [], "/Library/OPDUpdater/builder"),
-                ("/custom/root", [], "/custom/root"),
-                ("/custom/root", ["--workspace", "/explicit/path"], "/explicit/path"),
+            for installed, root, flags, expected in (
+                (False, "", [], "/Library/OPDUpdater/builder"),
+                (True, "", [], legacy),
+                (True, "/custom/root", [], "/custom/root"),
+                (True, "/custom/root", ["--workspace", "/explicit/path"], "/explicit/path"),
             ):
                 argv = ["ota_local_build.py", cmd, "--json", *args, *flags]
-                with self.subTest(cmd=cmd, root=root, flags=flags), \
+                dirs = {Path(legacy) / "work/UniXNU"} if installed else set()
+                with self.subTest(cmd=cmd, expected=expected), \
+                     patch.object(Path, "is_dir", autospec=True, side_effect=dirs.__contains__), \
                      patch.dict(os.environ, OPD_OTA_BUILDER_ROOT=root), \
                      patch.object(sys, "argv", argv), patch("sys.stdout", new_callable=io.StringIO), \
                      patch.object(olb, handler, return_value={"ready": True}) as call:
@@ -436,9 +440,24 @@ class BuilderWorkspaceTests(unittest.TestCase):
             (["--workspace", "/custom/root"], "/custom/root"),
         ):
             with self.subTest(flags=flags), patch("sys.stdout", new_callable=io.StringIO), \
+                 patch.object(Path, "resolve", autospec=True, side_effect=lambda p: p), \
                  patch.object(otc, "discover_tool", return_value=Path("/bin/zstd")) as discover:
                 self.assertEqual(otc.main(["ensure-zstd", *flags]), 0)
-                discover.assert_called_once_with(Path(expected).resolve(), "zstd")
+                discover.assert_called_once_with(Path(expected), "zstd")
+
+    def test_zstd_cli_offline_legacy_only(self) -> None:
+        import ota_toolchain as otc
+
+        legacy = Path("/Library/Application Support/OPDUpdater/builder")
+        for sub in ("work/toolchain/bin/zstd", "toolchain/bin/zstd"):
+            tool = legacy / sub
+            with self.subTest(sub=sub), patch("sys.stdout", new_callable=io.StringIO) as output, \
+                 patch.object(Path, "resolve", autospec=True, side_effect=lambda p: p), \
+                 patch.object(Path, "is_file", autospec=True, side_effect=tool.__eq__), \
+                 patch.object(shutil, "which", return_value=None), patch.object(os, "access", return_value=True), \
+                 patch.object(otc, "ensure_clt_installed", side_effect=AssertionError("offline bootstrap")):
+                self.assertEqual(otc.main(["ensure-zstd"]), 0)
+                self.assertEqual(output.getvalue().strip(), str(tool))
 
 
 class BuilderImportTests(unittest.TestCase):

@@ -310,10 +310,14 @@ clang -arch arm64e -O2 -Wall tools/tablet/opd-hotspot/opd-hotspot.c -framework v
 sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
 ```
 
-**从旧版升级**时，如果之前使用默认工作区 `/Library/Application Support/OPDUpdater/builder/`，请先更新控制中心和后台服务，再按[升级指南第 3.1 节](UPGRADE_GUIDE.md)重新初始化。旧缓存不会自动迁移或删除，更新器的状态目录保持不变。若用 `--workspace` 或 `OPD_OTA_BUILDER_ROOT` 自定义工作区，请确保初始化和后续构建使用同一目录，且解析符号链接后的完整路径不含空格。`--workspace` 仅对本次命令生效。
+**从旧版升级**时，请同步更新控制中心和后台服务。若旧默认工作区 `/Library/Application Support/OPDUpdater/builder/` 下存在 `work/UniXNU/` 目录，检查、初始化和构建默认继续使用旧工作区，即使新目录也存在。仅有工具缓存时仍使用新默认路径，旧目录下的 `work/toolchain/bin/zstd` 和 `toolchain/bin/zstd` 均可供离线解压使用。更新器不会自动迁移或删除旧数据，状态目录不变。
+
+**旧路径仍含空格，内核构建仍可能失败。** 请保留完整旧工作区，切换前先由维护者确认能保留原安装的 VerifiedRoot 策略。`--esp-dir` 和 `--runtime-dir` 不导入这些策略，在空目录重新初始化可能生成新的安装身份。将新路径软链接回旧目录也无法消除解析后路径中的空格。
+
+自定义路径时，`opd-updater` 依次优先使用本次命令的 `--workspace`、`OPD_OTA_BUILDER_ROOT`、`OPD_OTA_SUPPORT_DIR` 下的 `builder/`。请确保初始化和后续构建服务使用同一工作区，且解析符号链接后的完整路径不含空格。
 
 初始化会自动：
-1. 在默认工作区 `/Library/OPDUpdater/builder/` 克隆 `GuangYiDing/UniXNU`（`opd2515` 分支）；
+1. 在选定工作区克隆 `GuangYiDing/UniXNU`（`opd2515` 分支），新安装默认使用 `/Library/OPDUpdater/builder/`；
 2. 通过 HTTP Range 从 Apple 官方 CDN 拉取并校验 `26C5035r` 的 `k114cap` Erase 身份所指定的 KernelCache（当前为 `kernelcache.release.mac17j`，默认 SHA-256 锁定 `d1003b51…`；参见 [#78](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/78)）；
 3. 导入或复用 5 个构建期固件。未指定 `--repo-dir` 时，初始化仅检查固件文件是否存在，不能据此认定已通过 `.pins` 校验。
 
