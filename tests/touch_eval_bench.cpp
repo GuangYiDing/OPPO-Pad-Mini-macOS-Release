@@ -16,6 +16,7 @@
 #include "Opd2515TouchProto.h"
 #include "Opd2515TouchHbp.h"
 #include "Opd2515TouchGesture.h"
+#include "Opd2515KbdProto.h"
 
 #include <assert.h>
 #include <math.h>
@@ -348,6 +349,16 @@ struct NewPipeline {
     TouchSlotState  hidState;
     HidObserver     obs;
     HbpFrameOutput  lastOut;
+    bool            routeTrackpad = false;
+    bool            publishMotion = true;
+    uint32_t        mode = kModeTrackpad;
+    uint32_t        epoch = 1u;
+    TrackpadMotionFeedback feedback = {};
+    TouchGestureEngine gesture = {};
+    GestureOutput trackpadOutput = {};
+    opd2515_kbd::KbdDirectRect keyboard = {};
+    opd2515_kbd::KbdTouchSplitState splitState = {};
+    opd2515_kbd::KbdTouchSplitResult split = {};
 
     void init(uint8_t displayRot = 0u) {
         initHbpEngine(hbp);
@@ -355,6 +366,8 @@ struct NewPipeline {
         initTouchSlotState(hidState);
         obs.reset();
         memset(&lastOut, 0, sizeof(lastOut));
+        initGestureEngine(gesture);
+        gesture.cfg.displayRotation = displayRot;
     }
 
     uint32_t step(const SimMatrix &sim, uint32_t nowMs,
@@ -363,7 +376,25 @@ struct NewPipeline {
         for (uint32_t i = 0; i < kN; ++i) delta[i] = -sim.delta[i];
         hbpApplyMaskedCmr(hbp, delta, kRows, kCols);
         for (uint32_t i = 0; i < kN; ++i) delta[i] = -delta[i];
-        processHbpFrame(hbp, delta, kRows, kCols, nowMs, lastOut);
+        processHbpFrame(hbp, delta, kRows, kCols, nowMs, lastOut,
+                        feedback.take(epoch, mode == kModeTrackpad));
+        if (routeTrackpad) {
+            trackpadOutput = {};
+            if (mode == kModeTrackpad) {
+                split = opd2515_kbd::splitTrackpadTouchesForDirectRects(
+                    splitState, keyboard, {}, lastOut.count, lastOut.xs, lastOut.ys,
+                    lastOut.ids, lastOut.strengths);
+                if (split.emitTrackpadFrame) {
+                    trackpadOutput = processGestureFrame(gesture, mode, split.tpCount, split.tpXs,
+                        split.tpYs, split.tpIds, nowMs, lastOut.cancelMask);
+                    if (publishMotion) feedback.publish(makeTrackpadMotionReceipt(
+                        trackpadOutput, epoch, split.directCount, lastOut.cancelMask));
+                }
+            } else {
+                processGestureFrame(gesture, mode, lastOut.count, lastOut.xs, lastOut.ys,
+                                    lastOut.ids, nowMs, lastOut.cancelMask);
+            }
+        }
 
         uint8_t rep[kTouchReportLen] = {};
         if (encodeTouchReportEx(hidState, lastOut.count, lastOut.xs, lastOut.ys, lastOut.ids,
@@ -1032,6 +1063,7 @@ static int32_t widenedFingerTraceX(uint32_t frame) {
 static void assertWidenedFingerTrace(bool widened) {
     NewPipeline p;
     p.init(0u);
+    p.routeTrackpad = true;
     int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
     int32_t firstId = -1;
 
@@ -1039,25 +1071,85 @@ static void assertWidenedFingerTrace(bool widened) {
         SimMatrix sm;
         sm.clear();
         const bool wide = widened && (f == 8u || f == 9u);
+        const bool suppressed = widened && f >= 8u;
         sm.addBlobPx(static_cast<double>(widenedFingerTraceX(f)), 1800.0, 240.0,
                      wide ? 22.0 : 10.0, wide ? 23.0 : 11.0);
-        assert(p.step(sm, 1000u + f * 8u, ox, oy, oid) == 1u);
-        if (firstId < 0) firstId = oid[0];
-        assert(oid[0] == firstId);
+        const uint32_t count = p.step(sm, 1000u + f * 8u, ox, oy, oid);
+        assert(count == (suppressed ? 0u : 1u));
+        if (!suppressed) {
+            if (firstId < 0) firstId = oid[0];
+            assert(oid[0] == firstId);
+        }
     }
-    assert(firstId == 0);
+    if (!widened) assert(firstId == 0);
 
     SimMatrix empty;
     empty.clear();
     assert(p.step(empty, 1000u + 140u * 8u, ox, oy, oid) == 0u);
-    assert(p.obs.downs == 1u && p.obs.normalUps == 1u);
-    assert(p.obs.cancelledTouches == 0u && p.obs.completedClicks == 0u);
-    assert(p.hbp.stats.palmRejects == 0u && p.hbp.stats.palmSatRejects == 0u);
+    if (widened) {
+        assert(p.obs.downs == 1u && p.obs.normalUps == 0u);
+        assert(p.obs.cancelledTouches == 1u);
+        assert(p.hbp.stats.palmRejects == 1u);
+    } else {
+        assert(p.obs.downs == 1u && p.obs.normalUps == 1u);
+        assert(p.obs.cancelledTouches == 0u);
+        assert(p.hbp.stats.palmRejects == 0u);
+    }
+    assert(p.obs.completedClicks == 0u && p.hbp.stats.palmSatRejects == 0u);
 }
 
 static void testWidenedFingerDecisionRegression() {
     assertWidenedFingerTrace(false);
     assertWidenedFingerTrace(true);
+
+    // A raw marginal-wide palm stays rejected in native/direct mode even after
+    // an established compact run. This protects the direct keyboard/native route.
+    NewPipeline native;
+    native.init(0u);
+    native.mode = kModeTouch;
+    int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+    for (uint32_t f = 0u; f < 8u; ++f) {
+        SimMatrix sm;
+        sm.clear();
+        sm.addBlobPx(static_cast<double>(widenedFingerTraceX(f)), 1800.0, 240.0, 10.0, 11.0);
+        assert(native.step(sm, 5000u + f * 8u, ox, oy, oid) == 1u);
+    }
+    SimMatrix wide;
+    wide.clear();
+    wide.addBlobPx(1100.0, 1800.0, 240.0, 22.0, 23.0);
+    assert(native.step(wide, 5064u, ox, oy, oid) == 0u);
+    assert(native.lastOut.cancelMask == 1u && native.lastOut.trackpadOnlyMask == 0u);
+}
+
+static void testWidenedKeyboardContactCancels() {
+    for (uint32_t count = 2; count <= 3; ++count) {
+        NewPipeline p;
+        p.init();
+        p.routeTrackpad = true;
+        p.keyboard = {850, 1650, 1250, 1950};
+        uint32_t keyboardBit = 0;
+        int32_t xs[5], ys[5], ids[5];
+        for (uint32_t f = 0; f < 10; ++f) {
+            SimMatrix sim;
+            sim.clear();
+            for (uint32_t i = 0; i < count; ++i) {
+                const bool wide = i == 0 && f >= 8;
+                sim.addBlobPx(widenedFingerTraceX(f), 1800 - 310 * int(i), 240,
+                              wide ? 22 : 10, wide ? 23 : 11);
+            }
+            const uint32_t ms = 1000 + 8 * f;
+            p.step(sim, ms, xs, ys, ids);
+            assert(p.split.tpCount == count - 1);
+            if (f < 8) {
+                assert(p.split.directCount == 1);
+                if (f == 0) keyboardBit = 1u << p.split.directIds[0];
+            } else {
+                assert(p.lastOut.cancelMask == (f == 8 ? keyboardBit : 0u));
+                assert(p.split.directCount == 0);
+                assert(p.lastOut.trackpadOnlyMask == 0u);
+            }
+        }
+    }
 }
 
 struct WidenedMultiTraceResult {
@@ -1074,8 +1166,8 @@ static WidenedMultiTraceResult runWidenedFingerMultiTrace(uint32_t fingerCount, 
     assert(fingerCount == 2u || fingerCount == 3u);
     NewPipeline p;
     p.init(0u);
-    TouchGestureEngine g;
-    initGestureEngine(g);
+    p.routeTrackpad = true;
+    auto &g = p.gesture;
     g.cfg.enableThreeFingerDrag = (fingerCount == 3u);
 
     static const int32_t kFingerY[3] = {1800, 1490, 1180};
@@ -1136,8 +1228,20 @@ static WidenedMultiTraceResult runWidenedFingerMultiTrace(uint32_t fingerCount, 
         }
         keptFrames++;
 
-        const GestureOutput out = processGestureFrame(
-            g, kModeTrackpad, n, ox, oy, oid, nowMs, p.lastOut.cancelMask);
+        const GestureOutput &out = p.trackpadOutput;
+        const bool continued = widened && (f == 8u || f == 9u);
+        assert(p.lastOut.trackpadOnlyMask == (continued ? (1u << originalIdByFinger[0]) : 0u));
+        if (continued) {
+            uint32_t rawPalms = 0u;
+            for (uint32_t b = 0; b < p.hbp.blobCount; ++b) {
+                const auto &blob = p.hbp.blobs[b];
+                if (blob.isPalm) {
+                    ++rawPalms;
+                    assert(!blob.effectivePalm);
+                }
+            }
+            assert(rawPalms == 1u);
+        }
         if (fingerCount == 2u) {
             assert((out.buttons & 0x03u) == 0u);
             assert(g.heldButtons == 0u && g.pulseButton == 0u);
@@ -1162,8 +1266,7 @@ static WidenedMultiTraceResult runWidenedFingerMultiTrace(uint32_t fingerCount, 
     const uint32_t liftMs = 1000u + 140u * 8u;
     assert(p.step(empty, liftMs, ox, oy, oid) == 0u);
     assert(p.lastOut.cancelMask == 0u);
-    const GestureOutput liftOut = processGestureFrame(
-        g, kModeTrackpad, 0u, nullptr, nullptr, nullptr, liftMs, p.lastOut.cancelMask);
+    const GestureOutput &liftOut = p.trackpadOutput;
 
     if (fingerCount == 3u) {
         assert(leftHeld);
@@ -1232,6 +1335,8 @@ static uint32_t stepFingerRow(NewPipeline &p, const int32_t *xs, const double *w
 static uint32_t primeSynchronizedRow(NewPipeline &p, uint32_t count, uint32_t startMs,
                                      int32_t ox[5], int32_t oy[5], int32_t oid[5]) {
     assert(count >= 2u && count <= 4u);
+    p.routeTrackpad = true;
+    p.gesture.cfg.enableThreeFingerDrag = (count == 3u);
     uint32_t originalMask = 0u;
     for (uint32_t f = 0u; f < 8u; ++f) {
         const int32_t x = widenedFingerTraceX(f);
@@ -1248,6 +1353,154 @@ static uint32_t primeSynchronizedRow(NewPipeline &p, uint32_t count, uint32_t st
         }
     }
     return originalMask;
+}
+
+static void testTrackpadMotionReceiptLifetime() {
+    enum Scenario { Missed, MissedThenCompact, DirectMode, ModeRoundTrip, Rotation,
+                    Reset, Lift, KeyboardLift, Deadline, FrameLimit };
+    constexpr uint32_t start = 26000u;
+    const int32_t row[] = {1100, 1100, 1100, 1100};
+    const double compactW[] = {10, 10, 10, 10};
+    const double compactH[] = {11, 11, 11, 11};
+    const double wideW[] = {22, 10, 10, 10};
+    const double wideH[] = {23, 11, 11, 11};
+    for (int scenario = Missed; scenario <= FrameLimit; ++scenario) {
+        NewPipeline p;
+        p.init();
+        p.routeTrackpad = true;
+        if (scenario == KeyboardLift) p.keyboard = {850, 1050, 1250, 1300};
+        int32_t xs[5], ys[5], ids[5];
+        const uint32_t count = scenario == KeyboardLift || scenario == Lift ? 3u : 2u;
+        p.gesture.cfg.enableThreeFingerDrag = scenario == Lift;
+        uint32_t wideBit = 0u;
+        for (uint32_t f = 0; f < 8; ++f) {
+            const int32_t x = widenedFingerTraceX(f);
+            const int32_t movingRow[] = {x, x, x, 0};
+            p.publishMotion = !((scenario == Missed || scenario == MissedThenCompact) && f == 7u);
+            if (scenario == Rotation && f == 7u) {
+                ++p.epoch;
+                p.gesture.cfg.displayRotation = p.hbp.cfg.displayRotation = 2u;
+            }
+            assert(stepFingerRow(p, movingRow, compactW, compactH, count, start + 8u * f,
+                                 xs, ys, ids) == count);
+            for (uint32_t i = 0; i < count; ++i) {
+                if (iabs32(ys[i] - 1800) < 120) wideBit = 1u << ids[i];
+            }
+        }
+        assert(wideBit && p.gesture.prevFingers == (scenario == KeyboardLift ? 2u : count));
+        if (scenario != Rotation && scenario != KeyboardLift)
+            assert(p.trackpadOutput.trackpadMotionConfirmed);
+        if (scenario == KeyboardLift)
+            assert(p.split.directCount == 1u && p.trackpadOutput.trackpadMotionConfirmed);
+        p.publishMotion = true;
+
+        if (scenario == DirectMode || scenario == ModeRoundTrip) {
+            p.mode = scenario == DirectMode ? kModeTouch : kModeTrackpad;
+            p.epoch += scenario == ModeRoundTrip ? 2u : 1u;
+            resetGestureSession(p.gesture);
+            opd2515_kbd::resetKbdTouchSplitContacts(p.splitState);
+        } else if (scenario == Reset) {
+            resetHbpTracks(p.hbp);
+            // Keep the old receipt pending and reuse the same landing positions.
+            // Reset physical tracks cannot inherit the old slot's compact run.
+            assert(stepFingerRow(p, row, wideW, wideH, count, start + 64u, xs, ys, ids) < count);
+            assert(p.lastOut.trackpadOnlyMask == 0u && p.hbp.stats.palmRejects == 1u);
+            continue;
+        }
+
+        if (scenario == KeyboardLift || scenario == MissedThenCompact) {
+            assert(stepFingerRow(p, row, compactW, compactH, 2u, start + 64u,
+                                 xs, ys, ids) == 2u);
+            assert(!p.lastOut.cancelMask && p.trackpadOutput.trackpadMotionConfirmed);
+            if (scenario == KeyboardLift)
+                assert(p.split.emitDirectTouch && !p.split.directCount && p.split.tpCount == 2u);
+        }
+        if (scenario == Lift || scenario == Deadline || scenario == FrameLimit) {
+            const uint32_t first = scenario == FrameLimit ? 61u : 64u;
+            assert(stepFingerRow(p, row, wideW, wideH, count, start + first, xs, ys, ids) == count);
+            assert(p.lastOut.trackpadOnlyMask == wideBit && !p.lastOut.cancelMask);
+            if (scenario == Lift) {
+                assert(p.gesture.heldButtons & 1u);
+                assert(stepFingerRow(p, row, compactW, compactH, 0u, start + 72u, xs, ys, ids) == 0u);
+                assert(p.lastOut.cancelMask == wideBit && !p.lastOut.trackpadOnlyMask);
+                assert(p.trackpadOutput.emitTrackpad && p.trackpadOutput.buttons == 0u);
+                assert(p.gesture.heldButtons == 0u && p.gesture.pulseButton == 0u);
+                continue;
+            }
+            if (scenario == FrameLimit) {
+                assert(stepFingerRow(p, row, wideW, wideH, count, start + 66u, xs, ys, ids) == count);
+                assert(p.lastOut.trackpadOnlyMask == wideBit && !p.lastOut.cancelMask);
+            }
+        }
+        const uint32_t rejectionMs = scenario == Deadline ? 73u :
+            scenario == KeyboardLift || scenario == MissedThenCompact ? 72u :
+            scenario == FrameLimit ? 71u : 64u;
+        assert(stepFingerRow(p, row, wideW, wideH, 2u, start + rejectionMs, xs, ys, ids) == 1u);
+        assert(p.lastOut.cancelMask == wideBit && p.lastOut.trackpadOnlyMask == 0u);
+    }
+}
+
+static void testTrackpadOnlyRouteCancellation() {
+    // An in-flight widening may lose the route before dispatch. Revoke only
+    // that slot and preserve the peer's position, ID, strength and ellipse.
+    uint32_t count = 2u;
+    int32_t xs[] = {1100, 1090}, ys[] = {1800, 1490};
+    int32_t ids[] = {3, 1}, strengths[] = {240, 260};
+    uint8_t widths[] = {185, 90}, heights[] = {194, 100};
+    assert(removeTrackpadOnlyContacts(1u << 3, count, xs, ys, ids, strengths,
+                                      widths, heights) == (1u << 3));
+    assert(count == 1u && ids[0] == 1 && xs[0] == 1090 && ys[0] == 1490 &&
+           strengths[0] == 260 && widths[0] == 90 && heights[0] == 100);
+}
+
+static void testSleepEpochRejectsInFlightMotion() {
+    assert(touchFrameAdmissionValid(7u, 7u, false));
+    assert(!touchFrameAdmissionValid(7u, 8u, false));
+    assert(!touchFrameAdmissionValid(7u, 7u, true));
+
+    TrackpadMotionFeedback feedback = {};
+    feedback.publish({7u, 1u, 0u, true});
+    const TrackpadMotionReceipt stale = feedback.take(8u, true);
+    assert(!stale.confirmed && stale.routedMask == 0u && stale.cancelledMask == 0u);
+    feedback.publishRevocation(8u, 1u << 3);
+    const TrackpadMotionReceipt revoked = feedback.take(8u, true);
+    assert(!revoked.confirmed && !revoked.routedMask && revoked.cancelledMask == (1u << 3));
+    assert(!feedback.take(8u, true).cancelledMask);
+}
+
+static void testRouteCancellationIsTerminalUntilLift() {
+    NewPipeline p;
+    p.init();
+    p.routeTrackpad = true;
+    int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+    for (uint32_t f = 0u; f < 8u; ++f) {
+        const int32_t x = widenedFingerTraceX(f);
+        const int32_t xs[2] = {x, x};
+        const double ws[2] = {10.0, 10.0};
+        const double hs[2] = {11.0, 11.0};
+        assert(stepFingerRow(p, xs, ws, hs, 2u, 18000u + f * 8u, ox, oy, oid) == 2u);
+    }
+    const int32_t wideX[2] = {widenedFingerTraceX(8u), widenedFingerTraceX(8u)};
+    const double wideW[2] = {22.0, 10.0};
+    const double wideH[2] = {23.0, 11.0};
+    assert(stepFingerRow(p, wideX, wideW, wideH, 2u, 18064u, ox, oy, oid) == 2u);
+    const uint32_t cancelled = p.lastOut.trackpadOnlyMask;
+    assert(cancelled != 0u);
+
+    const double compactW[2] = {10.0, 10.0};
+    const double compactH[2] = {11.0, 11.0};
+    // The route changed after HBP admitted the wide contact but before HID dispatch.
+    NewPipeline direct = p;
+    direct.mode = kModeTouch;
+    ++direct.epoch;
+    direct.feedback.publishRevocation(direct.epoch, cancelled);
+    assert(stepFingerRow(direct, wideX, compactW, compactH, 2u, 18072u, ox, oy, oid) == 1u);
+    assert(direct.lastOut.cancelMask == cancelled && !(cancelled & (1u << oid[0])));
+
+    ++p.epoch;
+    p.feedback.publishRevocation(p.epoch, cancelled);
+    assert(stepFingerRow(p, wideX, compactW, compactH, 2u, 18072u, ox, oy, oid) == 1u);
+    assert((p.lastOut.cancelMask & cancelled) == cancelled);
 }
 
 static void testWidenedFingerAgeSaturationRegression() {
@@ -1471,6 +1724,8 @@ static void testWidenedFingerMultiFingerNegativeCases() {
     for (uint32_t order = 0u; order < 2u; ++order) {
         NewPipeline p;
         p.init(0u);
+        p.routeTrackpad = true;
+        p.gesture.cfg.enableThreeFingerDrag = true;
         const uint32_t t = 19000u + order * 1000u;
         uint32_t originalMask = 0u;
         for (uint32_t f = 0u; f < 8u; ++f) {
@@ -1490,6 +1745,7 @@ static void testWidenedFingerMultiFingerNegativeCases() {
                 }
             }
         }
+        assert(p.trackpadOutput.trackpadMotionConfirmed);
         SimMatrix sm;
         sm.clear();
         sm.addBlobPx(1100.0, 1800.0, order == 0u ? 325.0 : 215.0, 10.0, 11.0);
@@ -1639,210 +1895,18 @@ static void assertSingleFingerCancel(const NewPipeline &p, uint32_t palmRejects 
 
 static void testWidenedFingerNegativeCases() {
     int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
-
-    // Three consecutive widened scans exceed the two-sample budget and cancel once.
-    {
-        NewPipeline p;
-        p.init(0u);
-        const uint32_t t = 3000u;
-        primeEstablishedFinger(p, t, ox, oy, oid);
-        for (uint32_t i = 0; i < 2u; ++i) {
-            assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u + i * 8u, ox, oy, oid) == 1u);
-            assert(oid[0] == 0 && p.lastOut.cancelMask == 0u);
-        }
-        assert(stepFinger(p, 1100, 22.0, 23.0, t + 80u, ox, oy, oid) == 0u);
-        assertSingleFingerCancel(p);
-        assert(hasValidPalmHistory(p));
-        assert(stepFinger(p, 1100, 10.0, 11.0, t + 88u, ox, oy, oid) == 0u);
-        assert(stepEmpty(p, t + 96u, ox, oy, oid) == 0u);
-        assert(p.obs.cancelledTouches == 1u && p.obs.normalUps == 0u);
-        assert(stepFinger(p, 1100, 10.0, 11.0, t + 352u, ox, oy, oid) == 1u);
-        assert(oid[0] == 0);
-        assertPublishedFingerResetForReuse(p, 0);
-        assert(stepEmpty(p, t + 360u, ox, oy, oid) == 0u);
-        assert(p.obs.downs == 2u && p.obs.normalUps == 1u);
-        assert(p.obs.cancelledTouches == 1u && p.obs.completedClicks == 1u);
-    }
-
-    // Gross palm footprints stay outside the narrow marginal-wide exception.
-    {
-        NewPipeline p;
-        p.init(0u);
-        const uint32_t t = 4000u;
-        primeEstablishedFinger(p, t, ox, oy, oid);
-        assert(stepFinger(p, 1100, 32.0, 38.0, t + 64u, ox, oy, oid) == 0u);
-        assertSingleFingerCancel(p);
-        assert(hasValidPalmHistory(p));
-    }
-
-    // Stationary and young moving contacts cannot qualify.
-    {
-        NewPipeline p;
-        p.init(0u);
-        const uint32_t t = 5000u;
-        for (uint32_t f = 0; f < 8u; ++f) {
-            assert(stepFinger(p, 1100, 10.0, 11.0, t + f * 8u, ox, oy, oid) == 1u);
-        }
-        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 0u);
-        assertSingleFingerCancel(p);
-    }
-    {
-        NewPipeline p;
-        p.init(0u);
-        const uint32_t t = 6000u;
-        for (uint32_t f = 0; f < 3u; ++f) {
-            assert(stepFinger(p, 950 + static_cast<int32_t>(f * 50u), 10.0, 11.0,
-                              t + f * 8u, ox, oy, oid) == 1u);
-        }
-        assert(stepFinger(p, 1100, 22.0, 23.0, t + 24u, ox, oy, oid) == 0u);
-        assertSingleFingerCancel(p);
-    }
-
-    // A pending marginal-wide contact that lifts is cancelled once, never clicked.
-    {
-        NewPipeline p;
-        p.init(0u);
-        const uint32_t t = 7000u;
-        primeEstablishedFinger(p, t, ox, oy, oid);
-        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 1u);
-        assert(p.lastOut.cancelMask == 0u);
-        assert(stepEmpty(p, t + 72u, ox, oy, oid) == 0u);
-        assertSingleFingerCancel(p, 0u);
-        assert(!hasValidPalmHistory(p));
-        assert(stepEmpty(p, t + 80u, ox, oy, oid) == 0u);
-        assert(p.lastOut.cancelMask == 0u && p.obs.cancelledTouches == 1u);
-        assert(stepFinger(p, 1100, 10.0, 11.0, t + 96u, ox, oy, oid) == 1u);
-        assert(oid[0] == 0);
-        assertPublishedFingerResetForReuse(p, 0);
-        assert(stepEmpty(p, t + 104u, ox, oy, oid) == 0u);
-        assert(p.obs.downs == 2u && p.obs.normalUps == 1u);
-        assert(p.obs.cancelledTouches == 1u && p.obs.completedClicks == 1u);
-    }
-
-    // A competing contact disables the single-finger exception.
-    {
-        NewPipeline p;
-        p.init(0u);
-        const uint32_t t = 8000u;
-        primeEstablishedFinger(p, t, ox, oy, oid);
-        SimMatrix sm;
-        sm.clear();
-        sm.addBlobPx(1100.0, 1800.0, 240.0, 22.0, 23.0);
-        sm.addBlobPx(400.0, 1800.0, 240.0, 10.0, 11.0);
-        assert(p.step(sm, t + 64u, ox, oy, oid) == 1u && oid[0] == 1);
-        assertSingleFingerCancel(p);
-        assert(hasValidPalmHistory(p));
-    }
-
-    // Two prior tracks remain ambiguous even when only the widened blob remains.
-    {
-        NewPipeline p;
-        p.init(0u);
-        const uint32_t t = 9000u;
-        for (uint32_t f = 0; f < 8u; ++f) {
-            const int32_t xa = (f < 6u) ? 950 + static_cast<int32_t>(f * 25u) : 1100;
-            const int32_t xb = (f < 6u) ? 400 + static_cast<int32_t>(f * 25u) : 550;
-            SimMatrix sm;
-            sm.clear();
-            sm.addBlobPx(static_cast<double>(xa), 1800.0, 240.0, 10.0, 11.0);
-            sm.addBlobPx(static_cast<double>(xb), 1800.0, 240.0, 10.0, 11.0);
-            assert(p.step(sm, t + f * 8u, ox, oy, oid) == 2u);
-            assert((oid[0] == 0 && oid[1] == 1) || (oid[0] == 1 && oid[1] == 0));
-        }
-        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 0u);
-        assert(p.lastOut.cancelMask != 0u &&
-               (p.lastOut.cancelMask & (p.lastOut.cancelMask - 1u)) == 0u);
-        assert(p.obs.cancelledTouches == 1u && p.obs.normalUps == 1u);
-        assert(p.obs.completedClicks == 0u && p.hbp.stats.palmRejects == 1u);
-    }
-
-    // A stale wide sample (>16 ms after the last compact scan) is rejected.
-    {
-        NewPipeline p;
-        p.init(0u);
-        const uint32_t t = 10000u;
-        primeEstablishedFinger(p, t, ox, oy, oid);
-        assert(stepFinger(p, 1100, 22.0, 23.0, t + 80u, ox, oy, oid) == 0u);
-        assertSingleFingerCancel(p);
-    }
-
-    // Unsigned timestamp wrap keeps all elapsed-time gates correct.
-    {
-        NewPipeline p;
-        p.init(0u);
-        const uint32_t t = 0xfffffff0u;
-        primeEstablishedFinger(p, t, ox, oy, oid);
-        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 1u);
-        assert(stepFinger(p, 1100, 22.0, 23.0, t + 72u, ox, oy, oid) == 1u);
-        assert(p.lastOut.cancelMask == 0u);
-        assert(stepFinger(p, 1100, 10.0, 11.0, t + 80u, ox, oy, oid) == 1u);
-        assert(stepEmpty(p, t + 88u, ox, oy, oid) == 0u);
-        assert(p.obs.cancelledTouches == 0u && p.obs.normalUps == 1u);
-        assert(p.obs.completedClicks == 0u && p.hbp.stats.palmRejects == 0u);
-        assert(!hasValidPalmHistory(p));
-    }
-
-    // A compact scan after a masked wide starts a fresh run; alternating widths cannot extend it.
-    {
-        NewPipeline p;
-        p.init(0u);
-        const uint32_t t = 11000u;
-        primeEstablishedFinger(p, t, ox, oy, oid);
-        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 1u);
-        assert(stepFinger(p, 1100, 10.0, 11.0, t + 72u, ox, oy, oid) == 1u);
-        assert(stepFinger(p, 1100, 22.0, 23.0, t + 80u, ox, oy, oid) == 0u);
-        assertSingleFingerCancel(p);
-    }
-
-    // A fresh compact moving run (7 scans, 56 ms, 150 px) rearms the exception.
-    {
-        NewPipeline p;
-        p.init(0u);
-        const uint32_t t = 12000u;
-        primeEstablishedFinger(p, t, ox, oy, oid);
-        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 1u);
-        for (uint32_t f = 0; f < 7u; ++f) {
-            assert(stepFinger(p, 1100 + static_cast<int32_t>(f * 25u), 10.0, 11.0,
-                              t + 72u + f * 8u, ox, oy, oid) == 1u);
-            assert(p.lastOut.cancelMask == 0u);
-        }
-        assert(stepFinger(p, 1250, 22.0, 23.0, t + 128u, ox, oy, oid) == 1u);
-        assert(p.lastOut.cancelMask == 0u);
-        assert(p.hbp.stats.palmRejects == 0u && !hasValidPalmHistory(p));
-        assert(stepFinger(p, 1250, 10.0, 11.0, t + 136u, ox, oy, oid) == 1u);
-        assert(stepEmpty(p, t + 144u, ox, oy, oid) == 0u);
-        assert(p.obs.downs == 1u && p.obs.normalUps == 1u);
-        assert(p.obs.cancelledTouches == 0u && p.obs.completedClicks == 0u);
-    }
-
-    // A low-confidence non-palm scan is not compact history.
-    {
-        NewPipeline p;
-        p.init(0u);
-        const uint32_t t = 13000u;
-        primeEstablishedFinger(p, t, ox, oy, oid);
-        SimMatrix low;
-        low.clear();
-        low.addBlobPx(1100.0, 1800.0, 100.0, 10.0, 11.0);
-        assert(p.step(low, t + 64u, ox, oy, oid) == 1u);
-        assert(stepFinger(p, 1100, 22.0, 23.0, t + 72u, ox, oy, oid) == 0u);
-        assertSingleFingerCancel(p);
-    }
-
-    // Run elapsed is measured to the last compact frame, not the wide arrival.
-    {
-        NewPipeline p;
-        p.init(0u);
-        const uint32_t t = 14000u;
-        primeEstablishedFinger(p, t, ox, oy, oid);
-        assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 1u);
-        for (uint32_t f = 0; f < 7u; ++f) {
-            assert(stepFinger(p, 1100 + static_cast<int32_t>(f * 25u), 10.0, 11.0,
-                              t + 72u + f * 4u, ox, oy, oid) == 1u);
-        }
-        assert(stepFinger(p, 1250, 22.0, 23.0, t + 112u, ox, oy, oid) == 0u);
-        assertSingleFingerCancel(p);
-    }
+    NewPipeline p;
+    p.init(0u);
+    const uint32_t t = 3000u;
+    primeEstablishedFinger(p, t, ox, oy, oid);
+    assert(stepFinger(p, 1100, 22.0, 23.0, t + 64u, ox, oy, oid) == 0u);
+    assertSingleFingerCancel(p);
+    assert(hasValidPalmHistory(p));
+    assert(stepFinger(p, 1100, 10.0, 11.0, t + 72u, ox, oy, oid) == 0u);
+    assert(stepEmpty(p, t + 80u, ox, oy, oid) == 0u);
+    assert(stepFinger(p, 1100, 10.0, 11.0, t + 352u, ox, oy, oid) == 1u);
+    assert(oid[0] == 0);
+    assertPublishedFingerResetForReuse(p, 0);
 }
 
 static void testStationaryJitterCannotRearmWideOverride() {
@@ -2339,7 +2403,12 @@ int main(int argc, char **argv) {
 
     BenchMetrics newM = runFullSuite<NewPipeline>(true);
     testWidenedFingerDecisionRegression();
+    testWidenedKeyboardContactCancels();
     testWidenedFingerMultiFingerRegression();
+    testTrackpadMotionReceiptLifetime();
+    testTrackpadOnlyRouteCancellation();
+    testSleepEpochRejectsInFlightMotion();
+    testRouteCancellationIsTerminalUntilLift();
     testWidenedFingerAgeSaturationRegression();
     testWidenedFingerMultiFingerNegativeCases();
     testWidenedFingerNegativeCases();

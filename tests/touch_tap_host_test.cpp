@@ -266,7 +266,9 @@ int geni_spi_transfer(GoodixSession::Spi *, const uint8_t *tx, uint8_t *rx, size
     return 0;
 }
 #define OPD2515_TOUCH_TAP_HOST_TEST
+#define opd2515_touch_sleeping gTouchSleeping
 #include "../board/opd2515/package/Opd2515TouchProbe.cpp"
+#undef opd2515_touch_sleeping
 #undef OPD2515_TOUCH_TAP_HOST_TEST
 
 // Direct listen() calls model a controller already armed for a double tap.

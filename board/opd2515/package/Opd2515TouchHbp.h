@@ -211,6 +211,7 @@ struct HbpFrameOutput {
     int32_t  rawRs[kMaxContacts];
     int32_t  rawCs[kMaxContacts];
     uint32_t cancelMask;                 // bitmask of external HID slots to cancel (Confidence=0)
+    uint32_t trackpadOnlyMask;           // raw palms admitted for confirmed trackpad motion
     int32_t  maxValidPeak;
     uint32_t activeInternalCount;        // total tracked contacts including palms/edges
 };
@@ -266,6 +267,7 @@ struct HbpEngineState {
     uint8_t        prevBlobCount;
     uint8_t        syncCohortCount;
     bool           syncCohortRestart;
+    uint32_t       lastTrackpadEpoch;
     // Deferred mid-edge quick-tap replay pulse (emits 1-frame Down on lift, then clean Up next frame)
     bool           deferredTapActive;
     uint8_t        deferredTapFramesLeft;
@@ -294,6 +296,7 @@ inline void resetHbpTracks(HbpEngineState &st) {
     st.prevBlobCount = 0u;
     st.syncCohortCount = 0u;
     st.syncCohortRestart = false;
+    st.lastTrackpadEpoch = 0u;
     st.deferredTapActive = false;
     st.deferredTapFramesLeft = 0u;
     st.lineKnown = 0u;
@@ -968,7 +971,7 @@ inline bool hbpIsMarginalWidePalmBlob(const HbpBlob &bl) {
 // compact peers, with one optional marginal-wide candidate. This deliberately rejects
 // additions, drops, late fingers, nearby palms, border contacts, and uncertain matches.
 inline bool hbpIsSynchronizedReportedCohort(const HbpEngineState &st, int32_t wideBlobIdx,
-                                            uint32_t nowMs) {
+                                            uint32_t nowMs, uint32_t routedMask) {
     if (st.blobCount < kHbpMarginalSyncMinFingers ||
         st.blobCount > kHbpMarginalSyncMaxFingers) return false;
 
@@ -1015,18 +1018,15 @@ inline bool hbpIsSynchronizedReportedCohort(const HbpEngineState &st, int32_t wi
             if (bl.isPalm || bl.areaTaxels > 12u || bl.aspectQ8 >= 420) return false;
         }
     }
-    return true;
+    return seenHidSlots == routedMask;
 }
 
 // Conservative multi-finger marginal-wide exception. All peers must have a continuous
 // compact run from the same start, comparable net travel, and a common direction; only
 // the single widening contact may consume the existing two-frame / 16 ms wide budget.
+// The caller has already matched every blob to the routed cohort.
 inline bool hbpCanExemptSynchronizedMarginalWide(const HbpEngineState &st, uint32_t nowMs,
                                                  uint32_t wideBlobIdx) {
-    if (!hbpIsSynchronizedReportedCohort(st, static_cast<int32_t>(wideBlobIdx), nowMs)) {
-        return false;
-    }
-
     uint32_t cohortStartMs = 0u;
     uint32_t minTravel = 0xffffffffu;
     uint32_t maxTravel = 0u;
@@ -1089,14 +1089,19 @@ inline bool hbpCanExemptSynchronizedMarginalWide(const HbpEngineState &st, uint3
     return true;
 }
 
-inline void hbpApplyEffectivePalmDecision(HbpEngineState &st, uint32_t nowMs) {
+inline void hbpApplyEffectivePalmDecision(HbpEngineState &st, uint32_t nowMs,
+                                          TrackpadMotionReceipt receipt, HbpFrameOutput &out) {
     for (uint32_t b = 0; b < st.blobCount; ++b) {
         st.blobs[b].effectivePalm = st.blobs[b].isPalm;
     }
     st.syncCohortCount = 0u;
     st.syncCohortRestart = false;
+    const bool sameTrackpadEpoch = receipt.epoch == st.lastTrackpadEpoch;
+    st.lastTrackpadEpoch = receipt.epoch;
     if (!st.cfg.palmRejectEnable) return;
 
+    // Only 2F scroll and 3F drag currently confirm motion. A compact 1F run
+    // alone never admits a raw palm, including on native/direct routes.
     if (st.blobCount == 1u) {
         if (st.prevBlobCount != 1u) return;
 
@@ -1111,6 +1116,9 @@ inline void hbpApplyEffectivePalmDecision(HbpEngineState &st, uint32_t nowMs) {
         if (!hbpIsMarginalWidePalmBlob(bl)) return;
         if (sl.everPalm || sl.everCancelled || sl.role != kRoleFinger ||
             sl.hidSlot < 0 || sl.stableFrames < 2u) return;
+        const uint32_t hidBit = 1u << static_cast<uint32_t>(sl.hidSlot);
+        if (!receipt.confirmed || !sameTrackpadEpoch ||
+            (receipt.routedMask & hidBit) == 0u) return;
 
         if (!hbpIsMarginalInterior(st, bl)) return;
 
@@ -1133,12 +1141,13 @@ inline void hbpApplyEffectivePalmDecision(HbpEngineState &st, uint32_t nowMs) {
             kHbpMarginalMaxCentroidStepPx * kHbpMarginalMaxCentroidStepPx) return;
 
         st.blobs[0].effectivePalm = false;
+        out.trackpadOnlyMask = hidBit;
         return;
     }
 
     if (st.blobCount < kHbpMarginalSyncMinFingers ||
         st.blobCount > kHbpMarginalSyncMaxFingers ||
-        st.prevBlobCount != st.blobCount) return;
+        st.prevBlobCount != st.blobCount || !receipt.routedMask) return;
 
     uint32_t palmCount = 0u;
     uint32_t wideBlobIdx = 0u;
@@ -1147,11 +1156,15 @@ inline void hbpApplyEffectivePalmDecision(HbpEngineState &st, uint32_t nowMs) {
         ++palmCount;
         wideBlobIdx = b;
     }
-    if (palmCount > 1u) return;
+    // Compact history is usable only while the same physical cohort routes to the pad.
+    // Recognition is required when spending the wide budget, after the compact run.
+    if (palmCount > 1u ||
+        !hbpIsSynchronizedReportedCohort(st, palmCount ? static_cast<int32_t>(wideBlobIdx) : -1,
+                                         nowMs, receipt.routedMask)) return;
 
     if (palmCount == 0u) {
-        if (!hbpIsSynchronizedReportedCohort(st, -1, nowMs)) return;
         st.syncCohortCount = static_cast<uint8_t>(st.blobCount);
+        st.syncCohortRestart = !sameTrackpadEpoch;
         uint32_t runStartMs = 0u;
         for (uint32_t b = 0u; b < st.blobCount; ++b) {
             const uint32_t sIdx = static_cast<uint32_t>(st.blobToSlot[b]);
@@ -1167,10 +1180,25 @@ inline void hbpApplyEffectivePalmDecision(HbpEngineState &st, uint32_t nowMs) {
         return;
     }
 
-    if (!hbpCanExemptSynchronizedMarginalWide(st, nowMs, wideBlobIdx)) return;
+    if (!receipt.confirmed || !sameTrackpadEpoch ||
+        !hbpCanExemptSynchronizedMarginalWide(st, nowMs, wideBlobIdx)) return;
     st.blobs[wideBlobIdx].effectivePalm = false;
     st.syncCohortCount = static_cast<uint8_t>(st.blobCount);
-    st.syncCohortRestart = false;
+    out.trackpadOnlyMask = 1u << st.slots[st.blobToSlot[wideBlobIdx]].hidSlot;
+}
+
+inline void hbpApplyExternalCancelMask(HbpEngineState &st, uint32_t cancelMask) {
+    if (cancelMask == 0u) return;
+    for (uint32_t s = 0u; s < kHbpInternalSlots; ++s) {
+        HbpTrackSlot &sl = st.slots[s];
+        if (!sl.active || sl.hidSlot < 0 || sl.hidSlot >= static_cast<int8_t>(kMaxContacts)) {
+            continue;
+        }
+        if ((cancelMask & (1u << static_cast<uint32_t>(sl.hidSlot))) != 0u) {
+            sl.everCancelled = true;
+            sl.role = kRoleCancelled;
+        }
+    }
 }
 
 // Main per-frame entry point.
@@ -1182,7 +1210,8 @@ inline void processHbpFrame(
     uint32_t rows,
     uint32_t cols,
     uint32_t nowMs,
-    HbpFrameOutput &out
+    HbpFrameOutput &out,
+    TrackpadMotionReceipt receipt = {}
 ) {
     memset(&out, 0, sizeof(out));
     st.stats.frames++;
@@ -1204,8 +1233,9 @@ inline void processHbpFrame(
 
     // 3. Global minimum-cost velocity-predicted tracking
     hbpMatchGlobal(st);
+    hbpApplyExternalCancelMask(st, receipt.cancelledMask);
     // One matched-stage palm decision drives both palm history and sticky role state.
-    hbpApplyEffectivePalmDecision(st, nowMs);
+    hbpApplyEffectivePalmDecision(st, nowMs, receipt, out);
 
     // Reserve the previous frame's IDs before releasing unmatched contacts.
     // A lift and a new contact cannot share an ID in the same HID report.

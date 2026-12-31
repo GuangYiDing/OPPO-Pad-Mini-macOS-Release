@@ -626,12 +626,17 @@ static void testItems1To4ThreeFingerDragLookupPinchDragLock() {
 
     // 4. Item 4: Drag Lock (relay drag across lift within 420ms, then release after 420ms expiry)
     g.cfg.enableDragLock = true;
+    g.cfg.enableThreeFingerDrag = true;
     int32_t id1[1] = {0}, x = 700, y = 1100;
     processGestureFrame(g, kModeTrackpad, 1, &x, &y, id1, 2000);
     processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 2050); // tap 1
     processGestureFrame(g, kModeTrackpad, 1, &x, &y, id1, 2140);              // tap 2 down -> tapDragging
+    assert(g.tapDragging && !g.threeDragging && (g.heldButtons & 1u));
+    invalidateThreeFingerDrag(g);
+    g.cfg.enableThreeFingerDrag = false;
     x = 760;
-    processGestureFrame(g, kModeTrackpad, 1, &x, &y, id1, 2156);
+    GestureOutput moved = processGestureFrame(g, kModeTrackpad, 1, &x, &y, id1, 2156);
+    assert(moved.emitTrackpad && (moved.buttons & 1u) && g.tapDragging);
     // Lift finger -> Drag Lock holds button for 420 ms!
     GestureOutput dl = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 2180);
     assert(g.dragLockPending && (g.heldButtons & 0x01u) != 0u && !dl.emitTrackpad);
@@ -648,6 +653,33 @@ static void testItems1To4ThreeFingerDragLookupPinchDragLock() {
     assert(g.dragLockPending);
     GestureOutput rel = processGestureTick(g, 2850);
     assert(rel.emitTrackpad && rel.buttons == 0u && !g.dragLockPending);
+}
+
+static void testDisablingThreeFingerDragReleasesLatchedMotion() {
+    TouchGestureEngine g;
+    initGestureEngine(g);
+    g.cfg.enableThreeFingerDrag = true;
+    int32_t ids[3] = {0, 1, 2};
+    int32_t xs[3] = {500, 620, 740};
+    int32_t ys[3] = {1200, 1200, 1200};
+    processGestureFrame(g, kModeTrackpad, 3u, xs, ys, ids, 100u);
+    for (int i = 1; i <= 8; ++i) {
+        xs[0] += 24; xs[1] += 24; xs[2] += 24;
+        processGestureFrame(g, kModeTrackpad, 3u, xs, ys, ids,
+                            100u + static_cast<uint32_t>(i * 8));
+    }
+    assert(g.threeDragging && (g.heldButtons & 0x01u) != 0u);
+
+    g.cfg.enableThreeFingerDrag = false;
+    invalidateThreeFingerDrag(g);
+    TouchGestureEngine cancelled = g;
+    const GestureOutput up = processGestureFrame(cancelled, kModeTrackpad, 2u, xs, ys, ids, 180u, 1u << 2);
+    assert(up.emitTrackpad && up.buttons == 0u && !up.trackpadMotionConfirmed);
+    assert(cancelled.stats.relReports == g.stats.relReports + 1u);
+    GestureOutput released = processGestureFrame(g, kModeTrackpad, 3u, xs, ys, ids, 180u);
+    assert(released.emitTrackpad && released.buttons == 0u);
+    assert(!g.threeDragging && (g.heldButtons & 0x01u) == 0u);
+    assert(!released.trackpadMotionConfirmed);
 }
 
 // Suite 12: Items 5-11 (Corner Secondary Click BL/BR, 2f Swipe Nav Back/Forward,
@@ -1787,6 +1819,7 @@ int main() {
     testTouchControlPacketAndMacosScaleMapping();
     testDynamicTrackpadConfigToggles();
     testItems1To4ThreeFingerDragLookupPinchDragLock();
+    testDisablingThreeFingerDragReleasesLatchedMotion();
     testItems5To11AndV2ControlPacket();
     testFourWayRotationGesturesAndControlV2();
     testOneEuroFilterPalmClassifierCancelAndPerfRing();
@@ -1800,6 +1833,6 @@ int main() {
     testPointerFirstOncePerTouch();
     testCurtainLockSuppressesBottomEdgeSystemGestures();
     testRotationAnimationDefaultOffPolicy();
-    printf("PASS: touch_host_test (24/24 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy + pointer first + curtain edge suppress + rotation anim default-off migration 100%% GREEN)\n");
+    printf("PASS: touch_host_test (25/25 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy + pointer first + curtain edge suppress + rotation anim default-off migration + drag-disable release 100%% GREEN)\n");
     return 0;
 }

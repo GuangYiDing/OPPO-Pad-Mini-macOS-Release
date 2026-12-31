@@ -16,6 +16,77 @@ constexpr uint8_t  kMaxContacts     = 5u;
 constexpr uint32_t kTouchSlotBytes  = 8u; // [flags, id, x_lo, x_hi, y_lo, y_hi, width, height]
 constexpr uint32_t kTouchReportLen  = 1u + kMaxContacts * kTouchSlotBytes + 2u + 1u; // 44 bytes
 
+// Copyright (c) 2026, SmartPalm contributors (BSD-2-Clause-Patent).
+// Adapted from the post-split SmartPalm receipt proposed by Frederic711
+// (SmartPalm 2.2 faa6863, commit 82d894f in PR #397, BSD-2-Clause-Patent).
+struct TrackpadMotionReceipt {
+    uint32_t epoch;
+    uint32_t routedMask;
+    uint32_t cancelledMask;
+    bool confirmed;
+};
+
+// Only the next HBP scan can consume feedback from a physical HID dispatch.
+struct TrackpadMotionFeedback {
+    uint64_t pending;
+
+    void publish(TrackpadMotionReceipt receipt) {
+        const uint64_t bits = (uint64_t(receipt.epoch) << 32) |
+                              (uint32_t(receipt.cancelledMask) << (kMaxContacts + 1u)) |
+                              (uint32_t(receipt.confirmed) << kMaxContacts) | receipt.routedMask;
+        __atomic_store_n(&pending, bits, __ATOMIC_RELEASE);
+    }
+
+    void publishRevocation(uint32_t epoch, uint32_t trackpadOnlyMask) {
+        publish({epoch, 0u, trackpadOnlyMask, false});
+    }
+
+    TrackpadMotionReceipt take(uint32_t epoch, bool trackpad) {
+        const uint64_t bits = __atomic_exchange_n(&pending, 0u, __ATOMIC_ACQ_REL);
+        if ((bits >> 32) != epoch) return {};
+        constexpr uint32_t mask = (1u << kMaxContacts) - 1u;
+        const uint32_t cancelled = static_cast<uint32_t>(bits >> (kMaxContacts + 1u)) & mask;
+        // Revocation follows the physical slot even after switching to direct touch.
+        if (!trackpad) return {0u, 0u, cancelled, false};
+        return {epoch, static_cast<uint32_t>(bits) & mask, cancelled,
+                (bits & (1u << kMaxContacts)) != 0u};
+    }
+};
+
+// A frame captured before a lifecycle/configuration epoch change must not publish
+// motion feedback after that change. The setter remains a lock-free atomic update.
+inline bool touchFrameAdmissionValid(uint32_t frameEpoch, uint32_t currentEpoch,
+                                     bool sleeping) {
+    return !sleeping && frameEpoch == currentEpoch;
+}
+
+// Drop a continued raw palm if its trackpad route was invalidated while the
+// scan was in flight. Carry the ID into the ordinary HID cancellation path.
+inline uint32_t removeTrackpadOnlyContacts(uint32_t mask, uint32_t &count,
+                                           int32_t *xs, int32_t *ys, int32_t *ids,
+                                           int32_t *ws, uint8_t *ew = nullptr,
+                                           uint8_t *eh = nullptr) {
+    uint32_t kept = 0u, removed = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t id = static_cast<uint32_t>(ids[i]);
+        if (id < kMaxContacts && (mask & (1u << id))) {
+            removed |= 1u << id;
+            continue;
+        }
+        if (kept != i) {
+            xs[kept] = xs[i];
+            ys[kept] = ys[i];
+            ids[kept] = ids[i];
+            ws[kept] = ws[i];
+            if (ew) ew[kept] = ew[i];
+            if (eh) eh[kept] = eh[i];
+        }
+        ++kept;
+    }
+    count = kept;
+    return removed;
+}
+
 constexpr int32_t  kPanelMaxX       = 1679;
 constexpr int32_t  kPanelMaxY       = 2519;
 
