@@ -138,6 +138,17 @@ sleep:1
             self.assertTrue(cph._needs_gate_c_macos([("M", corefp_path)]), corefp_path)
         self.assertFalse(cph._needs_gate_c_macos([("M", "board/opd2515/tools/corefp-helper/README.md")]))
 
+        # opd-brightd compiles and runs its CFNotificationCallback bridge unit test on macOS Gate C
+        for brightd_path in (
+            "tools/tablet/opd-brightd/opd-brightd.c",
+            "tools/tablet/opd-brightd/opd-brightd-cf.h",
+            "tools/tablet/opd-brightd/opd-brightd-core.h",
+            "tools/tablet/opd-brightd/install.sh",
+            "tools/tablet/opd-brightd/org.unixnu.opd-brightd.plist",
+        ):
+            self.assertTrue(cph._needs_gate_c([("M", brightd_path)]), brightd_path)
+            self.assertTrue(cph._needs_gate_c_macos([("M", brightd_path)]), brightd_path)
+
     def test_macos_display_bridge_header_routing(self) -> None:
         for header in (
             "Opd2515IdleDisplayProto.h",

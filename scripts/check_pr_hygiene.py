@@ -373,6 +373,8 @@ def _path_needs_gate_c_macos(path: str) -> bool:
         return ext in {".mm", ".m", ".hpp", ".h", ".py"}
     if path.startswith("board/opd2515/tools/corefp-helper/"):
         return ext in {".c", ".h", ".s", ".py"}
+    if path.startswith("tools/tablet/opd-brightd/"):
+        return ext in {".c", ".h", ".sh", ".plist"}
     if path.startswith(GATE_C_MACOS_PREFIXES):
         return ext in GATE_C_MACOS_TABLET_EXTS
     return False
