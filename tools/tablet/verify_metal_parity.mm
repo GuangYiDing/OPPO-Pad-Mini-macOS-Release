@@ -370,7 +370,7 @@ static void testP02_Pre23MtlbNoExtHeader(id<MTLDevice> dev, id<MTLCommandQueue> 
     memcpy(&fnSz, b + 32, 8);
     memcpy(&pubOff, b + 40, 8);
     const uint64_t entriesEnd = fnOff + 4 + fnSz;
-    const bool headerIsPre23NoExt = (memcmp(b, "MTLB", 4) == 0 && pubOff == entriesEnd);
+    const bool headerIsPre23NoExt = (memcmp(b, "MTLB", 4) == 0 && verMaj == 2 && verMin < 3 && pubOff == entriesEnd);
 
     dispatch_data_t ddata = dispatch_data_create(raw.bytes, raw.length, dispatch_get_main_queue(),
                                                  DISPATCH_DATA_DESTRUCTOR_DEFAULT);

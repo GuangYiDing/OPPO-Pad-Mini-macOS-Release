@@ -5,11 +5,16 @@
 from __future__ import annotations
 
 import argparse
+import io
+import json
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -256,6 +261,12 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertTrue(parsed["ok"])
         self.assertEqual(parsed["device"]["metal_plugin_name"], "NMAdrenoMetal")
         self.assertFalse(vmp.parse_parity_stdout("[PASS] P01_CoreImage_RuntimeKernel_Drawable (1.0 ms): ok\n")["ok"])
+        # All-SKIP output (passed == 0) must fail closed, matching verify_metal_parity.mm exit rule
+        all_skip = (
+            "[SKIP] P01_CoreImage_RuntimeKernel_Drawable (0.10 ms): skipped\n"
+            "=== SUMMARY: 0 passed, 0 failed, 1 skipped ===\n"
+        )
+        self.assertFalse(vmp.parse_parity_stdout(all_skip)["ok"])
 
     def test_real_kernel_serial_and_health_invariants_fail_closed(self) -> None:
         before_s = vmp.parse_serial_snapshot(REAL_SERIAL_BEFORE)
@@ -348,11 +359,23 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, bench_low_fps={"ok": False, "exit_code": 2})))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, daily_workload=_real_daily_workload_report(power_mw=5100.0, temp_max_c=65.0))))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, daily_workload=_real_daily_workload_report(slo_passed=False))))["verdict"], "NO_GO")
-        # Empty/unrecognized daily_workload JSON must fail closed (never silently GO)
+        # Empty/unrecognized daily_workload JSON & slo_passed=False passthrough must fail closed (never silently GO)
         self.assertFalse(vmp.extract_daily_workload_summary({})["ok"])
         self.assertFalse(vmp.extract_daily_workload_summary({"phases": []})["ok"])
+        self.assertFalse(vmp.extract_daily_workload_summary({"steady_power_w": 4.2, "tsens_max_c": 58.0, "slo_passed": False})["ok"])
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, daily_workload={})))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, daily_workload={"phases": []})))["verdict"], "NO_GO")
+
+        # Explicit empty {} CLI overrides MUST NOT fall back to passing embedded companions
+        self.assertEqual(vmp.compare_reports(a, b_ok, daily_b={})["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, b_ok, opdmark_b={})["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, b_ok, gpubench_b={})["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, b_ok, low_fps_b={})["verdict"], "NO_GO")
+
+        # Pre-normalized gpubench dict with empty scenarios or a failing scenario must fail closed
+        self.assertFalse(vmp.extract_gpubench_summary({"all_pass": True, "scenarios": {}})["all_pass"])
+        self.assertFalse(vmp.extract_gpubench_summary({"all_pass": True, "scenarios": {"s1": {"pass": False}}})["all_pass"])
+        self.assertEqual(vmp.compare_reports(a, b_ok, gpubench_b={"all_pass": True, "scenarios": {}})["verdict"], "NO_GO")
 
         # 5. Missing parity cases -> BLOCKED
         self.assertEqual(vmp.compare_reports({"parity": {"cases": []}}, b_ok)["verdict"], "BLOCKED")
@@ -395,6 +418,58 @@ class MetalParityHostTests(unittest.TestCase):
             self.assertTrue(Path(out_dir_arg).is_absolute())
             rep = vmp.daily_workload_report_path(Path(out_dir_arg), "nm-v2_s1-20260101-120000")
             self.assertEqual(rep, base.resolve() / "nm-v2_s1-20260101-120000" / "report.json")
+
+        # make_daily_workload_tag sanitizes path traversal & deduplicates repeated scenarios
+        t0 = vmp.make_daily_workload_tag("nm/tag", "../scripts/scenarios/l2_multiapp_heavy.json", "20260101-120000", index=0)
+        t1 = vmp.make_daily_workload_tag("nm/tag", "../scripts/scenarios/l2_multiapp_heavy.json", "20260101-120000", index=1)
+        self.assertNotIn("/", t0)
+        self.assertNotIn("..", t0)
+        self.assertNotEqual(t0, t1)
+
+        # _run_local unlinks stale <tag>-parity-raw.json before running and falls back on malformed JSON
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            stale = out_dir / "t1-parity-raw.json"
+            stale.write_text('{"ok": true, "passed": 16, "failed": 0, "cases": []}', encoding="utf-8")
+            fake_bin = out_dir / "verify_metal_parity"
+            fake_bin.write_bytes(b"fake")
+            ns = argparse.Namespace(out_dir=out_dir, arch="arm64", tag="t1", only=None, no_window=True, json=False)
+
+            def fake_run_crash(cmd, **kwargs):
+                # Stale JSON must already be deleted before child runs
+                self.assertFalse(stale.exists())
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="crash")
+
+            with patch.object(vmp, "compile_parity_suite", return_value=fake_bin), \
+                 patch.object(vmp, "build_mtlb22_fixture", return_value=None), \
+                 patch.object(vmp.subprocess, "run", side_effect=fake_run_crash), \
+                 redirect_stdout(io.StringIO()):
+                rc = vmp._run_local(ns)
+            self.assertEqual(rc, 1)
+            rep_doc = json.loads((out_dir / "t1-report.json").read_text(encoding="utf-8"))
+            self.assertFalse(rep_doc["ok"])
+            self.assertFalse(rep_doc["parity"]["ok"])
+
+        # run --with-macos-apis --json pre-build must redirect stdout to DEVNULL so JSON stdout is not corrupted
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            fake_bin = out_dir / "verify_metal_parity"
+            fake_bin.write_bytes(b"fake")
+            seen_calls: list[tuple[list[str], dict]] = []
+
+            def fake_subproc(cmd, **kwargs):
+                seen_calls.append((list(cmd), dict(kwargs)))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch.object(vmp, "compile_parity_suite", return_value=fake_bin), \
+                 patch.object(vmp, "build_mtlb22_fixture", return_value=None), \
+                 patch.object(vmp, "_run_on_device", return_value=0), \
+                 patch.object(vmp.subprocess, "run", side_effect=fake_subproc):
+                rc = vmp.main(["run", "--no-lease", "--with-macos-apis", "--json", "--out-dir", td])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_calls), 1)
+            self.assertIn("--build-only", seen_calls[0][0])
+            self.assertEqual(seen_calls[0][1].get("stdout"), subprocess.DEVNULL)
 
         # Quote-aware TOML comment stripping preserves '#' inside quoted values
         stripped = vmp._strip_toml_comments('a = "keep#hash" # drop comment\n# full comment\nb = \'also#keep\'\n')

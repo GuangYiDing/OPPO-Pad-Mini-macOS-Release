@@ -394,7 +394,7 @@ def parse_parity_stdout(text: str) -> dict[str, Any]:
     failed = sum(1 for c in cases if c["status"] == "FAIL")
     skipped = sum(1 for c in cases if c["status"] == "SKIP")
     ok = (
-        len(cases) > 0
+        passed > 0
         and failed == 0
         and summary_passed == passed
         and summary_failed == failed
@@ -612,9 +612,13 @@ def extract_opdmark_summary(doc: dict[str, Any]) -> dict[str, Any]:
 def extract_gpubench_summary(doc: dict[str, Any]) -> dict[str, Any]:
     """Normalize an nm-gpubench JSON report into per-scenario pass flags and median latencies."""
     if isinstance(doc.get("scenarios"), dict):
+        sc_map = doc["scenarios"]
+        all_sc_pass = bool(sc_map) and all(
+            isinstance(v, dict) and bool(v.get("pass")) for v in sc_map.values()
+        )
         return {
-            "all_pass": bool(doc.get("all_pass")),
-            "scenarios": doc["scenarios"],
+            "all_pass": bool(doc.get("all_pass")) and all_sc_pass,
+            "scenarios": sc_map,
         }
     scenarios: dict[str, dict[str, Any]] = {}
     for sc in doc.get("scenarios", []):
@@ -738,12 +742,24 @@ def extract_daily_workload_summary(doc: dict[str, Any]) -> dict[str, Any]:
             "error": "unrecognized daily_workload schema (missing phases and metrics)",
         }
     return {
-        "ok": bool(doc.get("ok", True)) and doc.get("smmu_err_max", 0) == 0,
+        "ok": (
+            bool(doc.get("ok", True))
+            and doc.get("smmu_err_max", 0) == 0
+            and doc.get("slo_passed", True) is not False
+        ),
         "steady_power_w": pw,
         "tsens_max_c": tc,
         "smmu_err_max": doc.get("smmu_err_max", 0),
         "slo_passed": doc.get("slo_passed", True),
     }
+
+
+def make_daily_workload_tag(base_tag: str, scenario: str, run_stamp: str, index: int = 0) -> str:
+    """Build a traversal-safe, collision-free --tag for daily_workload.py from an arbitrary scenario name/path."""
+    safe_base = re.sub(r"[^A-Za-z0-9._-]+", "_", str(base_tag)).strip("._") or "run"
+    raw_stem = Path(str(scenario)).stem if str(scenario).strip() else ""
+    safe_sc = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("._") or "scenario"
+    return f"{safe_base}-{index:02d}-{safe_sc}-{run_stamp}"
 
 
 def daily_workload_report_path(dw_base_dir: Path, dw_tag: str) -> Path:
@@ -929,8 +945,8 @@ def compare_reports(
 
     # Optional L2 OPDMark comparison
     opdmark_diff: dict[str, Any] | None = None
-    om_a = opdmark_a or (baseline_a.get("companions") or {}).get("opdmark")
-    om_b = opdmark_b or (candidate_b.get("companions") or {}).get("opdmark")
+    om_a = opdmark_a if opdmark_a is not None else (baseline_a.get("companions") or {}).get("opdmark")
+    om_b = opdmark_b if opdmark_b is not None else (candidate_b.get("companions") or {}).get("opdmark")
     if isinstance(om_b, dict):
         sb_norm = extract_opdmark_summary(om_b)
         sa_norm = extract_opdmark_summary(om_a) if isinstance(om_a, dict) else {"modules": {}}
@@ -955,8 +971,8 @@ def compare_reports(
 
     # Optional L2 nm-gpubench comparison
     gpubench_diff: dict[str, Any] | None = None
-    gb_a = gpubench_a or (baseline_a.get("companions") or {}).get("gpubench")
-    gb_b = gpubench_b or (candidate_b.get("companions") or {}).get("gpubench")
+    gb_a = gpubench_a if gpubench_a is not None else (baseline_a.get("companions") or {}).get("gpubench")
+    gb_b = gpubench_b if gpubench_b is not None else (candidate_b.get("companions") or {}).get("gpubench")
     if isinstance(gb_b, dict):
         gb_norm = extract_gpubench_summary(gb_b)
         ga_norm = extract_gpubench_summary(gb_a) if isinstance(gb_a, dict) else {"scenarios": {}}
@@ -1000,8 +1016,8 @@ def compare_reports(
 
     # Optional L4 bench_low_fps comparison
     low_fps_diff: dict[str, Any] | None = None
-    lf_a = low_fps_a or (baseline_a.get("companions") or {}).get("bench_low_fps")
-    lf_b = low_fps_b or (candidate_b.get("companions") or {}).get("bench_low_fps")
+    lf_a = low_fps_a if low_fps_a is not None else (baseline_a.get("companions") or {}).get("bench_low_fps")
+    lf_b = low_fps_b if low_fps_b is not None else (candidate_b.get("companions") or {}).get("bench_low_fps")
     if isinstance(lf_b, dict):
         lb_norm = extract_low_fps_summary(lf_b)
         la_norm = extract_low_fps_summary(lf_a) if isinstance(lf_a, dict) else {"scenarios": {}}
@@ -1026,8 +1042,8 @@ def compare_reports(
 
     # Optional L4 daily_workload power / thermal SLO check
     daily_diff: dict[str, Any] | None = None
-    dw_b_raw = daily_b or (candidate_b.get("companions") or {}).get("daily_workload")
-    dw_a_raw = daily_a or (baseline_a.get("companions") or {}).get("daily_workload")
+    dw_b_raw = daily_b if daily_b is not None else (candidate_b.get("companions") or {}).get("daily_workload")
+    dw_a_raw = daily_a if daily_a is not None else (baseline_a.get("companions") or {}).get("daily_workload")
     if isinstance(dw_b_raw, dict):
         dw_b = extract_daily_workload_summary(dw_b_raw)
         dw_a = extract_daily_workload_summary(dw_a_raw) if isinstance(dw_a_raw, dict) else None
@@ -1236,12 +1252,13 @@ print(json.dumps({"pids": pids, "ips_count": ips}))
 
 
 def _run_local(args: argparse.Namespace) -> int:
-    out_dir: Path = args.out_dir
+    out_dir: Path = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     bin_path = compile_parity_suite(out_dir / "verify_metal_parity", arch=args.arch)
     mtlb_path = build_mtlb22_fixture(out_dir / "parity_v22.metallib")
 
     parity_json = out_dir / f"{args.tag}-parity-raw.json"
+    parity_json.unlink(missing_ok=True)
     cmd = [str(bin_path), "--json", str(parity_json)]
     if mtlb_path:
         cmd.extend(["--mtlb22", str(mtlb_path)])
@@ -1253,7 +1270,10 @@ def _run_local(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
     elapsed_s = round(time.monotonic() - t0, 2)
-    parsed = json.loads(parity_json.read_text(encoding="utf-8")) if parity_json.is_file() else parse_parity_stdout(res.stdout)
+    try:
+        parsed = json.loads(parity_json.read_text(encoding="utf-8")) if parity_json.is_file() else parse_parity_stdout(res.stdout)
+    except ValueError:
+        parsed = parse_parity_stdout(res.stdout)
 
     report = {
         "schema_version": "1.0",
@@ -1412,8 +1432,8 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
         dw_base_dir = out_dir / "daily"
         dw_base_dir.mkdir(parents=True, exist_ok=True)
         run_stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-        for sc in [s.strip() for s in args.with_daily_workload.split(",") if s.strip()]:
-            dw_tag = f"{args.tag}-{sc}-{run_stamp}"
+        for idx, sc in enumerate([s.strip() for s in args.with_daily_workload.split(",") if s.strip()]):
+            dw_tag = make_daily_workload_tag(args.tag, sc, run_stamp, index=idx)
             dw_cmd = build_daily_workload_cmd(
                 sc,
                 dw_tag=dw_tag,
@@ -1652,6 +1672,7 @@ def main(argv: list[str] | None = None) -> int:
                 [sys.executable, str(ROOT / "scripts" / "verify_macos_apis.py"),
                  "--build-only", "--out-dir", str(out_dir_resolved / "verify-macos-apis")],
                 check=True,
+                stdout=subprocess.DEVNULL,
             )
     if args.no_lease:
         return _run_on_device(args, bin_p, mtlb_p)
