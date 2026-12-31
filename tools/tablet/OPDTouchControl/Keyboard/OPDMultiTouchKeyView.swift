@@ -190,6 +190,7 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidRequestDPadToggle()
     func keyboardViewDidRequestCycleBarEdge()
     func keyboardViewDidRequestExpandKeyboard()
+    func keyboardViewDidRequestLayerSwitch(_ target: OPDKeyboardLayer)
     func keyboardViewDidToggleBarPin()
     func keyboardViewDidSetBarMiniOrb(_ mini: Bool)
     func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect)
@@ -201,6 +202,7 @@ extension OPDKeyboardViewDelegate {
     func keyboardViewDidRequestDPadToggle() {}
     func keyboardViewDidRequestCycleBarEdge() {}
     func keyboardViewDidRequestExpandKeyboard() {}
+    func keyboardViewDidRequestLayerSwitch(_ target: OPDKeyboardLayer) {}
     func keyboardViewDidToggleBarPin() {}
     func keyboardViewDidSetBarMiniOrb(_ mini: Bool) {}
     func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect) {}
@@ -341,7 +343,7 @@ final class OPDMultiTouchKeyView: NSView {
         let scale = window?.backingScaleFactor ?? endpointScale ?? 2.0
         var modSig = 0
         for (bit, st) in modifierTracker.states { modSig ^= (Int(bit) &* 17 &+ st.rawValue) }
-        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isShortcutBar ? 1 : 0)|\(isBarMiniOrb ? 1 : 0)|\(barEdge.rawValue)|\(barSpecialKey.rawValue)|\(barSwapOrbs ? 1 : 0)|\(barSingleKeyIDs.joined(separator: ","))|\(barComboKeyIDs.joined(separator: ","))|\(isDPadExpanded ? 1 : 0)|\(isBarPinned ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
+        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isT9Mode ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isShortcutBar ? 1 : 0)|\(isBarMiniOrb ? 1 : 0)|\(barEdge.rawValue)|\(barSpecialKey.rawValue)|\(barSwapOrbs ? 1 : 0)|\(barSingleKeyIDs.joined(separator: ","))|\(barComboKeyIDs.joined(separator: ","))|\(isDPadExpanded ? 1 : 0)|\(isBarPinned ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
     }
 
     private func ensureStaticKeyplaneCache(shiftEngaged: Bool, cmdEngaged: Bool) -> CGImage? {
@@ -423,6 +425,14 @@ final class OPDMultiTouchKeyView: NSView {
     }
     var isCompactFloating: Bool = false { didSet { if oldValue != isCompactFloating { rebuildLayout() } } }
     var isSplitLayout: Bool = false { didSet { if oldValue != isSplitLayout { rebuildLayout() } } }
+    var isT9Mode: Bool = false {
+        didSet {
+            if oldValue != isT9Mode {
+                invalidateKeyplaneCache()
+                rebuildLayout()
+            }
+        }
+    }
     /// Shortcut bar keyplane: one row of keycaps, plus the D-pad rows above it when expanded.
     var isShortcutBar: Bool = false { didSet { if oldValue != isShortcutBar { rebuildLayout() } } }
     var isBarMiniOrb: Bool = false { didSet { if oldValue != isBarMiniOrb { rebuildLayout() } } }
@@ -1009,7 +1019,8 @@ final class OPDMultiTouchKeyView: NSView {
                 isPortrait: isPortrait,
                 landscapeStyle: landscapeStyle,
                 contextKind: inputContextKind,
-                keymap: kanaPlane ? nil : systemKeymap
+                keymap: kanaPlane ? nil : systemKeymap,
+                isT9Mode: isT9Mode
             )
 
             let usableH = max(b.height - padTop - padBottom - grabberH, 80)
@@ -1078,7 +1089,8 @@ final class OPDMultiTouchKeyView: NSView {
                 let localized = currentLayer == .letters && !kanaPlane && systemKeymap?.isQWERTY == false
                 let isL = lbl.count == 1 && lbl.first?.isLetter == true
                 return OPDEngineKeyRect(id: cell.spec.id, primaryChar: localized ? lbl : lbl.lowercased(),
-                                        shiftedChar: localized ? shifted : nil, flickChar: isCompactFloating ? nil : flickLbl,
+                                        shiftedChar: localized ? shifted : nil,
+                                        flickChar: (isCompactFloating || isT9Mode) ? nil : flickLbl,
                                         isLetter: isL, isCharacter: true, hitFrame: cell.frame)
             case .space:
                 return OPDEngineKeyRect(id: cell.spec.id, primaryChar: " ", isSpace: true, isCharacter: false, hitFrame: cell.frame)
@@ -1687,7 +1699,11 @@ final class OPDMultiTouchKeyView: NSView {
 
         case .layerSwitch(let target, _):
             contacts[id] = contact
-            currentLayer = target
+            if isT9Mode {
+                delegate?.keyboardViewDidRequestLayerSwitch(target)
+            } else {
+                currentLayer = target
+            }
 
         case .emoji:
             contacts[id] = contact
@@ -2317,8 +2333,9 @@ final class OPDMultiTouchKeyView: NSView {
             case .emitChar(let keyID, let text, let isFlick, let uppercase):
                 guard let cell = cellByID[keyID],
                       case .character(let usage, let primaryShift, _, _, _, let flickUsage, let flickShift, _) = cell.spec.role else { continue }
-                let outUsage = (isFlick ? flickUsage : nil) ?? usage
-                let needShift = isFlick ? flickShift : (primaryShift || uppercase || isShiftPhysuallyHeld())
+                let useFlick = isFlick && !isT9Mode
+                let outUsage = (useFlick ? flickUsage : nil) ?? usage
+                let needShift = useFlick ? flickShift : (primaryShift || uppercase || isShiftPhysuallyHeld())
                 let mods = (modifierTracker.stickyMask() & ~OPDHidMod.shift) | (needShift ? OPDHidMod.shift : 0)
                 if outUsage == 0 {
                     delegate?.keyboardViewDidTypeUnicodeText(text)
@@ -2746,6 +2763,7 @@ final class OPDMultiTouchKeyView: NSView {
         other.japaneseMode = japaneseMode
         other.smallKana = smallKana
         other.currentLayer = currentLayer
+        other.isT9Mode = isT9Mode
         other.modifierTracker = modifierTracker
         other.isCapsLockOn = isCapsLockOn
         other.isCompactFloating = floating
@@ -2853,7 +2871,8 @@ final class OPDMultiTouchKeyView: NSView {
             }
             return nil
         }
-        if isCompactFloating && [.globe, .dictation, .dismiss].contains(cell.spec.role) { return nil }
+        if isCompactFloating && [.globe, .dictation].contains(cell.spec.role) { return nil }
+        if isCompactFloating && cell.spec.role == .dismiss && !isT9Mode { return nil }
         if cursorTrackpadActive { return CGColor(gray: 1, alpha: isDarkAppearance ? 0.08 : 0.32) }
         if usesAccent(cell) {
             return nsColor(pressed ? palette.accentKeyPressedBg : palette.accentKeyBg).cgColor
@@ -3147,7 +3166,7 @@ final class OPDMultiTouchKeyView: NSView {
                 drawCenteredText(mainText, in: gr, font: .systemFont(ofSize: size), color: fgColor)
                 return
             }
-            let guide = isCompactFloating ? nil : flickLabel
+            let guide = (isCompactFloating || isT9Mode) ? nil : flickLabel
             let punctuation = (cell.spec.id == "comma" || cell.spec.id == "dot") && label.first?.isPunctuation == true && guide != nil
             let mainSize = min(isCompactFloating ? 23 : 21, gr.height * (isCompactFloating ? 0.65 : 0.48))
             let mainFont = NSFont.systemFont(ofSize: mainSize)

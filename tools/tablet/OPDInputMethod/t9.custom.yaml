@@ -1,0 +1,15 @@
+# Vanilla T9 patch: use built-in speller + script_translator only.
+# Avoids optional t9_processor and Lua translators while keeping rime_ice as default.
+patch:
+  engine/processors:
+    - ascii_composer
+    - recognizer
+    - key_binder
+    - speller
+    - punctuator
+    - selector
+    - navigator
+    - express_editor
+  engine/translators:
+    - punct_translator
+    - script_translator

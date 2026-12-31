@@ -1020,6 +1020,8 @@ private final class OPDKeyboardMorph: NSView {
         bar.contextKind = toolbar.contextKind
         bar.quickTypeCandidates = toolbar.quickTypeCandidates
         bar.candidateState = toolbar.candidateState
+        bar.t9Available = toolbar.t9Available
+        bar.t9Enabled = toolbar.t9Enabled
         bar.isFloating = fromFloating
         addSubview(bar)
         stage.addSubview(self)
@@ -1147,6 +1149,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private static let prefKeyBarSingleKeys = "KbdBarSingleKeys"
     private static let prefKeyBarComboKeys = "KbdBarComboKeys"
     private static let prefKeyBarSwapOrbs = "KbdBarSwapOrbs"
+    private static let prefKeyT9Preferred = "KbdT9Preferred"
     private static let prefKeyLockPinLength = "KbdLockPinLength"
     private static let prefKeyLockFieldDoubleTap = "KbdLockFieldDoubleTapEnabled"
     private static let prefKeyShowLockToggleCapsule = "KbdShowLockToggleCapsule"
@@ -1512,6 +1515,18 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private let precisionAssist = OPDPrecisionLongPressAssist()
     private var imeIPC: OPDDatagramEndpoint?
     private var lastIMEPongTime: CFTimeInterval = 0
+    private(set) var t9Available: Bool = false
+    private(set) var t9Enabled: Bool = false
+    private var t9SavedPresentationMode: OPDKeyboardPresentationMode?
+    private var t9SavedLayer: OPDKeyboardLayer?
+    private var t9PendingSchemaID: String?
+    private var t9PendingSchemaGeneration: UInt64?
+    private var t9PendingLayer: OPDKeyboardLayer?
+    private var t9Preferred = false
+    private var t9AutoRestoreAttempted = false
+    private var t9AutoRestoreSuppressed = false
+    private var t9AutoEligible = false
+    private var t9LastCapabilityGeneration: UInt64 = 0
     private var isCandidateGridExpanded: Bool = false
     /// Shortcut bar: independent floating D-pad island expanded above the D-pad key.
     private var isDPadExpanded: Bool = false {
@@ -2489,6 +2504,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         focusMonitor?.onFocusedElementChanged = { [weak self] ctxKind in
             guard let self else { return }
+            self.exitT9Presentation(sendSchema: true)
+            self.t9Available = false
+            self.topBarView.t9Available = false
             self.keyView.clearTypedContext()
             self.keyView.clearOneShotModifiers()
             self.quickType.clear()
@@ -2523,6 +2541,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             self.keyView.isChineseActive = self.inputSources.isChineseActive
             self.keyView.isCapsLockOn = self.inputSources.isCapsLockOn
             self.topBarView.isChineseActive = self.inputSources.isChineseActive
+            if !self.inputSources.currentSourceID.lowercased().contains("opdrime") {
+                self.updateT9AutoEligibility(false)
+                self.exitT9Presentation(sendSchema: true)
+                self.t9Available = false
+                self.topBarView.t9Available = false
+            }
             if self.inputSources.isChineseActive {
                 self.quickType.clear()
                 if self.inputSources.currentSourceID.lowercased().contains("opdrime") {
@@ -2581,6 +2605,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.floatingOrigin = nil
+                if let sf = opdBuiltinNSScreen(displayID: self.bridge?.builtinDisplayID ?? 0)?.frame {
+                    self.keyView.isPortrait = sf.height >= sf.width
+                }
+                if self.t9Enabled && !self.nativeLockSpaceActive && !self.keyView.isPortrait,
+                   self.presentationMode == .docked {
+                    // Keep the active T9 plane compact after a portrait -> landscape rotation.
+                    // t9SavedPresentationMode remains .docked so exiting T9 restores the user's mode.
+                    self.setPresentationModeTemporarily(.floating)
+                }
                 if self.isVisible {
                     self.relayoutPanel(animated: false)
                 }
@@ -2685,6 +2718,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     private func loadPreferences() {
         let ud = UserDefaults.standard
+        if ud.object(forKey: Self.prefKeyT9Preferred) != nil {
+            t9Preferred = ud.bool(forKey: Self.prefKeyT9Preferred)
+        }
         if ud.object(forKey: Self.prefKeyTheme) != nil {
             themeMode = OPDKeyboardThemeMode(rawValue: ud.integer(forKey: Self.prefKeyTheme)) ?? .system
         }
@@ -3147,6 +3183,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         lockStatusQueryGeneration &+= 1
         lockSubmittedVerifySequence &+= 1
         cancelInFlightLockVerify()
+        exitT9Presentation(sendSchema: true)
+        t9Available = false
+        topBarView.t9Available = false
         lockKeyboardAttached = false
         lockShowingClassicKeyboard = false
         isVisible = false
@@ -3412,6 +3451,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         // temporary full-keyboard expansion from the shortcut bar; explicit mode selections
         // (such as CLI `"floating"` / `"split"` while hidden) are preserved.
         if !isVisible {
+            t9AutoRestoreAttempted = false
+            t9AutoRestoreSuppressed = false
+            t9AutoEligible = false
+            t9LastCapabilityGeneration = 0
             let target = modeState.modeForFreshShow(isLockScreen: nativeLockSpaceActive)
             if presentationMode != target {
                 isSyncingModeState = true
@@ -3821,9 +3864,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             isBarPinned = false
             isBarMiniOrb = false
         }
+        t9AutoEligible = false
         hideMiniOrbDropZone()
         hideMiniOrbHint()
         isDPadExpanded = false
+        exitT9Presentation(sendSchema: true)
+        t9Available = false
+        topBarView.t9Available = false
         dismissPopover()
         keyboardViewDidHideCallout()
         calloutPanel.orderOut(nil)
@@ -4253,6 +4300,20 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             return
         }
         if modeState.shouldCollapseToBarOnDismiss(collapseToBar: collapseToBar, isLockScreen: nativeLockSpaceActive) {
+            let hadT9 = t9Enabled || t9PendingSchemaID == OPDT9Policy.schemaID || t9SavedLayer != nil
+            t9AutoEligible = false
+            t9AutoRestoreSuppressed = true
+            if hadT9 {
+                exitT9Presentation(sendSchema: true)
+                t9Available = false
+                topBarView.t9Available = false
+                keyView.resetAllInputState(sendClear: true)
+                clearSystemCandidates()
+                quickType.clear()
+                imeIPC?.send(.clearComposition)
+                handleCandidateSnapshot(.empty)
+                topBarView.quickTypeCandidates = []
+            }
             isSyncingModeState = true
             presentationMode = .bar
             isSyncingModeState = false
@@ -4640,10 +4701,168 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     // MARK: - Context Sync & OPDInputMethod IPC
 
+    private func t9Allowed(t9Available: Bool) -> Bool {
+        OPDT9Policy.canEnable(
+            t9Available: t9Available,
+            inputSourceID: inputSources.currentSourceID,
+            isPasswordContext: keyView.inputContextKind == .password,
+            secureEventInputEnabled: inputSources.isSecureEventInputEnabled,
+            lockScreenActive: nativeLockSpaceActive,
+            externalKeyboardConnected: bridge?.hasExternalHardwareKeyboard ?? false
+        )
+    }
+
+    private func setPresentationModeTemporarily(_ mode: OPDKeyboardPresentationMode) {
+        guard presentationMode != mode else { return }
+        let previousSuppression = suppressPresentationModePersistence
+        suppressPresentationModePersistence = true
+        presentationMode = mode
+        suppressPresentationModePersistence = previousSuppression
+    }
+
+    private func enableT9Presentation() {
+        guard !t9Enabled else { return }
+        t9SavedPresentationMode = presentationMode
+        t9SavedLayer = keyView.currentLayer
+        keyView.clearOneShotModifiers()
+        keyView.currentLayer = .letters
+        keyView.isT9Mode = true
+        t9Enabled = true
+        topBarView.t9Enabled = true
+        let t9Mode = OPDT9PresentationPolicy.targetMode(
+            for: presentationMode,
+            isLockScreen: nativeLockSpaceActive,
+            isPortrait: keyView.isPortrait
+        )
+        if t9Mode != presentationMode {
+            setPresentationModeTemporarily(t9Mode)
+        }
+    }
+
+    private func restoreT9Presentation(targetLayer: OPDKeyboardLayer? = nil) {
+        keyView.currentLayer = targetLayer ?? t9SavedLayer ?? keyView.currentLayer
+        keyView.isT9Mode = false
+        t9Enabled = false
+        topBarView.t9Enabled = false
+        let restoredMode = OPDT9PresentationPolicy.restoredMode(
+            saved: t9SavedPresentationMode,
+            fallback: presentationMode
+        )
+        if restoredMode != presentationMode {
+            setPresentationModeTemporarily(restoredMode)
+        }
+        t9SavedPresentationMode = nil
+        t9SavedLayer = nil
+    }
+
+    private func rememberT9Preference(_ preferred: Bool) {
+        t9Preferred = preferred
+        UserDefaults.standard.set(preferred, forKey: Self.prefKeyT9Preferred)
+    }
+
+    private func exitT9Presentation(sendSchema: Bool, waitForSchema: Bool = false) {
+        let hadT9 = t9Enabled || t9PendingSchemaID == OPDT9Policy.schemaID || t9SavedLayer != nil
+        let generation = topBarView.candidateState.generation
+        if sendSchema && hadT9 && generation > 0 {
+            imeIPC?.send(.selectSchema(schemaID: OPDT9Policy.baseSchemaID, generation: 0))
+            t9PendingSchemaID = OPDT9Policy.baseSchemaID
+            t9PendingSchemaGeneration = generation
+        } else if !sendSchema {
+            if t9PendingSchemaID != OPDT9Policy.baseSchemaID {
+                t9PendingSchemaID = nil
+                t9PendingSchemaGeneration = nil
+            }
+        } else if hadT9 {
+            t9PendingSchemaID = nil
+            t9PendingSchemaGeneration = nil
+        }
+        if !waitForSchema {
+            t9PendingLayer = nil
+            restoreT9Presentation()
+        }
+    }
+
+    private func requestT9ModeToggle(explicit: Bool = true) {
+        guard keyView.inputContextKind != .password,
+              !inputSources.isSecureEventInputEnabled,
+              !nativeLockSpaceActive,
+              bridge?.hasExternalHardwareKeyboard != true else { return }
+        if t9Enabled {
+            if explicit {
+                rememberT9Preference(false)
+                t9AutoRestoreSuppressed = true
+            }
+            exitT9Presentation(sendSchema: true, waitForSchema: true)
+            return
+        }
+        guard t9Available, t9Allowed(t9Available: true) else { return }
+        let generation = topBarView.candidateState.generation
+        guard generation > 0 else { return }
+        t9PendingSchemaID = OPDT9Policy.schemaID
+        t9PendingSchemaGeneration = generation
+        if explicit {
+            rememberT9Preference(true)
+            t9AutoRestoreSuppressed = false
+        }
+        imeIPC?.send(.selectSchema(schemaID: OPDT9Policy.schemaID, generation: generation))
+    }
+
+    private func updateT9AutoEligibility(_ eligible: Bool) {
+        if !eligible {
+            t9AutoEligible = false
+            return
+        }
+        guard !t9AutoEligible else { return }
+        t9AutoEligible = true
+        t9AutoRestoreAttempted = false
+        t9AutoRestoreSuppressed = false
+        t9LastCapabilityGeneration = 0
+    }
+
+    private func maybeAutoRestoreT9(from snap: OPDCandidateSnapshot) {
+        let eligible = OPDT9PresentationPolicy.allowsAutoRestore(
+            isVisible: isVisible,
+            presentationMode: presentationMode,
+            t9Available: snap.t9Available
+        ) && t9Allowed(t9Available: snap.t9Available)
+        updateT9AutoEligibility(eligible)
+        guard eligible,
+              snap.t9Available,
+              snap.schemaID == OPDT9Policy.baseSchemaID,
+              snap.generation > 0,
+              snap.generation > t9LastCapabilityGeneration else { return }
+        t9LastCapabilityGeneration = snap.generation
+        guard t9Preferred, !t9Enabled, t9PendingSchemaID == nil,
+              !t9AutoRestoreAttempted, !t9AutoRestoreSuppressed else { return }
+        t9AutoRestoreAttempted = true
+        requestT9ModeToggle(explicit: false)
+    }
+
+    func keyboardViewDidRequestLayerSwitch(_ target: OPDKeyboardLayer) {
+        guard t9Enabled, target != .letters else { return }
+        t9PendingLayer = target
+        t9AutoRestoreSuppressed = true
+        exitT9Presentation(sendSchema: true, waitForSchema: true)
+    }
+
     private func applyContextKind(_ kind: OPDInputContextKind) {
         let effectiveKind: OPDInputContextKind = (inputSources.isSecureEventInputEnabled || nativeLockSpaceActive) ? .password : kind
         keyView.inputContextKind = effectiveKind
         topBarView.contextKind = effectiveKind
+        if effectiveKind == .password {
+            updateT9AutoEligibility(false)
+            t9Available = false
+            topBarView.t9Available = false
+            exitT9Presentation(sendSchema: true)
+        } else {
+            let contextAllowsT9 = t9Allowed(t9Available: true)
+            if !contextAllowsT9 {
+                updateT9AutoEligibility(false)
+                t9Available = false
+                topBarView.t9Available = false
+                exitT9Presentation(sendSchema: topBarView.candidateState.generation > 0)
+            }
+        }
         if effectiveKind == .password || effectiveKind == .terminal || effectiveKind == .url {
             quickType.clear()
             topBarView.quickTypeCandidates = []
@@ -4664,6 +4883,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func notifyExternalKeyboardChanged(_ connected: Bool) {
+        if connected {
+            updateT9AutoEligibility(false)
+            exitT9Presentation(sendSchema: true)
+            t9Available = false
+            topBarView.t9Available = false
+            topBarView.candidateState = topBarView.candidateState.suppressingT9Fields()
+        }
         imeIPC?.send(.externalKeyboardState(connected: connected))
         refreshLockToggleVisibility()
     }
@@ -4870,8 +5096,79 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     private func handleCandidateSnapshot(_ snap: OPDCandidateSnapshot) {
-        let suppressed = !isVisible || keyView.inputContextKind == .password || inputSources.isSecureEventInputEnabled || nativeLockSpaceActive
-        let effective = suppressed ? .empty : snap
+        let hardSuppressed = !isVisible || keyView.inputContextKind == .password ||
+            inputSources.isSecureEventInputEnabled || nativeLockSpaceActive
+        let effective: OPDCandidateSnapshot
+        if hardSuppressed {
+            updateT9AutoEligibility(false)
+            t9Available = false
+            topBarView.t9Available = false
+            exitT9Presentation(sendSchema: true)
+            effective = .empty
+        } else {
+            let allowed = t9Allowed(t9Available: snap.t9Available)
+            t9Available = allowed
+            topBarView.t9Available = allowed
+            if !allowed {
+                updateT9AutoEligibility(false)
+                exitT9Presentation(sendSchema: true)
+                effective = snap.suppressingT9Fields()
+            } else {
+                if snap.schemaID == OPDT9Policy.baseSchemaID {
+                    let pendingResponseIsFresh = OPDT9Policy.acceptsBaseSchemaResponse(
+                        responseGeneration: snap.generation,
+                        pendingGeneration: t9PendingSchemaGeneration
+                    )
+                    if pendingResponseIsFresh && OPDT9Policy.shouldClearPendingSchema(
+                        afterResponse: snap.schemaID,
+                        pendingSchemaID: t9PendingSchemaID
+                    ) {
+                        t9PendingSchemaID = nil
+                        t9PendingSchemaGeneration = nil
+                        let requestedLayer = t9PendingLayer
+                        t9PendingLayer = nil
+                        restoreT9Presentation(targetLayer: requestedLayer)
+                    } else if t9PendingSchemaID != OPDT9Policy.baseSchemaID {
+                        restoreT9Presentation()
+                    }
+                    effective = snap.suppressingT9Fields()
+                } else if OPDT9Policy.acceptsFreshSchemaResponse(
+                    schemaID: snap.schemaID,
+                    pendingSchemaID: t9PendingSchemaID,
+                    active: t9Enabled,
+                    responseGeneration: snap.generation,
+                    pendingGeneration: t9PendingSchemaGeneration
+                ) {
+                    t9PendingSchemaID = nil
+                    t9PendingSchemaGeneration = nil
+                    enableT9Presentation()
+                    effective = snap
+                } else {
+                    if OPDT9Policy.shouldRequestT9Exit(
+                        schemaID: snap.schemaID,
+                        active: t9Enabled,
+                        responseGeneration: snap.generation,
+                        pendingSchemaID: t9PendingSchemaID,
+                        pendingGeneration: t9PendingSchemaGeneration
+                    ) {
+                        imeIPC?.send(.selectSchema(schemaID: OPDT9Policy.baseSchemaID, generation: 0))
+                        t9PendingSchemaID = OPDT9Policy.baseSchemaID
+                        t9PendingSchemaGeneration = snap.generation
+                    }
+                    if OPDT9Policy.shouldClearPendingSchema(
+                        afterResponse: snap.schemaID,
+                        pendingSchemaID: t9PendingSchemaID
+                    ) {
+                        t9PendingSchemaID = nil
+                        t9PendingSchemaGeneration = nil
+                    }
+                    if t9PendingSchemaID != OPDT9Policy.baseSchemaID {
+                        restoreT9Presentation()
+                    }
+                    effective = snap.suppressingT9Fields()
+                }
+            }
+        }
         // Update ONLY topBarView (and candidateGridView only when expanded) — 0 keyplane bitmap rebuilds!
         topBarView.candidateState = effective
         if isCandidateGridExpanded && candidateGridView.candidateState != effective {
@@ -4880,6 +5177,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if !effective.isComposing && isCandidateGridExpanded {
             setCandidateGridExpanded(false)
         }
+        maybeAutoRestoreT9(from: snap)
     }
 
     private func setCandidateGridExpanded(_ expanded: Bool) {
@@ -4933,6 +5231,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             let partialCount = quickType.currentPartialWord.count
             keyView.replaceTrailingPartialWord(charsToDelete: partialCount, with: text)
             quickType.clear()
+        case .toggleT9:
+            requestT9ModeToggle()
         case .openMoreMenu:
             keyboardViewDidRequestComboDeck(anchorRectInScreen: anchorRectInScreen)
         case .spacer:
@@ -4960,6 +5260,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if isCandidateGridExpanded {
             setCandidateGridExpanded(false)
         }
+    }
+
+    func topBarDidSelectT9Alternative(syllable: String, generation: UInt64) {
+        guard t9Enabled,
+              OPDT9Policy.acceptsGeneration(generation, current: topBarView.candidateState.generation),
+              t9Allowed(t9Available: true),
+              topBarView.candidateState.t9Alternatives?.contains(syllable) == true else { return }
+        imeIPC?.send(.applyT9SyllableFilter(syllable: syllable, generation: generation))
     }
 
     func topBarDidTapPreeditRaw() {
