@@ -640,10 +640,13 @@ bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *
     }
 
     refusal = "no memory, or did not start";
-    // Identify as internal virtual SSD so Disk Arbitration does not defer mounts or unmount App cryptex.
+    // Identify as internal UFS SSD (matching Opd2515UfsBlockDevice) so Disk Arbitration does not
+    // defer mounts or unmount App cryptex, and XNU's vfs_init_io_attributes() does not see
+    // DKIOCISVIRTUAL and mark SystemOS / AppCryptex with MNT_REMOVABLE | MNTK_VIRTUALDEV
+    // (which triggers kTCCServiceSystemPolicyRemovableVolumes denials and breaks sandboxed XPC).
     if (OSDictionary *proto = OSDictionary::withCapacity(2)) {
         OSString *loc = OSString::withCString(kIOPropertyInternalKey);
-        OSString *ic = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
+        OSString *ic = OSString::withCString("UFS");
         if (loc && ic && proto->setObject(kIOPropertyPhysicalInterconnectLocationKey, loc) &&
             proto->setObject(kIOPropertyPhysicalInterconnectTypeKey, ic)) {
             setProperty(kIOPropertyProtocolCharacteristicsKey, proto);
