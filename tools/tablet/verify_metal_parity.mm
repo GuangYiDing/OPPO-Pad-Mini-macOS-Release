@@ -1872,9 +1872,12 @@ static void testP16_SerialOrderBarrierAndFuncConst(id<MTLDevice> dev, id<MTLComm
     }
 
     // Subtest A: 8 serial dispatches mutating same declared buffer
-    id<MTLComputePipelineState> pStep = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"step_recur"] error:&err];
-    id<MTLComputePipelineState> pWr = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"write_tex"] error:&err];
-    id<MTLComputePipelineState> pRd = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"read_tex"] error:&err];
+    id<MTLFunction> fStep = [lib newFunctionWithName:@"step_recur"];
+    id<MTLFunction> fWr = [lib newFunctionWithName:@"write_tex"];
+    id<MTLFunction> fRd = [lib newFunctionWithName:@"read_tex"];
+    id<MTLComputePipelineState> pStep = fStep ? [dev newComputePipelineStateWithFunction:fStep error:&err] : nil;
+    id<MTLComputePipelineState> pWr = fWr ? [dev newComputePipelineStateWithFunction:fWr error:&err] : nil;
+    id<MTLComputePipelineState> pRd = fRd ? [dev newComputePipelineStateWithFunction:fRd error:&err] : nil;
     if (!pStep || !pWr || !pRd) {
         recordCase(kId, "FAIL", msSince(t0), "compute pipeline creation failed");
         return;

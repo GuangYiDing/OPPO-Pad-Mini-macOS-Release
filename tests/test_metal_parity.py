@@ -317,12 +317,25 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertEqual(res_go["verdict"], "GO", res_go)
         self.assertIn("NMAdrenoMetal", vmp.render_compare_markdown(res_go))
 
-        # 1. Parity regression / missing case / non-zero exit_code -> NO_GO
+        # 1. Parity regression / missing case / non-zero exit_code / all-SKIP / ok==False / invalid status -> NO_GO
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", overrides={"P01_CoreImage_RuntimeKernel_Drawable": "FAIL"}))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", overrides={"P04_DepthStencil_FeedbackRead": "OMIT"}))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", exit_code=139))["verdict"], "NO_GO")
+        all_skip_map = {cid: "SKIP" for cid in vmp.EXPECTED_PARITY_CASES}
+        a_skip = _make_report("NativeAdrenoMetal", overrides=all_skip_map)
+        b_skip = _make_report("NMAdrenoMetal", overrides=all_skip_map)
+        self.assertEqual(vmp.compare_reports(a_skip, b_skip)["verdict"], "NO_GO")
+        b_parity_false = _make_report("NMAdrenoMetal", companions=comp_b_ok)
+        b_parity_false["parity"]["ok"] = False
+        self.assertEqual(vmp.compare_reports(a, b_parity_false)["verdict"], "NO_GO")
+        b_top_false = _make_report("NMAdrenoMetal", companions=comp_b_ok)
+        b_top_false["ok"] = False
+        self.assertEqual(vmp.compare_reports(a, b_top_false)["verdict"], "NO_GO")
+        a_one_skip = _make_report("NativeAdrenoMetal", overrides={"P06_XR10_WideColor_BGR10_XR": "SKIP"})
+        b_bad_stat = _make_report("NMAdrenoMetal", overrides={"P06_XR10_WideColor_BGR10_XR": "ERROR"})
+        self.assertEqual(vmp.compare_reports(a_one_skip, b_bad_stat)["verdict"], "NO_GO")
 
-        # 2. Tablet run without serial verification (--no-serial) or missing serial_after / health_check must fail closed
+        # 2. Tablet run without serial verification (--no-serial) or missing serial_check / serial_after / health_check must fail closed
         b_noser = _make_report("NMAdrenoMetal", smmu_err=None, companions=comp_b_ok)
         self.assertEqual(vmp.compare_reports(a, b_noser)["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, b_noser, allow_no_serial=True)["verdict"], "GO")
@@ -331,6 +344,15 @@ class MetalParityHostTests(unittest.TestCase):
         b_missing_ser.pop("serial_after")
         self.assertEqual(vmp.compare_reports(a, b_missing_ser)["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, b_missing_ser, allow_no_serial=True)["verdict"], "GO")
+
+        b_missing_ser_chk = _make_report("NMAdrenoMetal", companions=comp_b_ok)
+        b_missing_ser_chk.pop("serial_check")
+        self.assertEqual(vmp.compare_reports(a, b_missing_ser_chk)["verdict"], "NO_GO")
+        self.assertEqual(vmp.compare_reports(a, b_missing_ser_chk, allow_no_serial=True)["verdict"], "GO")
+
+        b_fsr_fault = _make_report("NMAdrenoMetal", companions=comp_b_ok)
+        b_fsr_fault["serial_after"]["cb0_fsr"] = 0x40000002
+        self.assertEqual(vmp.compare_reports(a, b_fsr_fault)["verdict"], "NO_GO")
 
         b_missing_health = _make_report("NMAdrenoMetal", companions=comp_b_ok)
         b_missing_health["health_check"] = None
@@ -366,11 +388,22 @@ class MetalParityHostTests(unittest.TestCase):
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, daily_workload={})))["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, _make_report("NMAdrenoMetal", companions=dict(comp_b_ok, daily_workload={"phases": []})))["verdict"], "NO_GO")
 
-        # Explicit empty {} CLI overrides MUST NOT fall back to passing embedded companions
+        # Explicit empty {} and non-dict CLI overrides MUST NOT fall back to passing embedded companions
         self.assertEqual(vmp.compare_reports(a, b_ok, daily_b={})["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, b_ok, opdmark_b={})["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, b_ok, gpubench_b={})["verdict"], "NO_GO")
         self.assertEqual(vmp.compare_reports(a, b_ok, low_fps_b={})["verdict"], "NO_GO")
+        for bad_val in ([], False, "error"):
+            self.assertEqual(vmp.compare_reports(a, b_ok, opdmark_b=bad_val)["verdict"], "NO_GO")
+            self.assertEqual(vmp.compare_reports(a, b_ok, gpubench_b=bad_val)["verdict"], "NO_GO")
+            self.assertEqual(vmp.compare_reports(a, b_ok, low_fps_b=bad_val)["verdict"], "NO_GO")
+            self.assertEqual(vmp.compare_reports(a, b_ok, daily_b=bad_val)["verdict"], "NO_GO")
+
+        # daily_workload report with slo_result.passed=True but meta.invariants.ok=False (pid_drift/new_ips) must fail closed
+        dw_inv_fail = _real_daily_workload_report(power_mw=4200.0, temp_max_c=57.0, slo_passed=True)
+        dw_inv_fail["meta"] = {"invariants": {"ok": False, "pid_drift": {"WindowServer": [120, 456]}, "new_ips": 1, "smmu_err_delta": 0}}
+        self.assertFalse(vmp.extract_daily_workload_summary(dw_inv_fail)["ok"])
+        self.assertEqual(vmp.compare_reports(a, b_ok, daily_b=dw_inv_fail)["verdict"], "NO_GO")
 
         # Pre-normalized gpubench dict with empty scenarios or a failing scenario must fail closed
         self.assertFalse(vmp.extract_gpubench_summary({"all_pass": True, "scenarios": {}})["all_pass"])
@@ -419,12 +452,63 @@ class MetalParityHostTests(unittest.TestCase):
             rep = vmp.daily_workload_report_path(Path(out_dir_arg), "nm-v2_s1-20260101-120000")
             self.assertEqual(rep, base.resolve() / "nm-v2_s1-20260101-120000" / "report.json")
 
-        # make_daily_workload_tag sanitizes path traversal & deduplicates repeated scenarios
+        # sanitize_tag & make_daily_workload_tag block path traversal ('/' and '..') & deduplicate repeated scenarios
+        self.assertNotIn("/", vmp.sanitize_tag("../../nm/r1"))
+        self.assertNotIn("..", vmp.sanitize_tag("../../nm/r1"))
         t0 = vmp.make_daily_workload_tag("nm/tag", "../scripts/scenarios/l2_multiapp_heavy.json", "20260101-120000", index=0)
         t1 = vmp.make_daily_workload_tag("nm/tag", "../scripts/scenarios/l2_multiapp_heavy.json", "20260101-120000", index=1)
         self.assertNotIn("/", t0)
         self.assertNotIn("..", t0)
         self.assertNotEqual(t0, t1)
+
+        # _run_on_device survives TimeoutExpired & malformed companion JSON, still collecting post-run telemetry & writing report
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            fake_bin = out_dir / "verify_metal_parity"
+            fake_bin.write_bytes(b"fake")
+            serial_calls: list[int] = []
+            health_calls: list[int] = []
+
+            def fake_serial():
+                serial_calls.append(1)
+                return vmp.parse_serial_snapshot(REAL_SERIAL_BEFORE if len(serial_calls) == 1 else REAL_SERIAL_AFTER_OK)
+
+            def fake_health(_target):
+                health_calls.append(1)
+                return {"pids": {d: 100 + i for i, d in enumerate(vmp.WATCHED_DAEMONS)}, "ips_count": 0}
+
+            def fake_subproc_timeout(cmd, **kwargs):
+                if isinstance(cmd, list) and cmd[0] == "ssh" and "cat >" in cmd[-1]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if isinstance(cmd, list) and cmd[0] == "ssh" and vmp.REMOTE_BIN in cmd[-1] and "rm -f /tmp/opd2515_verify_metal_parity.json;" in cmd[-1]:
+                    raise subprocess.TimeoutExpired(cmd, 240, output="partial", stderr="hung")
+                if isinstance(cmd, list) and len(cmd) > 1 and "bench_low_fps.py" in cmd[1]:
+                    lf_tag = cmd[cmd.index("--tag") + 1]
+                    (out_dir / f"{lf_tag}.json").write_text("{truncated-json", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            ns_dev = argparse.Namespace(
+                out_dir=out_dir, tag="../../nm/r1", host="fe80::1%en1", only=None,
+                no_window=True, no_serial=False, json=False,
+                with_macos_apis=False, with_opdmark=False, opdmark_bin="",
+                with_gpubench=None, with_glcheck=None, with_low_fps=True,
+                with_daily_workload=None,
+            )
+            with patch.object(vmp, "_read_serial_snapshot", side_effect=fake_serial), \
+                 patch.object(vmp, "_read_remote_health", side_effect=fake_health), \
+                 patch.object(vmp.subprocess, "run", side_effect=fake_subproc_timeout), \
+                 redirect_stdout(io.StringIO()):
+                rc_dev = vmp._run_on_device(ns_dev, fake_bin, None)
+            self.assertEqual(rc_dev, 1)
+            self.assertEqual(len(serial_calls), 2)
+            self.assertEqual(len(health_calls), 2)
+            safe_rep = out_dir / f"{vmp.sanitize_tag('../../nm/r1')}-report.json"
+            self.assertTrue(safe_rep.is_file())
+            rep_j = json.loads(safe_rep.read_text(encoding="utf-8"))
+            self.assertEqual(rep_j["exit_code"], 124)
+            self.assertFalse(rep_j["ok"])
+            self.assertFalse(rep_j["companions"]["bench_low_fps"]["ok"])
 
         # _run_local unlinks stale <tag>-parity-raw.json before running and falls back on malformed JSON
         with tempfile.TemporaryDirectory() as td:

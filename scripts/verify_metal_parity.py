@@ -720,13 +720,26 @@ def extract_daily_workload_summary(doc: dict[str, Any]) -> dict[str, Any]:
                 smmu_max = max(smmu_max, sm)
         slo = doc.get("slo_result") if isinstance(doc.get("slo_result"), dict) else {}
         slo_ok = slo.get("passed", True) is not False
+        meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
+        inv = meta.get("invariants") if isinstance(meta.get("invariants"), dict) else None
+        inv_ok = True
+        if inv is not None:
+            inv_ok = (
+                inv.get("ok") is not False
+                and inv.get("smmu_err_delta", 0) in (None, 0)
+                and inv.get("new_ips", 0) in (None, 0)
+                and not bool(inv.get("pid_drift"))
+            )
+            if isinstance(inv.get("smmu_err_delta"), int) and inv["smmu_err_delta"] > 0:
+                smmu_max = max(smmu_max, inv["smmu_err_delta"])
         has_metrics = max_power_w is not None or max_temp_c is not None
         return {
-            "ok": has_metrics and slo_ok and smmu_max == 0,
+            "ok": has_metrics and slo_ok and inv_ok and smmu_max == 0,
             "steady_power_w": round(max_power_w, 3) if max_power_w is not None else None,
             "tsens_max_c": round(max_temp_c, 2) if max_temp_c is not None else None,
             "smmu_err_max": smmu_max,
             "slo_passed": slo_ok,
+            "invariants_ok": inv_ok,
         }
     # Pre-normalized dict passthrough (fail closed on unrecognized/empty dicts)
     pw = doc.get("steady_power_w")
@@ -754,11 +767,18 @@ def extract_daily_workload_summary(doc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def sanitize_tag(tag: str, default: str = "run") -> str:
+    """Sanitize a user-supplied --tag into a safe single path component without '/' or '..'."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(tag))
+    cleaned = re.sub(r"\.{2,}", "_", cleaned).strip("._-")
+    return cleaned or default
+
+
 def make_daily_workload_tag(base_tag: str, scenario: str, run_stamp: str, index: int = 0) -> str:
     """Build a traversal-safe, collision-free --tag for daily_workload.py from an arbitrary scenario name/path."""
-    safe_base = re.sub(r"[^A-Za-z0-9._-]+", "_", str(base_tag)).strip("._") or "run"
+    safe_base = sanitize_tag(base_tag, default="run")
     raw_stem = Path(str(scenario)).stem if str(scenario).strip() else ""
-    safe_sc = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("._") or "scenario"
+    safe_sc = sanitize_tag(raw_stem, default="scenario")
     return f"{safe_base}-{index:02d}-{safe_sc}-{run_stamp}"
 
 
@@ -864,8 +884,10 @@ def compare_reports(
     warnings: list[str] = []
     blocked_reasons: list[str] = []
 
-    cases_a = {c["id"]: c for c in (baseline_a.get("parity", baseline_a).get("cases") or [])}
-    cases_b = {c["id"]: c for c in (candidate_b.get("parity", candidate_b).get("cases") or [])}
+    parity_a = baseline_a.get("parity", baseline_a) if isinstance(baseline_a.get("parity", baseline_a), dict) else {}
+    parity_b = candidate_b.get("parity", candidate_b) if isinstance(candidate_b.get("parity", candidate_b), dict) else {}
+    cases_a = {c["id"]: c for c in (parity_a.get("cases") or []) if isinstance(c, dict) and "id" in c}
+    cases_b = {c["id"]: c for c in (parity_b.get("cases") or []) if isinstance(c, dict) and "id" in c}
     all_ids = list(EXPECTED_PARITY_CASES)
     for cid in list(cases_a.keys()) + list(cases_b.keys()):
         if cid not in all_ids:
@@ -878,15 +900,22 @@ def compare_reports(
 
     if candidate_b.get("exit_code") not in (None, 0):
         blockers.append(f"candidate B exited with non-zero status: {candidate_b.get('exit_code')}")
+    if candidate_b.get("ok") is False:
+        blockers.append("candidate B top-level report ok == false")
+    if parity_b.get("ok") is False:
+        blockers.append("candidate B parity summary ok == false")
 
     case_diffs: list[dict[str, Any]] = []
     regressions: list[str] = []
     improvements: list[str] = []
+    passed_b = 0
     for cid in all_ids:
         ca = cases_a.get(cid)
         cb = cases_b.get(cid)
         sa = ca["status"] if ca else "MISSING"
         sb = cb["status"] if cb else "MISSING"
+        if sb == "PASS":
+            passed_b += 1
         outcome = "MATCH"
         if sa == "PASS" and sb != "PASS":
             outcome = "REGRESSION"
@@ -898,6 +927,9 @@ def compare_reports(
         elif sb == "MISSING":
             outcome = "INCOMPLETE"
             blockers.append(f"{cid} missing in candidate B" + (" (and A)" if sa == "MISSING" else ""))
+        elif sb not in ("PASS", "SKIP"):
+            outcome = "FAIL"
+            blockers.append(f"candidate B invalid status for {cid}: {sb}")
         elif sa != "PASS" and sb == "PASS":
             outcome = "IMPROVED"
             improvements.append(f"{cid}: {sa} -> {sb}")
@@ -913,17 +945,24 @@ def compare_reports(
             "b_ms": cb.get("elapsed_ms") if cb else None,
             "b_detail": cb.get("detail") if cb else "",
         })
+    if cases_b and passed_b == 0:
+        blockers.append("candidate B had 0 PASS cases (all SKIP or non-PASS)")
 
     # Candidate B hard stability gates (fail-closed on tablet runs unless --allow-no-serial)
     is_tablet_b = candidate_b.get("mode") == "tablet"
     serial_b = candidate_b.get("serial_check")
     serial_after_b = candidate_b.get("serial_after")
-    if isinstance(serial_b, dict) and not serial_b.get("ok", False):
-        for f in serial_b.get("failures") or ["serial_check failed"]:
-            blockers.append(f"candidate B serial invariant: {f}")
+    if isinstance(serial_b, dict):
+        if not serial_b.get("ok", False):
+            for f in serial_b.get("failures") or ["serial_check failed"]:
+                blockers.append(f"candidate B serial invariant: {f}")
+    elif is_tablet_b and not allow_no_serial:
+        blockers.append("candidate B tablet run missing serial_check snapshot (ran with --no-serial?)")
     if isinstance(serial_after_b, dict):
         if serial_after_b.get("smmu_err") not in (None, 0):
             blockers.append(f"candidate B smmu_err={serial_after_b.get('smmu_err')} != 0")
+        if serial_after_b.get("cb0_fsr") not in (None, 0):
+            blockers.append(f"candidate B cb0_fsr={serial_after_b.get('cb0_fsr'):#x} != 0")
         if is_tablet_b and not allow_no_serial and serial_after_b.get("smmu_err") is None:
             blockers.append("candidate B tablet run missing serial smmu_err verification (ran with --no-serial?)")
     elif is_tablet_b and not allow_no_serial:
@@ -947,55 +986,61 @@ def compare_reports(
     opdmark_diff: dict[str, Any] | None = None
     om_a = opdmark_a if opdmark_a is not None else (baseline_a.get("companions") or {}).get("opdmark")
     om_b = opdmark_b if opdmark_b is not None else (candidate_b.get("companions") or {}).get("opdmark")
-    if isinstance(om_b, dict):
-        sb_norm = extract_opdmark_summary(om_b)
-        sa_norm = extract_opdmark_summary(om_a) if isinstance(om_a, dict) else {"modules": {}}
-        if not sb_norm.get("ok", False):
-            blockers.append(f"OPDMark candidate B failed ({sb_norm.get('error') or 'fail_count/cert'})")
-        mod_diffs: dict[str, Any] = {}
-        mods_a = sa_norm.get("modules") or {}
-        mods_b = sb_norm.get("modules") or {}
-        for mname in sorted(set(mods_a) | set(mods_b)):
-            ma, mb = mods_a.get(mname, {}), mods_b.get(mname, {})
-            ratio = None
-            if isinstance(ma.get("score"), (int, float)) and ma["score"] > 0 and isinstance(mb.get("score"), (int, float)):
-                ratio = round(mb["score"] / ma["score"], 4)
-                if ratio < (1.0 - max_perf_regression):
-                    blockers.append(
-                        f"OPDMark {mname} score regression: B/A={ratio:.3f} < {1.0 - max_perf_regression:.3f}"
-                    )
-            if ma.get("status") == "PASS" and mb.get("status") != "PASS":
-                blockers.append(f"OPDMark {mname} status regression: {ma.get('status')} -> {mb.get('status')}")
-            mod_diffs[mname] = {"a": ma, "b": mb, "ratio": ratio}
-        opdmark_diff = {"modules": mod_diffs}
+    if om_b is not None:
+        if not isinstance(om_b, dict):
+            blockers.append("OPDMark candidate B payload is not a JSON object")
+        else:
+            sb_norm = extract_opdmark_summary(om_b)
+            sa_norm = extract_opdmark_summary(om_a) if isinstance(om_a, dict) else {"modules": {}}
+            if not sb_norm.get("ok", False):
+                blockers.append(f"OPDMark candidate B failed ({sb_norm.get('error') or 'fail_count/cert'})")
+            mod_diffs: dict[str, Any] = {}
+            mods_a = sa_norm.get("modules") or {}
+            mods_b = sb_norm.get("modules") or {}
+            for mname in sorted(set(mods_a) | set(mods_b)):
+                ma, mb = mods_a.get(mname, {}), mods_b.get(mname, {})
+                ratio = None
+                if isinstance(ma.get("score"), (int, float)) and ma["score"] > 0 and isinstance(mb.get("score"), (int, float)):
+                    ratio = round(mb["score"] / ma["score"], 4)
+                    if ratio < (1.0 - max_perf_regression):
+                        blockers.append(
+                            f"OPDMark {mname} score regression: B/A={ratio:.3f} < {1.0 - max_perf_regression:.3f}"
+                        )
+                if ma.get("status") == "PASS" and mb.get("status") != "PASS":
+                    blockers.append(f"OPDMark {mname} status regression: {ma.get('status')} -> {mb.get('status')}")
+                mod_diffs[mname] = {"a": ma, "b": mb, "ratio": ratio}
+            opdmark_diff = {"modules": mod_diffs}
 
     # Optional L2 nm-gpubench comparison
     gpubench_diff: dict[str, Any] | None = None
     gb_a = gpubench_a if gpubench_a is not None else (baseline_a.get("companions") or {}).get("gpubench")
     gb_b = gpubench_b if gpubench_b is not None else (candidate_b.get("companions") or {}).get("gpubench")
-    if isinstance(gb_b, dict):
-        gb_norm = extract_gpubench_summary(gb_b)
-        ga_norm = extract_gpubench_summary(gb_a) if isinstance(gb_a, dict) else {"scenarios": {}}
-        if not gb_norm.get("all_pass", False):
-            blockers.append("nm-gpubench candidate B all_pass == false")
-        sc_diffs: dict[str, Any] = {}
-        scs_a = ga_norm.get("scenarios") or {}
-        scs_b = gb_norm.get("scenarios") or {}
-        for sname in sorted(set(scs_a) | set(scs_b)):
-            xa, xb = scs_a.get(sname, {}), scs_b.get(sname, {})
-            if xa.get("pass") and not xb.get("pass"):
-                blockers.append(f"nm-gpubench scenario {sname} regressed PASS -> FAIL")
-            ratio = None
-            ta = xa.get("wall_p50_ms")
-            tb = xb.get("wall_p50_ms")
-            if isinstance(ta, (int, float)) and ta > 0 and isinstance(tb, (int, float)):
-                ratio = round(tb / ta, 4)
-                if ratio > (1.0 + max_perf_regression):
-                    blockers.append(
-                        f"nm-gpubench {sname} wall_p50 regression: B/A={ratio:.3f} > {1.0 + max_perf_regression:.3f}"
-                    )
-            sc_diffs[sname] = {"a_wall_p50_ms": ta, "b_wall_p50_ms": tb, "ratio": ratio, "b_pass": xb.get("pass")}
-        gpubench_diff = {"scenarios": sc_diffs}
+    if gb_b is not None:
+        if not isinstance(gb_b, dict):
+            blockers.append("nm-gpubench candidate B payload is not a JSON object")
+        else:
+            gb_norm = extract_gpubench_summary(gb_b)
+            ga_norm = extract_gpubench_summary(gb_a) if isinstance(gb_a, dict) else {"scenarios": {}}
+            if not gb_norm.get("all_pass", False):
+                blockers.append("nm-gpubench candidate B all_pass == false")
+            sc_diffs: dict[str, Any] = {}
+            scs_a = ga_norm.get("scenarios") or {}
+            scs_b = gb_norm.get("scenarios") or {}
+            for sname in sorted(set(scs_a) | set(scs_b)):
+                xa, xb = scs_a.get(sname, {}), scs_b.get(sname, {})
+                if xa.get("pass") and not xb.get("pass"):
+                    blockers.append(f"nm-gpubench scenario {sname} regressed PASS -> FAIL")
+                ratio = None
+                ta = xa.get("wall_p50_ms")
+                tb = xb.get("wall_p50_ms")
+                if isinstance(ta, (int, float)) and ta > 0 and isinstance(tb, (int, float)):
+                    ratio = round(tb / ta, 4)
+                    if ratio > (1.0 + max_perf_regression):
+                        blockers.append(
+                            f"nm-gpubench {sname} wall_p50 regression: B/A={ratio:.3f} > {1.0 + max_perf_regression:.3f}"
+                        )
+                sc_diffs[sname] = {"a_wall_p50_ms": ta, "b_wall_p50_ms": tb, "ratio": ratio, "b_pass": xb.get("pass")}
+            gpubench_diff = {"scenarios": sc_diffs}
 
     # Optional L2 nm-glcheck comparison (fail-closed on ok == False or 0 passed)
     glcheck_diff: dict[str, Any] | None = None
@@ -1018,46 +1063,53 @@ def compare_reports(
     low_fps_diff: dict[str, Any] | None = None
     lf_a = low_fps_a if low_fps_a is not None else (baseline_a.get("companions") or {}).get("bench_low_fps")
     lf_b = low_fps_b if low_fps_b is not None else (candidate_b.get("companions") or {}).get("bench_low_fps")
-    if isinstance(lf_b, dict):
-        lb_norm = extract_low_fps_summary(lf_b)
-        la_norm = extract_low_fps_summary(lf_a) if isinstance(lf_a, dict) else {"scenarios": {}}
-        if not lb_norm.get("ok", False):
-            blockers.append(f"bench_low_fps candidate B failed ({lb_norm.get('error') or 'no scenarios'})")
-        la_sc = la_norm["scenarios"]
-        lb_sc = lb_norm["scenarios"]
-        lf_rows: dict[str, Any] = {}
-        for sname in sorted(set(la_sc) | set(lb_sc)):
-            fa, fb = la_sc.get(sname), lb_sc.get(sname)
-            ratio = None
-            if isinstance(fa, (int, float)) and fb is None:
-                blockers.append(f"bench_low_fps scenario {sname} missing in candidate B")
-            elif isinstance(fa, (int, float)) and fa > 0 and isinstance(fb, (int, float)):
-                ratio = round(fb / fa, 4)
-                if ratio < (1.0 - max_perf_regression):
-                    blockers.append(
-                        f"bench_low_fps {sname} FPS regression: B/A={ratio:.3f} < {1.0 - max_perf_regression:.3f}"
-                    )
-            lf_rows[sname] = {"a_fps": fa, "b_fps": fb, "ratio": ratio}
-        low_fps_diff = {"scenarios": lf_rows}
+    if lf_b is not None:
+        if not isinstance(lf_b, dict):
+            blockers.append("bench_low_fps candidate B payload is not a JSON object")
+        else:
+            lb_norm = extract_low_fps_summary(lf_b)
+            la_norm = extract_low_fps_summary(lf_a) if isinstance(lf_a, dict) else {"scenarios": {}}
+            if not lb_norm.get("ok", False):
+                blockers.append(f"bench_low_fps candidate B failed ({lb_norm.get('error') or 'no scenarios'})")
+            la_sc = la_norm["scenarios"]
+            lb_sc = lb_norm["scenarios"]
+            lf_rows: dict[str, Any] = {}
+            for sname in sorted(set(la_sc) | set(lb_sc)):
+                fa, fb = la_sc.get(sname), lb_sc.get(sname)
+                ratio = None
+                if isinstance(fa, (int, float)) and fb is None:
+                    blockers.append(f"bench_low_fps scenario {sname} missing in candidate B")
+                elif isinstance(fa, (int, float)) and fa > 0 and isinstance(fb, (int, float)):
+                    ratio = round(fb / fa, 4)
+                    if ratio < (1.0 - max_perf_regression):
+                        blockers.append(
+                            f"bench_low_fps {sname} FPS regression: B/A={ratio:.3f} < {1.0 - max_perf_regression:.3f}"
+                        )
+                lf_rows[sname] = {"a_fps": fa, "b_fps": fb, "ratio": ratio}
+            low_fps_diff = {"scenarios": lf_rows}
 
     # Optional L4 daily_workload power / thermal SLO check
     daily_diff: dict[str, Any] | None = None
     dw_b_raw = daily_b if daily_b is not None else (candidate_b.get("companions") or {}).get("daily_workload")
     dw_a_raw = daily_a if daily_a is not None else (baseline_a.get("companions") or {}).get("daily_workload")
-    if isinstance(dw_b_raw, dict):
-        dw_b = extract_daily_workload_summary(dw_b_raw)
-        dw_a = extract_daily_workload_summary(dw_a_raw) if isinstance(dw_a_raw, dict) else None
-        if not dw_b.get("ok", False):
-            blockers.append(
-                f"daily_workload candidate B failed (slo_passed={dw_b.get('slo_passed')}, smmu_err_max={dw_b.get('smmu_err_max')})"
-            )
-        pw = dw_b.get("steady_power_w")
-        tc = dw_b.get("tsens_max_c")
-        if isinstance(pw, (int, float)) and pw > max_steady_power_w:
-            blockers.append(f"daily_workload steady_power_w={pw:.2f} W > {max_steady_power_w:.2f} W")
-        if isinstance(tc, (int, float)) and tc > max_steady_temp_c:
-            blockers.append(f"daily_workload tsens_max_c={tc:.1f} C > {max_steady_temp_c:.1f} C")
-        daily_diff = {"a": dw_a, "b": dw_b}
+    if dw_b_raw is not None:
+        if not isinstance(dw_b_raw, dict):
+            blockers.append("daily_workload candidate B payload is not a JSON object")
+        else:
+            dw_b = extract_daily_workload_summary(dw_b_raw)
+            dw_a = extract_daily_workload_summary(dw_a_raw) if isinstance(dw_a_raw, dict) else None
+            if not dw_b.get("ok", False):
+                blockers.append(
+                    f"daily_workload candidate B failed (slo_passed={dw_b.get('slo_passed')}, "
+                    f"invariants_ok={dw_b.get('invariants_ok')}, smmu_err_max={dw_b.get('smmu_err_max')})"
+                )
+            pw = dw_b.get("steady_power_w")
+            tc = dw_b.get("tsens_max_c")
+            if isinstance(pw, (int, float)) and pw > max_steady_power_w:
+                blockers.append(f"daily_workload steady_power_w={pw:.2f} W > {max_steady_power_w:.2f} W")
+            if isinstance(tc, (int, float)) and tc > max_steady_temp_c:
+                blockers.append(f"daily_workload tsens_max_c={tc:.1f} C > {max_steady_temp_c:.1f} C")
+            daily_diff = {"a": dw_a, "b": dw_b}
 
     if blocked_reasons:
         verdict = "BLOCKED"
@@ -1251,13 +1303,24 @@ print(json.dumps({"pids": pids, "ips_count": ips}))
     return data if _valid_health_snapshot(data) else {"error": "invalid health snapshot"}
 
 
+def _run_subprocess_safe(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
+    """Run a subprocess capturing output and turning TimeoutExpired into returncode=124 so post-run telemetry still executes."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return subprocess.CompletedProcess(cmd, 124, stdout=out, stderr=(err + "\n[TIMEOUT]").strip())
+
+
 def _run_local(args: argparse.Namespace) -> int:
     out_dir: Path = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    safe_tag = sanitize_tag(args.tag, default="mac-golden")
     bin_path = compile_parity_suite(out_dir / "verify_metal_parity", arch=args.arch)
     mtlb_path = build_mtlb22_fixture(out_dir / "parity_v22.metallib")
 
-    parity_json = out_dir / f"{args.tag}-parity-raw.json"
+    parity_json = out_dir / f"{safe_tag}-parity-raw.json"
     parity_json.unlink(missing_ok=True)
     cmd = [str(bin_path), "--json", str(parity_json)]
     if mtlb_path:
@@ -1268,24 +1331,24 @@ def _run_local(args: argparse.Namespace) -> int:
         cmd.append("--no-window")
 
     t0 = time.monotonic()
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    res = _run_subprocess_safe(cmd, timeout=180)
     elapsed_s = round(time.monotonic() - t0, 2)
     try:
         parsed = json.loads(parity_json.read_text(encoding="utf-8")) if parity_json.is_file() else parse_parity_stdout(res.stdout)
-    except ValueError:
+    except (ValueError, OSError):
         parsed = parse_parity_stdout(res.stdout)
 
     report = {
         "schema_version": "1.0",
         "mode": "local-mac-golden",
         "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
-        "tag": args.tag,
+        "tag": safe_tag,
         "elapsed_s": elapsed_s,
         "exit_code": res.returncode,
         "ok": res.returncode == 0 and bool(parsed.get("ok")),
         "parity": parsed,
     }
-    report_path = out_dir / f"{args.tag}-report.json"
+    report_path = out_dir / f"{safe_tag}-report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -1298,6 +1361,7 @@ def _run_local(args: argparse.Namespace) -> int:
 def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | None) -> int:
     out_dir: Path = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    safe_tag = sanitize_tag(args.tag, default="latest")
     target = _resolve_ssh_target(args.host)
     before_serial = _read_serial_snapshot() if not args.no_serial else {}
     before_health = _read_remote_health(target)
@@ -1328,15 +1392,12 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
     )
 
     t0 = time.monotonic()
-    run_res = subprocess.run(
-        ["ssh", *_ssh_opts(), target, remote_cmd],
-        capture_output=True, text=True, timeout=240,
-    )
+    run_res = _run_subprocess_safe(["ssh", *_ssh_opts(), target, remote_cmd], timeout=240)
     elapsed_s = round(time.monotonic() - t0, 2)
 
-    raw_json_res = subprocess.run(
-        ["ssh", *_ssh_opts(), target, f"cat {remote_json} 2>/dev/null; rm -f {remote_json}"],
-        capture_output=True, text=True, timeout=20,
+    raw_json_res = _run_subprocess_safe(
+        ["ssh", *_ssh_opts(), target, f"cat {remote_json} 2>/dev/null; rm -f {remote_json} {REMOTE_BIN} {REMOTE_MTLB22}"],
+        timeout=20,
     )
     try:
         parity = json.loads(raw_json_res.stdout) if raw_json_res.stdout.strip() else parse_parity_stdout(run_res.stdout)
@@ -1349,7 +1410,7 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
         vma_cmd = [
             sys.executable, str(ROOT / "scripts" / "verify_macos_apis.py"),
             "--no-lease", "--out-dir", str(vma_out_dir),
-            "--tag", f"{args.tag}-apis", "--json",
+            "--tag", f"{safe_tag}-apis", "--json",
         ]
         if (vma_out_dir / "verify_macos_apis").is_file():
             vma_cmd.append("--skip-build")
@@ -1357,9 +1418,11 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
             vma_cmd.append("--no-serial")
         if args.host:
             vma_cmd.extend(["--host", args.host])
-        api_res = subprocess.run(vma_cmd, capture_output=True, text=True, timeout=300)
+        api_res = _run_subprocess_safe(vma_cmd, timeout=300)
         try:
             vma_doc = json.loads(api_res.stdout)
+            if not isinstance(vma_doc, dict):
+                raise ValueError("verify_macos_apis stdout is not a JSON object")
             if api_res.returncode != 0:
                 vma_doc["ok"] = False
             companions["verify_macos_apis"] = vma_doc
@@ -1372,54 +1435,54 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
             f"rm -f {om_remote_json}; {shlex.quote(args.opdmark_bin)} --cli --mode standard "
             f"--only gpu,memory,display,ai_vision,web,media --json {om_remote_json}"
         )
-        om_res = subprocess.run(["ssh", *_ssh_opts(), target, om_cmd], capture_output=True, text=True, timeout=300)
-        om_cat = subprocess.run(
+        om_res = _run_subprocess_safe(["ssh", *_ssh_opts(), target, om_cmd], timeout=300)
+        om_cat = _run_subprocess_safe(
             ["ssh", *_ssh_opts(), target, f"cat {om_remote_json} 2>/dev/null; rm -f {om_remote_json}"],
-            capture_output=True, text=True, timeout=20,
+            timeout=20,
         )
         try:
             companions["opdmark"] = extract_opdmark_summary(json.loads(om_cat.stdout))
             if om_res.returncode != 0:
                 companions["opdmark"]["ok"] = False
-        except ValueError:
+        except (ValueError, TypeError):
             companions["opdmark"] = {"ok": False, "exit_code": om_res.returncode, "modules": {}}
 
     if args.with_gpubench:
         gb_remote_json = "/tmp/nm-gpubench-parity.json"
         gb_cmd = f"rm -f {gb_remote_json}; {shlex.quote(args.with_gpubench)} --iters 60 --warmup 5 --json {gb_remote_json}"
-        gb_res = subprocess.run(["ssh", *_ssh_opts(), target, gb_cmd], capture_output=True, text=True, timeout=300)
-        gb_cat = subprocess.run(
+        gb_res = _run_subprocess_safe(["ssh", *_ssh_opts(), target, gb_cmd], timeout=300)
+        gb_cat = _run_subprocess_safe(
             ["ssh", *_ssh_opts(), target, f"cat {gb_remote_json} 2>/dev/null; rm -f {gb_remote_json}"],
-            capture_output=True, text=True, timeout=20,
+            timeout=20,
         )
         try:
             companions["gpubench"] = extract_gpubench_summary(json.loads(gb_cat.stdout))
             if gb_res.returncode != 0:
                 companions["gpubench"]["all_pass"] = False
-        except ValueError:
+        except (ValueError, TypeError):
             companions["gpubench"] = {"all_pass": False, "exit_code": gb_res.returncode, "scenarios": {}}
 
     if args.with_glcheck:
-        gl_res = subprocess.run(
-            ["ssh", *_ssh_opts(), target, shlex.quote(args.with_glcheck)],
-            capture_output=True, text=True, timeout=300,
-        )
+        gl_res = _run_subprocess_safe(["ssh", *_ssh_opts(), target, shlex.quote(args.with_glcheck)], timeout=300)
         gl_sum = extract_glcheck_summary(gl_res.stdout)
         if gl_res.returncode != 0:
             gl_sum["ok"] = False
         companions["glcheck"] = gl_sum
 
     if args.with_low_fps:
-        lf_tag = f"{args.tag}-lowfps"
+        lf_tag = f"{safe_tag}-lowfps"
         lf_json = out_dir / f"{lf_tag}.json"
         lf_json.unlink(missing_ok=True)
-        lf_res = subprocess.run(
+        lf_res = _run_subprocess_safe(
             [sys.executable, str(ROOT / "scripts" / "bench_low_fps.py"),
              "--tag", lf_tag, "--out-dir", str(out_dir.resolve())],
-            capture_output=True, text=True, timeout=300,
+            timeout=300,
         )
         if lf_res.returncode == 0 and lf_json.is_file():
-            companions["bench_low_fps"] = extract_low_fps_summary(json.loads(lf_json.read_text(encoding="utf-8")))
+            try:
+                companions["bench_low_fps"] = extract_low_fps_summary(json.loads(lf_json.read_text(encoding="utf-8")))
+            except (ValueError, OSError, TypeError):
+                companions["bench_low_fps"] = {"ok": False, "exit_code": lf_res.returncode, "error": "malformed json", "scenarios": {}}
         else:
             companions["bench_low_fps"] = {"ok": False, "exit_code": lf_res.returncode, "scenarios": {}}
 
@@ -1433,7 +1496,7 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
         dw_base_dir.mkdir(parents=True, exist_ok=True)
         run_stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
         for idx, sc in enumerate([s.strip() for s in args.with_daily_workload.split(",") if s.strip()]):
-            dw_tag = make_daily_workload_tag(args.tag, sc, run_stamp, index=idx)
+            dw_tag = make_daily_workload_tag(safe_tag, sc, run_stamp, index=idx)
             dw_cmd = build_daily_workload_cmd(
                 sc,
                 dw_tag=dw_tag,
@@ -1441,10 +1504,13 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
                 host=args.host,
                 no_serial=args.no_serial,
             )
-            dw_res = subprocess.run(dw_cmd, capture_output=True, text=True, timeout=600)
+            dw_res = _run_subprocess_safe(dw_cmd, timeout=600)
             rep_file = daily_workload_report_path(dw_base_dir, dw_tag)
             if dw_res.returncode == 0 and rep_file.is_file():
-                s_sum = extract_daily_workload_summary(json.loads(rep_file.read_text(encoding="utf-8")))
+                try:
+                    s_sum = extract_daily_workload_summary(json.loads(rep_file.read_text(encoding="utf-8")))
+                except (ValueError, OSError, TypeError):
+                    s_sum = {"ok": False, "exit_code": dw_res.returncode, "error": "malformed json"}
                 dw_scenarios[sc] = s_sum
                 if not s_sum.get("ok"):
                     all_dw_ok = False
@@ -1486,7 +1552,7 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
         "schema_version": "1.0",
         "mode": "tablet",
         "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
-        "tag": args.tag,
+        "tag": safe_tag,
         "target": target,
         "elapsed_s": elapsed_s,
         "exit_code": run_res.returncode,
@@ -1501,7 +1567,7 @@ def _run_on_device(args: argparse.Namespace, bin_path: Path, mtlb_path: Path | N
         "health_after": after_health,
         "health_check": health_check,
     }
-    report_path = out_dir / f"{args.tag}-report.json"
+    report_path = out_dir / f"{safe_tag}-report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if args.json:
@@ -1674,6 +1740,7 @@ def main(argv: list[str] | None = None) -> int:
                 check=True,
                 stdout=subprocess.DEVNULL,
             )
+    args.tag = sanitize_tag(args.tag, default="latest")
     if args.no_lease:
         return _run_on_device(args, bin_p, mtlb_p)
 
