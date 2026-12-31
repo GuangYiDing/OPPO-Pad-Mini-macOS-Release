@@ -153,6 +153,7 @@ SLEEP_VOTES_HOST_TEST_CPP = ROOT / "tests/sleep_votes_host_test.cpp"
 PMIC_IRQ_HOST_TEST_CPP = ROOT / "tests/pmic_irq_host_test.cpp"
 PON_LOG_HOST_TEST_CPP = ROOT / "tests/pon_log_host_test.cpp"
 TOUCH_TAP_HOST_TEST_CPP = ROOT / "tests/touch_tap_host_test.cpp"
+BRIGHTD_HOST_TEST_CPP = ROOT / "tests/brightd_host_test.cpp"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
 KERNEL_MACHO = BUILD_DIR.parents[1] / "kernel/kernel.macho"
@@ -997,6 +998,7 @@ def gate_c_host_unit_test(
         ("mic_source_host_test", MIC_SOURCE_HOST_TEST_CPP),
         ("power_thermal_sim_host_test", POWER_THERMAL_SIM_HOST_TEST_CPP),
         ("power_report_host_test", POWER_REPORT_HOST_TEST_CPP),
+        ("brightd_host_test", BRIGHTD_HOST_TEST_CPP),
     ]
 
     # Each task returns (label, status, line_or_err, cached)
@@ -1550,6 +1552,36 @@ def gate_c_host_unit_test(
             "-x", "objective-c++", "-fobjc-arc", "-fno-sanitize-recover=all",
             "-framework", "Foundation", "-framework", "IOKit", "-framework", "CoreGraphics",
         )))
+
+    brightd_c = ROOT / "tools/tablet/opd-brightd/opd-brightd.c"
+    if run_macos and brightd_c.is_file():
+        def _run_brightd_compile():
+            label = "opd_brightd_daemon_compile"
+            cc = _host_cc(cxx=False)
+            flags = [
+                "-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                "-framework", "CoreFoundation", "-framework", "CoreGraphics",
+                "-framework", "IOKit", "-framework", "SystemConfiguration",
+            ]
+            deps = _collect_local_includes([brightd_c], [brightd_c.parent])
+            key = _compute_cache_key(label, deps, [cc, *flags])
+            if use_cache:
+                cached = _read_gate_c_cache(label, key)
+                if cached is not None:
+                    return label, "PASS", cached, True
+            with tempfile.TemporaryDirectory() as td:
+                exe = Path(td) / "opd-brightd"
+                c = subprocess.run([cc, *flags, str(brightd_c), "-o", str(exe)], capture_output=True, text=True)
+                if c.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
+                r = subprocess.run([str(exe), "--unit-test"], capture_output=True, text=True)
+                if r.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): --unit-test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+                out = r.stdout.strip() or "PASS: opd_brightd_daemon_compile (-Wall -Wextra -Werror OK)"
+                if use_cache:
+                    _write_gate_c_cache(label, key, out)
+                return label, "PASS", out, False
+        jobs.append(_run_brightd_compile)
 
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
     swift_l10n = ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"
