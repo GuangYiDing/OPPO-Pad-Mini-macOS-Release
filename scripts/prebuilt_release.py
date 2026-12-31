@@ -1056,6 +1056,13 @@ def main() -> int:
     p_ver.add_argument("--commit", default=None)
     p_ver.add_argument("--skip-fingerprints", action="store_true")
 
+    p_hyd = sub.add_parser("hydrate", help="Verify a prebuilt release directory and atomically hydrate unlinked objects + clean libs")
+    p_hyd.add_argument("prebuilt_dir", type=Path)
+    p_hyd.add_argument("--hydrate-dir", type=Path, required=True)
+    p_hyd.add_argument("--build-root", type=Path, default=None)
+    p_hyd.add_argument("--repo", type=Path, default=repo_root)
+    p_hyd.add_argument("--commit", default=None)
+
     args = ap.parse_args()
     if args.cmd == "fingerprints":
         print(json.dumps(compute_source_fingerprints(args.repo, commit=args.commit), indent=2, sort_keys=True))
@@ -1079,6 +1086,20 @@ def main() -> int:
     if args.cmd == "verify":
         fps = None if args.skip_fingerprints else compute_source_fingerprints(args.repo, commit=args.commit)
         res = verify_prebuilt_dir(args.prebuilt_dir, expected_fingerprints=fps)
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0
+    if args.cmd == "hydrate":
+        fps = compute_source_fingerprints(args.repo, commit=args.commit)
+        manifest = verify_prebuilt_dir(args.prebuilt_dir, expected_fingerprints=fps)
+        kmeta = manifest["archives"]["kernel_objs"]
+        arc_path = args.prebuilt_dir.resolve() / kmeta["filename"]
+        res = hydrate_prebuilt_kernel_objs(
+            arc_path,
+            args.hydrate_dir,
+            expected_sha256=str(kmeta["sha256"]),
+            expected_fingerprints=fps,
+            build_root=args.build_root,
+        )
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0
     return 2

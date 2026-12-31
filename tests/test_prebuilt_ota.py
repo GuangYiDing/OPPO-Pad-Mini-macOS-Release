@@ -1042,6 +1042,87 @@ class PrebuiltComplianceTests(unittest.TestCase):
         with self.assertRaises(prb.ComplianceError):
             prb._check_member_name(r"objs\iris_VtHost.o")
 
+    def test_prebuilt_hydrate_cli_and_build_and_audit_flag(self) -> None:
+        dist = self.root / "dist-cli-hyd"
+        prb.pack_prebuilt_release(
+            repo_root=self.repo,
+            build_root=self.build_root,
+            out_dir=dist,
+            release="v0.6.1",
+            commit=self.commit,
+        )
+        hyd_dir = self.root / "hyd-out"
+        target_build = self.root / "target-build"
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts/prebuilt_release.py"),
+                "hydrate",
+                str(dist),
+                "--hydrate-dir", str(hyd_dir),
+                "--build-root", str(target_build),
+                "--repo", str(self.repo),
+                "--commit", self.commit,
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        summary = json.loads(res.stdout)
+        self.assertEqual(Path(summary["hydrate_dir"]), hyd_dir.resolve())
+        self.assertGreater(summary["object_count"], 0)
+        self.assertTrue((target_build / "armcpu/libArmCpu.a").is_file())
+
+        # Syntax check & --prebuilt help/fail-closed argument handling in build_and_audit.sh
+        subprocess.run(["bash", "-n", str(ROOT / "scripts/build_and_audit.sh")], check=True)
+        help_res = subprocess.run(
+            ["bash", str(ROOT / "scripts/build_and_audit.sh"), "--help"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn("--prebuilt", help_res.stdout)
+        self.assertIn("--output", help_res.stdout)
+        bad_arg = subprocess.run(
+            ["bash", str(ROOT / "scripts/build_and_audit.sh"), "--prebuilt"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(bad_arg.returncode, 2)
+        self.assertIn("--prebuilt expects", bad_arg.stderr)
+
+        # Verify explicit --prebuilt fails closed on BOTH:
+        # (a) work/UniXNU HEAD mismatch against UNIXNU_COMMIT, AND
+        # (b) matching HEAD == UNIXNU_COMMIT with dirty tracked modifications!
+        fake_root = self.root / "fake-build-root"
+        shutil.copytree(self.repo, fake_root, ignore=shutil.ignore_patterns(".git"))
+        shutil.copy2(ROOT / "scripts/build_and_audit.sh", fake_root / "scripts/build_and_audit.sh")
+        shutil.copy2(ROOT / "scripts/prebuilt_release.py", fake_root / "scripts/prebuilt_release.py")
+        fake_unixnu = fake_root / "work/UniXNU"
+        fake_unixnu.mkdir(parents=True)
+        subprocess.run(["git", "-C", str(fake_unixnu), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(fake_unixnu), "config", "user.email", "t@e.invalid"], check=True)
+        subprocess.run(["git", "-C", str(fake_unixnu), "config", "user.name", "t"], check=True)
+        (fake_unixnu / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(fake_unixnu), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(fake_unixnu), "commit", "-qm", "init"], check=True)
+        fake_head = subprocess.check_output(["git", "-C", str(fake_unixnu), "rev-parse", "HEAD"], text=True).strip()
+        env = dict(os.environ, OPD_BUILD_LOCK_BYPASS="1", OPD_SKIP_COMPANION_SYNC="1")
+
+        # (a) HEAD mismatch (clean tree, wrong commit)
+        refused_head = subprocess.run(
+            ["bash", str(fake_root / "scripts/build_and_audit.sh"), "--build-only", "--no-audit", "--prebuilt", str(dist)],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(refused_head.returncode, 1)
+        self.assertIn("does not match UNIXNU_COMMIT", refused_head.stderr)
+
+        # (b) Matching HEAD == UNIXNU_COMMIT, but dirty tracked file
+        setup_sh = fake_root / "scripts/setup_build.sh"
+        setup_sh.write_text(f'UNIXNU_COMMIT="{fake_head[:12]}"\n', encoding="utf-8")
+        (fake_unixnu / "README.md").write_text("dirty\n", encoding="utf-8")
+        refused_dirty = subprocess.run(
+            ["bash", str(fake_root / "scripts/build_and_audit.sh"), "--build-only", "--no-audit", "--prebuilt", str(dist)],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(refused_dirty.returncode, 1)
+        self.assertIn("uncommitted tracked modifications", refused_dirty.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

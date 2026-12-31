@@ -186,13 +186,15 @@ class TestBuildShngroot(unittest.TestCase):
             self.assertEqual(b"".join(udif.blocks()), expected)
 
     def test_resolve_aea_backend_cross_platform(self) -> None:
-        with mock.patch.object(self.mod.platform, "system", return_value="Windows"):
+        with mock.patch.object(self.mod.platform, "system", return_value="Windows"), \
+             mock.patch.object(self.mod.shutil, "which", return_value="/usr/local/bin/ipsw"):
             self.assertEqual(self.mod.resolve_aea_backend("auto"), "ipsw")
             self.assertEqual(self.mod.resolve_aea_backend("ipsw"), "ipsw")
             with self.assertRaises(self.mod.BuildError):
                 self.mod.resolve_aea_backend("aea")
 
-        with mock.patch.object(self.mod.platform, "system", return_value="Linux"):
+        with mock.patch.object(self.mod.platform, "system", return_value="Linux"), \
+             mock.patch.object(self.mod.shutil, "which", return_value="/usr/local/bin/ipsw"):
             self.assertEqual(self.mod.resolve_aea_backend("auto"), "ipsw")
             with self.assertRaises(self.mod.BuildError):
                 self.mod.resolve_aea_backend("aea")

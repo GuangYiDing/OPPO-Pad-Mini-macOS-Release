@@ -413,17 +413,48 @@ def iter_dmg_raw_blocks(dmg: Path, expected_size: int):
         subprocess.run(["hdiutil", "detach", dev], capture_output=True)
 
 
+def _import_apple_aea():
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import apple_aea  # noqa: E402
+    return apple_aea
+
+
 def resolve_aea_backend(requested: str = "auto") -> str:
-    if requested not in ("auto", "aea", "ipsw"):
+    if requested not in ("auto", "aea", "python", "ipsw"):
         raise BuildError(f"Unsupported AEA backend: {requested}")
     if requested == "aea":
         if platform.system() != "Darwin" or not Path("/usr/bin/aea").is_file():
-            raise BuildError("AEA backend 'aea' requires macOS /usr/bin/aea (use --aea-backend ipsw on Windows/Linux)")
+            raise BuildError("AEA backend 'aea' requires macOS /usr/bin/aea (use --aea-backend python or ipsw on Windows/Linux)")
         return "aea"
+    if requested == "python":
+        try:
+            apple_aea = _import_apple_aea()
+        except ImportError as exc:
+            raise BuildError(f"AEA backend 'python' missing scripts/apple_aea.py: {exc}") from exc
+        if not apple_aea.has_python_aea_deps():
+            raise BuildError("AEA backend 'python' requires Python package 'cryptography' (`pip install cryptography`)")
+        if not apple_aea.has_lzfse_decoder():
+            raise BuildError(
+                "AEA backend 'python' requires an LZFSE decoder (`liblzfse.so` / `lzfse` CLI on Linux/Windows, "
+                "or macOS built-in libcompression)"
+            )
+        return "python"
     if requested == "ipsw":
         return "ipsw"
     if platform.system() == "Darwin" and Path("/usr/bin/aea").is_file():
         return "aea"
+    if shutil.which("ipsw"):
+        return "ipsw"
+    # On Linux/Windows without `ipsw` installed, use built-in pure-Python HPKE/AEA1
+    # whenever `cryptography` + LZFSE decoder are available (zero external binaries required).
+    try:
+        apple_aea = _import_apple_aea()
+        if apple_aea.has_python_aea_deps() and apple_aea.has_lzfse_decoder():
+            return "python"
+    except ImportError:
+        pass
     return "ipsw"
 
 
@@ -441,14 +472,66 @@ def decrypt_aea_if_needed(path: Path, backend: str = "auto", delete_aea: bool = 
             return plain
 
     chosen = resolve_aea_backend(backend)
-    ipsw_cli = require_tool("ipsw", IPSW_INSTALL_HINT)
-    log(f"fetching AEA decryption key for {path.name}...")
-    res = subprocess.run([ipsw_cli, "fw", "aea", "--key", str(path)], capture_output=True, text=True)
-    keys = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("base64:")]
-    if res.returncode != 0 or len(keys) != 1:
-        raise BuildError(f"Failed to fetch AEA key for {path.name}: {res.stderr.strip()[-300:]}")
-    key_prefixed = keys[0]
-    key_b64 = key_prefixed[len("base64:"):] if key_prefixed.startswith("base64:") else key_prefixed
+    if chosen == "python":
+        apple_aea = _import_apple_aea()
+        log(f"fetching WKMS FCS key & decrypting {path.name} -> {plain.name} (pure-Python HPKE/AEA1)...")
+        t0 = t_rep = time.monotonic()
+
+        def _prog(done: int, total: int) -> None:
+            nonlocal t_rep
+            now = time.monotonic()
+            if now - t_rep >= 10 or done == total:
+                elapsed = max(now - t0, 0.001)
+                log(
+                    f"  {plain.name}: {100.0 * done / max(total, 1):.1f}% "
+                    f"({done / MIB:.1f}/{total / MIB:.1f} MiB, {done / elapsed / MIB:.1f} MiB/s)"
+                )
+                t_rep = now
+
+        try:
+            key = apple_aea.fetch_fcs_key(path)
+            apple_aea.decrypt_aea_file(path, plain, key=key, progress_cb=_prog)
+        except apple_aea.AeaError as err:
+            raise BuildError(f"Pure-Python AEA decrypt failed for {path.name}: {err}") from err
+        rec.write_text(
+            json.dumps({"source": path.name, "size": plain.stat().st_size, "backend": chosen}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        if delete_aea and path.is_file():
+            log(f"removing decrypted AEA archive {path.name} (--delete-aea)")
+            path.unlink()
+        return plain
+
+    ipsw_cli = None
+    key_b64 = ""
+    if chosen == "aea":
+        # On macOS `/usr/bin/aea`, unwrap WKMS FCS key via pure-Python RFC 9180 HPKE when
+        # `cryptography` is installed (zero `ipsw` dependency). Fail closed on any AeaError
+        # (including SSRF blocks or network/HPKE errors)—never silently fall through to `ipsw`.
+        apple_aea = None
+        try:
+            cand = _import_apple_aea()
+            if cand.has_python_aea_deps():
+                apple_aea = cand
+        except ImportError:
+            apple_aea = None
+        if apple_aea is not None:
+            import base64 as _b64
+            log(f"fetching AEA decryption key for {path.name} (RFC 9180 HPKE)...")
+            try:
+                key_b64 = _b64.b64encode(apple_aea.fetch_fcs_key(path)).decode("ascii")
+            except apple_aea.AeaError as err:
+                raise BuildError(f"Failed to fetch/unwrap AEA key for {path.name}: {err}") from err
+
+    if not key_b64:
+        ipsw_cli = require_tool("ipsw", IPSW_INSTALL_HINT)
+        log(f"fetching AEA decryption key for {path.name} (ipsw)...")
+        res = subprocess.run([ipsw_cli, "fw", "aea", "--key", str(path)], capture_output=True, text=True)
+        keys = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("base64:")]
+        if res.returncode != 0 or len(keys) != 1:
+            raise BuildError(f"Failed to fetch AEA key for {path.name}: {res.stderr.strip()[-300:]}")
+        key_b64 = keys[0][len("base64:"):] if keys[0].startswith("base64:") else keys[0]
+    key_prefixed = f"base64:{key_b64}"
 
     if chosen == "aea":
         require_tool("aea", "macOS /usr/bin/aea is required when --aea-backend=aea")
@@ -463,6 +546,8 @@ def decrypt_aea_if_needed(path: Path, backend: str = "auto", delete_aea: bool = 
             raise BuildError(f"aea decrypt failed for {path.name}: {res.stderr.strip()[-300:]}")
         os.replace(partial, plain)
     else:
+        if ipsw_cli is None:
+            ipsw_cli = require_tool("ipsw", IPSW_INSTALL_HINT)
         log(f"decrypting {path.name} -> {plain.name} (cross-platform ipsw fw aea)...")
         tmp_dir = Path(tempfile.mkdtemp(prefix=f".{plain.name}.", dir=str(plain.parent)))
         try:
@@ -827,8 +912,8 @@ def main() -> int:
     ap.add_argument("--check-only", action="store_true", help="Verify host tools & IPSW manifest without downloading/building")
     ap.add_argument("--extract-os-dmg-only", action="store_true",
                     help="Extract & decrypt ONLY the OS DMG into --cache-dir (for Data seed creation without writing 16.4 GiB SHNGROOT)")
-    ap.add_argument("--aea-backend", choices=("auto", "aea", "ipsw"), default="auto",
-                    help="AEA decryption backend: auto (macOS /usr/bin/aea on Darwin, ipsw fw aea on Windows/Linux), aea, or ipsw")
+    ap.add_argument("--aea-backend", choices=("auto", "aea", "python", "ipsw"), default="auto",
+                    help="AEA decryption backend: auto (macOS /usr/bin/aea on Darwin; pure-Python HPKE/AEA1 or ipsw on Linux/Windows), aea, python, or ipsw")
     ap.add_argument("--delete-aea", action="store_true",
                     help="Delete each .aea archive immediately after successful decryption to save disk space")
     ap.add_argument("--verify", type=Path, default=None, help="Verify an existing SHNGROOT v2 image against OPD2515 pins")
@@ -871,9 +956,23 @@ def main() -> int:
                 members.append((w, mpath))
 
             if needs_aea:
-                require_tool("ipsw", IPSW_INSTALL_HINT)
-                if aea_backend == "aea":
+                if aea_backend == "ipsw":
+                    require_tool("ipsw", IPSW_INSTALL_HINT)
+                elif aea_backend == "aea":
                     require_tool("aea", "macOS /usr/bin/aea is required when --aea-backend=aea")
+                    try:
+                        _aa = _import_apple_aea()
+                        has_py_key = _aa.has_python_aea_deps()
+                    except ImportError:
+                        has_py_key = False
+                    if not has_py_key:
+                        require_tool("ipsw", IPSW_INSTALL_HINT)
+                elif aea_backend == "python":
+                    _aa = _import_apple_aea()
+                    if not _aa.has_python_aea_deps():
+                        raise BuildError("--aea-backend=python requires Python package 'cryptography'")
+                    if not _aa.has_lzfse_decoder():
+                        raise BuildError("--aea-backend=python requires an LZFSE decoder (`liblzfse.so` / `lzfse` CLI)")
 
             if args.check_only:
                 log(f"Check-only passed! Ready to build 16.395 GiB SHNGROOT v2 image (AEA backend: {aea_backend}).")

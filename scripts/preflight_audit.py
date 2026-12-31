@@ -1710,7 +1710,8 @@ def gate_c_host_unit_test(
                 "test_prebuilt_ota",
                 prebuilt_ota_test,
                 [ROOT / "scripts/prebuilt_release.py", ROOT / "scripts/build_ota_manifest.py",
-                 ROOT / "scripts/ota_local_build.py", ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+                 ROOT / "scripts/ota_local_build.py", ROOT / "scripts/build_and_audit.sh",
+                 ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
                  ROOT / "LICENSES/OFL-1.1.txt", ROOT / "releases/efi/LICENSE"],
             )
         )
@@ -2038,7 +2039,17 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_build_shngroot",
                 shng_test,
-                [ROOT / "scripts/build_shngroot.py"],
+                [ROOT / "scripts/build_shngroot.py", ROOT / "scripts/apple_aea.py"],
+            )
+        )
+
+    aea_test = ROOT / "tests/test_apple_aea.py"
+    if run_portable and aea_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_apple_aea",
+                aea_test,
+                [ROOT / "scripts/apple_aea.py", ROOT / "scripts/build_shngroot.py"],
             )
         )
 
