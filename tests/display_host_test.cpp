@@ -136,6 +136,40 @@ static void testNativeBrightness() {
     }
 }
 
+static void testBacklightRegistrationWaitsForWake() {
+    struct Scenario {
+        uint32_t wakeMs;
+        uint32_t inactiveMs;
+        uint32_t expectedMs;
+        bool expectedReady;
+    };
+    // Times are relative to the end of the existing 45-second startup guard.
+    const Scenario scenarios[] = {
+        {75000u, UINT32_MAX, 75000u, true},  // Wake two minutes after scanout starts.
+        {60000u, UINT32_MAX, 60000u, true},  // Wake at the old timeout.
+        {0u, UINT32_MAX, 0u, true},         // Already awake.
+        {75000u, 1500u, 1500u, false},       // Framebuffer goes inactive while dark.
+        {1500u, 1500u, 1500u, false},        // Framebuffer goes inactive at wake.
+        {0u, 0u, 0u, false},                // Already awake with an inactive framebuffer.
+    };
+    for (const auto &scenario : scenarios) {
+        uint32_t elapsedMs = 0;
+        const bool ready = opd2515_bl::waitForBacklightRegistration(
+            [&] { return elapsedMs < scenario.wakeMs; },
+            [&] { return elapsedMs >= scenario.inactiveMs; },
+            [&](uint32_t ms) {
+                assert(ms == 500u && elapsedMs < scenario.wakeMs);
+                elapsedMs += ms;
+            });
+        if (ready != scenario.expectedReady || elapsedMs != scenario.expectedMs) {
+            fprintf(stderr, "backlight registration: wake=%u ms, ready=%d at %u ms (expected %d at %u ms)\n",
+                    scenario.wakeMs, ready, elapsedMs, scenario.expectedReady, scenario.expectedMs);
+        }
+        assert(ready == scenario.expectedReady && elapsedMs == scenario.expectedMs);
+    }
+    puts("backlight registration: 6 wake and inactive-framebuffer scenarios passed");
+}
+
 // While HDR content is shown macOS asks for up to `headroom` times the nits and draws white darker by as much: white has to keep its light.
 // The light grows with the 2.2 power of the level, as measured on the panel (oledLeakMilliLux in Opd2515AuxProto.h).
 // This is about the value only. That the service publishes it, and that macOS takes it, shows on the tablet alone.
@@ -802,6 +836,7 @@ static void test_subrect_letterbox_swaps() {
 
 int main() {
     testNativeBrightness();
+    testBacklightRegistrationWaitsForWake();
     testHdrKeepsWhite();
     testFpsSwitchBacklightGuard();
     test_fps_modes_and_batches();

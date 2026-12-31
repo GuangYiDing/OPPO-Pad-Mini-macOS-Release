@@ -180,10 +180,13 @@ static void backlightWorker(void *arg, wait_result_t) {
     if (native_legacy_retirement_calls) {
         sm8845_usbcon_printf("[bl] scanout active, deferring registration\r\n");
         IOSleep(45000);
-        for (unsigned i = 0; i < 120 && opd2515_buttons_is_screen_off(); ++i) IOSleep(500);
-        if (!opd2515_buttons_is_screen_off() && !fb->isInactive()) {
+        if (opd2515_bl::waitForBacklightRegistration(
+                opd2515_buttons_is_screen_off, [fb] { return fb->isInactive(); },
+                [](uint32_t ms) { IOSleep(ms); })) {
             sm8845_usbcon_printf("[bl] registering at retire=%u\r\n", native_legacy_retirement_calls);
             registerBacklight(fb);
+        } else {
+            sm8845_usbcon_printf("[bl] framebuffer inactive, abandoning deferred registration\r\n");
         }
     }
     fb->release();

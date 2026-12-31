@@ -34,4 +34,15 @@ constexpr bool inFpsSwitchGuard(uint64_t nowAbs, uint64_t guardUntilAbs) {
 constexpr bool shouldIgnoreFpsReconfig(bool inGuard, uint32_t requestedPct, int currentPct) {
     return inGuard && requestedPct != clampPct(currentPct);
 }
+
+template <typename ScreenOff, typename FramebufferInactive, typename Sleep>
+bool waitForBacklightRegistration(ScreenOff screenOff, FramebufferInactive framebufferInactive, Sleep sleep) {
+    // The display may stay dark longer than the startup guard. Poll for wake
+    // while the framebuffer is still live so teardown can end the wait too.
+    while (screenOff()) {
+        if (framebufferInactive()) return false;
+        sleep(500);
+    }
+    return !framebufferInactive();
+}
 }
