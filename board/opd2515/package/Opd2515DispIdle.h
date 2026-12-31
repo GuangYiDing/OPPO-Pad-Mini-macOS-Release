@@ -5,7 +5,7 @@
 // autorefresh = every TE, so a still picture is fetched from DRAM and sent again with every TE, and
 // the panel itself keeps scanning at the selected rate. Two independent savings:
 //   slow refresh  autorefresh only every Nth TE while nothing is flipped (undone by the next flip)
-//   low rate      panel at 60 Hz while there is neither input nor animation, or, when that is asked for (`films`),
+//   low rate      panel at 60 Hz while there is neither input nor animation, or, unless `films` is 0,
 //                 while all that moves is a film of 30 pictures a second
 #pragma once
 #include <stdint.h>
@@ -254,7 +254,7 @@ struct Controller {
     uint32_t idleRefreshHz;
     uint32_t idlePaceFps;
     uint32_t idlePaceAfterMs;
-    uint32_t films;           // a rate of 60 is for films as well: kFilms30, kFilms60; 0 = no, and no preset changes it
+    uint32_t films = kFilms30;   // a rate of 60 is for films as well: kFilms30 (default), kFilms60; 0 = no. No preset changes it
     uint32_t idleLow;         // 1 when policy wants idleRateHz
     uint32_t lowCnt;
     uint32_t highCnt;

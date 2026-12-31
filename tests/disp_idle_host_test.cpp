@@ -198,7 +198,7 @@ static void films() {
     }
 }
 
-// The switch for films inside the controller: off at the start, and a preset leaves it as it is.
+// The switch for films inside the controller: for films of 30 at the start, and a preset leaves it as it is.
 static void filmSwitch() {
     const auto play = [](Controller &c, uint32_t user, uint32_t &ms, uint32_t &pictures) {   // twenty seconds of a film of 30, a look every 10 ms
         for (uint32_t i = 1u; i <= 2000u; ++i) {
@@ -212,7 +212,7 @@ static void filmSwitch() {
         Controller c{};
         uint32_t ms = 1000u, pictures = 0u;
         initController(c, true);
-        assert(c.films == 0u);
+        assert(c.films == kFilms30);
         c.films = films;
         assert(applyPreset(c, mode).ok && c.films == films);
         assert(play(c, 120u, ms, pictures) == (films != 0u && mode != kProMotionOff ? 1u : 0u));

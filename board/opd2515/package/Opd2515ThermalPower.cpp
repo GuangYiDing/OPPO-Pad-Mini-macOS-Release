@@ -2724,7 +2724,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "touch.wake", 1u,    2u,     &opd2515_touch_tap_wake, nullptr },   // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen and ends a sleep
     { "touch.sleep", 1u,   1u,     &opd2515_touch_dark_sleep, nullptr }, // the touch controller sleeps while the screen is dark
     { "video.clock", 240u, 970u,   nullptr,       opd2515_video_tune_clock },   // MHz the video core stays at (533 as before), 0 (default) = by load
-    { "screen.film", 1u,   2u,     nullptr,       opd2515_dpu_set_film },   // the panel at 60 Hz while a film plays: 1 = one of 30 pictures a second, 2 = of 60 as well (for measurements), 0 (default) = no
+    { "screen.film", 1u,   2u,     nullptr,       opd2515_dpu_set_film },   // the panel at 60 Hz while a film plays: 1 (default) = one of 30 pictures a second, 2 = of 60 as well (for measurements), 0 = no
     { "screen.aod", 1u,    3u,     nullptr,       opd2515_aod_set },   // a clock on the dark screen: 1 dim, 2 bright, 3 by the light
     { "screen.aodfrom", 1u, 1439u, nullptr,       opd2515_aod_from },  // that clock only from this minute of the day
     { "screen.aodto", 1u,  1439u,  nullptr,       opd2515_aod_to },    // to this one, both the same = all day
