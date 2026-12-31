@@ -4463,6 +4463,13 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             freeSession(s);
         }
         break;
+    case cc("dsts"):
+    case cc("dtfi"):
+    case cc("dtil"):
+        // HEIF/HEIC tiled decode probes: explicitly report unsupported without
+        // bumping vt_host_unknown or overwriting vt_host_last_unknown.
+        if (h.flags & FlagRequest) replyStatus(c, h, -12900);
+        break;
     default:
         vt_host_unknown = vt_host_unknown + 1;
         vt_host_last_unknown = h.type;
