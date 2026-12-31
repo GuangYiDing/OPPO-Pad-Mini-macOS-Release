@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Gate C: a decoder session closed with pictures inside gives every one of them back before the close is answered (qcom_iris/kernel/VtHost.cpp, the driver's own source, over tests/host_shims/vt_host).
 #include "VtModel.h"
+#include <tuple>
+
+extern "C" {
+extern volatile uint32_t vt_host_unknown;
+extern volatile uint32_t vt_host_last_unknown;
+}
 
 namespace {
 // A program that closes its session with pictures still in the device (the tablet, 2026-12-25: VTDecompressionSessionInvalidate never came
@@ -197,6 +203,60 @@ void finishesWhileTheQueueStarts() {
     gQueueTakes = 0;
     gHolds = false;
 }
+
+// HEIF/HEIC tiled decode probes (`dsts`, `dtfi`, `dtil`) reply -12900 (kVTPropertyNotSupportedErr)
+// when FlagRequest is set and stay silent otherwise, without incrementing vt_host_unknown or
+// overwriting vt_host_last_unknown, while genuine unknown messages still bump vt_host_unknown.
+void tileProbesReturnUnsupportedWithoutUnknownBump() {
+    struct ProbeGuest {
+        void *host = nullptr;
+        uint64_t req = 0;
+        std::vector<std::tuple<uint32_t, uint64_t, int32_t>> replies;
+        ProbeGuest() : host(vt_host_client_open(this, take, nullptr, 1)) { assert(host); }
+        ~ProbeGuest() { vt_host_client_close(host); }
+        static bool take(void *self, const uint8_t *m, uint32_t n) {
+            auto &g = *static_cast<ProbeGuest *>(self);
+            Header h;
+            int32_t err = 0;
+            assert(header(m, n, h));
+            assert(paramS32(m, n, cc(",err"), err));
+            g.replies.emplace_back(h.type, h.request, err);
+            return true;
+        }
+        uint64_t sendRaw(uint32_t type, uint32_t flags) {
+            uint8_t uuid[16] = {1}, head[HeaderBytes];
+            Writer w(head, sizeof head);
+            w.header(type, flags, uuid, ++req);
+            vt_host_message(host, head, w.size(), nullptr, 0);
+            return req;
+        }
+    };
+
+    ProbeGuest pg;
+    const uint32_t prevUnknown = vt_host_unknown;
+    const uint32_t prevLast = vt_host_last_unknown;
+    for (const uint32_t code : { cc("dsts"), cc("dtfi"), cc("dtil") }) {
+        const size_t beforeReplies = pg.replies.size();
+        const uint64_t r = pg.sendRaw(code, FlagRequest);
+        assert(pg.replies.size() == beforeReplies + 1u);
+        assert(std::get<0>(pg.replies.back()) == code);
+        assert(std::get<1>(pg.replies.back()) == r);
+        assert(std::get<2>(pg.replies.back()) == -12900);
+        // Non-request message with same FourCC: silent drop, no reply, no unknown bump.
+        pg.sendRaw(code, 0u);
+        assert(pg.replies.size() == beforeReplies + 1u);
+    }
+    assert(vt_host_unknown == prevUnknown);
+    assert(vt_host_last_unknown == prevLast);
+
+    // Genuine unknown request still increments vt_host_unknown and records vt_host_last_unknown.
+    const uint64_t rUnk = pg.sendRaw(cc("zzzz"), FlagRequest);
+    assert(vt_host_unknown == prevUnknown + 1u);
+    assert(vt_host_last_unknown == cc("zzzz"));
+    assert(std::get<0>(pg.replies.back()) == cc("zzzz"));
+    assert(std::get<1>(pg.replies.back()) == rUnk);
+    assert(std::get<2>(pg.replies.back()) == -12900);
+}
 }
 
 int main() {
@@ -210,5 +270,6 @@ int main() {
     finishesTwice();
     finishesBeforeTheSizeIsKnown();
     finishesWhileTheQueueStarts();
-    printf("PASS: vt_host_close_host_test (a close with pictures inside, before they are taken, during a synchronous frame, twice; two finishes in a row)\n");
+    tileProbesReturnUnsupportedWithoutUnknownBump();
+    printf("PASS: vt_host_close_host_test (a close with pictures inside, before they are taken, during a synchronous frame, twice; two finishes in a row; HEIF tile probes)\n");
 }
