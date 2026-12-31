@@ -522,6 +522,517 @@ static void testUcsiStateMachine(uint32_t statusCci) {
     CHECK(ucsiTick(&sm, tx) == 0u && sm.state == kUcsiFailed);
 }
 
+static void testUcsiDetachProducer() {
+    uint8_t tx[kPmicGlinkMaxMsg];
+    uint8_t rx[kPmicGlinkMaxMsg];
+
+    auto makeWriteAck = [&](uint32_t rc) {
+        std::memset(rx, 0, kUcsiWriteAckBytes);
+        putLe32(rx + 0, kOwnerUcsi);
+        putLe32(rx + 4, kPmicGlinkTypeReq);
+        putLe32(rx + 8, kUcsiOpWrite);
+        putLe32(rx + 12, rc);
+    };
+    auto connectedAckCap = [&]() {
+        UcsiSm s = {};
+        s.state = kUcsiAckCap;
+        s.version = 0x0210u;
+        s.bufBytes = kUcsiV2BufBytes;
+        s.statusValid = true;
+        s.conn.connected = true;
+        s.conn.partnerType = kPartnerDfp;
+        return s;
+    };
+    auto statusWord = [](bool connected, bool connectChange) -> uint32_t {
+        const uint32_t change = connectChange ? (1u << 14) : 0u;
+        return change | (connected
+            ? ((1u << 19) | (static_cast<uint32_t>(kPartnerDfp) << 29))
+            : 0u);
+    };
+    auto openFreshStatus = [&](UcsiSm &s, uint64_t session) -> UcsiRxDecision {
+        CHECK(s.state == kUcsiReady);
+        CHECK(ucsiRequestDfpRole(&s, tx) == kUcsiV2MsgBytes);
+        makeWriteAck(0u);
+        CHECK(ucsiAcceptRx(&s, rx, kUcsiWriteAckBytes, tx, session, false).outLen == 12u);
+        makeReadResp(rx, kCciCmdComp);
+        UcsiRxDecision d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, session, false);
+        CHECK(d.outLen == kUcsiV2MsgBytes && s.state == kUcsiAckUor);
+        makeWriteAck(0u);
+        CHECK(ucsiAcceptRx(&s, rx, kUcsiWriteAckBytes, tx, session, false).outLen == 12u);
+        makeReadResp(rx, kCciAckComp);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, session, false);
+        CHECK(d.freshStatus && d.outLen == kUcsiV2MsgBytes && s.state == kUcsiAskStatus);
+        CHECK(s.statusSession == session);
+        ucsiMarkStatusWriteAccepted(&s, d.outLen);
+        return d;
+    };
+    auto acknowledgeStatus = [&](UcsiSm &s, uint64_t session, bool hostActive) {
+        makeReadResp(rx, kCciAckComp);
+        const UcsiRxDecision d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, session, hostActive);
+        CHECK(d.outLen == 0u && s.state == kUcsiReady);
+    };
+    auto finishStatusRead = [&](UcsiSm &s, uint64_t session, uint32_t word,
+                                bool hostActive) -> UcsiRxDecision {
+        makeWriteAck(0u);
+        CHECK(ucsiAcceptRx(&s, rx, kUcsiWriteAckBytes, tx, session, hostActive).outLen == 12u);
+        makeReadResp(rx, kSm8845pStatusCci, word, 0u);
+        return ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, session, hostActive);
+    };
+    auto startStaleDisconnect = [&](UcsiSm &s, uint64_t oldSession, uint64_t newSession) {
+        s = connectedAckCap();
+        makeReadResp(rx, kCciAckComp);
+        UcsiRxDecision d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, oldSession, false);
+        CHECK(d.freshStatus && d.outLen == kUcsiV2MsgBytes && s.statusSession == oldSession);
+        ucsiMarkStatusWriteAccepted(&s, d.outLen);
+        makeReadResp(rx, kSm8845pStatusCci, 0u, 0u);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, newSession, false);
+        CHECK(d.sampleAccepted && d.detachSession == (oldSession != 0u ? oldSession : 0u));
+        CHECK(s.statusSession == oldSession && s.statusValid && !s.conn.connected);
+        makeReadResp(rx, kCciAckComp);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, newSession, false);
+        CHECK(d.outLen == 0u && s.state == kUcsiReady);
+    };
+
+    // A cached disconnected sample must not turn an unrelated notification or ACK
+    // into a detach. This is the stale-cache false-detach regression.
+    {
+        UcsiSm s = {};
+        s.state = kUcsiReady;
+        s.version = 0x0210u;
+        s.bufBytes = kUcsiV2BufBytes;
+        s.statusValid = true;
+        s.conn.connected = false;
+        uint8_t notif[kUcsiNotifyBytes] = {};
+        putLe32(notif + 0, kOwnerUcsi);
+        putLe32(notif + 4, kPmicGlinkTypeNotif);
+        putLe32(notif + 8, kUcsiOpNotify);
+        putLe32(notif + 12, 2u);
+        const UcsiRxDecision d = ucsiAcceptRx(&s, notif, sizeof(notif), tx, 9u, false);
+        const bool notifyReadPending = d.outLen == 12u && getLe32(tx + 8) == kUcsiOpRead;
+        CHECK(notifyReadPending);
+        CHECK(!d.sampleAccepted && d.detachSession == 0u);
+    }
+    {
+        UcsiSm s = {};
+        s.state = kUcsiAskStatus;
+        s.version = 0x0210u;
+        s.bufBytes = kUcsiV2BufBytes;
+        s.statusValid = true;
+        s.conn.connected = false;
+        uint8_t wack[16] = {};
+        putLe32(wack + 0, kOwnerUcsi);
+        putLe32(wack + 4, 1u);
+        putLe32(wack + 8, kUcsiOpWrite);
+        const UcsiRxDecision d = ucsiAcceptRx(&s, wack, sizeof(wack), tx, 9u, false);
+        CHECK(d.outLen == 12u && getLe32(tx + 8) == kUcsiOpRead);
+        CHECK(!d.sampleAccepted && d.detachSession == 0u);
+    }
+
+    // Capture the configured session before the fresh GET_CONNECTOR_STATUS, retain
+    // it across retries and malformed replies, and emit it only on an accepted
+    // connected -> disconnected sample. A reconfiguration during the transaction
+    // does not replace the captured token.
+    {
+        UcsiSm s = connectedAckCap();
+        makeReadResp(rx, kCciAckComp);
+        UcsiRxDecision d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 11u, false);
+        CHECK(d.freshStatus && d.outLen == 544u && s.state == kUcsiAskStatus);
+        CHECK(s.statusSession == 11u && s.statusWriteUnaccepted && !d.sampleAccepted &&
+              d.detachSession == 0u);
+        ucsiMarkStatusWriteAccepted(&s, d.outLen);
+        CHECK(!s.statusWriteUnaccepted);
+        ucsiRetagRejectedStatusRetry(&s, d.outLen, 22u, true);
+        CHECK(s.statusSession == 11u);
+
+        makeReadResp(rx, kCciError);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 22u, false);
+        CHECK(d.outLen == 544u && !d.freshStatus && !d.sampleAccepted && d.detachSession == 0u);
+        CHECK(s.state == kUcsiAckStatus && s.statusRetry && s.statusSession == 11u);
+
+        makeReadResp(rx, kCciAckComp);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 22u, false);
+        CHECK(d.outLen == 544u && !d.freshStatus && !d.sampleAccepted && d.detachSession == 0u);
+        CHECK(s.state == kUcsiAskStatus && s.statusSession == 11u);
+        ucsiRetagRejectedStatusRetry(&s, d.outLen, 22u, true);
+        CHECK(s.statusSession == 11u);
+
+        // Even a GLINK-rejected protocol-level retry of the accepted transaction
+        // keeps the original session.
+        ucsiSendRejected(s, d.outLen);
+        const uint32_t retryLen = ucsiTick(&s, tx);
+        CHECK(retryLen == kUcsiV2MsgBytes && !s.retryWrite && !s.txBackoff);
+        ucsiRetagRejectedStatusRetry(&s, retryLen, 22u, true);
+        CHECK(s.statusSession == 11u);
+
+        makeReadResp(rx, kCciCmdComp | (17u << 8));
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 22u, false);
+        CHECK(d.outLen == 0u && !d.sampleAccepted && d.detachSession == 0u);
+        CHECK(s.state == kUcsiAskStatus && s.statusSession == 11u);
+
+        makeReadResp(rx, kSm8845pStatusCci, 0u, 0u);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 22u, false);
+        CHECK(d.sampleAccepted && d.outLen == 544u && d.detachSession == 11u);
+        CHECK(s.statusValid && !s.conn.connected && s.statusSession == 11u);
+    }
+
+    // A fresh GET_CONNECTOR_STATUS rejected before GLINK submission has no
+    // in-flight ownership. Each timer resubmission refreshes its captured session,
+    // including transitions to and from 0; after acceptance, the session is fixed.
+    {
+        UcsiSm s = connectedAckCap();
+        makeReadResp(rx, kCciAckComp);
+        UcsiRxDecision d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 11u, false);
+        CHECK(d.freshStatus && d.outLen == kUcsiV2MsgBytes && s.statusWriteUnaccepted);
+
+        // First GLINK rejection, then timer resubmission with session 22.
+        ucsiSendRejected(s, d.outLen);
+        uint32_t retryLen = ucsiTick(&s, tx);
+        CHECK(retryLen == kUcsiV2MsgBytes && getLe32(tx + 8) == kUcsiOpWrite);
+        CHECK(s.state == kUcsiAskStatus && !s.retryWrite && !s.txBackoff);
+        ucsiRetagRejectedStatusRetry(&s, retryLen, 22u, true);
+        CHECK(s.statusSession == 22u && s.statusWriteUnaccepted);
+
+        // Second consecutive rejection; a zero session is still a valid refresh.
+        ucsiSendRejected(s, retryLen);
+        retryLen = ucsiTick(&s, tx);
+        CHECK(retryLen == kUcsiV2MsgBytes && !s.retryWrite && !s.txBackoff);
+        ucsiRetagRejectedStatusRetry(&s, retryLen, 0u, true);
+        CHECK(s.statusSession == 0u && s.statusWriteUnaccepted);
+
+        // A later resubmission can move from 0 back to the current session.
+        ucsiSendRejected(s, retryLen);
+        retryLen = ucsiTick(&s, tx);
+        CHECK(retryLen == kUcsiV2MsgBytes && !s.retryWrite && !s.txBackoff);
+        ucsiRetagRejectedStatusRetry(&s, retryLen, 22u, true);
+        CHECK(s.statusSession == 22u);
+        ucsiMarkStatusWriteAccepted(&s, retryLen);
+        CHECK(!s.statusWriteUnaccepted && s.statusSession == 22u);
+
+        // Successful dispatch and read polls never retag; the real
+        // connected -> disconnected sample emits the refreshed session 22.
+        ucsiRetagRejectedStatusRetry(&s, retryLen, 44u, true);
+        const uint32_t readLen = ucsiTick(&s, tx);
+        CHECK(readLen == 12u && getLe32(tx + 8) == kUcsiOpRead);
+        ucsiRetagRejectedStatusRetry(&s, readLen, 44u, true);
+        CHECK(s.statusSession == 22u);
+
+        makeWriteAck(0u);
+        d = ucsiAcceptRx(&s, rx, kUcsiWriteAckBytes, tx, 44u, false);
+        CHECK(d.outLen == 12u && !d.freshStatus && s.statusSession == 22u);
+        makeReadResp(rx, kSm8845pStatusCci, 0u, 0u);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 44u, false);
+        CHECK(d.sampleAccepted && d.detachSession == 22u);
+    }
+
+    // Non-status writes, read polls, and no-send backoff must not retag.
+    {
+        UcsiSm s = connectedAckCap();
+        s.statusSession = 11u;
+        s.statusWriteUnaccepted = true;
+
+        ucsiRetagRejectedStatusRetry(&s, 12u, 22u, true);
+        CHECK(s.statusSession == 11u);
+
+        s.state = kUcsiAckStatus;
+        s.control = kUcsiCmdAckCommand;
+        ucsiRetagRejectedStatusRetry(&s, kUcsiV2MsgBytes, 22u, true);
+        CHECK(s.statusSession == 11u);
+        ucsiMarkStatusWriteAccepted(&s, kUcsiV2MsgBytes);
+        CHECK(s.statusWriteUnaccepted);
+
+        s.state = kUcsiSetUor;
+        s.control = kUcsiCmdSetUorDfp;
+        ucsiRetagRejectedStatusRetry(&s, kUcsiV2MsgBytes, 22u, true);
+        CHECK(s.statusSession == 11u);
+
+        s.state = kUcsiAskStatus;
+        s.control = kUcsiCmdGetConnStat;
+        ucsiRetagRejectedStatusRetry(&s, kUcsiV2MsgBytes, 22u, false);
+        CHECK(s.statusSession == 11u);
+        ucsiRetagRejectedStatusRetry(&s, 0u, 22u, true);
+        CHECK(s.statusSession == 11u);
+        ucsiRetagRejectedStatusRetry(&s, kUcsiV2MsgBytes, 22u, true);
+        CHECK(s.statusSession == 22u && s.statusWriteUnaccepted);
+    }
+
+    // A second disconnected sample is not another connected -> disconnected event.
+    {
+        UcsiSm s = connectedAckCap();
+        makeReadResp(rx, kCciAckComp);
+        UcsiRxDecision d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 31u, false);
+        CHECK(d.freshStatus);
+        ucsiMarkStatusWriteAccepted(&s, d.outLen);
+        makeReadResp(rx, kSm8845pStatusCci, 0u, 0u);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 31u, false);
+        CHECK(d.sampleAccepted && d.detachSession == 31u);
+
+        makeReadResp(rx, kCciAckComp);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 31u, false);
+        CHECK(!d.sampleAccepted && d.detachSession == 0u && s.state == kUcsiReady);
+
+        makeReadResp(rx, kCciCmdComp | (1u << 1));
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 32u, false);
+        CHECK(d.freshStatus && s.state == kUcsiAskStatus && s.statusSession == 32u);
+        ucsiMarkStatusWriteAccepted(&s, d.outLen);
+        makeReadResp(rx, kSm8845pStatusCci, 0u, 0u);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 32u, false);
+        CHECK(d.sampleAccepted && d.detachSession == 0u);
+    }
+
+    // Host mode suppresses the producer event; the consumer also checks ownership.
+    {
+        UcsiSm s = connectedAckCap();
+        makeReadResp(rx, kCciAckComp);
+        CHECK(ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 41u, false).freshStatus);
+        makeReadResp(rx, kSm8845pStatusCci, 0u, 0u);
+        const UcsiRxDecision d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 41u, true);
+        CHECK(d.sampleAccepted && d.detachSession == 0u);
+    }
+
+    // A timeout is not a detach. The first complete status after restart can
+    // confirm an unplug for the same configured session, even in quiet mode.
+    {
+        auto restartToStatus = [&](UcsiSm &s) {
+            CHECK(ucsiRestart(&s, tx, false) == 12u);
+            UcsiRxDecision d = {};
+            for (uint32_t cci : {kCciResetComp, kCciCmdComp, kCciResetComp, kCciCmdComp,
+                                 kCciAckComp, kCciCmdComp, kCciAckComp}) {
+                makeReadResp(rx, cci);
+                d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 51u, false);
+                CHECK(!d.sampleAccepted && d.detachSession == 0u);
+            }
+            CHECK(d.freshStatus && s.state == kUcsiAskStatus && s.statusSession == 51u);
+            ucsiMarkStatusWriteAccepted(&s, d.outLen);
+        };
+        UcsiSm s = {};
+        restartToStatus(s);
+        const uint32_t unplug = statusWord(false, true);
+        UcsiSm cold = s;
+        UcsiRxDecision d = finishStatusRead(cold, 51u, unplug, false);
+        CHECK(d.sampleAccepted && d.detachSession == 0u);
+
+        d = finishStatusRead(s, 51u, statusWord(true, false), false);
+        CHECK(d.sampleAccepted && s.statusValid && s.conn.connected && d.detachSession == 0u);
+        acknowledgeStatus(s, 51u, false);
+        makeReadResp(rx, 1u << 1);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 51u, false);
+        CHECK(d.freshStatus && s.statusSession == 51u);
+        ucsiMarkStatusWriteAccepted(&s, d.outLen);
+        uint32_t ticks = 0u;
+        while (s.state != kUcsiFailed && ticks < 100u) {
+            ucsiTick(&s, tx);
+            ++ticks;
+        }
+        CHECK(s.state == kUcsiFailed && !s.statusValid && ticks <= 30u);
+        makeReadResp(rx, kSm8845pStatusCci, unplug);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 51u, false);
+        CHECK(!d.sampleAccepted && d.detachSession == 0u);
+
+        restartToStatus(s);
+        CHECK(!s.statusValid && s.lastKnownConnected && !s.disconnectTransitionObserved);
+        auto expectNoDetach = [&](UcsiSm copy, uint64_t session, uint32_t word, bool hostActive) {
+            const UcsiRxDecision result = finishStatusRead(copy, session, word, hostActive);
+            CHECK(result.sampleAccepted && result.detachSession == 0u);
+        };
+        expectNoDetach(s, 52u, unplug, false); // stale request
+        expectNoDetach(s, 51u, unplug, true);  // switched to host
+        expectNoDetach(s, 51u, statusWord(true, true), false);
+
+        // ConnectChange can lag the first complete disconnected reply after timeout.
+        auto delayedChange = [&](UcsiSm &state, uint64_t nextSession) {
+            const auto first = finishStatusRead(state, 51u, statusWord(false, false), false);
+            CHECK(first.sampleAccepted && first.detachSession == 0u);
+            CHECK(state.statusValid && !state.conn.connected && !state.conn.connectChange);
+            acknowledgeStatus(state, 51u, false);
+            makeReadResp(rx, 1u << 1);
+            const auto next = ucsiAcceptRx(&state, rx, kUcsiV2MsgBytes, tx, nextSession, false);
+            CHECK(next.freshStatus && state.statusSession == nextSession);
+            ucsiMarkStatusWriteAccepted(&state, next.outLen);
+        };
+        UcsiSm neverConnected = {};
+        restartToStatus(neverConnected);
+        delayedChange(neverConnected, 51u);
+        expectNoDetach(neverConnected, 51u, unplug, false);
+        UcsiSm unconfigured = s;
+        delayedChange(unconfigured, 0u);
+        expectNoDetach(unconfigured, 0u, unplug, false);
+        UcsiSm delayed = s;
+        delayedChange(delayed, 51u);
+        expectNoDetach(delayed, 52u, unplug, false);
+        expectNoDetach(delayed, 51u, unplug, true);
+        d = finishStatusRead(delayed, 51u, unplug, false);
+        CHECK(d.sampleAccepted && !delayed.conn.connected && delayed.conn.connectChange);
+        CHECK(d.detachSession == 51u);
+
+        makeWriteAck(0u);
+        CHECK(ucsiAcceptRx(&s, rx, kUcsiWriteAckBytes, tx, 51u, false).outLen == 12u);
+        makeReadResp(rx, kCciCmdComp | (17u << 8), unplug);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 51u, false);
+        CHECK(!d.sampleAccepted && !s.statusValid && d.detachSession == 0u);
+        makeReadResp(rx, kSm8845pStatusCci, unplug);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 51u, false);
+        CHECK(d.sampleAccepted && !s.conn.connected && s.conn.connectChange);
+        CHECK(d.detachSession == 51u);
+    }
+    // An unavailable (zero) configured session never emits.
+    {
+        UcsiSm s = connectedAckCap();
+        makeReadResp(rx, kCciAckComp);
+        UcsiRxDecision d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 0u, false);
+        CHECK(d.freshStatus && s.statusSession == 0u);
+        makeReadResp(rx, kSm8845pStatusCci, 0u, 0u);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 99u, false);
+        CHECK(d.sampleAccepted && d.detachSession == 0u);
+    }
+
+    // A successful SET_UOR opens a new GET_CONNECTOR_STATUS. The session captured
+    // for that fresh status must be the current one (22), not the earlier one (11).
+    {
+        UcsiSm s = connectedAckCap();
+        makeReadResp(rx, kCciAckComp);
+        UcsiRxDecision d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 11u, false);
+        CHECK(d.freshStatus && s.statusSession == 11u && s.state == kUcsiAskStatus);
+        makeWriteAck(0u);
+        CHECK(ucsiAcceptRx(&s, rx, kUcsiWriteAckBytes, tx, 22u, false).outLen == 12u);
+        makeReadResp(rx, kSm8845pStatusCci, 0x202b0a44u, 0u);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 22u, false);
+        CHECK(d.sampleAccepted && d.detachSession == 0u && s.statusValid && s.conn.connected);
+        makeWriteAck(0u);
+        CHECK(ucsiAcceptRx(&s, rx, kUcsiWriteAckBytes, tx, 22u, false).outLen == 12u);
+        makeReadResp(rx, kCciAckComp);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 22u, false);
+        CHECK(d.outLen == 0u && s.state == kUcsiReady);
+
+        CHECK(ucsiRequestDfpRole(&s, tx) == kUcsiV2MsgBytes);
+        makeWriteAck(0u);
+        CHECK(ucsiAcceptRx(&s, rx, kUcsiWriteAckBytes, tx, 22u, false).outLen == 12u);
+        makeReadResp(rx, kCciCmdComp);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 22u, false);
+        CHECK(d.outLen == kUcsiV2MsgBytes && s.state == kUcsiAckUor && !s.uorLastFailed);
+        makeWriteAck(0u);
+        CHECK(ucsiAcceptRx(&s, rx, kUcsiWriteAckBytes, tx, 22u, false).outLen == 12u);
+        makeReadResp(rx, kCciAckComp);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 22u, false);
+        CHECK(d.freshStatus && d.outLen == kUcsiV2MsgBytes && s.state == kUcsiAskStatus);
+        CHECK(s.statusSession == 22u);
+        makeWriteAck(0u);
+        CHECK(ucsiAcceptRx(&s, rx, kUcsiWriteAckBytes, tx, 22u, false).outLen == 12u);
+        makeReadResp(rx, kSm8845pStatusCci, 0u, 0u);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 22u, false);
+        CHECK(d.sampleAccepted && d.detachSession == 22u);
+    }
+
+    // A stale disconnected completion must not retag itself to the new session,
+    // but it must leave enough per-session evidence for a fresh current changed
+    // sample to report the real disconnect. A no-change reply does not emit, a
+    // repeated changed flag does not duplicate, and a new connected sample re-arms.
+    {
+        UcsiSm s = {};
+        startStaleDisconnect(s, 11u, 22u);
+
+        // Malformed status replies neither consume ownership nor arm a detach.
+        CHECK(openFreshStatus(s, 22u).freshStatus);
+        makeWriteAck(0u);
+        CHECK(ucsiAcceptRx(&s, rx, kUcsiWriteAckBytes, tx, 22u, false).outLen == 12u);
+        makeReadResp(rx, kCciCmdComp | (17u << 8));
+        UcsiRxDecision d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 22u, false);
+        CHECK(d.outLen == 0u && !d.sampleAccepted && d.detachSession == 0u);
+        CHECK(s.state == kUcsiAskStatus && s.statusSession == 22u);
+
+        makeReadResp(rx, kSm8845pStatusCci, statusWord(false, false), 0u);
+        d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 22u, false);
+        CHECK(d.sampleAccepted && d.detachSession == 0u);
+        acknowledgeStatus(s, 22u, false);
+
+        CHECK(openFreshStatus(s, 22u).freshStatus);
+        d = finishStatusRead(s, 22u, statusWord(false, true), false);
+        CHECK(d.sampleAccepted && d.detachSession == 22u);
+        acknowledgeStatus(s, 22u, false);
+
+        CHECK(openFreshStatus(s, 22u).freshStatus);
+        d = finishStatusRead(s, 22u, statusWord(false, true), false);
+        CHECK(d.sampleAccepted && d.detachSession == 0u);
+        acknowledgeStatus(s, 22u, false);
+
+        CHECK(openFreshStatus(s, 22u).freshStatus);
+        d = finishStatusRead(s, 22u, statusWord(true, false), false);
+        CHECK(d.sampleAccepted && d.detachSession == 0u && s.conn.connected);
+        acknowledgeStatus(s, 22u, false);
+        CHECK(openFreshStatus(s, 22u).freshStatus);
+        d = finishStatusRead(s, 22u, statusWord(false, true), false);
+        CHECK(d.sampleAccepted && d.detachSession == 22u);
+    }
+
+    // A zero-session stale completion is also never retagged, but still arms the
+    // subsequently configured session for its own fresh changed disconnect.
+    {
+        UcsiSm s = {};
+        startStaleDisconnect(s, 0u, 22u);
+        CHECK(openFreshStatus(s, 22u).freshStatus);
+        const UcsiRxDecision d = finishStatusRead(s, 22u, statusWord(false, true), false);
+        CHECK(d.sampleAccepted && d.detachSession == 22u);
+    }
+
+    // Host mode suppresses the producer signal even for a fresh changed sample.
+    {
+        UcsiSm s = {};
+        startStaleDisconnect(s, 11u, 22u);
+        CHECK(openFreshStatus(s, 22u).freshStatus);
+        const UcsiRxDecision d = finishStatusRead(s, 22u, statusWord(false, true), true);
+        CHECK(d.sampleAccepted && d.detachSession == 0u);
+    }
+
+    // A stale completion may happen while the configured session is 0, unchanged,
+    // or an intermediate session. It never retags the old token, but the fresh
+    // request's own session must notify once on explicit ConnectChange.
+    {
+        const uint64_t oldSession = 11u;
+        const uint64_t freshSession = 22u;
+        const uint64_t configuredAtCompletion[] = {0u, oldSession, 17u, freshSession};
+        for (const uint64_t configured : configuredAtCompletion) {
+            UcsiSm s = {};
+            startStaleDisconnect(s, oldSession, configured);
+            CHECK(openFreshStatus(s, freshSession).freshStatus);
+            UcsiRxDecision d = finishStatusRead(
+                s, freshSession, statusWord(false, true), false);
+            CHECK(d.sampleAccepted && d.detachSession == freshSession);
+            acknowledgeStatus(s, freshSession, false);
+
+            // The fresh request owns the emitted token; a repeated changed
+            // sample in that session does not duplicate the notification.
+            CHECK(s.statusSession == freshSession);
+            CHECK(openFreshStatus(s, freshSession).freshStatus);
+            d = finishStatusRead(s, freshSession, statusWord(false, true), false);
+            CHECK(d.sampleAccepted && d.detachSession == 0u);
+            acknowledgeStatus(s, freshSession, false);
+        }
+    }
+
+    // Failed UOR keeps the old no-change semantics, but a pending connector change
+    // still opens a fresh status transaction and captures the new session.
+    {
+        UcsiSm s = connectedAckCap();
+        s.state = kUcsiAckUor;
+        s.uorLastFailed = true;
+        s.statusSession = 11u;
+        makeReadResp(rx, kCciAckComp);
+        UcsiRxDecision d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 22u, false);
+        CHECK(!d.freshStatus && d.outLen == 0u && s.state == kUcsiReady);
+        CHECK(s.statusSession == 11u);
+    }
+    {
+        UcsiSm s = connectedAckCap();
+        s.state = kUcsiAckUor;
+        s.uorLastFailed = true;
+        s.changePending = true;
+        s.statusSession = 11u;
+        makeReadResp(rx, kCciAckComp);
+        UcsiRxDecision d = ucsiAcceptRx(&s, rx, kUcsiV2MsgBytes, tx, 22u, false);
+        CHECK(d.freshStatus && d.outLen == kUcsiV2MsgBytes && s.state == kUcsiAskStatus);
+        CHECK(s.changeRead && s.statusSession == 22u);
+    }
+}
+
 static void testAltmode() {
     uint8_t tx[kAltmodeTxBytes];
     CHECK(buildAltmodePanEn(tx) == 24u);
@@ -1629,6 +2140,7 @@ int main() {
     testUcsiWireAndStockVectors();
     testUcsiStateMachine(kSm8845pStatusCci);
     testUcsiStateMachine(kFullStatusCci);
+    testUcsiDetachProducer();
     testAltmode();
     testHostGateAndInterlocks();
     testInitDeadline();
