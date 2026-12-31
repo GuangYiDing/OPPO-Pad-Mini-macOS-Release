@@ -47,6 +47,7 @@ def _add_firmware_pins_search_path(script_dir: Path, app_ota_dir: Path) -> None:
     if (
         not (script_dir / "firmware_pins.py").is_file()
         or not (script_dir / "ota_toolchain.py").is_file()
+        or not (script_dir / "prebuilt_release.py").is_file()
     ) and app_ota_dir.is_dir():
         sys.path.insert(1, str(app_ota_dir))
 
@@ -57,6 +58,10 @@ _add_firmware_pins_search_path(
 )
 from firmware_pins import fingerprint_file, matches_pin, read_pins
 import ota_toolchain as otc
+try:
+    import prebuilt_release as prb
+except ImportError:
+    prb = None
 
 DEFAULT_WORKSPACE = Path("/Library/Application Support/OPDUpdater/builder")
 DEFAULT_IPSW_URL = (
@@ -320,7 +325,7 @@ def write_unixnu_local_toml(workspace: Path, device_dir: Path, llvm_bin: Path) -
     return toml_path
 
 
-def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
+def check_builder(workspace: Path, pins_dir: Path | None, *, mode: str = "source-build") -> dict[str, Any]:
     mock_cmd = os.environ.get("OPD_OTA_BUILDER_MOCK_CMD", "").strip()
     if mock_cmd:
         ready = workspace.is_dir() and (workspace / ".mock-builder-ready").is_file()
@@ -328,12 +333,14 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
         return {
             "ready": ready,
             "workspace": str(workspace),
+            "mode": mode,
             "mock": True,
             "missing": missing,
             "detail": "Mock builder ready" if ready else f"Mock builder not initialized at {workspace}",
             "remediation": f"Initialize local builder workspace at {workspace}",
         }
 
+    prebuilt_mode = mode == "prebuilt-unlinked"
     missing: list[str] = []
     if not shutil.which("git"):
         missing.append("toolchain:git")
@@ -365,6 +372,15 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
 
     if otc.discover_tool(workspace, "unifdef") is None:
         missing.append("toolchain:unifdef")
+
+    if prebuilt_mode:
+        if prb is None:
+            missing.append("helper:prebuilt_release.py")
+        else:
+            try:
+                prb.resolve_zstd_bin(zstd_bin=otc.discover_tool(workspace, "zstd"), workspace=workspace)
+            except prb.ComplianceError:
+                missing.append("toolchain:zstd")
 
     clt_ok, _ = otc.has_clt_macos_sdk()
     has_xcode = otc.has_full_xcode_iphoneos()
@@ -420,6 +436,7 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
     return {
         "ready": ready,
         "workspace": str(workspace),
+        "mode": mode,
         "mock": False,
         "python3_bin": str(py311_bin) if py311_bin else "",
         "llvm_bin": str(llvm_bin) if llvm_bin else "",
@@ -894,6 +911,9 @@ def build_from_source_tarball(
     release: str = "",
     git_sha: str = "",
     progress: bool = False,
+    prebuilt_kernel_objs: Path | None = None,
+    prebuilt_manifest: Path | None = None,
+    prebuilt_sha256: str = "",
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     emit_progress(progress, "local_build", "安全解包已验签的开源源码包…", 0.28)
@@ -906,14 +926,91 @@ def build_from_source_tarball(
     entries = [p for p in src_stage.iterdir() if not p.name.startswith(".")]
     src_root = entries[0] if len(entries) == 1 and entries[0].is_dir() and (entries[0] / "board").is_dir() else src_stage
 
+    expected_prebuilt_fps: dict[str, str] | None = None
+    if prebuilt_kernel_objs is not None:
+        if prb is None:
+            raise RuntimeError("prebuilt_release.py helper not found for prebuilt-unlinked OTA")
+        expected_prebuilt_fps = prb.compute_source_fingerprints(src_root)
+        fp_unixnu = expected_prebuilt_fps.get("unixnu_commit", "").strip().lower()
+        req_unixnu = unixnu_commit.strip().lower()
+        if len(fp_unixnu) < 7 or any(c not in "0123456789abcdef" for c in fp_unixnu):
+            raise RuntimeError(
+                f"Source tarball has missing/invalid UNIXNU_COMMIT ({fp_unixnu!r}) in scripts/setup_build.sh for prebuilt-unlinked OTA"
+            )
+        if req_unixnu:
+            if len(req_unixnu) < 7 or any(c not in "0123456789abcdef" for c in req_unixnu):
+                raise RuntimeError(f"Invalid --unixnu-commit hex revision: {req_unixnu!r}")
+            if not (req_unixnu.startswith(fp_unixnu) or fp_unixnu.startswith(req_unixnu)):
+                raise RuntimeError(
+                    f"--unixnu-commit ({req_unixnu}) disagrees with source tarball UNIXNU_COMMIT ({fp_unixnu})"
+                )
+            unixnu_commit = req_unixnu if len(req_unixnu) >= len(fp_unixnu) else fp_unixnu
+        else:
+            unixnu_commit = fp_unixnu
+
+    def _validate_and_hydrate_prebuilt(target_build_root: Path | None) -> dict[str, Any] | None:
+        if prebuilt_kernel_objs is None:
+            return None
+        assert prb is not None and expected_prebuilt_fps is not None
+        emit_progress(progress, "local_build", "合规审计并校验未链接预构建目标文件与源码指纹…", 0.39)
+        expected_fps = expected_prebuilt_fps
+        effective_sha = prebuilt_sha256.strip().lower()
+        if prebuilt_manifest is not None:
+            try:
+                pb_man = json.loads(prebuilt_manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"Invalid JSON in prebuilt manifest {prebuilt_manifest}: {exc}") from exc
+            if not isinstance(pb_man, dict) or not prb._is_valid_manifest_format(pb_man.get("format")):
+                raise RuntimeError(
+                    f"Unsupported prebuilt manifest format: {pb_man.get('format') if isinstance(pb_man, dict) else type(pb_man).__name__!r}"
+                )
+            got_man_fps = pb_man.get("fingerprints")
+            if not isinstance(got_man_fps, dict):
+                raise RuntimeError("Malformed fingerprints in prebuilt manifest")
+            mismatches = [f"{k}" for k, v in expected_fps.items() if got_man_fps.get(k) != v]
+            if mismatches:
+                raise RuntimeError(f"Prebuilt manifest fingerprints mismatch source tarball: {', '.join(mismatches)}")
+            archives = pb_man.get("archives")
+            kobj_meta = archives.get("kernel_objs") if isinstance(archives, dict) else None
+            raw_man_sha = kobj_meta.get("sha256") if isinstance(kobj_meta, dict) else None
+            if not prb._is_hex_sha256(raw_man_sha):
+                raise RuntimeError("Prebuilt manifest missing valid archives.kernel_objs.sha256 digest")
+            man_sha = str(raw_man_sha).lower()
+            if effective_sha and effective_sha != man_sha:
+                raise RuntimeError(
+                    f"Prebuilt SHA-256 disagreement between --prebuilt-sha256 ({effective_sha}) and manifest ({man_sha})"
+                )
+            effective_sha = man_sha
+        zstd_tool = otc.discover_tool(workspace, "zstd")
+        hydrate_dir = workspace / "prebuilt" / "current"
+        return prb.hydrate_prebuilt_kernel_objs(
+            prebuilt_kernel_objs,
+            hydrate_dir,
+            expected_sha256=effective_sha,
+            expected_fingerprints=expected_fps,
+            build_root=target_build_root,
+            zstd_bin=zstd_tool,
+            workspace=workspace,
+        )
+
+    hydrated_prebuilt: dict[str, Any] | None = None
     mock_cmd = os.environ.get("OPD_OTA_BUILDER_MOCK_CMD", "").strip()
     if mock_cmd:
-        emit_progress(progress, "local_build", "执行本机增量编译与本地 XnuPrelink…", 0.45)
+        hydrated_prebuilt = _validate_and_hydrate_prebuilt(None)
+        emit_progress(
+            progress,
+            "local_build",
+            "使用预构建未链接目标文件执行本地 XnuPrelink…" if hydrated_prebuilt else "执行本机增量编译与本地 XnuPrelink…",
+            0.45,
+        )
         mock_img = out_dir / "local-built.img"
         env = dict(os.environ)
+        env.pop("OPD_PREBUILT_OBJS_DIR", None)
         env["OPD_OTA_SRC_ROOT"] = str(src_root)
         env["OPD_OTA_WORKSPACE"] = str(workspace)
         env["OPD_OTA_OUT_IMG"] = str(mock_img)
+        if hydrated_prebuilt:
+            env["OPD_PREBUILT_OBJS_DIR"] = hydrated_prebuilt["hydrate_dir"]
         if release:
             env["OPD_BUILD_RELEASE"] = release
         if git_sha:
@@ -974,6 +1071,31 @@ def build_from_source_tarball(
             subprocess.run(["git", "-C", str(unixnu_dir), "submodule", "sync", "--recursive"], check=True, env=git_env)
             otc.run_git_resilient(["git", "-C", str(unixnu_dir), "submodule", "update", "--init", "--recursive"], env=git_env)
 
+        if prebuilt_kernel_objs is not None:
+            assert expected_prebuilt_fps is not None
+            target_unixnu = unixnu_commit.strip().lower()
+            if not (unixnu_dir / ".git").exists():
+                raise RuntimeError("prebuilt-unlinked OTA requires a git-tracked work/UniXNU checkout to verify commit alignment")
+            head_proc = subprocess.run(
+                ["git", "-C", str(unixnu_dir), "rev-parse", "HEAD"],
+                capture_output=True, text=True, check=False, env=git_env,
+            )
+            verified_head = head_proc.stdout.strip().lower() if head_proc.returncode == 0 else ""
+            if head_proc.returncode != 0 or not verified_head or not (verified_head.startswith(target_unixnu) or target_unixnu.startswith(verified_head)):
+                raise RuntimeError(
+                    f"work/UniXNU HEAD ({verified_head or 'unknown'}, rc={head_proc.returncode}) does not match prebuilt UNIXNU_COMMIT ({target_unixnu})"
+                )
+            status_proc = subprocess.run(
+                ["git", "-C", str(unixnu_dir), "status", "--porcelain", "--untracked-files=no"],
+                capture_output=True, text=True, check=False, env=git_env,
+            )
+            if status_proc.returncode != 0:
+                raise RuntimeError(
+                    f"git status failed on work/UniXNU (rc={status_proc.returncode}); refusing to hydrate prebuilt objects"
+                )
+            if status_proc.stdout.strip():
+                raise RuntimeError("work/UniXNU has uncommitted tracked modifications; refusing to hydrate prebuilt objects")
+
         # Ensure unixnu.local.toml points at this extracted src_root + detected LLVM + local runtime payloads,
         # and Apple 26C5035r kernelcache.decompressed is linked where UniXNU expects it.
         local_toml = write_unixnu_local_toml(workspace, src_root / "board" / "opd2515", llvm_bin)
@@ -984,6 +1106,7 @@ def build_from_source_tarball(
 
         env = otc.git_safe_env(os.environ)
         env.pop("SDKROOT", None)
+        env.pop("OPD_PREBUILT_OBJS_DIR", None)
         env["LC_ALL"] = "C"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
 
@@ -1032,6 +1155,11 @@ def build_from_source_tarball(
             env["OPD_BUILD_SHA"] = git_sha[:8]
 
         ensure_defconfig(unixnu_dir, source_tarball, local_toml, env, progress)
+        # Hydrate prebuilt unlinked objects ONLY AFTER unixnu_commit sync and defconfig succeed
+        # so an interrupted sync never leaves tree/build partially mutated.
+        hydrated_prebuilt = _validate_and_hydrate_prebuilt(unixnu_dir / RUNTIME_REL.parent / "tree" / "build")
+        if hydrated_prebuilt:
+            env["OPD_PREBUILT_OBJS_DIR"] = hydrated_prebuilt["hydrate_dir"]
         emit_progress(progress, "local_build", "核对图形驱动版本，按需重建 AdrenoMetal 与信任缓存…", 0.41)
         gpu_stage = out_dir.resolve() / "runtime"
         gpu_stage.mkdir(exist_ok=True)
@@ -1123,9 +1251,12 @@ def build_from_source_tarball(
 
     result = {
         "ok": True,
+        "mode": "prebuilt_unlinked" if hydrated_prebuilt else "source_build",
         "kernel_args": kernel_args,
         "components": components,
     }
+    if hydrated_prebuilt:
+        result["prebuilt_objects"] = hydrated_prebuilt["object_count"]
     (out_dir / "local-build-result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     emit_progress(progress, "local_build", "本机编译完成，准备写入 p17 next 槽位…", 0.64)
     return result
@@ -1398,6 +1529,7 @@ def main() -> int:
     p_chk = sub.add_parser("check", help="Check local builder readiness")
     p_chk.add_argument("--workspace", type=Path, default=Path(os.environ.get("OPD_OTA_BUILDER_ROOT") or str(DEFAULT_WORKSPACE)))
     p_chk.add_argument("--pins-dir", type=Path, default=None)
+    p_chk.add_argument("--mode", choices=("source-build", "prebuilt-unlinked"), default="source-build")
     p_chk.add_argument("--json", action="store_true")
 
     p_kc = sub.add_parser("fetch-kernelcache", help="Fetch & verify Apple 26C5035r KernelCache directly from Apple CDN")
@@ -1431,10 +1563,24 @@ def main() -> int:
     p_bld.add_argument("--progress-ndjson", action="store_true")
     p_bld.add_argument("--json", action="store_true")
 
+    p_pre = sub.add_parser("link-prebuilt", help="Audit & hydrate verified unlinked prebuilt objects and run local XnuPrelink")
+    p_pre.add_argument("--camera-kit", type=Path)
+    p_pre.add_argument("--source-tarball", type=Path, required=True)
+    p_pre.add_argument("--prebuilt-kernel-objs", type=Path, required=True)
+    p_pre.add_argument("--prebuilt-manifest", type=Path, default=None)
+    p_pre.add_argument("--prebuilt-sha256", default="")
+    p_pre.add_argument("--workspace", type=Path, default=Path(os.environ.get("OPD_OTA_BUILDER_ROOT") or str(DEFAULT_WORKSPACE)))
+    p_pre.add_argument("--out-dir", type=Path, required=True)
+    p_pre.add_argument("--unixnu-commit", default="")
+    p_pre.add_argument("--release", default="")
+    p_pre.add_argument("--git-sha", default="")
+    p_pre.add_argument("--progress-ndjson", action="store_true")
+    p_pre.add_argument("--json", action="store_true")
+
     args = ap.parse_args()
 
     if args.cmd == "check":
-        res = check_builder(args.workspace, args.pins_dir)
+        res = check_builder(args.workspace, args.pins_dir, mode=args.mode)
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
@@ -1478,6 +1624,24 @@ def main() -> int:
             release=args.release,
             git_sha=args.git_sha,
             progress=args.progress_ndjson,
+        )
+        if args.json or not args.progress_ndjson:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "link-prebuilt":
+        res = build_from_source_tarball(
+            source_tarball=args.source_tarball,
+            camera_kit=args.camera_kit,
+            workspace=args.workspace,
+            out_dir=args.out_dir,
+            unixnu_commit=args.unixnu_commit,
+            release=args.release,
+            git_sha=args.git_sha,
+            progress=args.progress_ndjson,
+            prebuilt_kernel_objs=args.prebuilt_kernel_objs,
+            prebuilt_manifest=args.prebuilt_manifest,
+            prebuilt_sha256=args.prebuilt_sha256,
         )
         if args.json or not args.progress_ndjson:
             print(json.dumps(res, ensure_ascii=False, indent=2))

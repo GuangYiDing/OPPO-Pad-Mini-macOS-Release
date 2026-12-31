@@ -39,6 +39,7 @@ KIT_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
             "tools/tablet/OPDUnlock/OPDIdleDisplayPreferences.h",
             "tools/tablet/OPDUnlock/OPDIdleDisplayStatus.h",
             "scripts/ota_local_build.py",
+            "scripts/prebuilt_release.py",
             "scripts/ota_toolchain.py",
             "scripts/firmware_pins.py",
             "scripts/prepare_esp_upgrade.py",

@@ -12,7 +12,7 @@ public enum OPDUpdaterConstants {
     public static let githubRepo = "GuangYiDing/OPPO-Pad-Mini-macOS-Release"
     public static let githubReleasesAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases"
     public static let githubCommitsAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commits"
-    public static let updaterVersion = "2.2.2"
+    public static let updaterVersion = "2.3.0"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "NCZGHKR266"
@@ -169,6 +169,72 @@ public struct OPDOtaSourceBuild: Codable, Equatable, Sendable {
     }
 }
 
+public struct OPDOtaPrebuiltUnlinked: Codable, Equatable, Sendable {
+    public var manifestAsset: String
+    public var manifestSha256: String
+    public var manifestSize: UInt64
+    public var kernelObjsAsset: String
+    public var kernelObjsSha256: String
+    public var kernelObjsSize: UInt64
+    public var bootAsset: String
+    public var bootSha256: String
+    public var bootSize: UInt64
+    public var commit: String
+    public var unixnuCommit: String
+    public var fingerprints: [String: String]
+    public var kernelArgs: String
+    public var requiresLocalFirmwarePins: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case manifestAsset = "manifest_asset"
+        case manifestSha256 = "manifest_sha256"
+        case manifestSize = "manifest_size"
+        case kernelObjsAsset = "kernel_objs_asset"
+        case kernelObjsSha256 = "kernel_objs_sha256"
+        case kernelObjsSize = "kernel_objs_size"
+        case bootAsset = "boot_asset"
+        case bootSha256 = "boot_sha256"
+        case bootSize = "boot_size"
+        case commit
+        case unixnuCommit = "unixnu_commit"
+        case fingerprints
+        case kernelArgs = "kernel_args"
+        case requiresLocalFirmwarePins = "requires_local_firmware_pins"
+    }
+
+    public init(
+        manifestAsset: String = "",
+        manifestSha256: String = "",
+        manifestSize: UInt64 = 0,
+        kernelObjsAsset: String,
+        kernelObjsSha256: String,
+        kernelObjsSize: UInt64,
+        bootAsset: String = "",
+        bootSha256: String = "",
+        bootSize: UInt64 = 0,
+        commit: String = "",
+        unixnuCommit: String = "",
+        fingerprints: [String: String] = [:],
+        kernelArgs: String = "",
+        requiresLocalFirmwarePins: [String] = []
+    ) {
+        self.manifestAsset = manifestAsset
+        self.manifestSha256 = manifestSha256
+        self.manifestSize = manifestSize
+        self.kernelObjsAsset = kernelObjsAsset
+        self.kernelObjsSha256 = kernelObjsSha256
+        self.kernelObjsSize = kernelObjsSize
+        self.bootAsset = bootAsset
+        self.bootSha256 = bootSha256
+        self.bootSize = bootSize
+        self.commit = commit
+        self.unixnuCommit = unixnuCommit
+        self.fingerprints = fingerprints
+        self.kernelArgs = kernelArgs
+        self.requiresLocalFirmwarePins = requiresLocalFirmwarePins
+    }
+}
+
 public struct OPDLocalBuilderCheck: Codable, Equatable, Sendable {
     public var ready: Bool
     public var detail: String
@@ -200,6 +266,7 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
     public var components: [OPDOtaComponent]
     public var companions: [OPDOtaCompanion]
     public var sourceBuild: OPDOtaSourceBuild?
+    public var prebuiltUnlinked: OPDOtaPrebuiltUnlinked?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -220,6 +287,7 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         case components
         case companions
         case sourceBuild = "source_build"
+        case prebuiltUnlinked = "prebuilt_unlinked"
     }
 
     public init(
@@ -240,7 +308,8 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         changelogMd: String = "",
         components: [OPDOtaComponent] = [],
         companions: [OPDOtaCompanion] = [],
-        sourceBuild: OPDOtaSourceBuild? = nil
+        sourceBuild: OPDOtaSourceBuild? = nil,
+        prebuiltUnlinked: OPDOtaPrebuiltUnlinked? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.otaMode = otaMode
@@ -260,10 +329,12 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         self.components = components
         self.companions = companions
         self.sourceBuild = sourceBuild
+        self.prebuiltUnlinked = prebuiltUnlinked
     }
 
     func hasUpdate(for build: OPDBuildInfo, diff: OPDDiffPlan, installedCompanionHashes: [String: String]) -> Bool {
-        let target = ((gitSha.isEmpty || gitSha == "unknown") ? (sourceBuild?.commit ?? "") : gitSha)
+        let fallbackCommit = prebuiltUnlinked?.commit.isEmpty == false ? prebuiltUnlinked!.commit : (sourceBuild?.commit ?? "")
+        let target = ((gitSha.isEmpty || gitSha == "unknown") ? fallbackCommit : gitSha)
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let curGit = build.git.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let gitMatchesTarget = !target.isEmpty && target != "unknown" &&
@@ -988,6 +1059,7 @@ public enum OPDBreakingGate {
         firmwareVerifier: (OPDOtaFirmwareRequirement) -> (exists: Bool, shaMatches: Bool),
         allowRamdiskCheckOnly: Bool = false,
         builderVerifier: ((OPDOtaSourceBuild) -> OPDLocalBuilderCheck)? = nil,
+        prebuiltBuilderVerifier: ((OPDOtaPrebuiltUnlinked) -> OPDLocalBuilderCheck)? = nil,
         ossOnly: Bool = false,
         rootContentDigestProvider: (() -> String?)? = nil
     ) -> [OPDGateBlocker] {
@@ -1020,7 +1092,7 @@ public enum OPDBreakingGate {
             ))
         }
 
-        let isCompanionOnlyOss = (manifest.otaMode == "oss_only" && manifest.sourceBuild == nil && manifest.components.isEmpty)
+        let isCompanionOnlyOss = (manifest.otaMode == "oss_only" && manifest.sourceBuild == nil && manifest.prebuiltUnlinked == nil && manifest.components.isEmpty)
         let skipEspGates = allowRamdiskCheckOnly || isCompanionOnlyOss || (ossOnly && (buildInfo.boot != "esp" || !buildInfo.espFound))
         if !skipEspGates {
             if buildInfo.boot != "esp" {
@@ -1143,7 +1215,33 @@ public enum OPDBreakingGate {
             }
         }
 
-        if !ossOnly, let sb = manifest.sourceBuild, let verifyBuilder = builderVerifier {
+        if !ossOnly, manifest.otaMode == "prebuilt_unlinked" || manifest.prebuiltUnlinked != nil {
+            guard let pb = manifest.prebuiltUnlinked,
+                  !pb.kernelObjsAsset.isEmpty,
+                  let sb = manifest.sourceBuild,
+                  !sb.sourceTarballAsset.isEmpty else {
+                blockers.append(OPDGateBlocker(
+                    code: .builderNotReady,
+                    title: OPDL10n.s(en: "Invalid prebuilt OTA manifest (missing source or prebuilt metadata)", zh: "预构建 OTA 清单缺少源码或预构建元数据"),
+                    detail: OPDL10n.s(en: "prebuilt_unlinked manifests must include prebuilt_unlinked.kernel_objs_asset and source_build.source_tarball_asset for local firmware binding and XnuPrelink.", zh: "prebuilt_unlinked 清单必须包含 prebuilt_unlinked.kernel_objs_asset 与 source_build.source_tarball_asset 以完成本机固件绑定与 XnuPrelink。"),
+                    remediation: OPDL10n.s(en: "Please use an official release manifest built with `build_ota_manifest.py --mode prebuilt-unlinked`.", zh: "请使用 `build_ota_manifest.py --mode prebuilt-unlinked` 生成的官方发布清单。")
+                ))
+                return blockers
+            }
+            if let verifyPrebuilt = prebuiltBuilderVerifier {
+                let bCheck = verifyPrebuilt(pb)
+                if !bCheck.ready {
+                    blockers.append(OPDGateBlocker(
+                        code: .builderNotReady,
+                        title: OPDL10n.s(en: "Local prebuilt-link environment is not ready yet", zh: "本机预构建链接环境尚未就绪"),
+                        detail: bCheck.detail.isEmpty ? OPDL10n.s(en: "This version uses compliance-audited unlinked prebuilt objects with local XnuPrelink; the local workspace must be initialized first.", zh: "本版本采用合规未链接预构建目标文件与本地 XnuPrelink，需先初始化本机工作区。") : bCheck.detail,
+                        remediation: bCheck.remediation.isEmpty
+                            ? OPDL10n.s(en: "Run `sudo opd-updater init-builder` on the tablet terminal to initialize the local UniXNU workspace and firmware cache (only once).", zh: "在平板终端运行 `sudo opd-updater init-builder` 初始化本地 UniXNU 工作区与固件缓存（仅需一次）。")
+                            : bCheck.remediation
+                    ))
+                }
+            }
+        } else if !ossOnly, let sb = manifest.sourceBuild, let verifyBuilder = builderVerifier {
             let bCheck = verifyBuilder(sb)
             if !bCheck.ready {
                 blockers.append(OPDGateBlocker(
@@ -1176,6 +1274,33 @@ public enum OPDDiffPlanner {
         var download: UInt64 = 0
         var reused: UInt64 = 0
         var skipped = 0
+
+        if !ossOnly, let pb = manifest.prebuiltUnlinked, !pb.kernelObjsAsset.isEmpty {
+            total &+= pb.kernelObjsSize
+            download &+= pb.kernelObjsSize
+            items.append(OPDDiffPlanItem(
+                id: "prebuilt-kernel-objs",
+                kind: "prebuilt",
+                assetName: pb.kernelObjsAsset,
+                espRelpath: "builder/prebuilt",
+                size: pb.kernelObjsSize,
+                sha256: pb.kernelObjsSha256.lowercased(),
+                action: "download"
+            ))
+            if !pb.manifestAsset.isEmpty {
+                total &+= pb.manifestSize
+                download &+= pb.manifestSize
+                items.append(OPDDiffPlanItem(
+                    id: "prebuilt-manifest",
+                    kind: "prebuilt",
+                    assetName: pb.manifestAsset,
+                    espRelpath: "builder/prebuilt",
+                    size: pb.manifestSize,
+                    sha256: pb.manifestSha256.lowercased(),
+                    action: "download"
+                ))
+            }
+        }
 
         if !ossOnly, let sb = manifest.sourceBuild, !sb.sourceTarballAsset.isEmpty {
             total &+= sb.sourceTarballSize
@@ -1229,7 +1354,7 @@ public enum OPDDiffPlanner {
             total &+= app.size
             let want = app.sha256.lowercased()
             let cur = installedCompanionHashes[app.id]?.lowercased()
-            if cur == want && (ossOnly || manifest.sourceBuild == nil || app.id != "OPDCamera") {
+            if cur == want && (ossOnly || (manifest.sourceBuild == nil && manifest.prebuiltUnlinked == nil) || app.id != "OPDCamera") {
                 reused &+= app.size
                 skipped += 1
                 items.append(OPDDiffPlanItem(
@@ -1714,6 +1839,11 @@ public enum OPDGitHubReleaseHelper {
         names.append(contentsOf: manifest.companions.map(\.assetName))
         if let sb = manifest.sourceBuild, !sb.sourceTarballAsset.isEmpty {
             names.append(sb.sourceTarballAsset)
+        }
+        if let pb = manifest.prebuiltUnlinked {
+            if !pb.kernelObjsAsset.isEmpty { names.append(pb.kernelObjsAsset) }
+            if !pb.manifestAsset.isEmpty { names.append(pb.manifestAsset) }
+            if !pb.bootAsset.isEmpty { names.append(pb.bootAsset) }
         }
         for name in names {
             if let u = directDownloadURL(repo: repo, tag: tag, assetName: name) {

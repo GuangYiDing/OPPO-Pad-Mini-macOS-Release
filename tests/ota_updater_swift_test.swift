@@ -1153,6 +1153,180 @@ func testUnlockKitFaceWorkerAndDirectoryEnsure() {
     expect(threwParent, "symlink parent directory must be rejected")
 }
 
+func testPrebuiltUnlinkedManifestGateAndDiff() {
+    let pb = OPDOtaPrebuiltUnlinked(
+        manifestAsset: "opd2515-v0.6.0-prebuilt-manifest.json",
+        manifestSha256: String(repeating: "a", count: 64),
+        manifestSize: 2048,
+        kernelObjsAsset: "opd2515-v0.6.0-prebuilt-kernel-objs.tar.zst",
+        kernelObjsSha256: String(repeating: "b", count: 64),
+        kernelObjsSize: 12_000_000,
+        bootAsset: "opd2515-v0.6.0-prebuilt-boot.tar.zst",
+        bootSha256: String(repeating: "c", count: 64),
+        bootSize: 180_000,
+        commit: "1234567890abcdef",
+        unixnuCommit: "deabd0d",
+        fingerprints: ["board_toml": String(repeating: "d", count: 64)],
+        kernelArgs: "serial=3",
+        requiresLocalFirmwarePins: ["board/opd2515/configs/gpu-firmware.pins"]
+    )
+    let sb = OPDOtaSourceBuild(
+        commit: "1234567890abcdef",
+        sourceTarballAsset: "opd2515-v0.6.0-src.tar.gz",
+        sourceTarballSha256: String(repeating: "e", count: 64),
+        sourceTarballSize: 5_000_000,
+        unixnuCommit: "deabd0d"
+    )
+    let manifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "prebuilt_unlinked",
+        release: "v0.6.0",
+        gitSha: "12345678",
+        minUpdaterVersion: "2.3.0",
+        minEfiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+        requiredRootContentSha256: OPDUpdaterConstants.pinned26C5035rRootContentSha256,
+        sourceBuild: sb,
+        prebuiltUnlinked: pb
+    )
+    let data = try! JSONEncoder().encode(manifest)
+    let decoded = try! JSONDecoder().decode(OPDOtaManifest.self, from: data)
+    expect(decoded.otaMode == "prebuilt_unlinked", "prebuilt_unlinked otaMode round-trips")
+    expect(decoded.prebuiltUnlinked == pb, "OPDOtaPrebuiltUnlinked round-trips cleanly")
+
+    let build = OPDBuildInfo(
+        release: "v0.5.2",
+        git: "00000000",
+        boot: "esp",
+        vrootContent: OPDUpdaterConstants.pinned26C5035rRootContentSha256,
+        espFound: true,
+        espRw: false
+    )
+    let blocked = OPDBreakingGate.evaluate(
+        manifest: decoded,
+        buildInfo: build,
+        efiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+        firmwareVerifier: { _ in (true, true) },
+        prebuiltBuilderVerifier: { _ in OPDLocalBuilderCheck(ready: false, detail: "missing cache", remediation: "init") }
+    )
+    expect(blocked.contains(where: { $0.code == .builderNotReady }), "unready prebuilt builder must block")
+
+    let ready = OPDBreakingGate.evaluate(
+        manifest: decoded,
+        buildInfo: build,
+        efiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+        firmwareVerifier: { _ in (true, true) },
+        prebuiltBuilderVerifier: { _ in OPDLocalBuilderCheck(ready: true, detail: "ready", remediation: "") }
+    )
+    expect(ready.isEmpty, "ready prebuilt builder + matching root/efi must pass breaking gates")
+
+    let oldUpdater = OPDBreakingGate.evaluate(
+        manifest: decoded,
+        buildInfo: build,
+        efiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+        updaterVersion: "2.2.2",
+        firmwareVerifier: { _ in (true, true) },
+        prebuiltBuilderVerifier: { _ in OPDLocalBuilderCheck(ready: true) }
+    )
+    expect(oldUpdater.contains(where: { $0.code == .updaterTooOld }), "updater v2.2.2 must be blocked on prebuilt_unlinked requiring 2.3.0")
+
+    let diff = OPDDiffPlanner.plan(manifest: decoded, installedEspHashes: [:], installedCompanionHashes: [:])
+    expect(diff.items.contains(where: { $0.kind == "prebuilt" && $0.id == "prebuilt-kernel-objs" }), "diff plan includes prebuilt kernel objs")
+    expect(diff.items.contains(where: { $0.kind == "prebuilt" && $0.id == "prebuilt-manifest" }), "diff plan includes prebuilt manifest")
+    expect(diff.items.contains(where: { $0.kind == "source" && $0.id == "source-tarball" }), "diff plan includes source metadata tarball")
+
+    let urls = OPDGitHubReleaseHelper.buildDirectAssetURLs(tag: "v0.6.0", manifest: decoded)
+    expect(urls[pb.kernelObjsAsset] != nil, "direct URL map includes prebuilt kernel objs asset")
+    expect(urls[pb.manifestAsset] != nil, "direct URL map includes prebuilt manifest asset")
+
+    // Manifest with prebuilt_unlinked but missing source_build MUST be blocked (never silent no-op).
+    let noSourceManifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "prebuilt_unlinked",
+        release: "v0.6.0",
+        gitSha: "12345678",
+        minUpdaterVersion: "2.3.0",
+        minEfiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+        requiredRootContentSha256: OPDUpdaterConstants.pinned26C5035rRootContentSha256,
+        sourceBuild: nil,
+        prebuiltUnlinked: pb
+    )
+    let noSourceBlocked = OPDBreakingGate.evaluate(
+        manifest: noSourceManifest,
+        buildInfo: build,
+        efiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+        firmwareVerifier: { _ in (true, true) },
+        prebuiltBuilderVerifier: { _ in OPDLocalBuilderCheck(ready: true) }
+    )
+    expect(noSourceBlocked.contains(where: { $0.code == .builderNotReady }), "prebuilt_unlinked without source_build must be blocked")
+
+    // Manifest with prebuilt_unlinked and empty kernel_objs_asset MUST be blocked at gate time.
+    var emptyPb = pb
+    emptyPb.kernelObjsAsset = ""
+    let emptyObjsManifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "prebuilt_unlinked",
+        release: "v0.6.0",
+        gitSha: "12345678",
+        minUpdaterVersion: "2.3.0",
+        minEfiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+        requiredRootContentSha256: OPDUpdaterConstants.pinned26C5035rRootContentSha256,
+        sourceBuild: sb,
+        prebuiltUnlinked: emptyPb
+    )
+    let emptyObjsBlocked = OPDBreakingGate.evaluate(
+        manifest: emptyObjsManifest,
+        buildInfo: build,
+        efiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+        firmwareVerifier: { _ in (true, true) },
+        prebuiltBuilderVerifier: { _ in OPDLocalBuilderCheck(ready: true) }
+    )
+    expect(emptyObjsBlocked.contains(where: { $0.code == .builderNotReady }), "prebuilt_unlinked with empty kernel_objs_asset must be blocked")
+
+    // Manifest with ota_mode == "prebuilt_unlinked" but nil prebuiltUnlinked MUST be blocked (fail-closed).
+    let nilPbManifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "prebuilt_unlinked",
+        release: "v0.6.0",
+        gitSha: "12345678",
+        minUpdaterVersion: "2.3.0",
+        minEfiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+        requiredRootContentSha256: OPDUpdaterConstants.pinned26C5035rRootContentSha256,
+        sourceBuild: sb,
+        prebuiltUnlinked: nil
+    )
+    let nilPbBlocked = OPDBreakingGate.evaluate(
+        manifest: nilPbManifest,
+        buildInfo: build,
+        efiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+        firmwareVerifier: { _ in (true, true) },
+        prebuiltBuilderVerifier: { _ in OPDLocalBuilderCheck(ready: true) }
+    )
+    expect(nilPbBlocked.contains(where: { $0.code == .builderNotReady }), "ota_mode=prebuilt_unlinked with nil prebuiltUnlinked must be blocked")
+
+    // Manifest with prebuilt_unlinked and empty source_tarball_asset MUST be blocked at gate time.
+    var emptySb = sb
+    emptySb.sourceTarballAsset = ""
+    let emptySrcManifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "prebuilt_unlinked",
+        release: "v0.6.0",
+        gitSha: "12345678",
+        minUpdaterVersion: "2.3.0",
+        minEfiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+        requiredRootContentSha256: OPDUpdaterConstants.pinned26C5035rRootContentSha256,
+        sourceBuild: emptySb,
+        prebuiltUnlinked: pb
+    )
+    let emptySrcBlocked = OPDBreakingGate.evaluate(
+        manifest: emptySrcManifest,
+        buildInfo: build,
+        efiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+        firmwareVerifier: { _ in (true, true) },
+        prebuiltBuilderVerifier: { _ in OPDLocalBuilderCheck(ready: true) }
+    )
+    expect(emptySrcBlocked.contains(where: { $0.code == .builderNotReady }), "prebuilt_unlinked with empty source_tarball_asset must be blocked")
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -1171,6 +1345,7 @@ struct OtaUpdaterSwiftTestMain {
         testKitOwnerRecursiveAssignment()
         testSleepdBundleSymlinkValidation()
         testUnlockKitFaceWorkerAndDirectoryEnsure()
-        print("PASS: ota_updater_swift_test (15/15 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory, Git main early-adopter channel, kit ownership normalization, recursive kit-owner assignment, sleepd symlink/TOCTOU validation, OPDUnlock face-worker & leaf dir ensure 100% GREEN)")
+        testPrebuiltUnlinkedManifestGateAndDiff()
+        print("PASS: ota_updater_swift_test (16/16 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory, Git main early-adopter channel, kit ownership normalization, recursive kit-owner assignment, sleepd symlink/TOCTOU validation, OPDUnlock face-worker & leaf dir ensure, prebuilt_unlinked manifest/gate/diff 100% GREEN)")
     }
 }
