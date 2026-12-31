@@ -58,6 +58,7 @@ struct OPDTouchSettingsView: View {
             }
 
             OPDWindowLayoutSettings(enhancements: store.windowLayout)
+            OPDTwoFingerScrollSettings(enhancements: store.twoFingerScroll)
             Section(OPDL10n.s(en: "Basic Touch", zh: "基础触控开关")) {
                 Toggle(OPDL10n.s(en: "Natural Scrolling", zh: "自然滚动"), isOn: Binding(get: { store.naturalScroll }, set: { store.bridge.setNaturalScrollValue($0) }))
                 HStack {

@@ -1579,6 +1579,16 @@ def gate_c_host_unit_test(
     if run_macos and swift_interact.is_file() and swift_interact_test.is_file():
         jobs.append(lambda: _run_swift("interaction_core_swift_test", [swift_interact, swift_interact_test]))
 
+    swift_two_finger = ROOT / "tools/tablet/OPDTouchControl/TouchEnhancements/OPDTwoFingerScrollCore.swift"
+    swift_two_finger_test = ROOT / "tests/two_finger_scroll_swift_test.swift"
+    if run_macos and swift_interact.is_file() and swift_two_finger.is_file() and swift_two_finger_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "two_finger_scroll_swift_test",
+                [swift_interact, swift_two_finger, swift_two_finger_test],
+            )
+        )
+
     swift_onboard = ROOT / "tools/tablet/OPDTouchControl/Onboarding/OPDOnboardingCore.swift"
     swift_onboard_test = ROOT / "tests/onboarding_core_swift_test.swift"
     if run_macos and swift_onboard.is_file() and swift_onboard_test.is_file():

@@ -81,6 +81,11 @@ final class OPDSelectionBar: ObservableObject, OPDTouchConsumer {
         if observingSelection { selectionMonitor.dismissSelection() }
     }
 
+    func containsOwnUI(cocoaPoint pt: NSPoint) -> Bool {
+        guard observingSelection else { return false }
+        return actionBar.contains(cocoaPoint: pt) || handlesController.contains(cocoaPoint: pt)
+    }
+
     private func applySelectionMode() {
         let current = directTouch ? inputMonitor.source : .pointer
         if current != source { source = current }

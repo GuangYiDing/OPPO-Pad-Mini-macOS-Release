@@ -80,6 +80,7 @@ final class TouchControlStore: ObservableObject {
     @Published var hasExternalHardwareKeyboard: Bool = false
     let unlockStore = OPDUnlockSettingsStore()
     lazy var windowLayout = OPDWindowLayout()
+    lazy var twoFingerScroll = OPDTwoFingerScroll()
 
     @Published var trackingScale: Double = 0.875
     @Published var gainMultiplier: Double = 0.94
@@ -747,6 +748,18 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         let enhancements = store.enhancements
         store.selectionBar.keyboard = kbd
         enhancements.register(store.selectionBar)
+        store.twoFingerScroll.keyboard = kbd
+        store.twoFingerScroll.isPointInsideOwnUI = { [weak self] pt in
+            self?.store.selectionBar.containsOwnUI(cocoaPoint: pt) ?? false
+        }
+        store.twoFingerScroll.scrollConfigProvider = { [weak self] in
+            OPDTwoFingerScrollConfig(
+                naturalScroll: self?.store.naturalScroll ?? true,
+                scrollScale: self?.store.scrollScale ?? 0.45
+            )
+        }
+        store.twoFingerScroll.startObservingFrontApp()
+        enhancements.register(store.twoFingerScroll)
         focus.onInputProtectionChecked = { [weak enhancements] protected in
             if OPDCurtainLockController.shared.isLocked {
                 enhancements?.updateProtection(true)
@@ -1258,7 +1271,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             keyboardStatusItem = nil
         }
         telemetry.stop()
-        if !Self.isLoginWindowSession { store.enhancements.stop() }
+        if !Self.isLoginWindowSession {
+            store.twoFingerScroll.stopObservingFrontApp()
+            store.enhancements.stop()
+        }
         focusMonitor?.stop()
         kbdController?.stop()
         windowAdapter?.stop()
@@ -1407,6 +1423,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             statusItem?.button?.highlight(false)
         } else {
             store.windowLayout.rememberFrontWindow()
+            store.twoFingerScroll.rememberFrontApp()
             store.bridge.refreshNow()
             statusItem?.button?.highlight(true)
             panelController.show(relativeTo: statusItem?.button)
