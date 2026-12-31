@@ -1097,8 +1097,8 @@ struct OPDUnlockMainSettingsView: View {
                         icon: "lock.rectangle.on.rectangle.fill",
                         title: OPDL10n.s(en: "Native Lock · Floating", zh: "原生锁屏（悬浮面板）"),
                         subtitle: OPDL10n.s(
-                            en: "Keeps native wallpaper & clock; double-tap or tap left button for floating PIN, pattern or QWERTY.",
-                            zh: "保留系统壁纸与时钟；锁屏后双击密码框或点左侧按钮弹出悬浮 PIN / 手势 / 全键盘。"
+                            en: "Keeps native wallpaper & clock; supports 2D Face Unlock plus floating PIN, pattern or QWERTY.",
+                            zh: "保留系统壁纸与时钟；支持 2D 面容解锁，双击密码框或点左侧按钮可弹出悬浮 PIN / 手势 / 全键盘。"
                         ),
                         selected: isNativeLockStyle
                     ) {
@@ -1360,18 +1360,18 @@ struct OPDUnlockMainSettingsView: View {
                         Text(OPDL10n.s(en: "2D Face Unlock", zh: "2D 面容解锁"))
                         Text(
                             unlockStore.faceEnrolled
-                                ? (isNativeLockStyle
+                                ? (unlockStore.faceEnabled
                                    ? OPDL10n.s(
-                                       en: "\(unlockStore.faceTemplateCount) poses enrolled · Active when switched to OPD Full-Screen or Curtain lock.",
-                                       zh: "已录 \(unlockStore.faceTemplateCount) 组多角度特征 · 切至 OPD 全屏或帷幕锁屏后生效。"
+                                       en: "\(unlockStore.faceTemplateCount) poses enrolled · Active on Native Aqua, Curtain & Full-Screen lock.",
+                                       zh: "已录 \(unlockStore.faceTemplateCount) 组多角度特征 · 已在原生锁屏、帷幕与全屏锁屏生效。"
                                    )
                                    : OPDL10n.s(
-                                       en: "\(unlockStore.faceTemplateCount) poses enrolled · Active on OPD Full-Screen / Curtain lock.",
-                                       zh: "已录 \(unlockStore.faceTemplateCount) 组多角度特征 · 已在全屏 / 帷幕锁屏生效。"
+                                       en: "\(unlockStore.faceTemplateCount) poses enrolled · Face Unlock is currently turned off.",
+                                       zh: "已录 \(unlockStore.faceTemplateCount) 组多角度特征 · 当前未开启面容解锁。"
                                    ))
                                 : OPDL10n.s(
-                                    en: "Available in OPD Full-Screen and 120Hz Curtain lock modes.",
-                                    zh: "仅在 OPD 全屏或 120Hz 帷幕锁屏模式下可用。"
+                                    en: "Works across Native Aqua, 120Hz Curtain, and OPD Full-Screen lock modes.",
+                                    zh: "支持原生 Aqua 锁屏、120Hz 帷幕与 OPD 全屏锁屏模式。"
                                 )
                         )
                         .font(.caption)

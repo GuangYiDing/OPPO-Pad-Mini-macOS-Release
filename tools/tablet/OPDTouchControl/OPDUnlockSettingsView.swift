@@ -1707,8 +1707,8 @@ struct OPDUnlockControlCard: View {
                             .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.06)))
                         }
 
-                        if unlockStore.faceEnrolled && (unlockStore.preferNativeAquaLockScreen || !unlockStore.authdbEnabled) {
-                            Text(OPDL10n.s(en: "2D Face Unlock applies in Curtain / LoginWindow lock modes.", zh: "当前为原生锁屏模式；2D 面容解锁将在切回帷幕或大按钮登录窗后生效。"))
+                        if unlockStore.faceEnrolled && unlockStore.faceEnabled && (unlockStore.preferNativeAquaLockScreen || !unlockStore.authdbEnabled) {
+                            Text(OPDL10n.s(en: "2D Face Unlock is active on the Native Aqua Lock Screen (auto-scans on wake; tap the Face pill to retry).", zh: "2D 面容解锁已在原生 Aqua 锁屏生效（亮屏自动识别，轻点锁屏面容胶囊可重试）。"))
                                 .font(.system(size: 10))
                                 .foregroundStyle(.white.opacity(0.68))
                                 .fixedSize(horizontal: false, vertical: true)
