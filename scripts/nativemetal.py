@@ -44,7 +44,7 @@ from prepare_runtime_inputs import (
 )
 
 SOURCE = "https://github.com/GuangYiDing/NativeMetal.git"
-REVISION = "342da753117c44004f398a906fce720026aa1945"  # branch opd2515 (GuangYiDing/NativeMetal#2); built from this commit
+REVISION = "f013f1593157e6e5c45d52df248d59339c5c7cce"  # branch opd2515 (GuangYiDing/NativeMetal#3); built from this commit
 WORK = ROOT / "work/nativemetal"
 GPU = "Payloads/kernel.macho.gpuaddon"
 TRUST = "Payloads/kernel.macho.trustcache"
