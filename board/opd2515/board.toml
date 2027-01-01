@@ -102,6 +102,10 @@ extra_args = [
   "--root", "com.apple.nke.pppoe",
   # Internet Sharing and the vmnet framework, for the hotspot, make their network cards with this one; without it: "ethernet controller create failed"
   "--root", "com.apple.iokit.IOUserEthernet",
+  # IOSkywalkFamily enters as a library dependency and loses its 3 personalities (IOSkywalkLegacyEthernet,
+  # IOSkywalkNetworkBSDClient, IOSkywalkKernelPipeBSDClient) unless listed as a root, blocking DriverKit
+  # IOUserNetworkEthernet NICs (e.g. AppleUserECM.dext / RTL8153) from creating BSD interfaces (Refs #399):
+  "--root", "com.apple.iokit.IOSkywalkFamily",
   # Controllers, Magic devices, USB serial and network adapters:
   "--root", "com.apple.driver.usb.cdc.acm",
   "--root", "com.apple.driver.usb.cdc",
