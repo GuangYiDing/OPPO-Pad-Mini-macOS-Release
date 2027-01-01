@@ -4,6 +4,7 @@
 
 #import <Foundation/Foundation.h>
 #import "OPDTelemetryBridge.h"
+#import "OPDTapOff.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -140,6 +141,10 @@ FOUNDATION_EXPORT BOOL OPDDisplaySaveAcknowledged(NSDictionary *response, NSStri
 // Zero-TCC 0->1 / 1->0 single-finger touch edge observer for OPD2515 GT9966 TouchScreen (0x27c6:0x9966).
 // Coordinates are normalized [0, 1] in upright display-logical space (top-left origin, rotation-aware).
 @property (nonatomic, copy, nullable) void (^onTouchScreenEdge)(BOOL isDown, double normX, double normY);
+
+// The same for whoever has to know whether it was a tap: always both edges, the last one with the place where the finger left, and whether there was
+// more than one finger meanwhile.
+@property (nonatomic, copy, nullable) void (^onTouchScreenTap)(BOOL isDown, double normX, double normY, BOOL several);
 
 // Valid for the duration of this main-run-loop callback. Same coordinates as onTouchScreenEdge.
 // A cancelled frame means a system gesture took ownership; never treat it as a normal lift.

@@ -394,6 +394,8 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     IOHIDManagerRef       _hidMgr;
     IOHIDManagerRef       _touchMgr;
     uint32_t              _prevTouchMask;
+    int32_t               _fingerX, _fingerY;     // the latest report with a finger, as the panel says it
+    BOOL                  _fingerSeveral;         // more than one since the first came down, or not a finger's tap for another reason
     double                _lastTouchNormX;
     double                _lastTouchNormY;
     IOHIDDeviceRef        _ctrlDev;
@@ -1640,6 +1642,22 @@ static void onTouchScreenRemoved(void *ctx, IOReturn res, void *sender, IOHIDDev
     }
     if (curtainFrame && (mask || prev)) {
         curtainFrame(contacts, count, cancelled);
+    }
+    if (haveFirst) {
+        _fingerX = firstX;
+        _fingerY = firstY;
+        _fingerSeveral = (prev != 0u && _fingerSeveral) || (mask & (mask - 1u)) != 0u;
+    }
+    if (cancelled) _fingerSeveral = YES;   // a palm, or a gesture of the system has taken the finger
+    void (^tap)(BOOL, double, double, BOOL) = nil;
+    if ((prev == 0u) != (mask == 0u)) tap = self.onTouchScreenTap;
+    if (tap) {
+        const int turned = (int)llround(CGDisplayRotation(resolveBuiltinDisplayID()));
+        const uint8_t quarter = (uint8_t)(((turned / 90) % 4 + 4) % 4);
+        int32_t lx = 0, ly = 0, w = opd2515_touch::kPanelMaxX, h = opd2515_touch::kPanelMaxY;
+        opd2515_touch::physToLogicalPx(_fingerX, _fingerY, quarter, lx, ly);
+        opd2515_touch::logicalBoundsForRotation(quarter, w, h);
+        tap(mask != 0u, w > 0 ? (double)lx / (double)w : 0.0, h > 0 ? (double)ly / (double)h : 0.0, _fingerSeveral);
     }
     if (frame && _mode == opd2515_touch::kModeTouch && (mask || prev)) {
         frame(contacts, count, cancelled);

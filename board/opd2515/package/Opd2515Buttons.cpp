@@ -112,6 +112,7 @@ uint64_t gModeToken = opd_idle::kDefaultMode;
 uint64_t gScreenEpoch = 0, gLastWakeAbs = 0, gLastButtonAbs = 0;
 uint32_t gInputBusy = 0, gIdleBusy = 0, gManualTransitions = 0;
 uint32_t gEnqueued = 0, gApplied = 0, gFailed = 0, gRejected = 0, gLastReject = 0;
+uint32_t gTapOffNoFinger = 0, gTapOffJustLit = 0;   // refused: tapOffAsked
 opd_idle::Request gIdleRequest = {}; // one owner from reservation through worker exit
 
 uint64_t idleMs(uint64_t abs) {
@@ -638,6 +639,8 @@ void btnCmdWorker(void *, wait_result_t) {
     } else if (mode == kCmdStatus) {
         static const char *const kPmNames[] = { "toggle", "wake", "lock", "power", "bl" };
         uint32_t pm = gBtn.pwrMode < 5u ? gBtn.pwrMode : 0u;
+        sm8845_usbcon_printf("\r\n[btn] off by a double tap, refused: without a finger=%u just lit=%u",
+                             __atomic_load_n(&gTapOffNoFinger, __ATOMIC_RELAXED), __atomic_load_n(&gTapOffJustLit, __ATOMIC_RELAXED));
         sm8845_usbcon_printf(
             "\r\n[btn] SPMI ver=0x%08x feat=0x%08x maxApids=%u valid=%u | PON=APID%d(map=0x%08x own=0x%x) VOLDOWN=APID%d(map=0x%08x own=0x%x)\r\n"
             "[btn] poll=%u polls=%u errs=%u raw=(pon=0x%02x gpio=0x%02x) mask=0x%x cnt=(pwr=%u up=%u dn=%u) pwrMode=%s longPressMs=%u screenOff=%u swap=%u dynVol=%u rot=%u\r\n",
@@ -896,6 +899,23 @@ void btnAutoInitThread(void *, wait_result_t) {
 
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
     applyScreenOffState(off != 0, reason);
+}
+
+// The control centre has seen a double tap on the menu bar (OPDTapOff.h): the screen goes off and the session is locked, as by the power key. Only
+// while the user wants that, and only off: a dark screen stays dark. Otherwise the reason: EPERM not wanted, EBUSY not now (tapOffAsked).
+extern "C" volatile uint32_t opd2515_touch_tap_off;
+volatile uint32_t opd2515_touch_tap_off = 0u;   // s6 tune touch.off
+extern "C" int opd2515_buttons_tap_off(void) {
+    using opd2515_buttons::TapOff;
+    const uint64_t touch = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE), lit = __atomic_load_n(&gLastWakeAbs, __ATOMIC_ACQUIRE);
+    const TapOff t = opd2515_buttons::tapOffAsked(opd2515_touch_tap_off != 0u, idleMs(mach_absolute_time()), idleMs(touch), idleMs(lit));
+    if (t == TapOff::kNotWanted) return EPERM;
+    if (t != TapOff::kYes) {
+        __atomic_fetch_add(t == TapOff::kNoFinger ? &gTapOffNoFinger : &gTapOffJustLit, 1u, __ATOMIC_RELAXED);
+        return EBUSY;
+    }
+    applyScreenOffState(true, "double tap");
+    return 0;
 }
 
 // macOS has switched the display off for a sleep and locked the session as its settings say. Our own lock is a key or a switch to the login window:

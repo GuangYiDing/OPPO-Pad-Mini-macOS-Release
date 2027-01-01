@@ -47,6 +47,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDInteractionCore.swift" \
   "$SCRIPT_DIR"/TouchEnhancements/*.swift \
   "$SCRIPT_DIR/OPDRotationWindowAdapter.swift" \
+  "$SCRIPT_DIR/OPDTapOffView.swift" \
   "$SCRIPT_DIR/OPDLiquidGlassUI.swift" \
   "$SCRIPT_DIR/OPDPopoverView.swift" \
   "$SCRIPT_DIR/OPDMainWindow.swift" \

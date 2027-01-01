@@ -54,6 +54,8 @@ void     opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz, uint32_t *outPrimeM
                                        uint8_t *outGovOn, uint8_t *outPressure,
                                        uint32_t *outDdrKbps);
 int      opd2515_buttons_screen_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *now);
+int      opd2515_buttons_is_screen_off(void);
+int      opd2515_buttons_tap_off(void);
 uint32_t opd2515_thermal_get_profile(void);
 int      opd2515_thermal_set_profile(uint32_t p);
 uint32_t opd2515_power_mode_get(void);
@@ -175,6 +177,7 @@ static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidPowerMode = {};
 static struct sysctl_oid       gOidScreenWait = {};
+static struct sysctl_oid       gOidScreenOff = {};
 static struct sysctl_oid       gOidSleepStatus = {};
 static struct sysctl_oid       gOidSleepWakeAfter = {};
 static struct sysctl_oid       gOidSleepDepth = {};
@@ -709,6 +712,15 @@ static int sysctlScreenWait(struct sysctl_oid *, void *, int, struct sysctl_req 
     }
     const int err = opd2515_buttons_screen_wait(ask[0], ask[1], &now);
     return err != 0 ? err : SYSCTL_OUT(req, &now, sizeof(now));
+}
+
+// The control centre runs as the user, so everybody may write: opd2515_buttons_tap_off() decides.
+static int sysctlScreenOff(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_buttons_is_screen_off() != 0 ? 1 : 0;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 1) return EINVAL;
+    return opd2515_buttons_tap_off();
 }
 
 static int sysctlSleepStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1314,6 +1326,7 @@ static void registerSysctls() {
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidScreenWait,  "screen_wait",  kRwIntRoot, sysctlScreenWait, "I", "Screen state, bit 0 = off; written {state seen, ms}: wait for another one");
+    regChild(&gOidScreenOff,   "screen_off",   kRwInt,    sysctlScreenOff,   "I", "1 = the screen is off; written 1: off and locked as by the power key, only while touch.off is on and a finger was there just now");
     regChild(&gOidSleepStatus, "sleep_status", kRoString, sysctlSleepStatus, "A", "Platform sleep: counters, the last wake's reason, what each part answered");
     regChild(&gOidSleepWakeAfter, "sleep_wake_after", kRwIntRoot, sysctlSleepWakeAfter, "I", "Seconds after which a system sleep ends by itself (0=off, for tests)");
     regChild(&gOidSleepDepth, "sleep_depth", kRwIntRoot, sysctlSleepDepth, "I", "Platform sleep depth of the boot core: 0 WFI, 1 C4, 2 CL5, 3 SS3");

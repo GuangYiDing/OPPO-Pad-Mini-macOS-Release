@@ -91,6 +91,7 @@ DISP_IDLE_HOST_TEST_CPP = ROOT / "tests/disp_idle_host_test.cpp"
 PANEL_WATCH_HOST_TEST_CPP = ROOT / "tests/panel_watch_host_test.cpp"
 STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
 TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
+TAP_OFF_HOST_TEST_CPP = ROOT / "tests/tap_off_host_test.cpp"
 SENSOR_LIST_HOST_TEST_CPP = ROOT / "tests/sensor_list_host_test.cpp"
 THERMAL_LEVEL_HOST_TEST_CPP = ROOT / "tests/thermal_level_host_test.cpp"
 COLOUR_HOST_TEST_CPP = ROOT / "tests/colour_host_test.cpp"
@@ -966,6 +967,7 @@ def gate_c_host_unit_test(
         ("panel_watch_host_test", PANEL_WATCH_HOST_TEST_CPP),
         ("stylus_host_test", STYLUS_HOST_TEST_CPP),
         ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP),
+        ("tap_off_host_test", TAP_OFF_HOST_TEST_CPP),
         ("sensor_list_host_test", SENSOR_LIST_HOST_TEST_CPP),
         ("thermal_level_host_test", THERMAL_LEVEL_HOST_TEST_CPP),
         ("colour_host_test", COLOUR_HOST_TEST_CPP),

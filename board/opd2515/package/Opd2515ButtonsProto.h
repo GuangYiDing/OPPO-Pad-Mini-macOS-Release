@@ -151,4 +151,18 @@ inline uint32_t dynamicVolumeKeySwap(uint32_t rot, bool enabled) {
     return (enabled && (r == 1u || r == 2u)) ? 1u : 0u;
 }
 
+// "A double tap turns the screen off" (s6 tune touch.off): the control centre sees the tap and asks for it. It runs as the user, so any program can ask,
+// and one that does so without a pause would lock the person out. Hence a finger has to have touched the screen just now, and the first seconds
+// after lighting belong to the person: enough to unlock, and after a few rounds to have switched the setting off.
+constexpr uint32_t kTapOffFingerMs = 1000u;   // the control centre needs up to 0.7 s to look at what lies under the finger
+constexpr uint32_t kTapOffLitMs    = 15000u;
+enum class TapOff : uint8_t { kYes, kNotWanted, kNoFinger, kJustLit };
+// All by the same clock, ms since the start; touchMs 0 = never.
+inline TapOff tapOffAsked(bool wanted, uint64_t nowMs, uint64_t touchMs, uint64_t litMs) {
+    if (!wanted) return TapOff::kNotWanted;
+    if (nowMs < litMs || nowMs - litMs < kTapOffLitMs) return TapOff::kJustLit;
+    if (nowMs > touchMs && nowMs - touchMs > kTapOffFingerMs) return TapOff::kNoFinger;
+    return TapOff::kYes;
+}
+
 } // namespace opd2515_buttons

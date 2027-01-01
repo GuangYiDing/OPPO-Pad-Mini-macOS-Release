@@ -63,6 +63,7 @@ static const OpdKnob knobs[] = {
     { "wifi.follow",     0, 1, 0,    "s6 tune wifi.follow %ld" },    // 1 = the connection goes along when the router moves to another channel
     { "thermal.macos",   0, 1, 0,    "s6 tune thermal.macos %ld" },  // macOS and its programs learn how hot the tablet is (default OFF per Hot-Toggle First)
     { "torch.dark",      0, 1, 0,    "s6 tune torch.dark %ld" },     // 1 = the torch stays on when the screen goes dark (default OFF per Hot-Toggle First)
+    { "touch.off",       0, 1, 0,    "s6 tune touch.off %ld" },      // 1 = a double tap on the menu bar turns the screen off
 };
 enum { kKnobs = sizeof(knobs) / sizeof(knobs[0]) };
 static OpdKept kept[kKnobs];
