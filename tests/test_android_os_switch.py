@@ -7,13 +7,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE_SH = ROOT / "tools" / "android" / "opd-switch" / "opd_switch_core.sh"
@@ -31,6 +34,102 @@ GUID_EFI_EF00 = bytes([
     0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
     0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
 ])
+
+
+def _jdk_probe(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(list(args), capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+
+
+def _matches_java_home_diagnostic(launcher: str, finder: str, tool: str, *, runtime_found: bool) -> bool:
+    def normalize(text: str, prefix: str) -> str:
+        text = " ".join(text.strip().removeprefix(prefix + ":").split())
+        return text.replace("’", "'").removeprefix("The operation couldn't be completed. ")
+
+    # Both programs can print the same installation error. Only recognize
+    # complete absence messages, with the qualifier in the runtime clause.
+    launcher = normalize(launcher, tool)
+    finder = normalize(finder, "java_home")
+    if re.fullmatch(r"Unable to locate a Java Runtime\.?"
+                    r"(?: Please visit https?://www\.java\.com for information on installing Java\.)?", finder):
+        qualified = (finder.replace("Java Runtime", f"Java Runtime that supports {tool}"),)
+    elif re.fullmatch(r"找不到 Java 运行时。 请访问 https?://www\.java\.com(?: 了解安装信息。|[.。])", finder):
+        qualified = (finder.replace("找不到", f"找不到支持 {tool} 的"), f"支持 {tool} 的" + finder)
+    else:
+        return False
+    return launcher in qualified or (not runtime_found and launcher == finder)
+
+
+def _runtime_home(output: str) -> Path | None:
+    # subprocess normalizes line endings to LF. Other Unicode separators
+    # are legal filename characters, not additional java_home records.
+    path = output.removesuffix("\n")
+    if not path or any(c in path for c in ("\r", "\n", "\x00", "\ufffd")):
+        return None
+    home = Path(path)
+    return home if home.is_absolute() else None
+
+
+def _runtime_lacks_tool(output: str, tool: str) -> bool:
+    home = _runtime_home(output)
+    if home is None:
+        return False
+    java = home / "bin" / "java"
+    if not java.is_file() or not os.access(java, os.X_OK):
+        return False
+    # Only an absent entry qualifies. A dangling symlink is a broken tool.
+    try:
+        (home / "bin" / tool).lstat()
+    except FileNotFoundError:
+        version = _jdk_probe(str(java), "-version")
+        return version.returncode == 0 and bool(
+            re.search(r'^(?:openjdk|java) version "\d[^"]*"', version.stderr, re.M)
+        )
+    return False
+
+
+def _missing_system_jdk_tool(tool: str, message: str) -> bool:
+    if "\ufffd" in message or not any(s in message for s in ("Unable to locate a Java Runtime", "找不到")):
+        return False
+
+    finder = "/usr/libexec/java_home"
+    lookup = _jdk_probe(finder, "-F")
+    runtime_found = lookup.returncode == 0
+    if runtime_found:
+        if lookup.stderr or not _runtime_lacks_tool(lookup.stdout, tool):
+            return False
+        # Obtain only a generic diagnostic for comparison. A failed version
+        # search says nothing about the availability of the default runtime.
+        lookup = _jdk_probe(finder, "-F", "-v", "999.0")
+
+    return (lookup.returncode == 1 and not lookup.stdout
+            and _matches_java_home_diagnostic(message, lookup.stderr, tool, runtime_found=runtime_found))
+
+
+class _JdkProbeError(subprocess.CalledProcessError):
+    def __str__(self) -> str:
+        # Keep the captured streams, but don't echo JVM environment options in CI.
+        reason = re.search(r"^(Unrecognized (?:VM )?option|Invalid (?:initial|maximum) heap size|"
+                           r"Error: Could not create the Java Virtual Machine)", self.stderr or "", re.M)
+        return f"{super().__str__()} {reason[1]}" if reason else super().__str__()
+
+
+def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
+    resolved: dict[str, str] = {}
+    for name in tool_names:
+        path = shutil.which(name)
+        if not path:
+            raise unittest.SkipTest(f"JDK tool {name} not available on host")
+        resolved[name] = path
+    for name, path in resolved.items():
+        probe_flag = "-help" if name == "keytool" else "-version"
+        probe = _jdk_probe(path, probe_flag)
+        if probe.returncode:
+            if (sys.platform == "darwin" and probe.returncode == 1 and not probe.stdout
+                    and Path(path).resolve() == Path("/usr/bin", name).resolve()
+                    and _missing_system_jdk_tool(name, probe.stderr or "")):
+                raise unittest.SkipTest(f"JDK runtime for {name} not available on host")
+            raise _JdkProbeError(probe.returncode, probe.args, probe.stdout, probe.stderr)
+    return resolved
 
 
 def make_fat32_vbr() -> bytes:
@@ -169,7 +268,7 @@ class MockAndroidEnv:
             ["sh", str(CORE_SH), *args],
             env=self.env(extra_env),
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=30,
         )
 
@@ -455,11 +554,297 @@ class AndroidOsSwitchTests(unittest.TestCase):
         self.assertIn("rolling back efisp", res.stderr)
         self.assertEqual(self.m.efisp.read_bytes(), before)
 
+    @mock.patch.object(sys, "platform", "darwin")
+    @mock.patch.object(shutil, "which", return_value="/usr/bin/javac")
+    @mock.patch.object(
+        subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess(
+            args=["/usr/bin/javac", "-version"],
+            returncode=1,
+            stdout="",
+            stderr="Unable to locate a Java Runtime.\n",
+        ),
+    )
+    def test_jdk_stub_javac_skips_cleanly(self, _run, _which) -> None:
+        for path in ("/usr/bin/javac", "/usr/bin/./javac"):
+            _which.return_value = path
+            with self.subTest(path=path), self.assertRaises(unittest.SkipTest):
+                _require_usable_jdk_tools("javac")
+
+    def test_jdk_probe_decodes_utf8_launcher_message_in_c_locale(self) -> None:
+        # The process that decodes stderr must itself start in the C locale.
+        subprocess.run(
+            [sys.executable, "-X", "utf8=0", "-c",
+             "import runpy, sys; runpy.run_path(sys.argv[1])['AndroidOsSwitchTests']()._check_launcher()",
+             str(Path(__file__).resolve())],
+            env=dict(os.environ, LC_ALL="C", PYTHONCOERCECLOCALE="0"),
+            check=True, timeout=30,
+        )
+
+    @mock.patch.object(sys, "platform", "darwin")
+    @mock.patch.object(shutil, "which", return_value="/usr/bin/java")
+    def _check_launcher(self, _which) -> None:
+        probe = subprocess.run
+
+        def launch(args, **kwargs):
+            return probe([sys.executable, "-c",
+                          r"import sys; sys.stderr.buffer.write(b'The operation couldn\xe2\x80\x99t be completed. Unable to locate a Java Runtime.'); sys.exit(1)"],
+                         **kwargs)
+
+        with mock.patch.object(subprocess, "run", side_effect=launch):
+            with self.assertRaises(unittest.SkipTest):
+                _require_usable_jdk_tools("java")
+
+    @mock.patch.object(sys, "platform", "darwin")
+    def test_system_jdk_missing_tool_suffix_with_install_link(self) -> None:
+        prefix = "The operation couldn’t be completed. Unable to locate a Java Runtime"
+        link = ".\nPlease visit http://www.java.com for information on installing Java.\n"
+        home = subprocess.CompletedProcess(["/usr/libexec/java_home", "-F"], 1, "", prefix + link)
+        for tool in ("javac", "keytool", "java"):
+            path = f"/usr/bin/{tool}"
+            failure = subprocess.CompletedProcess([path], 1, "", prefix + f" that supports {tool}" + link)
+            with self.subTest(tool=tool), mock.patch.object(shutil, "which", return_value=path):
+                with mock.patch.object(subprocess, "run", side_effect=[failure, home]):
+                    with self.assertRaises(unittest.SkipTest):
+                        _require_usable_jdk_tools(tool)
+
+    @mock.patch.object(sys, "platform", "darwin")
+    @mock.patch.object(shutil, "which", return_value="/usr/bin/java")
+    def test_localized_jdk_stub_requires_matching_system_diagnostic(self, _which) -> None:
+        # Independent stderr captures with no JDK registered with macOS.
+        # Homebrew's PATH-only JDK was not selected by either system entry.
+        launcher = "The operation couldn’t be completed. Unable to locate a Java Runtime.\n" \
+                   "Please visit http://www.java.com for information on installing Java.\n\n"
+        finder = "The operation couldn’t be completed. Unable to locate a Java Runtime.\n" \
+                 "Please visit http://www.java.com for information on installing Java.\n\n"
+        # Exercise locale/prefix differences separately from the captured pair.
+        localized = "找不到 Java 运行时。\n请访问 http://www.java.com 了解安装信息。"
+        for tool_error, home_error in (
+            (launcher, finder), (launcher, "java_home: " + finder),
+            ("java: " + launcher, "java_home: " + finder.replace("\n", " ")),
+            ("java: " + localized, localized.replace("\n", " ")),
+        ):
+            stub = subprocess.CompletedProcess(["/usr/bin/java", "-version"], 1, "", tool_error)
+            lookup = subprocess.CompletedProcess(["/usr/libexec/java_home", "-F"], 1, "", home_error)
+            with mock.patch.object(subprocess, "run", side_effect=[stub, lookup]) as run:
+                with self.assertRaises(unittest.SkipTest):
+                    _require_usable_jdk_tools("java")
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.args[0], ["/usr/libexec/java_home", "-F"])
+        for home in (subprocess.CompletedProcess(["java_home"], 0, "/jdk", ""),
+                     subprocess.CompletedProcess(["java_home"], 1, "", "other failure")):
+            with mock.patch.object(subprocess, "run", side_effect=[stub, home]):
+                try:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        _require_usable_jdk_tools("java")
+                except unittest.SkipTest:
+                    self.fail("a java.com URL alone cannot establish a missing runtime")
+
+    @mock.patch.object(sys, "platform", "darwin")
+    def test_localized_jdk_tool_phrase_with_generic_java_home(self) -> None:
+        guidance = "请访问 http://www.java.com 了解安装信息。"
+        runtime = "找不到 Java 运行时。"
+        for tool, message, hint in (
+            ("javac", "找不到支持 javac 的 Java 运行时。", guidance),
+            ("keytool", "找不到支持 keytool 的 Java 运行时。", guidance),
+            ("java", "找不到支持 java 的 Java 运行时。", guidance),
+            ("javac", "支持 javac 的" + runtime, guidance),
+            ("javac", runtime, "请访问 http://www.java.com."),
+            ("javac", runtime, "请访问 http://www.java.com。"),
+        ):
+            path = f"/usr/bin/{tool}"
+            launcher = f"{message}\n{hint}"
+            finder = f"{runtime}\n{hint}"
+            if tool != "javac":
+                launcher = f"{tool}: " + launcher.replace(" 的 ", "\n的 ")
+                finder = "java_home: " + finder.replace("\n", " ")
+            stub = subprocess.CompletedProcess([path], 1, "", launcher)
+            home = subprocess.CompletedProcess(["/usr/libexec/java_home", "-F"], 1, "", finder)
+            with self.subTest(launcher=launcher), mock.patch.object(shutil, "which", return_value=path):
+                with mock.patch.object(subprocess, "run", side_effect=[stub, home]) as run:
+                    with self.assertRaises(unittest.SkipTest):
+                        _require_usable_jdk_tools(tool)
+                    self.assertEqual(run.call_args.args[0], home.args)
+
+    @mock.patch.object(sys, "platform", "darwin")
+    @mock.patch.object(shutil, "which", return_value="/usr/bin/java")
+    def test_jdk_corrupt_or_mixed_diagnostics_are_not_absence(self, _which) -> None:
+        missing = "Unable to locate a Java Runtime."
+        link = " Please visit http://www.java.com for information on installing Java."
+        for stdout, diagnostic in (
+            ("", "Java installation is damaged." + link),
+            ("", "Java 配置损坏。请访问 http://www.java.com 了解安装信息。"),
+            ("unexpected output", missing + link),
+        ):
+            with self.subTest(stdout=stdout, diagnostic=diagnostic):
+                failed = subprocess.CompletedProcess(["/usr/bin/java", "-version"], 1, stdout, diagnostic)
+                finder = subprocess.CompletedProcess(["/usr/libexec/java_home", "-F"], 1, "", diagnostic)
+                with mock.patch.object(subprocess, "run", side_effect=[failed, finder]):
+                    try:
+                        with self.assertRaises(subprocess.CalledProcessError) as error:
+                            _require_usable_jdk_tools("java")
+                    except unittest.SkipTest:
+                        self.fail("mixed output or a damaged runtime cannot skip a JDK check")
+                self.assertEqual(error.exception.stderr, diagnostic)
+                self.assertEqual(error.exception.stdout, stdout)
+
+    def test_localized_jdk_probe_rejects_unconfirmed_failures(self) -> None:
+        guidance = "请访问 http://www.java.com 了解安装信息。"
+        launcher = f"找不到支持 javac 的 Java 运行时。\n{guidance}"
+        finder = f"找不到 Java 运行时。\n{guidance}"
+        echo = "Picked up JAVA_TOOL_OPTIONS: -DJava.url=http://www.java.com\nUnrecognized VM option"
+        bad_host = finder.replace("java.com", "java.com.foo")
+        options = "Picked up JAVA_TOOL_OPTIONS: -Djavac=http://www.java.com\n" + finder
+        embedded = finder.replace("\n", "\nError: javac failed to load\n")
+        path = "/usr/bin/javac"
+        for platform, binary, error, status, diagnostic in (
+            ("darwin", path, embedded, 1, finder),
+            ("darwin", path, "Could not initialize javac\n" + finder, 1, finder),
+            ("darwin", path, finder.replace("\n", "\nCould not initialize javac\n"), 1, finder),
+            ("darwin", path, "Could not initialize javac " + finder, 1, finder),
+            ("darwin", path, "javac crashed\n" + finder, 1, finder),
+            ("darwin", path, embedded, 1, embedded),
+            ("darwin", path, finder.replace("\n", "\nPicked up JAVA_TOOL_OPTIONS: javac\n"), 1, finder),
+            ("darwin", path, echo, 1, finder),
+            ("darwin", path, echo, 1, echo),
+            ("darwin", path, bad_host, 1, bad_host),
+            ("darwin", path, options, 1, finder),
+            ("darwin", path, options, 1, options),
+            ("darwin", path, "NOTE: Picked up JDK_JAVA_OPTIONS: -Dfoo=javac\n" + finder, 1, finder),
+            ("darwin", path, "-Dfoo=javac\n" + finder, 1, finder),
+            ("darwin", path, "Unrecognized VM option 'javac'\n" + finder, 1, finder),
+            ("darwin", path, "Error: javac failed\n" + finder, 1, finder),
+            ("darwin", path, "支持 keytool 的" + finder, 1, finder),
+            ("darwin", path, "http://www.java.com", 1, "http://www.java.com"),
+            ("darwin", path, f"javac: 无法读取 Java 文件。\n{guidance}", 1, finder),
+            ("darwin", path, launcher.replace("javac", "keytool"), 1, finder),
+            ("darwin", path, launcher, 0, finder),
+            ("darwin", path, launcher, 1, f"Java 配置错误。\n{guidance}"),
+            ("darwin", path, launcher, 1, finder.replace("安装", "更新")),
+            ("darwin", "/jdk/bin/javac", launcher, 1, finder),
+            ("linux", path, launcher, 1, finder),
+        ):
+            stub = subprocess.CompletedProcess([binary, "-version"], 1, "", error)
+            home = subprocess.CompletedProcess(["/usr/libexec/java_home", "-F"], status, "", diagnostic)
+            with (
+                self.subTest(platform=platform, binary=binary, error=error, home=home),
+                mock.patch.object(sys, "platform", platform),
+                mock.patch.object(shutil, "which", return_value=binary),
+                mock.patch.object(subprocess, "run", side_effect=[stub, home]),
+            ):
+                try:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        _require_usable_jdk_tools("javac")
+                except unittest.SkipTest:
+                    self.fail("unconfirmed launcher failure must not skip JDK tests")
+
+    @mock.patch.object(sys, "platform", "darwin")
+    @mock.patch.object(shutil, "which", return_value="/usr/bin/javac")
+    def test_localized_jdk_java_home_timeout_propagates(self, _which) -> None:
+        stub = subprocess.CompletedProcess(["/usr/bin/javac", "-version"], 1, "",
+            "找不到支持 javac 的 Java 运行时。\n请访问 http://www.java.com 了解安装信息。")
+        timeout = subprocess.TimeoutExpired(["/usr/libexec/java_home", "-F"], 30)
+        with mock.patch.object(subprocess, "run", side_effect=[stub, timeout]):
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    _require_usable_jdk_tools("javac")
+            except unittest.SkipTest:
+                self.fail("a java_home timeout cannot confirm a missing runtime")
+
+    def test_non_system_missing_runtime_diagnostic_is_a_failure(self) -> None:
+        failure = subprocess.CompletedProcess(["java", "-version"], 1, "",
+                                               "Unable to locate a Java Runtime.\n")
+        try:
+            for platform, path in (("darwin", "/jdk/bin/java"), ("linux", "/usr/bin/java")):
+                with mock.patch.object(sys, "platform", platform), mock.patch.object(shutil, "which", return_value=path):
+                    with mock.patch.object(subprocess, "run", return_value=failure):
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            _require_usable_jdk_tools("java")
+        except unittest.SkipTest:
+            self.fail("only the system launcher may skip a missing runtime")
+
+    @mock.patch.object(shutil, "which", return_value="/usr/bin/javac")
+    @mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["javac", "-version"], 5))
+    def test_jdk_probe_timeout_is_not_a_missing_runtime(self, _run, _which) -> None:
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _require_usable_jdk_tools("javac")
+        except unittest.SkipTest:
+            self.fail("a slow JDK probe must not silently skip Java and APK checks")
+
+    @mock.patch.object(shutil, "which", return_value="/usr/bin/java")
+    def test_broken_jdk_is_not_a_missing_runtime(self, _which) -> None:
+        failure = subprocess.CompletedProcess(["java", "-version"], 1, "",
+            "Picked up JAVA_TOOL_OPTIONS: Unable to locate a Java Runtime\nUnrecognized VM option")
+        try:
+            with mock.patch.object(subprocess, "run", return_value=failure):
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
+                    _require_usable_jdk_tools("java")
+                self.assertIn("Unrecognized VM option", str(caught.exception))
+                self.assertNotIn("JAVA_TOOL_OPTIONS", str(caught.exception))
+                self.assertEqual(caught.exception.stderr, failure.stderr)
+            failure.stderr = "Picked up JAVA_TOOL_OPTIONS: -Dsample=private-value\nUnrecognized option: -Dsample=private-value"
+            with mock.patch.object(subprocess, "run", return_value=failure):
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
+                    _require_usable_jdk_tools("java")
+                self.assertIn("Unrecognized option", str(caught.exception))
+                self.assertNotIn("private-value", str(caught.exception))
+            with mock.patch.object(subprocess, "run", side_effect=BlockingIOError("busy")):
+                with self.assertRaises(BlockingIOError):
+                    _require_usable_jdk_tools("java")
+        except unittest.SkipTest:
+            self.fail("a broken JDK must not silently skip Java and APK checks")
+
+    @mock.patch.object(shutil, "which", return_value=None)
+    def test_missing_javac_skips_cleanly(self, _which) -> None:
+        with self.assertRaises(unittest.SkipTest):
+            _require_usable_jdk_tools("javac")
+
+    @mock.patch.object(
+        shutil,
+        "which",
+        side_effect=lambda name: "/usr/bin/javac" if name == "javac" else None,
+    )
+    @mock.patch.object(
+        subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess(args=["/usr/bin/javac", "-version"], returncode=0),
+    )
+    def test_missing_keytool_skips_cleanly(self, _run, _which) -> None:
+        _run.side_effect = subprocess.TimeoutExpired(["javac", "-version"], 5)
+        with self.assertRaises(unittest.SkipTest):
+            _require_usable_jdk_tools("javac", "keytool")
+
+    @mock.patch.object(
+        shutil,
+        "which",
+        side_effect=lambda name: f"/jdk/bin/{name}",
+    )
+    @mock.patch.object(
+        subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess(args=["tool", "-version"], returncode=0),
+    )
+    def test_working_javac_and_keytool_proceed(self, run_mock, _which) -> None:
+        def cold_start(args, *, timeout, **kwargs):
+            if timeout < 6:
+                raise subprocess.TimeoutExpired(args, timeout)
+            return subprocess.CompletedProcess(args, 0)
+        run_mock.side_effect = cold_start
+        self.assertEqual(
+            _require_usable_jdk_tools("javac", "keytool"),
+            {"javac": "/jdk/bin/javac", "keytool": "/jdk/bin/keytool"},
+        )
+        self.assertEqual(
+            [call.args[0] for call in run_mock.call_args_list],
+            [["/jdk/bin/javac", "-version"], ["/jdk/bin/keytool", "-help"]],
+        )
+
     def test_android_companion_java_core_host_suite(self) -> None:
-        javac = shutil.which("javac")
-        java = shutil.which("java")
-        if not javac or not java:
-            self.skipTest("JDK (javac/java) not available on host")
+        jdk = _require_usable_jdk_tools("javac", "java")
+        javac = jdk["javac"]
+        java = jdk["java"]
         cls_dir = self.tmp / "java_cls"
         cls_dir.mkdir()
         comp = subprocess.run(
@@ -503,8 +888,9 @@ class AndroidOsSwitchTests(unittest.TestCase):
             )
             if cand
         )
-        if not sdk_found or not shutil.which("javac") or not shutil.which("keytool"):
+        if not sdk_found:
             self.skipTest("Android SDK build-tools or JDK not installed on host")
+        _require_usable_jdk_tools("javac", "keytool")
         out_apk = self.tmp / "opd2515-os-switch.apk"
         res = subprocess.run(
             ["bash", str(BUILD_APK_SH), str(out_apk)],
@@ -524,6 +910,137 @@ class AndroidOsSwitchTests(unittest.TestCase):
             self.assertEqual(zf.getinfo("resources.arsc").compress_type, zipfile.ZIP_STORED)
             # Single-source invariant: bundled asset MUST be byte-for-byte identical to opd_switch_core.sh
             self.assertEqual(zf.read("assets/opd_switch_core.sh"), CORE_SH.read_bytes())
+
+
+class JdkRuntimeOnlyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name) / "Java Home"
+        self.java = home / "bin" / "java"
+        self.java.parent.mkdir(parents=True)
+        self.java.write_text(
+            "#!/bin/sh\n"
+            '[ "$1" = -version ] || exit 2\n'
+            "echo 'openjdk version \"17\"' >&2\n",
+            encoding="utf-8",
+        )
+        self.java.chmod(0o755)
+
+        # Synthetic translations. The system launcher still emitted English
+        # under zh_CN.UTF-8, ja_JP.UTF-8 and de_DE.UTF-8 on the sampled Mac.
+        guidance = "\n请访问 http://www.java.com 了解安装信息。"
+        self.stub = subprocess.CompletedProcess(["/usr/bin/javac", "-version"], 1, "",
+                                                "找不到支持 javac 的 Java 运行时。" + guidance)
+        self.home = subprocess.CompletedProcess(["/usr/libexec/java_home", "-F"], 0, f"{home}\n", "")
+        self.generic = subprocess.CompletedProcess([*self.home.args, "-v", "999.0"], 1, "",
+                                                   "找不到 Java 运行时。" + guidance)
+
+    def probe(self, timeout_at: list[str] | None = None) -> None:
+        run = subprocess.run
+
+        def launch(args, **kwargs):
+            self.assertEqual(kwargs["timeout"], 30)
+            if args == timeout_at:
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            for result in (self.stub, self.home, self.generic):
+                if args == result.args:
+                    return result
+            self.assertEqual(args, [str(self.java), "-version"])
+            return run(args, **kwargs)
+
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(shutil, "which", return_value=self.stub.args[0]),
+            mock.patch.object(subprocess, "run", side_effect=launch),
+        ):
+            _require_usable_jdk_tools(Path(self.stub.args[0]).name)
+
+    def test_missing_javac_with_working_runtime(self) -> None:
+        with self.assertRaises(unittest.SkipTest):
+            self.probe()
+
+    def test_unicode_line_separator_in_runtime_path(self) -> None:
+        # Parse the record without requiring the host filesystem to encode it.
+        path = "/Volumes/Java\u2028Home/Contents/Home"
+        self.assertEqual(_runtime_home(path + "\n"), Path(path))
+        self.assertIsNone(_runtime_home(path + "\n/another/home\n"))
+
+    def test_missing_keytool_with_compiler_present(self) -> None:
+        self.java.with_name("javac").touch()
+        self.stub.args = ["/usr/bin/keytool", "-help"]
+        self.stub.stderr = self.stub.stderr.replace("javac", "keytool")
+        with self.assertRaises(unittest.SkipTest):
+            self.probe()
+
+    def assert_probe_fails(self) -> None:
+        try:
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                self.probe()
+            self.assertEqual(error.exception.cmd, self.stub.args)
+            self.assertEqual(error.exception.stderr, self.stub.stderr)
+        except unittest.SkipTest:
+            self.fail("an unconfirmed tool failure must not skip JDK checks")
+
+    def test_broken_compiler_is_present(self) -> None:
+        compiler = self.java.with_name("javac")
+        compiler.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        self.assert_probe_fails()
+        compiler.chmod(0o755)
+        self.assert_probe_fails()
+        compiler.unlink()
+        compiler.symlink_to("missing-compiler")
+        self.assert_probe_fails()
+
+    def test_registered_compiler_can_forward_a_missing_runtime_error(self) -> None:
+        compiler = self.java.with_name("javac")
+        compiler.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        compiler.chmod(0o755)
+        self.stub.stderr = "Unable to locate a Java Runtime.\n"
+        self.assert_probe_fails()
+
+    def test_home_must_identify_one_real_runtime(self) -> None:
+        path = self.home.stdout
+        for output in ("", "relative/home\n", path + path, path + "\n", path.rstrip() + "\x00",
+                       str(self.java.parent / "nonexistent"), str(self.java)):
+            with self.subTest(output=output):
+                self.home.stdout = output
+                self.assert_probe_fails()
+
+    def test_missing_or_broken_runtime(self) -> None:
+        for script in ("exit 1", "exit 0", "echo garbage >&2"):
+            with self.subTest(script=script):
+                self.java.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+                self.assert_probe_fails()
+        self.java.unlink()
+        self.assert_probe_fails()
+
+    def test_search_must_supply_matching_generic_diagnostic(self) -> None:
+        generic = self.generic.stderr
+        for status, diagnostic in ((0, generic), (2, generic), (1, ""), (1, "other failure"),
+                                   (1, generic.replace("安装", "更新")), (1, self.stub.stderr)):
+            with self.subTest(status=status, diagnostic=diagnostic):
+                self.generic.returncode = status
+                self.generic.stderr = diagnostic
+                self.assert_probe_fails()
+
+    def test_launcher_must_identify_requested_tool(self) -> None:
+        for message in (self.generic.stderr, self.stub.stderr.replace("javac", "keytool"),
+                        "Unrecognized VM option 'javac'\n" + self.generic.stderr,
+                        "Picked up JAVA_TOOL_OPTIONS: -Dfoo=javac\n" + self.generic.stderr):
+            with self.subTest(message=message):
+                self.stub.stderr = message
+                self.assert_probe_fails()
+
+    def test_runtime_and_diagnostic_timeouts_propagate(self) -> None:
+        for command in ([str(self.java), "-version"], self.generic.args):
+            with self.subTest(command=command):
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired) as error:
+                        self.probe(timeout_at=command)
+                    self.assertEqual(error.exception.cmd, command)
+                except unittest.SkipTest:
+                    self.fail("a timeout cannot establish a missing compiler")
 
 
 if __name__ == "__main__":
