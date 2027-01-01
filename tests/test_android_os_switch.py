@@ -65,15 +65,22 @@ def _matches_java_home_diagnostic(launcher: str, finder: str, tool: str, *, runt
     return False
 
 
-def _runtime_lacks_tool(output: str, tool: str) -> bool:
+def _runtime_home(output: str) -> Path | None:
     # subprocess normalizes line endings to LF. Other Unicode separators
     # are legal filename characters, not additional java_home records.
     path = output.removesuffix("\n")
     if not path or any(c in path for c in ("\r", "\n", "\x00", "\ufffd")):
-        return False
+        return None
     home = Path(path)
+    return home if home.is_absolute() else None
+
+
+def _runtime_lacks_tool(output: str, tool: str) -> bool:
+    home = _runtime_home(output)
+    if home is None:
+        return False
     java = home / "bin" / "java"
-    if not home.is_absolute() or not java.is_file() or not os.access(java, os.X_OK):
+    if not java.is_file() or not os.access(java, os.X_OK):
         return False
     # Only an absent entry qualifies. A dangling symlink is a broken tool.
     try:
@@ -926,12 +933,10 @@ class JdkRuntimeOnlyTests(unittest.TestCase):
             self.probe()
 
     def test_unicode_line_separator_in_runtime_path(self) -> None:
-        old = self.java.parents[1]
-        home = old.rename(old.with_name("Java\u2028Home"))
-        self.java = home / "bin" / "java"
-        self.home.stdout = f"{home}\n"
-        with self.assertRaises(unittest.SkipTest):
-            self.probe()
+        # Parse the record without requiring the host filesystem to encode it.
+        path = "/Volumes/Java\u2028Home/Contents/Home"
+        self.assertEqual(_runtime_home(path + "\n"), Path(path))
+        self.assertIsNone(_runtime_home(path + "\n/another/home\n"))
 
     def test_missing_keytool_with_compiler_present(self) -> None:
         self.java.with_name("javac").touch()
