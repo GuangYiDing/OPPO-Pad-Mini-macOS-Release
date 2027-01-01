@@ -734,8 +734,8 @@ class UniXnuKernelPatchTests(unittest.TestCase):
 
         # 2. Validate every text_fixups entry against XNU native-text-fixup.patch constraints
         entries = tomllib.loads(board_toml)["payload"]["text_fixups"]
-        # 41 base + 3 WiFi/audio (#250) + 36 fractional HiDPI (#450) + 12 AirPlay mirror (#447) = 92/128.
-        self.assertEqual(len(entries), 92)
+        # 40 base (rapportd +0x1290b4 removed by #358) + 3 WiFi/audio (#250) + 36 fractional HiDPI (#450) + 12 AirPlay mirror (#447) = 91/128.
+        self.assertEqual(len(entries), 91)
         self.assertLessEqual(len(entries), 128)
         self.assertEqual(len(set(entries)), len(entries))
         limit_patch = "0038-opd2515-text-fixup-max-64.patch"
@@ -885,17 +885,34 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             parsed[("rapportd", 0xDB3BC)],
             (bytes.fromhex("c0110054"), bytes.fromhex("1f2003d5")),
         )
-        # rapportd AirDrop _appSvcPrePair._tcp bidirectional discovery fixups
+        # Retain client discovery fallback, leave Server PairVerifySign (+0x1290B4..+0x1290B7)
+        # untouched for UniXNU airdrop-compat and native fallback, and keep airdrop-compat enabled.
         self.assertIn(("rapportd", 0xF77CC), parsed)
         self.assertEqual(
             parsed[("rapportd", 0xF77CC)],
             (bytes.fromhex("c1050054"), bytes.fromhex("61000054")),
         )
-        self.assertIn(("rapportd", 0x1290B4), parsed)
-        self.assertEqual(
-            parsed[("rapportd", 0x1290B4)],
-            (bytes.fromhex("e0031aaa"), bytes.fromhex("e0031faa")),
-        )
+        board_doc = tomllib.loads(board_toml)
+        for raw_fixup in board_doc["payload"]["text_fixups"]:
+            parts = [p.strip() for p in raw_fixup.split(",")]
+            if parts and parts[0] == "rapportd":
+                self.assertGreaterEqual(len(parts), 3, f"malformed rapportd fixup: {raw_fixup!r}")
+                off = int(parts[1], 16)
+                orig_bytes = bytes.fromhex(parts[2])
+                self.assertFalse(
+                    off < 0x1290B8 and (off + len(orig_bytes)) > 0x1290B4,
+                    f"rapportd text_fixup at 0x{off:x} (+{len(orig_bytes)}B) overlaps PairVerifySign 0x1290B4..0x1290B7",
+                )
+        kernel_args = board_doc["payload"]["kernel_args"]
+        self.assertNotIn("airdrop-compat=0", kernel_args)
+        inject_patch = (PATCHES_DIR / "xnu" / "0082-upstream-owner-compat-inject.patch").read_text(encoding="utf-8")
+        for marker in (
+            '"airdrop-compat"',
+            '"/usr/libexec/rapportd"',
+            '"DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_airdrop_compat.dylib"',
+            '"com.apple.rapportd"',
+        ):
+            self.assertIn(marker, inject_patch)
         # WiFiCloudSyncEngine readStoreValueForKey: both waitUntilDone arguments become NO (mov w5, #1 -> mov w5, #0).
         # Each entry also matches `mov x2; mov x4` before and the bl after; only the w5 word changes.
         for off, orig_hex in (

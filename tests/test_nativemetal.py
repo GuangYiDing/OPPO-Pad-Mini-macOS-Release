@@ -555,6 +555,9 @@ class NativeMetalTests(unittest.TestCase):
             (plugin / "NativeAdrenoMetal.bundle/Contents/MacOS").mkdir(parents=True)
             (plugin / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal").write_bytes(b"orig-turnip")
             (plugin / "trust.json").write_text('{"cdhash":"' + "11" * 20 + '","turnip_cdhash":"' + "22" * 20 + '"}', encoding="utf-8")
+            airdrop_builder = unixnu / pri.AIRDROP_COMPAT_BUILDER_REL
+            airdrop_builder.parent.mkdir(parents=True, exist_ok=True)
+            airdrop_builder.write_text("# stub airdrop-compat builder\n", encoding="utf-8")
             runtime.mkdir(parents=True)
             (runtime / "opd2515-boot-shims.bin").write_bytes(b"")
             orig_gpu = b"EXISTING-GPU-ADDON-BYTES"
@@ -573,7 +576,13 @@ class NativeMetalTests(unittest.TestCase):
 
             def fake_subproc(cmd, **kw):
                 joined = " ".join(str(x) for x in cmd)
-                if "make-macos-autologin-addon.py" in joined:
+                if "airdrop-compat/build.py" in joined:
+                    out_dylib = Path(cmd[2]) / pri.AIRDROP_COMPAT_ENTRY
+                    out_dylib.parent.mkdir(parents=True, exist_ok=True)
+                    out_dylib.write_bytes(b"airdrop-compat")
+                elif "addon-add-dir.py" in joined:
+                    Path(cmd[3]).write_bytes(b"staged-addon")
+                elif "make-macos-autologin-addon.py" in joined:
                     Path(cmd[3]).write_bytes(addon(BASE))
                 elif "trust-append-module.py" in joined:
                     Path(cmd[3]).write_bytes(trust([["11" * 20]]))
@@ -590,7 +599,7 @@ class NativeMetalTests(unittest.TestCase):
                     mock.patch.object(pri.shutil, "which", return_value=None), \
                     mock.patch.object(pri, "_codesign_cdhash", return_value=HASH), \
                     mock.patch.object(pri, "_fetch_ipsw_trustcaches", return_value=[]), \
-                    mock.patch.object(pri, "_extract_addon_macho_cdhashes", return_value={}), \
+                    mock.patch.object(pri, "_extract_addon_macho_cdhashes", return_value={pri.AIRDROP_COMPAT_ENTRY: "aa" * 20}), \
                     mock.patch.object(pri, "camera_cdhashes", return_value=set()), \
                     mock.patch.object(pri, "read_camera_record", return_value=[]), \
                     mock.patch.object(nm, "build_bundle", side_effect=RuntimeError("simulated nm build failure")):
@@ -605,7 +614,7 @@ class NativeMetalTests(unittest.TestCase):
                     mock.patch.object(pri.shutil, "which", return_value=None), \
                     mock.patch.object(pri, "_codesign_cdhash", return_value=HASH), \
                     mock.patch.object(pri, "_fetch_ipsw_trustcaches", return_value=[]), \
-                    mock.patch.object(pri, "_extract_addon_macho_cdhashes", return_value={}), \
+                    mock.patch.object(pri, "_extract_addon_macho_cdhashes", return_value={pri.AIRDROP_COMPAT_ENTRY: "aa" * 20}), \
                     mock.patch.object(pri, "camera_cdhashes", return_value=set()), \
                     mock.patch.object(pri, "read_camera_record", return_value=[]), \
                     mock.patch.object(pri, "ensure_root_policies", return_value={"trusted_key_sha256": "00" * 32}), \
