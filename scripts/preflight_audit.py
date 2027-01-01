@@ -1564,6 +1564,17 @@ def gate_c_host_unit_test(
                 frameworks=["Foundation"],
             )
         )
+
+    swift_control_preferences = ROOT / "tools/tablet/OPDTouchControl/OPDControlPreferences.swift"
+    swift_control_preferences_test = ROOT / "tests/control_preferences_swift_test.swift"
+    if run_macos and swift_control_preferences.is_file() and swift_control_preferences_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "control_preferences_swift_test",
+                [swift_control_preferences, swift_control_preferences_test],
+                frameworks=["Foundation"],
+            )
+        )
     swift_engine = kbd_dir / "OPDKeyboardEngine.swift"
     swift_test = ROOT / "tests/kbd_engine_swift_test.swift"
     if run_macos and swift_l10n.is_file() and swift_engine.is_file() and swift_test.is_file():

@@ -135,6 +135,7 @@ struct OPDUsbOtgStatus: Equatable {
 @MainActor
 final class OPDTelemetryStore: ObservableObject {
     let bridge = OPDTelemetryBridge()
+    private let controlPreferences = OPDControlPreferences()
 
     @Published var sample: OPDCoreTelemetrySample = OPDCoreTelemetrySample()
     @Published var subsystems: [OPDSubsysEntry] = []
@@ -253,6 +254,7 @@ final class OPDTelemetryStore: ObservableObject {
             }
         }
         refreshSwitchesFromKernel()
+        restoreControlPreferencesIfNeeded()
         applyUsbAutoRestoreIfNeeded()
         refreshRecorderStatus()
         reconcilePolling()
@@ -293,6 +295,33 @@ final class OPDTelemetryStore: ObservableObject {
         torchMa = Int(bridge.readTorchMa())
         if torchLevel > 0 {
             torchPreferredLevel = torchLevel
+        }
+    }
+
+    private func restoreControlPreferencesIfNeeded() {
+        let saved = controlPreferences.load()
+        var changed = false
+
+        if let alsEnabled = saved.alsEnabled, bridge.setAlsEnable(alsEnabled) {
+            alsEnable = alsEnabled
+            changed = true
+        }
+
+        if let chargeLimitEnabled = saved.chargeLimitEnabled {
+            let restore: (value: Int32, percentage: Int?)? = chargeLimitEnabled
+                ? saved.chargeLimitPercentage.map { (Int32($0), $0) }
+                : (0, saved.chargeLimitPercentage)
+            if let restore, bridge.setChargeLimit(restore.value) {
+                chargeLimitOn = chargeLimitEnabled
+                if let percentage = restore.percentage {
+                    chargeLimitPct = percentage
+                }
+                changed = true
+            }
+        }
+
+        if changed {
+            onControlSwitchesChanged?()
         }
     }
 
@@ -365,6 +394,7 @@ final class OPDTelemetryStore: ObservableObject {
     func setAlsEnable(_ on: Bool) {
         if bridge.setAlsEnable(on) {
             alsEnable = on
+            controlPreferences.setAlsEnabled(on)
             onControlSwitchesChanged?()
         }
     }
@@ -375,6 +405,7 @@ final class OPDTelemetryStore: ObservableObject {
         if bridge.setChargeLimit(val) {
             chargeLimitOn = enabled
             chargeLimitPct = targetPct
+            controlPreferences.setChargeLimit(enabled: enabled, percentage: targetPct)
             onControlSwitchesChanged?()
         }
     }
