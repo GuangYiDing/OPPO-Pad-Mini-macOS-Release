@@ -99,8 +99,22 @@ static int thread_terminate(thread_t t) { (void)t; pthread_exit(NULL); return 0;
 #define thread_deallocate(t) ((void)(t))
 struct start { void (*fn)(void *, wait_result_t); void *arg; };
 static void *start_it(void *p) { struct start s = *(struct start *)p; free(p); s.fn(s.arg, 0); return NULL; }
+static void ufs_probe_thread(void *, wait_result_t);
+static pthread_t probe_thread;
+static bool probe_started;
 static int kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thread_t *out) {
-    struct start *s = malloc(sizeof *s); *s = (struct start){ fn, arg }; pthread_t t; *out = NULL; return pthread_create(&t, NULL, start_it, s);
+    struct start *s = malloc(sizeof *s);
+    *out = NULL;
+    if (!s) return ENOMEM;
+    *s = (struct start){ fn, arg };
+    pthread_t t;
+    const int rc = pthread_create(&t, NULL, start_it, s);
+    if (rc) free(s);
+    else if (fn == ufs_probe_thread) {
+        probe_thread = t;
+        probe_started = true;
+    }
+    return rc;
 }
 
 static struct { const char *name; uint32_t value; } g_args[8] = { { "ufsprobe", 1u }, { "data-persist", 2u } };
@@ -445,14 +459,17 @@ static void sim_start(void) {
             memcpy(c_efisp_tail + 2048u, macRec, strlen(macRec));
         }
     }
-    pthread_t t; pthread_create(&t, NULL, c_run, NULL);
+    pthread_t t; CHECK(pthread_create(&t, NULL, c_run, NULL) == 0, "controller did not start");
     sm8845_ufs_init(); uint64_t blocks = 0; uint32_t size = 0;
+    CHECK(probe_started, "UFS probe did not start");
     CHECK(sm8845_ufs_wait_ready(60000, &blocks, &size) == 0 && size == 4096u, "the driver does not start"); sm8845_ufs_enable_irq(1);
     if (c_efisp_mode == 5)
         CHECK(sm8845_ufs_set_data_window(WIN_FIRST, DISK_BLOCKS, 1) != 0, "window must fail without LUN0 GPT");
     else
         CHECK(sm8845_ufs_set_data_window(WIN_FIRST, DISK_BLOCKS, 1) == 0, "window");
-    real_sleep(30000000);
+    // Ready precedes the probe's coherence reads and write-booster setup.
+    // Wait until they cannot consume a fault meant for the scenario's first I/O.
+    CHECK(pthread_join(probe_thread, NULL) == 0, "UFS probe did not finish");
 }
 
 // ---- what the disk is used for
