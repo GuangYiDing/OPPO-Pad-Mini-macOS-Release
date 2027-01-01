@@ -48,6 +48,7 @@ def _add_firmware_pins_search_path(script_dir: Path, app_ota_dir: Path) -> None:
     if (
         not (script_dir / "firmware_pins.py").is_file()
         or not (script_dir / "ota_toolchain.py").is_file()
+        or not (script_dir / "prebuilt_release.py").is_file()
     ) and app_ota_dir.is_dir():
         sys.path.insert(1, str(app_ota_dir))
 
@@ -58,6 +59,10 @@ _add_firmware_pins_search_path(
 )
 from firmware_pins import fingerprint_file, matches_pin, read_pins
 import ota_toolchain as otc
+try:
+    import prebuilt_release as prb
+except ImportError:
+    prb = None
 
 # Use a space-free default builder path so upstream CMake/Makefile stages (e.g. AvailabilityVersions
 # and XNU makedefs) never fail on spaces in `/Library/Application Support` (Issues #78, #438).
@@ -324,7 +329,7 @@ def write_unixnu_local_toml(workspace: Path, device_dir: Path, llvm_bin: Path) -
     return toml_path
 
 
-def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
+def check_builder(workspace: Path, pins_dir: Path | None, *, mode: str = "source-build") -> dict[str, Any]:
     mock_cmd = os.environ.get("OPD_OTA_BUILDER_MOCK_CMD", "").strip()
     if mock_cmd:
         ready = workspace.is_dir() and (workspace / ".mock-builder-ready").is_file()
@@ -332,12 +337,14 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
         return {
             "ready": ready,
             "workspace": str(workspace),
+            "mode": mode,
             "mock": True,
             "missing": missing,
             "detail": "Mock builder ready" if ready else f"Mock builder not initialized at {workspace}",
             "remediation": f"Initialize local builder workspace at {workspace}",
         }
 
+    prebuilt_mode = mode == "prebuilt-unlinked"
     missing: list[str] = []
     if not shutil.which("git"):
         missing.append("toolchain:git")
@@ -369,6 +376,15 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
 
     if otc.discover_tool(workspace, "unifdef") is None:
         missing.append("toolchain:unifdef")
+
+    if prebuilt_mode:
+        if prb is None:
+            missing.append("helper:prebuilt_release.py")
+        else:
+            try:
+                prb.resolve_zstd_bin(zstd_bin=otc.discover_tool(workspace, "zstd"), workspace=workspace)
+            except prb.ComplianceError:
+                missing.append("toolchain:zstd")
 
     clt_ok, _ = otc.has_clt_macos_sdk()
     has_xcode = otc.has_full_xcode_iphoneos()
@@ -424,6 +440,7 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
     return {
         "ready": ready,
         "workspace": str(workspace),
+        "mode": mode,
         "mock": False,
         "python3_bin": str(py311_bin) if py311_bin else "",
         "llvm_bin": str(llvm_bin) if llvm_bin else "",
@@ -773,6 +790,97 @@ def safe_extract_tarball(tar_path: Path, dst_dir: Path) -> None:
                     os.chmod(dest, m.mode & 0o755)
 
 
+_NM_ROUTE_KEYS = ("agx-nmone", "agx-nmv2")
+_NM_ROUTE_ON = ["agx-nmone=0", "agx-nmv2=/"]
+_NM_BINARY_ENTRY = "GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal"
+_NM_INFO_PLIST_ENTRY = "GPUBundles/NMAdrenoMetal.bundle/Contents/Info.plist"
+_NM_MAX_BOOT_ARGS = 1019
+
+
+def _apply_nm_route_args(kernel_args: str, on: bool) -> str:
+    """Pure Python 3.9+ helper: add (on=True) or strip (on=False) NativeMetal selectors."""
+    words = [w for w in kernel_args.split() if w.split("=", 1)[0] not in _NM_ROUTE_KEYS]
+    out = " ".join(words + (_NM_ROUTE_ON if on else []))
+    if len(out.encode("utf-8")) > _NM_MAX_BOOT_ARGS:
+        raise ValueError(f"boot-args too long after NativeMetal routing: {len(out.encode('utf-8'))} B > {_NM_MAX_BOOT_ARGS} B")
+    return out
+
+
+def _load_pri_module(scripts_dir: Path | None):
+    """Load prepare_runtime_inputs.py strictly preferring scripts_dir over the bundled copy."""
+    import importlib.util
+
+    candidates: list[Path] = []
+    if scripts_dir is not None:
+        candidates.append(scripts_dir / "prepare_runtime_inputs.py")
+    candidates.append(Path(__file__).resolve().parent / "prepare_runtime_inputs.py")
+    for cand in candidates:
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("_opd_ota_pri", str(cand))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    return None
+
+
+def resolve_ota_kernel_args(
+    kernel_args: str,
+    gpuaddon: Path,
+    trustcache: Path,
+    scripts_dir: Path | None = None,
+) -> str:
+    """Route on-device OTA boots to NativeMetal iff gpuaddon+trustcache verify its exact CDHash.
+
+    Python 3.9+ compatible (no tomllib/nativemetal import). Extracts and hashes ONLY the
+    NMAdrenoMetal Mach-O executable (and verifies Contents/Info.plist presence), matching its
+    CDHash against every module in kernel.macho.trustcache (supporting both nativemetal's
+    dedicated module and prepare_ota_gpu's owner trust module). Fail-closed: strips stale
+    agx-nmone/agx-nmv2 selectors whenever NativeMetal is absent or untrusted.
+    """
+    fallback = _apply_nm_route_args(kernel_args, on=False)
+    if not (gpuaddon.is_file() and trustcache.is_file()):
+        return fallback
+    try:
+        pri = _load_pri_module(scripts_dir)
+        if pri is None:
+            print("[ota_local_build] WARN: prepare_runtime_inputs.py not found; keeping Turnip args", file=sys.stderr)
+            return fallback
+        meta = pri.validate_gpu_addon(gpuaddon)
+        entries = meta.get("entries", [])
+        if not (
+            meta.get("has_native_adreno_metal")
+            and meta.get("has_nativemetal")
+            and bool(meta.get("nativemetal_component"))
+            and "GPUBundles/NativeAdrenoMetal.primelist" in entries
+            and _NM_INFO_PLIST_ENTRY in entries
+        ):
+            return fallback
+        trusted_set = pri.trust_bundle_cdhashes(trustcache)
+        nm_body: bytes | None = None
+        for name, _, body in pri._addon_records(gpuaddon):
+            if name == _NM_BINARY_ENTRY:
+                nm_body = body
+                break
+        if nm_body is None:
+            return fallback
+        with tempfile.TemporaryDirectory(prefix="opd-ota-nm-cdhash-") as td:
+            tmp_bin = Path(td) / "NMAdrenoMetal"
+            tmp_bin.write_bytes(nm_body)
+            nm_cdhash = pri._codesign_cdhash(tmp_bin)
+        if nm_cdhash and nm_cdhash in trusted_set:
+            return _apply_nm_route_args(kernel_args, on=True)
+        print(
+            f"[ota_local_build] WARN: NMAdrenoMetal present in {gpuaddon.name} but CDHash "
+            f"{nm_cdhash or '<missing>'} is not in {trustcache.name}; falling back to Turnip",
+            file=sys.stderr,
+        )
+        return fallback
+    except Exception as exc:
+        print(f"[ota_local_build] WARN: NativeMetal OTA verification failed ({exc}); falling back to Turnip", file=sys.stderr)
+        return fallback
+
+
 def extract_payloads_from_fat32(payload_img: Path, out_dir: Path, scripts_dir: Path | None = None) -> tuple[str, list[dict[str, Any]]]:
     """Extract the 5 ESP payload files + kernel_args directly from UniXNU's FAT32 payload.img."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -888,16 +996,108 @@ def drop_localized_version_stamp(unixnu_dir: Path) -> None:
             path.unlink()
 
 
+def normalize_cdhash(raw: str) -> str:
+    h = raw.strip().lower()
+    if len(h) != 40 or any(c not in "0123456789abcdef" for c in h):
+        raise ValueError(f"Invalid 40-char hex CDHash: {raw!r}")
+    return h
+
+
+def _safe_extract_tar_obj(tf: tarfile.TarFile, dst_dir: Path) -> None:
+    """Strictly extract only regular files and directories (no symlinks/hardlinks/SUID)."""
+    dst_root = dst_dir.resolve()
+    validated: list[tuple[tarfile.TarInfo, Path]] = []
+    for m in tf.getmembers():
+        if m.isdev() or m.isfifo() or m.issym() or m.islnk():
+            raise ValueError(f"Unsupported tar entry type (link/device/FIFO) rejected: {m.name}")
+        if not (m.isdir() or m.isfile()):
+            raise ValueError(f"Unsupported tar entry type rejected: {m.name}")
+        if "\\" in m.name or m.name.startswith("/") or ".." in Path(m.name).parts:
+            raise ValueError(f"Unsafe tar member path: {m.name}")
+        out_p = (dst_root / m.name).resolve()
+        if dst_root not in out_p.parents and out_p != dst_root:
+            raise ValueError(f"Escaping tar member path: {m.name}")
+        validated.append((m, out_p))
+    for m, out_p in validated:
+        if m.isdir():
+            out_p.mkdir(parents=True, exist_ok=True)
+            continue
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        src = tf.extractfile(m)
+        if src is None:
+            raise ValueError(f"Unable to read tar member: {m.name}")
+        with src, out_p.open("wb") as dst:
+            shutil.copyfileobj(src, dst, length=1 << 20)
+        os.chmod(out_p, (m.mode or 0o644) & 0o755)
+
+
+def verify_camera_kit_cdhash(
+    camera_kit: Path,
+    expected_cdhash: str,
+    helper: Any,
+    *,
+    zstd_bin: str | Path | None = None,
+    workspace: Path | None = None,
+) -> str:
+    """Verify that `camera_kit` contains an OPDCamera binary matching `expected_cdhash`."""
+    want = normalize_cdhash(expected_cdhash)
+    if not camera_kit.is_file():
+        raise RuntimeError(f"OPDCamera kit not found for CDHash verification: {camera_kit}")
+    with tempfile.TemporaryDirectory(prefix="opd-cam-verify-") as td:
+        td_p = Path(td)
+        if camera_kit.name.lower().endswith((".tar.zst", ".zst")):
+            resolved_zstd: str | None = str(zstd_bin) if zstd_bin else None
+            if not resolved_zstd and workspace is not None:
+                found = otc.discover_tool(workspace, "zstd")
+                resolved_zstd = str(found) if found is not None else None
+            if not resolved_zstd:
+                resolved_zstd = shutil.which("zstd")
+            if not resolved_zstd:
+                raise RuntimeError("zstd executable required to verify .tar.zst OPDCamera kit")
+            raw = subprocess.check_output([resolved_zstd, "-dc", str(camera_kit)])
+            import io
+            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+                _safe_extract_tar_obj(tf, td_p)
+        else:
+            with tarfile.open(camera_kit, mode="r:*") as tf:
+                _safe_extract_tar_obj(tf, td_p)
+        binary = helper.opd_camera_executable(td_p)
+        if binary is None:
+            raise RuntimeError(f"No OPDCamera executable found in {camera_kit.name}")
+        actual = normalize_cdhash(helper._codesign_cdhash(binary))
+        if actual != want:
+            raise RuntimeError(
+                f"OPDCamera kit CDHash mismatch for {camera_kit.name}: expected {want}, got {actual}"
+            )
+        return actual
+
+
+def verify_camera_trustcache_binding(trustcache_path: Path, expected_cdhash: str, helper: Any) -> None:
+    """Fail-closed check that generated kernel.macho.trustcache contains `expected_cdhash`."""
+    want = normalize_cdhash(expected_cdhash)
+    if not trustcache_path.is_file():
+        raise RuntimeError(f"Generated trustcache missing for CDHash verification: {trustcache_path}")
+    trusted = {h.lower() for h in helper.trust_bundle_cdhashes(trustcache_path)}
+    if want not in trusted:
+        raise RuntimeError(
+            f"OPDCamera TrustCache binding failed: signed CDHash {want} is missing from {trustcache_path.name}"
+        )
+
+
 def build_from_source_tarball(
     *,
     source_tarball: Path,
     camera_kit: Path | None = None,
+    expected_camera_cdhash: str = "",
     workspace: Path,
     out_dir: Path,
     unixnu_commit: str = "",
     release: str = "",
     git_sha: str = "",
     progress: bool = False,
+    prebuilt_kernel_objs: Path | None = None,
+    prebuilt_manifest: Path | None = None,
+    prebuilt_sha256: str = "",
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     emit_progress(progress, "local_build", "安全解包已验签的开源源码包…", 0.28)
@@ -910,14 +1110,102 @@ def build_from_source_tarball(
     entries = [p for p in src_stage.iterdir() if not p.name.startswith(".")]
     src_root = entries[0] if len(entries) == 1 and entries[0].is_dir() and (entries[0] / "board").is_dir() else src_stage
 
+    expected_prebuilt_fps: dict[str, str] | None = None
+    if prebuilt_kernel_objs is not None:
+        if prb is None:
+            raise RuntimeError("prebuilt_release.py helper not found for prebuilt-unlinked OTA")
+        expected_prebuilt_fps = prb.compute_source_fingerprints(src_root)
+        fp_unixnu = expected_prebuilt_fps.get("unixnu_commit", "").strip().lower()
+        req_unixnu = unixnu_commit.strip().lower()
+        if len(fp_unixnu) < 7 or any(c not in "0123456789abcdef" for c in fp_unixnu):
+            raise RuntimeError(
+                f"Source tarball has missing/invalid UNIXNU_COMMIT ({fp_unixnu!r}) in scripts/setup_build.sh for prebuilt-unlinked OTA"
+            )
+        if req_unixnu:
+            if len(req_unixnu) < 7 or any(c not in "0123456789abcdef" for c in req_unixnu):
+                raise RuntimeError(f"Invalid --unixnu-commit hex revision: {req_unixnu!r}")
+            if not (req_unixnu.startswith(fp_unixnu) or fp_unixnu.startswith(req_unixnu)):
+                raise RuntimeError(
+                    f"--unixnu-commit ({req_unixnu}) disagrees with source tarball UNIXNU_COMMIT ({fp_unixnu})"
+                )
+            unixnu_commit = req_unixnu if len(req_unixnu) >= len(fp_unixnu) else fp_unixnu
+        else:
+            unixnu_commit = fp_unixnu
+
+    def _validate_and_hydrate_prebuilt(target_build_root: Path | None) -> dict[str, Any] | None:
+        if prebuilt_kernel_objs is None:
+            return None
+        assert prb is not None and expected_prebuilt_fps is not None
+        emit_progress(progress, "local_build", "合规审计并校验未链接预构建目标文件与源码指纹…", 0.39)
+        expected_fps = expected_prebuilt_fps
+        effective_sha = prebuilt_sha256.strip().lower()
+        if prebuilt_manifest is not None:
+            try:
+                pb_man = json.loads(prebuilt_manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"Invalid JSON in prebuilt manifest {prebuilt_manifest}: {exc}") from exc
+            if not isinstance(pb_man, dict) or not prb._is_valid_manifest_format(pb_man.get("format")):
+                raise RuntimeError(
+                    f"Unsupported prebuilt manifest format: {pb_man.get('format') if isinstance(pb_man, dict) else type(pb_man).__name__!r}"
+                )
+            got_man_fps = pb_man.get("fingerprints")
+            if not isinstance(got_man_fps, dict):
+                raise RuntimeError("Malformed fingerprints in prebuilt manifest")
+            mismatches = [f"{k}" for k, v in expected_fps.items() if got_man_fps.get(k) != v]
+            if mismatches:
+                raise RuntimeError(f"Prebuilt manifest fingerprints mismatch source tarball: {', '.join(mismatches)}")
+            archives = pb_man.get("archives")
+            kobj_meta = archives.get("kernel_objs") if isinstance(archives, dict) else None
+            raw_man_sha = kobj_meta.get("sha256") if isinstance(kobj_meta, dict) else None
+            if not prb._is_hex_sha256(raw_man_sha):
+                raise RuntimeError("Prebuilt manifest missing valid archives.kernel_objs.sha256 digest")
+            man_sha = str(raw_man_sha).lower()
+            if effective_sha and effective_sha != man_sha:
+                raise RuntimeError(
+                    f"Prebuilt SHA-256 disagreement between --prebuilt-sha256 ({effective_sha}) and manifest ({man_sha})"
+                )
+            effective_sha = man_sha
+        zstd_tool = otc.discover_tool(workspace, "zstd")
+        hydrate_dir = workspace / "prebuilt" / "current"
+        return prb.hydrate_prebuilt_kernel_objs(
+            prebuilt_kernel_objs,
+            hydrate_dir,
+            expected_sha256=effective_sha,
+            expected_fingerprints=expected_fps,
+            build_root=target_build_root,
+            zstd_bin=zstd_tool,
+            workspace=workspace,
+        )
+
+    norm_cam_cdhash = normalize_cdhash(expected_camera_cdhash) if expected_camera_cdhash.strip() else ""
+    runtime_helper_dirs = [
+        Path(__file__).resolve().parent,
+        src_root / "scripts",
+        Path("/Applications/OPDTouchControl.app/Contents/Resources/ota"),
+    ]
+    hydrated_prebuilt: dict[str, Any] | None = None
     mock_cmd = os.environ.get("OPD_OTA_BUILDER_MOCK_CMD", "").strip()
     if mock_cmd:
-        emit_progress(progress, "local_build", "执行本机增量编译与本地 XnuPrelink…", 0.45)
+        if norm_cam_cdhash and camera_kit is not None and shutil.which("codesign"):
+            helper = _load_runtime_helper(runtime_helper_dirs)
+            if helper is None:
+                raise RuntimeError("prepare_runtime_inputs.py missing; cannot verify OPDCamera kit CDHash")
+            verify_camera_kit_cdhash(camera_kit, norm_cam_cdhash, helper, workspace=workspace)
+        hydrated_prebuilt = _validate_and_hydrate_prebuilt(None)
+        emit_progress(
+            progress,
+            "local_build",
+            "使用预构建未链接目标文件执行本地 XnuPrelink…" if hydrated_prebuilt else "执行本机增量编译与本地 XnuPrelink…",
+            0.45,
+        )
         mock_img = out_dir / "local-built.img"
         env = dict(os.environ)
+        env.pop("OPD_PREBUILT_OBJS_DIR", None)
         env["OPD_OTA_SRC_ROOT"] = str(src_root)
         env["OPD_OTA_WORKSPACE"] = str(workspace)
         env["OPD_OTA_OUT_IMG"] = str(mock_img)
+        if hydrated_prebuilt:
+            env["OPD_PREBUILT_OBJS_DIR"] = hydrated_prebuilt["hydrate_dir"]
         if release:
             env["OPD_BUILD_RELEASE"] = release
         if git_sha:
@@ -926,6 +1214,11 @@ def build_from_source_tarball(
         emit_progress(progress, "local_build", "解包本机构建内核与载荷并校验 SHA-256…", 0.58)
         kernel_args, components = extract_payloads_from_bootimg(mock_img, out_dir, src_root / "scripts")
         mock_img.unlink(missing_ok=True)
+        if norm_cam_cdhash:
+            helper = _load_runtime_helper(runtime_helper_dirs)
+            if helper is None:
+                raise RuntimeError("prepare_runtime_inputs.py missing; cannot verify OPDCamera TrustCache binding")
+            verify_camera_trustcache_binding(out_dir / "kernel.macho.trustcache", norm_cam_cdhash, helper)
     else:
         # Symlink shared work/, inputs/, out/ into extracted source tree so incremental caches persist
         for sub in ("work", "inputs", "out"):
@@ -978,6 +1271,31 @@ def build_from_source_tarball(
             subprocess.run(["git", "-C", str(unixnu_dir), "submodule", "sync", "--recursive"], check=True, env=git_env)
             otc.run_git_resilient(["git", "-C", str(unixnu_dir), "submodule", "update", "--init", "--recursive"], env=git_env)
 
+        if prebuilt_kernel_objs is not None:
+            assert expected_prebuilt_fps is not None
+            target_unixnu = unixnu_commit.strip().lower()
+            if not (unixnu_dir / ".git").exists():
+                raise RuntimeError("prebuilt-unlinked OTA requires a git-tracked work/UniXNU checkout to verify commit alignment")
+            head_proc = subprocess.run(
+                ["git", "-C", str(unixnu_dir), "rev-parse", "HEAD"],
+                capture_output=True, text=True, check=False, env=git_env,
+            )
+            verified_head = head_proc.stdout.strip().lower() if head_proc.returncode == 0 else ""
+            if head_proc.returncode != 0 or not verified_head or not (verified_head.startswith(target_unixnu) or target_unixnu.startswith(verified_head)):
+                raise RuntimeError(
+                    f"work/UniXNU HEAD ({verified_head or 'unknown'}, rc={head_proc.returncode}) does not match prebuilt UNIXNU_COMMIT ({target_unixnu})"
+                )
+            status_proc = subprocess.run(
+                ["git", "-C", str(unixnu_dir), "status", "--porcelain", "--untracked-files=no"],
+                capture_output=True, text=True, check=False, env=git_env,
+            )
+            if status_proc.returncode != 0:
+                raise RuntimeError(
+                    f"git status failed on work/UniXNU (rc={status_proc.returncode}); refusing to hydrate prebuilt objects"
+                )
+            if status_proc.stdout.strip():
+                raise RuntimeError("work/UniXNU has uncommitted tracked modifications; refusing to hydrate prebuilt objects")
+
         # Ensure unixnu.local.toml points at this extracted src_root + detected LLVM + local runtime payloads,
         # and Apple 26C5035r kernelcache.decompressed is linked where UniXNU expects it.
         local_toml = write_unixnu_local_toml(workspace, src_root / "board" / "opd2515", llvm_bin)
@@ -988,6 +1306,7 @@ def build_from_source_tarball(
 
         env = otc.git_safe_env(os.environ)
         env.pop("SDKROOT", None)
+        env.pop("OPD_PREBUILT_OBJS_DIR", None)
         env["LC_ALL"] = "C"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
 
@@ -1036,9 +1355,19 @@ def build_from_source_tarball(
             env["OPD_BUILD_SHA"] = git_sha[:8]
 
         ensure_defconfig(unixnu_dir, source_tarball, local_toml, env, progress)
+        # Hydrate prebuilt unlinked objects ONLY AFTER unixnu_commit sync and defconfig succeed
+        # so an interrupted sync never leaves tree/build partially mutated.
+        hydrated_prebuilt = _validate_and_hydrate_prebuilt(unixnu_dir / RUNTIME_REL.parent / "tree" / "build")
+        if hydrated_prebuilt:
+            env["OPD_PREBUILT_OBJS_DIR"] = hydrated_prebuilt["hydrate_dir"]
         emit_progress(progress, "local_build", "核对图形驱动版本，按需重建 AdrenoMetal 与信任缓存…", 0.41)
         gpu_stage = out_dir.resolve() / "runtime"
         gpu_stage.mkdir(exist_ok=True)
+        if norm_cam_cdhash and camera_kit is not None and shutil.which("codesign"):
+            helper = _load_runtime_helper(runtime_helper_dirs)
+            if helper is None:
+                raise RuntimeError("prepare_runtime_inputs.py missing; cannot verify OPDCamera kit CDHash")
+            verify_camera_kit_cdhash(camera_kit, norm_cam_cdhash, helper, workspace=workspace)
         gpu_args = [py_exec, "-B", str(Path(__file__).with_name("prepare_runtime_inputs.py")),
                     "--unixnu", str(unixnu_dir), "ota-gpu", "--stage", str(gpu_stage),
                     "--board", str(src_root / "board/opd2515")]
@@ -1124,12 +1453,26 @@ def build_from_source_tarball(
 
         emit_progress(progress, "local_build", "提取本机编译的 5 项内核载荷并计算 SHA-256…", 0.60)
         kernel_args, components = extract_payloads_from_fat32(payload_img, out_dir, src_root / "scripts")
+        kernel_args = resolve_ota_kernel_args(
+            kernel_args,
+            out_dir / "kernel.macho.gpuaddon",
+            out_dir / "kernel.macho.trustcache",
+            src_root / "scripts",
+        )
+        if norm_cam_cdhash:
+            helper = _load_runtime_helper(runtime_helper_dirs)
+            if helper is None:
+                raise RuntimeError("prepare_runtime_inputs.py missing; cannot verify OPDCamera TrustCache binding")
+            verify_camera_trustcache_binding(out_dir / "kernel.macho.trustcache", norm_cam_cdhash, helper)
 
     result = {
         "ok": True,
+        "mode": "prebuilt_unlinked" if hydrated_prebuilt else "source_build",
         "kernel_args": kernel_args,
         "components": components,
     }
+    if hydrated_prebuilt:
+        result["prebuilt_objects"] = hydrated_prebuilt["object_count"]
     (out_dir / "local-build-result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     emit_progress(progress, "local_build", "本机编译完成，准备写入 p17 next 槽位…", 0.64)
     return result
@@ -1680,6 +2023,7 @@ def main() -> int:
     p_chk = sub.add_parser("check", help="Check local builder readiness")
     p_chk.add_argument("--workspace", type=Path, default=None)
     p_chk.add_argument("--pins-dir", type=Path, default=None)
+    p_chk.add_argument("--mode", choices=("source-build", "prebuilt-unlinked"), default="source-build")
     p_chk.add_argument("--json", action="store_true")
 
     p_kc = sub.add_parser("fetch-kernelcache", help="Fetch & verify Apple 26C5035r KernelCache directly from Apple CDN")
@@ -1704,6 +2048,7 @@ def main() -> int:
 
     p_bld = sub.add_parser("build", help="Extract verified source tarball and build local ESP kernel payloads")
     p_bld.add_argument("--camera-kit", type=Path)
+    p_bld.add_argument("--expected-camera-cdhash", default="")
     p_bld.add_argument("--source-tarball", type=Path, required=True)
     p_bld.add_argument("--workspace", type=Path, default=None)
     p_bld.add_argument("--out-dir", type=Path, required=True)
@@ -1713,11 +2058,26 @@ def main() -> int:
     p_bld.add_argument("--progress-ndjson", action="store_true")
     p_bld.add_argument("--json", action="store_true")
 
+    p_pre = sub.add_parser("link-prebuilt", help="Audit & hydrate verified unlinked prebuilt objects and run local XnuPrelink")
+    p_pre.add_argument("--camera-kit", type=Path)
+    p_pre.add_argument("--expected-camera-cdhash", default="")
+    p_pre.add_argument("--source-tarball", type=Path, required=True)
+    p_pre.add_argument("--prebuilt-kernel-objs", type=Path, required=True)
+    p_pre.add_argument("--prebuilt-manifest", type=Path, default=None)
+    p_pre.add_argument("--prebuilt-sha256", default="")
+    p_pre.add_argument("--workspace", type=Path, default=Path(os.environ.get("OPD_OTA_BUILDER_ROOT") or str(DEFAULT_WORKSPACE)))
+    p_pre.add_argument("--out-dir", type=Path, required=True)
+    p_pre.add_argument("--unixnu-commit", default="")
+    p_pre.add_argument("--release", default="")
+    p_pre.add_argument("--git-sha", default="")
+    p_pre.add_argument("--progress-ndjson", action="store_true")
+    p_pre.add_argument("--json", action="store_true")
+
     args = ap.parse_args()
 
     if args.cmd == "check":
         ws = resolve_workspace_path(args.workspace, for_mutation=False)
-        res = check_builder(ws, args.pins_dir)
+        res = check_builder(ws, args.pins_dir, mode=args.mode)
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
@@ -1767,12 +2127,38 @@ def main() -> int:
         res = build_from_source_tarball(
             source_tarball=args.source_tarball,
             camera_kit=args.camera_kit,
+            expected_camera_cdhash=args.expected_camera_cdhash,
             workspace=ws,
             out_dir=args.out_dir,
             unixnu_commit=args.unixnu_commit,
             release=args.release,
             git_sha=args.git_sha,
             progress=args.progress_ndjson,
+        )
+        if args.json or not args.progress_ndjson:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "link-prebuilt":
+        ws = resolve_workspace_path(
+            args.workspace,
+            for_mutation=True,
+            progress=args.progress_ndjson,
+            progress_stage="local_build",
+        )
+        res = build_from_source_tarball(
+            source_tarball=args.source_tarball,
+            camera_kit=args.camera_kit,
+            expected_camera_cdhash=args.expected_camera_cdhash,
+            workspace=ws,
+            out_dir=args.out_dir,
+            unixnu_commit=args.unixnu_commit,
+            release=args.release,
+            git_sha=args.git_sha,
+            progress=args.progress_ndjson,
+            prebuilt_kernel_objs=args.prebuilt_kernel_objs,
+            prebuilt_manifest=args.prebuilt_manifest,
+            prebuilt_sha256=args.prebuilt_sha256,
         )
         if args.json or not args.progress_ndjson:
             print(json.dumps(res, ensure_ascii=False, indent=2))

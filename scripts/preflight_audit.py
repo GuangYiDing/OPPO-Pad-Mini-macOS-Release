@@ -1701,8 +1701,22 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_build_ota_manifest",
                 ota_manifest_test,
-                [ROOT / "scripts/build_ota_manifest.py", ROOT / "scripts/prepare_esp_upgrade.py",
+                [ROOT / "scripts/build_ota_manifest.py", ROOT / "scripts/prebuilt_release.py",
+                 ROOT / "scripts/prepare_esp_upgrade.py",
                  ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py"],
+            )
+        )
+
+    prebuilt_ota_test = ROOT / "tests/test_prebuilt_ota.py"
+    if run_portable and prebuilt_ota_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_prebuilt_ota",
+                prebuilt_ota_test,
+                [ROOT / "scripts/prebuilt_release.py", ROOT / "scripts/build_ota_manifest.py",
+                 ROOT / "scripts/ota_local_build.py", ROOT / "scripts/build_and_audit.sh",
+                 ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+                 ROOT / "LICENSES/OFL-1.1.txt", ROOT / "releases/efi/LICENSE"],
             )
         )
 
@@ -1722,7 +1736,8 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_ota_local_build",
                 ota_local_test,
-                [ROOT / "scripts/ota_local_build.py", ROOT / "scripts/ota_toolchain.py",
+                [ROOT / "scripts/ota_local_build.py", ROOT / "scripts/prebuilt_release.py",
+                 ROOT / "scripts/ota_toolchain.py",
                  ROOT / "scripts/firmware_pins.py", ROOT / "scripts/prepare_runtime_inputs.py"],
             )
         )
@@ -1731,6 +1746,7 @@ def gate_c_host_unit_test(
     if run_macos and ota_pipeline_test.is_file():
         ota_watched = [
             ROOT / "scripts/build_ota_manifest.py",
+            ROOT / "scripts/prebuilt_release.py",
             ROOT / "scripts/ota_local_build.py",
             ROOT / "scripts/ota_toolchain.py",
             ROOT / "scripts/firmware_pins.py",
@@ -2027,7 +2043,17 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_build_shngroot",
                 shng_test,
-                [ROOT / "scripts/build_shngroot.py"],
+                [ROOT / "scripts/build_shngroot.py", ROOT / "scripts/apple_aea.py"],
+            )
+        )
+
+    aea_test = ROOT / "tests/test_apple_aea.py"
+    if run_portable and aea_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_apple_aea",
+                aea_test,
+                [ROOT / "scripts/apple_aea.py", ROOT / "scripts/build_shngroot.py"],
             )
         )
 
@@ -2038,6 +2064,7 @@ def gate_c_host_unit_test(
         ("test_nativemetal", "tests/test_nativemetal.py", [
             "scripts/nativemetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
             "scripts/prepare_runtime_inputs.py", "scripts/prepare_esp_upgrade.py", "scripts/build_and_audit.sh",
+            "scripts/ota_local_build.py", "scripts/deploy_esp_kernel.sh", "scripts/companion_freshness.py",
             "docs/BUILD_FROM_SOURCE.md", "THIRD_PARTY_NOTICES.md",
             "board/opd2515/board.toml", "board/opd2515/configs/unixnu.toml.template",
         ]),

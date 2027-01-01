@@ -255,6 +255,7 @@ bash "$REPO_ROOT/tools/tablet/OPDUpdater/build_and_install.sh" "$UPDATER_STAGE"
 cp "$UPDATER_STAGE/opd-updater" "$APP/Contents/Helpers/opd-updater"
 mkdir -p "$APP/Contents/Resources/ota"
 cp "$REPO_ROOT/scripts/ota_local_build.py" "$APP/Contents/Resources/ota/ota_local_build.py"
+cp "$REPO_ROOT/scripts/prebuilt_release.py" "$APP/Contents/Resources/ota/prebuilt_release.py"
 cp "$REPO_ROOT/scripts/ota_toolchain.py" "$APP/Contents/Resources/ota/ota_toolchain.py"
 cp "$REPO_ROOT/scripts/firmware_pins.py" "$APP/Contents/Resources/ota/firmware_pins.py"
 cp "$REPO_ROOT/scripts/prepare_esp_upgrade.py" "$APP/Contents/Resources/ota/prepare_esp_upgrade.py"
@@ -265,6 +266,7 @@ chmod 644 \
   "$APP/Contents/Resources/ota/firmware_pins.py" \
   "$APP/Contents/Resources/ota/ota_toolchain.py" \
   "$APP/Contents/Resources/ota/ota_local_build.py" \
+  "$APP/Contents/Resources/ota/prebuilt_release.py" \
   "$APP/Contents/Resources/ota/prepare_esp_upgrade.py" \
   "$APP/Contents/Resources/ota/prepare_runtime_inputs.py" \
   "$APP/Contents/Resources/ota/gpu-firmware.pins" \

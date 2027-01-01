@@ -111,7 +111,19 @@ for f in "${FILES[@]}"; do
     mcopy -i "${PAYLOAD_IMG}" "::/EFI/UniXNU/Payloads/${f}" "${TMP_EXTRACT}/${f}"
 done
 
-KERNEL_ARGS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["kernel_args"])' "${PAYLOAD_JSON}")"
+KERNEL_ARGS="$(python3 - "${PAYLOAD_JSON}" "${TMP_EXTRACT}/kernel.macho.gpuaddon" "${TMP_EXTRACT}/kernel.macho.trustcache" "${REPO_ROOT}/scripts" <<'PY'
+import json, sys
+from pathlib import Path
+raw = json.load(open(sys.argv[1], "r", encoding="utf-8"))["kernel_args"]
+scripts_dir = Path(sys.argv[4])
+if (scripts_dir / "ota_local_build.py").is_file():
+    sys.path.insert(0, str(scripts_dir))
+    import ota_local_build as olb
+    print(olb.resolve_ota_kernel_args(raw, Path(sys.argv[2]), Path(sys.argv[3]), scripts_dir))
+else:
+    print(raw)
+PY
+)"
 if [[ -z "${KERNEL_ARGS}" ]]; then
     echo "ERROR: failed to read kernel_args from ${PAYLOAD_JSON}" >&2
     exit 1
@@ -210,8 +222,34 @@ done
 cp "${TMP_EXTRACT}/scratch-data.img" "${ESP_PAYLOADS}/scratch-data.img.tmp"
 mv -f "${ESP_PAYLOADS}/scratch-data.img.tmp" "${ESP_PAYLOADS}/scratch-data.img"
 
-# Write unixnu.toml only if missing or updating stable
-if [[ ! -f "${ESP_UNIXNU}/unixnu.toml" || "${SLOT}" == "stable" ]]; then
+# Create unixnu.toml on a fresh ESP, or patch ONLY the deployed slot (`macos-next` / `macos-stable`)
+# on an existing ESP so the other slot's kernel_args and user customizations stay intact.
+if [[ ! -f "${ESP_UNIXNU}/unixnu.toml" ]]; then
+    cp "${TMP_EXTRACT}/unixnu.toml" "${ESP_UNIXNU}/unixnu.toml.tmp"
+    mv -f "${ESP_UNIXNU}/unixnu.toml.tmp" "${ESP_UNIXNU}/unixnu.toml"
+elif [[ -f "${REPO_ROOT}/scripts/prepare_esp_upgrade.py" ]]; then
+    python3 - "${ESP_UNIXNU}/unixnu.toml" "${ESP_UNIXNU}/unixnu.toml.tmp" "${TMP_EXTRACT}/unixnu.toml" "macos-${SLOT}" "${KERNEL_ARGS}" "${REPO_ROOT}/scripts" <<'PY'
+import shutil, sys
+from pathlib import Path
+
+existing_path, tmp_path, tmpl_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+entry_id, new_args, scripts_dir = sys.argv[4], sys.argv[5], sys.argv[6]
+sys.path.insert(0, scripts_dir)
+import prepare_esp_upgrade as peu
+
+existing = existing_path.read_text(encoding="utf-8")
+try:
+    patched, _ = peu.patch_slot_toml(existing, entry_id, new_args)
+    tmp_path.write_text(patched, encoding="utf-8")
+except ValueError:
+    if entry_id == "macos-stable":
+        # Legacy single-slot unixnu.toml: upgrade cleanly to the dual-slot template on --promote-stable.
+        shutil.copy2(tmpl_path, tmp_path)
+    else:
+        raise
+PY
+    mv -f "${ESP_UNIXNU}/unixnu.toml.tmp" "${ESP_UNIXNU}/unixnu.toml"
+elif [[ "${SLOT}" == "stable" ]]; then
     cp "${TMP_EXTRACT}/unixnu.toml" "${ESP_UNIXNU}/unixnu.toml.tmp"
     mv -f "${ESP_UNIXNU}/unixnu.toml.tmp" "${ESP_UNIXNU}/unixnu.toml"
 fi

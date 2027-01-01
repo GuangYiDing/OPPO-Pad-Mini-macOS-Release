@@ -148,7 +148,82 @@ r_bsd = json.loads((obj_root / 'bsd/DEVELOPMENT/audit.o.json').read_text().strip
 _SCRIPT_MTIME_NS = Path(__file__).resolve().stat().st_mtime_ns
 _FORCE_REBUILD = os.environ.get('OPD2515_FORCE_REBUILD') == '1'
 _COMPILE_LOCK = threading.Lock()
-_COMPILE_STATS = {'compiled': 0, 'cached': 0}
+_COMPILE_STATS = {'compiled': 0, 'cached': 0, 'prebuilt': 0}
+_NEVER_PREBUILT_OBJECTS = frozenset({
+    'opd2515gpufirmware.o',
+    'opd2515wifibdf.o',
+    'opd2515hwmon.o',
+    'opd2515videoprobe.o',
+    'nativelegacydisplay.o',
+    'rootanchor.o',
+    'original-addresses.o',
+    'original-bindings.o',
+})
+
+
+def _is_prebuilt_eligible_object(name: str) -> bool:
+    low = name.lower()
+    if low in _NEVER_PREBUILT_OBJECTS:
+        return False
+    if low.startswith('iris_') or low.endswith('.late.o') or low.endswith('-addresses.o') or low.endswith('-bindings.o'):
+        return False
+    return True
+
+
+def _load_prebuilt_objs() -> tuple[Path | None, dict[str, str]]:
+    raw = os.environ.get('OPD_PREBUILT_OBJS_DIR', '').strip()
+    if not raw or _FORCE_REBUILD:
+        return None, {}
+    root = Path(raw).resolve()
+    manifest_path = root / 'prebuilt-obj-manifest.json'
+    if not manifest_path.is_file():
+        return None, {}
+    try:
+        data = json.loads(manifest_path.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):
+            return None, {}
+        objs = data.get('objects')
+        if not isinstance(objs, dict):
+            return None, {}
+        digests = {
+            rel: str(info['sha256']).lower()
+            for rel, info in objs.items()
+            if isinstance(info, dict) and info.get('sha256')
+        }
+        return root, digests
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, {}
+
+
+_PREBUILT_OBJS_ROOT, _PREBUILT_OBJ_DIGESTS = _load_prebuilt_objs()
+
+
+def _try_hydrate_prebuilt_object(dst: Path, dep_path: Path, sig_path: Path) -> bool:
+    if _PREBUILT_OBJS_ROOT is None or not _is_prebuilt_eligible_object(dst.name):
+        return False
+    rel = f'objs/{dst.parent.name}/{dst.name}'
+    want = _PREBUILT_OBJ_DIGESTS.get(rel)
+    if not want:
+        return False
+    src = _PREBUILT_OBJS_ROOT / rel
+    if src.is_symlink() or not src.is_file():
+        return False
+    raw = src.read_bytes()
+    got = hashlib.sha256(raw).hexdigest()
+    if got != want:
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f'.{dst.name}.prebuilt.{os.getpid()}.{threading.get_ident()}')
+    # Write verified bytes (current mtime, no TOCTOU) and drop stale dep/sig stamps.
+    try:
+        tmp.write_bytes(raw)
+        tmp.replace(dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    dep_path.unlink(missing_ok=True)
+    sig_path.unlink(missing_ok=True)
+    return True
 _MAX_WORKERS = min(8, os.cpu_count() or 4)
 
 
@@ -247,6 +322,10 @@ def compile_record(record, src, dst, extra=(), werror=True):
     if _object_is_fresh(dst, dep_path, sig_path, sig, cwd):
         with _COMPILE_LOCK:
             _COMPILE_STATS['cached'] += 1
+        return
+    if _try_hydrate_prebuilt_object(dst, dep_path, sig_path):
+        with _COMPILE_LOCK:
+            _COMPILE_STATS['prebuilt'] += 1
         return
     run(cmd + ['-MMD', '-MF', str(dep_path)], cwd=record['directory'])
     sig_path.write_text(sig + '\n')
@@ -3725,4 +3804,5 @@ def source_name(path):
     original_instructions_modified=False,
 ), indent=2) + '\n')
 print(f'OPD2515 Stage 3 archive ready: {len(owned)} display owned, {len(aes_used)} AES bindings, '
-      f'VerifiedRoot+RootWindows+RamBlock+RO UFS (compiled {_COMPILE_STATS["compiled"]}, cached {_COMPILE_STATS["cached"]})')
+      f'VerifiedRoot+RootWindows+RamBlock+RO UFS (compiled {_COMPILE_STATS["compiled"]}, '
+      f'cached {_COMPILE_STATS["cached"]}, prebuilt {_COMPILE_STATS["prebuilt"]})')

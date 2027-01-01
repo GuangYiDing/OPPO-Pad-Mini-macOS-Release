@@ -189,7 +189,7 @@ def main() -> None:
     ap.add_argument("--payload", type=Path, required=True)
     ap.add_argument("--darwinboot-efi", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
-    ap.add_argument("--gpu-backend", choices=("turnip", "nativemetal"), default="turnip")
+    ap.add_argument("--gpu-backend", choices=("turnip", "nativemetal"), default="nativemetal")
     ap.add_argument("--patched-payload", type=Path, default=None,
                     help="Keep patched payload at this path (default: use temporary clone on same volume)")
     ap.add_argument("--base", type=lambda s: int(s, 0), default=0x10000000)
@@ -210,6 +210,9 @@ def main() -> None:
         if args.gpu_backend == "nativemetal":
             from nativemetal import inject
             inject(patched)
+        else:
+            from nativemetal import eject_route
+            eject_route(patched)
         pack_and_verify(args.unixnu_efi, patched, args.output,
                         args.base, args.kernel_offset, args.ramdisk_offset, args.tags_offset, args.cmdline)
 

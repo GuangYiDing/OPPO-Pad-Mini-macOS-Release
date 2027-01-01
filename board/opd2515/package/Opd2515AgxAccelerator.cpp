@@ -258,7 +258,7 @@ enum : uint32_t {
 	kAGXParamsManifestFlex = 64,    /* Query flag: method 21 */
 	kAGXParamsSurfaceLockWaits = 1u << 24, /* Query flag: IOSurfaceLock waits for the GPU's last write (Opd2515AgxSurface.h). A client
 	                                  that sees it need not finish its writes itself before it reports them scheduled */
-	kAGXParamsKernelFullEpilogue = 1u << 25, /* Hot-Toggle (agx-nm-epilogue=1, default 0): ringJobEnd performs full UCHE clean + CCU
+	kAGXParamsKernelFullEpilogue = 1u << 25, /* Mainline default ON (agx-nm-epilogue=0 to revert): ringJobEnd performs full UCHE clean + CCU
 	                                  invalidates; high bit >=25 avoids upstream UniXNU/NativeMetal bits 0..12 */
 	kAGXStatType = 0x53544154,      /* 'STAT' */
 	kAGXManifestHas = 1, kAGXManifestComplete = 2, kAGXManifestCpuTags = 4, kAGXManifestKnown = 0xff07,
@@ -945,11 +945,11 @@ agx_getstatus(void)
 	return v != 0;
 }
 
-/* Hot-Toggle (default OFF): advertise kAGXParamsKernelFullEpilogue (1u << 25) only when agx-nm-epilogue=1. */
+/* Mainline default ON: advertise kAGXParamsKernelFullEpilogue (1u << 25) on A840/A829; pass agx-nm-epilogue=0 to revert. */
 static bool
 agx_nm_epilogue(void)
 {
-	uint32_t v = 0;
+	uint32_t v = 1;
 
 	(void)PE_parse_boot_argn("agx-nm-epilogue", &v, sizeof(v));
 	return v != 0;

@@ -192,37 +192,39 @@ bash scripts/boot_macos.sh
 # 存量升级用户请按 docs/UPGRADE_GUIDE.md 完成双槽无损升级（严禁 --init-data）！
 ```
 
-### 可选：原生 Metal 驱动 NativeMetal（默认关闭）
+### 默认主线：原生 Metal 驱动 NativeMetal（内置 AdrenoMetal/Turnip 自动回退）
 
-默认图形驱动仍是 AdrenoMetal（metal2vulkan + Turnip）。NativeMetal 把 Metal 着色器和绘图命令直接编译成 Adreno 指令。它和默认驱动装在同一个镜像里，由启动参数决定用哪一个。默认驱动必须保留：内核回退时要用它。
+默认图形驱动现已切换为 **NativeMetal**（直连 `AIR -> NIR -> IR3 -> PM4`），同时保留旧版 `AdrenoMetal`（`metal2vulkan` + Turnip）在同一镜像中作为内核自动回退（`agx-nmfb=1`）与显式回退后端。
 
-**1. 编译并放进运行时输入**（先按上面的步骤准备好普通镜像，确认能启动）
+**1. 默认一键构建与启动**
 
 ```bash
-python3 scripts/nativemetal.py add        # 编译固定提交，和默认驱动放在一起；默认驱动不变
-python3 scripts/nativemetal.py status     # 查看固定的提交、已编译和已放入的版本
-bash scripts/build_and_audit.sh           # 照常打包，之后的镜像两个驱动都有
+# build-gpu-and-trust 默认同时编入 NativeMetal 与 Turnip 回退（如需仅 Turnip 可加 --without-nativemetal）
+python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust --build-plugin
+
+# 默认直接打包 NativeMetal 主线镜像 out/opd2515-stage6b.img（无需额外参数；内核 Bit 25 epilogue 默认开启）
+bash scripts/build_and_audit.sh
+bash scripts/boot_macos.sh
+
+# 查看 NativeMetal 锁定提交与运行时状态
+python3 scripts/nativemetal.py status
 ```
 
-只需要 Command Line Tools（含 macOS 27 SDK）。Python、Meson、Ninja、Bison、Rust 和 Mesa 按哈希下载到 `work/nativemetal/`，不装进系统，不需要 root；共约 2 GB，删掉该目录就清干净。全新生成运行时输入时，也可以用 `prepare_runtime_inputs.py build-gpu-and-trust --with-nativemetal` 一步完成。
+只需要 Command Line Tools（含 macOS 27 SDK）。Python、Meson、Ninja、Bison、Rust 和 Mesa 按哈希下载到 `work/nativemetal/`，不装进系统，不需要 root；共约 2 GB，删掉该目录就清干净。
 
-**2. 打开**（二选一）
+**2. 确认与回退到 AdrenoMetal / Turnip**
 
-| 方式 | 命令 | 何时失效 |
+| 方式 | 命令 | 适用场景 |
 |---|---|---|
-| 单独的 RAM 镜像 | `bash scripts/build_and_audit.sh --pack-and-audit-only --gpu-backend nativemetal`，再用 `scripts/boot_macos.sh --image out/opd2515-stage6b-nativemetal.img` 启动 | 重启 |
-| ESP 的 `macos-next` 启动项 | `python3 scripts/nativemetal.py select <unixnu.toml> on --apply` | 执行 `select … off --apply` |
+| 确认当前驱动 | `ioreg -rc IOAccelerator -l \| grep MetalPluginName` | 正常应显示 `NMAdrenoMetal` |
+| 显式打包 Turnip 回退 RAM 镜像 | `bash scripts/build_and_audit.sh --pack-and-audit-only --gpu-backend turnip`，再用 `scripts/boot_macos.sh --image out/opd2515-stage6b-turnip.img` 启动 | 对比排查或临时回退（重启失效） |
+| 仅关内核 Bit 25 epilogue 热回退 | 使用 `scripts/patch_bootimg_args.py` 添加 `agx-nm-epilogue=0` | 排查 epilogue 同步回归 |
+| 切换 ESP 的 `macos-next` 启动项 | `python3 scripts/nativemetal.py select <unixnu.toml> off --apply`（恢复开启用 `on --apply`） | 双系统单槽切换，`macos-stable` 受保护 |
+| 从运行时输入移除 NativeMetal | `python3 scripts/nativemetal.py remove` | 恢复为纯 Turnip 运行时输入 |
 
-`select` 只改 `macos-next` 的启动参数，原文件留作 `unixnu.toml.before-nm`。它拒绝改 `macos-stable`：Boot Guard 要靠这个启动项退回。
+`select` 只改 `macos-next` 的启动参数，原文件留作 `unixnu.toml.before-nm`。它拒绝改 `macos-stable`：Boot Guard 要靠这个启动项退回。只想给个别程序用 NativeMetal 时，可把启动参数写成 `agx-nmv2=程序名,程序名`。
 
-确认方法：`ioreg -rc IOAccelerator -l | grep MetalPluginName` 应显示 `NMAdrenoMetal`。只想给个别程序用：把启动参数写成 `agx-nmv2=程序名,程序名`，其他程序仍用默认驱动。
-
-**3. 退回**
-
-- 从启动项去掉：`python3 scripts/nativemetal.py select <unixnu.toml> off --apply`。
-- 从运行时输入去掉：`python3 scripts/nativemetal.py remove`，两个文件恢复成加入前的内容。
-
-**4. 自动回退**
+**3. 自动回退**
 
 | 情况 | 结果 |
 |---|---|
@@ -234,11 +236,11 @@ bash scripts/build_and_audit.sh           # 照常打包，之后的镜像两个
 
 每次启动都会重新尝试 NativeMetal，回退不会写入磁盘。第一种和第三种（内核内的回退）有主机单测（`tests/agx_nm_fallback_host_test.cpp`），也在真机上用两个故意弄坏的驱动包各触发过一次（一个启动就崩，一个卡住不出画面，用的是贡献者自己分支的内核），都自动换回了默认驱动。`agx-nmfb=0` 关闭内核回退。
 
-**已知限制**：RAM 镜像不要用于首次初始化、导入运行时或升级 ESP。连续运行 2 小时以上还没有测过。
+**已知限制**：连续运行 2 小时以上还没有测过；如需强制退回纯 AdrenoMetal (Turnip) 启动，使用 `--gpu-backend turnip` 构建回退镜像。
 
 #### NativeMetal 供应链与更新规则
 
-[`scripts/nativemetal.py`](../scripts/nativemetal.py) 只在执行 `build`、`add`、`--with-nativemetal` 或 `--gpu-backend nativemetal` 时下载并运行外部代码。默认构建、CI 和 Gate C 都不运行它。它以当前用户的权限运行，不是沙箱；不接受这些来源时，继续使用默认驱动即可。
+自 Phase B 起，默认本地构建（`bash scripts/build_and_audit.sh` 与 `scripts/pack_bootimg.py`）在运行时输入中尚未包含可信 `NMAdrenoMetal.bundle` 时，会调用 [`scripts/nativemetal.py`](../scripts/nativemetal.py) 下载固定提交并按哈希校验后编译（若已通过 `nativemetal.py add [--checkout]` 或 `import-from-esp` 暂存，则 `warm` / `inject` 直接复用已有驱动包而不联网；`prepare_runtime_inputs.py build-gpu-and-trust` 默认从头打包双驱动并复用本地 `work/nativemetal/` 缓存）。CI 与 Gate C 宿主机单测始终不运行它。它以当前用户的权限运行，不是沙箱；如不希望拉取上述依赖，传入 `--without-nativemetal`（`build-gpu-and-trust`）与 `--gpu-backend turnip`（`build_and_audit.sh` / `pack_bootimg.py`）即可仅使用 AdrenoMetal / Turnip 回退驱动。
 
 | 输入 | 固定方式 |
 |---|---|
