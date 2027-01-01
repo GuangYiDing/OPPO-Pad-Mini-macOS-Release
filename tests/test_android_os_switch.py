@@ -56,9 +56,16 @@ def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
             # Restrict recognition to the launcher diagnostic, never a JVM option echo.
             message = (probe.stderr or "").strip().replace("’", "'")
             message = message.removeprefix("The operation couldn't be completed. ").strip()
-            if (message.startswith("Unable to locate a Java Runtime")
-                    and Path(path).resolve() == Path("/usr/bin", name).resolve()):
-                raise unittest.SkipTest(f"JDK runtime for {name} not available on host")
+            if probe.returncode == 1 and Path(path).resolve() == Path("/usr/bin", name).resolve():
+                missing = message.startswith("Unable to locate a Java Runtime")
+                # For localized launchers require the system runtime finder to
+                # independently report the same Java installation guidance.
+                if not missing and sys.platform == "darwin" and "://www.java.com" in message:
+                    home = subprocess.run(["/usr/libexec/java_home", "-F"], capture_output=True,
+                                          encoding="utf-8", errors="replace", timeout=30)
+                    missing = home.returncode == 1 and home.stderr.strip() == probe.stderr.strip()
+                if missing:
+                    raise unittest.SkipTest(f"JDK runtime for {name} not available on host")
             probe.check_returncode()
     return resolved
 
@@ -524,6 +531,24 @@ class AndroidOsSwitchTests(unittest.TestCase):
         with mock.patch.object(subprocess, "run", side_effect=launch):
             with self.assertRaises(unittest.SkipTest):
                 _require_usable_jdk_tools("java")
+
+    @mock.patch.object(sys, "platform", "darwin")
+    @mock.patch.object(shutil, "which", return_value="/usr/bin/java")
+    def test_localized_jdk_stub_requires_matching_system_diagnostic(self, _which) -> None:
+        diagnostic = "找不到 Java 运行时。\n请访问 http://www.java.com 了解安装信息。\n"
+        stub = subprocess.CompletedProcess(["java", "-version"], 1, "", diagnostic)
+        with mock.patch.object(subprocess, "run", side_effect=[stub, stub]) as run:
+            with self.assertRaises(unittest.SkipTest):
+                _require_usable_jdk_tools("java")
+            self.assertEqual(run.call_args.args[0], ["/usr/libexec/java_home", "-F"])
+        for home in (subprocess.CompletedProcess(["java_home"], 0, "/jdk", ""),
+                     subprocess.CompletedProcess(["java_home"], 1, "", "other failure")):
+            with mock.patch.object(subprocess, "run", side_effect=[stub, home]):
+                try:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        _require_usable_jdk_tools("java")
+                except unittest.SkipTest:
+                    self.fail("a java.com URL alone cannot establish a missing runtime")
 
     @mock.patch.object(shutil, "which", return_value="/jdk/bin/java")
     def test_non_system_missing_runtime_diagnostic_is_a_failure(self, _which) -> None:
