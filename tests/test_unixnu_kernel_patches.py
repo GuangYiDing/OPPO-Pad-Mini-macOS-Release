@@ -1589,6 +1589,11 @@ int main(void) {
             r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
             self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
 
+    def test_file_table_size(self) -> None:
+        board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
+        size = board["adt"]["defaults"]["u32"]["kern.maxvnodes"]
+        self.assertGreater(size, 60000)  # the files of the measurement that board.toml names fit
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
