@@ -1047,6 +1047,33 @@ uint32_t readCpStatusAndAdc(BbI2cBus &bus, Sc8547Adc &outAdc, bool readAdc) {
     return faults;
 }
 
+// One look at the slave pump while the master runs: on with much current, off with little. After a fault it stays off for this session. False: it
+// has a fault and nobody knows whether it stopped. The session has to end then, because the next look would clear its flags and feed its watchdog.
+// One that does not answer is not fed either and stops by itself after a second.
+__attribute__((noinline))
+bool slaveLook(BbI2cBus &sb, uint32_t masterMa, void (*prepare)(BbI2cBus &, bool), const char *who) {
+    const uint32_t sf = readCpStatusAndAdc(sb, gFc.slaveAdc, gFc.slaveCpOn);
+    if (sf != 0u && gFc.slaveCpOn) {
+        traceAppendLine("%s FAULT=0x%x -> off for this session", who, sf);
+        barSlaveCp(gFc.dualCp);
+        gFc.slaveCpOn = !pumpStop(sb, gFc.slaveId, true);
+        return !gFc.slaveCpOn;
+    }
+    const uint32_t totIb = masterMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
+    const bool wantSlave = evalSlaveCpHyst(gFc.dualCp, totIb, 1400u, 1100u, 3u);
+    if (wantSlave && !gFc.slaveCpOn) {
+        prepare(sb, true);
+        if (pumpStart(sb, gFc.slaveId, true)) {
+            gFc.slaveCpOn = true;
+            traceAppendLine("%s CP ON (totIb=%umA)", who, totIb);
+        }
+    } else if (!wantSlave && gFc.slaveCpOn) {
+        gFc.slaveCpOn = !pumpStop(sb, gFc.slaveId, true);
+        traceAppendLine("%s CP OFF (totIb=%umA)", who, totIb);
+    }
+    return true;
+}
+
 // Reading the pump's flags clears them: whoever has read one has to count it (the stock driver keeps them, too: cp_reg_track).
 __attribute__((noinline))
 bool masterFault(uint32_t mf) {
@@ -1417,28 +1444,14 @@ void runSvoocSession(uint8_t initLevel) {
                     exitReason = "taper-stuck";
                     break;
                 }
+                bool slaveOk = true;
                 BbI2cBus sb;
                 if (sb.begin(kGpioSlaveSda, kGpioSlaveScl, 1250u)) {
-                    const uint32_t sf = readCpStatusAndAdc(sb, gFc.slaveAdc, gFc.slaveCpOn);
-                    if (sf != 0u && gFc.slaveCpOn) {
-                        traceAppendLine("SLAVE FAULT=0x%x -> disable slave", sf);
-                        gFc.slaveCpOn = !pumpStop(sb, gFc.slaveId, true);
-                    } else {
-                        const uint32_t totIb = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
-                        const bool wantSlave = evalSlaveCpHyst(gFc.dualCp, totIb, 1400u, 1100u, 3u);
-                        if (wantSlave && !gFc.slaveCpOn) {
-                            sc8547SvoocHwSetting(sb, true);
-                            if (pumpStart(sb, gFc.slaveId, true)) {
-                                gFc.slaveCpOn = true;
-                                traceAppendLine("SLAVE CP ON (totIb=%umA)", totIb);
-                            }
-                        } else if (!wantSlave && gFc.slaveCpOn) {
-                            gFc.slaveCpOn = !pumpStop(sb, gFc.slaveId, true);
-                            traceAppendLine("SLAVE CP OFF (totIb=%umA)", totIb);
-                        }
-                    }
+                    slaveOk = slaveLook(sb, gFc.masterAdc.ibusMa, sc8547SvoocHwSetting, "SLAVE");
                 }
                 sb.end();
+                if (!slaveOk) { exitReason = "slave-fault"; break; }
+                pumpCap = slaveBarredLevel(gFc.dualCp, pumpCap);
                 const uint32_t totIb = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
                 opd2515_battery_set_fastchg_info(1u, gFc.masterAdc.vbusMv, totIb);
             }
@@ -1711,29 +1724,11 @@ bool ppsInitMasterAndSlave(BbI2cBus &mb, bool reset) {
 }
 
 __attribute__((noinline))
-void ppsUpdateSlaveCp(uint32_t masterIbusMa) {
+bool ppsUpdateSlaveCp(uint32_t masterIbusMa) {
     BbI2cBus sb;
-    if (sb.begin(kGpioSlaveSda, kGpioSlaveScl, 2500u)) {
-        const uint32_t sf = readCpStatusAndAdc(sb, gFc.slaveAdc, gFc.slaveCpOn);
-        if (sf != 0u && gFc.slaveCpOn) {
-            traceAppendLine("PPS SLAVE FAULT=0x%x -> disable slave", sf);
-            gFc.slaveCpOn = !pumpStop(sb, gFc.slaveId, true);
-        } else {
-            const uint32_t totIb = masterIbusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
-            const bool wantSlave = evalSlaveCpHyst(gFc.dualCp, totIb, 1400u, 1100u, 3u);
-            if (wantSlave && !gFc.slaveCpOn) {
-                sc8547PpsHwSetting(sb, true);
-                if (pumpStart(sb, gFc.slaveId, true)) {
-                    gFc.slaveCpOn = true;
-                    traceAppendLine("PPS SLAVE CP ON (totIb=%umA)", totIb);
-                }
-            } else if (!wantSlave && gFc.slaveCpOn) {
-                gFc.slaveCpOn = !pumpStop(sb, gFc.slaveId, true);
-                traceAppendLine("PPS SLAVE CP OFF (totIb=%umA)", totIb);
-            }
-        }
-    }
+    const bool ok = !sb.begin(kGpioSlaveSda, kGpioSlaveScl, 2500u) || slaveLook(sb, masterIbusMa, sc8547PpsHwSetting, "PPS SLAVE");
     sb.end();
+    return ok;
 }
 
 __attribute__((noinline))
@@ -1917,7 +1912,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
             break;
         }
 
-        ppsUpdateSlaveCp(gFc.masterAdc.ibusMa);
+        if (!ppsUpdateSlaveCp(gFc.masterAdc.ibusMa)) { exitReason = "pps-slave-fault"; break; }
         const uint32_t totIb = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
         if (totIb >= 800u) everCharged = true;
         if (ucpDue(gFc.ucpOn, totIb)) setUcp(mb, true);
@@ -2017,6 +2012,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
         if (pdoMaxMa < curTgt) curTgt = pdoMaxMa;
         if (wayMa < curTgt) curTgt = wayMa;
         if (plugMa < curTgt) curTgt = plugMa;
+        curTgt = slaveBarredMa(gFc.dualCp, curTgt);
         if (curTgt < kPpsMinTargetMa) { exitReason = "target-handoff"; break; }
         if (curTgt != lastLoggedTgt) {
             traceAppendLine("PPS TARGET %u->%umA (arm=%u curve=%u therm=%u)",

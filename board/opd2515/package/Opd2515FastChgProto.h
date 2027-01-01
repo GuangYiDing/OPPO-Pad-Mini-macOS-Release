@@ -923,11 +923,13 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
 struct DualCpState {
     bool    slaveEnabled;
     uint8_t lowStreak; // requires 3 consecutive hits < closeThrMa to turn off (VOOCPHY)
+    bool    barred;    // the slave has reported a fault: not again in this session
 };
 
 static inline bool evalSlaveCpHyst(DualCpState &st, uint32_t totalIbusMa,
                                    uint32_t openThrMa, uint32_t closeThrMa,
                                    uint8_t closeDebounce = 1u) {
+    if (st.barred) return false;
     if (!st.slaveEnabled) {
         st.lowStreak = 0u;
         if (totalIbusMa >= openThrMa) st.slaveEnabled = true;
@@ -944,6 +946,18 @@ static inline bool evalSlaveCpHyst(DualCpState &st, uint32_t totalIbusMa,
     }
     return st.slaveEnabled;
 }
+
+// Whoever only switched it off had it started again at the next look, fault or not: what is wanted knew nothing about the fault. The 3 A are borrowed
+// from the rule next to it in OPPO's driver, for a second pump that does not carry its share after it was started: that one is tried once more, with
+// 3 A at most from then on (slave_trouble_count, oplus_ap_voocphy.c:5454-5501, 4442, 7755). Here a pump with a fault is not tried again in this session.
+static inline void barSlaveCp(DualCpState &st) {
+    st.slaveEnabled = false;
+    st.lowStreak = 0u;
+    st.barred = true;
+}
+// The level (100 mA) for one pump alone after that: CURRENT_TROUBLE_LIMIT.
+static inline uint8_t slaveBarredLevel(const DualCpState &st, uint8_t level) { return st.barred && level > kPumpOverLevel ? kPumpOverLevel : level; }
+static inline uint32_t slaveBarredMa(const DualCpState &st, uint32_t ma) { return st.barred && ma > kPumpOverLevel * 100u ? kPumpOverLevel * 100u : ma; }
 
 // Conservative hard safety envelope for high-power fast charging on OPD2515 (1S cell).
 constexpr int32_t  kSafeMinTempCentiC        = 500;   //  5.00 C

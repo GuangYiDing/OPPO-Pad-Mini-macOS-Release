@@ -308,7 +308,7 @@ static void testSuperVoocCodecAndIdent(void) {
 }
 
 static void testDualCpAndSafety(void) {
-    DualCpState cp = { false, 0u };
+    DualCpState cp = {};
     assert(!evalSlaveCpHyst(cp, 1300u, 1400u, 1100u, 3u));
     assert(evalSlaveCpHyst(cp, 1400u, 1400u, 1100u, 3u));  // turn on slave immediately
     assert(evalSlaveCpHyst(cp, 1000u, 1400u, 1100u, 3u));  // debounce 1/3
