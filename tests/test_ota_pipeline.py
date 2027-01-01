@@ -384,6 +384,7 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         # 7. Clean check verifies differential skip of unchanged .vroot / .gpuaddon / .trustcache
         rc, res = self._run_updater(["check", "--local", str(opdpkg), "--json"], base_env)
         self.assertEqual(rc, 0, res)
+        self.assertTrue(res["data"]["updateAvailable"])
         self.assertTrue(res["data"]["canInstall"])
         self.assertTrue(res["data"]["signatureVerified"])
         diff_actions = {it["id"]: it["action"] for it in res["data"]["diffPlan"]["items"]}
@@ -437,6 +438,34 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/kernel-stable.macho"), new_kernel)
         self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/IDENTITY.BIN"), identity_bin)
         self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/scratch-data.img"), scratch_img)
+
+        # Local checks compare versions, but an explicit reinstall remains possible.
+        for release, git, available in [
+            ("v0.3.4", "deadbeef", False),
+            ("v0.3.3", "deadbeef", True),
+            ("v0.3.3", "cafe1234", False),
+        ]:
+            with self.subTest(release=release, git=git):
+                env = dict(base_env, OPD_OTA_MOCK_BUILD_INFO=(
+                    f"release={release} git={git} sha={git} abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0"
+                ))
+                rc, res = self._run_updater(["check", "--local", str(opdpkg), "--json"], env)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res["data"]["updateAvailable"], available)
+                self.assertTrue(res["data"]["canInstall"])
+
+        promoted_env = dict(base_env, OPD_OTA_MOCK_BUILD_INFO=canary_env["OPD_OTA_MOCK_BUILD_INFO"])
+        # A bare boot image has no release metadata to compare.
+        rc, res = self._run_updater(["check", "--local", str(boot_img), "--json"], promoted_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["source"], "local_bootimg")
+        self.assertFalse(res["data"]["signatureVerified"])
+        self.assertTrue(res["data"]["updateAvailable"])
+
+        rc, res = self._run_updater(["stage-next", "--local", str(opdpkg), "--json"], promoted_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["defaultEntry"], "macos-next")
+        self.assertEqual(res["data"]["fallbackEntry"], "macos-stable")
 
         # 12. rollback -> cleanly keeps default="macos-stable"
         rc, res = self._run_updater(["rollback", "--json"], base_env)
