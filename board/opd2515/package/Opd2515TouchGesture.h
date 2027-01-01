@@ -171,6 +171,8 @@ struct GestureOutput {
     bool    cancelDirectTouch;   // true on claim edge -> emit HID Confidence=0 cancel to WindowServer
     uint32_t edgeDropMask;       // bitmask of HID slots isolated as L/R bezel grip contacts (per-contact!)
     GestureKeyAction keyAction;
+    uint8_t trackpadParticipantMask;
+    bool    trackpadMotionConfirmed; // current participants own a scroll or a three-finger drag
 };
 
 struct GestureConfig {
@@ -719,6 +721,7 @@ struct TouchGestureEngine {
     int32_t  threeStartCy;
     int32_t  threeMaxTravel;
     bool     threeFired;
+    bool     pendingButtonRelease;
 };
 
 inline void initGestureEngine(TouchGestureEngine &g) {
@@ -772,6 +775,7 @@ inline void resetGestureCandidates(TouchGestureEngine &g) {
     g.threeActive = false;
     g.threeDragging = false;
     g.threeFired = false;
+    g.pendingButtonRelease = false;
     g.fourActive = false;
     g.fourFired = false;
     g.fourPeakFingers = 0;
@@ -871,6 +875,17 @@ inline void resetTrackpadAnchor(TouchGestureEngine &g) {
     g.tpAnchorYQ8 = 0;
     g.tpSpeedQ8 = 0;
     g.tpStillFrames = 0u;
+}
+
+inline void invalidateThreeFingerDrag(TouchGestureEngine &g) {
+    if (g.threeDragging && (g.heldButtons & 0x01u)) {
+        g.pendingButtonRelease = true;
+        g.heldButtons &= static_cast<uint8_t>(~0x01u);
+    }
+    g.threeDragging = false;
+    g.threeTapEligible = false;
+    g.threeFired = true;
+    resetTrackpadAnchor(g);
 }
 
 // Pure-integer Q8 2D speed-adaptive sliding-anchor pointer stabilizer for Virtual Trackpad
@@ -1410,14 +1425,22 @@ inline GestureOutput processGestureFrame(
 ) {
     GestureOutput out = {};
     g.stats.frames++;
+    if (g.pendingButtonRelease) {
+        g.pendingButtonRelease = false;
+        out.emitTrackpad = true;
+        out.buttons = 0u;
+        g.stats.relReports++;
+    }
     if (count > kMaxContacts) count = kMaxContacts;
 
     // Previous slots are already scoped to this recognizer by the keyboard splitter.
     // A retroactive palm cancel is not a lift. Never finish its tap or shortcut.
     const uint32_t participants = g.prevRawMask & ~g.edgeRejectedMask;
     if ((cancelMask & participants) != 0u) {
-        out.emitTrackpad = g.heldButtons != 0u || g.pulseButton != 0u;
-        if (out.emitTrackpad) g.stats.relReports++;
+        if (!out.emitTrackpad && (g.heldButtons || g.pulseButton)) {
+            out.emitTrackpad = true;
+            g.stats.relReports++;
+        }
         resetGestureCandidates(g);
         g.cancelledGesturePeers = participants & ~cancelMask;
         g.lastTapUpMs = g.lastTwoTapUpMs = g.lastFourTapUpMs = 0u;
@@ -1904,6 +1927,14 @@ inline GestureOutput processGestureFrame(
         g.twoPinchActive = false;
     }
 
+    out.trackpadParticipantMask = static_cast<uint8_t>(curRawMask & ~g.edgeRejectedMask);
+    if (sameSet && !paused && !cancelMask && !g.edgeRejectedMask &&
+        !g.cancelledGesturePeers && count == g.peakFingers && !g.fourActive) {
+        const bool scrolling = count == 2u && g.motionUnlocked && !g.threeActive &&
+            !g.gestureFired && !g.twoPinchActive && g.maxTravel > g.cfg.twoTapMaxMovePx;
+        const bool dragging = count == 3u && g.threeDragging && (g.heldButtons & 1u);
+        out.trackpadMotionConfirmed = scrolling || dragging;
+    }
     g.prevFingers = static_cast<uint8_t>(count);
     g.prevCx = cx;
     g.prevCy = cy;
@@ -1925,6 +1956,12 @@ inline GestureOutput processGestureFrame(
         g.stats.relReports++;
     }
     return out;
+}
+
+inline TrackpadMotionReceipt makeTrackpadMotionReceipt(const GestureOutput &out, uint32_t epoch,
+                                                       uint32_t directCount, uint32_t cancelMask) {
+    if (directCount || out.edgeDropMask) return {epoch, 0u, cancelMask, false};
+    return {epoch, out.trackpadParticipantMask, cancelMask, out.trackpadMotionConfirmed};
 }
 
 // Tracks kernel `Opd2515GestureActionSeq` published on `Opd2515TouchHid` (0x9969).

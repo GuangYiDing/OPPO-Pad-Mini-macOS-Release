@@ -45,6 +45,9 @@ extern "C" {
 void opd2515_touch_hid_start(void);
 void opd2515_touch_hid_set_mode(uint32_t mode); // 1=touch, 2=mouse, 3=both, 4=trackpad
 uint32_t opd2515_touch_hid_get_mode(void);
+uint32_t opd2515_touch_hid_get_motion_epoch(void);
+void opd2515_touch_hid_invalidate_motion(void);
+void opd2515_touch_hid_take_motion(opd2515_touch::TrackpadMotionReceipt *receipt);
 void opd2515_touch_hid_tick(void);
 void opd2515_touch_hid_print_status(void);
 void opd2515_touch_hid_print_gesture_status(void);
@@ -84,11 +87,14 @@ volatile int32_t  opd2515_touch_w[10] = {};
 volatile uint8_t  opd2515_touch_ew[10] = {};
 volatile uint8_t  opd2515_touch_eh[10] = {};
 volatile uint32_t opd2515_touch_cancel_mask = 0u;
+volatile uint64_t opd2515_touch_trackpad_only = 0u;
+volatile uint64_t opd2515_touch_trackpad_capture_abs = 0u;
+volatile uint32_t opd2515_touch_frame_epoch = 0u;
 volatile uint32_t opd2515_touch_rotation = 0u;
 volatile uint64_t opd2515_touch_capture_abs = 0;
 volatile uint32_t opd2515_touch_max_x = 1680;
 volatile uint32_t opd2515_touch_max_y = 2520;
-static volatile uint32_t gTouchSleeping = 0;
+volatile uint32_t opd2515_touch_sleeping = 0;
 // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen (Opd2515TouchTap.h).
 volatile uint32_t opd2515_touch_tap_wake = 1u;   // s6 tune touch.wake
 // Without that the controller sleeps while the screen is dark; 0 = it is only not read.
@@ -102,8 +108,9 @@ static void tapLineFell(void) {                  // primary interrupt, arm or re
 // The last core asks before it waits: the line fell, but the touch thread did not get to run any more.
 int opd2515_touch_tap_pending(void) { return __atomic_load_n(&gTapLine, __ATOMIC_ACQUIRE) != __atomic_load_n(&gTapDone, __ATOMIC_ACQUIRE) ? 1 : 0; }
 void opd2515_touch_set_sleep(int sleep) {
-    __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&opd2515_touch_sleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
     if (!sleep) thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)));   // tapWait()
+    else opd2515_touch_hid_invalidate_motion();
 }
 static void (*volatile gTouchHidSink)(void *) = nullptr;
 static void *volatile gTouchHidCtx = nullptr;
@@ -1706,7 +1713,7 @@ static size_t prepareGoodixRead(GoodixSession &s, uint32_t addr, size_t len, uns
 // Only gesture entry and drain carry a deadline. Check immediately around
 // the transfer: a blocking DMA can outlast the window or the dark screen.
 static bool transferAllowed(uint64_t deadline) {
-    return !deadline || (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) && mach_absolute_time() < deadline);
+    return !deadline || (__atomic_load_n(&opd2515_touch_sleeping, __ATOMIC_ACQUIRE) && mach_absolute_time() < deadline);
 }
 
 __attribute__((noinline))
@@ -1995,7 +2002,7 @@ struct TapChip {
         Drain drain{wantMode};
         const bool released = release(drain, /*entering=*/true);
         if (drain.seen != Tap::kNothing) deliver(drain);
-        if (!released || !__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE)) return 0;
+        if (!released || !__atomic_load_n(&opd2515_touch_sleeping, __ATOMIC_ACQUIRE)) return 0;
         // Any new assertion between HIGH and unmask belongs to the reader.
         __atomic_store_n(&gTapDone, __atomic_load_n(&gTapLine, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
         const int armed = opd2515_tap_set(1, tapLineFell);
@@ -2014,7 +2021,7 @@ struct TapChip {
             opd2515_tap_read_end();
         } else {
             gTapLost = gTapLost + 1u;
-            if (!__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE)) s.tap.wakeRequested = true;
+            if (!__atomic_load_n(&opd2515_touch_sleeping, __ATOMIC_ACQUIRE)) s.tap.wakeRequested = true;
         }
         __atomic_store_n(&gTapDone, line, __ATOMIC_RELEASE);   // not before the screen is asked for: opd2515_touch_tap_pending()
         // After disarm the reader is the last thing keeping PSCI out.
@@ -2066,7 +2073,7 @@ static void tapWait(const GoodixSession &s) {
     uint64_t until = 0;
     clock_interval_to_deadline(200u, NSEC_PER_MSEC, &until);
     (void)assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)), THREAD_UNINT, until);
-    if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) == 0u ||
+    if (__atomic_load_n(&opd2515_touch_sleeping, __ATOMIC_ACQUIRE) == 0u ||
         (!s.tap.wakeRequested && s.tap.is == opd2515_touch::kWaitsForTap && opd2515_touch_tap_pending() != 0)) {
         (void)clear_wait(current_thread(), THREAD_AWAKENED);
     }
@@ -2166,8 +2173,17 @@ static void syncAndRunHbpCmr(GoodixSession *s, uint32_t rows, uint32_t cols) {
 }
 
 __attribute__((noinline))
-static void runHbpProcessStep(GoodixSession *s, uint32_t rows, uint32_t cols, uint32_t nowMs) {
-    opd2515_touch::processHbpFrame(s->hbp, s->delta, rows, cols, nowMs, s->hbpOut);
+static void runHbpProcessStep(GoodixSession *s, uint32_t rows, uint32_t cols, uint32_t nowMs,
+                              uint64_t captureAbs) {
+    const uint32_t frameEpoch = opd2515_touch_hid_get_motion_epoch();
+    opd2515_touch::TrackpadMotionReceipt receipt = {};
+    opd2515_touch_hid_take_motion(&receipt);
+    if (!gHidEnable || native_legacy_retirement_calls == 0) receipt = {};
+    opd2515_touch::processHbpFrame(s->hbp, s->delta, rows, cols, nowMs, s->hbpOut, receipt);
+    __atomic_store_n(&opd2515_touch_frame_epoch,
+                     frameEpoch, __ATOMIC_RELEASE);
+    opd2515_touch_trackpad_only = (uint64_t(receipt.epoch) << 32) | s->hbpOut.trackpadOnlyMask;
+    opd2515_touch_trackpad_capture_abs = captureAbs;
 }
 
 __attribute__((noinline))
@@ -2288,6 +2304,8 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
         opd2515_touch_seq = opd2515_touch_seq + 1u;
         __asm__ volatile("dmb ish" ::: "memory");
         opd2515_touch_capture_abs = resetAbs;
+        __atomic_store_n(&opd2515_touch_frame_epoch,
+                         opd2515_touch_hid_get_motion_epoch(), __ATOMIC_RELEASE);
         opd2515_touch_count = 0u;
         opd2515_touch_cancel_mask = 0x1fu;
         __asm__ volatile("dmb ish" ::: "memory");
@@ -2571,7 +2589,7 @@ void touchBringupThread(void *, wait_result_t) {
     uint32_t moveSeq = 0;
     bool desktopRecalDone = false;
     for (;;) {
-        if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
+        if (__atomic_load_n(&opd2515_touch_sleeping, __ATOMIC_ACQUIRE) != 0u) {
             if (opd2515_touch_tap_wake == 0u && opd2515_touch_dark_sleep == 0u && s->tap.is == opd2515_touch::kRunning) {
                 IOSleep(200);
                 continue;
@@ -3130,7 +3148,7 @@ void touchBringupThread(void *, wait_result_t) {
 
         // Stages B-E: Watershed segmentation, 2nd-moment ellipse fitting, Hungarian global
         // velocity-predicted tracking, and per-contact palm/satellite/edge-guard + single-slot cancel.
-        runHbpProcessStep(s, rows, cols, nowMs);
+        runHbpProcessStep(s, rows, cols, nowMs, captureAbs);
         gPalmRejects = s->hbp.stats.palmRejects + s->hbp.stats.palmSatRejects;
         const uint32_t valid = s->hbpOut.count;
         const uint32_t cancelMask = s->hbpOut.cancelMask;

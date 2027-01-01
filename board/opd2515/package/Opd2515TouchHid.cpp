@@ -66,6 +66,10 @@ extern volatile int32_t  opd2515_touch_w[10];
 extern volatile uint8_t  opd2515_touch_ew[10];
 extern volatile uint8_t  opd2515_touch_eh[10];
 extern volatile uint32_t opd2515_touch_cancel_mask;
+extern volatile uint64_t opd2515_touch_trackpad_only;
+extern volatile uint64_t opd2515_touch_trackpad_capture_abs;
+extern volatile uint32_t opd2515_touch_frame_epoch;
+extern volatile uint32_t opd2515_touch_sleeping;
 extern volatile uint32_t opd2515_touch_rotation;
 volatile uint32_t opd2515_touch_pointer_first = 1u;   // kern.opd2515.touch_pointer_first
 extern volatile uint64_t opd2515_touch_capture_abs;
@@ -303,6 +307,7 @@ static char gDisplayUuid[37] = {};
 static char gMatchedDriverName[64] = "(none)";
 static volatile uint32_t gActiveMode = 2; // default 2=mouse (overridden by boot-arg touchmode=1); 1=touch, 3=both, 4=trackpad
 static volatile uint32_t gModeSeq = 1;    // increments on every mode change (4f toggle, serial, HID setReport)
+static uint32_t gTrackpadMotionEpoch = 1;
 static volatile uint32_t gActionSeq = 0;  // increments on system gesture actions forwarded to userland (ShowDesktop/Launchpad)
 static volatile uint32_t gSmartZoomed = 0;
 static volatile uint32_t gMetaReady = 0;
@@ -763,6 +768,7 @@ public:
             if ((dec.applyMask & (opd2515_touch::kCtrlApplyConfig | opd2515_touch::kCtrlApplyRotation)) != 0u) {
                 gActiveCfg = dec.cfg;
                 __atomic_add_fetch(&gCfgSeq, 1u, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&gTrackpadMotionEpoch, 1u, __ATOMIC_RELEASE);
                 if ((dec.applyMask & opd2515_touch::kCtrlApplyRotation) != 0u) {
                     setProperty("Opd2515DisplayRotation", static_cast<unsigned long long>(dec.cfg.displayRotation & 3u), 32);
                     __atomic_store_n(&opd2515_touch_rotation, dec.cfg.displayRotation & 3u, __ATOMIC_RELEASE);
@@ -912,6 +918,7 @@ static volatile uint32_t gStylusPenPalmMode    = 2u; // 0=off, 1=tipDown only (+
 static constexpr uint64_t kStylusPalmRejectNs  = 150000000ULL; // 150 ms tail rejection
 static opd2515_touch::TouchGestureEngine gGesture = {};
 static opd2515_kbd::KbdTouchSplitState gKbdTouchSplit = {};
+static opd2515_touch::TrackpadMotionFeedback gTrackpadMotionFeedback = {};
 static uint32_t gAppliedCfgSeq = 0;
 static volatile uint32_t gGestureNeedsTick = 0;
 
@@ -1534,6 +1541,7 @@ static uint32_t hidNowMs() {
 static void resetGestureAndReleaseTrackpad() {
     const bool hadBtn = (gGesture.heldButtons != 0u || gGesture.pulseButton != 0u);
     opd2515_touch::resetGestureSession(gGesture);
+    __atomic_add_fetch(&gTrackpadMotionEpoch, 1u, __ATOMIC_RELEASE);
     opd2515_kbd::resetKbdTouchSplitContacts(gKbdTouchSplit);
     __atomic_store_n(&gGestureNeedsTick, 0u, __ATOMIC_RELEASE);
     if (Opd2515TouchHid *tp = __atomic_load_n(&gTrackpadDev, __ATOMIC_ACQUIRE)) {
@@ -1659,6 +1667,9 @@ static void syncGestureConfigIfNeeded() {
     const uint32_t seq = __atomic_load_n(&gCfgSeq, __ATOMIC_ACQUIRE);
     const uint32_t sup = __atomic_load_n(&gCurtainEdgeSuppress, __ATOMIC_ACQUIRE) ? 1u : 0u;
     if (seq != gAppliedCfgSeq || sup != gAppliedCurtainSuppress) {
+        if (gGesture.cfg.enableThreeFingerDrag && !gActiveCfg.enableThreeFingerDrag) {
+            opd2515_touch::invalidateThreeFingerDrag(gGesture);
+        }
         gGesture.cfg = gActiveCfg;
         if (sup != 0u) {
             gGesture.cfg.enableDirectSystemGestures = false;
@@ -1678,8 +1689,11 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
                                        const int32_t *ids, const int32_t *ws, uint32_t nowMs,
                                        uint64_t captureAbs = 0ULL,
                                        const uint8_t *ew = nullptr, const uint8_t *eh = nullptr,
-                                       uint32_t cancelMask = 0u) {
-    const uint32_t mode = __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
+                                       uint32_t cancelMask = 0u,
+                                       uint32_t physicalMode = 0u,
+                                       opd2515_touch::TrackpadMotionReceipt *motion = nullptr,
+                                       uint32_t trackpadOnlyMask = 0u) {
+    const uint32_t mode = physicalMode ? physicalMode : __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
     if (!__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) return;
     syncGestureConfigIfNeeded();
     if (mode != opd2515_touch::kModeTouch) (void)opd2515_touch::pointerFirst(gPointerFirst, count, false);
@@ -1689,8 +1703,13 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
             __atomic_load_n(&gKbdDirectRectPacked, __ATOMIC_ACQUIRE));
         const opd2515_kbd::KbdDirectRect rect2 = opd2515_kbd::unpackDirectRect(
             __atomic_load_n(&gKbdDirectRect2Packed, __ATOMIC_ACQUIRE));
-        const opd2515_kbd::KbdTouchSplitResult split = opd2515_kbd::splitTrackpadTouchesForDirectRects(
+        opd2515_kbd::KbdTouchSplitResult split = opd2515_kbd::splitTrackpadTouchesForDirectRects(
             gKbdTouchSplit, rect1, rect2, count, xs, ys, ids, ws);
+        if (trackpadOnlyMask && split.directCount) {
+            cancelMask |= opd2515_touch::removeTrackpadOnlyContacts(
+                trackpadOnlyMask, split.directCount, split.directXs, split.directYs,
+                split.directIds, split.directWs);
+        }
         if (split.emitDirectTouch || cancelMask != 0u) {
             if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
                 t->sendTouchFrame(split.directCount, split.directXs, split.directYs, split.directIds,
@@ -1700,6 +1719,11 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
         if (split.emitTrackpadFrame) {
             opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
                 gGesture, mode, split.tpCount, split.tpXs, split.tpYs, split.tpIds, nowMs, cancelMask);
+            if (motion &&
+                gGesture.cfg.displayRotation == __atomic_load_n(&opd2515_touch_rotation, __ATOMIC_ACQUIRE)) {
+                *motion = opd2515_touch::makeTrackpadMotionReceipt(
+                    go, motion->epoch, split.directCount, cancelMask);
+            }
             applyGestureOutput(go);
         }
     } else if (mode == opd2515_touch::kModeTouch) {
@@ -1782,6 +1806,15 @@ void dispatchTouchSink(void *) {
         }
     }
 
+    // Only the matching physical capture can revoke trackpad-only slots.
+    const uint64_t trackpadOnly = count && captureAbs == opd2515_touch_trackpad_capture_abs
+        ? opd2515_touch_trackpad_only : 0u;
+    const uint32_t trackpadOnlyMask = static_cast<uint32_t>(trackpadOnly);
+    const auto revokeFrame = [trackpadOnlyMask]() {
+        const uint32_t epoch = __atomic_load_n(&gTrackpadMotionEpoch, __ATOMIC_ACQUIRE);
+        gTrackpadMotionFeedback.publishRevocation(epoch, trackpadOnlyMask);
+    };
+
     // Pen-priority palm rejection: suppress/cancel concurrent finger contacts while stylus
     // is active (controlled by gStylusPenPalmMode) or within 150 ms after lift.
     const uint32_t palmMode = __atomic_load_n(&gStylusPenPalmMode, __ATOMIC_ACQUIRE);
@@ -1799,12 +1832,44 @@ void dispatchTouchSink(void *) {
             }
             if (count > 0) __atomic_fetch_add(&gStylusPalmDrops, 1u, __ATOMIC_RELAXED);
             (void)opd2515_touch::pointerFirst(gPointerFirst, count, false);   // the finger may lift meanwhile
+            revokeFrame();
             return;
         }
         __atomic_store_n(&gStylusCancelledTouch, 0u, __ATOMIC_RELEASE);
     }
 
-    dispatchTouchFrameInternal(count, xs, ys, ids, ws, hidNowMs(), captureAbs, ew, eh, cancelMask);
+    const uint32_t epoch = __atomic_load_n(&gTrackpadMotionEpoch, __ATOMIC_ACQUIRE);
+    const uint32_t frameEpoch = __atomic_load_n(&opd2515_touch_frame_epoch, __ATOMIC_ACQUIRE);
+    const bool sleeping = __atomic_load_n(&opd2515_touch_sleeping, __ATOMIC_ACQUIRE) != 0u;
+    if (!opd2515_touch::touchFrameAdmissionValid(frameEpoch, epoch, sleeping)) {
+        if (sleeping) {
+            if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
+                t->sendTouchCancelFrame(captureAbs);
+            }
+            resetGestureAndReleaseTrackpad();
+        }
+        revokeFrame();
+        return;
+    }
+    const uint32_t mode = __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
+    if (trackpadOnlyMask && (mode != opd2515_touch::kModeTrackpad || epoch != (trackpadOnly >> 32))) {
+        cancelMask |= opd2515_touch::removeTrackpadOnlyContacts(trackpadOnlyMask, count, xs, ys, ids, ws, ew, eh);
+    }
+    opd2515_touch::TrackpadMotionReceipt motion = {epoch, 0u, trackpadOnlyMask, false};
+    dispatchTouchFrameInternal(count, xs, ys, ids, ws, hidNowMs(), captureAbs, ew, eh, cancelMask,
+                               mode, &motion, trackpadOnlyMask);
+    const uint32_t postEpoch = __atomic_load_n(&gTrackpadMotionEpoch, __ATOMIC_ACQUIRE);
+    const bool postSleeping = __atomic_load_n(&opd2515_touch_sleeping, __ATOMIC_ACQUIRE) != 0u;
+    if (postSleeping) {
+        resetGestureAndReleaseTrackpad();
+        revokeFrame();
+        return;
+    }
+    if (opd2515_touch::touchFrameAdmissionValid(frameEpoch, postEpoch, postSleeping)) {
+        gTrackpadMotionFeedback.publish(motion);
+    } else {
+        revokeFrame();
+    }
     if (count > 0) {
         uint64_t now = mach_absolute_time(), dtNs = 0, nowNs = 0;
         absolutetime_to_nanoseconds(now, &nowNs);
@@ -2361,6 +2426,20 @@ void opd2515_touch_hid_sim_gesture(uint32_t kind) {
 
 uint32_t opd2515_touch_hid_get_mode(void) {
     return __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
+}
+
+uint32_t opd2515_touch_hid_get_motion_epoch(void) {
+    return __atomic_load_n(&gTrackpadMotionEpoch, __ATOMIC_ACQUIRE);
+}
+
+void opd2515_touch_hid_invalidate_motion(void) {
+    __atomic_add_fetch(&gTrackpadMotionEpoch, 1u, __ATOMIC_RELEASE);
+}
+
+void opd2515_touch_hid_take_motion(opd2515_touch::TrackpadMotionReceipt *receipt) {
+    const uint32_t epoch = __atomic_load_n(&gTrackpadMotionEpoch, __ATOMIC_ACQUIRE);
+    const bool trackpad = __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE) == opd2515_touch::kModeTrackpad;
+    *receipt = gTrackpadMotionFeedback.take(epoch, trackpad);
 }
 
 void opd2515_touch_hid_print_status(void) {
