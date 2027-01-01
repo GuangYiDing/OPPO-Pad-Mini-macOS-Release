@@ -66,10 +66,12 @@ def _matches_java_home_diagnostic(launcher: str, finder: str, tool: str, *, runt
 
 
 def _runtime_lacks_tool(output: str, tool: str) -> bool:
-    paths = output.splitlines()
-    if len(paths) != 1 or "\x00" in output or "\ufffd" in output:
+    # subprocess normalizes line endings to LF. Other Unicode separators
+    # are legal filename characters, not additional java_home records.
+    path = output.removesuffix("\n")
+    if not path or any(c in path for c in ("\r", "\n", "\x00", "\ufffd")):
         return False
-    home = Path(paths[0])
+    home = Path(path)
     java = home / "bin" / "java"
     if not home.is_absolute() or not java.is_file() or not os.access(java, os.X_OK):
         return False
@@ -920,6 +922,14 @@ class JdkRuntimeOnlyTests(unittest.TestCase):
             _require_usable_jdk_tools(Path(self.stub.args[0]).name)
 
     def test_missing_javac_with_working_runtime(self) -> None:
+        with self.assertRaises(unittest.SkipTest):
+            self.probe()
+
+    def test_unicode_line_separator_in_runtime_path(self) -> None:
+        old = self.java.parents[1]
+        home = old.rename(old.with_name("Java\u2028Home"))
+        self.java = home / "bin" / "java"
+        self.home.stdout = f"{home}\n"
         with self.assertRaises(unittest.SkipTest):
             self.probe()
 
