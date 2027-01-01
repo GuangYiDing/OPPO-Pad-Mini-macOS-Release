@@ -85,16 +85,20 @@ def _runtime_lacks_tool(output: str, tool: str) -> bool:
 
 
 def _missing_system_jdk_tool(tool: str, message: str) -> bool:
-    # The captured English no-runtime diagnostic needs no further lookup.
-    english = message.strip().replace("’", "'").removeprefix("The operation couldn't be completed. ")
-    if re.fullmatch(r"Unable to locate a Java Runtime\.?"
-                    r"(?:\s+Please visit https?://www\.java\.com for information on installing Java\.)?", english):
-        return True
-    if "://www.java.com" not in message or "\ufffd" in message:
+    def generic(text: str) -> bool:
+        english = text.strip().replace("’", "'").removeprefix("The operation couldn't be completed. ")
+        return re.fullmatch(r"Unable to locate a Java Runtime\.?"
+                            r"(?:\s+Please visit https?://www\.java\.com for information on installing Java\.)?",
+                            english) is not None
+
+    if "\ufffd" in message or ("://www.java.com" not in message and not generic(message)):
         return False
 
     finder = "/usr/libexec/java_home"
     lookup = _jdk_probe(finder, "-F")
+    # A registered compiler can forward a nested launcher's error.
+    if generic(message):
+        return lookup.returncode == 1 and not lookup.stdout and generic(lookup.stderr)
     runtime_found = lookup.returncode == 0
     if runtime_found:
         if lookup.stderr or not _runtime_lacks_tool(lookup.stdout, tool):
@@ -620,10 +624,8 @@ class AndroidOsSwitchTests(unittest.TestCase):
             with mock.patch.object(subprocess, "run", side_effect=[stub, lookup]) as run:
                 with self.assertRaises(unittest.SkipTest):
                     _require_usable_jdk_tools("java")
-                if tool_error == launcher:
-                    run.assert_called_once()
-                else:
-                    self.assertEqual(run.call_args.args[0], ["/usr/libexec/java_home", "-F"])
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.args[0], ["/usr/libexec/java_home", "-F"])
         for home in (subprocess.CompletedProcess(["java_home"], 0, "/jdk", ""),
                      subprocess.CompletedProcess(["java_home"], 1, "", "other failure")):
             with mock.patch.object(subprocess, "run", side_effect=[stub, home]):
@@ -945,6 +947,13 @@ class JdkRuntimeOnlyTests(unittest.TestCase):
         self.assert_probe_fails()
         compiler.unlink()
         compiler.symlink_to("missing-compiler")
+        self.assert_probe_fails()
+
+    def test_registered_compiler_can_forward_a_missing_runtime_error(self) -> None:
+        compiler = self.java.with_name("javac")
+        compiler.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        compiler.chmod(0o755)
+        self.stub.stderr = "Unable to locate a Java Runtime.\n"
         self.assert_probe_fails()
 
     def test_home_must_identify_one_real_runtime(self) -> None:
