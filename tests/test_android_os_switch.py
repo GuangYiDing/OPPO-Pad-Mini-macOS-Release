@@ -61,7 +61,7 @@ def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
                 missing = message.startswith("Unable to locate a Java Runtime")
                 # For localized launchers require the system runtime finder to
                 # independently report the same Java installation guidance.
-                if "://www.java.com" in message:
+                if not missing and "://www.java.com" in message:
                     home = subprocess.run(["/usr/libexec/java_home", "-F"], capture_output=True,
                                           encoding="utf-8", errors="replace", timeout=30)
                     # Ignore line wrapping and the tool name, never arbitrary JVM output.
@@ -540,6 +540,19 @@ class AndroidOsSwitchTests(unittest.TestCase):
                 _require_usable_jdk_tools("java")
 
     @mock.patch.object(sys, "platform", "darwin")
+    def test_system_jdk_missing_tool_suffix_with_install_link(self) -> None:
+        prefix = "The operation couldn’t be completed. Unable to locate a Java Runtime"
+        link = ".\nPlease visit http://www.java.com for information on installing Java.\n"
+        home = subprocess.CompletedProcess(["/usr/libexec/java_home", "-F"], 1, "", prefix + link)
+        for tool in ("javac", "keytool", "java"):
+            path = f"/usr/bin/{tool}"
+            failure = subprocess.CompletedProcess([path], 1, "", prefix + f" that supports {tool}" + link)
+            with self.subTest(tool=tool), mock.patch.object(shutil, "which", return_value=path):
+                with mock.patch.object(subprocess, "run", side_effect=[failure, home]):
+                    with self.assertRaises(unittest.SkipTest):
+                        _require_usable_jdk_tools(tool)
+
+    @mock.patch.object(sys, "platform", "darwin")
     @mock.patch.object(shutil, "which", return_value="/usr/bin/java")
     def test_localized_jdk_stub_requires_matching_system_diagnostic(self, _which) -> None:
         # Independent stderr captures with no JDK registered with macOS.
@@ -556,7 +569,10 @@ class AndroidOsSwitchTests(unittest.TestCase):
             with mock.patch.object(subprocess, "run", side_effect=[stub, lookup]) as run:
                 with self.assertRaises(unittest.SkipTest):
                     _require_usable_jdk_tools("java")
-                self.assertEqual(run.call_args.args[0], ["/usr/libexec/java_home", "-F"])
+                if tool_error == launcher:
+                    run.assert_called_once()
+                else:
+                    self.assertEqual(run.call_args.args[0], ["/usr/libexec/java_home", "-F"])
         for home in (subprocess.CompletedProcess(["java_home"], 0, "/jdk", ""),
                      subprocess.CompletedProcess(["java_home"], 1, "", "other failure")):
             with mock.patch.object(subprocess, "run", side_effect=[stub, home]):
