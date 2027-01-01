@@ -9,6 +9,7 @@
 #include "Opd2515RprocProto.h"
 #include "Opd2515OrientProto.h"
 #include "Opd2515AuxProto.h"
+#include "Opd2515Motion.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -34,6 +35,7 @@ extern "C" int  opd2515_dpu_get_backlight_pct(void);
 extern "C" uint32_t opd2515_dpu_get_backlight_dbv(void);
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int  opd2515_buttons_is_screen_off(void);
+extern "C" void opd2515_buttons_wake_by_lift(void);
 
 static const char *const kSensorsRegVfsPaths[] = {
     "/private/var/ngpu/firmware/sensors_registry.bin",
@@ -105,19 +107,20 @@ enum SnsKindIdx {
     kKindGyro = 5,
     kKindPadWiseRgb = 6,
     kKindWiseRgb = 7,
-    kKindCount = 8,
+    kKindPickup = 8,   // the hub's own detector: Opd2515Motion.h
+    kKindCount = 9,
 };
 
 static const char *const kKindNames[kKindCount] = {
-    "accel", "device_orient", "ambient_light", "hall", "mag", "gyro", "pad_wise_rgb", "wise_rgb"
+    "accel", "device_orient", "ambient_light", "hall", "mag", "gyro", "pad_wise_rgb", "wise_rgb", "pick_up_motion"
 };
 
 static const bool kKindDefaultOnly[kKindCount] = {
-    true, true, false, true, true, true, false, false
+    true, true, false, true, true, true, false, false, false
 };
 
 static const bool kKindIsStream[kKindCount] = {
-    true, false, false, false, true, true, false, false
+    true, false, false, false, true, true, false, false, false
 };
 
 struct QrtrSvcRec {
@@ -468,6 +471,23 @@ static void handleServlocReq(uint32_t srcNode, uint32_t srcPort, const uint8_t *
     }
 }
 
+// ---- Lifted: Opd2515Motion.h ----
+static volatile uint32_t gPickup = 1u;         // screen.pickup; the setting may come before the sensors
+static volatile uint32_t gPickupAsleep = 0u;   // the system goes to sleep: the audio processor has to rest as well
+static volatile uint64_t gPickupSinceMs = 0ULL;
+static volatile uint32_t gPickupEarly = 0u;    // lifts that came too soon after the stream began, or after its end
+static volatile uint32_t gPickupFailed = 0u;   // requests to begin or end the stream that did not go out; the next change of the screen asks again
+
+static void pickupHeard(uint32_t count, int32_t milli) {
+    if (!opd2515_motion::isLift(count, milli)) return;
+    const uint64_t since = __atomic_load_n(&gPickupSinceMs, __ATOMIC_ACQUIRE);   // before the clock is read
+    if (!gSns->slots[kKindPickup].active || !opd2515_motion::settled(since, nowMs())) {
+        gPickupEarly = gPickupEarly + 1u;
+        return;
+    }
+    opd2515_buttons_wake_by_lift();
+}
+
 // ---- QMI SNS_CLIENT_SVC (0x190) RX Handler ----
 __attribute__((noinline))
 static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
@@ -585,6 +605,10 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
         }
         if (match == kKindHall && sl.lastValCount >= 1u) {
             processHallEvent(sl.lastVals[0], tMs, "adsp-meas");
+            continue;
+        }
+        if (match == kKindPickup) {
+            pickupHeard(sl.lastValCount, sl.lastVals[0]);
             continue;
         }
 
@@ -1997,6 +2021,9 @@ static void audioFrpcWorkerThread(void *, wait_result_t) {
 }
 
 // ---- SNS_CLIENT_SVC (0x190) Helpers ----
+static IOLock *gQmiLock = nullptr;   // qmiTxBuf and which streams run: the screen's switch, a sleep, a setting and the console all come here
+
+// Caller owns gQmiLock.
 static bool sendSnsQmi(uint32_t qlen) {
     uint32_t node = __atomic_load_n(&gSns->snsNode, __ATOMIC_ACQUIRE);
     uint32_t port = __atomic_load_n(&gSns->snsPort, __ATOMIC_ACQUIRE);
@@ -2005,6 +2032,7 @@ static bool sendSnsQmi(uint32_t qlen) {
 }
 
 static void snsProbeAllSuids() {
+    if (!gQmiLock) return;
     uint32_t node = __atomic_load_n(&gSns->snsNode, __ATOMIC_ACQUIRE);
     uint32_t port = __atomic_load_n(&gSns->snsPort, __ATOMIC_ACQUIRE);
     if (!node || !port) {
@@ -2014,9 +2042,12 @@ static void snsProbeAllSuids() {
     sm8845_usbcon_printf("[sns] probing %u SUIDs on node=%u port=0x%x...\r\n", kKindCount, node, port);
     for (uint32_t k = 0u; k < kKindCount; ++k) {
         gSns->slots[k].answered = false;
+        IOLockLock(gQmiLock);
         uint16_t txn = ++gSns->snsTxn;
         uint32_t qlen = buildSnsSuidQuery(txn, kKindNames[k], gSns->qmiTxBuf, sizeof(gSns->qmiTxBuf), kKindDefaultOnly[k]);
-        if (!sendSnsQmi(qlen)) {
+        const bool sent = sendSnsQmi(qlen);
+        IOLockUnlock(gQmiLock);
+        if (!sent) {
             sm8845_usbcon_printf("[sns] probe %s TX failed\r\n", kKindNames[k]);
             continue;
         }
@@ -2027,7 +2058,8 @@ static void snsProbeAllSuids() {
     }
 }
 
-static bool snsSetStream(uint32_t kind, bool enable, uint32_t hz) {
+// Caller owns gQmiLock.
+static bool snsSetStreamLocked(uint32_t kind, bool enable, uint32_t hz) {
     if (!gSns || kind >= kKindCount || !gSns->slots[kind].found) return false;
     SnsSlot &sl = gSns->slots[kind];
     uint16_t txn = ++gSns->snsTxn;
@@ -2042,6 +2074,25 @@ static bool snsSetStream(uint32_t kind, bool enable, uint32_t hz) {
     if (!sendSnsQmi(qlen)) return false;
     sl.active = enable;
     return true;
+}
+
+static bool snsSetStream(uint32_t kind, bool enable, uint32_t hz) {
+    if (!gQmiLock) return false;
+    IOLockLock(gQmiLock);
+    const bool ok = snsSetStreamLocked(kind, enable, hz);
+    IOLockUnlock(gQmiLock);
+    return ok;
+}
+
+static void pickupStream() {
+    if (!gSns || !gQmiLock) return;
+    IOLockLock(gQmiLock);
+    const bool want = opd2515_motion::streamWanted(gPickup != 0u, __atomic_load_n(&gPickupAsleep, __ATOMIC_SEQ_CST) != 0u, opd2515_buttons_is_screen_off() != 0);
+    if (gSns->slots[kKindPickup].found && want != gSns->slots[kKindPickup].active) {
+        __atomic_store_n(&gPickupSinceMs, nowMs(), __ATOMIC_RELEASE);
+        if (!snsSetStreamLocked(kKindPickup, want, 0u)) gPickupFailed = gPickupFailed + 1u;
+    }
+    IOLockUnlock(gQmiLock);
 }
 
 static void snsStartDefault(uint32_t hz) {
@@ -2092,6 +2143,7 @@ static void printStatus() {
                                  sl.samples, sl.lastVals[0], sl.lastVals[1], sl.lastVals[2], sl.lastAcc);
         }
     }
+    sm8845_usbcon_printf("[sns]   lifted: screen.pickup=%u too early=%u requests failed=%u (the others: btn status)\r\n", gPickup, gPickupEarly, gPickupFailed);
 }
 
 static void printRead() {
@@ -2171,6 +2223,7 @@ static void snsAutoStartThread(void *, wait_result_t) {
                 snsStartDefault(10u);
                 __atomic_store_n(&gSns->autoStartPhase, OPD_SNS_STARTED, __ATOMIC_RELEASE);
             }
+            pickupStream();   // the screen may be dark already
         }
         break;
     }
@@ -2184,8 +2237,9 @@ extern "C" void opd2515_sensors_init(void) {
     if (sInit) return;
     sInit = true;
     gSnsLock = IOLockAlloc();
+    gQmiLock = IOLockAlloc();
     gSns = static_cast<SensorState *>(IOMallocZero(sizeof(SensorState)));
-    if (!gSnsLock || !gSns) return;
+    if (!gSnsLock || !gQmiLock || !gSns) return;
 
     orientFilterInit(gSns->orientFilter);
     opd2515_aux::autoBrightnessInit(gSns->alsState, 55u);
@@ -2263,6 +2317,8 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
         snsStopAll();
     } else if (strcmp(sub, "read") == 0) {
         printRead();
+    } else if (strcmp(sub, "lift") == 0) {   // as if the hub had said it
+        pickupHeard(1u, 0);
     } else if (strcmp(sub, "orient") == 0 || strncmp(sub, "orient ", 7) == 0) {
         if (strncmp(sub, "orient ", 7) == 0) {
             const char *m = sub + 7;
@@ -2332,7 +2388,7 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
             opd2515_buttons_is_screen_off());
     } else {
         sm8845_usbcon_printf(
-            "\r\n[sns] commands: s6 sns <status|list|attach|detach|probe|start [hz]|stop|read|orient [...]|fake <...>|als <on|off|status|fake <lux>>|hall <on|off|status|fake_close|fake_open>>\r\n");
+            "\r\n[sns] commands: s6 sns <status|list|attach|detach|probe|start [hz]|stop|read|lift|orient [...]|fake <...>|als <on|off|status|fake <lux>>|hall <on|off|status|fake_close|fake_open>>\r\n");
     }
     return 1;
 }
@@ -2379,6 +2435,17 @@ extern "C" void opd2515_sensors_set_sleep(int sleeping) {
                                  gSns->wasLightActiveBeforeSleep ? 1u : 0u);
         }
     }
+    pickupStream();
+}
+
+extern "C" void opd2515_sensors_set_pickup(uint32_t on) {
+    __atomic_store_n(&gPickup, on, __ATOMIC_RELEASE);
+    pickupStream();
+}
+
+extern "C" void opd2515_sensors_pickup_asleep(int asleep) {
+    __atomic_store_n(&gPickupAsleep, asleep != 0 ? 1u : 0u, __ATOMIC_SEQ_CST);
+    pickupStream();
 }
 
 extern "C" uint32_t opd2515_sensors_get_cb_fsr(void) {

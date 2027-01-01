@@ -19,8 +19,10 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOService.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <libkern/c++/OSSerialize.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/errno.h>
@@ -30,6 +32,7 @@
 #include "Opd2515Sensors.h"
 #include "Opd2515Camera.h"
 #include "Opd2515ButtonsProto.h"
+#include "Opd2515Motion.h"
 
 extern "C" {
 int  reboot_kernel(int howto, char *message);
@@ -53,6 +56,8 @@ extern "C" void opd2515_battery_wake_if_slow(void);
 extern "C" void opd2515_flash_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
 extern "C" volatile uint64_t opd2515_ui_touch_abs;
+extern "C" volatile uint64_t opd2515_ui_hid_abs;
+extern "C" volatile uint64_t opd2515_ui_pulse_abs;
 extern "C" void opd2515_pmic_irq_init(uint32_t volDownPpid, void (*keyDown)(void));
 extern "C" int opd2515_pmic_keys_armed(void);
 
@@ -111,6 +116,7 @@ volatile uint32_t gSavedKeepalive = 45u;
 uint64_t gModeToken = opd_idle::kDefaultMode;
 uint64_t gScreenEpoch = 0, gLastWakeAbs = 0, gLastButtonAbs = 0;
 uint32_t gInputBusy = 0, gIdleBusy = 0, gManualTransitions = 0;
+uint32_t gLightAsked = 0;   // requests to light the screen, those that found it lit among them
 uint32_t gEnqueued = 0, gApplied = 0, gFailed = 0, gRejected = 0, gLastReject = 0;
 opd_idle::Request gIdleRequest = {}; // one owner from reservation through worker exit
 
@@ -328,6 +334,7 @@ uint32_t readLiveMask(uint8_t &ponSts, uint8_t &gpioSts, int &rcPon, int &rcGpio
 
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int opd2515_sleep_screen_later(void);   // Opd2515Sleep.cpp
+extern "C" int opd2515_sleep_on_its_way(void);
 extern "C" int  opd2515_buttons_is_screen_off(void);
 extern "C" int  opd2515_buttons_is_sleep_paced(void);
 
@@ -388,14 +395,19 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
     return panelOk;
 }
 
-void applyScreenOffState(bool wantOff, const char *reason, bool skipLock = false) {
-    if (!gScreenLock) return;
+// Returns the number of the screen's new state, 0 = this call has not switched it. `only`: out of no other state than this one.
+uint64_t applyScreenOffState(bool wantOff, const char *reason, bool skipLock = false, uint64_t only = 0ULL) {
+    if (!gScreenLock) return 0ULL;
     __atomic_fetch_add(&gManualTransitions, 1u, __ATOMIC_ACQ_REL);
     recordInput(); // invalidate any stale request, including a redundant Hall wake
+    if (!wantOff) __atomic_fetch_add(&gLightAsked, 1u, __ATOMIC_ACQ_REL);
     IOLockLock(gScreenLock);
-    applyScreenOffHardwareLocked(wantOff, reason, skipLock);
+    const uint32_t was = __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE);
+    if (only == 0ULL || only == __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE)) applyScreenOffHardwareLocked(wantOff, reason, skipLock);
+    const uint64_t made = was != __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) ? __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE) : 0ULL;
     IOLockUnlock(gScreenLock);
     __atomic_fetch_sub(&gManualTransitions, 1u, __ATOMIC_RELEASE);
+    return made;
 }
 
 // Poll without allocating the capture ring (get_caps would allocate it).
@@ -463,7 +475,8 @@ void idleWorker(void *, wait_result_t) {
 
 // Platform sleep (Opd2515Sleep.cpp). sleep_begin and sleep_poll run on the boot core with interrupts masked while every other core is off:
 // one observer read each, no lock, no print. Only a press that begins while asleep wakes; a key that cannot be read for 5 s does too.
-volatile uint32_t gWakeByPower = 0;
+volatile uint32_t gWakeByPower = 0;   // who asks for the screen; a lift counts only when nobody else does
+constexpr uint32_t kWakeKey = 1u, kWakeLift = 2u, kWakeAsked = 4u;
 bool gSleepSeenReleased = false;
 uint32_t gSleepReadErrs = 0;
 
@@ -542,6 +555,75 @@ void handleButtonTransition(uint32_t prev, uint32_t now, opd2515_buttons::Button
     }
 }
 
+// ---- Lifted (Opd2515Motion.h) ----
+// The sensor hub has seen it; everything here runs on the thread below.
+opd2515_motion::Lifts gLifts;
+uint32_t gLiftAnswers[static_cast<uint32_t>(opd2515_motion::Answer::kCount)];
+uint32_t gLiftNotNow = 0;                  // the system was going to sleep, or somebody else was faster
+struct { uint32_t dark, longer, macosOnly, taken; } gLiftEnds;   // what came of the light; macosOnly: made longer by HIDIdleTime alone
+
+// Is the lock screen there? XNU itself keeps this property of the registry's root, from the list of sessions that loginwindow and WindowServer send
+// (IOService::updateConsoleUsers), and it is true until the first login. Reading takes the entry's mutex. Not readable = not locked.
+bool lockScreen() {
+    OSObject *value = IORegistryEntry::getRegistryRoot()->copyProperty("IOConsoleLocked");
+    const bool locked = value == kOSBooleanTrue;
+    OSSafeReleaseNULL(value);
+    return locked;
+}
+// When macOS last heard of any input device. HIDIdleTime is no number but a function that writes one, without a lock (IOHIDSystem.cpp,
+// _idleTimeSerializerCallback); 0 there = nobody listens to events yet.
+uint64_t macosInputAbs() {
+    OSDictionary *match = IOService::serviceMatching("IOHIDSystem");
+    IOService *hid = match ? IOService::copyMatchingService(match) : nullptr;
+    OSObject *idle = hid ? hid->copyProperty("HIDIdleTime") : nullptr;
+    OSSerialize *text = idle ? OSSerialize::withCapacity(256) : nullptr;
+    const uint64_t ns = text && idle->serialize(text) ? opd2515_motion::numberIn(text->text()) : 0ULL, now = mach_absolute_time();
+    uint64_t ticks = 0;
+    nanoseconds_to_absolutetime(ns, &ticks);
+    OSSafeReleaseNULL(text);
+    OSSafeReleaseNULL(idle);
+    OSSafeReleaseNULL(hid);
+    OSSafeReleaseNULL(match);
+    return ns != 0ULL && ticks < now ? now - ticks : 0ULL;
+}
+// asked: gLightAsked before the call that lit it.
+void liftLit(uint64_t screen, uint32_t asked, bool locked) { gLifts.shown(screen, asked + 1u, locked, idleMs(mach_absolute_time())); }
+void liftAsks(bool key) {
+    uint8_t cover = 0, closed = 0;
+    opd2515_sensors_get_telemetry(nullptr, nullptr, nullptr, nullptr, &cover, &closed);
+    const auto answer = gLifts.ask({opd2515_buttons_is_screen_off() != 0, key, cover != 0u && closed != 0u,
+                                    __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE), idleMs(mach_absolute_time())});
+    if (answer != opd2515_motion::Answer::kLight) {
+        ++gLiftAnswers[static_cast<uint32_t>(answer)];
+        return;
+    }
+    const uint32_t asked = __atomic_load_n(&gLightAsked, __ATOMIC_ACQUIRE);
+    const uint64_t lit = applyScreenOffState(false, "lifted");
+    if (lit != 0ULL) liftLit(lit, asked, opd2515_motion::lockScreenShown(lockScreen(), opd2515_sleep_on_its_way() != 0));
+    else if (opd2515_buttons_is_screen_off()) gLifts.waits(asked + 1u);
+    else gLifts.later = false;
+    ++(lit != 0ULL ? gLiftAnswers[0] : gLiftNotNow);
+}
+void liftEnds() {
+    if (!gLifts.due(__atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE), __atomic_load_n(&gLightAsked, __ATOMIC_ACQUIRE), idleMs(mach_absolute_time()))) return;
+    uint64_t late = 0;
+    nanoseconds_to_absolutetime(opd2515_motion::kPulseLateMs * NSEC_PER_MSEC, &late);
+    opd2515_motion::Signs signs = {__atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE), __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE),
+                                   __atomic_load_n(&gLastButtonAbs, __ATOMIC_ACQUIRE), macosInputAbs(), 0ULL};
+    signs.pulse = __atomic_load_n(&opd2515_ui_pulse_abs, __ATOMIC_ACQUIRE);   // after the others
+    const uint64_t use = idleMs(opd2515_motion::lastUse(signs, late)), now = idleMs(mach_absolute_time());
+    if (gLifts.ends(lockScreen(), use, now)) {
+        gLifts.over(applyScreenOffState(true, "lifted, not used", false, gLifts.made));
+        ++gLiftEnds.dark;
+    } else if (gLifts.lit) {
+        ++gLiftEnds.longer;
+        signs.macos = 0ULL;
+        if (idleMs(opd2515_motion::lastUse(signs, late)) <= gLifts.atMs) ++gLiftEnds.macosOnly;
+    } else {
+        ++gLiftEnds.taken;
+    }
+}
+
 void buttonPollThread(void *, wait_result_t) {
     discoverButtonsReadOnly();
     uint32_t stableMask = 0, candMask = 0, candCnt = 0;
@@ -554,7 +636,10 @@ void buttonPollThread(void *, wait_result_t) {
         int rcP = 0, rcG = 0;
         const uint32_t keySeq = __atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE);
         uint32_t raw = readLiveMask(pon, gpio, rcP, rcG);
-        if (__atomic_exchange_n(&gWakeByPower, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        const uint32_t wake = __atomic_exchange_n(&gWakeByPower, 0u, __ATOMIC_ACQ_REL);
+        if (wake == kWakeLift) {
+            liftAsks(((raw | candMask | stableMask) & opd2515_buttons::kBtnPowerBit) != 0u || rcP != 0);
+        } else if (wake != 0u) {
             // The press that ended a system sleep turns the screen on; its release must not turn it off again.
             // Key not readable: take it as held, or its next good reading would look like a new press.
             if (rcP != 0) raw |= opd2515_buttons::kBtnPowerBit;
@@ -564,8 +649,16 @@ void buttonPollThread(void *, wait_result_t) {
             gBtn.hold.stableMask = raw;
             gBtn.hold.comboUsed = true;
             gBtn.pressMask = stableMask;
-            applyScreenOffState(false, "wake");
+            const uint32_t asked = __atomic_load_n(&gLightAsked, __ATOMIC_ACQUIRE);
+            const bool key = (wake & kWakeKey) != 0u || (raw & opd2515_buttons::kBtnPowerBit) != 0u;   // a volume key is nobody
+            if (key || !gLifts.alone(asked)) {   // else the sleep only found the light of a lift
+                const uint64_t lit = applyScreenOffState(false, "wake");
+                // The lift that came on the way into this sleep, see lockScreenShown().
+                if (!key && gLifts.comes(asked) && lit != 0ULL) liftLit(lit, asked, false);
+                else gLifts.somebody();
+            }
         }
+        liftEnds();
         const uint64_t nowNs = btnNowNs();
         gBtn.polls++;
         gBtn.lastPonSts = pon;
@@ -589,7 +682,11 @@ void buttonPollThread(void *, wait_result_t) {
             uint32_t prev = stableMask;
             stableMask = candMask;
             gBtn.pressMask = stableMask;
+            // While a lift has lit the screen the volume keys only count as a use (gLastButtonAbs); the power key's own switch shows by itself.
+            const bool lights = (stableMask & ~prev & opd2515_buttons::kBtnPowerBit) != 0u && gLifts.pressLights(idleMs(mach_absolute_time()));
+            if (!gLifts.lit && ((stableMask ^ prev) & opd2515_buttons::kBtnPowerBit) != 0u) gLifts.somebody();
             handleButtonTransition(prev, stableMask, gBtn.hold, nowNs);
+            if (lights) gBtn.hold.comboUsed = true;   // its release must not switch it off again
         }
         const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
         const uint32_t lpMs = __atomic_load_n(&gBtn.longPressMs, __ATOMIC_ACQUIRE);
@@ -648,6 +745,10 @@ void btnCmdWorker(void *, wait_result_t) {
             gBtn.pwrCount, gBtn.volUpCount, gBtn.volDownCount, kPmNames[pm],
             __atomic_load_n(&gBtn.longPressMs, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE), gBtn.swapVol, gBtn.dynamicVol, gBtn.displayRot * 90u);
+        sm8845_usbcon_printf("[btn] lifted: lit=%u, was lit=%u power key down or not readable=%u cover closed=%u unused too often=%u not now=%u\r\n",
+                             gLiftAnswers[0], gLiftAnswers[1], gLiftAnswers[2], gLiftAnswers[3], gLiftAnswers[4], gLiftNotNow);
+        sm8845_usbcon_printf("[btn] lifted, then: dark=%u longer=%u (by HIDIdleTime alone=%u) somebody's=%u | ours=%u unused in a row=%u lock screen=%u\r\n",
+                             gLiftEnds.dark, gLiftEnds.longer, gLiftEnds.macosOnly, gLiftEnds.taken, gLifts.lit, gLifts.unused, lockScreen());
     } else if (mode == kCmdScan) {
         // Dump all SID 0 and SID 1 APIDs matching PON/GPIO ranges purely read-only
         volatile uint8_t *cmap = nullptr, *own = nullptr;
@@ -924,7 +1025,18 @@ extern "C" int opd2515_buttons_sleep_poll(void) {
 }
 
 extern "C" void opd2515_buttons_wake_by_power(void) {
-    __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWakeByPower, kWakeKey, __ATOMIC_RELEASE);
+    keyDown();
+}
+
+// The end of a sleep that found the screen lit, or in which it was asked for: gLightAsked knows by whom.
+extern "C" void opd2515_buttons_wake_asked(void) {
+    __atomic_or_fetch(&gWakeByPower, kWakeAsked, __ATOMIC_ACQ_REL);
+    keyDown();
+}
+
+extern "C" void opd2515_buttons_wake_by_lift(void) {
+    __atomic_or_fetch(&gWakeByPower, kWakeLift, __ATOMIC_ACQ_REL);
     keyDown();
 }
 

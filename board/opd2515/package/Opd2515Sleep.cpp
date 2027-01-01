@@ -116,8 +116,10 @@ void opd2515_buttons_sleep_begin(void);
 int opd2515_buttons_sleep_poll(void);
 int opd2515_buttons_sleep_pending(void);
 void opd2515_buttons_wake_by_power(void);
+void opd2515_buttons_wake_asked(void);
 int opd2515_sleep_screen_later(void);
 int opd2515_touch_tap_pending(void);
+void opd2515_sensors_pickup_asleep(int asleep);
 void sm8845_ufs_coherent_check(void);              // kernel patch 0081
 extern unsigned int opd2515_sleep_ready;           // kernel patch 0050: macOS is refused every sleep until this is 1
 }
@@ -152,7 +154,10 @@ static_assert(kSaysAgain != OpdPmicTap, "both are answers in gPollSays");
 constexpr int32_t kSaysEmpty = 8;      // nobody either: the battery is empty, and awake the system can go off in order
 volatile uint32_t gDown;               // the parts are put to rest: from the system's message to its end
 volatile uint32_t gWaking;             // comeUp() is at work
-volatile uint32_t gScreenWanted;       // the power key, the cover, a charger or a double tap asked for the screen meanwhile
+volatile uint32_t gScreenWanted;       // the power key, the cover, a charger, a double tap or a lift asked for the screen meanwhile
+constexpr uint32_t kAskedFor = 1u, kLitAlready = 2u, kKeyFell = 3u;
+// The light that the sleep has found is out again, a lift's after its eight seconds or by a second press of the key: nobody waits for the screen then.
+bool lightGone(uint32_t wanted) { return wanted == kLitAlready && opd2515_buttons_is_screen_off() != 0; }
 volatile int32_t gPinWaits;            // a wake pin fired while the last cores went off
 volatile uint32_t gCut;                // enum Cut of Opd2515SleepPlan.h: what is left of the plan when the cores go off
 volatile uint32_t gCutRow;             // so many shallow sleeps one after the other: each lasts longer than the one before
@@ -385,7 +390,8 @@ void prepare(void) {
     gAlarmRc = gAlarmS ? opd2515_pmic_alarm(gAlarmS) : 1;
     const bool rest = othersRest();
     opd2515_buttons_sleep_begin();
-    if (opd2515_buttons_sleep_pending() != 0) gScreenWanted = 1u;
+    if (lightGone(gScreenWanted)) gScreenWanted = 0u;
+    if (opd2515_buttons_sleep_pending() != 0) gScreenWanted = kKeyFell;
     readModes(gModeBefore);
     opd2515_tap_sleep_snapshot(0);
     gPinWaits = opd2515_plug_or_cover_pending();
@@ -581,6 +587,7 @@ void goDown(void) {
     __atomic_store_n(&gScreenWanted, 0u, __ATOMIC_SEQ_CST);
     if (__atomic_exchange_n(&gDown, 1u, __ATOMIC_SEQ_CST) != 0u) return;
     __atomic_fetch_add(&gWillSleep, 1u, __ATOMIC_RELAXED);
+    opd2515_sensors_pickup_asleep(1);   // early: the audio processor has to rest before the bus votes go (othersRest)
     gCut = 0u;
     gDepthNow = gDepth;
     gEntriesBefore = armcpu_sleep_stats.entries;
@@ -588,7 +595,8 @@ void goDown(void) {
     gVideoRc = gVideoRest == 0u ? 1 : gVideoRest == 2u ? -1 : opd2515_video_sleep(1);
     opd2515_aod_before_sleep();
     gDispRc[0] = gDispOff && gDepthNow == 3u ? opd2515_dpu_power_save() : 1;
-    if (opd2515_buttons_is_screen_off() == 0) __atomic_store_n(&gScreenWanted, 1u, __ATOMIC_SEQ_CST);   // a key press lit it just before this
+    uint32_t nobody = 0u;   // a key press or a lift has lit it just before this
+    if (opd2515_buttons_is_screen_off() == 0) (void)__atomic_compare_exchange_n(&gScreenWanted, &nobody, kLitAlready, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     // Charging while everything still works: nobody follows a fast charging session in the sleep. With a charger the sleep is short, so that
     // somebody looks at the battery.
     gCharging = opd2515_fastchg_sleep(1) != 0 ? 1u : 0u;
@@ -681,11 +689,12 @@ void comeUp(const char *how) {
     // From here on a request for the screen is carried out at once again; one that came meanwhile follows below.
     __atomic_store_n(&gDown, 0u, __ATOMIC_SEQ_CST);
     gEntriesSeen = armcpu_sleep_stats.entries;
-    const bool wanted = __atomic_exchange_n(&gScreenWanted, 0u, __ATOMIC_SEQ_CST) != 0u;
+    const uint32_t asked = __atomic_exchange_n(&gScreenWanted, 0u, __ATOMIC_SEQ_CST);
+    const bool gone = lightGone(asked), wanted = asked != 0u && !gone;
     const uint32_t reason = armcpu_sleep_stats.last_reason;
     const bool slept = armcpu_sleep_stats.entries != gEntriesBefore;
     using opd2515_sleep::Reason;
-    const Reason who = reason == kReasonTimer ? (ours ? Reason::kTimerLongest : Reason::kTimerTest) : reason != kReasonSource ? Reason::kNone :
+    const Reason who = gone ? Reason::kAgain : reason == kReasonTimer ? (ours ? Reason::kTimerLongest : Reason::kTimerTest) : reason != kReasonSource ? Reason::kNone :
                        gPollSays == OpdPmicAlarm ? Reason::kAlarm : gPollSays == kSaysAgain || gPollSays == kSaysEmpty ? Reason::kAgain :
                        gPollSays == OpdPmicTap ? Reason::kTouch : Reason::kKey;
     const opd2515_sleep::Wake wake = opd2515_sleep::wakeOf(slept, wanted, who);
@@ -693,10 +702,13 @@ void comeUp(const char *how) {
     if (slept) gCutRow = opd2515_sleep::nextRow(gCutRow, gCut, who);
     // Whoever woke it is a person at the tablet (or a test): ask for a full wake, or the system goes back to sleep in the dark.
     if (wake.active && root) root->requestUserActive(root, who == Reason::kKey || who == Reason::kTouch ? personName() : "opd2515 wake timer");
-    if (wake.screen) opd2515_buttons_wake_by_power();   // the timer wake exists for tests: the panel stays off then
+    // The timer wake exists for tests: the panel stays off then.
+    if (wake.screen) asked == kAskedFor || asked == kLitAlready ? opd2515_buttons_wake_asked() : opd2515_buttons_wake_by_power();
     (void)opd2515_video_sleep(0);   // before the radios: whoever has pictures for it waits until here, and Wi-Fi may take seconds
     (void)opd2515_bt_sleep(0);
     (void)opd2515_audio_sleep(0);
+    opd2515_sensors_pickup_asleep(0);
+    if (__atomic_load_n(&gDown, __ATOMIC_SEQ_CST) != 0u) opd2515_sensors_pickup_asleep(1);   // goDown() did not wait for the end of this
     opd2515_wifi_net_sleep(0);
     IOLog("opd2515 sleep: woke by %s after %llu ms (slept=%d, %s)\n", wokeBy(reason), counterMs(armcpu_sleep_stats.asleep_ticks), slept, how);
     sm8845_usbcon_printf("\r\n[slp] woke by %s after %llu ms (slept=%d, %s, charger watched %d seen %d)\r\n", wokeBy(reason),
@@ -946,7 +958,7 @@ int cmdSlp(const char *line) {
 // From the screen's switch (Opd2515Buttons.cpp): 1 = not now, the tablet is going to sleep. It is remembered, the system wakes as soon as it can.
 extern "C" int opd2515_sleep_screen_later(void) {
     if (__atomic_load_n(&gDown, __ATOMIC_SEQ_CST) == 0u) return 0;
-    __atomic_store_n(&gScreenWanted, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gScreenWanted, kAskedFor, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&gDown, __ATOMIC_SEQ_CST) == 0u) return 0;   // awake again meanwhile (twice "on" does no harm)
     if (gPollFixed == 0u) {   // the sleep looks at once, not after 10 s
         gPollMs = kPollMs;

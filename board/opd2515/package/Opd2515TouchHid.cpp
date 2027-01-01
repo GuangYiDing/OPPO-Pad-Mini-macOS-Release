@@ -53,6 +53,7 @@ extern int  opd2515_buttons_is_screen_off(void);
 extern void opd2515_gov_wake_on_input(uint64_t nowAbs);
 volatile uint64_t opd2515_ui_touch_abs      = 0;
 volatile uint64_t opd2515_ui_hid_abs        = 0;
+volatile uint64_t opd2515_ui_pulse_abs      = 0;   // the wake's own key and nudge (type 3): through since then, ~0 = on their way
 volatile uint64_t opd2515_last_hid_inject_us = 0;
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -1178,6 +1179,7 @@ void kbdWorkerThread(void *, wait_result_t) {
         } else if (ev.type == 3) {
             // type == 3: full macOS Display Sleep wake (PM user activity + benign F19 tap + 1px AbsPointer nudge)
             reportPmUserActivity();
+            __atomic_store_n(&opd2515_ui_pulse_abs, ~0ULL, __ATOMIC_RELEASE);
             k->sendKeyReport(0, 0x6eu); // F19: non-modifier real key, zero HUD/text side effects
             IOSleep(15);
             k->sendKeyReport(0, 0);
@@ -1187,6 +1189,7 @@ void kbdWorkerThread(void *, wait_result_t) {
                 m->sendMouseFrame(false, 840, 1260);
             }
             lastKeepaliveAbs = mach_absolute_time();
+            __atomic_store_n(&opd2515_ui_pulse_abs, lastKeepaliveAbs, __ATOMIC_RELEASE);
             __atomic_fetch_add(&gWakeCount, 1u, __ATOMIC_RELAXED);
         } else if (ev.type == 4) {
             // type == 4: publish updated Opd2515TouchMode/Seq to IORegistry & notify user-space UI
