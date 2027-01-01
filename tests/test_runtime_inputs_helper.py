@@ -1303,6 +1303,137 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.mod.validate_gpu_addon(bad)
 
+    def test_ota_gpu_bundles_fresh_music_bridge_and_corefp_helper_and_registers_cdhashes(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime = root / "UniXNU" / mod.RUNTIME_REL
+            runtime.mkdir(parents=True)
+            make_synthetic_trust_bundle(runtime / "opd2515-owner-trust-gpu.bundle", [[b"\x01" * 20]])
+            make_synthetic_addon(
+                runtime / "opd2515-gpu-addon.bin",
+                [
+                    ("GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json", 0o644, b'{"component":"x"}'),
+                    ("sbin/BlueTool", 0o755, b"BT"),
+                    ("lib/libunixnu_music_bridge.dylib", 0o755, b"\xcf\xfa\xed\xfeOLDMB"),
+                    ("bin/unixnu-corefp-helper", 0o755, b"\xcf\xfa\xed\xfeOLDCFP"),
+                ],
+            )
+            board = root / "board"
+            for rel in ("tools/music-bridge/build.py", "tools/corefp-helper/build.py"):
+                p = board / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# stub\n", encoding="utf-8")
+
+            appended: list[list[str]] = []
+            new_mb = b"\xcf\xfa\xed\xfeNEWMB"
+            new_cfp = b"\xcf\xfa\xed\xfeNEWCFP"
+            fake_cdhashes = {
+                new_mb: "aa" * 20,
+                new_cfp: "bb" * 20,
+            }
+
+            def fake_run(cmd, **_kwargs):
+                script = Path(cmd[1]).name
+                if script == "build.py" and "music-bridge" in str(cmd[1]):
+                    out = Path(cmd[2])
+                    (out / "lib").mkdir(parents=True, exist_ok=True)
+                    (out / "agents").mkdir(parents=True, exist_ok=True)
+                    (out / "lib/libunixnu_music_bridge.dylib").write_bytes(new_mb)
+                    (out / "agents/org.unixnu.music-sidecar.plist").write_bytes(b"<plist/>")
+                elif script == "build.py" and "corefp-helper" in str(cmd[1]):
+                    out = Path(cmd[2])
+                    (out / "bin").mkdir(parents=True, exist_ok=True)
+                    (out / "daemons").mkdir(parents=True, exist_ok=True)
+                    (out / "bin/unixnu-corefp-helper").write_bytes(new_cfp)
+                    (out / "daemons/org.unixnu.corefp-helper.plist").write_bytes(b"<plist/>")
+                elif script == "addon-add-dir.py":
+                    src_addon, dst_addon = Path(cmd[2]), Path(cmd[3])
+                    entries = [(n, 0o755, b) for n, _, b in mod._addon_records(src_addon)]
+                    it = iter(cmd[4:])
+                    for prefix, dir_str in zip(it, it):
+                        for f in sorted(Path(dir_str).iterdir()):
+                            entries.append((f"{prefix}/{f.name}", 0o755, f.read_bytes()))
+                    make_synthetic_addon(dst_addon, entries)
+                elif script == "trust-append-module.py":
+                    appended.append(cmd[4:])
+                    shutil.copyfile(cmd[2], cmd[3])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            stage = root / "stage"
+            stage.mkdir()
+            with patch.object(mod.sys, "platform", "darwin"), \
+                    patch.object(mod.subprocess, "check_output", return_value="x\n"), \
+                    patch.object(mod.subprocess, "run", side_effect=fake_run), \
+                    patch.object(mod, "_codesign_cdhash", side_effect=lambda p: fake_cdhashes[p.read_bytes()]):
+                addon, _trust = mod.prepare_ota_gpu(root / "UniXNU", board, stage, None)
+
+            entries = {n: b for n, _, b in mod._addon_records(addon)}
+            self.assertEqual(entries["sbin/BlueTool"], b"BT")
+            self.assertEqual(entries["lib/libunixnu_music_bridge.dylib"], new_mb)
+            self.assertEqual(entries["bin/unixnu-corefp-helper"], new_cfp)
+            self.assertEqual(appended, [["aa" * 20, "bb" * 20]])
+
+    def test_ota_gpu_restage_with_local_corefp_dir_replaces_without_duplicates(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime = root / "UniXNU" / mod.RUNTIME_REL
+            runtime.mkdir(parents=True)
+            make_synthetic_trust_bundle(runtime / "opd2515-owner-trust-gpu.bundle", [[b"\x01" * 20]])
+            make_synthetic_addon(
+                runtime / "opd2515-gpu-addon.bin",
+                [
+                    ("GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json", 0o644, b'{"component":"x"}'),
+                    ("sbin/BlueTool", 0o755, b"BT"),
+                    ("lib/corefp/libCoreFP.so", 0o644, b"\x7fELFOLD"),
+                ],
+            )
+            board = root / "board"
+            for rel in ("tools/music-bridge/build.py", "tools/corefp-helper/build.py"):
+                p = board / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# stub\n", encoding="utf-8")
+            local_cfp = root / "local-corefp"
+            local_cfp.mkdir()
+            (local_cfp / "libCoreFP.so").write_bytes(b"\x7fELFNEW")
+
+            def fake_run(cmd, **_kwargs):
+                script = Path(cmd[1]).name
+                if script == "build.py" and "music-bridge" in str(cmd[1]):
+                    out = Path(cmd[2])
+                    (out / "lib").mkdir(parents=True, exist_ok=True)
+                    (out / "agents").mkdir(parents=True, exist_ok=True)
+                    (out / "lib/libunixnu_music_bridge.dylib").write_bytes(b"\xcf\xfa\xed\xfeMB")
+                elif script == "build.py" and "corefp-helper" in str(cmd[1]):
+                    out = Path(cmd[2])
+                    (out / "bin").mkdir(parents=True, exist_ok=True)
+                    (out / "daemons").mkdir(parents=True, exist_ok=True)
+                    (out / "bin/unixnu-corefp-helper").write_bytes(b"\xcf\xfa\xed\xfeCFP")
+                elif script == "addon-add-dir.py":
+                    src_addon, dst_addon = Path(cmd[2]), Path(cmd[3])
+                    entries = [(n, 0o755, b) for n, _, b in mod._addon_records(src_addon)]
+                    it = iter(cmd[4:])
+                    for prefix, dir_str in zip(it, it):
+                        for f in sorted(Path(dir_str).iterdir()):
+                            entries.append((f"{prefix}/{f.name}", 0o755, f.read_bytes()))
+                    make_synthetic_addon(dst_addon, entries)
+                elif script == "trust-append-module.py":
+                    shutil.copyfile(cmd[2], cmd[3])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            stage = root / "stage"
+            stage.mkdir()
+            with patch.dict(mod.os.environ, {"UNIXNU_COREFP_LOCAL_DIR": str(local_cfp)}), \
+                    patch.object(mod.sys, "platform", "darwin"), \
+                    patch.object(mod.subprocess, "check_output", return_value="x\n"), \
+                    patch.object(mod.subprocess, "run", side_effect=fake_run), \
+                    patch.object(mod, "_codesign_cdhash", return_value="cc" * 20):
+                addon, _trust = mod.prepare_ota_gpu(root / "UniXNU", board, stage, None)
+
+            entries = {n: b for n, _, b in mod._addon_records(addon)}
+            self.assertEqual(entries["lib/corefp/libCoreFP.so"], b"\x7fELFNEW")
+
 
 if __name__ == "__main__":
     unittest.main()
