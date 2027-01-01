@@ -40,12 +40,14 @@ def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
         path = shutil.which(name)
         if not path:
             raise unittest.SkipTest(f"JDK tool {name} not available on host")
+        resolved[name] = path
+    for name, path in resolved.items():
         probe_flag = "-help" if name == "keytool" else "-version"
         probe = subprocess.run(
             [path, probe_flag],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=30,
         )
         if probe.returncode:
             # Only the system stub's explicit missing-runtime result is optional.
@@ -56,7 +58,6 @@ def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
                     and Path(path).resolve() == Path("/usr/bin", name).resolve()):
                 raise unittest.SkipTest(f"JDK runtime for {name} not available on host")
             probe.check_returncode()
-        resolved[name] = path
     return resolved
 
 
@@ -538,6 +539,7 @@ class AndroidOsSwitchTests(unittest.TestCase):
         return_value=subprocess.CompletedProcess(args=["/usr/bin/javac", "-version"], returncode=0),
     )
     def test_missing_keytool_skips_cleanly(self, _run, _which) -> None:
+        _run.side_effect = subprocess.TimeoutExpired(["javac", "-version"], 5)
         with self.assertRaises(unittest.SkipTest):
             _require_usable_jdk_tools("javac", "keytool")
 
@@ -552,6 +554,11 @@ class AndroidOsSwitchTests(unittest.TestCase):
         return_value=subprocess.CompletedProcess(args=["tool", "-version"], returncode=0),
     )
     def test_working_javac_and_keytool_proceed(self, run_mock, _which) -> None:
+        def cold_start(args, *, timeout, **kwargs):
+            if timeout < 6:
+                raise subprocess.TimeoutExpired(args, timeout)
+            return subprocess.CompletedProcess(args, 0)
+        run_mock.side_effect = cold_start
         self.assertEqual(
             _require_usable_jdk_tools("javac", "keytool"),
             {"javac": "/jdk/bin/javac", "keytool": "/jdk/bin/keytool"},
