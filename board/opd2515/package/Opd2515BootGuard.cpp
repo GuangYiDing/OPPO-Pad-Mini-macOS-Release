@@ -42,6 +42,8 @@ void sm8845_usbcon_psci_reset(void);
 void sm8845_usbcon_register_leaving(void (*fn)(void));
 int  opd2515_sdam71_read_u32(uint8_t off, uint32_t *outVal, uint8_t *outSizeByte, uint8_t *outWrOk);
 int  opd2515_sdam71_write_u32_bg(uint32_t newVal, uint32_t *outReadback);
+int  opd2515_sdam71_write_u32_orient(uint32_t newVal, uint32_t *outReadback);
+extern volatile uint32_t opd2515_touch_rotation;
 
 typedef int (*opd_bg_proc_iter_fn)(proc_t, void *);
 extern int proc_iterate(unsigned int flags, opd_bg_proc_iter_fn callout, void *arg,
@@ -78,6 +80,9 @@ struct BgDriverState {
     volatile uint32_t cmdArg;
     bool             monitorRunning;
     bool             monitorInited;
+    volatile uint32_t orientSeenFromOs;
+    volatile uint32_t orientForeign;
+    volatile uint32_t lastOrientRaw;
 };
 
 static BgDriverState gBg = {};
@@ -330,6 +335,60 @@ void launchBgCmd(uint32_t req, uint32_t arg) {
     }
 }
 
+// Persist macOS display rotation (0..3 CW) to PMK8550 sdam@7100@0xb4..0xb7
+// so UniXNU.efi boots in the same orientation on next restart/power-on.
+// Serialized under gBg.lock (lock order gBg.lock -> rtcLock, never sleeps) and
+// re-reads opd2515_touch_rotation under the lock so concurrent setReport /
+// bgLeaving / bgSwitching calls can never write a stale rotation or desync
+// gBg.lastOrientRaw from hardware SDAM.
+__attribute__((noinline))
+int saveOrientationToSdam(const char *why) {
+    if (gBg.lock) {
+        IOLockLock(gBg.lock);
+    }
+    const uint8_t wantRot = static_cast<uint8_t>(__atomic_load_n(&opd2515_touch_rotation, __ATOMIC_ACQUIRE) & 3u);
+    const uint32_t wantRaw = orientPack(wantRot);
+    if (__atomic_load_n(&gBg.orientForeign, __ATOMIC_ACQUIRE) != 0u) {
+        if (gBg.lock) IOLockUnlock(gBg.lock);
+        return -2;
+    }
+    if (__atomic_load_n(&gBg.lastOrientRaw, __ATOMIC_ACQUIRE) == wantRaw) {
+        if (gBg.lock) IOLockUnlock(gBg.lock);
+        return 0;
+    }
+    uint32_t curRaw = 0u;
+    uint8_t sz = 0u, wr = 0u;
+    if (opd2515_sdam71_read_u32(kSdamOrientOffCell, &curRaw, &sz, &wr) != 0 ||
+        sz != kSdamBgExpectedSize || wr == 0u) {
+        if (gBg.lock) IOLockUnlock(gBg.lock);
+        return -1;
+    }
+    if (orientClassify(curRaw) == kBgCellForeign) {
+        const bool firstForeign = (__atomic_exchange_n(&gBg.orientForeign, 1u, __ATOMIC_ACQ_REL) == 0u);
+        if (gBg.lock) IOLockUnlock(gBg.lock);
+        if (firstForeign) {
+            sm8845_usbcon_printf("\r\n[boot-guard] REFUSED orient (%s): sdam@71b4=0x%08x is foreign!\r\n",
+                                 why ? why : "?", curRaw);
+        }
+        return -2;
+    }
+    uint32_t newRaw = 0u;
+    if (!orientComputeWrite(curRaw, wantRot, &newRaw)) {
+        __atomic_store_n(&gBg.lastOrientRaw, curRaw, __ATOMIC_RELEASE);
+        if (gBg.lock) IOLockUnlock(gBg.lock);
+        return 0;
+    }
+    uint32_t rb = 0u;
+    const int rc = opd2515_sdam71_write_u32_orient(newRaw, &rb);
+    if (rc == 0) {
+        __atomic_store_n(&gBg.lastOrientRaw, rb, __ATOMIC_RELEASE);
+    }
+    if (gBg.lock) {
+        IOLockUnlock(gBg.lock);
+    }
+    return rc;
+}
+
 // The tablet restarts in a moment: a write that failed is tried again at once.
 void confirmNow(const char *why) {
     for (unsigned turn = 0; turn < 3u && doConfirmHealthy(why) != 0; ++turn) IOSleep(10);
@@ -337,13 +396,21 @@ void confirmNow(const char *why) {
 
 // Before the serial console or kern.opd2515_reboot_gbl (switch to Android) restarts, in the thread that does it.
 void bgSwitching(void) {
+    if (__atomic_load_n(&gBg.orientSeenFromOs, __ATOMIC_ACQUIRE) != 0u) {
+        (void)saveOrientationToSdam("switch");
+    }
     if (bgConfirmOnReset(gBg.wdog)) confirmNow("switch");
 }
 
 // Called by IOPMrootDomain in the thread that restarts, before the drivers are stopped.
 IOReturn bgLeaving(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
-    if ((message == kIOMessageSystemWillRestart || message == kIOMessageSystemWillPowerOff) && bgConfirmOnLeaving(gBg.wdog)) {
-        confirmNow("ordered restart");
+    if (message == kIOMessageSystemWillRestart || message == kIOMessageSystemWillPowerOff) {
+        if (__atomic_load_n(&gBg.orientSeenFromOs, __ATOMIC_ACQUIRE) != 0u) {
+            (void)saveOrientationToSdam("leaving");
+        }
+        if (bgConfirmOnLeaving(gBg.wdog)) {
+            confirmNow("ordered restart");
+        }
     }
     return kIOReturnSuccess;
 }
@@ -389,16 +456,18 @@ void bgMonitorThread(void *, wait_result_t) {
         gBg.initialRaw = gBg.lastRaw;
         bgWatchdogInit(gBg.wdog, gBg.sdamOk ? gBg.lastRaw : 0u, timeoutSec);
 
+        if (!IOService::getPMRootDomain() || !registerPrioritySleepWakeInterest(bgLeaving, nullptr, nullptr)) {
+            if (gBg.wdog.armed) {
+                sm8845_usbcon_printf("\r\n[boot-guard] no message about a restart: a restart in the first %us counts as a failed start\r\n",
+                                     kBgSettleUptimeS);
+            }
+        }
         if (gBg.wdog.armed) {
             BgRecord rec = {};
             (void)bgUnpack(gBg.lastRaw, &rec);
             sm8845_usbcon_printf(
                 "\r\n[boot-guard] ARMED: slot=%s fails=%u timeout=%us (waiting for WindowServer...)\r\n",
                 slotName(rec.slot), rec.failCount, gBg.wdog.timeoutSec);
-            if (!IOService::getPMRootDomain() || !registerPrioritySleepWakeInterest(bgLeaving, nullptr, nullptr)) {
-                sm8845_usbcon_printf("\r\n[boot-guard] no message about a restart: a restart in the first %us counts as a failed start\r\n",
-                                     kBgSettleUptimeS);
-            }
         }
     }
     bool looksItself = false;
@@ -562,6 +631,12 @@ extern "C" int opd2515_boot_guard_ctl(int op) {
     if (op == 1) return doConfirmHealthy("sysctl");
     if (op == 2) return doResetCell();
     return -22; // EINVAL
+}
+
+extern "C" void opd2515_boot_guard_save_rotation(uint32_t rot) {
+    (void)rot;
+    __atomic_store_n(&gBg.orientSeenFromOs, 1u, __ATOMIC_RELEASE);
+    (void)saveOrientationToSdam("hid");
 }
 
 extern "C" void opd2515_boot_guard_init(void) {

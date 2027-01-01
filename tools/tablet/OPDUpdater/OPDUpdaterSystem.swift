@@ -21,6 +21,7 @@ public enum OPDUpdaterSysError: Error, LocalizedError {
     case invalidPackage(String)
     case rootRequired(String)
     case codeSignFailed(String)
+    case trustBindingMismatch(String)
     case networkFailed(String)
     case rateLimited(OPDGitHubRateLimitInfo)
     case stateInvalid(String)
@@ -37,6 +38,7 @@ public enum OPDUpdaterSysError: Error, LocalizedError {
         case .invalidPackage(let msg): return "Invalid OTA package: \(msg)"
         case .rootRequired(let msg): return "Root privilege or opd-updaterd required: \(msg)"
         case .codeSignFailed(let msg): return "Companion code-signature check failed: \(msg)"
+        case .trustBindingMismatch(let msg): return "Companion TrustCache CDHash binding mismatch: \(msg)"
         case .networkFailed(let msg): return "GitHub Releases request failed: \(msg)"
         case .rateLimited(let info): return info.formattedMessage()
         case .stateInvalid(let msg): return msg
@@ -948,6 +950,20 @@ public final class OPDLocalPackage {
         if let source = manifest.sourceBuild {
             map[source.sourceTarballAsset] = dir.appendingPathComponent(source.sourceTarballAsset)
         }
+        if let pb = manifest.prebuiltUnlinked {
+            if !pb.kernelObjsAsset.isEmpty {
+                let p = dir.appendingPathComponent(pb.kernelObjsAsset)
+                if FileManager.default.fileExists(atPath: p.path) { map[pb.kernelObjsAsset] = p }
+            }
+            if !pb.manifestAsset.isEmpty {
+                let p = dir.appendingPathComponent(pb.manifestAsset)
+                if FileManager.default.fileExists(atPath: p.path) { map[pb.manifestAsset] = p }
+            }
+            if !pb.bootAsset.isEmpty {
+                let p = dir.appendingPathComponent(pb.bootAsset)
+                if FileManager.default.fileExists(atPath: p.path) { map[pb.bootAsset] = p }
+            }
+        }
         for app in manifest.companions {
             let p = dir.appendingPathComponent(app.assetName)
             if FileManager.default.fileExists(atPath: p.path) { map[app.assetName] = p }
@@ -1295,7 +1311,7 @@ public enum OPDLocalBuilderBridge {
         }
     }
 
-    public static func checkBuilder(_ sb: OPDOtaSourceBuild) -> OPDLocalBuilderCheck {
+    private static func checkBuilder(mode: String) -> OPDLocalBuilderCheck {
         guard let script = builderScriptPath() else {
             return OPDLocalBuilderCheck(
                 ready: false,
@@ -1306,7 +1322,7 @@ public enum OPDLocalBuilderBridge {
         do {
             let out = try OPDProcessRunner.run(
                 preferredPythonPath(),
-                ["-B", script, "check", "--workspace", workspaceURL.path, "--json"]
+                ["-B", script, "check", "--workspace", workspaceURL.path, "--mode", mode, "--json"]
             )
             if let data = out.stdout.data(using: .utf8),
                let parsed = try? JSONDecoder().decode(CheckResultJSON.self, from: data) {
@@ -1328,6 +1344,14 @@ public enum OPDLocalBuilderBridge {
                 remediation: OPDL10n.s(en: "Please confirm that python3 and Xcode CLT are installed on this machine.", zh: "请确认本机已安装 python3 与 Xcode CLT。")
             )
         }
+    }
+
+    public static func checkBuilder(_ sb: OPDOtaSourceBuild) -> OPDLocalBuilderCheck {
+        return checkBuilder(mode: "source-build")
+    }
+
+    public static func checkPrebuiltBuilder(_ pb: OPDOtaPrebuiltUnlinked) -> OPDLocalBuilderCheck {
+        return checkBuilder(mode: "prebuilt-unlinked")
     }
 
     public static func initBuilder(
@@ -1420,24 +1444,93 @@ public enum OPDLocalBuilderBridge {
     public static func buildFromSourceTarball(
         tarballURL: URL,
         cameraKit: URL? = nil,
+        expectedCameraCdhash: String = "",
         unixnuCommit: String,
         release: String = "",
         gitSha: String = "",
         outDir: URL,
         onProgress: ((OPDProgressEvent) -> Void)?
     ) throws -> (kernelArgs: String, components: [OPDOtaComponent], localURLs: [String: URL]) {
+        return try invokeLocalBuilder(
+            subcommand: "build",
+            tarballURL: tarballURL,
+            prebuiltKernelObjs: nil,
+            prebuiltManifest: nil,
+            prebuiltSha256: "",
+            cameraKit: cameraKit,
+            expectedCameraCdhash: expectedCameraCdhash,
+            unixnuCommit: unixnuCommit,
+            release: release,
+            gitSha: gitSha,
+            outDir: outDir,
+            onProgress: onProgress
+        )
+    }
+
+    public static func linkFromPrebuiltUnlinked(
+        tarballURL: URL,
+        prebuiltKernelObjs: URL,
+        prebuiltManifest: URL?,
+        prebuiltSha256: String,
+        cameraKit: URL? = nil,
+        expectedCameraCdhash: String = "",
+        unixnuCommit: String,
+        release: String = "",
+        gitSha: String = "",
+        outDir: URL,
+        onProgress: ((OPDProgressEvent) -> Void)?
+    ) throws -> (kernelArgs: String, components: [OPDOtaComponent], localURLs: [String: URL]) {
+        return try invokeLocalBuilder(
+            subcommand: "link-prebuilt",
+            tarballURL: tarballURL,
+            prebuiltKernelObjs: prebuiltKernelObjs,
+            prebuiltManifest: prebuiltManifest,
+            prebuiltSha256: prebuiltSha256,
+            cameraKit: cameraKit,
+            expectedCameraCdhash: expectedCameraCdhash,
+            unixnuCommit: unixnuCommit,
+            release: release,
+            gitSha: gitSha,
+            outDir: outDir,
+            onProgress: onProgress
+        )
+    }
+
+    private static func invokeLocalBuilder(
+        subcommand: String,
+        tarballURL: URL,
+        prebuiltKernelObjs: URL?,
+        prebuiltManifest: URL?,
+        prebuiltSha256: String,
+        cameraKit: URL?,
+        expectedCameraCdhash: String,
+        unixnuCommit: String,
+        release: String,
+        gitSha: String,
+        outDir: URL,
+        onProgress: ((OPDProgressEvent) -> Void)?
+    ) throws -> (kernelArgs: String, components: [OPDOtaComponent], localURLs: [String: URL]) {
         guard let script = builderScriptPath() else {
-            throw OPDUpdaterSysError.stateInvalid("ota_local_build.py not found for source_build OTA")
+            throw OPDUpdaterSysError.stateInvalid("ota_local_build.py not found for \(subcommand) OTA")
         }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: preferredPythonPath())
         var args = [
-            "-B", script, "build",
+            "-B", script, subcommand,
             "--source-tarball", tarballURL.path,
             "--workspace", workspaceURL.path,
             "--out-dir", outDir.path,
             "--progress-ndjson",
         ]
+        if let pbObjs = prebuiltKernelObjs {
+            args += ["--prebuilt-kernel-objs", pbObjs.path]
+        }
+        if let pbMan = prebuiltManifest {
+            args += ["--prebuilt-manifest", pbMan.path]
+        }
+        if !prebuiltSha256.isEmpty {
+            args += ["--prebuilt-sha256", prebuiltSha256]
+        }
         if !unixnuCommit.isEmpty {
             args += ["--unixnu-commit", unixnuCommit]
         }
@@ -1449,6 +1542,9 @@ public enum OPDLocalBuilderBridge {
         }
         if let cameraKit {
             args += ["--camera-kit", cameraKit.path]
+        }
+        if !expectedCameraCdhash.isEmpty {
+            args += ["--expected-camera-cdhash", expectedCameraCdhash]
         }
         proc.arguments = args
         let outPipe = Pipe()
@@ -1478,14 +1574,14 @@ public enum OPDLocalBuilderBridge {
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
             let errStr = String(decoding: diagnostics, as: UTF8.self)
-            throw OPDUpdaterSysError.commandFailed("ota_local_build.py build", proc.terminationStatus, errStr.trimmingCharacters(in: .whitespacesAndNewlines))
+            throw OPDUpdaterSysError.commandFailed("ota_local_build.py \(subcommand)", proc.terminationStatus, errStr.trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
         let resPath = outDir.appendingPathComponent("local-build-result.json")
         let resData = try Data(contentsOf: resPath)
         let parsed = try JSONDecoder().decode(BuildResultJSON.self, from: resData)
         guard parsed.ok, !parsed.components.isEmpty else {
-            throw OPDUpdaterSysError.invalidPackage("Local source build produced no kernel payload components")
+            throw OPDUpdaterSysError.invalidPackage("Local \(subcommand) produced no kernel payload components")
         }
 
         var comps: [OPDOtaComponent] = []
@@ -1665,12 +1761,18 @@ public final class OPDUpdaterEngine {
                 buildInfo: st.buildInfo,
                 efiVersion: st.efiVersion,
                 firmwareVerifier: verifyFirmware,
+                builderVerifier: OPDLocalBuilderBridge.checkBuilder,
+                prebuiltBuilderVerifier: OPDLocalBuilderBridge.checkPrebuiltBuilder,
+                ossOnly: ossOnly,
                 rootContentDigestProvider: rootContentProvider
             )
+            let includeComps = !ossOnly || (st.buildInfo.boot == "esp" && st.buildInfo.espFound)
             let diff = OPDDiffPlanner.plan(
                 manifest: pkg.manifest,
                 installedEspHashes: st.installedComponentSha256,
-                installedCompanionHashes: state.installedCompanionSha256
+                installedCompanionHashes: state.installedCompanionSha256,
+                ossOnly: ossOnly,
+                includeComponents: includeComps
             )
             return OPDCheckResult(
                 source: pkg.source,
@@ -1693,6 +1795,7 @@ public final class OPDUpdaterEngine {
                 efiVersion: st.efiVersion,
                 firmwareVerifier: verifyFirmware,
                 builderVerifier: OPDLocalBuilderBridge.checkBuilder,
+                prebuiltBuilderVerifier: OPDLocalBuilderBridge.checkPrebuiltBuilder,
                 ossOnly: ossOnly,
                 rootContentDigestProvider: rootContentProvider
             )
@@ -1730,6 +1833,7 @@ public final class OPDUpdaterEngine {
             efiVersion: st.efiVersion,
             firmwareVerifier: verifyFirmware,
             builderVerifier: OPDLocalBuilderBridge.checkBuilder,
+            prebuiltBuilderVerifier: OPDLocalBuilderBridge.checkPrebuiltBuilder,
             ossOnly: ossOnly,
             rootContentDigestProvider: rootContentProvider
         )
@@ -1812,11 +1916,21 @@ public final class OPDUpdaterEngine {
                 buildInfo: st.buildInfo,
                 efiVersion: st.efiVersion,
                 firmwareVerifier: verifyFirmware,
+                builderVerifier: OPDLocalBuilderBridge.checkBuilder,
+                prebuiltBuilderVerifier: OPDLocalBuilderBridge.checkPrebuiltBuilder,
+                ossOnly: ossOnly,
                 rootContentDigestProvider: {
                     resolveLiveRootContentSha256(buildInfo: st.buildInfo, currentSlot: st.currentSlot)
                 }
             )
-            let diff = OPDDiffPlanner.plan(manifest: pkg.manifest, installedEspHashes: st.installedComponentSha256, installedCompanionHashes: state.installedCompanionSha256)
+            let includeComps = !ossOnly || (st.buildInfo.boot == "esp" && st.buildInfo.espFound)
+            let diff = OPDDiffPlanner.plan(
+                manifest: pkg.manifest,
+                installedEspHashes: st.installedComponentSha256,
+                installedCompanionHashes: state.installedCompanionSha256,
+                ossOnly: ossOnly,
+                includeComponents: includeComps
+            )
             checkRes = OPDCheckResult(source: pkg.source, releaseTag: pkg.manifest.release, signatureVerified: pkg.signatureVerified, updateAvailable: true, canInstall: blockers.isEmpty, manifest: pkg.manifest, blockers: blockers, diffPlan: diff)
         } else {
             checkRes = try check(channel: channel, localPath: nil, exactTag: releaseTag, ossOnly: ossOnly)
@@ -1849,7 +1963,7 @@ public final class OPDUpdaterEngine {
         var bytesDone: UInt64 = 0
         let totalDl = plan.downloadBytes
         let hasKnownTotal = totalDl > 0
-        let dlSpan: Double = (!ossOnly && manifest.sourceBuild != nil) ? 0.14 : 0.50
+        let dlSpan: Double = (!ossOnly && (manifest.sourceBuild != nil || manifest.prebuiltUnlinked != nil)) ? 0.14 : 0.50
         let itemCount = max(toDownload.count, 1)
 
         // Pre-flight zstd availability before mutating p17 only when a `.tar.zst` asset is queued for download
@@ -1927,8 +2041,48 @@ public final class OPDUpdaterEngine {
         var effectiveComponents = skipESP ? [] : manifest.components
         var effectiveKernelArgs = manifest.kernelArgs
 
-        // Compliant self-hosted local build mode: compile locally from Ed25519-verified open-source tarball
-        if !ossOnly, let sb = manifest.sourceBuild {
+        // Compliant self-hosted local build / prebuilt-link mode (fail closed on missing assets)
+        if !ossOnly, let pb = manifest.prebuiltUnlinked {
+            guard let pbObjs = fetchedAssets[pb.kernelObjsAsset] else {
+                throw OPDUpdaterSysError.invalidPackage("Prebuilt kernel objects archive \(pb.kernelObjsAsset) not downloaded")
+            }
+            guard let sb = manifest.sourceBuild, let srcTar = fetchedAssets[sb.sourceTarballAsset] else {
+                throw OPDUpdaterSysError.invalidPackage("prebuilt_unlinked manifest requires accompanying source_build tarball for local board/firmware/XnuPrelink step")
+            }
+            onProgress?(OPDProgressEvent(stage: "local_build", message: OPDL10n.s(en: "Auditing unlinked prebuilt objects and running local XnuPrelink…", zh: "合规校验未链接预构建目标文件并执行本地 XnuPrelink…"), fraction: 0.25))
+            let buildOutDir = dlDir.appendingPathComponent("local-build-out")
+            let pbManifest: URL?
+            if pb.manifestAsset.isEmpty {
+                pbManifest = nil
+            } else {
+                guard let m = fetchedAssets[pb.manifestAsset] else {
+                    throw OPDUpdaterSysError.invalidPackage("Prebuilt manifest asset \(pb.manifestAsset) not downloaded")
+                }
+                pbManifest = m
+            }
+            let built = try OPDLocalBuilderBridge.linkFromPrebuiltUnlinked(
+                tarballURL: srcTar,
+                prebuiltKernelObjs: pbObjs,
+                prebuiltManifest: pbManifest,
+                prebuiltSha256: pb.kernelObjsSha256,
+                cameraKit: manifest.companions.first { $0.id == "OPDCamera" }.flatMap { fetchedAssets[$0.assetName] },
+                expectedCameraCdhash: manifest.companionTrustBindings["OPDCamera"] ?? "",
+                unixnuCommit: pb.unixnuCommit.isEmpty ? sb.unixnuCommit : pb.unixnuCommit,
+                release: manifest.release,
+                gitSha: manifest.gitSha,
+                outDir: buildOutDir,
+                onProgress: onProgress
+            )
+            effectiveComponents.append(contentsOf: built.components)
+            for (k, v) in built.localURLs {
+                fetchedAssets[k] = v
+            }
+            if !built.kernelArgs.isEmpty {
+                effectiveKernelArgs = built.kernelArgs
+            } else if !pb.kernelArgs.isEmpty {
+                effectiveKernelArgs = pb.kernelArgs
+            }
+        } else if !ossOnly, let sb = manifest.sourceBuild {
             guard let srcTar = fetchedAssets[sb.sourceTarballAsset] else {
                 throw OPDUpdaterSysError.invalidPackage("Source tarball \(sb.sourceTarballAsset) not downloaded")
             }
@@ -1937,6 +2091,7 @@ public final class OPDUpdaterEngine {
             let built = try OPDLocalBuilderBridge.buildFromSourceTarball(
                 tarballURL: srcTar,
                 cameraKit: manifest.companions.first { $0.id == "OPDCamera" }.flatMap { fetchedAssets[$0.assetName] },
+                expectedCameraCdhash: manifest.companionTrustBindings["OPDCamera"] ?? "",
                 unixnuCommit: sb.unixnuCommit,
                 release: manifest.release,
                 gitSha: manifest.gitSha,
@@ -1958,6 +2113,14 @@ public final class OPDUpdaterEngine {
 
         // Check the final arguments after local build overrides, before taking a writable ESP lease.
         if hasKernelPayload { try OPDUnixnuToml.validateUpgradeArgs(effectiveKernelArgs) }
+
+        // For immediate oss-only companion installs, validate companion TrustCache bindings
+        // BEFORE taking a writable ESP lease so EFI files are never mutated on rejection.
+        let isImmediateOssCompanionInstall = !manifest.companions.isEmpty && !hasKernelPayload && (manifest.otaMode == "oss_only" || ossOnly)
+        if isImmediateOssCompanionInstall {
+            let downloaded = manifest.companions.filter { fetchedAssets[$0.assetName] != nil }
+            try verifyTrustBindingsForActiveSlot(manifest.companionTrustBindings, companions: downloaded)
+        }
 
         // Write ONLY `next` slot (and/or open-source EFI) on p17 unixnu_esp under timed RW lease
         if !effectiveComponents.isEmpty {
@@ -2034,7 +2197,7 @@ public final class OPDUpdaterEngine {
         // Stage companions: deferred two-stage commit when a new kernel was staged,
         // or immediate atomic install for pure oss_only companion/EFI updates!
         var state = repairCompanions ? try repairState(for: manifest) : OPDSystemProbe.loadState()
-        if !manifest.companions.isEmpty && !hasKernelPayload && (manifest.otaMode == "oss_only" || ossOnly) {
+        if isImmediateOssCompanionInstall {
             onProgress?(OPDProgressEvent(stage: "stage_companions", message: OPDL10n.s(en: "Atomically updating open-source companion kit…", zh: "原子更新开源随行套件…"), fraction: 0.92))
             let downloaded = manifest.companions.filter { fetchedAssets[$0.assetName] != nil }
             let installed = try installCompanions(from: dlDir, companions: downloaded)
@@ -2067,7 +2230,8 @@ public final class OPDUpdaterEngine {
                     gitSha: manifest.gitSha,
                     stagedAt: OPDSystemProbe.isoTimestampNow(),
                     pendingDir: pendingRoot.path,
-                    companions: stagedList
+                    companions: stagedList,
+                    companionTrustBindings: manifest.companionTrustBindings
                 )
             }
         } else {
@@ -2327,6 +2491,7 @@ public final class OPDUpdaterEngine {
                     "firmware_pins.py",
                     "ota_toolchain.py",
                     "ota_local_build.py",
+                    "prebuilt_release.py",
                     "prepare_esp_upgrade.py",
                     "prepare_runtime_inputs.py",
                     "gpu-firmware.pins",
@@ -2554,6 +2719,7 @@ public final class OPDUpdaterEngine {
             "firmware_pins.py",
             "ota_toolchain.py",
             "ota_local_build.py",
+            "prebuilt_release.py",
             "prepare_esp_upgrade.py",
             "prepare_runtime_inputs.py",
             "gpu-firmware.pins",
@@ -2636,12 +2802,398 @@ public final class OPDUpdaterEngine {
         ]
     }
 
+    /// Verify that all active companions in `companions` whose IDs appear in `bindings`
+    /// have their signed CDHash present in the specified ESP TrustCache payload.
+    public static func verifyTrustBindingsForPayload(
+        _ bindings: [String: String],
+        companions: [OPDOtaCompanion],
+        trustCacheRelpath: String
+    ) throws {
+        guard !bindings.isEmpty else { return }
+        let fm = FileManager.default
+        var activeIds = Set<String>()
+        for app in companions {
+            let members = kitFiles(app)
+            guard let primary = members.first else { continue }
+            let targetURL = kitDestination(primary.target)
+            if ["OPDUnlock", "OPDCamera", "opd-hw-check", "OPDPenBridge"].contains(app.id) &&
+                !fm.fileExists(atPath: targetURL.path) {
+                continue
+            }
+            activeIds.insert(app.id)
+        }
+        let relevant = bindings.filter { activeIds.contains($0.key) }
+        guard !relevant.isEmpty else { return }
+
+        let tcData: Data = try OPDEspMountSession.withMountedESP(writable: false) { mnt in
+            let tcURL = mnt.appendingPathComponent("EFI/UniXNU/\(trustCacheRelpath)")
+            guard fm.fileExists(atPath: tcURL.path) else {
+                throw OPDUpdaterSysError.trustBindingMismatch("Missing \(trustCacheRelpath) on ESP; refusing companion install")
+            }
+            return try Data(contentsOf: tcURL)
+        }
+        let errors = OPDTrustBindingValidator.verifyBindings(relevant, activeCompanionIds: activeIds, trustCacheData: tcData)
+        if !errors.isEmpty {
+            throw OPDUpdaterSysError.trustBindingMismatch(errors.joined(separator: "; "))
+        }
+    }
+
+    /// Verify companion trust bindings against the currently booted ESP slot's TrustCache
+    /// (used by immediate `oss-only` and `update-companions` installs).
+    public static func verifyTrustBindingsForActiveSlot(
+        _ bindings: [String: String],
+        companions: [OPDOtaCompanion]
+    ) throws {
+        guard !bindings.isEmpty else { return }
+        let buildInfo = OPDSystemProbe.readBuildInfo()
+        let hasMockEsp = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] != nil ||
+            ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_IMG"] != nil
+        guard buildInfo.boot == "esp" || hasMockEsp else { return }
+
+        let fm = FileManager.default
+        var activeIds = Set<String>()
+        for app in companions {
+            let members = kitFiles(app)
+            guard let primary = members.first else { continue }
+            let targetURL = kitDestination(primary.target)
+            if ["OPDUnlock", "OPDCamera", "opd-hw-check", "OPDPenBridge"].contains(app.id) &&
+                !fm.fileExists(atPath: targetURL.path) {
+                continue
+            }
+            activeIds.insert(app.id)
+        }
+        let relevant = bindings.filter { activeIds.contains($0.key) }
+        guard !relevant.isEmpty else { return }
+
+        let bootGuard = OPDSystemProbe.readBootGuardInfo()
+        let tcData: Data = try OPDEspMountSession.withMountedESP(writable: false) { mnt in
+            let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
+            let isNextSlot: Bool
+            if bootGuard.slot == "next" {
+                isNextSlot = true
+            } else if bootGuard.slot == "stable" {
+                isNextSlot = false
+            } else if let tomlStr = try? String(contentsOf: uniDir.appendingPathComponent("unixnu.toml"), encoding: .utf8) {
+                isNextSlot = OPDUnixnuToml.parse(tomlStr).defaultEntry == "macos-next"
+            } else {
+                isNextSlot = false
+            }
+            let tcRel = isNextSlot ? "Payloads/kernel-next.macho.trustcache" : "Payloads/kernel-stable.macho.trustcache"
+            let tcURL = uniDir.appendingPathComponent(tcRel)
+            guard fm.fileExists(atPath: tcURL.path) else {
+                throw OPDUpdaterSysError.trustBindingMismatch("Missing \(tcRel) on ESP; refusing companion install")
+            }
+            return try Data(contentsOf: tcURL)
+        }
+        let errors = OPDTrustBindingValidator.verifyBindings(relevant, activeCompanionIds: activeIds, trustCacheData: tcData)
+        if !errors.isEmpty {
+            throw OPDUpdaterSysError.trustBindingMismatch(errors.joined(separator: "; "))
+        }
+    }
+
+    /// Verify that all active companions in `pending` whose IDs appear in `companionTrustBindings`
+    /// have their signed CDHash present in ESP `Payloads/kernel-next.macho.trustcache` before commit.
+    private static func verifyTrustBindingsForCommit(_ pending: OPDPendingCommitRecord) throws {
+        try verifyTrustBindingsForPayload(
+            pending.companionTrustBindings,
+            companions: pending.companions,
+            trustCacheRelpath: "Payloads/kernel-next.macho.trustcache"
+        )
+    }
+
+    private static func sanitizeSnapshotId(_ raw: String) -> String {
+        let scalars = raw.unicodeScalars.map { sc -> Character in
+            let v = sc.value
+            if (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || v == 0x2E || v == 0x2D || v == 0x5F {
+                return Character(sc)
+            }
+            return "_"
+        }
+        let s = String(scalars)
+        return (s.isEmpty || s == "." || s == "..") ? "companion" : s
+    }
+
+    private static func validateRollbackSnapshotDir(_ rawPath: String) throws -> URL {
+        let snapRoot = URL(fileURLWithPath: rawPath).standardizedFileURL
+        let allowedRoot = OPDSystemProbe.supportDirURL.standardizedFileURL
+        guard snapRoot.deletingLastPathComponent().path == allowedRoot.path,
+              snapRoot.lastPathComponent == OPDUpdaterConstants.rollbackSnapshotDirName else {
+            throw OPDUpdaterSysError.invalidPackage("Unsafe rollback snapshot directory outside support root")
+        }
+        var rootStat = stat()
+        guard lstat(snapRoot.path, &rootStat) == 0 else {
+            throw OPDUpdaterSysError.stateInvalid("Rollback snapshot directory missing: \(snapRoot.lastPathComponent)")
+        }
+        guard (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw OPDUpdaterSysError.invalidPackage("Rollback snapshot path is not a directory")
+        }
+        return snapRoot
+    }
+
+    private static func validateRollbackSnapshotIntegrity(_ snap: OPDCompanionRollbackSnapshot) throws {
+        let snapRoot = try validateRollbackSnapshotDir(snap.snapshotDir)
+        var seenTargets = Set<URL>()
+        for member in snap.members {
+            guard !member.snapshotRelpath.isEmpty,
+                  !member.snapshotRelpath.hasPrefix("/"),
+                  !member.snapshotRelpath.contains(".."),
+                  !member.snapshotRelpath.contains("/") else {
+                throw OPDUpdaterSysError.invalidPackage("Unsafe rollback snapshot member: \(member.snapshotRelpath)")
+            }
+            let src = snapRoot.appendingPathComponent(member.snapshotRelpath)
+            var lst = stat()
+            guard lstat(src.path, &lst) == 0, (lst.st_mode & S_IFMT) != S_IFLNK else {
+                throw OPDUpdaterSysError.stateInvalid("Missing or linked rollback snapshot member: \(member.snapshotRelpath)")
+            }
+            let target = kitDestination(member.targetPath).standardizedFileURL
+            guard seenTargets.insert(target).inserted else {
+                throw OPDUpdaterSysError.invalidPackage("Duplicate rollback snapshot target")
+            }
+            let parent = target.deletingLastPathComponent().path
+            let dir = open(physicalPath(parent), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard dir >= 0 else {
+                throw OPDUpdaterSysError.invalidPackage("Missing or linked parent during rollback: \(target.lastPathComponent)")
+            }
+            close(dir)
+        }
+    }
+
+    /// Stage a pre-commit companion rollback snapshot into a private temporary directory under `supportRoot`.
+    /// When `existingSnapshot` is present (consecutive unpromoted canary commit), fails closed if the
+    /// existing `macos-stable` snapshot is missing or corrupt (never silently overwriting the stable
+    /// baseline with unpromoted canary binaries), preserves ALL existing stable members untouched, and
+    /// incrementally snapshots any newly-touched companion target so `rollback()` restores the full
+    /// `macos-stable` companion set.
+    /// Note: `/Library/Application Support/org.unixnu.OPDUpdater/` remains intentionally monotonic
+    /// forward-compatible so rollback never downgrades the updater/rollback engine itself.
+    private static func stageCompanionRollbackSnapshot(
+        companions: [OPDOtaCompanion],
+        previousState: OPDUpdaterPersistentState,
+        targetRelease: String,
+        existingSnapshot: OPDCompanionRollbackSnapshot?
+    ) throws -> (stageDir: URL, finalDir: URL, snapshot: OPDCompanionRollbackSnapshot)? {
+        let fm = FileManager.default
+        let supportRoot = OPDSystemProbe.supportDirURL.standardizedFileURL
+        try fm.createDirectory(at: supportRoot, withIntermediateDirectories: true)
+        let finalDir = supportRoot.appendingPathComponent(OPDUpdaterConstants.rollbackSnapshotDirName)
+        let stageDir = supportRoot.appendingPathComponent(".\(OPDUpdaterConstants.rollbackSnapshotDirName)-\(UUID().uuidString)")
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var keepStage = false
+        defer { if !keepStage { try? fm.removeItem(at: stageDir) } }
+
+        var membersOut: [OPDCompanionRollbackMember] = []
+        var capturedTargets = Set<String>()
+        var idx = 0
+
+        // Preserve existing stable baseline snapshot on consecutive unpromoted canary commits; fail closed if damaged.
+        var baseRelease = previousState.lastCommittedRelease
+        var baseGitSha = previousState.lastCommittedGitSha
+        var baseSha256 = previousState.installedCompanionSha256
+        if let existing = existingSnapshot {
+            let existRoot = try validateRollbackSnapshotDir(existing.snapshotDir)
+            baseRelease = existing.previousRelease
+            baseGitSha = existing.previousGitSha
+            baseSha256 = existing.previousCompanionSha256
+            var usedNames = Set<String>()
+            for m in existing.members {
+                guard !m.snapshotRelpath.isEmpty,
+                      !m.snapshotRelpath.hasPrefix("/"),
+                      !m.snapshotRelpath.contains(".."),
+                      !m.snapshotRelpath.contains("/") else {
+                    throw OPDUpdaterSysError.invalidPackage("Unsafe existing rollback snapshot member: \(m.snapshotRelpath)")
+                }
+                guard usedNames.insert(m.snapshotRelpath).inserted else {
+                    throw OPDUpdaterSysError.invalidPackage("Duplicate existing rollback snapshot member: \(m.snapshotRelpath)")
+                }
+                let src = existRoot.appendingPathComponent(m.snapshotRelpath)
+                var mst = stat()
+                guard lstat(src.path, &mst) == 0, (mst.st_mode & S_IFMT) != S_IFLNK else {
+                    throw OPDUpdaterSysError.stateInvalid("Missing or linked existing rollback snapshot member: \(m.snapshotRelpath)")
+                }
+                let dst = stageDir.appendingPathComponent(m.snapshotRelpath)
+                try fm.copyItem(at: src, to: dst)
+                membersOut.append(m)
+                capturedTargets.insert(kitDestination(m.targetPath).standardizedFileURL.path)
+                if let prefixStr = m.snapshotRelpath.split(separator: "_").first, let parsedIdx = Int(prefixStr) {
+                    idx = max(idx, parsedIdx + 1)
+                } else {
+                    idx += 1
+                }
+            }
+        }
+
+        func captureTarget(companionId: String, targetPath: String) throws {
+            let liveURL = kitDestination(targetPath).standardizedFileURL
+            guard !capturedTargets.contains(liveURL.path) else { return }
+            let parent = liveURL.deletingLastPathComponent().path
+            let dirFd = open(physicalPath(parent), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard dirFd >= 0 else { return }
+            defer { close(dirFd) }
+            let leaf = liveURL.lastPathComponent
+            var lst = stat()
+            guard fstatat(dirFd, leaf, &lst, AT_SYMLINK_NOFOLLOW) == 0 else { return }
+            if (lst.st_mode & S_IFMT) == S_IFLNK { return }
+            let safeId = sanitizeSnapshotId(companionId)
+            let safeLeaf = sanitizeSnapshotId(leaf)
+            let rel = String(format: "%02d_%@_%@", idx, safeId, safeLeaf)
+            idx += 1
+            let dst = stageDir.appendingPathComponent(rel)
+            try fm.copyItem(at: liveURL, to: dst)
+            membersOut.append(OPDCompanionRollbackMember(
+                companionId: companionId,
+                snapshotRelpath: rel,
+                targetPath: targetPath
+            ))
+            capturedTargets.insert(liveURL.path)
+        }
+
+        let isolated = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] != nil
+        for app in companions {
+            let members = kitFiles(app)
+            guard let primary = members.first else { continue }
+            let primaryURL = kitDestination(primary.target)
+            if ["OPDUnlock", "OPDCamera", "opd-hw-check", "OPDPenBridge"].contains(app.id) &&
+                !fm.fileExists(atPath: primaryURL.path) {
+                continue
+            }
+            for member in members {
+                try captureTarget(companionId: app.id, targetPath: member.target)
+            }
+            // Capture opt-in opd-tuned sidecar binary/plist if OPDTouchControl would replace them
+            if app.bundleId == OPDUpdaterConstants.trustedClientBundleID && (isolated || geteuid() == 0) {
+                let tunedBin = "/usr/local/libexec/opd-tuned"
+                let tunedPlist = "/Library/LaunchDaemons/org.unixnu.opd-tuned.plist"
+                if fm.fileExists(atPath: kitDestination(tunedBin).path) &&
+                    fm.fileExists(atPath: kitDestination(tunedPlist).path) {
+                    try captureTarget(companionId: app.id, targetPath: tunedBin)
+                    try captureTarget(companionId: app.id, targetPath: tunedPlist)
+                }
+            }
+        }
+        if membersOut.isEmpty {
+            return nil
+        }
+        keepStage = true
+        let snap = OPDCompanionRollbackSnapshot(
+            previousRelease: baseRelease,
+            previousGitSha: baseGitSha,
+            targetRelease: targetRelease,
+            capturedAt: OPDSystemProbe.isoTimestampNow(),
+            snapshotDir: finalDir.path,
+            members: membersOut,
+            previousCompanionSha256: baseSha256
+        )
+        return (stageDir, finalDir, snap)
+    }
+
+    /// Atomically promote a staged rollback snapshot directory into `finalDir`.
+    private static func promoteStagedRollbackSnapshot(stageDir: URL, finalDir: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: finalDir.path) {
+            let backup = finalDir.deletingLastPathComponent().appendingPathComponent(".\(finalDir.lastPathComponent)-old-\(UUID().uuidString)")
+            try fm.moveItem(at: finalDir, to: backup)
+            do {
+                try fm.moveItem(at: stageDir, to: finalDir)
+                try? fm.removeItem(at: backup)
+            } catch {
+                try? fm.moveItem(at: backup, to: finalDir)
+                throw error
+            }
+        } else {
+            try fm.moveItem(at: stageDir, to: finalDir)
+        }
+    }
+
+    /// Atomically restore companions from `snap` back to their installed destinations.
+    public static func restoreCompanionRollbackSnapshot(_ snap: OPDCompanionRollbackSnapshot) throws -> Set<String> {
+        let fm = FileManager.default
+        let snapRoot = try validateRollbackSnapshotDir(snap.snapshotDir)
+        let scratch = fm.temporaryDirectory.appendingPathComponent("opd-rollback-\(UUID().uuidString)")
+        try fm.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var keepBackups = false
+        defer { if !keepBackups { try? fm.removeItem(at: scratch) } }
+
+        var stagedFiles: [(source: URL, target: URL, companionId: String)] = []
+        for member in snap.members {
+            guard !member.snapshotRelpath.isEmpty,
+                  !member.snapshotRelpath.hasPrefix("/"),
+                  !member.snapshotRelpath.contains(".."),
+                  !member.snapshotRelpath.contains("/") else {
+                throw OPDUpdaterSysError.invalidPackage("Unsafe rollback snapshot member: \(member.snapshotRelpath)")
+            }
+            let src = snapRoot.appendingPathComponent(member.snapshotRelpath)
+            var lst = stat()
+            guard lstat(src.path, &lst) == 0, (lst.st_mode & S_IFMT) != S_IFLNK else {
+                throw OPDUpdaterSysError.stateInvalid("Missing or linked rollback snapshot member: \(member.snapshotRelpath)")
+            }
+            let target = kitDestination(member.targetPath)
+            let copy = scratch.appendingPathComponent(UUID().uuidString)
+            try fm.copyItem(at: src, to: copy)
+            if geteuid() == 0 {
+                if member.targetPath.hasPrefix("~/") {
+                    try inheritKitOwner(copy, from: target.deletingLastPathComponent())
+                } else if let owner = OPDKitOwnership.ownerFor(targetPath: member.targetPath) {
+                    try OPDKitOwnerAssignment.apply(copy, uid: owner.uid, gid: owner.gid)
+                }
+            }
+            stagedFiles.append((copy, target, member.companionId))
+        }
+
+        let uniqueTargets = Set(stagedFiles.map { $0.target.standardizedFileURL })
+        guard uniqueTargets.count == stagedFiles.count else {
+            throw OPDUpdaterSysError.invalidPackage("Duplicate rollback snapshot target")
+        }
+
+        var changed: [(source: URL, parent: Int32, name: String, existed: Bool)] = []
+        defer { for item in changed { close(item.parent) } }
+        var restoredIds = Set<String>()
+        do {
+            for (source, target, cid) in stagedFiles {
+                let parent = target.deletingLastPathComponent().path
+                let dir = open(physicalPath(parent), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+                guard dir >= 0 else {
+                    throw OPDUpdaterSysError.invalidPackage("Missing or linked parent during rollback: \(target.lastPathComponent)")
+                }
+                let name = target.lastPathComponent
+                var attrs = stat()
+                let existed = fstatat(dir, name, &attrs, AT_SYMLINK_NOFOLLOW) == 0
+                let flags = existed ? RENAME_SWAP : RENAME_EXCL
+                guard renameatx_np(AT_FDCWD, source.path, dir, name, UInt32(flags)) == 0 else {
+                    let err = errno
+                    close(dir)
+                    throw OPDUpdaterSysError.stateInvalid("Rollback swap failed for \(name): \(String(cString: strerror(err)))")
+                }
+                changed.append((source, dir, name, existed))
+                restoredIds.insert(cid)
+            }
+        } catch {
+            var rollbackFailed = false
+            for item in changed.reversed() {
+                let flags = item.existed ? RENAME_SWAP : RENAME_EXCL
+                if renameatx_np(item.parent, item.name, AT_FDCWD, item.source.path, UInt32(flags)) != 0 {
+                    rollbackFailed = true
+                }
+            }
+            if rollbackFailed {
+                keepBackups = true
+                throw OPDUpdaterSysError.stateInvalid("Incomplete rollback recovery; backups retained at \(scratch.path)")
+            }
+            throw error
+        }
+        return restoredIds
+    }
+
     public static func commitPending(onInstalled: (Set<String>) throws -> Void = reloadCompanions) throws -> (action: String, status: OPDUpdaterStatus) {
         let buildInfo = OPDSystemProbe.readBuildInfo()
         let bootGuard = OPDSystemProbe.readBootGuardInfo()
         var state = OPDSystemProbe.loadState()
 
-        let decision = OPDCommitDecision.evaluate(pending: state.pendingCommit, buildInfo: buildInfo, bootGuard: bootGuard)
+        let decision = OPDCommitDecision.evaluate(
+            pending: state.pendingCommit,
+            buildInfo: buildInfo,
+            bootGuard: bootGuard,
+            rollbackSnapshot: state.companionRollbackSnapshot
+        )
         switch decision {
         case .noPending:
             if state.pendingReload != nil {
@@ -2651,8 +3203,50 @@ public final class OPDUpdaterEngine {
             return ("no_pending", status())
         case .deferUntilTargetBoot:
             return ("deferred", status())
+        case .restoreSnapshotOnStableRollback(let reason):
+            if let snap = state.companionRollbackSnapshot {
+                let restoredIds = try restoreCompanionRollbackSnapshot(snap)
+                if !restoredIds.isEmpty {
+                    state.installedCompanionSha256 = snap.previousCompanionSha256
+                    state.lastCommittedRelease = snap.previousRelease
+                    state.lastCommittedGitSha = snap.previousGitSha
+                    state.pendingReload = (state.pendingReload ?? []).union(restoredIds)
+                }
+                state.lastRollback = OPDRollbackRecord(
+                    failedRelease: snap.targetRelease,
+                    failedGitSha: "",
+                    detectedAt: OPDSystemProbe.isoTimestampNow(),
+                    fails: bootGuard.fails,
+                    tripped: bootGuard.tripped,
+                    reason: reason
+                )
+                let snapPath = snap.snapshotDir
+                state.companionRollbackSnapshot = nil
+                try OPDSystemProbe.saveState(state)
+                if let safeDir = try? validateRollbackSnapshotDir(snapPath) {
+                    try? FileManager.default.removeItem(at: safeDir)
+                }
+                if !restoredIds.isEmpty {
+                    try activateCommitted(state, onInstalled: onInstalled)
+                }
+            }
+            return ("rolled_back_restored_snapshot", status())
         case .recordRollbackAndKeepOld(let reason):
             if let p = state.pendingCommit {
+                let pendingDirToClean = p.pendingDir
+                var snapshotDirToClean: String? = nil
+                var restoredIds = Set<String>()
+                if let snap = state.companionRollbackSnapshot {
+                    restoredIds = try restoreCompanionRollbackSnapshot(snap)
+                    if !restoredIds.isEmpty {
+                        state.installedCompanionSha256 = snap.previousCompanionSha256
+                        state.lastCommittedRelease = snap.previousRelease
+                        state.lastCommittedGitSha = snap.previousGitSha
+                        state.pendingReload = (state.pendingReload ?? []).union(restoredIds)
+                    }
+                    snapshotDirToClean = snap.snapshotDir
+                    state.companionRollbackSnapshot = nil
+                }
                 state.lastRollback = OPDRollbackRecord(
                     failedRelease: p.release,
                     failedGitSha: p.gitSha,
@@ -2661,14 +3255,44 @@ public final class OPDUpdaterEngine {
                     tripped: bootGuard.tripped,
                     reason: reason
                 )
-                try? FileManager.default.removeItem(atPath: p.pendingDir)
                 state.pendingCommit = nil
                 try OPDSystemProbe.saveState(state)
+                try? FileManager.default.removeItem(atPath: pendingDirToClean)
+                if let snapPath = snapshotDirToClean, let safeDir = try? validateRollbackSnapshotDir(snapPath) {
+                    try? FileManager.default.removeItem(at: safeDir)
+                }
+                if !restoredIds.isEmpty {
+                    try activateCommitted(state, onInstalled: onInstalled)
+                }
             }
             return ("rolled_back_kept_old", status())
         case .commitNow:
             guard let p = state.pendingCommit else { return ("no_pending", status()) }
+            try verifyTrustBindingsForCommit(p)
+            // Stage pre-commit rollback snapshot privately BEFORE overwriting live companions.
+            // Only promote & persist the snapshot AFTER installCompanions succeeds so failed
+            // installs never leave dirty rollback metadata in state.json. If installCompanions
+            // succeeded and promoteStagedRollbackSnapshot fails, retain stageDir so backups are never lost.
+            let stagedSnap = try stageCompanionRollbackSnapshot(
+                companions: p.companions,
+                previousState: state,
+                targetRelease: p.release,
+                existingSnapshot: state.companionRollbackSnapshot
+            )
+            var snapPromoted = false
+            var installSucceeded = false
+            defer {
+                if !snapPromoted && !installSucceeded, let s = stagedSnap {
+                    try? FileManager.default.removeItem(at: s.stageDir)
+                }
+            }
             let hashes = try installCompanions(from: URL(fileURLWithPath: p.pendingDir), companions: p.companions)
+            installSucceeded = true
+            if let s = stagedSnap {
+                try promoteStagedRollbackSnapshot(stageDir: s.stageDir, finalDir: s.finalDir)
+                snapPromoted = true
+                state.companionRollbackSnapshot = s.snapshot
+            }
             state.recordInstalled(hashes)
             state.lastCommittedRelease = p.release
             state.lastCommittedGitSha = p.gitSha
@@ -2728,12 +3352,29 @@ public final class OPDUpdaterEngine {
                 }
             }
         }
-        // Reset Boot Guard cell cleanly to non-pending
+        // Reset Boot Guard cell cleanly to non-pending and prune obsolete companion rollback snapshot
+        // Persist cleared state BEFORE removing the validated snapshot directory on disk.
         _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
+        var state = OPDSystemProbe.loadState()
+        if let snap = state.companionRollbackSnapshot {
+            let oldDir = snap.snapshotDir
+            state.companionRollbackSnapshot = nil
+            try OPDSystemProbe.saveState(state)
+            if let safeDir = try? validateRollbackSnapshotDir(oldDir) {
+                try? FileManager.default.removeItem(at: safeDir)
+            }
+        }
         return status()
     }
 
-    public static func rollback() throws -> OPDUpdaterStatus {
+    public static func rollback(onInstalled: (Set<String>) throws -> Void = reloadCompanions) throws -> OPDUpdaterStatus {
+        // Validate companion rollback snapshot integrity BEFORE opening the writable ESP lease or
+        // mutating unixnu.toml / SDAM Boot Guard, so a damaged/missing snapshot fails closed cleanly.
+        var state = OPDSystemProbe.loadState()
+        if let snap = state.companionRollbackSnapshot {
+            try validateRollbackSnapshotIntegrity(snap)
+        }
+
         try OPDEspMountSession.withMountedESP(writable: true) { mnt in
             let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
             let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
@@ -2746,14 +3387,46 @@ public final class OPDUpdaterEngine {
             }
             try FileManager.default.moveItem(at: tomlTmp, to: tomlURL)
         }
-        // Clear pending companions if any so stable stays intact
-        var state = OPDSystemProbe.loadState()
-        if let p = state.pendingCommit {
-            try? FileManager.default.removeItem(atPath: p.pendingDir)
-            state.pendingCommit = nil
-            try? OPDSystemProbe.saveState(state)
-        }
+        // Always reset SDAM Boot Guard cell as soon as ESP points to macos-stable
+        // so a downstream launchctl/reload error cannot leave Boot Guard wedged.
         _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
+
+        // Restore pre-commit companion rollback snapshot FIRST (before removing any backup/pending dirs).
+        var pendingDirToClean: String? = nil
+        var snapshotDirToClean: String? = nil
+        var restoredIds = Set<String>()
+        var stateDirty = false
+
+        if let snap = state.companionRollbackSnapshot {
+            restoredIds = try restoreCompanionRollbackSnapshot(snap)
+            if !restoredIds.isEmpty {
+                state.installedCompanionSha256 = snap.previousCompanionSha256
+                state.lastCommittedRelease = snap.previousRelease
+                state.lastCommittedGitSha = snap.previousGitSha
+                state.pendingReload = (state.pendingReload ?? []).union(restoredIds)
+            }
+            snapshotDirToClean = snap.snapshotDir
+            state.companionRollbackSnapshot = nil
+            stateDirty = true
+        }
+        if let p = state.pendingCommit {
+            pendingDirToClean = p.pendingDir
+            state.pendingCommit = nil
+            stateDirty = true
+        }
+        if stateDirty {
+            try OPDSystemProbe.saveState(state)
+        }
+        // Only remove old on-disk artifacts AFTER state.json has durably recorded the rollback.
+        if let pendingPath = pendingDirToClean {
+            try? FileManager.default.removeItem(atPath: pendingPath)
+        }
+        if let snapPath = snapshotDirToClean, let safeDir = try? validateRollbackSnapshotDir(snapPath) {
+            try? FileManager.default.removeItem(at: safeDir)
+        }
+        if !restoredIds.isEmpty {
+            try activateCommitted(state, onInstalled: onInstalled)
+        }
         return status()
     }
 }
@@ -2881,7 +3554,7 @@ public final class OPDUpdaterDaemon {
                 let st = OPDUpdaterEngine.status(daemonReachable: true)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: st)))
             case "rollback":
-                _ = try OPDUpdaterEngine.rollback()
+                _ = try OPDUpdaterEngine.rollback(onInstalled: { installed = $0 })
                 let st = OPDUpdaterEngine.status(daemonReachable: true)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: st)))
             case "commit-pending":

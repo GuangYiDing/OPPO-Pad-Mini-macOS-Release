@@ -10,6 +10,11 @@ Compliant public GitHub Releases modes (ZERO proprietary Apple/Qualcomm/GPLv2-li
     (`opd2515-<release>-src.tar.gz`) + open-source UEFI loaders + open-source companion apps
     so tablets perform zero-PC local incremental compilation & XnuPrelink on-device into p17
     `macos-next` with Boot Guard protection.
+  - `--mode prebuilt-unlinked`: distributes compliance-audited, deterministic unlinked open-source
+    prebuilts (`opd2515-<release>-prebuilt-kernel-objs.tar.zst`, `prebuilt-manifest.json`, optional
+    source fallback tarball) + open-source UEFI loaders + companion apps so tablets skip compiling
+    XNU and non-firmware driver `.o` files and perform local `XnuPrelink` + local vendor-firmware
+    binding in < 2 minutes.
 
 Private local testing only (NEVER upload to public GitHub Releases):
   - `--mode local-offline-bootimg`: extracts payloads from a locally built boot.img into a
@@ -36,11 +41,77 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import companion_freshness as comp_fresh
+try:
+    import prebuilt_release as prb
+except ImportError:
+    prb = None
 import prepare_esp_upgrade as peu  # reuse exact Android boot.img & FAT32 extractors
 from prepare_runtime_inputs import (
     PINNED_ROOT_CONTENT_SHA256,
     compute_root_content_sha256_from_bundle,
 )
+
+
+def normalize_cdhash(raw: str) -> str:
+    h = raw.strip().lower()
+    if len(h) != 40 or any(c not in "0123456789abcdef" for c in h):
+        raise ValueError(f"Invalid 40-char hex CDHash: {raw!r}")
+    return h
+
+
+class _TarSafetyError(ValueError):
+    """Raised when an archive violates tar safety checks (never swallowed)."""
+
+
+def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
+    """Strictly extract only regular files and directories (no symlinks/hardlinks/SUID)."""
+    dest_resolved = dest.resolve()
+    members = tf.getmembers()
+    validated: list[tuple[tarfile.TarInfo, Path]] = []
+    for member in members:
+        if member.isdev() or member.isfifo() or member.issym() or member.islnk():
+            raise _TarSafetyError(f"Unsupported tar entry type (link/device/FIFO) rejected: {member.name}")
+        if not (member.isdir() or member.isfile()):
+            raise _TarSafetyError(f"Unsupported tar entry type rejected: {member.name}")
+        if "\\" in member.name or member.name.startswith("/") or ".." in Path(member.name).parts:
+            raise _TarSafetyError(f"Unsafe archive member path: {member.name}")
+        out_path = (dest_resolved / member.name).resolve()
+        if dest_resolved not in out_path.parents and out_path != dest_resolved:
+            raise _TarSafetyError(f"Escaping path in archive: {member.name}")
+        validated.append((member, out_path))
+    for member, out_path in validated:
+        if member.isdir():
+            out_path.mkdir(parents=True, exist_ok=True)
+            continue
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        src = tf.extractfile(member)
+        if src is None:
+            raise ValueError(f"Unable to read tar member: {member.name}")
+        with src, out_path.open("wb") as dst:
+            shutil.copyfileobj(src, dst, length=1 << 20)
+        os.chmod(out_path, (member.mode or 0o644) & 0o755)
+
+
+def extract_camera_kit_cdhash(archive_path: Path) -> str:
+    """Extract OPDCamera.systemextension from an OPDCamera kit archive and return its 40-hex CDHash."""
+    if not archive_path.is_file():
+        raise ValueError(f"OPDCamera archive not found: {archive_path}")
+    with tempfile.TemporaryDirectory(prefix="opd-cam-cdhash-") as td:
+        td_p = Path(td)
+        if archive_path.name.endswith(".tar.zst") or archive_path.name.endswith(".zst"):
+            raw = subprocess.check_output(["zstd", "-dc", str(archive_path)])
+            import io
+            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+                _safe_extract_tar(tf, td_p)
+        else:
+            with tarfile.open(archive_path, mode="r:*") as tf:
+                _safe_extract_tar(tf, td_p)
+        from prepare_runtime_inputs import _codesign_cdhash, opd_camera_executable
+
+        binary = opd_camera_executable(td_p)
+        if binary is None:
+            raise ValueError(f"No OPDCamera executable found inside {archive_path.name}")
+        return normalize_cdhash(_codesign_cdhash(binary))
 
 
 def sha256_file(path: Path) -> str:
@@ -293,11 +364,13 @@ def build_compliant_ota_release(
     team_id: str = "NCZGHKR266",
     use_repacked_kits: bool = False,
     source_commit: str | None = None,
+    prebuilt_dir: Path | None = None,
+    camera_cdhash: str = "",
 ) -> tuple[Path, Path, str]:
-    assert mode in ("oss-only", "source-build")
+    assert mode in ("oss-only", "source-build", "prebuilt-unlinked")
     out_dir.mkdir(parents=True, exist_ok=True)
     seed = load_ed25519_seed(signing_key_path)
-    source_commit = (source_commit or _resolve_head(repo_root)) if mode == "source-build" else None
+    source_commit = (source_commit or _resolve_head(repo_root)) if mode in ("source-build", "prebuilt-unlinked") else None
     copy_compliance_notices(repo_root, out_dir, commit=source_commit)
 
     comp_entries: list[dict[str, object]] = []
@@ -331,6 +404,8 @@ def build_compliant_ota_release(
     if source_commit:
         companions = release_companions(repo_root, companions)
     companion_entries: list[dict[str, object]] = []
+    companion_trust_bindings: dict[str, str] = {}
+    pinned_cam_cdhash = normalize_cdhash(camera_cdhash) if camera_cdhash.strip() else ""
     for cid, bundle_id, install_path, src_arc in companions:
         is_kit = is_standard_kit(cid, src_arc)
         asset_name = f"{cid}-{release}.tar.gz"
@@ -359,9 +434,26 @@ def build_compliant_ota_release(
             "sha256": sha256_file(dst),
             "team_id": team_id,
         })
+        if cid == "OPDCamera":
+            extracted_cdhash = ""
+            if shutil.which("codesign") and dst.is_file():
+                try:
+                    extracted_cdhash = extract_camera_kit_cdhash(dst)
+                except _TarSafetyError:
+                    raise
+                except (ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+                    if is_kit:
+                        raise ValueError(f"Failed to bind OPDCamera CDHash for {dst.name}: {exc}") from exc
+            if pinned_cam_cdhash and extracted_cdhash and pinned_cam_cdhash != extracted_cdhash:
+                raise ValueError(
+                    f"--camera-cdhash ({pinned_cam_cdhash}) does not match {dst.name} ({extracted_cdhash})"
+                )
+            bound = pinned_cam_cdhash or extracted_cdhash
+            if bound:
+                companion_trust_bindings["OPDCamera"] = bound
 
     source_build_obj = None
-    if mode == "source-build":
+    if mode in ("source-build", "prebuilt-unlinked"):
         src_asset = f"opd2515-{release}-src.tar.gz"
         src_tar = out_dir / src_asset
         src_size, src_sha = pack_compliant_source_tarball(repo_root, src_tar, commit=source_commit)
@@ -381,13 +473,60 @@ def build_compliant_ota_release(
             ],
         }
 
-    if mode == "source-build" or any(c["id"] in COMPANION_KITS and c["id"] != "OPDTouchControl" for c in companion_entries):
-        version = tuple(int(x) for x in min_updater_version.lstrip("v").split(".") if x)
+    prebuilt_obj = None
+    if mode == "prebuilt-unlinked":
+        if prb is None:
+            raise RuntimeError("prebuilt_release.py is required for --mode prebuilt-unlinked")
+        if prebuilt_dir is None:
+            raise ValueError("--mode prebuilt-unlinked requires prebuilt_dir")
+        expected_fps = prb.compute_source_fingerprints(repo_root, commit=source_commit)
+        pb_manifest = prb.verify_prebuilt_dir(prebuilt_dir, expected_fingerprints=expected_fps)
+        kobj_meta = pb_manifest["archives"]["kernel_objs"]
+        kobj_src = prebuilt_dir / kobj_meta["filename"]
+        kobj_asset = f"opd2515-{release}-prebuilt-kernel-objs.tar.zst"
+        kobj_dst = out_dir / kobj_asset
+        shutil.copy2(kobj_src, kobj_dst)
+
+        pb_man_src = prebuilt_dir / prb.PREBUILT_MANIFEST_NAME
+        pb_man_asset = f"opd2515-{release}-prebuilt-manifest.json"
+        pb_man_dst = out_dir / pb_man_asset
+        shutil.copy2(pb_man_src, pb_man_dst)
+
+        prebuilt_obj = {
+            "manifest_asset": pb_man_asset,
+            "manifest_sha256": sha256_file(pb_man_dst),
+            "manifest_size": pb_man_dst.stat().st_size,
+            "kernel_objs_asset": kobj_asset,
+            "kernel_objs_sha256": sha256_file(kobj_dst),
+            "kernel_objs_size": kobj_dst.stat().st_size,
+            "boot_asset": "",
+            "boot_sha256": "",
+            "boot_size": 0,
+            "commit": source_commit or "",
+            "unixnu_commit": extract_unixnu_commit_from_setup(repo_root, commit=source_commit),
+            "fingerprints": pb_manifest["fingerprints"],
+            "kernel_args": kernel_args,
+            "requires_local_firmware_pins": [
+                "board/opd2515/configs/gpu-firmware.pins",
+                "board/opd2515/configs/wifi-bdf.pins",
+            ],
+        }
+
+    version = tuple(int(x) for x in min_updater_version.lstrip("v").split(".") if x)
+    if mode == "prebuilt-unlinked":
+        if version < (2, 3, 0):
+            min_updater_version = "2.3.0"
+    elif mode == "source-build" or any(c["id"] in COMPANION_KITS and c["id"] != "OPDTouchControl" for c in companion_entries):
         if version < (2, 1, 0):
             min_updater_version = "2.1.0"
+    ota_mode_str = {
+        "oss-only": "oss_only",
+        "source-build": "source_build",
+        "prebuilt-unlinked": "prebuilt_unlinked",
+    }[mode]
     manifest: dict[str, object] = {
         "schema_version": 2,
-        "ota_mode": "source_build" if mode == "source-build" else "oss_only",
+        "ota_mode": ota_mode_str,
         "release": release,
         "channel": channel,
         "published_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -404,8 +543,12 @@ def build_compliant_ota_release(
         "components": comp_entries,
         "companions": companion_entries,
     }
+    if companion_trust_bindings:
+        manifest["companion_trust_bindings"] = companion_trust_bindings
     if source_build_obj is not None:
         manifest["source_build"] = source_build_obj
+    if prebuilt_obj is not None:
+        manifest["prebuilt_unlinked"] = prebuilt_obj
 
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     manifest_path = out_dir / "manifest.json"
@@ -437,6 +580,7 @@ def build_ota_release(
     signing_key_path: Path,
     pack_opdpkg: bool,
     team_id: str = "NCZGHKR266",
+    camera_cdhash: str = "",
 ) -> tuple[Path, Path, str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     seed = load_ed25519_seed(signing_key_path)
@@ -497,6 +641,8 @@ def build_ota_release(
             })
 
         companion_entries = []
+        companion_trust_bindings: dict[str, str] = {}
+        pinned_cam_cdhash = normalize_cdhash(camera_cdhash) if camera_cdhash.strip() else ""
         for cid, bundle_id, install_path, src_arc in companions:
             asset_name = f"{cid}-{release}.tar.gz"
             dst = out_dir / asset_name
@@ -515,6 +661,22 @@ def build_ota_release(
                 "sha256": sha256_file(dst),
                 "team_id": team_id,
             })
+            if cid == "OPDCamera":
+                extracted_cdhash = ""
+                if shutil.which("codesign") and dst.is_file():
+                    try:
+                        extracted_cdhash = extract_camera_kit_cdhash(dst)
+                    except _TarSafetyError:
+                        raise
+                    except (ValueError, RuntimeError, subprocess.CalledProcessError):
+                        extracted_cdhash = ""
+                if pinned_cam_cdhash and extracted_cdhash and pinned_cam_cdhash != extracted_cdhash:
+                    raise ValueError(
+                        f"--camera-cdhash ({pinned_cam_cdhash}) does not match {dst.name} ({extracted_cdhash})"
+                    )
+                bound = pinned_cam_cdhash or extracted_cdhash
+                if bound:
+                    companion_trust_bindings["OPDCamera"] = bound
 
         effective_root_content_sha256 = required_root_content_sha256
         if effective_root_content_sha256 is None:
@@ -544,6 +706,8 @@ def build_ota_release(
             "components": comp_entries,
             "companions": companion_entries,
         }
+        if companion_trust_bindings:
+            manifest["companion_trust_bindings"] = companion_trust_bindings
 
         manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         manifest_path = out_dir / "manifest.json"
@@ -569,11 +733,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Build & Ed25519-sign OPD2515 compliant OTA manifest and assets.")
     ap.add_argument(
         "--mode",
-        choices=("oss-only", "source-build", "local-offline-bootimg"),
+        choices=("oss-only", "source-build", "prebuilt-unlinked", "local-offline-bootimg"),
         default=None,
         help="oss-only (open-source EFI + companions), source-build (zero-PC on-device kernel build OTA), "
+             "prebuilt-unlinked (compliance-audited unlinked .o/.a prebuilts + local XnuPrelink), "
              "or local-offline-bootimg (private local offline .opdpkg testing only; never publish).",
     )
+    ap.add_argument("--prebuilt-dir", type=Path, default=None, help="Audited prebuilt directory produced by scripts/prebuilt_release.py pack (required for --mode prebuilt-unlinked)")
     ap.add_argument("--boot-img", type=Path, default=None, help="Input local boot.img (required ONLY for --mode local-offline-bootimg)")
     ap.add_argument("--release", required=True, help="Release version tag (e.g. v0.4.1)")
     ap.add_argument("--channel", choices=("stable", "prerelease"), default="stable")
@@ -594,6 +760,7 @@ def main() -> int:
     ap.add_argument("--unixnu-efi", type=Path, default=None, help="Optional open-source UniXNU.efi binary")
     ap.add_argument("--darwinboot-efi", type=Path, default=None, help="Optional open-source DarwinBoot.efi binary")
     ap.add_argument("--kernel-args", default="", help="Optional kernel boot args for source-build mode")
+    ap.add_argument("--camera-cdhash", default="", help="Optional 40-hex OPDCamera.systemextension CDHash to bind in manifest companion_trust_bindings")
     ap.add_argument("--companion", action="append", default=[], help="Standard kit path or id:bundle_id:install_path:tar_gz_or_app_dir")
     ap.add_argument(
         "--auto-repack-companions",
@@ -614,7 +781,7 @@ def main() -> int:
     if mode is None:
         mode = "local-offline-bootimg" if args.boot_img is not None else "oss-only"
 
-    source_commit = _resolve_head(repo_root) if mode == "source-build" else None
+    source_commit = _resolve_head(repo_root) if mode in ("source-build", "prebuilt-unlinked") else None
     git_sha = args.git_sha
     if not git_sha:
         try:
@@ -629,12 +796,14 @@ def main() -> int:
     comp_specs = [parse_companion_spec(s) for s in args.companion]
     key_path = args.key or default_key_path(repo_root)
 
-    if mode in ("oss-only", "source-build"):
+    if mode in ("oss-only", "source-build", "prebuilt-unlinked"):
         if args.boot_img is not None:
             ap.error(f"--boot-img is forbidden in compliant public mode --mode {mode} (never distribute prebuilt kernel/boot images)")
         if args.pack_opdpkg:
             ap.error(f"--pack-opdpkg is not used in --mode {mode}")
-        if mode == "source-build":
+        if mode == "prebuilt-unlinked" and args.prebuilt_dir is None:
+            ap.error("--mode prebuilt-unlinked requires --prebuilt-dir")
+        if mode in ("source-build", "prebuilt-unlinked"):
             # The implicit kits must pass the same freshness gate as explicit ones.
             comp_specs = release_companions(repo_root, comp_specs)
         releases_comp_dir = (repo_root / "releases" / "companion").resolve()
@@ -689,7 +858,7 @@ def main() -> int:
                 return 2
         req_content = args.required_root_content_sha256
         if req_content is None:
-            req_content = PINNED_ROOT_CONTENT_SHA256 if mode == "source-build" else ""
+            req_content = PINNED_ROOT_CONTENT_SHA256 if mode in ("source-build", "prebuilt-unlinked") else ""
         m_path, s_path, pub_hex = build_compliant_ota_release(
             mode=mode,
             repo_root=repo_root,
@@ -712,6 +881,8 @@ def main() -> int:
             source_commit=source_commit,
             signing_key_path=key_path,
             kernel_args=args.kernel_args,
+            prebuilt_dir=args.prebuilt_dir,
+            camera_cdhash=args.camera_cdhash,
         )
     else:
         if args.boot_img is None:
@@ -734,6 +905,7 @@ def main() -> int:
             companions=comp_specs,
             signing_key_path=key_path,
             pack_opdpkg=args.pack_opdpkg,
+            camera_cdhash=args.camera_cdhash,
         )
     print(f"OK: Signed OTA manifest ({mode}) -> {m_path}")
     print(f"    Signature          -> {s_path}")

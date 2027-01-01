@@ -114,6 +114,7 @@ CAMERA_STOP_HOST_TEST_CPP = ROOT / "tests/camera_stop_host_test.cpp"
 CAMERA_FORMAT_LIST_HOST_TEST_CPP = ROOT / "tests/camera_format_list_host_test.cpp"
 OPD_CHIME_HOST_TEST_CPP = ROOT / "tests/opd_chime_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
+AGX_MAP_PROTO_HOST_TEST_CPP = ROOT / "tests/agx_map_proto_host_test.cpp"
 GPU_JOBS_HOST_TEST_CPP = ROOT / "tests/gpu_jobs_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 AGX_NM_FALLBACK_HOST_TEST_CPP = ROOT / "tests/agx_nm_fallback_host_test.cpp"
@@ -987,6 +988,7 @@ def gate_c_host_unit_test(
         ("camera_stop_host_test", CAMERA_STOP_HOST_TEST_CPP),
         ("camera_format_list_host_test", CAMERA_FORMAT_LIST_HOST_TEST_CPP),
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
+        ("agx_map_proto_host_test", AGX_MAP_PROTO_HOST_TEST_CPP),
         ("gpu_jobs_host_test", GPU_JOBS_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
         ("agx_nm_fallback_host_test", AGX_NM_FALLBACK_HOST_TEST_CPP),
@@ -1707,8 +1709,22 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_build_ota_manifest",
                 ota_manifest_test,
-                [ROOT / "scripts/build_ota_manifest.py", ROOT / "scripts/prepare_esp_upgrade.py",
+                [ROOT / "scripts/build_ota_manifest.py", ROOT / "scripts/prebuilt_release.py",
+                 ROOT / "scripts/prepare_esp_upgrade.py",
                  ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py"],
+            )
+        )
+
+    prebuilt_ota_test = ROOT / "tests/test_prebuilt_ota.py"
+    if run_portable and prebuilt_ota_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_prebuilt_ota",
+                prebuilt_ota_test,
+                [ROOT / "scripts/prebuilt_release.py", ROOT / "scripts/build_ota_manifest.py",
+                 ROOT / "scripts/ota_local_build.py", ROOT / "scripts/build_and_audit.sh",
+                 ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+                 ROOT / "LICENSES/OFL-1.1.txt", ROOT / "releases/efi/LICENSE"],
             )
         )
 
@@ -1728,7 +1744,8 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_ota_local_build",
                 ota_local_test,
-                [ROOT / "scripts/ota_local_build.py", ROOT / "scripts/ota_toolchain.py",
+                [ROOT / "scripts/ota_local_build.py", ROOT / "scripts/prebuilt_release.py",
+                 ROOT / "scripts/ota_toolchain.py",
                  ROOT / "scripts/firmware_pins.py", ROOT / "scripts/prepare_runtime_inputs.py"],
             )
         )
@@ -1737,6 +1754,7 @@ def gate_c_host_unit_test(
     if run_macos and ota_pipeline_test.is_file():
         ota_watched = [
             ROOT / "scripts/build_ota_manifest.py",
+            ROOT / "scripts/prebuilt_release.py",
             ROOT / "scripts/ota_local_build.py",
             ROOT / "scripts/ota_toolchain.py",
             ROOT / "scripts/firmware_pins.py",
@@ -2033,7 +2051,17 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_build_shngroot",
                 shng_test,
-                [ROOT / "scripts/build_shngroot.py"],
+                [ROOT / "scripts/build_shngroot.py", ROOT / "scripts/apple_aea.py"],
+            )
+        )
+
+    aea_test = ROOT / "tests/test_apple_aea.py"
+    if run_portable and aea_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_apple_aea",
+                aea_test,
+                [ROOT / "scripts/apple_aea.py", ROOT / "scripts/build_shngroot.py"],
             )
         )
 
@@ -2044,6 +2072,7 @@ def gate_c_host_unit_test(
         ("test_nativemetal", "tests/test_nativemetal.py", [
             "scripts/nativemetal.py", "scripts/pack_bootimg.py", "scripts/patch_bootimg_args.py",
             "scripts/prepare_runtime_inputs.py", "scripts/prepare_esp_upgrade.py", "scripts/build_and_audit.sh",
+            "scripts/ota_local_build.py", "scripts/deploy_esp_kernel.sh", "scripts/companion_freshness.py",
             "docs/BUILD_FROM_SOURCE.md", "THIRD_PARTY_NOTICES.md",
             "board/opd2515/board.toml", "board/opd2515/configs/unixnu.toml.template",
         ]),

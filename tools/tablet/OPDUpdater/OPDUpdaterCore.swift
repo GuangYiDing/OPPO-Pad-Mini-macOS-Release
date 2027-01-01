@@ -12,7 +12,7 @@ public enum OPDUpdaterConstants {
     public static let githubRepo = "GuangYiDing/OPPO-Pad-Mini-macOS-Release"
     public static let githubReleasesAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases"
     public static let githubCommitsAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commits"
-    public static let updaterVersion = "2.2.2"
+    public static let updaterVersion = "2.3.0"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "NCZGHKR266"
@@ -20,6 +20,7 @@ public enum OPDUpdaterConstants {
     public static let socketPath = "/var/run/org.unixnu.opdupdater.sock"
     public static let supportDir = "/Library/Application Support/OPDUpdater"
     public static let pendingDirName = "pending"
+    public static let rollbackSnapshotDirName = "rollback-snapshot"
     public static let stateFileName = "state.json"
     public static let efiVersionFileName = "efi_version.txt"
     public static let defaultLeaseSeconds: Int32 = 120
@@ -169,6 +170,72 @@ public struct OPDOtaSourceBuild: Codable, Equatable, Sendable {
     }
 }
 
+public struct OPDOtaPrebuiltUnlinked: Codable, Equatable, Sendable {
+    public var manifestAsset: String
+    public var manifestSha256: String
+    public var manifestSize: UInt64
+    public var kernelObjsAsset: String
+    public var kernelObjsSha256: String
+    public var kernelObjsSize: UInt64
+    public var bootAsset: String
+    public var bootSha256: String
+    public var bootSize: UInt64
+    public var commit: String
+    public var unixnuCommit: String
+    public var fingerprints: [String: String]
+    public var kernelArgs: String
+    public var requiresLocalFirmwarePins: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case manifestAsset = "manifest_asset"
+        case manifestSha256 = "manifest_sha256"
+        case manifestSize = "manifest_size"
+        case kernelObjsAsset = "kernel_objs_asset"
+        case kernelObjsSha256 = "kernel_objs_sha256"
+        case kernelObjsSize = "kernel_objs_size"
+        case bootAsset = "boot_asset"
+        case bootSha256 = "boot_sha256"
+        case bootSize = "boot_size"
+        case commit
+        case unixnuCommit = "unixnu_commit"
+        case fingerprints
+        case kernelArgs = "kernel_args"
+        case requiresLocalFirmwarePins = "requires_local_firmware_pins"
+    }
+
+    public init(
+        manifestAsset: String = "",
+        manifestSha256: String = "",
+        manifestSize: UInt64 = 0,
+        kernelObjsAsset: String,
+        kernelObjsSha256: String,
+        kernelObjsSize: UInt64,
+        bootAsset: String = "",
+        bootSha256: String = "",
+        bootSize: UInt64 = 0,
+        commit: String = "",
+        unixnuCommit: String = "",
+        fingerprints: [String: String] = [:],
+        kernelArgs: String = "",
+        requiresLocalFirmwarePins: [String] = []
+    ) {
+        self.manifestAsset = manifestAsset
+        self.manifestSha256 = manifestSha256
+        self.manifestSize = manifestSize
+        self.kernelObjsAsset = kernelObjsAsset
+        self.kernelObjsSha256 = kernelObjsSha256
+        self.kernelObjsSize = kernelObjsSize
+        self.bootAsset = bootAsset
+        self.bootSha256 = bootSha256
+        self.bootSize = bootSize
+        self.commit = commit
+        self.unixnuCommit = unixnuCommit
+        self.fingerprints = fingerprints
+        self.kernelArgs = kernelArgs
+        self.requiresLocalFirmwarePins = requiresLocalFirmwarePins
+    }
+}
+
 public struct OPDLocalBuilderCheck: Codable, Equatable, Sendable {
     public var ready: Bool
     public var detail: String
@@ -199,7 +266,9 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
     public var changelogMd: String
     public var components: [OPDOtaComponent]
     public var companions: [OPDOtaCompanion]
+    public var companionTrustBindings: [String: String]
     public var sourceBuild: OPDOtaSourceBuild?
+    public var prebuiltUnlinked: OPDOtaPrebuiltUnlinked?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -219,7 +288,59 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         case changelogMd = "changelog_md"
         case components
         case companions
+        case companionTrustBindings = "companion_trust_bindings"
         case sourceBuild = "source_build"
+        case prebuiltUnlinked = "prebuilt_unlinked"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decode(Int.self, forKey: .schemaVersion)
+        otaMode = try c.decodeIfPresent(String.self, forKey: .otaMode)
+        release = try c.decode(String.self, forKey: .release)
+        channel = try c.decode(String.self, forKey: .channel)
+        publishedAt = try c.decode(String.self, forKey: .publishedAt)
+        gitSha = try c.decode(String.self, forKey: .gitSha)
+        abiEpoch = try c.decode(Int.self, forKey: .abiEpoch)
+        breakingLevel = try c.decode(String.self, forKey: .breakingLevel)
+        minUpdaterVersion = try c.decode(String.self, forKey: .minUpdaterVersion)
+        minEfiVersion = try c.decode(String.self, forKey: .minEfiVersion)
+        requiredRootVrootSha256 = try c.decode(String.self, forKey: .requiredRootVrootSha256)
+        requiredRootContentSha256 = try c.decodeIfPresent(String.self, forKey: .requiredRootContentSha256)
+        requiredFirmware = try c.decode([OPDOtaFirmwareRequirement].self, forKey: .requiredFirmware)
+        kernelArgs = try c.decode(String.self, forKey: .kernelArgs)
+        changelogMd = try c.decode(String.self, forKey: .changelogMd)
+        components = try c.decode([OPDOtaComponent].self, forKey: .components)
+        companions = try c.decode([OPDOtaCompanion].self, forKey: .companions)
+        companionTrustBindings = try c.decodeIfPresent([String: String].self, forKey: .companionTrustBindings) ?? [:]
+        sourceBuild = try c.decodeIfPresent(OPDOtaSourceBuild.self, forKey: .sourceBuild)
+        prebuiltUnlinked = try c.decodeIfPresent(OPDOtaPrebuiltUnlinked.self, forKey: .prebuiltUnlinked)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
+        try c.encodeIfPresent(otaMode, forKey: .otaMode)
+        try c.encode(release, forKey: .release)
+        try c.encode(channel, forKey: .channel)
+        try c.encode(publishedAt, forKey: .publishedAt)
+        try c.encode(gitSha, forKey: .gitSha)
+        try c.encode(abiEpoch, forKey: .abiEpoch)
+        try c.encode(breakingLevel, forKey: .breakingLevel)
+        try c.encode(minUpdaterVersion, forKey: .minUpdaterVersion)
+        try c.encode(minEfiVersion, forKey: .minEfiVersion)
+        try c.encode(requiredRootVrootSha256, forKey: .requiredRootVrootSha256)
+        try c.encodeIfPresent(requiredRootContentSha256, forKey: .requiredRootContentSha256)
+        try c.encode(requiredFirmware, forKey: .requiredFirmware)
+        try c.encode(kernelArgs, forKey: .kernelArgs)
+        try c.encode(changelogMd, forKey: .changelogMd)
+        try c.encode(components, forKey: .components)
+        try c.encode(companions, forKey: .companions)
+        if !companionTrustBindings.isEmpty {
+            try c.encode(companionTrustBindings, forKey: .companionTrustBindings)
+        }
+        try c.encodeIfPresent(sourceBuild, forKey: .sourceBuild)
+        try c.encodeIfPresent(prebuiltUnlinked, forKey: .prebuiltUnlinked)
     }
 
     public init(
@@ -240,7 +361,9 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         changelogMd: String = "",
         components: [OPDOtaComponent] = [],
         companions: [OPDOtaCompanion] = [],
-        sourceBuild: OPDOtaSourceBuild? = nil
+        companionTrustBindings: [String: String] = [:],
+        sourceBuild: OPDOtaSourceBuild? = nil,
+        prebuiltUnlinked: OPDOtaPrebuiltUnlinked? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.otaMode = otaMode
@@ -259,11 +382,14 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         self.changelogMd = changelogMd
         self.components = components
         self.companions = companions
+        self.companionTrustBindings = companionTrustBindings
         self.sourceBuild = sourceBuild
+        self.prebuiltUnlinked = prebuiltUnlinked
     }
 
     func hasUpdate(for build: OPDBuildInfo, diff: OPDDiffPlan, installedCompanionHashes: [String: String]) -> Bool {
-        let target = ((gitSha.isEmpty || gitSha == "unknown") ? (sourceBuild?.commit ?? "") : gitSha)
+        let fallbackCommit = prebuiltUnlinked?.commit.isEmpty == false ? prebuiltUnlinked!.commit : (sourceBuild?.commit ?? "")
+        let target = ((gitSha.isEmpty || gitSha == "unknown") ? fallbackCommit : gitSha)
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let curGit = build.git.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let gitMatchesTarget = !target.isEmpty && target != "unknown" &&
@@ -504,13 +630,189 @@ public struct OPDPendingCommitRecord: Codable, Equatable, Sendable {
     public var stagedAt: String
     public var pendingDir: String
     public var companions: [OPDOtaCompanion]
+    public var companionTrustBindings: [String: String]
 
-    public init(release: String, gitSha: String, stagedAt: String, pendingDir: String, companions: [OPDOtaCompanion]) {
+    enum CodingKeys: String, CodingKey {
+        case release, gitSha, stagedAt, pendingDir, companions, companionTrustBindings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        release = try c.decode(String.self, forKey: .release)
+        gitSha = try c.decode(String.self, forKey: .gitSha)
+        stagedAt = try c.decode(String.self, forKey: .stagedAt)
+        pendingDir = try c.decode(String.self, forKey: .pendingDir)
+        companions = try c.decode([OPDOtaCompanion].self, forKey: .companions)
+        companionTrustBindings = try c.decodeIfPresent([String: String].self, forKey: .companionTrustBindings) ?? [:]
+    }
+
+    public init(
+        release: String,
+        gitSha: String,
+        stagedAt: String,
+        pendingDir: String,
+        companions: [OPDOtaCompanion],
+        companionTrustBindings: [String: String] = [:]
+    ) {
         self.release = release
         self.gitSha = gitSha
         self.stagedAt = stagedAt
         self.pendingDir = pendingDir
         self.companions = companions
+        self.companionTrustBindings = companionTrustBindings
+    }
+}
+
+public struct OPDCompanionRollbackMember: Codable, Equatable, Sendable {
+    public var companionId: String
+    public var snapshotRelpath: String
+    public var targetPath: String
+
+    public init(companionId: String, snapshotRelpath: String, targetPath: String) {
+        self.companionId = companionId
+        self.snapshotRelpath = snapshotRelpath
+        self.targetPath = targetPath
+    }
+}
+
+public struct OPDCompanionRollbackSnapshot: Codable, Equatable, Sendable {
+    public var previousRelease: String?
+    public var previousGitSha: String?
+    public var targetRelease: String
+    public var capturedAt: String
+    public var snapshotDir: String
+    public var members: [OPDCompanionRollbackMember]
+    public var previousCompanionSha256: [String: String]
+
+    public init(
+        previousRelease: String?,
+        previousGitSha: String?,
+        targetRelease: String,
+        capturedAt: String,
+        snapshotDir: String,
+        members: [OPDCompanionRollbackMember],
+        previousCompanionSha256: [String: String]
+    ) {
+        self.previousRelease = previousRelease
+        self.previousGitSha = previousGitSha
+        self.targetRelease = targetRelease
+        self.capturedAt = capturedAt
+        self.snapshotDir = snapshotDir
+        self.members = members
+        self.previousCompanionSha256 = previousCompanionSha256
+    }
+}
+
+public enum OPDTrustCacheError: Error, LocalizedError, Equatable {
+    case invalidFormat(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidFormat(let msg): return "Invalid TrustCache bundle: \(msg)"
+        }
+    }
+}
+
+/// Pure-Swift validator & CDHash extractor for DarwinBoot v2 multi-module TrustCache
+/// bundles (`kernel-next.macho.trustcache` / `opd2515-owner-trust-gpu.bundle`).
+/// Mirrors `scripts/prepare_runtime_inputs.py::validate_trust_bundle` byte-for-byte.
+public enum OPDTrustCacheParser {
+    private static func readU32LE(_ data: Data, at offset: Int) -> UInt32 {
+        let b0 = UInt32(data[data.startIndex + offset])
+        let b1 = UInt32(data[data.startIndex + offset + 1]) << 8
+        let b2 = UInt32(data[data.startIndex + offset + 2]) << 16
+        let b3 = UInt32(data[data.startIndex + offset + 3]) << 24
+        return b0 | b1 | b2 | b3
+    }
+
+    public static func extractCDHashes(from data: Data) throws -> Set<String> {
+        guard data.count >= 8 else {
+            throw OPDTrustCacheError.invalidFormat("too small (\(data.count) B)")
+        }
+        let count = Int(readU32LE(data, at: 0))
+        guard count >= 1 && count <= 128 && data.count >= 4 + 4 * count else {
+            throw OPDTrustCacheError.invalidFormat("invalid module count \(count)")
+        }
+        var hashes = Set<String>()
+        let headerEnd = 4 + 4 * count
+        for i in 0..<count {
+            let start = Int(readU32LE(data, at: 4 + 4 * i))
+            let end = (i + 1 < count) ? Int(readU32LE(data, at: 8 + 4 * i)) : data.count
+            guard start >= headerEnd, (start & 3) == 0, end > start, end <= data.count, end - start >= 24 else {
+                throw OPDTrustCacheError.invalidFormat("invalid module[\(i)] bounds [\(start), \(end))")
+            }
+            let version = readU32LE(data, at: start)
+            let entries = Int(readU32LE(data, at: start + 20))
+            guard version == 2, entries >= 0, (end - start) == 24 + entries * 24 else {
+                throw OPDTrustCacheError.invalidFormat("module[\(i)] invalid v2 layout (ver=\(version), entries=\(entries), len=\(end - start))")
+            }
+            var prev: Data? = nil
+            var hexBuf = [UInt8](repeating: 0, count: 40)
+            let hexTable: [UInt8] = [
+                0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+                0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+            ]
+            for e in 0..<entries {
+                let at = start + 24 + e * 24
+                let sliceStart = data.startIndex + at
+                let cdhash = data[sliceStart..<(sliceStart + 20)]
+                let hashType = data[sliceStart + 20]
+                guard hashType >= 1 && hashType <= 4 else {
+                    throw OPDTrustCacheError.invalidFormat("module[\(i)] entry \(e) invalid hash_type=\(hashType)")
+                }
+                if let p = prev, cdhash.lexicographicallyPrecedes(p) || cdhash == p {
+                    throw OPDTrustCacheError.invalidFormat("module[\(i)] entry \(e) CDHashes not strictly ascending")
+                }
+                prev = Data(cdhash)
+                var j = 0
+                for b in cdhash {
+                    hexBuf[j] = hexTable[Int(b >> 4)]
+                    hexBuf[j + 1] = hexTable[Int(b & 0x0F)]
+                    j += 2
+                }
+                hashes.insert(String(decoding: hexBuf, as: UTF8.self))
+            }
+        }
+        return hashes
+    }
+}
+
+public enum OPDTrustBindingValidator {
+    public static func isValidCDHash(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard s.count == 40 else { return false }
+        return s.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "0" && scalar <= "9") || (scalar >= "a" && scalar <= "f")
+        }
+    }
+
+    /// Verify all `bindings` whose companion ID is in `activeCompanionIds` against `trustCacheData`.
+    /// Returns an empty array on pass, or concrete failure diagnostics (fail-closed).
+    public static func verifyBindings(
+        _ bindings: [String: String],
+        activeCompanionIds: Set<String>,
+        trustCacheData: Data
+    ) -> [String] {
+        let relevant = bindings.filter { activeCompanionIds.contains($0.key) }
+        if relevant.isEmpty { return [] }
+        let trusted: Set<String>
+        do {
+            trusted = try OPDTrustCacheParser.extractCDHashes(from: trustCacheData)
+        } catch {
+            return ["TrustCache parse failed: \(error.localizedDescription)"]
+        }
+        var errors: [String] = []
+        for (cid, rawHash) in relevant.sorted(by: { $0.key < $1.key }) {
+            let norm = rawHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !isValidCDHash(norm) {
+                errors.append("\(cid): malformed CDHash '\(rawHash)'")
+                continue
+            }
+            if !trusted.contains(norm) {
+                errors.append("\(cid): signed CDHash \(norm) missing from slot TrustCache")
+            }
+        }
+        return errors
     }
 }
 
@@ -552,6 +854,8 @@ public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
     public var installedCompanionSha256: [String: String]
     // A committed archive and a successfully activated service are different facts.
     public var pendingReload: Set<String>?
+    // Pre-commit snapshot of installed companions so rollback() after commitPending() restores stable companions cleanly.
+    public var companionRollbackSnapshot: OPDCompanionRollbackSnapshot?
 
     public mutating func recordInstalled(_ hashes: [String: String]) {
         installedCompanionSha256.merge(hashes) { _, new in new }
@@ -571,13 +875,15 @@ public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
         lastRollback: OPDRollbackRecord? = nil,
         lastCommittedRelease: String? = nil,
         lastCommittedGitSha: String? = nil,
-        installedCompanionSha256: [String: String] = [:]
+        installedCompanionSha256: [String: String] = [:],
+        companionRollbackSnapshot: OPDCompanionRollbackSnapshot? = nil
     ) {
         self.pendingCommit = pendingCommit
         self.lastRollback = lastRollback
         self.lastCommittedRelease = lastCommittedRelease
         self.lastCommittedGitSha = lastCommittedGitSha
         self.installedCompanionSha256 = installedCompanionSha256
+        self.companionRollbackSnapshot = companionRollbackSnapshot
     }
 }
 
@@ -988,6 +1294,7 @@ public enum OPDBreakingGate {
         firmwareVerifier: (OPDOtaFirmwareRequirement) -> (exists: Bool, shaMatches: Bool),
         allowRamdiskCheckOnly: Bool = false,
         builderVerifier: ((OPDOtaSourceBuild) -> OPDLocalBuilderCheck)? = nil,
+        prebuiltBuilderVerifier: ((OPDOtaPrebuiltUnlinked) -> OPDLocalBuilderCheck)? = nil,
         ossOnly: Bool = false,
         rootContentDigestProvider: (() -> String?)? = nil
     ) -> [OPDGateBlocker] {
@@ -1020,7 +1327,7 @@ public enum OPDBreakingGate {
             ))
         }
 
-        let isCompanionOnlyOss = (manifest.otaMode == "oss_only" && manifest.sourceBuild == nil && manifest.components.isEmpty)
+        let isCompanionOnlyOss = (manifest.otaMode == "oss_only" && manifest.sourceBuild == nil && manifest.prebuiltUnlinked == nil && manifest.components.isEmpty)
         let skipEspGates = allowRamdiskCheckOnly || isCompanionOnlyOss || (ossOnly && (buildInfo.boot != "esp" || !buildInfo.espFound))
         if !skipEspGates {
             if buildInfo.boot != "esp" {
@@ -1143,7 +1450,33 @@ public enum OPDBreakingGate {
             }
         }
 
-        if !ossOnly, let sb = manifest.sourceBuild, let verifyBuilder = builderVerifier {
+        if !ossOnly, manifest.otaMode == "prebuilt_unlinked" || manifest.prebuiltUnlinked != nil {
+            guard let pb = manifest.prebuiltUnlinked,
+                  !pb.kernelObjsAsset.isEmpty,
+                  let sb = manifest.sourceBuild,
+                  !sb.sourceTarballAsset.isEmpty else {
+                blockers.append(OPDGateBlocker(
+                    code: .builderNotReady,
+                    title: OPDL10n.s(en: "Invalid prebuilt OTA manifest (missing source or prebuilt metadata)", zh: "预构建 OTA 清单缺少源码或预构建元数据"),
+                    detail: OPDL10n.s(en: "prebuilt_unlinked manifests must include prebuilt_unlinked.kernel_objs_asset and source_build.source_tarball_asset for local firmware binding and XnuPrelink.", zh: "prebuilt_unlinked 清单必须包含 prebuilt_unlinked.kernel_objs_asset 与 source_build.source_tarball_asset 以完成本机固件绑定与 XnuPrelink。"),
+                    remediation: OPDL10n.s(en: "Please use an official release manifest built with `build_ota_manifest.py --mode prebuilt-unlinked`.", zh: "请使用 `build_ota_manifest.py --mode prebuilt-unlinked` 生成的官方发布清单。")
+                ))
+                return blockers
+            }
+            if let verifyPrebuilt = prebuiltBuilderVerifier {
+                let bCheck = verifyPrebuilt(pb)
+                if !bCheck.ready {
+                    blockers.append(OPDGateBlocker(
+                        code: .builderNotReady,
+                        title: OPDL10n.s(en: "Local prebuilt-link environment is not ready yet", zh: "本机预构建链接环境尚未就绪"),
+                        detail: bCheck.detail.isEmpty ? OPDL10n.s(en: "This version uses compliance-audited unlinked prebuilt objects with local XnuPrelink; the local workspace must be initialized first.", zh: "本版本采用合规未链接预构建目标文件与本地 XnuPrelink，需先初始化本机工作区。") : bCheck.detail,
+                        remediation: bCheck.remediation.isEmpty
+                            ? OPDL10n.s(en: "Run `sudo opd-updater init-builder` on the tablet terminal to initialize the local UniXNU workspace and firmware cache (only once).", zh: "在平板终端运行 `sudo opd-updater init-builder` 初始化本地 UniXNU 工作区与固件缓存（仅需一次）。")
+                            : bCheck.remediation
+                    ))
+                }
+            }
+        } else if !ossOnly, let sb = manifest.sourceBuild, let verifyBuilder = builderVerifier {
             let bCheck = verifyBuilder(sb)
             if !bCheck.ready {
                 blockers.append(OPDGateBlocker(
@@ -1176,6 +1509,33 @@ public enum OPDDiffPlanner {
         var download: UInt64 = 0
         var reused: UInt64 = 0
         var skipped = 0
+
+        if !ossOnly, let pb = manifest.prebuiltUnlinked, !pb.kernelObjsAsset.isEmpty {
+            total &+= pb.kernelObjsSize
+            download &+= pb.kernelObjsSize
+            items.append(OPDDiffPlanItem(
+                id: "prebuilt-kernel-objs",
+                kind: "prebuilt",
+                assetName: pb.kernelObjsAsset,
+                espRelpath: "builder/prebuilt",
+                size: pb.kernelObjsSize,
+                sha256: pb.kernelObjsSha256.lowercased(),
+                action: "download"
+            ))
+            if !pb.manifestAsset.isEmpty {
+                total &+= pb.manifestSize
+                download &+= pb.manifestSize
+                items.append(OPDDiffPlanItem(
+                    id: "prebuilt-manifest",
+                    kind: "prebuilt",
+                    assetName: pb.manifestAsset,
+                    espRelpath: "builder/prebuilt",
+                    size: pb.manifestSize,
+                    sha256: pb.manifestSha256.lowercased(),
+                    action: "download"
+                ))
+            }
+        }
 
         if !ossOnly, let sb = manifest.sourceBuild, !sb.sourceTarballAsset.isEmpty {
             total &+= sb.sourceTarballSize
@@ -1229,7 +1589,7 @@ public enum OPDDiffPlanner {
             total &+= app.size
             let want = app.sha256.lowercased()
             let cur = installedCompanionHashes[app.id]?.lowercased()
-            if cur == want && (ossOnly || manifest.sourceBuild == nil || app.id != "OPDCamera") {
+            if cur == want && (ossOnly || (manifest.sourceBuild == nil && manifest.prebuiltUnlinked == nil) || app.id != "OPDCamera") {
                 reused &+= app.size
                 skipped += 1
                 items.append(OPDDiffPlanItem(
@@ -1502,13 +1862,29 @@ public enum OPDCommitDecision: Equatable, Sendable {
     case commitNow
     case deferUntilTargetBoot
     case recordRollbackAndKeepOld(reason: String)
+    case restoreSnapshotOnStableRollback(reason: String)
 
     public static func evaluate(
         pending: OPDPendingCommitRecord?,
         buildInfo: OPDBuildInfo,
-        bootGuard: OPDBootGuardInfo
+        bootGuard: OPDBootGuardInfo,
+        rollbackSnapshot: OPDCompanionRollbackSnapshot? = nil
     ) -> OPDCommitDecision {
-        guard let p = pending else { return .noPending }
+        guard let p = pending else {
+            if let snap = rollbackSnapshot, buildInfo.boot == "esp" {
+                if bootGuard.tripped {
+                    return .restoreSnapshotOnStableRollback(
+                        reason: OPDL10n.s(en: "Canary kernel \(snap.targetRelease) failed health confirmation (\(bootGuard.fails) failures); Boot Guard automatically rolled back to the stable slot and restored the previous companion suite.", zh: "试飞内核 \(snap.targetRelease) 未通过健康确认（失败 \(bootGuard.fails) 次），Boot Guard 已自动回退至稳定槽位并还原旧版随行套件。")
+                    )
+                }
+                if bootGuard.slot == "stable" && !bootGuard.pending {
+                    return .restoreSnapshotOnStableRollback(
+                        reason: OPDL10n.s(en: "Booted back into the stable slot (\(buildInfo.release)) before promoting \(snap.targetRelease); previous stable companion suite has been restored.", zh: "在升格 \(snap.targetRelease) 前已回退启动至稳定槽位（\(buildInfo.release)），已自动还原稳定槽位随行套件。")
+                    )
+                }
+            }
+            return .noPending
+        }
         let releaseMatch = !p.release.isEmpty && buildInfo.release == p.release
         let gitMatch = p.gitSha.isEmpty || buildInfo.git.hasPrefix(p.gitSha) || p.gitSha.hasPrefix(buildInfo.git)
         if releaseMatch && gitMatch {
@@ -1714,6 +2090,11 @@ public enum OPDGitHubReleaseHelper {
         names.append(contentsOf: manifest.companions.map(\.assetName))
         if let sb = manifest.sourceBuild, !sb.sourceTarballAsset.isEmpty {
             names.append(sb.sourceTarballAsset)
+        }
+        if let pb = manifest.prebuiltUnlinked {
+            if !pb.kernelObjsAsset.isEmpty { names.append(pb.kernelObjsAsset) }
+            if !pb.manifestAsset.isEmpty { names.append(pb.manifestAsset) }
+            if !pb.bootAsset.isEmpty { names.append(pb.bootAsset) }
         }
         for name in names {
             if let u = directDownloadURL(repo: repo, tag: tag, assetName: name) {

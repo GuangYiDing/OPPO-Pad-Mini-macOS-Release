@@ -434,5 +434,227 @@ int main() {
         assert(panelHzAfterSwitch(60u, 120u, false, false) == 60u);
         assert(panelHzAfterSwitch(120u, 60u, true, true) == 60u && panelHzAfterSwitch(60u, 120u, true, false) == 120u);
     }
+
+    // Active foreground rendering exemption in ProMotion Balanced (P0 Fail-before-Fix):
+    // - Balanced allows active-render exemption; Battery Saver & Reading strictly preserve 30/24 fps cap.
+    // - Still desktop, 1-2 Hz clock/cursor, 30 Hz background spinner, and 1-3 frame blips NEVER trigger exemption.
+    // - Sustained 60-120 Hz Metal/CA rendering stays at native userHz even >3s after touch, AND escapes 30 fps
+    //   within 3 back-to-back deferred frames if it starts while already paced at 30 fps.
+    // - Post-pulse quiet time advancement expires cleanly at kActiveRenderHoldNs so idle power/GRAM/60Hz return.
+    {
+        const uint64_t ms = 1000000ULL;
+        const uint32_t expected30 = idlePaceDelayNs(30u, 120u, 120u, false);
+        assert(expected30 > 0u);
+
+        // 1. Pack/unpack active-exempt flag tear-free alongside (fps, afterMs).
+        const uint64_t pBal = packIdlePace(30u, kPaceAfterBalancedMs, true);
+        assert(unpackIdlePaceFps(pBal) == 30u);
+        assert(unpackIdlePaceAfterMs(pBal) == kPaceAfterBalancedMs);
+        assert(unpackIdlePaceActiveExempt(pBal));
+        const uint64_t pSav = packIdlePace(30u, kPaceAfterDefaultMs, false);
+        assert(unpackIdlePaceFps(pSav) == 30u);
+        assert(unpackIdlePaceAfterMs(pSav) == kPaceAfterDefaultMs);
+        assert(!unpackIdlePaceActiveExempt(pSav));
+
+        Controller cMode{};
+        initController(cMode, true);
+        assert(controllerAllowsActiveExempt(cMode)); // Balanced -> true
+        assert(applyPreset(cMode, kProMotionSaver).ok && !controllerAllowsActiveExempt(cMode));
+        assert(applyPreset(cMode, kProMotionReading).ok && !controllerAllowsActiveExempt(cMode));
+        assert(applyPreset(cMode, kProMotionOff).ok && !controllerAllowsActiveExempt(cMode));
+        assert(applyPreset(cMode, kProMotionBalanced).ok && controllerAllowsActiveExempt(cMode));
+
+        // 2. computeIdlePaceNs respects activeRender=true when quiet, and returns expected30 once false.
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 20000ULL * ms, 1000ULL * ms, 0ULL, false, false, true) == 0u);
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 20000ULL * ms, 1000ULL * ms, 0ULL, false, false, false) == expected30);
+
+        // 3. Still desktop / 1 Hz clock / 2 Hz cursor / 30 Hz background spinner NEVER activate tracker.
+        ActiveRenderTracker tr{};
+        uint64_t t = 10000ULL * ms;
+        // 1 Hz clock & 2 Hz cursor:
+        for (int i = 0; i < 20; ++i) {
+            tr.onSwap(t);
+            assert(!tr.isActive(t));
+            t += 500ULL * ms;
+        }
+        // 30 Hz background Electron/video (33.33 ms interval):
+        for (int i = 0; i < 60; ++i) {
+            tr.onSwap(t);
+            assert(!tr.isActive(t));
+            t += 33333333ULL;
+        }
+        // Even a 30 Hz spinner with slight jitter causing deferrals at sinceRetire = 28 ms (> 22 ms):
+        for (int i = 0; i < 10; ++i) {
+            const uint64_t retire = t;
+            assert(!tr.onDefer(retire + 28ULL * ms, retire));
+            assert(!tr.isActive(retire + 28ULL * ms));
+            t += 33ULL * ms;
+        }
+        // Short 3-frame UI blip at 120 Hz (strictly below kActiveRenderEnterStreak=4):
+        tr.reset();
+        t = 50000ULL * ms;
+        for (int i = 0; i < 4; ++i) { // 4 timestamps = 3 intervals -> streak=3 < 4
+            tr.onSwap(t);
+            assert(!tr.isActive(t));
+            t += 8333333ULL;
+        }
+        assert(tr.wakeCount == 0u);
+
+        // 4. Sustained 60 Hz & 120 Hz active foreground rendering activates and expires cleanly after quiet hold.
+        tr.onSwap(t); // 4th consecutive fast interval -> enters active!
+        assert(tr.isActive(t) && tr.wakeCount == 1u);
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, t, 1000ULL * ms, 0ULL, false, false, tr.isActive(t)) == 0u);
+        // Pulse-then-quiet time-advance triad: stays active across 200 ms burst_sparse pause, expires at 300 ms!
+        assert(tr.isActive(t + 200ULL * ms));
+        assert(tr.isActive(t + kActiveRenderHoldNs - 1ULL));
+        assert(!tr.isActive(t + kActiveRenderHoldNs));
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, t + kActiveRenderHoldNs, 1000ULL * ms, 0ULL, false, false,
+                                 tr.isActive(t + kActiveRenderHoldNs)) == expected30);
+
+        // 5. Escape from ALREADY-PACED 30 FPS state (e.g. metal_light starting >3s after last touch):
+        tr.reset();
+        uint64_t retire = 80000ULL * ms;
+        // Duplicate kicks on the SAME retire timestamp must NOT double-count streak!
+        assert(!tr.onDefer(retire + 8ULL * ms, retire));
+        assert(!tr.onDefer(retire + 12ULL * ms, retire));
+        assert(!tr.onDefer(retire + 16ULL * ms, retire));
+        assert(tr.deferStreak == 1u && !tr.isActive(retire + 16ULL * ms));
+        // Frame 2 deferred after retire #2 (+33 ms):
+        retire += 33ULL * ms;
+        assert(!tr.onDefer(retire + 8ULL * ms, retire));
+        assert(tr.deferStreak == 2u && !tr.isActive(retire + 8ULL * ms));
+        // Frame 3 deferred after retire #3 (+33 ms) -> trips active probe immediately!
+        retire += 33ULL * ms;
+        assert(tr.onDefer(retire + 8ULL * ms, retire));
+        assert(tr.isActive(retire + 8ULL * ms) && tr.deferProbePending && tr.wakeCount == 2u);
+        // Probe expires at kActiveRenderProbeHoldNs (160 ms) if no fast swaps follow:
+        assert(!tr.isActive(retire + 8ULL * ms + kActiveRenderProbeHoldNs));
+        // Confirming fast swaps during probe promotes to full 300 ms hold and clears deferProbePending:
+        const uint64_t p0 = retire + 8ULL * ms;
+        for (int i = 0; i < 5; ++i) tr.onSwap(p0 + static_cast<uint64_t>(i) * 8ULL * ms);
+        assert(!tr.deferProbePending && tr.deferBackoffNs == 0ULL && tr.isActive(p0 + 32ULL * ms + 250ULL * ms));
+
+        // 5b. Cold-Diff OPEN-2 regression: 30.00 Hz client phase-locked to 60 Hz panel TE (sinceRetire = 18.67 ms)
+        //     or 120 Hz TE + GPU latency (sinceRetire = 21.33 ms) MUST back off exponentially (2s -> 4s -> 8s -> 16s -> 30s)
+        //     instead of oscillating 300 ms ON / 100 ms OFF indefinitely!
+        for (const uint64_t sinceRetireUs : { 18670ULL, 21330ULL }) {
+            ActiveRenderTracker p30{};
+            uint64_t simNs = 100000ULL * ms;
+            uint64_t unpacedNs = 0ULL;
+            uint64_t lastRetire = simNs - sinceRetireUs * 1000ULL;
+            constexpr uint64_t kFrame30Ns = 33333333ULL;
+            // Simulate 20 seconds (600 frames) of steady 30.00 Hz submissions:
+            for (int f = 0; f < 600; ++f) {
+                p30.onSwap(simNs);
+                if (p30.isActive(simNs)) {
+                    unpacedNs += kFrame30Ns;
+                    lastRetire = simNs + (kFrame30Ns - sinceRetireUs * 1000ULL);
+                } else {
+                    if (p30.onDefer(simNs, lastRetire)) {
+                        unpacedNs += kFrame30Ns;
+                    }
+                    lastRetire = simNs + (kFrame30Ns - sinceRetireUs * 1000ULL);
+                }
+                simNs += kFrame30Ns;
+            }
+            // Over 20 s: at most 4 short probes (initial + 2s + 4s + 8s) -> < 5% unpaced duty cycle (was ~75%!)
+            assert(p30.deferBackoffTrips >= 3u);
+            assert(p30.deferBackoffNs >= 8000ULL * ms);
+            assert(unpacedNs < 1000ULL * ms); // < 1 s out of 20 s (< 5% duty cycle)
+            // Once a genuine 120 Hz foreground burst arrives, fast swaps immediately clear backoff:
+            for (int i = 0; i < 5; ++i) {
+                p30.onSwap(simNs);
+                simNs += 8333333ULL;
+            }
+            assert(p30.isActive(simNs) && p30.deferBackoffNs == 0ULL && p30.deferBackoffUntilNs == 0ULL);
+        }
+
+        // 5c. Cold-Diff OPEN-3 regression: switching Balanced -> Saver -> Balanced resets tracker (0 stale hold)
+        {
+            ActiveRenderTracker mtr{};
+            const uint64_t t0 = 150000ULL * ms;
+            for (int i = 0; i < 5; ++i) mtr.onSwap(t0 + static_cast<uint64_t>(i) * 8ULL * ms);
+            assert(mtr.isActive(t0 + 40ULL * ms) && mtr.wakeCount == 1u);
+            // Switching away from Balanced resets state so re-entering Balanced does not inherit stale hold:
+            mtr.reset();
+            assert(!mtr.isActive(t0 + 40ULL * ms) && mtr.fastStreak == 0u && mtr.wakeCount == 1u);
+        }
+
+        // 5d. Cold-Diff v2 OPEN-1 regression: unconfirmed probe followed by silence MUST anchor
+        // backoff to activeUntilNs (not nowNs) and expire across long idle gaps, so a fresh
+        // paced 120 Hz foreground app immediately escapes on its 3rd deferred frame.
+        {
+            // Case A: 2 s initial backoff expires during a 3 s idle gap after probe expiry:
+            ActiveRenderTracker q1{};
+            uint64_t t = 100000ULL * ms;
+            uint64_t r = t - 8ULL * ms;
+            assert(!q1.onDefer(t, r));
+            t += 33ULL * ms; r = t - 8ULL * ms; assert(!q1.onDefer(t, r));
+            t += 33ULL * ms; r = t - 8ULL * ms; assert(q1.onDefer(t, r)); // probe open -> expires at t+160ms
+            assert(q1.deferProbePending && q1.isActive(t));
+            // Client stops; screen sits idle for 3 s past probe expiry (well past 2 s initial backoff):
+            t += 3500ULL * ms;
+            q1.onSwap(t); // retires stale probe -> expireAt + 2 s is already in the past!
+            assert(!q1.deferProbePending);
+            assert(q1.deferBackoffUntilNs <= t);
+            // Fresh paced 120 Hz client now gets deferred at 30 fps (dt=33ms) and escapes on 3rd defer:
+            r = t - 8ULL * ms;
+            assert(!q1.onDefer(t, r));
+            t += 33ULL * ms; q1.onSwap(t); r = t - 8ULL * ms; assert(!q1.onDefer(t, r));
+            t += 33ULL * ms; q1.onSwap(t); r = t - 8ULL * ms; assert(q1.onDefer(t, r));
+            assert(q1.isActive(t));
+
+            // Case B: Escalated 30 s backoff + 5 min idle gap -> completely cleared, fresh app escapes immediately:
+            ActiveRenderTracker q2{};
+            q2.deferBackoffNs = kActiveRenderDeferBackoffMaxNs;
+            uint64_t t2 = 100000ULL * ms;
+            uint64_t r2 = t2 - 8ULL * ms;
+            assert(!q2.onDefer(t2, r2));
+            t2 += 33ULL * ms; r2 = t2 - 8ULL * ms; assert(!q2.onDefer(t2, r2));
+            t2 += 33ULL * ms; r2 = t2 - 8ULL * ms; assert(q2.onDefer(t2, r2));
+            assert(q2.deferProbePending);
+            t2 += 300000ULL * ms; // 5 minutes quiet
+            q2.onSwap(t2);
+            assert(!q2.deferProbePending && q2.deferBackoffNs == 0ULL && q2.deferBackoffUntilNs == 0ULL);
+            r2 = t2 - 8ULL * ms;
+            assert(!q2.onDefer(t2, r2));
+            t2 += 33ULL * ms; q2.onSwap(t2); r2 = t2 - 8ULL * ms; assert(!q2.onDefer(t2, r2));
+            t2 += 33ULL * ms; q2.onSwap(t2); r2 = t2 - 8ULL * ms; assert(q2.onDefer(t2, r2));
+            assert(q2.isActive(t2));
+        }
+
+        // 5e. Cold-Diff v2 D2 invariant: calling onDefer() while already in a confirmed 300 ms
+        // active hold MUST return false and MUST NOT downgrade activeUntilNs or set deferProbePending.
+        {
+            ActiveRenderTracker htr{};
+            const uint64_t t0 = 200000ULL * ms;
+            for (int i = 0; i < 5; ++i) htr.onSwap(t0 + static_cast<uint64_t>(i) * 8ULL * ms);
+            const uint64_t expectedUntil = htr.activeUntilNs;
+            assert(htr.isActive(t0 + 40ULL * ms) && !htr.deferProbePending);
+            for (int i = 1; i <= 4; ++i) {
+                const uint64_t td = t0 + 40ULL * ms + static_cast<uint64_t>(i) * 33ULL * ms;
+                assert(!htr.onDefer(td, td - 8ULL * ms));
+            }
+            assert(htr.activeUntilNs == expectedUntil && !htr.deferProbePending && htr.deferStreak == 0u);
+        }
+
+        // 6. Sparse isolated deferrals > kActiveRenderDeferMaxGapNs apart reset streak and never wake:
+        tr.reset();
+        retire = 120000ULL * ms;
+        assert(!tr.onDefer(retire + 8ULL * ms, retire));
+        retire += 500ULL * ms; // 500 ms later (> 90 ms max gap)
+        assert(!tr.onDefer(retire + 8ULL * ms, retire));
+        assert(tr.deferStreak == 1u && !tr.isActive(retire + 8ULL * ms));
+        retire += 500ULL * ms;
+        assert(!tr.onDefer(retire + 8ULL * ms, retire));
+        assert(tr.deferStreak == 1u && !tr.isActive(retire + 8ULL * ms));
+
+        // 7. Screen-off reset clears active state immediately while preserving telemetry wakeCount:
+        tr.onSwap(200000ULL * ms);
+        for (int i = 1; i <= 4; ++i) tr.onSwap(200000ULL * ms + static_cast<uint64_t>(i) * 16ULL * ms);
+        assert(tr.isActive(200064ULL * ms) && tr.wakeCount == 3u);
+        tr.reset();
+        assert(!tr.isActive(200064ULL * ms) && tr.wakeCount == 3u);
+    }
     std::puts("disp_idle_host_test: OK");
 }

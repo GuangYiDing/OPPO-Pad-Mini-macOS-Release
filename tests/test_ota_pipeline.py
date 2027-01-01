@@ -704,6 +704,16 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         service.write_bytes(b"previous plist")
         marker = installed / "Applications/OPDTouchControl.app/old"
         marker.touch()
+        bound_cam_cd = (src_manifest_obj.get("companion_trust_bindings") or {}).get("OPDCamera", "")
+        if bound_cam_cd:
+            tc_mod = bytearray(struct.pack("<I16sI", 2, b"\xab" * 16, 1))
+            tc_mod.extend(bytes.fromhex(bound_cam_cd) + bytes([2, 0, 0, 0]))
+            sandbox_tc_bytes = struct.pack("<II", 1, 8) + bytes(tc_mod)
+            sandbox_tc = sandbox / "EFI/UniXNU/Payloads/kernel-stable.macho.trustcache"
+            sandbox_tc.parent.mkdir(parents=True, exist_ok=True)
+            sandbox_tc.write_bytes(sandbox_tc_bytes)
+        else:
+            sandbox_tc_bytes = b"TC_V042" * 128
         kit_env = {
             "OPD_OTA_SUPPORT_DIR": str(work / "kit-state"),
             "OPD_OTA_MOCK_ESP_DIR": str(sandbox),
@@ -765,7 +775,7 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         new_kernel = b"LOCALLY_BUILT_KERNEL_V042" * 2048
         new_adt = b"LOCALLY_BUILT_ADT_V042" * 64
         new_vroot = local_vroot_bytes
-        new_tc = b"TC_V042" * 128
+        new_tc = sandbox_tc_bytes
         new_gpu = b"GPUADDON_V042" * 256
         mock_boot_src = work / "mock-built-v042.img"
         make_synthetic_boot_img(
@@ -825,7 +835,7 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
             repair_env = dict(env, **kit_env)
             repair_env.pop("OPD_OTA_MOCK_ESP_IMG")
             repair_toml = sandbox / "EFI/UniXNU/unixnu.toml"
-            repair_toml.parent.mkdir(parents=True)
+            repair_toml.parent.mkdir(parents=True, exist_ok=True)
             repair_toml.write_bytes(TMPL_TOML.read_bytes())
             repair = ["stage-next", "--release", "v0.4.2", "--oss-only", "--repair-companions", "--json"]
             rc, _ = self._run_updater(repair, repair_env)
@@ -1268,6 +1278,294 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
                     else:
                         os.environ["LANG"] = prev_lang
 
+    def test_companion_trust_binding_and_rollback_snapshot_lifecycle(self) -> None:
+        """W3 E2E: commit-pending enforces OPDCamera CDHash in kernel-next.macho.trustcache,
+        captures a pre-commit companion rollback snapshot, preserves the stable baseline across
+        consecutive unpromoted canary commits, restores stable companions on rollback, and
+        prunes the snapshot on promote-stable.
+        """
+        def make_tc_bundle(hashes_hex: list[str]) -> bytes:
+            entries = sorted(bytes.fromhex(h) for h in hashes_hex)
+            mod = bytearray(struct.pack("<I16sI", 2, b"\xab" * 16, len(entries)))
+            for h in entries:
+                mod.extend(h + bytes([2, 0, 0, 0]))
+            return struct.pack("<II", 1, 8) + bytes(mod)
+
+        work = self.td / "w3-trust-rollback"
+        work.mkdir()
+        seed = os.urandom(32)
+        key_file = work / "test.ed25519.key"
+        key_file.write_text(seed.hex() + "\n", encoding="utf-8")
+
+        cam_cd_v2 = "22" * 20
+        cam_cd_wrong = "99" * 20
+        tc_wrong = make_tc_bundle([cam_cd_wrong])
+        tc_good = make_tc_bundle([cam_cd_v2])
+        vroot_policy_sha = "1" * 64
+
+        esp_dir = work / "mock-esp"
+        (esp_dir / "EFI/UniXNU/Payloads").mkdir(parents=True)
+        (esp_dir / "EFI/UniXNU/Drivers").mkdir(parents=True)
+        initial_toml = TMPL_TOML.read_text(encoding="utf-8").replace("@KERNEL_ARGS@", "cpus=8 smp=1 stable=1")
+        (esp_dir / "EFI/UniXNU/unixnu.toml").write_text(initial_toml, encoding="utf-8")
+        for name in ("kernel-stable.macho", "kernel-stable.macho.adt", "kernel-stable.macho.vroot",
+                     "kernel-stable.macho.trustcache", "kernel-stable.macho.gpuaddon"):
+            (esp_dir / "EFI/UniXNU/Payloads" / name).write_bytes(b"STABLE_" + name.encode())
+
+        # Populate live installed companions under OPD_OTA_MOCK_ESP_DIR/installed/...
+        live_tc = esp_dir / "installed/Applications/OPDTouchControl.app"
+        live_cam_ext = esp_dir / "installed/Users/macos/Library/OPDCamera/OPDCamera.systemextension"
+        live_cam_plist = esp_dir / "installed/Users/macos/Library/LaunchAgents/org.unixnu.opd-camera.plist"
+        (live_tc / "Contents").mkdir(parents=True)
+        (live_tc / "Contents/version.txt").write_text("v1.0-stable", encoding="utf-8")
+        (live_cam_ext / "Contents/MacOS").mkdir(parents=True)
+        (live_cam_ext / "Contents/version.txt").write_text("v1.0-stable", encoding="utf-8")
+        live_cam_plist.parent.mkdir(parents=True, exist_ok=True)
+        live_cam_plist.write_text("v1.0-stable-plist", encoding="utf-8")
+
+        def make_release(
+            tag: str,
+            git_sha: str,
+            ver_str: str,
+            tc_bytes: bytes,
+            cam_cd: str,
+            include_tc: bool = True,
+            include_cam: bool = True,
+        ) -> tuple[Path, str]:
+            rel_dir = work / f"src-{tag}"
+            comp_args: list[str] = []
+            if include_tc:
+                tc_src = rel_dir / "OPDTouchControl.app"
+                (tc_src / "Contents").mkdir(parents=True)
+                (tc_src / "Contents/version.txt").write_text(ver_str, encoding="utf-8")
+                comp_args.extend(["--companion", f"OPDTouchControl:org.unixnu.OPDTouchControl:/Applications/OPDTouchControl.app:{tc_src}"])
+            if include_cam:
+                cam_stage = rel_dir / "cam-kit"
+                (cam_stage / "OPDCamera.systemextension/Contents/MacOS").mkdir(parents=True)
+                (cam_stage / "OPDCamera.systemextension/Contents/version.txt").write_text(ver_str, encoding="utf-8")
+                (cam_stage / "org.unixnu.opd-camera.user.plist").write_text(f"{ver_str}-plist", encoding="utf-8")
+                cam_kit_tgz = rel_dir / "OPDCamera-kit.tar.gz"
+                with tarfile.open(cam_kit_tgz, "w:gz") as tf:
+                    tf.add(cam_stage / "OPDCamera.systemextension", arcname="OPDCamera.systemextension")
+                    tf.add(cam_stage / "org.unixnu.opd-camera.user.plist", arcname="org.unixnu.opd-camera.user.plist")
+                comp_args.extend(["--companion", f"OPDCamera:org.unixnu.opd-camera:~/Library/OPDCamera/OPDCamera.systemextension:{cam_kit_tgz}"])
+                if cam_cd:
+                    comp_args.extend(["--camera-cdhash", cam_cd])
+
+            boot_img = work / f"boot-{tag}.img"
+            make_synthetic_boot_img(
+                boot_img,
+                {
+                    "kernel.macho": f"KERNEL_{tag}_".encode() * 256,
+                    "kernel.macho.adt": f"ADT_{tag}_".encode() * 64,
+                    "kernel.macho.vroot": b"VROOT_" * 256,
+                    "kernel.macho.trustcache": tc_bytes,
+                    "kernel.macho.gpuaddon": b"GPU_" * 128,
+                },
+                f"cpus=8 smp=1 rel={tag}",
+            )
+            ota_out = work / f"ota-{tag}"
+            res = subprocess.run(
+                [
+                    sys.executable, str(BUILD_MANIFEST_PY),
+                    "--boot-img", str(boot_img),
+                    "--release", tag,
+                    "--channel", "stable",
+                    "--git-sha", git_sha,
+                    "--min-efi-version", "0x3d,0x3e-74ed59f",
+                    "--required-vroot-sha256", vroot_policy_sha,
+                    *comp_args,
+                    "--key", str(key_file),
+                    "--out", str(ota_out),
+                    "--pack-opdpkg",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            pub_hex = [ln.split("->")[-1].strip() for ln in res.stdout.splitlines() if "Ed25519 Public Key" in ln][0]
+            return ota_out / f"opd2515-{tag}.opdpkg", pub_hex
+
+        pkg_v2_bad, pub_hex = make_release("v0.6.1", "2222aaaa", "v2.0-canary", tc_wrong, cam_cd_v2)
+        pkg_v2_ok, _ = make_release("v0.6.2", "2222bbbb", "v2.0-canary", tc_good, cam_cd_v2)
+        pkg_v2_tc_only, _ = make_release("v0.6.2b", "2222bbcc", "v2.1-tc-only", tc_good, "", include_tc=True, include_cam=False)
+        pkg_v3_cam_only, _ = make_release("v0.6.3", "3333cccc", "v3.0-cam-only", tc_good, cam_cd_v2, include_tc=False, include_cam=True)
+        pkg_v4_trip, _ = make_release("v0.6.4", "4444dddd", "v4.0-trip", tc_good, cam_cd_v2)
+
+        support_dir = work / "support"
+        base_env = {
+            "OPD_OTA_SUPPORT_DIR": str(support_dir),
+            "OPD_OTA_PUBKEY_HEX": pub_hex,
+            "OPD_OTA_MOCK_ESP_DIR": str(esp_dir),
+            "OPD_OTA_MOCK_EFI_VERSION": "0x3d,0x3e-74ed59f",
+            "OPD_OTA_ALLOW_ADHOC_TEST": "1",
+            "OPD_OTA_MOCK_BUILD_INFO": f"release=v0.6.0 git=11110000 sha=11110000 abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0",
+            "OPD_OTA_MOCK_BOOT_GUARD": "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0",
+        }
+
+        # 1. Stage v0.6.1 whose kernel-next.macho.trustcache lacks signed OPDCamera CDHash -> commit-pending MUST fail closed!
+        rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_bad), "--json"], base_env)
+        self.assertEqual(rc, 0, res)
+        canary_bad_env = dict(base_env)
+        canary_bad_env["OPD_OTA_MOCK_BUILD_INFO"] = f"release=v0.6.1 git=2222aaaa sha=2222aaaa abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0"
+        canary_bad_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=next pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=1 raw=0x0"
+        rc, res = self._run_updater(["commit-pending", "--json"], canary_bad_env)
+        self.assertNotEqual(rc, 0, "commit-pending MUST reject TrustCache missing signed OPDCamera CDHash")
+        self.assertIn("OPDCamera", (res.get("detail") or ""))
+        self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v1.0-stable")
+        self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v1.0-stable")
+
+        # 2. Failed installCompanions during commit-pending MUST NOT leave a dirty rollback snapshot
+        rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], base_env)
+        self.assertEqual(rc, 0, res)
+        pending_v2_dir = support_dir / "pending/v0.6.2"
+        (pending_v2_dir / "OPDTouchControl-v0.6.2.tar.gz").write_bytes(b"corrupt")
+        canary_v2_env = dict(base_env)
+        canary_v2_env["OPD_OTA_MOCK_BUILD_INFO"] = f"release=v0.6.2 git=2222bbbb sha=2222bbbb abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0"
+        canary_v2_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=next pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=1 raw=0x0"
+        rc, res = self._run_updater(["commit-pending", "--json"], canary_v2_env)
+        self.assertNotEqual(rc, 0, "corrupt pending companion must fail commit-pending")
+        snap_dir = support_dir / "rollback-snapshot"
+        self.assertFalse(snap_dir.exists(), "failed commit-pending must not leak rollback-snapshot")
+
+        # 3. Disjoint consecutive unpromoted canaries: v0.6.2b updates ONLY OPDTouchControl,
+        #    then v0.6.3 updates ONLY OPDCamera -> rollback MUST restore BOTH to v1.0-stable!
+        rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_tc_only), "--json"], base_env)
+        self.assertEqual(rc, 0, res)
+        canary_v2b_env = dict(base_env)
+        canary_v2b_env["OPD_OTA_MOCK_BUILD_INFO"] = f"release=v0.6.2b git=2222bbcc sha=2222bbcc abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0"
+        canary_v2b_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=next pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=1 raw=0x0"
+        rc, res = self._run_updater(["commit-pending", "--json"], canary_v2b_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v2.1-tc-only")
+        self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v1.0-stable")
+        self.assertTrue(snap_dir.is_dir())
+
+        rc, res = self._run_updater(["stage-next", "--local", str(pkg_v3_cam_only), "--json"], canary_v2b_env)
+        self.assertEqual(rc, 0, res)
+        canary_v3_env = dict(base_env)
+        canary_v3_env["OPD_OTA_MOCK_BUILD_INFO"] = f"release=v0.6.3 git=3333cccc sha=3333cccc abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0"
+        canary_v3_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=next pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=1 raw=0x0"
+        rc, res = self._run_updater(["commit-pending", "--json"], canary_v3_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v2.1-tc-only")
+        self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v3.0-cam-only")
+        self.assertEqual(live_cam_plist.read_text(), "v3.0-cam-only-plist")
+
+        # 4. Manual rollback restores BOTH OPDTouchControl AND OPDCamera back to v1.0-stable!
+        rc, res = self._run_updater(["rollback", "--json"], canary_v3_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["defaultEntry"], "macos-stable")
+        self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v1.0-stable")
+        self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v1.0-stable")
+        self.assertEqual(live_cam_plist.read_text(), "v1.0-stable-plist")
+        self.assertFalse(snap_dir.exists())
+
+        # 5. Boot Guard auto-rollback (.recordRollbackAndKeepOld) MUST restore unpromoted canary snapshot!
+        rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], base_env)
+        self.assertEqual(rc, 0, res)
+        rc, res = self._run_updater(["commit-pending", "--json"], canary_v2_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v2.0-canary")
+        self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v2.0-canary")
+        rc, res = self._run_updater(["stage-next", "--local", str(pkg_v4_trip), "--json"], canary_v2_env)
+        self.assertEqual(rc, 0, res)
+        trip_env = dict(base_env)
+        trip_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=2 tripped=1 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0"
+        rc, res = self._run_updater(["commit-pending", "--json"], trip_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["action"], "rolled_back_kept_old")
+        self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v1.0-stable")
+        self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v1.0-stable")
+        self.assertFalse(snap_dir.exists())
+
+        # 5b. Single-canary Boot Guard auto-rollback AFTER early-boot commitPending() cleared pendingCommit
+        #     (pendingCommit == nil, companionRollbackSnapshot != nil, tripped=1 on stable) -> MUST restore v1.0-stable!
+        rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], base_env)
+        self.assertEqual(rc, 0, res)
+        early_canary_env = dict(base_env)
+        early_canary_env["OPD_OTA_MOCK_BUILD_INFO"] = f"release=v0.6.2 git=2222bbbb sha=2222bbbb abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0"
+        early_canary_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=next pending=1 fails=0 tripped=0 wdog=1 timeout=120 ws_pid=0 confirmed=0 raw=0x0"
+        rc, res = self._run_updater(["commit-pending", "--json"], early_canary_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v2.0-canary")
+        self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v2.0-canary")
+        # Now WindowServer hangs -> Boot Guard trips back to macos-stable (pendingCommit is already nil!)
+        rc, res = self._run_updater(["commit-pending", "--json"], trip_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["action"], "rolled_back_restored_snapshot")
+        self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v1.0-stable")
+        self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v1.0-stable")
+        self.assertEqual(live_cam_plist.read_text(), "v1.0-stable-plist")
+        self.assertFalse(snap_dir.exists())
+
+        # 6. Missing rollback-snapshot directory MUST make rollback() fail closed WITHOUT mutating ESP unixnu.toml,
+        #    AND a subsequent unpromoted canary commit-pending MUST also fail closed (never overwrite stable baseline)!
+        rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], base_env)
+        self.assertEqual(rc, 0, res)
+        rc, res = self._run_updater(["commit-pending", "--json"], canary_v2_env)
+        self.assertEqual(rc, 0, res)
+        self.assertTrue(snap_dir.is_dir())
+        shutil.rmtree(snap_dir)
+        rc, res = self._run_updater(["rollback", "--json"], canary_v2_env)
+        self.assertNotEqual(rc, 0, "rollback() must fail closed when rollback-snapshot directory is missing")
+        self.assertIn("missing", (res.get("detail") or "").lower())
+        toml_after_failed_rb = (esp_dir / "EFI/UniXNU/unixnu.toml").read_text(encoding="utf-8")
+        self.assertIn('default = "macos-next"', toml_after_failed_rb,
+                      "failed rollback() must NOT have mutated ESP unixnu.toml to macos-stable")
+
+        rc, res = self._run_updater(["stage-next", "--local", str(pkg_v3_cam_only), "--json"], canary_v2_env)
+        self.assertEqual(rc, 0, res)
+        rc, res = self._run_updater(["commit-pending", "--json"], canary_v3_env)
+        self.assertNotEqual(rc, 0, "consecutive unpromoted canary commit MUST fail closed if existing rollback-snapshot is missing")
+        self.assertIn("missing", (res.get("detail") or "").lower())
+        self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v2.0-canary")
+
+        # 7. Clear pending v3 and promote-stable cleanly clears state.companionRollbackSnapshot
+        state_path = support_dir / "state.json"
+        st_obj = json.loads(state_path.read_text(encoding="utf-8"))
+        st_obj["pendingCommit"] = None
+        state_path.write_text(json.dumps(st_obj), encoding="utf-8")
+        rc, res = self._run_updater(["promote-stable", "--json"], canary_v2_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["defaultEntry"], "macos-stable")
+        self.assertFalse(snap_dir.exists())
+
+        # 8. Immediate update-companions AND stage-next --oss-only (real oss-only manifest)
+        #    MUST enforce companion_trust_bindings against active ESP slot!
+        (esp_dir / "EFI/UniXNU/Payloads/kernel-stable.macho.trustcache").write_bytes(tc_wrong)
+        ota_v2_dir = work / "ota-v0.6.2"
+        rc, res = self._run_updater(["update-companions", "--from", str(ota_v2_dir), "--json"], base_env)
+        self.assertNotEqual(rc, 0, "update-companions must reject OPDCamera CDHash absent from active ESP trustcache")
+        self.assertIn("OPDCamera", (res.get("detail") or ""))
+
+        oss_only_dir = work / "ota-v0.6.5-oss"
+        cam_oss_stage = work / "src-v0.6.5-oss/cam-kit"
+        (cam_oss_stage / "OPDCamera.systemextension/Contents/MacOS").mkdir(parents=True)
+        (cam_oss_stage / "OPDCamera.systemextension/Contents/version.txt").write_text("v5.0-oss", encoding="utf-8")
+        (cam_oss_stage / "org.unixnu.opd-camera.user.plist").write_text("v5.0-oss-plist", encoding="utf-8")
+        cam_oss_tgz = work / "src-v0.6.5-oss/OPDCamera-kit.tar.gz"
+        with tarfile.open(cam_oss_tgz, "w:gz") as tf:
+            tf.add(cam_oss_stage / "OPDCamera.systemextension", arcname="OPDCamera.systemextension")
+            tf.add(cam_oss_stage / "org.unixnu.opd-camera.user.plist", arcname="org.unixnu.opd-camera.user.plist")
+        subprocess.run(
+            [
+                sys.executable, str(BUILD_MANIFEST_PY),
+                "--mode", "oss-only",
+                "--release", "v0.6.5",
+                "--channel", "stable",
+                "--git-sha", "5555eeee",
+                "--min-efi-version", "0x3d,0x3e-74ed59f",
+                "--required-vroot-sha256", vroot_policy_sha,
+                "--companion", f"OPDCamera:org.unixnu.opd-camera:~/Library/OPDCamera/OPDCamera.systemextension:{cam_oss_tgz}",
+                "--camera-cdhash", cam_cd_v2,
+                "--key", str(key_file),
+                "--out", str(oss_only_dir),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        rc, res = self._run_updater(["stage-next", "--local", str(oss_only_dir), "--oss-only", "--json"], base_env)
+        self.assertNotEqual(rc, 0, "stage-next --oss-only must reject OPDCamera CDHash absent from active ESP trustcache")
+        self.assertIn("OPDCamera", (res.get("detail") or ""))
+
     def test_legacy_lfn_volume_label_esp_stage_next_and_promote_succeed(self) -> None:
         """Issue #463: Legacy ESP with FSKit/mtools LFN volume label triggers fsck_msdos -n rc=206;
         stage-next must NOT abort before staging pendingCommit companions, and promote-stable must succeed."""
@@ -1342,10 +1640,17 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
             root_clus = struct.unpack_from("<I", raw, 44)[0]
             root_off = (rsvd + nfats * fatsz + (root_clus - 2) * spc) * bps
             # Shift existing root directory entries down by 32 bytes and insert an LFN entry
-            # directly before the 0x08 volume label entry at slot 0.
+            # directly before the volume label entry at slot 0.
             root_cluster = bytearray(raw[root_off : root_off + bps * spc])
             vol_entry = bytes(root_cluster[0:32])
-            self.assertEqual(vol_entry[11], 0x08, "expected FAT32 volume label at root entry 0")
+            # FAT32 volume label: ATTR_VOLUME_ID (0x08), optionally with ATTR_ARCHIVE (0x20)
+            # as emitted by macOS newfs_msdos (0x28), never ATTR_LONG_NAME (0x0F),
+            # ATTR_DIRECTORY (0x10), or reserved high bits (0x40/0x80).
+            self.assertEqual(
+                vol_entry[11] & 0xDF,
+                0x08,
+                f"expected FAT32 volume label at root entry 0 (got attr=0x{vol_entry[11]:02x})",
+            )
             chk = 0
             for b in vol_entry[:11]:
                 chk = (((chk & 1) << 7) + (chk >> 1) + b) & 0xFF

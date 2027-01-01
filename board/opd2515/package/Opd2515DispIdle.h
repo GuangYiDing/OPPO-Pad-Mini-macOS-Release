@@ -198,17 +198,157 @@ inline bool resolveProMotionMode(uint32_t mode, ProMotionConfig *out) {
     }
 }
 
-// Pack (idlePaceFps, idlePaceAfterMs) into a single atomic uint64_t so lockless readers
-// never observe a torn (fps, afterMs) pair across mode transitions.
-inline uint64_t packIdlePace(uint32_t fps, uint32_t afterMs) {
-    return (static_cast<uint64_t>(afterMs) << 32) | static_cast<uint64_t>(fps);
+// Pack (idlePaceFps, idlePaceAfterMs, allowActiveExempt) into a single atomic uint64_t so lockless
+// readers never observe a torn triple across mode transitions.
+constexpr uint64_t kIdlePaceFlagActiveExempt = 1ULL << 63;
+
+inline uint64_t packIdlePace(uint32_t fps, uint32_t afterMs, bool allowActiveExempt = false) {
+    return (static_cast<uint64_t>(afterMs & 0x7fffffffu) << 32) |
+           static_cast<uint64_t>(fps) |
+           (allowActiveExempt ? kIdlePaceFlagActiveExempt : 0ULL);
 }
 inline uint32_t unpackIdlePaceFps(uint64_t packed) {
     return static_cast<uint32_t>(packed & 0xffffffffULL);
 }
 inline uint32_t unpackIdlePaceAfterMs(uint64_t packed) {
-    return static_cast<uint32_t>(packed >> 32);
+    return static_cast<uint32_t>((packed >> 32) & 0x7fffffffULL);
 }
+inline bool unpackIdlePaceActiveExempt(uint64_t packed) {
+    return (packed & kIdlePaceFlagActiveExempt) != 0ULL;
+}
+
+// Active foreground rendering detector (zero kernel dependency, caller serializes access):
+// Exempts sustained >= ~45 Hz foreground rendering (50/60/90/120/144 Hz Metal/CA animations) from
+// ProMotion Balanced's 30 fps hands-off compositor cap while leaving still desktop, 1-2 Hz clocks/
+// cursors, 30 Hz background timers/videos, and 1-3 frame UI blips strictly untouched.
+// A defer-triggered wake opens a short confirmation probe (`kActiveRenderProbeHoldNs`); if the
+// probe expires without observing sustained fast `onSwap` intervals (e.g. a 30 Hz client phase-
+// locked to 60 Hz panel TE or 120 Hz TE + GPU latency), exponential backoff (2 s -> 30 s) prevents
+// repeated false trips and oscillation.
+constexpr uint64_t kActiveRenderFastMaxDtNs        = 22ULL * 1000000ULL;    // <= 22 ms (~45.5 Hz+); rejects <= 30 Hz
+constexpr uint32_t kActiveRenderEnterStreak        = 4u;                    // 4 consecutive fast intervals (33-66 ms)
+constexpr uint64_t kActiveRenderDeferMaxGapNs      = 90ULL * 1000000ULL;    // consecutive 30 fps defer continuity window
+constexpr uint32_t kActiveRenderDeferStreak        = 3u;                    // 3 back-to-back deferred frames (~100 ms)
+constexpr uint64_t kActiveRenderProbeHoldNs        = 160ULL * 1000000ULL;   // unconfirmed defer probe window
+constexpr uint64_t kActiveRenderHoldNs             = 300ULL * 1000000ULL;   // bridges burst_sparse gaps; quick idle return
+constexpr uint64_t kActiveRenderDeferBackoffInitNs = 2000ULL * 1000000ULL;  // 2 s initial false-positive cooldown
+constexpr uint64_t kActiveRenderDeferBackoffMaxNs  = 30000ULL * 1000000ULL; // 30 s cap (< 0.6% probe duty cycle)
+
+struct ActiveRenderTracker {
+    uint64_t lastSwapNs;
+    uint64_t lastDeferRetireNs;
+    uint64_t lastDeferNs;
+    uint64_t activeUntilNs;
+    uint64_t deferBackoffNs;
+    uint64_t deferBackoffUntilNs;
+    uint32_t fastStreak;
+    uint32_t deferStreak;
+    uint32_t wakeCount;
+    uint32_t deferBackoffTrips;
+    bool     deferProbePending;
+
+    inline void reset() {
+        lastSwapNs = 0ULL;
+        lastDeferRetireNs = 0ULL;
+        lastDeferNs = 0ULL;
+        activeUntilNs = 0ULL;
+        deferBackoffNs = 0ULL;
+        deferBackoffUntilNs = 0ULL;
+        fastStreak = 0u;
+        deferStreak = 0u;
+        deferProbePending = false;
+    }
+
+    inline bool isActive(uint64_t nowNs) const {
+        return activeUntilNs != 0ULL && nowNs < activeUntilNs;
+    }
+
+    inline void retireUnconfirmedProbe(uint64_t nowNs) {
+        if (deferProbePending && activeUntilNs != 0ULL && nowNs >= activeUntilNs) {
+            const uint64_t expireAt = activeUntilNs;
+            deferProbePending = false;
+            deferStreak = 0u;
+            const uint64_t nextBackoff = (deferBackoffNs == 0ULL)
+                ? kActiveRenderDeferBackoffInitNs
+                : ((deferBackoffNs * 2ULL < kActiveRenderDeferBackoffMaxNs)
+                       ? (deferBackoffNs * 2ULL)
+                       : kActiveRenderDeferBackoffMaxNs);
+            if (nowNs - expireAt >= kActiveRenderDeferBackoffMaxNs) {
+                // Long idle gap since the unconfirmed probe actually expired: clear
+                // backoff cleanly so a fresh foreground animation is never penalized.
+                deferBackoffNs = 0ULL;
+                deferBackoffUntilNs = 0ULL;
+            } else {
+                deferBackoffNs = nextBackoff;
+                deferBackoffUntilNs = expireAt + nextBackoff;
+                ++deferBackoffTrips;
+            }
+        } else if (!deferProbePending && deferBackoffUntilNs != 0ULL &&
+                   nowNs >= deferBackoffUntilNs &&
+                   (nowNs - deferBackoffUntilNs) >= kActiveRenderDeferBackoffMaxNs) {
+            // Decay previously escalated backoff after a long quiet period past cooldown expiry.
+            deferBackoffNs = 0ULL;
+            deferBackoffUntilNs = 0ULL;
+        }
+    }
+
+    inline void onSwap(uint64_t nowNs) {
+        retireUnconfirmedProbe(nowNs);
+        if (lastSwapNs != 0ULL && nowNs > lastSwapNs) {
+            const uint64_t dt = nowNs - lastSwapNs;
+            if (dt <= kActiveRenderFastMaxDtNs) {
+                if (fastStreak < 16u) ++fastStreak;
+                if (fastStreak >= kActiveRenderEnterStreak) {
+                    if (!isActive(nowNs)) ++wakeCount;
+                    activeUntilNs = nowNs + kActiveRenderHoldNs;
+                    deferProbePending = false;
+                    deferBackoffNs = 0ULL;
+                    deferBackoffUntilNs = 0ULL;
+                }
+            } else {
+                fastStreak = 0u;
+            }
+        }
+        if (nowNs >= lastSwapNs) lastSwapNs = nowNs;
+    }
+
+    // Called once when idlePaceDefer() is about to arm idlePaceTimer for a newly deferred swap.
+    // Returns true iff sustained >= 45 Hz backpressure against the 30 fps cap just opened a probe.
+    inline bool onDefer(uint64_t nowNs, uint64_t lastRetireNs) {
+        retireUnconfirmedProbe(nowNs);
+        if (isActive(nowNs)) {
+            return false;
+        }
+        if (deferBackoffUntilNs != 0ULL && nowNs < deferBackoffUntilNs) {
+            deferStreak = 0u;
+            if (lastRetireNs != 0ULL) lastDeferRetireNs = lastRetireNs;
+            return false;
+        }
+        if (lastRetireNs == 0ULL || lastRetireNs == lastDeferRetireNs || nowNs <= lastRetireNs) {
+            return false;
+        }
+        const uint64_t sinceRetireNs = nowNs - lastRetireNs;
+        if (sinceRetireNs > kActiveRenderFastMaxDtNs) {
+            deferStreak = 0u;
+            lastDeferRetireNs = lastRetireNs;
+            return false;
+        }
+        if (lastDeferNs != 0ULL && nowNs > lastDeferNs && (nowNs - lastDeferNs) > kActiveRenderDeferMaxGapNs) {
+            deferStreak = 0u;
+        }
+        lastDeferRetireNs = lastRetireNs;
+        lastDeferNs = nowNs;
+        if (deferStreak < 16u) ++deferStreak;
+        if (deferStreak >= kActiveRenderDeferStreak) {
+            if (!isActive(nowNs)) ++wakeCount;
+            activeUntilNs = nowNs + kActiveRenderProbeHoldNs;
+            deferProbePending = true;
+            deferStreak = 0u;
+            return true;
+        }
+        return false;
+    }
+};
 
 // Match an arbitrary (rate, refresh, pace) tuple back to a known preset, or kProMotionOff if all 0.
 inline uint32_t inferProMotionMode(uint32_t rate, uint32_t refresh, uint32_t pace, uint32_t fallbackMode) {
@@ -223,12 +363,13 @@ inline uint32_t inferProMotionMode(uint32_t rate, uint32_t refresh, uint32_t pac
 }
 
 // Pure zero-kernel-dependency idle compositor pacing policy:
-//   - Returns 0 (native userHz) when powerFree, fps==0, afterMs==0, or within afterMs of touch/HID input.
+//   - Returns 0 (native userHz) when powerFree, fps==0, afterMs==0, within afterMs of touch/HID input,
+//     or during active foreground rendering (when allowed by the active preset).
 //   - Non-zero afterMs is bounded to [200, 60000] ms; after quiet window, enforces 60 fps floor during mediaActive.
 inline uint32_t idlePaceDelayNs(uint32_t idleFps, uint32_t userHz, uint32_t panelHz, bool videoActive);
 inline uint32_t computeIdlePaceNs(uint32_t idleFps, uint32_t afterMs, uint32_t userHz, uint32_t panelHz,
                                   uint64_t nowNs, uint64_t lastTouchNs, uint64_t lastHidNs,
-                                  bool mediaActive, bool powerFree) {
+                                  bool mediaActive, bool powerFree, bool activeRender = false) {
     if (powerFree || idleFps < 15u || afterMs == 0u) return 0u;
     const uint32_t effUserHz = userHz ? userHz : 120u;
     if (idleFps >= effUserHz) return 0u;
@@ -242,6 +383,7 @@ inline uint32_t computeIdlePaceNs(uint32_t idleFps, uint32_t afterMs, uint32_t u
         return (nowNs - tsNs) < windowNs;
     };
     if (isRecent(lastTouchNs) || isRecent(lastHidNs)) return 0u;
+    if (activeRender) return 0u;
     return idlePaceDelayNs(idleFps, effUserHz, panelHz, mediaActive);
 }
 
@@ -268,6 +410,11 @@ struct ApplyResult {
     bool clearAutoref;
     bool launchFpsWorker;
 };
+
+// Active foreground rendering exemption applies only to ProMotion Balanced (Saver & Reading keep strict caps).
+inline bool controllerAllowsActiveExempt(const Controller &c) {
+    return c.mode == kProMotionBalanced;
+}
 
 inline void initController(Controller &c, bool bootDispIdle) {
     c = {};

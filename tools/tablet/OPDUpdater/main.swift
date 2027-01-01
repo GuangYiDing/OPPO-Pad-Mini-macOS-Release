@@ -188,6 +188,7 @@ struct OPDUpdaterCLI {
                     throw OPDUpdaterSysError.signatureInvalid("manifest.json.sig rejected in \(fromDir)")
                 }
                 let manifest = try JSONDecoder().decode(OPDOtaManifest.self, from: mData)
+                try OPDUpdaterEngine.verifyTrustBindingsForActiveSlot(manifest.companionTrustBindings, companions: manifest.companions)
                 let installed = try OPDUpdaterEngine.installCompanions(from: dirURL, companions: manifest.companions)
                 var state = OPDSystemProbe.loadState()
                 state.recordInstalled(installed)

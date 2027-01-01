@@ -4,6 +4,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSerialize.h>
@@ -281,7 +282,8 @@ volatile uint64_t opd2515_ui_fast_swap_abs;
 extern "C" volatile uint32_t opd2515_ui_swap_mask  = 0u; // 0=decoupled (E3 verified), 1=fastSwap sets ui_until C4 mask
 extern "C" volatile uint32_t opd2515_ui_swap_boost = 0u; // 0=touch/HID only (E3 verified), 1=fastSwap sets CPU/GPU floors
 extern "C" volatile uint32_t opd2515_fb_idle_fps         = 0u;    // 0=off (native 120Hz always); 24..90=non-touch pacing
-extern "C" volatile uint64_t opd2515_fb_idle_pace_packed = 0ULL;  // atomic (afterMs << 32) | fps (tear-free mirror)
+extern "C" volatile uint64_t opd2515_fb_idle_pace_packed = 0ULL;  // atomic (flags|afterMs << 32) | fps (tear-free mirror)
+extern "C" volatile uint32_t opd2515_fb_active_exempt    = 1u;    // 1=exempt sustained >=45Hz foreground rendering in Balanced; 0=legacy strict timer
 extern "C" volatile uint32_t opd2515_ui_vrr_en           = 0u;    // 0=obey vsync-fixed, 1=expose 24..hz VRR range
 extern "C" volatile uint64_t opd2515_ui_touch_abs;
 extern "C" volatile uint64_t opd2515_ui_hid_abs;
@@ -298,6 +300,66 @@ extern "C" void opd2515_audio_get_hwmon(uint32_t *outClients, uint32_t *outRunni
 extern "C" uint32_t opd2515_dpu_get_fps(void);
 extern "C" uint32_t opd2515_dpu_get_cur_fps(void);
 extern "C" void     opd2515_dpu_sync_idle_pace(uint32_t fps);
+static IOSimpleLock *gActiveRenderLock = nullptr;
+static opd2515_dispidle::ActiveRenderTracker gActiveRender = {};
+
+static inline bool activeRenderAllowed(uint64_t packed) {
+    return (__atomic_load_n(&opd2515_fb_active_exempt, __ATOMIC_ACQUIRE) != 0u) &&
+           opd2515_dispidle::unpackIdlePaceActiveExempt(packed) &&
+           !opd2515_buttons_is_screen_off();
+}
+
+static inline bool activeRenderIsActive(uint64_t nowNs) {
+    if (!gActiveRenderLock) return false;
+    IOSimpleLockLock(gActiveRenderLock);
+    const bool active = gActiveRender.isActive(nowNs);
+    IOSimpleLockUnlock(gActiveRenderLock);
+    return active;
+}
+
+static inline void activeRenderOnSwap(uint64_t nowNs) {
+    if (!gActiveRenderLock) return;
+    IOSimpleLockLock(gActiveRenderLock);
+    const uint64_t packed = __atomic_load_n(&opd2515_fb_idle_pace_packed, __ATOMIC_ACQUIRE);
+    if (activeRenderAllowed(packed)) {
+        gActiveRender.onSwap(nowNs);
+    } else {
+        gActiveRender.reset();
+    }
+    IOSimpleLockUnlock(gActiveRenderLock);
+}
+
+static inline void activeRenderReset(void) {
+    if (!gActiveRenderLock) return;
+    IOSimpleLockLock(gActiveRenderLock);
+    gActiveRender.reset();
+    IOSimpleLockUnlock(gActiveRenderLock);
+}
+
+extern "C" void opd2515_disp_active_render_reset(void) {
+    activeRenderReset();
+}
+
+extern "C" bool opd2515_disp_idle_pace_defer_observed(uint64_t nowAbs, uint64_t lastRetireAbs) {
+    if (!gActiveRenderLock) return false;
+    const uint64_t packed = __atomic_load_n(&opd2515_fb_idle_pace_packed, __ATOMIC_ACQUIRE);
+    if (!activeRenderAllowed(packed)) return false;
+    if (lastRetireAbs == 0ULL || nowAbs <= lastRetireAbs) return false;
+    uint64_t nowNs = 0ULL, retireNs = 0ULL;
+    absolutetime_to_nanoseconds(nowAbs, &nowNs);
+    absolutetime_to_nanoseconds(lastRetireAbs, &retireNs);
+    IOSimpleLockLock(gActiveRenderLock);
+    const uint64_t packedLocked = __atomic_load_n(&opd2515_fb_idle_pace_packed, __ATOMIC_ACQUIRE);
+    bool tripped = false;
+    if (activeRenderAllowed(packedLocked)) {
+        tripped = gActiveRender.onDefer(nowNs, retireNs);
+    } else {
+        gActiveRender.reset();
+    }
+    IOSimpleLockUnlock(gActiveRenderLock);
+    return tripped;
+}
+
 extern "C" uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs) {
     const uint64_t packed = __atomic_load_n(&opd2515_fb_idle_pace_packed, __ATOMIC_ACQUIRE);
     const uint32_t fps = opd2515_dispidle::unpackIdlePaceFps(packed);
@@ -311,6 +373,7 @@ extern "C" uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs) {
     absolutetime_to_nanoseconds(nowAbs, &nowNs);
     if (touchAbs != 0ULL) absolutetime_to_nanoseconds(touchAbs, &touchNs);
     if (hidAbs != 0ULL) absolutetime_to_nanoseconds(hidAbs, &hidNs);
+    const bool activeRender = activeRenderAllowed(packed) && activeRenderIsActive(nowNs);
     uint32_t dec = 0u, enc = 0u;
     uint8_t spkActive = 0u;
     opd2515_video_get_hwmon(nullptr, nullptr, nullptr, &dec, &enc, nullptr, nullptr, nullptr);
@@ -318,7 +381,7 @@ extern "C" uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs) {
     const bool mediaActive = (dec > 0u) || (enc > 0u) || (spkActive != 0u) || (opd2515_audio_dp_is_running() != 0);
     return opd2515_dispidle::computeIdlePaceNs(
         fps, afterMs, opd2515_dpu_get_fps(), opd2515_dpu_get_cur_fps(),
-        nowNs, touchNs, hidNs, mediaActive, powerFree);
+        nowNs, touchNs, hidNs, mediaActive, powerFree, activeRender);
 }
 extern "C" void opd2515_psci_idle_set_ui_until(uint64_t abs_deadline);
 
@@ -334,6 +397,14 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
         if (!opd2515_buttons_is_screen_off()) {
             const uint64_t nowAbs = mach_absolute_time();
             __atomic_store_n(&opd2515_ui_swap_abs, nowAbs, __ATOMIC_RELEASE);
+            const uint64_t packed = __atomic_load_n(&opd2515_fb_idle_pace_packed, __ATOMIC_ACQUIRE);
+            if (activeRenderAllowed(packed)) {
+                uint64_t nowNs = 0ULL;
+                absolutetime_to_nanoseconds(nowAbs, &nowNs);
+                activeRenderOnSwap(nowNs);
+            } else {
+                activeRenderReset();
+            }
             // Only mark fast-swap / suppress PSCI C4 on sustained high-cadence swaps (>= ~55 Hz, e.g. scrolling/120Hz bench),
             // so low-rate background animations (4-30 Hz Electron/cursor) never mask all 8 cores' C4 residency.
             static uint64_t sPrevSwapAbs = 0ULL;
@@ -356,6 +427,8 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
             } else {
                 sFastSwapStreak = 0u;
             }
+        } else {
+            activeRenderReset();
         }
     } else {
         native_legacy_swap_rejected_count = native_legacy_swap_rejected_count + 1;
@@ -921,6 +994,34 @@ static int opd2515FbUsbconCmd(const char *line) {
                              __atomic_load_n(&opd2515_fb_idle_fps, __ATOMIC_ACQUIRE));
         return 1;
     }
+    if (strncmp(arg, "active_exempt", 13) == 0 && (arg[13] == '\0' || arg[13] == ' ')) {
+        const char *p = arg + 13;
+        while (*p == ' ') p++;
+        if (strcmp(p, "0") == 0 || strcmp(p, "off") == 0) {
+            __atomic_store_n(&opd2515_fb_active_exempt, 0u, __ATOMIC_RELEASE);
+            activeRenderReset();
+        } else if (strcmp(p, "1") == 0 || strcmp(p, "on") == 0) {
+            activeRenderReset();
+            __atomic_store_n(&opd2515_fb_active_exempt, 1u, __ATOMIC_RELEASE);
+        }
+        uint32_t wakes = 0u, backoffs = 0u;
+        bool activeNow = false;
+        if (gActiveRenderLock) {
+            uint64_t nowNs = 0ULL;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+            IOSimpleLockLock(gActiveRenderLock);
+            wakes = gActiveRender.wakeCount;
+            backoffs = gActiveRender.deferBackoffTrips;
+            activeNow = gActiveRender.isActive(nowNs);
+            IOSimpleLockUnlock(gActiveRenderLock);
+        }
+        const uint64_t packed = __atomic_load_n(&opd2515_fb_idle_pace_packed, __ATOMIC_ACQUIRE);
+        sm8845_usbcon_printf("\r\n[fb] active_exempt=%u preset_allow=%u active=%u wakes=%u backoffs=%u\r\n",
+                             __atomic_load_n(&opd2515_fb_active_exempt, __ATOMIC_ACQUIRE),
+                             opd2515_dispidle::unpackIdlePaceActiveExempt(packed) ? 1u : 0u,
+                             activeNow ? 1u : 0u, wakes, backoffs);
+        return 1;
+    }
     if (strncmp(arg, "vrr", 3) == 0 && (arg[3] == '\0' || arg[3] == ' ')) {
         const char *p = arg + 3;
         while (*p == ' ') p++;
@@ -1054,6 +1155,7 @@ __attribute__((noreturn, noinline)) void native_legacy_backend_guard(unsigned sl
 
 void native_legacy_display_probe(void) {
     if (native_legacy_stage) return;
+    if (!gActiveRenderLock) gActiveRenderLock = IOSimpleLockAlloc();
     native_legacy_stage = 1;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) { native_legacy_display_checkpoint(); return; }
