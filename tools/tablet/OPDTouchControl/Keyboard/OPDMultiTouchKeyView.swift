@@ -192,6 +192,7 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidRequestExpandKeyboard()
     func keyboardViewDidRequestSwitchPreviousKeyboard()
     func keyboardViewDidToggleBarPin()
+    func keyboardViewDidSetBarPinned(_ pinned: Bool)
     func keyboardViewDidSetBarMiniOrb(_ mini: Bool)
     func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect)
 }
@@ -204,6 +205,7 @@ extension OPDKeyboardViewDelegate {
     func keyboardViewDidRequestExpandKeyboard() {}
     func keyboardViewDidRequestSwitchPreviousKeyboard() {}
     func keyboardViewDidToggleBarPin() {}
+    func keyboardViewDidSetBarPinned(_ pinned: Bool) {}
     func keyboardViewDidSetBarMiniOrb(_ mini: Bool) {}
     func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect) {}
 }
@@ -1958,6 +1960,22 @@ final class OPDMultiTouchKeyView: NSView {
                 c.longPressWork?.cancel()
                 c.longPressWork = nil
             }
+            if !c.didFlick {
+                // Unified across all 4 edges: swipe UP (dy < -28) = Pin, swipe DOWN (dy > 28) = Unpin (if pinned) or Hide (if unpinned).
+                if dy < -28 {
+                    let preview = isBarPinned
+                        ? "📌 \(OPDL10n.s(en: "Pinned", zh: "已固定"))"
+                        : "📌 \(OPDL10n.s(en: "Pin", zh: "固定"))"
+                    showCallout(keyID: c.keyID, text: preview, isFlick: false, cellFrame: c.cellFrame)
+                } else if dy > 28 {
+                    let preview = isBarPinned
+                        ? OPDL10n.s(en: "Unpin", zh: "取消固定")
+                        : OPDL10n.s(en: "Hide", zh: "收回")
+                    showCallout(keyID: c.keyID, text: preview, isFlick: false, cellFrame: c.cellFrame)
+                } else if activeCalloutKeyID == c.keyID {
+                    hideCalloutImmediately()
+                }
+            }
             contacts[id] = c
             return
         }
@@ -2433,12 +2451,52 @@ final class OPDMultiTouchKeyView: NSView {
 
             case .expandKeyboard:
                 if !c.didFlick {
-                    let dx = c.currentPoint.x - c.startPoint.x
                     let dy = c.currentPoint.y - c.startPoint.y
-                    if barEdgeSwipedOutward(dx: dx, dy: dy) {
-                        delegate?.keyboardViewDidRequestDismiss()
-                    } else if barEdgeSwipedInward(dx: dx, dy: dy) {
-                        delegate?.keyboardViewDidToggleBarPin()
+                    if dy < -28 {
+                        // Unified swipe UP on all 4 edges: pin shortcut bar.
+                        if !isBarPinned {
+                            delegate?.keyboardViewDidSetBarPinned(true)
+                        }
+                        if let face = highlightLayers[c.keyID] {
+                            let pulse = CAKeyframeAnimation(keyPath: "transform.scale")
+                            pulse.values = [1.0, 1.16, 0.96, 1.0]
+                            pulse.keyTimes = [0, 0.35, 0.72, 1.0]
+                            pulse.duration = 0.28
+                            face.add(pulse, forKey: "pinPulse")
+                        }
+                        let confirm = "📌 \(OPDL10n.s(en: "Pinned", zh: "已固定"))"
+                        showCallout(keyID: c.keyID, text: confirm, isFlick: false, cellFrame: c.cellFrame)
+                        calloutHideWork?.cancel()
+                        let hideWork = DispatchWorkItem { [weak self] in
+                            self?.hideCalloutImmediately()
+                        }
+                        calloutHideWork = hideWork
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.90, execute: hideWork)
+                    } else if dy > 28 {
+                        // Unified 2-stage swipe DOWN on all 4 edges:
+                        // 1st swipe down while pinned -> unpin (stay visible);
+                        // swipe down while unpinned -> dismiss/hide bar.
+                        if isBarPinned {
+                            delegate?.keyboardViewDidSetBarPinned(false)
+                            if let face = highlightLayers[c.keyID] {
+                                let pulse = CAKeyframeAnimation(keyPath: "transform.scale")
+                                pulse.values = [1.0, 0.88, 1.04, 1.0]
+                                pulse.keyTimes = [0, 0.35, 0.72, 1.0]
+                                pulse.duration = 0.26
+                                face.add(pulse, forKey: "pinPulse")
+                            }
+                            let confirm = OPDL10n.s(en: "Unpinned", zh: "已取消固定")
+                            showCallout(keyID: c.keyID, text: confirm, isFlick: false, cellFrame: c.cellFrame)
+                            calloutHideWork?.cancel()
+                            let hideWork = DispatchWorkItem { [weak self] in
+                                self?.hideCalloutImmediately()
+                            }
+                            calloutHideWork = hideWork
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.90, execute: hideWork)
+                        } else {
+                            hideCalloutImmediately()
+                            delegate?.keyboardViewDidRequestDismiss()
+                        }
                     } else if c.cellFrame.insetBy(dx: -6, dy: -6).contains(c.currentPoint) {
                         delegate?.keyboardViewDidRequestExpandKeyboard()
                     }

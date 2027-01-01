@@ -199,8 +199,8 @@ final class OPDKeyCalloutOverlayView: NSView {
         path.stroke()
 
         let fg: NSColor = (isFlick || isDark) ? .white : NSColor(calibratedWhite: 0.08, alpha: 0.98)
-        let fontSize: CGFloat = text.count > 1 ? 20.0 : 28.0
-        let font = NSFont.systemFont(ofSize: fontSize, weight: isFlick ? .semibold : .regular)
+        let fontSize: CGFloat = text.count > 2 ? 14.0 : (text.count > 1 ? 20.0 : 28.0)
+        let font = NSFont.systemFont(ofSize: fontSize, weight: (isFlick || text.count > 2) ? .semibold : .regular)
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg]
         let sz = (text as NSString).size(withAttributes: attrs)
         let pt = NSPoint(x: round(cardRect.midX - sz.width * 0.5), y: round(cardRect.midY - sz.height * 0.5))
@@ -622,7 +622,9 @@ private struct OPDDockFloatMenuView: View {
     let isDark: Bool
     /// Lock screen only offers split + floating; the full-width docked keyboard is excluded.
     let lockScreenOnly: Bool
+    let isBarPinned: Bool
     let onChoose: (OPDKeyboardPresentationMode) -> Void
+    let onTogglePin: (() -> Void)?
     let onCollapseToOrb: (() -> Void)?
     let onDismiss: () -> Void
 
@@ -649,6 +651,13 @@ private struct OPDDockFloatMenuView: View {
                 .opacity(isDark ? 0.25 : 0.18)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 2)
+            if !lockScreenOnly, currentMode == .bar, let onTogglePin {
+                menuRow(icon: isBarPinned ? "pin.fill" : "pin",
+                        title: OPDL10n.s(en: "Pin Shortcut Bar", zh: "固定快捷条"),
+                        selected: isBarPinned) {
+                    onTogglePin()
+                }
+            }
             if !lockScreenOnly, currentMode == .bar, let onCollapseToOrb {
                 menuRow(icon: "circle.inset.filled", title: OPDL10n.s(en: "Floating Orb", zh: "悬浮球"), selected: false) {
                     onCollapseToOrb()
@@ -2498,8 +2507,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let scr = NSScreen.main ?? NSScreen.screens.first
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let extraTop: CGFloat = 28.0
-        let x = round(max(sf.minX, panelFrame.minX - 12.0))
-        let maxX = round(min(sf.maxX, panelFrame.maxX + 12.0))
+        let extraX: CGFloat = (presentationMode == .bar) ? 110.0 : 12.0
+        let x = round(max(sf.minX, panelFrame.minX - extraX))
+        let maxX = round(min(sf.maxX, panelFrame.maxX + extraX))
         let w = max(64.0, maxX - x)
         let y = round(panelFrame.minY)
         let maxY = round(min(sf.maxY, panelFrame.maxY + extraTop))
@@ -4377,6 +4387,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         isBarPinned.toggle()
     }
 
+    func keyboardViewDidSetBarPinned(_ pinned: Bool) {
+        guard presentationMode == .bar, isBarPinned != pinned else { return }
+        isBarPinned = pinned
+    }
+
     func keyboardViewDidSetBarMiniOrb(_ mini: Bool) {
         guard presentationMode == .bar, isBarMiniOrb != mini else { return }
         dismissPopover()
@@ -4577,16 +4592,21 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {
         let lockOnly = nativeLockSpaceActive
-        let canCollapseOrb = (!lockOnly && presentationMode == .bar && !isBarMiniOrb)
+        let canBarActions = (!lockOnly && presentationMode == .bar && !isBarMiniOrb)
         let view = OPDDockFloatMenuView(
             currentMode: presentationMode,
             isDark: effectiveDark,
             lockScreenOnly: lockOnly,
+            isBarPinned: isBarPinned,
             onChoose: { [weak self] mode in
                 self?.dismissPopover()
                 self?.setDefaultMode(mode)
             },
-            onCollapseToOrb: canCollapseOrb ? { [weak self] in
+            onTogglePin: canBarActions ? { [weak self] in
+                self?.dismissPopover()
+                self?.keyboardViewDidToggleBarPin()
+            } : nil,
+            onCollapseToOrb: canBarActions ? { [weak self] in
                 self?.dismissPopover()
                 self?.keyboardViewDidSetBarMiniOrb(true)
             } : nil,
@@ -4596,7 +4616,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
         )
         showNonActivatingPopover(rootView: view,
-                                 size: NSSize(width: 236, height: lockOnly ? 160 : (canCollapseOrb ? 276 : 236)),
+                                 size: NSSize(width: 236, height: lockOnly ? 160 : (canBarActions ? 318 : 236)),
                                  anchorRectInScreen: anchorRectInScreen)
     }
 
@@ -5168,13 +5188,27 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             calloutOverlay.hide()
             return
         }
-        let w = round(max(anchorRectInScreen.width + 16, 56))
-        let h: CGFloat = 62
+        let isMultiChar = text.count > 1
+        let textW = isMultiChar
+            ? ceil((text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .semibold)]).width) + 24
+            : 0
+        let w = round(max(anchorRectInScreen.width + 16, max(56, min(148, textW))))
+        let h: CGFloat = isMultiChar ? 42 : 62
         let scr = NSScreen.main ?? NSScreen.screens.first
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
-        let x = round(min(max(anchorRectInScreen.midX - w * 0.5, sf.minX + 2), sf.maxX - w - 2))
-        // Sit right above the pressed keycap so the enlarged glyph is clearly visible above the fingertip
-        let y = round(min(anchorRectInScreen.maxY - 4, sf.maxY - h - 4))
+        let x: CGFloat
+        let y: CGFloat
+        if presentationMode == .bar && barEdge == .left {
+            x = round(min(anchorRectInScreen.maxX + 8, sf.maxX - w - 4))
+            y = round(min(max(anchorRectInScreen.midY - h * 0.5, sf.minY + 4), sf.maxY - h - 4))
+        } else if presentationMode == .bar && barEdge == .right {
+            x = round(max(anchorRectInScreen.minX - w - 8, sf.minX + 4))
+            y = round(min(max(anchorRectInScreen.midY - h * 0.5, sf.minY + 4), sf.maxY - h - 4))
+        } else {
+            x = round(min(max(anchorRectInScreen.midX - w * 0.5, sf.minX + 2), sf.maxX - w - 2))
+            // Sit right above the pressed keycap so the enlarged glyph is clearly visible above the fingertip
+            y = round(min(anchorRectInScreen.maxY - 4, sf.maxY - h - 4))
+        }
 
         let pf = calloutPanel.frame
         let localRect = NSRect(
