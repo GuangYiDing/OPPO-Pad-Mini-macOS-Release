@@ -23,6 +23,7 @@
 
 #include "Opd2515Gen8Regs.h"
 #include "Opd2515PowerProto.h"
+#include "Opd2515GpuCutOff.h"
 #include "Opd2515GpuJobs.h"
 
 using namespace opd2515_gen8;
@@ -1399,7 +1400,7 @@ bool powerUp() {
         W_CC(kCxGdscr, "CX_GDSCR_WAITS", (rdCc(kCxGdscr) & ~kGdscWaitMask) | kGdscWaitCx);
         gTook.gdscWaits = true;
     }
-    if (!cxOn()) {
+    if (!cxOn() || (rdCc(kCxGdscr) & kGdscSwCollapse) != 0u) {   // asked to go off and still on: it would go later, while we use it
         W_CC(kCxGdscr, "CX_GDSCR", rdCc(kCxGdscr) & ~kGdscSwCollapse);
         gTook.cx = true;
         IODelay(1);
@@ -1489,7 +1490,8 @@ void powerBack() {
     if (gTook.cx) {
         W_CC(kCxGdscr, "CX_GDSCR", rdCc(kCxGdscr) | kGdscSwCollapse);
         gTook.cx = false;
-        IOSleep(1);
+        if (!waitBits(gpuccVa(kCxGdscr + 4), kGdscDownComplete, kGdscDownComplete, 100000))   // as long as the stock driver waits
+            sm8845_usbcon_printf("[gpu] CX did not go off: gdscr=0x%x cfg=0x%x hw=0x%x\r\n", rdCc(kCxGdscr), rdCc(kCxGdscr + 4), rdCc(kCxGdsHwCtrl));
         IOLog("OPD2515-GPU: CX collapse requested: hw_ctrl=0x%08x (%s)\n",
               rdCc(kCxGdsHwCtrl), cxOn() ? "still on" : "off");
     }
@@ -2125,6 +2127,7 @@ bool gmuUp(uint32_t speed) {
     }
     W_G(GBIF_CX_CONFIG, 0x20023000u);
     W_G(GBIF_CX_CONFIG, 0x20023000u);
+    W_G(GBIF_HALT, 1u << 3);        // as the stock driver: if the power did not go after gpuCutOff(), the way is still shut
     W_G(GMU_MRC_GBIF_QOS_CTRL, 0x33u);
     W_G(GMU_SYS_BUS_CONFIG, 1);
     W_G(GMU_ICACHE_CONFIG, 1);
@@ -2236,7 +2239,7 @@ bool gmuUp(uint32_t speed) {
 
 void rpmhStop() {
     W_G(GMU_RSCC_CONTROL_REQ, 1);
-    if (!waitBits(gGpu + kRsccOff + 4UL * GPU_RSCC_RSC_STATUS0_DRV0, kRsccAsleepA8xx, kRsccAsleepA8xx, 10000)) {
+    if (!waitBits(gGpu + kRsccOff + 4UL * GPU_RSCC_RSC_STATUS0_DRV0, kRsccAsleepA8xx, kRsccAsleepA8xx, 100000)) {
         IOLog("OPD2515-GPU: RSCC sleep timeout (status0=0x%x)\n", rdRscc(GPU_RSCC_RSC_STATUS0_DRV0));
     }
     W_G(GMU_RSCC_CONTROL_REQ, 0);
@@ -2261,20 +2264,20 @@ void gmuForceOff() {
     gGmuStarted = false;
 }
 
+void gpuCutOff();
+
 bool gmuShutdownClean() {
     uint32_t prep[3] = {0, 0, 0};
     IOLog("OPD2515-GPU: shutdown (clean PREPARE_SLUMBER)\n");
     if (!waitBits(gGpu + 4UL * GPU_GMU_AO_GPU_CX_BUSY_STATUS, kCxBusyGpu, 0u, 100000)) {
-        IOLog("OPD2515-GPU: GMU did not go idle (busy=0x%x); falling back to force_off\n",
+        IOLog("OPD2515-GPU: GMU did not go idle (busy=0x%x); switching the GPU off like a stuck one\n",
               rdG(GPU_GMU_AO_GPU_CX_BUSY_STATUS));
-        gmuForceOff();
+        gpuCutOff();
         return false;
     }
     W_G(GMU_CX_GMU_POWER_COUNTER_ENABLE, 0);
     if (!hfiSend("PREPARE_SLUMBER", 33, prep, 3)) {
-        W_G(GMU_AO_AHB_FENCE_CTRL, 0);
-        W_G(GPU_GMU_CX_GMU_CX_FALNEXT_INTF, 1);
-        gmuForceOff();
+        gpuCutOff();
         return false;
     }
     W_G(GMU_AO_AHB_FENCE_CTRL, 0);
@@ -3883,12 +3886,13 @@ bool coreUp(unsigned level, bool again = false) {
     return true;
 }
 
-void coreDown() {
-    if (!gCoreOob && gCoreSqeOn && gmuReadable()) {
+// stuck: gpuCutOff() has stopped the controller and switched the GPU off, only our side is left
+void coreDown(bool stuck = false) {
+    if (!stuck && !gCoreOob && gCoreSqeOn && gmuReadable()) {
         (void)coreOobGet();
     }
-    coreIrqOff();
-    if (gCoreSqeOn && gmuReadable() && (rdG(GMU_PWR_CLK_STATUS) & 3u) == 0) {
+    if (!stuck) coreIrqOff();
+    if (!stuck && gCoreSqeOn && gmuReadable() && (rdG(GMU_PWR_CLK_STATUS) & 3u) == 0) {
         IOLog("OPD2515-GPU: core down (GBIF halt + SQE off)\n");
         W_G(GBIF_HALT, kGbifClientHalt);
         (void)waitBits(gGpu + 4UL * GBIF_HALT_ACK, kGbifClientHalt, kGbifClientHalt, 100000);
@@ -3918,7 +3922,7 @@ void coreDown() {
         IOLog("OPD2515-GPU: zap TZ PAS_SHUTDOWN(13) ret=%d ans=0x%llx\n", r, (unsigned long long)answer);
         gZapLoaded = false;
     }
-    if (gCoreOob && gmuReadable()) {
+    if (!stuck && gCoreOob && gmuReadable()) {
         W_G(GMU_HOST2GMU_INTR_SET, kOobGpuClear);
     }
     gCoreOob = false;
@@ -4002,10 +4006,34 @@ void ringJobEnd(uint32_t f) {
     ringPush(0x100u);  // IFPC on
 }
 
-void parkDown() {   // everything off, in the order of the bring-up tests
-    coreDown();
+struct CutOffIo {
+    void write(uint32_t reg, uint32_t v) { wlog(gGpu + 4UL * reg, kGpuPhys + 4UL * reg, "CUT_OFF", v); }
+    void flush() { settle(); }
+    bool wait(uint32_t reg, uint32_t mask, uint32_t want, uint32_t us) { return waitBits(gGpu + 4UL * reg, mask, want, us); }
+    bool waitRscc(uint32_t reg, uint32_t mask, uint32_t want, uint32_t us) { return waitBits(gGpu + kRsccOff + 4UL * reg, mask, want, us); }
+    void say(const opd2515_gpu_cut_off::Seen &s) {
+        sm8845_usbcon_printf("[gpu] cut off: emptied=%u halted=%u votes=%u\r\n", s.emptied ? 1u : 0u, s.halted ? 1u : 0u, s.votesDone ? 1u : 0u);
+    }
+    void gpuOff() { gxCheck(); }
+    void controllerOff() { if (gGmuStarted) rpmhStop(); gGmuStarted = false; }
+};
+
+// For a GPU that is stuck, or did not come up: switched off in the stock driver's order for a reset (Opd2515GpuCutOff.h).
+__attribute__((noinline))
+void gpuCutOff() {
+    coreIrqOff();
+    if (!gmuReadable()) return;
+    CutOffIo io;
+    (void)opd2515_gpu_cut_off::run(io);
+    hfiStop();
+    gOobSet = false;
+}
+
+void parkDown(bool stuck = false) {   // everything off, in the order of the bring-up tests
+    if (stuck) gpuCutOff();
+    coreDown(stuck);
     if (gmuReadable()) {
-        (void)gmuShutdownClean();
+        if (!stuck) (void)gmuShutdownClean();
         gParkSeen[0] = rdRscc(GPU_RSCC_RSC_STATUS0_DRV0);
         gParkSeen[2] = rdG(GMU_PWR_CLK_STATUS);
         gxCheck();
@@ -4056,16 +4084,18 @@ void gpuPark() {
 void gpuHandOverAgain();
 GpuSpace *spaceGetLocked(uint32_t id);
 
-void gpuUnpark() {
+void gpuUnpark(bool stuck = false) {
     const uint64_t t0 = mach_absolute_time();
     IOLockLock(gSpaceLock);
     __atomic_store_n(&gParkState, 3u, __ATOMIC_SEQ_CST);
     bool ok = false;
     for (uint32_t i = 0; i < 6u && !ok; ++i) {
-        if (i) { gParkFails++; parkDown(); IOSleep(i < 3u ? 20u : 500u); }   // 3 quick tries, then with a pause for the supplies to fall
+        if (i) { gParkFails++; parkDown(true); IOSleep(i < 3u ? 20u : 500u); }   // 3 quick tries, then with a pause for the supplies to fall
         if (__atomic_load_n(&gGpuAcdReq, __ATOMIC_ACQUIRE) != 0u)
             __atomic_store_n(&gGpuAcdQmpOk, sendAopAcdQmp(true) ? 1u : 0u, __ATOMIC_RELEASE);
-        ok = powerUp() && smmuContextOn() && gmuUp(gFixedGpuOpp) && coreUp(5u, true);
+        const auto step = [&](const char *what) { if (stuck || i) sm8845_usbcon_printf("[gpu] up again: %s\r\n", what); return true; };
+        ok = step("power") && powerUp() && step("address tables") && smmuContextOn() && step("controller") && gmuUp(gFixedGpuOpp) &&
+             step("GPU") && coreUp(5u, true);
     }
     gCurSpace = kSpaceKernel;
     __atomic_store_n(&gGpuMinbwActive, 0u, __ATOMIC_RELEASE);
@@ -4180,7 +4210,7 @@ void gpuRestartStuck(uint32_t fsr) {
     IOLockLock(gSpaceLock);
     parkBegin();
     IOSleep(3);
-    parkDown();
+    parkDown(true);
     if (__atomic_load_n(&gGpuAcdQmpOk, __ATOMIC_ACQUIRE) != 0u) (void)sendAopAcdQmp(false);
     // gParkState stays 1 until gpuUnpark() makes it 3: with 2 a sleep that begins now would take the GPU for off while it comes up again.
     gpuPlanRestart(retired, issued);
@@ -4191,7 +4221,7 @@ void gpuRestartStuck(uint32_t fsr) {
     if (!gPlan.again) gFenceView[kFenceOff / 4u] = issued;
     settle();
     __atomic_add_fetch(&gRestartDone, 1u, __ATOMIC_ACQ_REL);
-    gpuUnpark();                                    // hands the others' jobs over again and gives gSubmitLock back
+    gpuUnpark(true);                                // hands the others' jobs over again and gives gSubmitLock back
     statPublish();
     thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
     checkDisplayWatchRetired();
