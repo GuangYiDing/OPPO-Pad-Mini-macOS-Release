@@ -61,4 +61,5 @@ static inline int opdTapOnMenuBar(const OpdTapWindow *all, int count, int menuBa
 }
 
 // The accessibility element under the finger. A title or a symbol is an element of its own, the bar itself is not one of them.
+// NULL: no answer, or the element does not say what it is.
 static inline int opdTapElement(const char *role) { return role && strcmp(role, "AXMenuBar") == 0; }

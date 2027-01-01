@@ -25,23 +25,49 @@ private final class OPDTapOffLook: @unchecked Sendable {
         return opdTapOnMenuBar(all, Int32(all.count), CGWindowLevelForKey(.mainMenuWindow), CGWindowLevelForKey(.popUpMenuWindow), Double(point.x), Double(point.y)) != 0
     }
 
-    private func role(at point: CGPoint) -> String {
+    private func value(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var found: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &found) == .success ? found : nil
+    }
+
+    /// Is there none of this program's titles? false also when one of them does not say where it is.
+    private func noTitle(of program: pid_t, at point: CGPoint) -> Bool {
+        let app = AXUIElementCreateApplication(program)
+        AXUIElementSetMessagingTimeout(app, 0.3)
+        guard let bar = value(app, kAXMenuBarAttribute), CFGetTypeID(bar) == AXUIElementGetTypeID(),
+              let titles = value(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement], !titles.isEmpty else { return false }
+        return titles.allSatisfy { title in
+            var place = CGPoint.zero, size = CGSize.zero
+            guard let p = value(title, kAXPositionAttribute), CFGetTypeID(p) == AXValueGetTypeID(), AXValueGetValue(p as! AXValue, .cgPoint, &place),
+                  let s = value(title, kAXSizeAttribute), CFGetTypeID(s) == AXValueGetTypeID(), AXValueGetValue(s as! AXValue, .cgSize, &size) else { return false }
+            return point.x < place.x || point.x >= place.x + size.width
+        }
+    }
+
+    /// nil = no answer. menus: the program whose menus the bar shows, only while this app is in front. The bar then answers this app with "failure"
+    /// wherever no symbol is, at a title as well as at an empty place (macOS 27.3), so the titles themselves are asked where they are.
+    private func role(at point: CGPoint, menus: pid_t?) -> String? {
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.3)
         var found: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &found) == .success, let hit = found else { return "" }
+        let answer = AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &found)
+        if answer == .failure, let menus, menus != getpid(), noTitle(of: menus, at: point) { return kAXMenuBarRole }
+        guard answer == .success, let hit = found else {
+            opdKbdPerfLog("[tap-off] no answer: \(answer.rawValue)")
+            return nil
+        }
         var role: CFTypeRef?
         AXUIElementCopyAttributeValue(hit, kAXRoleAttribute as CFString, &role)
-        return (role as? String) ?? ""
+        return role as? String
     }
 
     /// A double tap was there. A moment later, so that whatever it has opened is there.
-    func doubleTap(at point: CGPoint) {
+    func doubleTap(at point: CGPoint, menus: pid_t?) {
         queue.asyncAfter(deadline: .now() + 0.15) {
             guard self.menuBar(at: point) else { return }
-            let role = self.role(at: point)
+            let role = self.role(at: point, menus: menus)
             guard opdTapElement(role) != 0 else {
-                opdKbdPerfLog("[tap-off] \(role): nothing")
+                opdKbdPerfLog("[tap-off] \(role ?? "?"): not an empty place")
                 return
             }
             var off: Int32 = 1
@@ -73,7 +99,7 @@ final class OPDTapOffWatcher {
         if down {
             opdTapDown(&taps, time, Double(place.x), Double(place.y))
         } else if opdTapUp(&taps, time, Double(place.x), Double(place.y), several ? 1 : 0) != 0, onlyOurScreen, AXIsProcessTrusted() {
-            look.doubleTap(at: place)
+            look.doubleTap(at: place, menus: NSApp.isActive ? NSWorkspace.shared.menuBarOwningApplication?.processIdentifier : nil)
         }
     }
 }
