@@ -41,18 +41,17 @@ def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
         if not path:
             raise unittest.SkipTest(f"JDK tool {name} not available on host")
         probe_flag = "-help" if name == "keytool" else "-version"
-        try:
-            probe = subprocess.run(
-                [path, probe_flag],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-        except OSError:
-            raise unittest.SkipTest(f"JDK tool {name} is not usable on host")
-        if probe.returncode != 0:
-            detail = (probe.stderr or probe.stdout or "nonzero exit status").strip()
-            raise unittest.SkipTest(f"JDK tool {name} is not usable on host: {detail}")
+        probe = subprocess.run(
+            [path, probe_flag],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if probe.returncode:
+            # Only the system stub's explicit missing-runtime result is optional.
+            if path == f"/usr/bin/{name}" and "Unable to locate a Java Runtime" in (probe.stderr or ""):
+                raise unittest.SkipTest(f"JDK runtime for {name} not available on host")
+            probe.check_returncode()
         resolved[name] = path
     return resolved
 
@@ -502,6 +501,19 @@ class AndroidOsSwitchTests(unittest.TestCase):
                 _require_usable_jdk_tools("javac")
         except unittest.SkipTest:
             self.fail("a slow JDK probe must not silently skip Java and APK checks")
+
+    @mock.patch.object(shutil, "which", return_value="/usr/bin/java")
+    def test_broken_jdk_is_not_a_missing_runtime(self, _which) -> None:
+        failure = subprocess.CompletedProcess(["java", "-version"], 1, "", "Unrecognized VM option")
+        try:
+            with mock.patch.object(subprocess, "run", return_value=failure):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    _require_usable_jdk_tools("java")
+            with mock.patch.object(subprocess, "run", side_effect=BlockingIOError("busy")):
+                with self.assertRaises(BlockingIOError):
+                    _require_usable_jdk_tools("java")
+        except unittest.SkipTest:
+            self.fail("a broken JDK must not silently skip Java and APK checks")
 
     @mock.patch.object(shutil, "which", return_value=None)
     def test_missing_javac_skips_cleanly(self, _which) -> None:
