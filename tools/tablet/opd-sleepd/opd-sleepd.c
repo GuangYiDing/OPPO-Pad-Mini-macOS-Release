@@ -3,12 +3,16 @@
 //
 // The power key and the cover turn the panel off below macOS, which goes on believing that its display is lit and would never sleep by
 // itself. This daemon waits inside the kernel (kern.opd2515.screen_wait, no polling) for the screen to change, looks who holds a power
-// assertion (music, a download, caffeinate, ...) and otherwise calls IOPMSleepSystem. It never turns the screen off.
+// assertion (music, a download, caffeinate, ...) and otherwise calls IOPMSleepSystem. Most programs get only some minutes for that (sleep-holders.h).
+// It never turns the screen off.
 //
-//   opd-sleepd [-g seconds] [-r seconds] [-a] [-n]
+//   opd-sleepd [-g seconds] [-r seconds] [-m minutes] [-a] [-n]
 //     -g  grace after the screen went off or after a wake with the screen still off (10)     -r  look again this often while something is busy (30)
+//     -m  how long one program may keep the tablet awake on the battery behind a dark screen, 0 = as long as it likes (10)
 //     -a  also on external power (without it only on battery)                                -n  only say what would happen
 // Build on the tablet: clang -O2 -Wall -o opd-sleepd opd-sleepd.c -framework IOKit -framework CoreFoundation
+#include "sleep-holders.h"
+
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/ps/IOPSKeys.h>
@@ -62,6 +66,8 @@ static int torchOn(void) {
     return sysctlbyname("kern.opd2515.torch_level", &level, &len, NULL, 0) == 0 && level > 0;
 }
 
+static double upSeconds(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }   // stands still in a sleep
+
 static int onBattery(void) {
     CFTypeRef info = IOPSCopyPowerSourcesInfo();
     if (!info) return 0;
@@ -71,19 +77,23 @@ static int onBattery(void) {
     return battery;
 }
 
-// The first process that needs the system awake, as text; 0 = nobody. powerd's own assertion for the "lit" display does not count.
-static int busy(char *who, size_t size) {
+// The first process that needs the system awake, as text; 0 = nobody. powerd's own assertion for the "lit" display does not count, and neither
+// does a program that has used up its minutes, which run from `since` on (upSeconds()); limit 0 = no end. tired: such a one, or empty.
+static struct SleepHolders gHolders;
+static double gLimit = kHolderMinutes * 60;
+static int busy(double since, double limit, char *who, char *tired, size_t size) {
+    tired[0] = 0;
     CFDictionaryRef all = NULL;
     if (IOPMCopyAssertionsByProcess(&all) != kIOReturnSuccess) { strlcpy(who, "no answer from powerd", size); return 1; }
-    if (!all) return 0;
     int found = 0;
-    const CFIndex n = CFDictionaryGetCount(all);
+    holdersLook(&gHolders, upSeconds(), since);
+    const CFIndex n = all ? CFDictionaryGetCount(all) : 0;
     const void **pids = calloc((size_t)n + 1, sizeof(*pids)), **lists = calloc((size_t)n + 1, sizeof(*lists));
-    if (pids && lists) CFDictionaryGetKeysAndValues(all, pids, lists);
-    for (CFIndex i = 0; pids && lists && i < n && !found; ++i) {
+    if (all && pids && lists) CFDictionaryGetKeysAndValues(all, pids, lists);
+    for (CFIndex i = 0; pids && lists && i < n; ++i) {
         int pid = 0;
         CFNumberGetValue(pids[i], kCFNumberIntType, &pid);
-        for (CFIndex k = 0; k < CFArrayGetCount(lists[i]) && !found; ++k) {
+        for (CFIndex k = 0; k < CFArrayGetCount(lists[i]); ++k) {
             CFDictionaryRef a = CFArrayGetValueAtIndex(lists[i], k);
             CFStringRef type = CFDictionaryGetValue(a, kIOPMAssertionTypeKey), name = CFDictionaryGetValue(a, kIOPMAssertionNameKey);
             CFNumberRef level = CFDictionaryGetValue(a, kIOPMAssertionLevelKey);
@@ -96,14 +106,30 @@ static int busy(char *who, size_t size) {
             proc_name(pid, proc, sizeof(proc));
             if (name) CFStringGetCString(name, text, sizeof(text), kCFStringEncodingUTF8);
             if (strcmp(proc, "powerd") == 0 && strstr(text, "display is on")) continue;
-            snprintf(who, size, "%s (%d) %s", proc, pid, text);
-            found = 1;
+            int whose = pid;   // some ask for others: every program has minutes of its own
+            CFNumberRef other = CFDictionaryGetValue(a, CFSTR("AssertionOnBehalfOfPID"));
+            if (other && CFGetTypeID(other) == CFNumberGetTypeID()) CFNumberGetValue(other, kCFNumberIntType, &whose);
+            const int counts = holderNoLimit(proc) || holderCounts(&gHolders, whose, limit);   // all of them are asked: their minutes run side by side
+            if (counts ? found : tired[0] != 0) continue;
+            char real[64] = "?";
+            if (whose != pid) proc_name(whose, real, sizeof(real));
+            if (whose != pid) snprintf(counts ? who : tired, size, "%s (%d) by %s: %s", real, whose, proc, text);
+            else snprintf(counts ? who : tired, size, "%s (%d) %s", proc, pid, text);
+            if (counts) found = 1;
         }
     }
+    holdersLooked(&gHolders);
     free(pids);
     free(lists);
-    CFRelease(all);
+    if (all) CFRelease(all);
     return found;
+}
+
+// Nobody's minutes run now (the screen is lit). Who has let go meanwhile? Milliseconds until the next look, 0 = nobody is left to look at.
+static uint32_t whoLetGo(void) {
+    char who[224], tired[224];
+    if (holdersAny(&gHolders)) (void)busy(upSeconds(), 0, who, tired, sizeof(who));
+    return holdersAny(&gHolders) ? 60000u : 0;
 }
 
 // opd-unlockd stops audiomxd (SIGSTOP) while the login window spins it. A media player then waits for audiomxd inside its answer to "going to
@@ -134,37 +160,44 @@ static int usbDevice(void) {
 
 int main(int argc, char **argv) {
     uint32_t grace = 10, again = 30, state = 0;
-    int ac = 0, dry = 0, c;
-    while ((c = getopt(argc, argv, "g:r:an")) != -1) {
+    int ac = 0, dry = 0, minutes = kHolderMinutes, c;
+    while ((c = getopt(argc, argv, "g:r:m:an")) != -1) {
         if (c == 'g') grace = (uint32_t)atoi(optarg);
         else if (c == 'r') again = (uint32_t)atoi(optarg);
+        else if (c == 'm') minutes = atoi(optarg);
         else if (c == 'a') ac = 1;
         else if (c == 'n') dry = 1;
         else return 2;
     }
     if (grace < 3 || grace > 3600) grace = 10;
     if (again < 5 || again > 3600) again = 30;
+    if (minutes >= 0 && minutes <= 24 * 60) gLimit = minutes * 60.0;
     if (screenWait(~0u, 1, &state) != 0) { perror("kern.opd2515.screen_wait"); sleep(60); return 1; }
     io_connect_t pm = IOPMFindPowerManagement(MACH_PORT_NULL);
     if (!pm) { fprintf(stderr, "no power management\n"); return 1; }
     say("started", dry ? "dry run" : "");
     for (;;) {
         const uint32_t was = state;
-        if (!(state & 1u)) {   // lit: nothing to do until that changes
-            if (screenWait(was, 0, &state) != 0 && errno != EINTR) { perror("screen_wait"); return 1; }
+        if (!(state & 1u)) {   // lit: nothing to do until that changes, but to see who lets go
+            if (screenWait(was, whoLetGo(), &state) != 0 && errno != EINTR) { perror("screen_wait"); return 1; }
             continue;
         }
+        double since = upSeconds();
         for (uint32_t wait = grace; state == was;) {
             if (screenWait(was, wait * 1000u, &state) != 0 && errno != EINTR) { perror("screen_wait"); return 1; }
             if (state != was) break;
-            char who[224];
+            char who[224], tired[224];
             wait = again;
             if (!kernelReady()) { say("stays awake", "the kernel has no deep sleep (kern.opd2515.sleep_status)"); continue; }
-            if (!ac && !onBattery()) { say("stays awake", "external power"); continue; }
-            if (busy(who, sizeof(who))) { say("stays awake", who); continue; }
+            const int battery = onBattery();
+            if (!battery) since = upSeconds();
+            const int held = busy(since, battery ? gLimit : 0, who, tired, sizeof(who));
+            if (!ac && !battery) { say("stays awake", "external power"); continue; }
+            if (held) { say("stays awake", who); continue; }
             if (torchOn()) { say("stays awake", "the torch is on"); continue; }
             if (usbDevice()) { say("stays awake", "a USB device is connected"); continue; }
-            if (dry) { say("would sleep", ""); continue; }
+            if (dry) { say("would sleep", tired); continue; }
+            if (tired[0]) say("has had its minutes", tired);
             freeAudio();
             if (screenWait(was, 1, &state) == 0 && state != was) break;   // switched on in the last two seconds
             say("sleep", "");
