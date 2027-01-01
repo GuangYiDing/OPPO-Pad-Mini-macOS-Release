@@ -110,7 +110,9 @@ struct StylusSample {
 };
 
 struct StylusFilter {
-    bool     active    = false;
+    bool     active    = false; // In range, including the two tolerated misses
+    bool     anchored  = false; // Retain the last reported pose until a session reset
+    bool     tipDown   = false;
     uint8_t  missCount = 0;
     int32_t  fx        = 0; // Q4 fixed-point
     int32_t  fy        = 0; // Q4 fixed-point
@@ -118,9 +120,7 @@ struct StylusFilter {
     int32_t  fty       = 0; // Q4 tiltY
 
     void reset() {
-        active = false;
-        missCount = 0;
-        fx = fy = ftx = fty = 0;
+        *this = StylusFilter{};
     }
 };
 
@@ -347,38 +347,32 @@ static inline void decodeStylusSample(const ParsedFrame &pf, uint16_t blePressur
     }
 }
 
-// Adaptive integer EMA smoother + 3-frame lift hysteresis.
+// Anchor the first hover, snap each new contact, and smooth only continuous strokes.
 // Returns true if a HID report should be emitted.
 static inline bool filterStylusSample(StylusFilter &st, const StylusSample &raw, StylusSample &out) {
     if (!raw.inRange) {
         if (!st.active) return false;
         if (++st.missCount < 3u) return false;
-        int32_t lx = (st.fx + 8) / 16;
-        int32_t ly = (st.fy + 8) / 16;
-        if (lx < 0) lx = 0; else if (lx > kStylusMaxX) lx = kStylusMaxX;
-        if (ly < 0) ly = 0; else if (ly > kStylusMaxY) ly = kStylusMaxY;
-        st.reset();
-        out = StylusSample{};
-        out.valid = true;
-        out.inRange = false;
-        out.tipDown = false;
-        out.x = static_cast<uint16_t>(lx);
-        out.y = static_cast<uint16_t>(ly);
-        out.frameIdx = raw.frameIdx;
-        return true; // emit InRange=0 lift report at last valid (x, y)
+        // End proximity without discarding the Q4 pose used for hover re-entry.
+        StylusSample lift{};
+        lift.valid = true;
+        lift.frameIdx = raw.frameIdx;
+        out = lift;
+    } else {
+        out = raw;
     }
 
     st.missCount = 0;
-    const int32_t rx = static_cast<int32_t>(raw.x) * 16;
-    const int32_t ry = static_cast<int32_t>(raw.y) * 16;
-    const int32_t rtx = static_cast<int32_t>(raw.tiltX) * 16;
-    const int32_t rty = static_cast<int32_t>(raw.tiltY) * 16;
+    const int32_t rx = static_cast<int32_t>(out.x) * 16;
+    const int32_t ry = static_cast<int32_t>(out.y) * 16;
+    const int32_t rtx = static_cast<int32_t>(out.tiltX) * 16;
+    const int32_t rty = static_cast<int32_t>(out.tiltY) * 16;
 
-    if (!st.active) {
-        st.active = true;
+    if (!st.anchored || (out.tipDown && !st.tipDown)) {
+        st.anchored = true;
         st.fx = rx; st.fy = ry;
         st.ftx = rtx; st.fty = rty;
-    } else {
+    } else if (out.tipDown) {
         int32_t dx = rx - st.fx; if (dx < 0) dx = -dx;
         int32_t dy = ry - st.fy; if (dy < 0) dy = -dy;
         // Fast move (> ~4 logical px = 64 subpx): alpha = 3/4; slow/still: alpha = 3/8
@@ -394,7 +388,8 @@ static inline bool filterStylusSample(StylusFilter &st, const StylusSample &raw,
         st.fty += (rty - st.fty) / 4;
     }
 
-    out = raw;
+    st.active = out.inRange;
+    st.tipDown = out.tipDown;
     int32_t ox = (st.fx + 8) / 16;
     int32_t oy = (st.fy + 8) / 16;
     if (ox < 0) ox = 0; else if (ox > kStylusMaxX) ox = kStylusMaxX;

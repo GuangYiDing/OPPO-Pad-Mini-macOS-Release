@@ -176,10 +176,107 @@ static void testCentroidTiltAndFilter() {
     // Hover (pressure=0 -> inRange=1, tipDown=0)
     decodeStylusSample(pf, 0, scratch, s);
     assert(s.valid && s.inRange && !s.tipDown);
+    decodeStylusSample(pf, 3, scratch, s);
+    assert(s.valid && s.inRange && !s.tipDown && s.pressure == 3);
+    encodeStylusReport(s, rep);
+    assert(rep[1] == kFlagInRange && rd16(rep + 6) == 0);
+    decodeStylusSample(pf, 4, scratch, s);
+    assert(s.valid && s.inRange && s.tipDown && s.pressure == 4);
 
     // Descriptor compiles cleanly
     static const uint8_t desc[] = { OPD2515_STYLUS_HID_DESCRIPTOR };
     assert(sizeof(desc) > 60 && desc[0] == 0x05 && desc[1] == 0x0d && desc[3] == 0x02);
+}
+
+static void expectPose(const StylusSample &s, int x, int y, int tx, int ty) {
+    assert(s.valid);
+    if (s.x != x || s.y != y || s.tiltX != tx || s.tiltY != ty) {
+        std::fprintf(stderr, "Expected (%d, %d) tilt (%d, %d), got (%d, %d) tilt (%d, %d)\n",
+                     x, y, tx, ty, s.x, s.y, s.tiltX, s.tiltY);
+    }
+    assert(s.x == x && s.y == y);
+    assert(s.tiltX == tx && s.tiltY == ty);
+}
+
+static void testHoverAndReentry() {
+    StylusFilter flt{};
+    StylusSample out{}, miss{};
+    const StylusSample first{true, true, false, 0, 3, 400, 800, 0, -9, 15};
+    StylusSample far{true, true, false, 1, 3, 25000, 37000, 3, 47, -40};
+    far.frameIdx = 12;
+    assert(filterStylusSample(flt, first, out) && out.inRange && !out.tipDown);
+    expectPose(out, 400, 800, -9, 15);
+    assert(!filterStylusSample(flt, miss, out));
+    assert(!filterStylusSample(flt, miss, out));
+    assert(filterStylusSample(flt, far, out) && out.inRange && !out.tipDown);
+    expectPose(out, 400, 800, -9, 15);
+    assert(out.frameIdx == 12 && out.buttons == 1);
+    uint8_t rep[kStylusReportLen]{};
+    encodeStylusReport(out, rep);
+    assert(rep[1] == (kFlagInRange | kFlagBarrelSwitch) && rd16(rep + 6) == 0);
+
+    // The intervening hover restarted the three-miss window.
+    assert(!filterStylusSample(flt, miss, out));
+    assert(!filterStylusSample(flt, miss, out));
+    miss.frameIdx = 15;
+    assert(filterStylusSample(flt, miss, out) && !flt.active);
+    assert(!out.inRange && !out.tipDown && !out.buttons && !out.pressure && out.frameIdx == 15);
+    expectPose(out, 400, 800, -9, 15);
+    assert(!filterStylusSample(flt, miss, out));
+    assert(filterStylusSample(flt, far, out) && flt.active && out.inRange && !out.tipDown);
+    expectPose(out, 400, 800, -9, 15);
+
+    flt.reset();
+    assert(!flt.active && !filterStylusSample(flt, miss, out));
+    assert(filterStylusSample(flt, far, out) && out.inRange && !out.tipDown);
+    expectPose(out, 25000, 37000, 47, -40);
+}
+
+static void testStrokeAndRelease() {
+    StylusFilter flt{};
+    StylusSample out{};
+    const StylusSample hover{true, true, false, 0, 3, 16000, 9000, 0, -30, 40};
+    const StylusSample down{true, true, true, 0, 3, 1000, 2000, 4, 8, -12};
+    assert(filterStylusSample(flt, hover, out));
+    assert(filterStylusSample(flt, down, out) && out.tipDown && out.pressure == 4);
+    expectPose(out, 1000, 2000, 8, -12);
+
+    // At distance 64, 3/8 of (+32,-32). Above 64, 3/4 of (+101,-102).
+    const StylusSample slow{true, true, true, 0, 3, 1032, 1968, 4000, 16, -20};
+    const StylusSample fast{true, true, true, 0, 3, 1113, 1886, 9353, 17, -21};
+    assert(filterStylusSample(flt, slow, out) && out.tipDown && out.pressure == 4000);
+    expectPose(out, 1012, 1988, 10, -14);
+    assert(filterStylusSample(flt, fast, out) && out.tipDown && out.pressure == 9353);
+    expectPose(out, 1088, 1912, 12, -16);
+
+    // Hold the rounded report through tip-up, hover motion and loss of range.
+    assert(filterStylusSample(flt, hover, out) && out.inRange && !out.tipDown && !out.pressure);
+    expectPose(out, 1088, 1912, 12, -16);
+    const StylusSample other{true, true, false, 0, 3, 80, 32000, 0, 60, 5};
+    assert(filterStylusSample(flt, other, out) && out.inRange && !out.tipDown);
+    expectPose(out, 1088, 1912, 12, -16);
+    assert(!filterStylusSample(flt, {}, out));
+    assert(!filterStylusSample(flt, {}, out));
+    assert(filterStylusSample(flt, {}, out) && !out.inRange);
+    expectPose(out, 1088, 1912, 12, -16);
+    assert(filterStylusSample(flt, hover, out) && out.inRange && !out.tipDown);
+    expectPose(out, 1088, 1912, 12, -16);
+    assert(filterStylusSample(flt, down, out) && out.tipDown);
+    expectPose(out, 1000, 2000, 8, -12);
+
+    // Abrupt disappearance while writing must also end the stroke.
+    assert(!filterStylusSample(flt, {}, out));
+    assert(!filterStylusSample(flt, {}, out));
+    assert(filterStylusSample(flt, {}, out) && !out.inRange && !out.tipDown && !out.pressure);
+    expectPose(out, 1000, 2000, 8, -12);
+    assert(filterStylusSample(flt, fast, out) && out.inRange && out.tipDown);
+    expectPose(out, 1113, 1886, 17, -21);
+
+    // A new stroke can also begin without ever leaving proximity.
+    assert(filterStylusSample(flt, hover, out) && out.inRange && !out.tipDown);
+    expectPose(out, 1113, 1886, 17, -21);
+    assert(filterStylusSample(flt, down, out) && out.inRange && out.tipDown);
+    expectPose(out, 1000, 2000, 8, -12);
 }
 
 static void testBlePressureScaling() {
@@ -206,6 +303,8 @@ int main() {
     testIsqrt();
     testFrameLayoutsMatchLiveCaptures();
     testCentroidTiltAndFilter();
+    testHoverAndReentry();
+    testStrokeAndRelease();
     std::printf("  PASS: stylus_host_test (GT9966 type=0x05 848/778/1234B live vectors + IQ centroid + tilt + filter + HID ID 8 ASan+UBSan 100%% OK)\n");
     return 0;
 }
