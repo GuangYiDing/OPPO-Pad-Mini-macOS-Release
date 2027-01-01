@@ -56,15 +56,13 @@ def _matches_java_home_diagnostic(launcher: str, finder: str, tool: str, *, runt
     if launcher == finder:
         return not runtime_found
 
-    # The launcher can insert a tool-specific phrase into the runtime message.
-    # Everything around it, including the installation guidance, must match.
-    start = len(os.path.commonprefix([launcher, finder]))
-    end = start + len(launcher) - len(finder)
-    phrase = launcher[start:end]
-    return (start < link.start() and end > start
-            and launcher[end:] == finder[start:]
-            and not re.search(r"[:：=]|(?:^|\s)-\S", phrase)
-            and re.search(rf"\b{re.escape(tool)}\b", phrase, re.ASCII) is not None)
+    # Only remove a known runtime qualifier. An arbitrary line mentioning
+    # the tool may be a launcher failure, even without an "Error:" prefix.
+    for qualifier in (f" that supports {tool}", f"支持 {tool} 的"):
+        before, found, after = launcher.partition(qualifier)
+        if found and len(before) < link.start() and before + after == finder:
+            return True
+    return False
 
 
 def _runtime_lacks_tool(output: str, tool: str) -> bool:
@@ -672,6 +670,10 @@ class AndroidOsSwitchTests(unittest.TestCase):
         path = "/usr/bin/javac"
         for platform, binary, error, status, diagnostic in (
             ("darwin", path, embedded, 1, finder),
+            ("darwin", path, "Could not initialize javac\n" + finder, 1, finder),
+            ("darwin", path, finder.replace("\n", "\nCould not initialize javac\n"), 1, finder),
+            ("darwin", path, "Could not initialize javac " + finder, 1, finder),
+            ("darwin", path, "javac crashed\n" + finder, 1, finder),
             ("darwin", path, embedded, 1, embedded),
             ("darwin", path, finder.replace("\n", "\nPicked up JAVA_TOOL_OPTIONS: javac\n"), 1, finder),
             ("darwin", path, echo, 1, finder),
