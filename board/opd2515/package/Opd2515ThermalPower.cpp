@@ -23,6 +23,7 @@
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/libkern.h>
 #include <string.h>
@@ -30,6 +31,7 @@
 #include "Opd2515PowerProto.h"
 #include "Opd2515ThermalLevel.h"
 #include "Opd2515HwMon.h"
+#include "Opd2515HidIdle.h"
 #include "Opd2515Lpm.h"
 #include "Opd2515LpmProto.h"
 
@@ -109,6 +111,7 @@ extern volatile uint32_t opd2515_ui_swap_mask;
 extern volatile uint32_t opd2515_ui_swap_boost;
 extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
+volatile uint64_t opd2515_ui_other_abs = 0;   // any input macOS was told of (Opd2515HidIdle.h)
 extern volatile uint32_t native_legacy_swap_accepted_count;
 extern volatile uint64_t vt_host_fast_until;  // qcom_iris/kernel/VtHost.cpp: until then video is decoded or coded as fast as it goes
 }
@@ -1259,9 +1262,10 @@ static void govTickOnce() {
     }
 
     // 3. Shared UI/Input Activity + CPU Dynamic Governor (7B.2)
-    // Poll IOHIDSystem::HIDIdleTime (non-blocking, ~20 Hz = every 4th 12 ms tick) so external
+    // Poll IOHIDSystem::HIDIdleTime (~20 Hz = every 4th 12 ms tick, screen on) so external
     // USB/Bluetooth mice, Magic Trackpads, keyboards, and game controllers advance
-    // opd2515_ui_hid_abs monotonically even without userspace ping helpers.
+    // opd2515_ui_other_abs without userspace ping helpers. Not opd2515_ui_hid_abs: this driver's own
+    // devices write that one, and it tells here which of the reports come from them.
     const bool off = opd2515_buttons_is_screen_off() != 0;
     if (!off) {
         static uint32_t sHidPollDiv = 3u;
@@ -1284,17 +1288,21 @@ static void govTickOnce() {
             }
             if (sHidSystemSvc) {
                 const uint64_t hidNowAbs = mach_absolute_time();
+                static OSSerialize *sIdleText = nullptr;
+                if (!sIdleText) sIdleText = OSSerialize::withCapacity(256);
                 OSObject *idleObj = sHidSystemSvc->copyProperty("HIDIdleTime");
-                if (OSNumber *idleNum = OSDynamicCast(OSNumber, idleObj)) {
-                    const uint64_t idleNs = idleNum->unsigned64BitValue();
-                    if (idleNs < 1000ULL * NSEC_PER_MSEC) {
-                        uint64_t idleAbs = 0ULL;
-                        nanoseconds_to_absolutetime(idleNs, &idleAbs);
-                        const uint64_t evAbs = (hidNowAbs > idleAbs) ? (hidNowAbs - idleAbs) : 1ULL;
-                        uint64_t curHid = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
-                        while (evAbs > curHid &&
-                               !__atomic_compare_exchange_n(&opd2515_ui_hid_abs, &curHid, evAbs,
-                                                            false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+                const uint64_t idleNs = opd2515_hid_idle::idleNs(idleObj, sIdleText);
+                const uint64_t ownAbs = opd2515_hid_idle::later(__atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE),
+                                                                __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE));
+                uint64_t ownAgoNs = ownAbs ? 0ULL : ~0ULL;
+                if (ownAbs != 0ULL && hidNowAbs > ownAbs) absolutetime_to_nanoseconds(hidNowAbs - ownAbs, &ownAgoNs);
+                uint64_t agoNs = 0ULL;
+                if (opd2515_hid_idle::lastUse(idleNs, ownAgoNs, agoNs)) {
+                    uint64_t agoAbs = 0ULL;
+                    nanoseconds_to_absolutetime(agoNs, &agoAbs);
+                    const uint64_t useAbs = (hidNowAbs > agoAbs) ? (hidNowAbs - agoAbs) : 1ULL;
+                    if (useAbs > __atomic_load_n(&opd2515_ui_other_abs, __ATOMIC_ACQUIRE)) {
+                        __atomic_store_n(&opd2515_ui_other_abs, useAbs, __ATOMIC_RELEASE);
                     }
                 }
                 OSSafeReleaseNULL(idleObj);
@@ -1303,7 +1311,8 @@ static void govTickOnce() {
     }
     const uint64_t fastSwapAbs = __atomic_load_n(&opd2515_ui_fast_swap_abs, __ATOMIC_ACQUIRE);
     const uint64_t touchAbs    = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
-    const uint64_t hidAbs      = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+    const uint64_t hidAbs      = opd2515_hid_idle::later(__atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE),
+                                                         __atomic_load_n(&opd2515_ui_other_abs, __ATOMIC_ACQUIRE));
     const bool inputActive     = (touchAbs != 0ULL && absDeltaMs(nowAbs, touchAbs) < 400ULL) ||
                                  (hidAbs   != 0ULL && absDeltaMs(nowAbs, hidAbs)   < 400ULL);
     const bool recentInput     = (touchAbs != 0ULL && absDeltaMs(nowAbs, touchAbs) < 2500ULL) ||

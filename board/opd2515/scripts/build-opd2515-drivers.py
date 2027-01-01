@@ -3687,6 +3687,7 @@ sources = [
     KITS / 'Opd2515IdleDisplay.h',
     KITS / 'Opd2515IdleDisplayProto.h',
     KITS / 'Opd2515DispIdle.h',
+    KITS / 'Opd2515HidIdle.h',
     KITS / 'Opd2515PanelWatch.h',
     KITS / 'Opd2515Dp.h',
     KITS / 'Opd2515DpProto.h',
