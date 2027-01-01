@@ -293,7 +293,7 @@ final class OPDUpdateStore: ObservableObject {
         guard !phase.isBusy, let res = checkResult else { return }
         if !ossOnly && !res.canInstall { return }
         infoMessage = nil
-        let initTotal = ossOnly ? res.manifest.companions.reduce(0) { $0 &+ $1.size } : res.diffPlan.downloadBytes
+        let initTotal = ossOnly ? OPDUpdateUIStateMachine.ossOnlyDownloadBytes(for: res, repairCompanions: repairCompanions) : res.diffPlan.downloadBytes
         phase = .staging(stage: "init", message: ossOnly ? OPDL10n.s(en: "Getting ready to update the open source companion suite…", zh: "准备更新开源随行套件…") : OPDL10n.s(en: "Preparing for update tasks…", zh: "准备更新任务…"), fraction: 0.02, bytesDone: 0, bytesTotal: initTotal)
 
         let reqChannel = OPDOtaChannel(rawValue: res.manifest.channel)?.rawValue ?? channel.rawValue
@@ -308,7 +308,8 @@ final class OPDUpdateStore: ObservableObject {
             req["release"] = res.releaseTag
         }
         let targetRel = res.manifest.release
-        let isOssOnlyNoKernel = ossOnly || (res.manifest.otaMode == "oss_only" && res.manifest.sourceBuild == nil && !res.manifest.components.contains(where: { $0.espRelpath.contains("kernel-next.macho") }))
+        let isOssOnlyNoKernel = ossOnly || (OPDUpdateUIStateMachine.isPureOssOnlyManifest(res.manifest) && !res.manifest.components.contains(where: { $0.espRelpath.contains("kernel-next.macho") }))
+        let shouldRefreshOnlineCheck = ossOnly || OPDGitMainHelper.isOnlineSource(res.source)
         activeOpToken &+= 1
         let token = activeOpToken
 
@@ -338,10 +339,15 @@ final class OPDUpdateStore: ObservableObject {
                     self.activeOpToken &+= 1
                     self.status = st
                     if isOssOnlyNoKernel {
-                        self.phase = .upToDate
                         self.infoMessage = repairCompanions
                             ? OPDL10n.s(en: "Verified and repaired installed companions.", zh: "已校验并修复已安装的随行套件。")
                             : OPDL10n.s(en: "Open source components (EFI / Companion Kit) have been updated with SHA-256 verification and security.", zh: "开源组件（EFI / 随行套件）已完成 SHA-256 校验与安全更新。")
+                        if shouldRefreshOnlineCheck {
+                            self.phase = .idle
+                            self.checkForUpdates(preserveInfoMessage: true)
+                        } else {
+                            self.phase = .upToDate
+                        }
                     } else {
                         self.phase = .stagedReadyToReboot(release: targetRel)
                         self.infoMessage = OPDL10n.s(en: "The next slot has been written safely and passed SHA-256 and fsck_msdos verification. p17 has been automatically locked back to read-only.", zh: "已安全写入 next 槽位并通过 SHA-256 与 fsck_msdos 校验，p17 已自动回锁只读。")

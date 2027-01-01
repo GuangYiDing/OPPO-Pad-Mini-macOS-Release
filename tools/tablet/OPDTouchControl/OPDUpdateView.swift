@@ -251,82 +251,15 @@ struct OPDUpdateView: View {
                         }
                     }
 
-                    HStack {
-                        if case .installUpdate(let rel, let dlBytes, let isLocal) = snap.primaryAction {
-                            Button {
-                                updateStore.stageUpdate()
-                            } label: {
-                                let isSourceBuild = (res.manifest.sourceBuild != nil)
-                                let isOssOnly = (res.manifest.otaMode == "oss_only" && !isSourceBuild)
-                                let label: String = {
-                                    if isLocal {
-                                        return OPDL10n.s(en: "Write \(rel) to next slot", zh: "写入 \(rel) 到 next 槽位")
-                                    } else if isSourceBuild {
-                                        let sizeSuffix = dlBytes > 0 ? "（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）" : ""
-                                        let enSizeSuffix = dlBytes > 0 ? " (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))" : ""
-                                        return OPDL10n.s(en: "Download source, compile locally and write \(rel) to next slot\(enSizeSuffix)", zh: "下载源码并在本机编译写入 \(rel) 到 next 槽位\(sizeSuffix)")
-                                    } else if isOssOnly {
-                                        let zhSize = dlBytes > 0 ? "（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）" : ""
-                                        let enSize = dlBytes > 0 ? " (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))" : ""
-                                        return OPDL10n.s(en: "Update open source components \(rel)\(enSize)", zh: "更新开源组件 \(rel)\(zhSize)")
-                                    } else {
-                                        return OPDL10n.s(en: "Download and write \(rel) to next slot (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))", zh: "下载并写入 \(rel) 到 next 槽位（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）")
-                                    }
-                                }()
-                                Label(label, systemImage: isSourceBuild ? "hammer.circle.fill" : "arrow.down.circle.fill")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(updateStore.phase.isBusy || !snap.canRunPrimaryInstall)
-                        } else if case .rebootToTryCanary = snap.primaryAction {
-                            Button {
-                                updateStore.rebootNow()
-                            } label: {
-                                Label(OPDL10n.s(en: "Reboot now to try the new version", zh: "立即重启试飞新版本"), systemImage: "restart.circle.fill")
-                            }
-                            .buttonStyle(.borderedProminent)
-                        } else if case .upToDate = updateStore.phase {
-                            Label(
-                                res.source == OPDGitMainHelper.sourceKind
-                                    ? OPDL10n.s(en: "Already on the latest Git main commit", zh: "当前已是最新尝鲜版 (Git main)")
-                                    : OPDL10n.s(en: "It is currently the latest stable version", zh: "当前已是最新稳定版本"),
-                                systemImage: "checkmark.circle.fill"
-                            )
-                                .foregroundStyle(.green)
-                        } else if snap.canInitBuilder || snap.canInstallOssOnly {
-                            if snap.canInitBuilder {
-                                Button {
-                                    updateStore.initBuilder()
-                                } label: {
-                                    Label(
-                                        OPDL10n.s(en: "One-click initialize on-device build environment", zh: "一键初始化本机构建环境"),
-                                        systemImage: "hammer.circle.fill"
-                                    )
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade || !updateStore.status.daemonReachable)
-                            }
-                            if snap.canInstallOssOnly {
-                                Button {
-                                    updateStore.stageUpdate(ossOnly: true)
-                                } label: {
-                                    let zhSize = snap.ossOnlyBytes > 0 ? "（\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes))）" : ""
-                                    let enSize = snap.ossOnlyBytes > 0 ? " (\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes)))" : ""
-                                    Label(
-                                        OPDL10n.s(en: "Update only open source companion suite \(res.manifest.release)\(enSize)", zh: "仅更新开源随行套件 \(res.manifest.release)\(zhSize)"),
-                                        systemImage: "arrow.down.app.fill"
-                                    )
-                                }
-                                .buttonStyle(.bordered)
-                                .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade || !updateStore.status.daemonReachable)
-                            }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            updateActionButtons(res: res, snap: snap)
+                            Spacer(minLength: 0)
                         }
-                        if !updateStore.phase.isBusy && res.canRepairCompanions(on: updateStore.status) {
-                            Button(OPDL10n.s(en: "Repair Installed Companions", zh: "修复已安装的随行套件")) {
-                                updateStore.stageUpdate(ossOnly: true, repairCompanions: true)
-                            }
-                            .disabled(snap.daemonNeedsUpgrade || !updateStore.status.daemonReachable)
+                        VStack(alignment: .leading, spacing: 8) {
+                            updateActionButtons(res: res, snap: snap)
                         }
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
@@ -523,6 +456,92 @@ struct OPDUpdateView: View {
             }
             .padding(4)
         }
+    }
+
+    @ViewBuilder
+    private func updateActionButtons(res: OPDCheckResult, snap: OPDUpdateUISnapshot) -> some View {
+        if case .installUpdate(let rel, let dlBytes, let isLocal) = snap.primaryAction {
+            Button {
+                updateStore.stageUpdate()
+            } label: {
+                let isSourceBuild = (res.manifest.sourceBuild != nil)
+                let isOssOnly = OPDUpdateUIStateMachine.isPureOssOnlyManifest(res.manifest)
+                let label: String = {
+                    if isLocal {
+                        return OPDL10n.s(en: "Write \(rel) to next slot", zh: "写入 \(rel) 到 next 槽位")
+                    } else if isSourceBuild {
+                        let sizeSuffix = dlBytes > 0 ? "（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）" : ""
+                        let enSizeSuffix = dlBytes > 0 ? " (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))" : ""
+                        return OPDL10n.s(en: "Download source, compile locally and write \(rel) to next slot\(enSizeSuffix)", zh: "下载源码并在本机编译写入 \(rel) 到 next 槽位\(sizeSuffix)")
+                    } else if isOssOnly {
+                        let zhSize = dlBytes > 0 ? "（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）" : ""
+                        let enSize = dlBytes > 0 ? " (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))" : ""
+                        return OPDL10n.s(en: "Update open source components \(rel)\(enSize)", zh: "更新开源组件 \(rel)\(zhSize)")
+                    } else {
+                        return OPDL10n.s(en: "Download and write \(rel) to next slot (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))", zh: "下载并写入 \(rel) 到 next 槽位（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）")
+                    }
+                }()
+                Label(label, systemImage: isSourceBuild ? "hammer.circle.fill" : "arrow.down.circle.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(updateStore.phase.isBusy || !snap.canRunPrimaryInstall)
+            if snap.canInstallOssOnly {
+                ossOnlyUpdateButton(res: res, snap: snap)
+            }
+        } else if case .rebootToTryCanary = snap.primaryAction {
+            Button {
+                updateStore.rebootNow()
+            } label: {
+                Label(OPDL10n.s(en: "Reboot now to try the new version", zh: "立即重启试飞新版本"), systemImage: "restart.circle.fill")
+            }
+            .buttonStyle(.borderedProminent)
+        } else if case .upToDate = updateStore.phase {
+            Label(
+                res.source == OPDGitMainHelper.sourceKind
+                    ? OPDL10n.s(en: "Already on the latest Git main commit", zh: "当前已是最新尝鲜版 (Git main)")
+                    : OPDL10n.s(en: "It is currently the latest stable version", zh: "当前已是最新稳定版本"),
+                systemImage: "checkmark.circle.fill"
+            )
+                .foregroundStyle(.green)
+        } else if snap.canInitBuilder || snap.canInstallOssOnly {
+            if snap.canInitBuilder {
+                Button {
+                    updateStore.initBuilder()
+                } label: {
+                    Label(
+                        OPDL10n.s(en: "One-click initialize on-device build environment", zh: "一键初始化本机构建环境"),
+                        systemImage: "hammer.circle.fill"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade || !updateStore.status.daemonReachable)
+            }
+            if snap.canInstallOssOnly {
+                ossOnlyUpdateButton(res: res, snap: snap)
+            }
+        }
+        if !updateStore.phase.isBusy && res.canRepairCompanions(on: updateStore.status) {
+            Button(OPDL10n.s(en: "Repair Installed Companions", zh: "修复已安装的随行套件")) {
+                updateStore.stageUpdate(ossOnly: true, repairCompanions: true)
+            }
+            .disabled(snap.daemonNeedsUpgrade || !updateStore.status.daemonReachable)
+        }
+    }
+
+    @ViewBuilder
+    private func ossOnlyUpdateButton(res: OPDCheckResult, snap: OPDUpdateUISnapshot) -> some View {
+        Button {
+            updateStore.stageUpdate(ossOnly: true)
+        } label: {
+            let zhSize = snap.ossOnlyBytes > 0 ? "（\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes))）" : ""
+            let enSize = snap.ossOnlyBytes > 0 ? " (\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes)))" : ""
+            Label(
+                OPDL10n.s(en: "Update only open source companion suite \(res.manifest.release)\(enSize)", zh: "仅更新开源随行套件 \(res.manifest.release)\(zhSize)"),
+                systemImage: "arrow.down.app.fill"
+            )
+        }
+        .buttonStyle(.bordered)
+        .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade || !updateStore.status.daemonReachable)
     }
 
     private func actionBadge(_ action: String) -> String {

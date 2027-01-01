@@ -337,6 +337,186 @@ private func testGitMainChannelUIStates() {
     expect(!ossSummary.contains("0 B") && ossSummary.contains("1"), "unsized oss-only summary must avoid '0 B', got \(ossSummary)")
 }
 
+private func testOssOnlyWithoutBlockers() {
+    let stNext = OPDUpdaterStatus(
+        updaterVersion: OPDUpdaterConstants.updaterVersion,
+        daemonReachable: true,
+        buildInfo: OPDBuildInfo(release: "v0.5.5", git: "9f465b00", abi: "v1", boot: "esp", espFound: true),
+        currentSlot: "next",
+        defaultEntry: "macos-next",
+        fallbackEntry: "macos-stable",
+        maxFailures: 2
+    )
+    let companions = [
+        OPDOtaCompanion(id: "OPDTouchControl", bundleId: "org.unixnu.OPDTouchControl", installPath: "/Applications/OPDTouchControl.app", assetName: "tc.tar.zst", size: 1_721_443, sha256: "1111"),
+        OPDOtaCompanion(id: "OPDCamera", bundleId: "org.unixnu.OPDCamera", installPath: "/Applications/OPDCamera.app", assetName: "cam.tar.zst", size: 7_270_342, sha256: "2222"),
+    ]
+    let sourceBuildManifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "source_build",
+        release: "v0.5.5",
+        companions: companions,
+        sourceBuild: OPDOtaSourceBuild(commit: "abcdef1234567890", sourceTarballAsset: "src.tar.gz", sourceTarballSha256: "3333", sourceTarballSize: 50_000_000)
+    )
+    let companionDiffPlan = OPDDiffPlan(
+        items: [
+            OPDDiffPlanItem(id: "source-tarball", kind: "source", assetName: "src.tar.gz", espRelpath: "builder/src", size: 50_000_000, sha256: "3333", action: "download"),
+            OPDDiffPlanItem(id: "OPDTouchControl", kind: "companion", assetName: "tc.tar.zst", espRelpath: "/Applications/OPDTouchControl.app", size: 1_721_443, sha256: "1111", action: "download"),
+            OPDDiffPlanItem(id: "OPDCamera", kind: "companion", assetName: "cam.tar.zst", espRelpath: "/Applications/OPDCamera.app", size: 7_270_342, sha256: "2222", action: "skip_installed"),
+        ],
+        totalBytes: 58_991_785,
+        downloadBytes: 51_721_443,
+        reusedBytes: 7_270_342,
+        skippedCount: 1
+    )
+
+    // 1. Issue #515: unblocked signed release with pending companion download MUST show oss-only option with pending companion bytes only
+    let resUnblocked = OPDCheckResult(
+        source: "github_releases",
+        releaseTag: "v0.5.5",
+        signatureVerified: true,
+        updateAvailable: true,
+        canInstall: true,
+        manifest: sourceBuildManifest,
+        blockers: [],
+        diffPlan: companionDiffPlan
+    )
+    let snapUnblocked = OPDUpdateUIStateMachine.deriveSnapshot(status: stNext, checkResult: resUnblocked, phase: .available)
+    expect(snapUnblocked.canInstallOssOnly, "unblocked update with pending companion download must enable canInstallOssOnly")
+    expect(snapUnblocked.ossOnlyBytes == 1_721_443, "unblocked ossOnlyBytes must sum only pending companions, got \(snapUnblocked.ossOnlyBytes)")
+
+    // 2. All companions already installed (skip_installed) -> must NOT show oss-only button when unblocked
+    let allSkippedPlan = OPDDiffPlan(
+        items: [
+            OPDDiffPlanItem(id: "source-tarball", kind: "source", assetName: "src.tar.gz", espRelpath: "builder/src", size: 50_000_000, sha256: "3333", action: "download"),
+            OPDDiffPlanItem(id: "OPDTouchControl", kind: "companion", assetName: "tc.tar.zst", espRelpath: "/Applications/OPDTouchControl.app", size: 1_721_443, sha256: "1111", action: "skip_installed"),
+            OPDDiffPlanItem(id: "OPDCamera", kind: "companion", assetName: "cam.tar.zst", espRelpath: "/Applications/OPDCamera.app", size: 7_270_342, sha256: "2222", action: "skip_installed"),
+        ],
+        totalBytes: 58_991_785,
+        downloadBytes: 50_000_000,
+        reusedBytes: 8_991_785,
+        skippedCount: 2
+    )
+    var resAllSkipped = resUnblocked
+    resAllSkipped.diffPlan = allSkippedPlan
+    let snapAllSkipped = OPDUpdateUIStateMachine.deriveSnapshot(status: stNext, checkResult: resAllSkipped, phase: .available)
+    expect(!snapAllSkipped.canInstallOssOnly && snapAllSkipped.ossOnlyBytes == 0, "no pending companions must keep canInstallOssOnly false")
+
+    // 3. Pure oss_only manifest without blockers -> primary button already updates open-source components, must NOT duplicate oss-only button
+    let pureOssManifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "oss_only",
+        release: "v0.5.5",
+        companions: companions
+    )
+    let resPureOss = OPDCheckResult(
+        source: "github_releases",
+        releaseTag: "v0.5.5",
+        signatureVerified: true,
+        updateAvailable: true,
+        canInstall: true,
+        manifest: pureOssManifest,
+        blockers: [],
+        diffPlan: companionDiffPlan
+    )
+    let snapPureOss = OPDUpdateUIStateMachine.deriveSnapshot(status: stNext, checkResult: resPureOss, phase: .available)
+    expect(!snapPureOss.canInstallOssOnly, "pure oss_only manifest without blockers must not duplicate oss-only CTA")
+
+    // 4. Up-to-date, unsigned, local package, or canInstall=false -> must NOT enable canInstallOssOnly
+    var resUpToDate = resUnblocked
+    resUpToDate.updateAvailable = false
+    expect(!OPDUpdateUIStateMachine.deriveSnapshot(status: stNext, checkResult: resUpToDate, phase: .upToDate).canInstallOssOnly,
+           "up-to-date check must keep canInstallOssOnly false")
+
+    var resUnsigned = resUnblocked
+    resUnsigned.signatureVerified = false
+    expect(!OPDUpdateUIStateMachine.deriveSnapshot(status: stNext, checkResult: resUnsigned, phase: .available).canInstallOssOnly,
+           "unsigned github_releases must keep canInstallOssOnly false")
+
+    var resLocal = resUnblocked
+    resLocal.source = "local_opdpkg"
+    expect(!OPDUpdateUIStateMachine.deriveSnapshot(status: stNext, checkResult: resLocal, phase: .available).canInstallOssOnly,
+           "local package must keep canInstallOssOnly false")
+
+    var resCannotInstall = resUnblocked
+    resCannotInstall.canInstall = false
+    expect(!OPDUpdateUIStateMachine.deriveSnapshot(status: stNext, checkResult: resCannotInstall, phase: .available).canInstallOssOnly,
+           "canInstall=false without blockers must keep canInstallOssOnly false")
+
+    // 5. Unblocked Git main update with unsized pending companion -> enables canInstallOssOnly with 0 bytes
+    let gitPendingPlan = OPDDiffPlan(
+        items: [
+            OPDDiffPlanItem(id: "OPDTouchControl", kind: "companion", assetName: "tc.tar.zst", espRelpath: "/Applications/OPDTouchControl.app", size: 0, sha256: "1111", action: "download"),
+        ],
+        totalBytes: 0,
+        downloadBytes: 0,
+        reusedBytes: 0,
+        skippedCount: 0
+    )
+    let resGitMain = OPDCheckResult(
+        source: OPDGitMainHelper.sourceKind,
+        releaseTag: "abcdef1234567890",
+        signatureVerified: false,
+        updateAvailable: true,
+        canInstall: true,
+        manifest: sourceBuildManifest,
+        blockers: [],
+        diffPlan: gitPendingPlan
+    )
+    let snapGitMain = OPDUpdateUIStateMachine.deriveSnapshot(status: stNext, checkResult: resGitMain, phase: .available)
+    expect(snapGitMain.canInstallOssOnly && snapGitMain.ossOnlyBytes == 0, "unblocked Git main with pending companion must enable canInstallOssOnly")
+
+    // 6. Helper ossOnlyDownloadBytes matches pending companions vs repairCompanions full manifest sum
+    expect(OPDUpdateUIStateMachine.ossOnlyDownloadBytes(for: resUnblocked) == 1_721_443,
+           "ossOnlyDownloadBytes must report pending companion bytes")
+    expect(OPDUpdateUIStateMachine.ossOnlyDownloadBytes(for: resUnblocked, repairCompanions: true) == 8_991_785,
+           "ossOnlyDownloadBytes(repairCompanions: true) must report all manifest companions")
+    expect(OPDUpdateUIStateMachine.ossOnlyDownloadBytes(for: resAllSkipped) == 8_991_785,
+           "ossOnlyDownloadBytes falls back to manifest companion total when no pending companion item is listed")
+
+    // 7. Disallowed blocker must still keep canInstallOssOnly false even with pending companions
+    var resBadBlocker = resUnblocked
+    resBadBlocker.canInstall = false
+    resBadBlocker.blockers = [OPDGateBlocker(code: .abiEpochMismatch, title: "ABI", detail: "d", remediation: "r")]
+    expect(!OPDUpdateUIStateMachine.deriveSnapshot(status: stNext, checkResult: resBadBlocker, phase: .blocked).canInstallOssOnly,
+           "disallowed blocker must keep canInstallOssOnly false")
+
+    // 8. Stale updateAvailable=true combined with phase=.upToDate must stay consistent (never emit .installUpdate or canInstallOssOnly)
+    let snapStaleUpToDate = OPDUpdateUIStateMachine.deriveSnapshot(status: stNext, checkResult: resUnblocked, phase: .upToDate)
+    expect(snapStaleUpToDate.primaryAction == .checkNow,
+           "phase=.upToDate must emit .checkNow even if checkResult still has updateAvailable=true, got \(snapStaleUpToDate.primaryAction)")
+    expect(!snapStaleUpToDate.canInstallOssOnly,
+           "phase=.upToDate must keep canInstallOssOnly false")
+
+    // 9. Busy phases (.checking / .staging) and .stagedReadyToReboot must not leave unblocked canInstallOssOnly dangling
+    let snapChecking = OPDUpdateUIStateMachine.deriveSnapshot(status: stNext, checkResult: resUnblocked, phase: .checking)
+    expect(!snapChecking.canInstallOssOnly, "checking phase must suppress unblocked canInstallOssOnly")
+    let snapStaging = OPDUpdateUIStateMachine.deriveSnapshot(
+        status: stNext,
+        checkResult: resUnblocked,
+        phase: .staging(stage: "download", message: "Downloading", fraction: 0.5, bytesDone: 500, bytesTotal: 1000)
+    )
+    expect(!snapStaging.canInstallOssOnly, "staging phase must suppress unblocked canInstallOssOnly")
+    let snapReboot = OPDUpdateUIStateMachine.deriveSnapshot(status: stNext, checkResult: resUnblocked, phase: .stagedReadyToReboot(release: "v0.5.5"))
+    expect(!snapReboot.canInstallOssOnly, "stagedReadyToReboot must suppress canInstallOssOnly")
+
+    // 10. Blocked fallback with mixed download + skip_installed companions must align snap.ossOnlyBytes with ossOnlyDownloadBytes
+    var resAllowedBlockerMixed = resUnblocked
+    resAllowedBlockerMixed.canInstall = false
+    resAllowedBlockerMixed.blockers = [OPDGateBlocker(code: .builderNotReady, title: "Builder", detail: "d", remediation: "r")]
+    let snapBlockedMixed = OPDUpdateUIStateMachine.deriveSnapshot(status: stNext, checkResult: resAllowedBlockerMixed, phase: .blocked)
+    expect(snapBlockedMixed.canInstallOssOnly && snapBlockedMixed.ossOnlyBytes == 1_721_443,
+           "blocked fallback ossOnlyBytes must align with pending companion bytes (got \(snapBlockedMixed.ossOnlyBytes))")
+    expect(snapBlockedMixed.ossOnlyBytes == OPDUpdateUIStateMachine.ossOnlyDownloadBytes(for: resAllowedBlockerMixed),
+           "blocked fallback ossOnlyBytes must match ossOnlyDownloadBytes(for:)")
+    let snapBlockedReboot = OPDUpdateUIStateMachine.deriveSnapshot(
+        status: stNext,
+        checkResult: resAllowedBlockerMixed,
+        phase: .stagedReadyToReboot(release: "v0.5.5")
+    )
+    expect(!snapBlockedReboot.canInstallOssOnly, "stagedReadyToReboot must suppress blocked canInstallOssOnly")
+}
+
 @main
 struct UpdateUIStateSwiftTestMain {
     static func main() {
@@ -344,6 +524,7 @@ struct UpdateUIStateSwiftTestMain {
         testPrimaryActionsAndBlockers()
         testLocalDropFilteringAndFormatting()
         testGitMainChannelUIStates()
-        print("PASS: update_ui_state_swift_test (4/4 suites: banner priority/canary promote, primary actions/4-gate blocker cards, local drop filter/format, Git main early-adopter UI states 100% GREEN)")
+        testOssOnlyWithoutBlockers()
+        print("PASS: update_ui_state_swift_test (5/5 suites: banner priority/canary promote, primary actions/4-gate blocker cards, local drop filter/format, Git main early-adopter UI states, unblocked oss-only companion update 100% GREEN)")
     }
 }
