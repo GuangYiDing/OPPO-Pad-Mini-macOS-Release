@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <unistd.h>
 #include <vector>
 
 using namespace opd_face;
@@ -214,6 +215,204 @@ static void testFaceBridgePolicyAndSanitize() {
     CHECK(!peerIsTrustedCameraExtension(501u, 501u, "/tmp/fake_cam", "macos"), "spoofed server path rejected");
     CHECK(!peerIsTrustedCameraExtension(502u, 501u, goodSrv, "macos"), "wrong server UID rejected");
     CHECK(!peerIsTrustedCameraExtension(0u, 0u, goodSrv, "macos"), "root UID<500 server rejected");
+
+    // Custom passwd home directory support (Refs #533: username != home basename, e.g. user=adon, home=/Users/macos)
+    CHECK(normalizeUserHomeDir("/Users/macos") == "/Users/macos", "standard home normalized");
+    CHECK(normalizeUserHomeDir("/Users/macos/") == "/Users/macos", "trailing slash stripped");
+    CHECK(normalizeUserHomeDir("/Volumes/Data/adon") == "/Volumes/Data/adon", "custom volume home accepted");
+    CHECK(bridgeSockPathForHomeDir("/Users/macos") == "/Users/macos/Library/OPDCamera/face-bridge.sock",
+          "home-scoped bridge sock path");
+    CHECK(bridgeSockPathForHomeDir("/Users/macos/") == "/Users/macos/Library/OPDCamera/face-bridge.sock",
+          "home-scoped bridge sock path normalizes trailing slash");
+    CHECK(expectedCameraExtPathForHomeDir("/Users/macos") == goodSrv,
+          "home-scoped camera ext path");
+    CHECK(peerIsTrustedCameraExtensionForHome(501u, 501u, goodSrv, "/Users/macos"),
+          "user with custom home /Users/macos accepted");
+    CHECK(peerIsTrustedCameraExtensionForHome(501u, 501u, goodSrv, "/Users/macos/"),
+          "trailing slash home dir still matches canonical proc_pidpath");
+    CHECK(!peerIsTrustedCameraExtensionForHome(501u, 501u, goodSrv, "/Users/adon"),
+          "mismatched home dir rejected");
+    CHECK(!peerIsTrustedCameraExtensionForHome(502u, 501u, goodSrv, "/Users/macos"),
+          "wrong server UID rejected for home-based check");
+    CHECK(!peerIsTrustedCameraExtensionForHome(0u, 0u, goodSrv, "/Users/macos"),
+          "root UID<500 rejected for home-based check");
+
+    // Home directory validation security negatives (traversal, temp/shared dirs incl. case-insensitive APFS, control chars, root)
+    for (const char *badHome : {
+             "",
+             "/",
+             "///",
+             "Users/macos",
+             "/Users/../tmp",
+             "/Users/./macos",
+             "/Users//macos",
+             "/tmp",
+             "/tmp/adon",
+             "/TMP/adon",
+             "/private/tmp",
+             "/private/tmp/adon",
+             "/Private/Tmp/adon",
+             "/var/tmp/adon",
+             "/Var/Tmp/adon",
+             "/private/var/tmp/adon",
+             "/var/empty",
+             "/Var/Empty",
+             "/private/var/empty",
+             "/Private/Var/Empty",
+             "/dev/null",
+             "/DEV/null",
+             "/Users/Shared",
+             "/Users/Shared/adon",
+             "/USERS/SHARED/adon",
+             "/System/Volumes/Data",
+             "/System/Volumes/Data/private/tmp",
+             "/System/Volumes/Data/private/tmp/adon",
+             "/System/Volumes/Data/private/var/tmp/adon",
+             "/System/Volumes/Data/private/var/empty",
+             "/System/Volumes/Data/Users/Shared/adon",
+             "/system/volumes/data/Private/Tmp/adon",
+             "/Users/adon\nfoo",
+             "/Users/adon\x7f",
+         }) {
+        CHECK(!isSafeUserHomeDir(badHome), "unsafe home dir rejected");
+        CHECK(bridgeSockPathForHomeDir(badHome).empty(), "unsafe home dir yields empty sock path");
+        CHECK(!peerIsTrustedCameraExtensionForHome(501u, 501u, std::string(badHome) + kCameraExtRelPath, badHome),
+              "unsafe home dir never trusts peer");
+    }
+    CHECK(!isSafeUserHomeDir(std::string("/Users/a\0b", 10)), "embedded NUL in home dir rejected");
+    CHECK(isSafeUserHomeDir("/Users/" + std::string(505u, 'x')), "exact 512B home dir accepted");
+    CHECK(!isSafeUserHomeDir("/Users/" + std::string(506u, 'x')), "513B oversized home dir rejected");
+
+    // Canonical realpath resolution: symlinked home (/Users/adon -> /Users/macos) matches proc_pidpath,
+    // while symlinks pointing into /private/tmp, /Users/Shared, "/", or fatal realpath errors fail closed.
+    const std::string resolvedSymlink = resolveTrustedUserHomeDir(
+        "/Users/adon", [](const std::string &, bool &fatalErr) -> std::string {
+            fatalErr = false;
+            return "/Users/macos";
+        });
+    CHECK(resolvedSymlink == "/Users/macos", "symlink home canonicalized to target");
+    CHECK(peerIsTrustedCameraExtensionForHome(501u, 501u, goodSrv, resolvedSymlink),
+          "canonicalized symlink home matches proc_pidpath");
+
+    for (const char *evilTarget : {
+             "/private/tmp/evil",
+             "/Private/Tmp/evil",
+             "/private/var/empty",
+             "/Users/Shared/evil",
+             "/System/Volumes/Data/private/tmp/evil",
+             "/System/Volumes/Data/Users/Shared/evil",
+             "/",
+         }) {
+        const std::string evilSymlink = resolveTrustedUserHomeDir(
+            "/Users/adon", [evilTarget](const std::string &, bool &fatalErr) -> std::string {
+                fatalErr = false;
+                return evilTarget;
+            });
+        CHECK(evilSymlink.empty(), "symlink resolving to forbidden/root target fails closed");
+    }
+
+    // Exercise production resolveUserHomeDirPosix against real filesystem paths & symlinks.
+    CHECK(resolveUserHomeDirPosix("/var/empty", true).empty(), "real /var/empty rejected in client mode");
+    CHECK(resolveUserHomeDirPosix("/var/empty", false).empty(), "real /var/empty rejected in server mode");
+    CHECK(resolveUserHomeDirPosix("/tmp", true).empty(), "real /tmp rejected in client mode");
+    const std::string missingPath = "/Users/__opd_nonexistent_home_test_533__";
+    CHECK(resolveUserHomeDirPosix(missingPath, true) == missingPath,
+          "non-symlink ENOENT keeps normalized path in client mode");
+    CHECK(resolveUserHomeDirPosix(missingPath, false).empty(),
+          "non-symlink ENOENT fails closed in server mode");
+    {
+        std::string baseDir;
+        const char *envTmp = std::getenv("TMPDIR");
+        if (envTmp && *envTmp) {
+            char realTmp[PATH_MAX] = {};
+            const std::string cand = (::realpath(envTmp, realTmp) != nullptr)
+                                         ? std::string(realTmp)
+                                         : std::string(envTmp);
+            const std::string normTmp = normalizeUserHomeDir(cand);
+            if (!normTmp.empty()) baseDir = normTmp;
+        }
+        if (baseDir.empty()) {
+            char cwdBuf[PATH_MAX] = {};
+            if (::getcwd(cwdBuf, sizeof(cwdBuf)) != nullptr) {
+                char realCwd[PATH_MAX] = {};
+                const std::string cand = (::realpath(cwdBuf, realCwd) != nullptr)
+                                             ? std::string(realCwd)
+                                             : std::string(cwdBuf);
+                const std::string normCwd = normalizeUserHomeDir(cand);
+                if (!normCwd.empty()) baseDir = normCwd;
+            }
+        }
+        bool ranRealFsTests = false;
+        if (!baseDir.empty()) {
+            const std::string tmpDir = baseDir + "/.opd_face_533_test_" + std::to_string(static_cast<long>(::getpid()));
+            if (isSafeUserHomeDir(tmpDir) && ::mkdir(tmpDir.c_str(), 0700) == 0) {
+                const std::string realHome = tmpDir + "/real_macos";
+                const std::string linkValid = tmpDir + "/link_adon";
+                const std::string linkDangling = tmpDir + "/link_dead";
+                const std::string linkToTmp = tmpDir + "/link_tmp";
+                const std::string linkToEmpty = tmpDir + "/link_empty";
+                if (::mkdir(realHome.c_str(), 0700) == 0) {
+                    const bool okValid = (::symlink(realHome.c_str(), linkValid.c_str()) == 0);
+                    const bool okDangling = (::symlink((tmpDir + "/does_not_exist").c_str(), linkDangling.c_str()) == 0);
+                    const bool okTmp = (::symlink("/tmp", linkToTmp.c_str()) == 0);
+                    struct stat emptySt = {};
+                    const bool hasVarEmpty = (::stat("/var/empty", &emptySt) == 0);
+                    const bool okEmpty = hasVarEmpty && (::symlink("/var/empty", linkToEmpty.c_str()) == 0);
+
+                    if (okValid && okDangling && okTmp) {
+                        ranRealFsTests = true;
+                        CHECK(resolveUserHomeDirPosix(linkValid, true) == realHome,
+                              "real symlink home resolves to canonical target (client)");
+                        CHECK(resolveUserHomeDirPosix(linkValid, false) == realHome,
+                              "real symlink home resolves to canonical target (server)");
+                        CHECK(resolveUserHomeDirPosix(linkDangling, true).empty(),
+                              "real dangling leaf symlink fails closed");
+                        CHECK(resolveUserHomeDirPosix(linkDangling + "/nested", true).empty(),
+                              "real dangling ancestor symlink fails closed");
+                        CHECK(resolveUserHomeDirPosix(linkToTmp, true).empty(),
+                              "real symlink to /tmp fails closed");
+                        if (okEmpty) {
+                            CHECK(resolveUserHomeDirPosix(linkToEmpty, true).empty(),
+                                  "real symlink to /var/empty (/private/var/empty) fails closed");
+                        }
+                        CHECK(resolveUserHomeDirPosix(tmpDir + "/absent_dir", true) == tmpDir + "/absent_dir",
+                              "real absent non-symlink dir keeps normalized path (client)");
+                        CHECK(resolveUserHomeDirPosix(tmpDir + "/absent_dir", false).empty(),
+                              "real absent non-symlink dir fails closed (server)");
+                    }
+
+                    if (okEmpty) ::unlink(linkToEmpty.c_str());
+                    if (okTmp) ::unlink(linkToTmp.c_str());
+                    if (okDangling) ::unlink(linkDangling.c_str());
+                    if (okValid) ::unlink(linkValid.c_str());
+                    ::rmdir(realHome.c_str());
+                }
+                ::rmdir(tmpDir.c_str());
+            }
+        }
+        CHECK(ranRealFsTests, "real filesystem symlink tests executed");
+    }
+
+    const std::string caseBypassEnoent = resolveTrustedUserHomeDir(
+        "/TMP/adon", [](const std::string &, bool &fatalErr) -> std::string {
+            fatalErr = false;
+            return "";
+        });
+    CHECK(caseBypassEnoent.empty(), "case-variant /TMP rejected even on ENOENT");
+
+    const std::string fatalResolve = resolveTrustedUserHomeDir(
+        "/Users/adon", [](const std::string &, bool &fatalErr) -> std::string {
+            fatalErr = true;
+            return "";
+        });
+    CHECK(fatalResolve.empty(), "fatal realpath error (e.g. ELOOP/EACCES) fails closed");
+
+    const std::string enoentResolve = resolveTrustedUserHomeDir(
+        "/Users/adon/", [](const std::string &, bool &fatalErr) -> std::string {
+            fatalErr = false;
+            return "";
+        });
+    CHECK(enoentResolve == "/Users/adon", "ENOENT keeps normalized path for bridge_unavailable");
 
     BridgeRequest req{kReqMagic, kProtoVersion, 9999u, 999999u, 2000u, 0u};
     const BridgeRequest san = sanitizeBridgeRequest(req);
