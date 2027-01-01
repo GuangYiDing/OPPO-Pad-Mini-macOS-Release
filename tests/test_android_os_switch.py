@@ -60,10 +60,14 @@ def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
                 missing = message.startswith("Unable to locate a Java Runtime")
                 # For localized launchers require the system runtime finder to
                 # independently report the same Java installation guidance.
-                if not missing and sys.platform == "darwin" and "://www.java.com" in message:
+                if sys.platform == "darwin" and "://www.java.com" in message:
                     home = subprocess.run(["/usr/libexec/java_home", "-F"], capture_output=True,
                                           encoding="utf-8", errors="replace", timeout=30)
-                    missing = home.returncode == 1 and home.stderr.strip() == probe.stderr.strip()
+                    # Ignore line wrapping and the tool name, never arbitrary JVM output.
+                    def diagnostic(text: str, tool: str) -> str:
+                        return " ".join(text.strip().removeprefix(tool + ":").split())
+                    missing = (home.returncode == 1 and
+                               diagnostic(home.stderr, "java_home") == diagnostic(probe.stderr, name))
                 if missing:
                     raise unittest.SkipTest(f"JDK runtime for {name} not available on host")
             probe.check_returncode()
@@ -535,12 +539,21 @@ class AndroidOsSwitchTests(unittest.TestCase):
     @mock.patch.object(sys, "platform", "darwin")
     @mock.patch.object(shutil, "which", return_value="/usr/bin/java")
     def test_localized_jdk_stub_requires_matching_system_diagnostic(self, _which) -> None:
-        diagnostic = "找不到 Java 运行时。\n请访问 http://www.java.com 了解安装信息。\n"
-        stub = subprocess.CompletedProcess(["java", "-version"], 1, "", diagnostic)
-        with mock.patch.object(subprocess, "run", side_effect=[stub, stub]) as run:
-            with self.assertRaises(unittest.SkipTest):
-                _require_usable_jdk_tools("java")
-            self.assertEqual(run.call_args.args[0], ["/usr/libexec/java_home", "-F"])
+        # Independent stderr captures with no JDK registered with macOS.
+        # Homebrew's PATH-only JDK was not selected by either system entry.
+        launcher = "The operation couldn’t be completed. Unable to locate a Java Runtime.\n" \
+                   "Please visit http://www.java.com for information on installing Java.\n\n"
+        finder = "The operation couldn’t be completed. Unable to locate a Java Runtime.\n" \
+                 "Please visit http://www.java.com for information on installing Java.\n\n"
+        # Exercise locale/prefix differences separately from the captured pair.
+        localized = "找不到 Java 运行时。\n请访问 http://www.java.com 了解安装信息。"
+        for tool_error, home_error in ((launcher, finder), ("java: " + localized, localized.replace("\n", " "))):
+            stub = subprocess.CompletedProcess(["/usr/bin/java", "-version"], 1, "", tool_error)
+            lookup = subprocess.CompletedProcess(["/usr/libexec/java_home", "-F"], 1, "", home_error)
+            with mock.patch.object(subprocess, "run", side_effect=[stub, lookup]) as run:
+                with self.assertRaises(unittest.SkipTest):
+                    _require_usable_jdk_tools("java")
+                self.assertEqual(run.call_args.args[0], ["/usr/libexec/java_home", "-F"])
         for home in (subprocess.CompletedProcess(["java_home"], 0, "/jdk", ""),
                      subprocess.CompletedProcess(["java_home"], 1, "", "other failure")):
             with mock.patch.object(subprocess, "run", side_effect=[stub, home]):
