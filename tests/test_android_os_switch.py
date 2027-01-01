@@ -94,8 +94,9 @@ def _runtime_lacks_tool(output: str, tool: str) -> bool:
 
 
 def _missing_system_jdk_tool(tool: str, message: str) -> bool:
-    def generic(text: str) -> bool:
-        english = text.strip().replace("’", "'").removeprefix("The operation couldn't be completed. ")
+    def generic(text: str, prefix: str = tool) -> bool:
+        text = " ".join(text.strip().removeprefix(prefix + ":").split())
+        english = text.replace("’", "'").removeprefix("The operation couldn't be completed. ")
         return re.fullmatch(r"Unable to locate a Java Runtime\.?"
                             r"(?:\s+Please visit https?://www\.java\.com for information on installing Java\.)?",
                             english) is not None
@@ -107,7 +108,7 @@ def _missing_system_jdk_tool(tool: str, message: str) -> bool:
     lookup = _jdk_probe(finder, "-F")
     # A registered compiler can forward a nested launcher's error.
     if generic(message):
-        return lookup.returncode == 1 and not lookup.stdout and generic(lookup.stderr)
+        return lookup.returncode == 1 and not lookup.stdout and generic(lookup.stderr, "java_home")
     runtime_found = lookup.returncode == 0
     if runtime_found:
         if lookup.stderr or not _runtime_lacks_tool(lookup.stdout, tool):
@@ -118,6 +119,15 @@ def _missing_system_jdk_tool(tool: str, message: str) -> bool:
 
     return (lookup.returncode == 1 and not lookup.stdout
             and _matches_java_home_diagnostic(message, lookup.stderr, tool, runtime_found=runtime_found))
+
+
+class _JdkProbeError(subprocess.CalledProcessError):
+    def __str__(self) -> str:
+        # Keep the captured streams, but don't echo JVM environment options in CI.
+        lines = (self.stderr or self.stdout or "").splitlines()
+        reason = next((s.strip() for s in lines if s.strip()
+                       and not s.lstrip().startswith(("Picked up ", "NOTE: Picked up "))), "")
+        return f"{super().__str__()} {reason[:300]}".rstrip()
 
 
 def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
@@ -135,7 +145,7 @@ def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
                     and Path(path).resolve() == Path("/usr/bin", name).resolve()
                     and _missing_system_jdk_tool(name, probe.stderr or "")):
                 raise unittest.SkipTest(f"JDK runtime for {name} not available on host")
-            probe.check_returncode()
+            raise _JdkProbeError(probe.returncode, probe.args, probe.stdout, probe.stderr)
     return resolved
 
 
@@ -627,7 +637,11 @@ class AndroidOsSwitchTests(unittest.TestCase):
                  "Please visit http://www.java.com for information on installing Java.\n\n"
         # Exercise locale/prefix differences separately from the captured pair.
         localized = "找不到 Java 运行时。\n请访问 http://www.java.com 了解安装信息。"
-        for tool_error, home_error in ((launcher, finder), ("java: " + localized, localized.replace("\n", " "))):
+        for tool_error, home_error in (
+            (launcher, finder), (launcher, "java_home: " + finder),
+            ("java: " + launcher, "java_home: " + finder.replace("\n", " ")),
+            ("java: " + localized, localized.replace("\n", " ")),
+        ):
             stub = subprocess.CompletedProcess(["/usr/bin/java", "-version"], 1, "", tool_error)
             lookup = subprocess.CompletedProcess(["/usr/libexec/java_home", "-F"], 1, "", home_error)
             with mock.patch.object(subprocess, "run", side_effect=[stub, lookup]) as run:
@@ -760,8 +774,11 @@ class AndroidOsSwitchTests(unittest.TestCase):
             "Picked up JAVA_TOOL_OPTIONS: Unable to locate a Java Runtime\nUnrecognized VM option")
         try:
             with mock.patch.object(subprocess, "run", return_value=failure):
-                with self.assertRaises(subprocess.CalledProcessError):
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
                     _require_usable_jdk_tools("java")
+                self.assertIn("Unrecognized VM option", str(caught.exception))
+                self.assertNotIn("JAVA_TOOL_OPTIONS", str(caught.exception))
+                self.assertEqual(caught.exception.stderr, failure.stderr)
             with mock.patch.object(subprocess, "run", side_effect=BlockingIOError("busy")):
                 with self.assertRaises(BlockingIOError):
                     _require_usable_jdk_tools("java")
