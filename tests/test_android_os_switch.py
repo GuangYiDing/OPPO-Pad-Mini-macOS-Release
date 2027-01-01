@@ -49,7 +49,10 @@ def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
         )
         if probe.returncode:
             # Only the system stub's explicit missing-runtime result is optional.
-            if ("Unable to locate a Java Runtime" in (probe.stderr or "")
+            # Restrict recognition to the launcher diagnostic, never a JVM option echo.
+            message = (probe.stderr or "").strip().replace("’", "'")
+            message = message.removeprefix("The operation couldn't be completed. ").strip()
+            if (message.startswith("Unable to locate a Java Runtime")
                     and Path(path).resolve() == Path("/usr/bin", name).resolve()):
                 raise unittest.SkipTest(f"JDK runtime for {name} not available on host")
             probe.check_returncode()
@@ -507,7 +510,8 @@ class AndroidOsSwitchTests(unittest.TestCase):
 
     @mock.patch.object(shutil, "which", return_value="/usr/bin/java")
     def test_broken_jdk_is_not_a_missing_runtime(self, _which) -> None:
-        failure = subprocess.CompletedProcess(["java", "-version"], 1, "", "Unrecognized VM option")
+        failure = subprocess.CompletedProcess(["java", "-version"], 1, "",
+            "Picked up JAVA_TOOL_OPTIONS: Unable to locate a Java Runtime\nUnrecognized VM option")
         try:
             with mock.patch.object(subprocess, "run", return_value=failure):
                 with self.assertRaises(subprocess.CalledProcessError):
