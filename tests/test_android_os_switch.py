@@ -502,8 +502,18 @@ class AndroidOsSwitchTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(unittest.SkipTest):
                 _require_usable_jdk_tools("javac")
 
+    def test_jdk_probe_decodes_utf8_launcher_message_in_c_locale(self) -> None:
+        # The process that decodes stderr must itself start in the C locale.
+        subprocess.run(
+            [sys.executable, "-X", "utf8=0", "-c",
+             "import runpy, sys; runpy.run_path(sys.argv[1])['AndroidOsSwitchTests']()._check_launcher()",
+             str(Path(__file__).resolve())],
+            env=dict(os.environ, LC_ALL="C", PYTHONCOERCECLOCALE="0"),
+            check=True, timeout=30,
+        )
+
     @mock.patch.object(shutil, "which", return_value="/usr/bin/java")
-    def test_jdk_probe_decodes_utf8_launcher_message_in_c_locale(self, _which) -> None:
+    def _check_launcher(self, _which) -> None:
         probe = subprocess.run
 
         def launch(args, **kwargs):
@@ -514,6 +524,17 @@ class AndroidOsSwitchTests(unittest.TestCase):
         with mock.patch.object(subprocess, "run", side_effect=launch):
             with self.assertRaises(unittest.SkipTest):
                 _require_usable_jdk_tools("java")
+
+    @mock.patch.object(shutil, "which", return_value="/jdk/bin/java")
+    def test_non_system_missing_runtime_diagnostic_is_a_failure(self, _which) -> None:
+        failure = subprocess.CompletedProcess(["java", "-version"], 1, "",
+                                               "Unable to locate a Java Runtime.\n")
+        try:
+            with mock.patch.object(subprocess, "run", return_value=failure):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    _require_usable_jdk_tools("java")
+        except unittest.SkipTest:
+            self.fail("only the system launcher may skip a missing runtime")
 
     @mock.patch.object(shutil, "which", return_value="/usr/bin/javac")
     @mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["javac", "-version"], 5))
