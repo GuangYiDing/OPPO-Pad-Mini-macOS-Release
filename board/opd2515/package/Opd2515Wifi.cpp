@@ -22,6 +22,7 @@
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515WifiFollow.h"
+#include "Opd2515WifiAddress.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -245,6 +246,8 @@ struct PendingConnectReq {
     char     pass[65];
     uint32_t passLen;
     bool     isRawPmk;
+    uint8_t  address[6];   // the private address that macOS wants for this network
+    bool     hasAddress;
 };
 
 #ifdef OPD2515_WIFI_QUEUE_HOST_TEST
@@ -723,6 +726,8 @@ struct WifiCtrlState {
 
 WifiCtrlState gWifi;
 opd2515_follow::Follow gFollow;   // along with the access point to its new channel
+opd2515_address::State gAddress;   // whose address gWifi.macAddr is
+const uint8_t *ownAddress() { return gAddress.knowsOwn ? gAddress.own : gWifi.macAddr; }   // the card's, also while a private one is in use
 
 // ---- Hotspot: an access point on vdev 2 (`s6 wifi ap on ...`). Nothing of it exists until it is switched on for the first time. ----
 using opd2515_ap::kMaxClients;
@@ -2355,6 +2360,7 @@ void wifiLogServiceAvailable(const uint8_t *tlvs, uint32_t tlvLen) {
             }
         }
     }
+    gAddress.supported = opd2515_address::firmwareCan(ext2, extWords < 8u ? extWords : 8u);
     uint32_t bit420 = (extWords > 5u) ? ((ext2[5] >> 4) & 1u) : 0u;
     sm8845_usbcon_printf("[wifi] WMI SERVICE_AVAIL: off=%u base(128..255)=%08x %08x %08x %08x extW=%u bit420(mgmt_srng)=%u\r\n",
                          svcOff, w0, w1, w2, w3, extWords, bit420);
@@ -2764,6 +2770,8 @@ void wmiProcessOneEvent(bool verboseEvents) {
             gWifi.gotVdevStartResp = true;
         }
         sm8845_usbcon_printf("[wifi] WMI VDEV_START_RESP vdev=%u type=%u status=%u\r\n", vdevId, rtype, st);
+    } else if (evtId == opd2515_address::kWmiEvtUpdateMacConf) {
+        gAddress.answer(tlvs, tlvLen);
     } else if (evtId == kWmiEvtVdevStopped) {
         uint32_t vdevId = (tlvLen >= 0x08u) ? rdLe32(tlvs + 0x04u) : 0u;
         if (vdevId == 1u) gWifi.gotAwdlVdevStopped = true;
@@ -4074,7 +4082,7 @@ void wifiSendPostReadyRfConfig() {
     uint32_t pdev = gWifi.vdevPdevId;
     // 1. WMI_PDEV_SET_BASE_MACADDR (0x400d, send_set_base_macaddr_indicate_cmd_tlv @ 0x5dd448)
     wifiPaceWmiBootBurst();
-    uint32_t mlen = buildWmiPdevSetBaseMacaddrCmd(buf, pdev, gWifi.macAddr);
+    uint32_t mlen = buildWmiPdevSetBaseMacaddrCmd(buf, pdev, ownAddress());
     (void)wmiSendCmd(kWmiCmdPdevSetBaseMacaddr, buf, mlen);
 
     // 2. PDEV params: ANI_ENABLE(0x25)=1, IDLE_PS(0x2c)=0, TXPOWER_LIMIT2G/5G(0x3/0x4)=20|0x100,
@@ -4822,7 +4830,7 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
     bool macZero = ((gWifi.awdlMac[0] | gWifi.awdlMac[1] | gWifi.awdlMac[2] |
                      gWifi.awdlMac[3] | gWifi.awdlMac[4] | gWifi.awdlMac[5]) == 0u);
     if (macZero) {
-        opd2515_awdl::deriveAwdlMac(gWifi.macAddr, gWifi.awdlMac);
+        opd2515_awdl::deriveAwdlMac(ownAddress(), gWifi.awdlMac);
     }
 
     // If vdev 1 already exists with a different MAC (wifip2pd rotated random MAC!), teardown and recreate vdev 1
@@ -5524,7 +5532,7 @@ bool apBringUp(ApRuntime &a, const opd2515_ap::ApChannel &chan) {
     memcpy(cfg.ssid, a.now.ssid, sizeof(cfg.ssid));
     cfg.ssidLen = a.now.ssidLen;
     memcpy(cfg.pmk, a.now.pmk, sizeof(cfg.pmk));
-    opd2515_ap::apMac(gWifi.macAddr, gWifi.awdlMac, cfg.mac);
+    opd2515_ap::apMac(ownAddress(), gWifi.awdlMac, cfg.mac);
     cfg.chan = chan;
     memcpy(a.mac, cfg.mac, 6u);
     a.core.start(cfg, apRandom);
@@ -5580,7 +5588,7 @@ void apForget() {
 // macOS's interface for the hotspot: 1 = it is there
 int apPublishNet() {
     uint8_t mac[6];
-    opd2515_ap::apMac(gWifi.macAddr, gWifi.awdlMac, mac);
+    opd2515_ap::apMac(ownAddress(), gWifi.awdlMac, mac);
     return opd2515_wifi_ap_net_publish(mac);
 }
 
@@ -6506,6 +6514,52 @@ extern "C" bool opd2515_wifi_enterprise_msk_window_open(void) {
     return open;
 }
 
+// Everything of the last connection is gone and nothing of the next one is there yet: here the station may get another address, as in the stock
+// driver (hdd_is_dynamic_set_mac_addr_allowed and hdd_dynamic_mac_address_set in qcacld-3.0, wlan_hdd_main.c).
+struct AddressIo {
+    bool busy() { return gWifi.staState >= OPD_STA_AUTH || gWifi.vdevStarted || gWifi.vdevUp || gWifi.peerCreated || gWifi.scanActive; }
+    bool taken(const uint8_t *mac) {
+        const ApRuntime *a = apRuntime();
+        return memcmp(mac, gWifi.awdlMac, 6u) == 0 || (a && a->vdevCreated && memcmp(mac, a->mac, 6u) == 0);
+    }
+    bool send(const uint8_t *mac) {
+        uint8_t cmd[opd2515_address::kUpdateMacBytes];
+        opd2515_address::buildUpdateMac(cmd, 0u, mac);
+        return wmiSendCmd(opd2515_address::kWmiCmdUpdateMac, cmd, sizeof(cmd));
+    }
+    bool wait() {
+        for (uint32_t ms = 0u; ms < 1000u && gAddress.owes(); ms += 2u) {
+            wmiDrainEvents(8u, false);
+            IOSleep(2);
+        }
+        return !gAddress.owes();
+    }
+    bool stack(const uint8_t *mac) { return opd2515_ethernet_set_mac(mac); }
+};
+
+// Whatever comes out of it, the join goes on with the address that the interface has then.
+__attribute__((noinline))
+void wifiJoinAddress(const uint8_t *wish) {
+    AddressIo io;
+    const opd2515_address::Result r = opd2515_address::change(gAddress, wish, gWifi.macAddr, io);
+    if (r == opd2515_address::kSame) return;
+    if (r == opd2515_address::kChanged) opd2515_wifi_net_address_changed(gWifi.macAddr);
+    sm8845_usbcon_printf("[wifi] address: %s, private=%u result=%u status=%u\r\n", r == opd2515_address::kChanged ? "changed" : "stays",
+                         memcmp(gWifi.macAddr, ownAddress(), 6u) != 0 ? 1u : 0u, r, gAddress.status);
+}
+
+void wifiAddressShow() {
+    const auto &s = gAddress;
+    const uint8_t *const m = gWifi.macAddr, *const o = ownAddress();
+    sm8845_usbcon_printf("[wifi] address: now %02x:%02x:%02x:%02x:%02x:%02x, own %02x:%02x:%02x:%02x:%02x:%02x, switch=%u (s6 tune wifi.private), "
+                         "firmware can=%u\r\n", m[0], m[1], m[2], m[3], m[4], m[5], o[0], o[1], o[2], o[3], o[4], o[5], s.on, s.supported ? 1u : 0u);
+    sm8845_usbcon_printf("[wifi]   macOS wanted a private one for %u joins, not for %u; last result %u\r\n", s.joinsWith, s.joinsWithout, s.last);
+    sm8845_usbcon_printf("[wifi]   0 same=%u 1 changed=%u 2 in use here=%u 3 busy=%u 4 no command=%u 5 still waiting=%u 6 not sent=%u 7 no answer=%u "
+                         "8 refused=%u (status %u) 9 network stack=%u; stray answers=%u\r\n",
+                         s.results[0], s.results[1], s.results[2], s.results[3], s.results[4], s.results[5], s.results[6], s.results[7], s.results[8],
+                         s.status, s.results[9], s.strays);
+}
+
 __attribute__((noinline))
 void wifiDoConnect(const PendingConnectReq &req) {
     gWifi.staBaForJoin = __atomic_load_n(&gWifi.allowStaBa, __ATOMIC_ACQUIRE);
@@ -6531,6 +6585,7 @@ void wifiDoConnect(const PendingConnectReq &req) {
     }
     const bool replacingLink = gWifi.vdevUp || gWifi.peerCreated || gWifi.vdevStarted;
     if (replacingLink && wifiDoDisconnect()) return failEarly();
+    wifiJoinAddress(req.hasAddress ? req.address : nullptr);
     if (opd2515_wifi_teardown_pending()) return failEarly();
 
     uint64_t ageMs = 0;
@@ -7685,7 +7740,7 @@ extern "C" void opd2515_wifi_req_abort_scan(void) {
 
 #endif
 extern "C" int opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
-                                           const char *pass, uint32_t passLen, bool isRawPmk) {
+                                           const char *pass, uint32_t passLen, bool isRawPmk, const uint8_t *address) {
     if (recovering() || !gWifi.vdevCreated || !gWifi.dpReady) return ENETDOWN;
     if (!ssid || ssidLen == 0u || ssidLen > 32u || passLen > 64u) return EINVAL;
     wifiEnsureLocks();
@@ -7709,6 +7764,10 @@ extern "C" int opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen,
         gWifi.pendConn.passLen = passLen;
     }
     gWifi.pendConn.isRawPmk = isRawPmk;
+    if (address) {
+        memcpy(gWifi.pendConn.address, address, 6u);
+        gWifi.pendConn.hasAddress = true;
+    }
     gWifi.pendConn.pending = true;
     __atomic_store_n(&gWifi.queuedConnGen, gen, __ATOMIC_RELEASE);
     IOLockUnlock(gWifi.lock);
@@ -7733,7 +7792,7 @@ extern "C" uint32_t opd2515_wifi_get_done_join_gen(void) {
 
 extern "C" int opd2515_wifi_req_connect(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
                                         const char *pass, uint32_t passLen) {
-    return opd2515_wifi_req_connect_ex(ssid, ssidLen, bssid, pass, passLen, false);
+    return opd2515_wifi_req_connect_ex(ssid, ssidLen, bssid, pass, passLen, false, nullptr);
 }
 
 extern "C" void opd2515_wifi_req_disconnect(void) {
@@ -7768,6 +7827,8 @@ extern "C" int opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len) {
 
 extern "C" void opd2515_wifi_tune_follow(uint32_t on) { gFollow.on = on; }
 
+extern "C" void opd2515_wifi_tune_private(uint32_t on) { gAddress.on = on; }
+
 extern "C" void opd2515_wifi_reset_state(void) {
     IOLock *const lock = gWifi.lock;
     if (lock) IOLockLock(lock);
@@ -7784,6 +7845,7 @@ extern "C" void opd2515_wifi_reset_state(void) {
     __atomic_store_n(&gWifi.staPsEnabled, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.pendStaPsOp, 0u, __ATOMIC_RELEASE);
     gFollow.firmwareStarts();
+    gAddress.firmwareStarts();
     gWifi.htcReady = false;
     gWifi.wmiSvcReady = false;
     gWifi.wmiReady = false;
@@ -7992,6 +8054,10 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
             IOSleep(2000);
         }
         wifiFollowShow();
+        return true;
+    }
+    if (strcmp(subcmd, "address") == 0) {
+        wifiAddressShow();
         return true;
     }
     if (strcmp(subcmd, "qstats") == 0 || strncmp(subcmd, "qstats ", 7) == 0) {

@@ -111,6 +111,7 @@ void opd2515_wifi_dump_smmu_status(const char *tag);
 
 // Implemented in Opd2515Ethernet.cpp:
 bool  opd2515_ethernet_get_mac(uint8_t out[6]);
+bool  opd2515_ethernet_set_mac(const uint8_t mac[6]);    // en0 has this address from now on; false: everything as it was
 bool  opd2515_ethernet_wifi_attach(int (*output)(void *mbuf),
                                    int (*request)(unsigned long, void *),
                                    int (*kernelRequest)(unsigned long, void *, void *, uint32_t));
@@ -160,7 +161,8 @@ void opd2515_wifi_req_abort_scan(void);
 int  opd2515_wifi_req_connect(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
                               const char *pass, uint32_t passLen);
 int  opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
-                                 const char *pass, uint32_t passLen, bool isRawPmk);
+                                 const char *pass, uint32_t passLen, bool isRawPmk,
+                                 const uint8_t *address);   // address: the private one that macOS wants for it, or nullptr
 bool opd2515_wifi_has_pending_connect(void);
 uint32_t opd2515_wifi_get_queued_join_gen(void);
 uint32_t opd2515_wifi_get_done_join_gen(void);
@@ -168,6 +170,7 @@ void opd2515_wifi_req_disconnect(void);
 bool opd2515_wifi_teardown_pending(void);
 int opd2515_wifi_soc_sleep(int asleep);   // let the Wi-Fi processor power down (1), get it back (0)
 void opd2515_wifi_net_sleep(int sleeping);
+void opd2515_wifi_net_address_changed(const uint8_t mac[6]);
 int  opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len);
 int  opd2515_wifi_ap_start(const uint8_t *ssid, uint32_t ssidLen, const char *pass, uint32_t passLen, uint32_t mhz);   // 0 or an errno value
 void opd2515_wifi_ap_stop(void);

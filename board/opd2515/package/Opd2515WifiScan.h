@@ -68,6 +68,9 @@ enum EvCode : uint32_t {
     kEvScanDone        = 10,
     kEvScanCacheUpdated = 15, // APPLE80211_M_SCAN_CACHE_UPDATED on 26C5035r
     kEvDriverAvailable = 55,
+    // Number: APPLE80211_M_LINK_ADDRESS_CHANGED in the public apple80211_var.h of github.com/OpenIntelWireless/itlwm; 26C5035r calls it
+    // MAC_ADDRESS_CHANGED and sends the 6 bytes with it. macOS then asks the network stack again for the address in use.
+    kEvMacAddressChanged = 59,
 };
 
 constexpr uint32_t kBssCacheMax = 256u;

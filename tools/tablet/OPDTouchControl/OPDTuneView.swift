@@ -566,6 +566,15 @@ struct OPDTuneSettingsView: View {
             }
             .disabled(!tune.serviceInstalled)
 
+            Section(OPDL10n.s(en: "Wi-Fi", zh: "Wi-Fi")) {
+                Toggle(OPDL10n.s(en: "Private Wi-Fi address", zh: "私有 Wi-Fi 地址"), isOn: Binding(get: { tune[.wifiPrivate] == 1 }, set: { tune.set(.wifiPrivate, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "When on, the \"Private Wi-Fi address\" setting of each network in System Settings works, from the next connection on. The router then sees a new device: the tablet gets another IP address, and a router that only lets known devices in, or gives this tablet a fixed address, no longer recognizes it. Turn it off for that network in System Settings, or here for all of them.",
+                    zh: "打开后，「系统设置」里每个网络的「私有无线局域网地址」才起作用，从下一次连接开始。路由器会把平板当成一台新设备：IP 地址会变；设了设备白名单、或给平板分配了固定 IP 的路由器会认不出它。可以在「系统设置」里对那个网络关掉，或在这里全部关掉。"
+                ))
+            }
+            .disabled(!tune.serviceInstalled)
+
             Section {
                 Button(OPDL10n.s(en: "Reset All to Stock Defaults", zh: "全部恢复原厂默认")) { tune.resetAll() }
                     .disabled(!tune.serviceInstalled)

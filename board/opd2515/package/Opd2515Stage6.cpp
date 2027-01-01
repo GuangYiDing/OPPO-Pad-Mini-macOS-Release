@@ -3259,6 +3259,7 @@ int cmdS6(const char *line) {
                strcmp(arg, "wifi sae") == 0 || strncmp(arg, "wifi sae ", 9) == 0 ||
                strncmp(arg, "wifi join ", 10) == 0 ||
                strcmp(arg, "wifi follow") == 0 || strncmp(arg, "wifi follow ", 12) == 0 ||
+               strcmp(arg, "wifi address") == 0 ||
                strcmp(arg, "wifi leave") == 0 || strcmp(arg, "wifi status") == 0) {
         if (__atomic_load_n(&gS6Busy, __ATOMIC_ACQUIRE) != 0u) {   // its argument is still in use, and nobody would wipe this one
             sm8845_usbcon_printf("\r\n[s6] worker busy\r\n");
