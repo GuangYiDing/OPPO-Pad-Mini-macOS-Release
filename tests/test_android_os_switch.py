@@ -48,7 +48,7 @@ def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
                 text=True,
                 timeout=5,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError:
             raise unittest.SkipTest(f"JDK tool {name} is not usable on host")
         if probe.returncode != 0:
             detail = (probe.stderr or probe.stdout or "nonzero exit status").strip()
@@ -493,6 +493,15 @@ class AndroidOsSwitchTests(unittest.TestCase):
     def test_jdk_stub_javac_skips_cleanly(self, _run, _which) -> None:
         with self.assertRaises(unittest.SkipTest):
             _require_usable_jdk_tools("javac")
+
+    @mock.patch.object(shutil, "which", return_value="/usr/bin/javac")
+    @mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["javac", "-version"], 5))
+    def test_jdk_probe_timeout_is_not_a_missing_runtime(self, _run, _which) -> None:
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _require_usable_jdk_tools("javac")
+        except unittest.SkipTest:
+            self.fail("a slow JDK probe must not silently skip Java and APK checks")
 
     @mock.patch.object(shutil, "which", return_value=None)
     def test_missing_javac_skips_cleanly(self, _which) -> None:
