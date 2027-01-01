@@ -218,20 +218,20 @@ public enum OPDSystemProbe {
     // updater can start while its predecessor still owns the activation receipt.
     static let mutatingCommands: Set<String> = [
         "stage-next", "update-companions", "commit-pending", "promote-stable", "rollback",
-        "init-builder", "reboot",
+        "init-builder", "reboot", "duo-bar-set",
     ]
 
     static func lockOperation(_ command: String) throws -> Int32? {
         // Even a status or check request can hold an ESP mount when launchd
         // replaces the server. Keep the exclusive lock through the endpoint handoff.
-        let reader = command == "status" || command == "check"
+        let reader = command == "status" || command == "check" || command == "duo-bar-get"
         guard reader || mutatingCommands.contains(command) else { return nil }
         // Unprivileged standalone probes cannot mount a system ESP.
         if (reader || command == "init-builder") && geteuid() != 0 &&
             ProcessInfo.processInfo.environment["OPD_OTA_SUPPORT_DIR"] == nil { return nil }
         try FileManager.default.createDirectory(at: supportDirURL, withIntermediateDirectories: true)
         let path = supportDirURL.appendingPathComponent("mutation.lock").path
-        let mode = reader ? O_SHLOCK : O_EXLOCK
+        let mode = reader && command != "duo-bar-get" ? O_SHLOCK : O_EXLOCK
         let fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | mode | O_NONBLOCK, 0o600)
         if fd < 0 && errno == EWOULDBLOCK {
             throw OPDUpdaterSysError.stateInvalid("Updater busy. Retry after the current operation.")
@@ -271,6 +271,7 @@ public enum OPDSystemProbe {
 public final class OPDEspMountSession {
     public static func withMountedESP<T>(
         writable: Bool,
+        requireUnmounted: Bool = false,
         leaseSeconds: Int32 = OPDUpdaterConstants.defaultLeaseSeconds,
         _ body: (URL) throws -> T
     ) throws -> T {
@@ -290,7 +291,7 @@ public final class OPDEspMountSession {
             let tmpMnt = FileManager.default.temporaryDirectory
                 .appendingPathComponent("opd-esp-mock-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: tmpMnt, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: tmpMnt) }
+            defer { _ = rmdir(tmpMnt.path) }
 
             var attachArgs = ["attach", "-nobrowse", "-noverify", "-mountpoint", tmpMnt.path, imgPath]
             if !writable { attachArgs.insert("-readonly", at: 1) }
@@ -335,22 +336,15 @@ public final class OPDEspMountSession {
         }
 
         // Check if macOS fskit / DiskArbitration already mounted `dev` (e.g. /Volumes/UNIXNU_ESP).
-        let existingMount: String? = {
-            guard let mOut = try? OPDProcessRunner.check("/sbin/mount", []) else { return nil }
-            for line in mOut.split(whereSeparator: \.isNewline) {
-                let s = String(line)
-                if s.hasPrefix(dev + " on "), let paren = s.range(of: " (") {
-                    let start = s.index(s.startIndex, offsetBy: (dev + " on ").count)
-                    if start < paren.lowerBound {
-                        return String(s[start..<paren.lowerBound])
-                    }
-                }
-            }
-            return nil
-        }()
+        let existingMount = try OPDESPMountLookup.path(for: dev, required: requireUnmounted) {
+            try OPDProcessRunner.check("/sbin/mount", [])
+        }
 
         if !writable, let mntPath = existingMount {
             return try body(URL(fileURLWithPath: mntPath))
+        }
+        if writable && existingMount != nil && requireUnmounted {
+            throw OPDUpdaterSysError.stateInvalid("ESP already mounted. Retry after the current operation.")
         }
         if writable && existingMount != nil {
             _ = try? OPDProcessRunner.run("/usr/sbin/diskutil", ["unmount", "force", dev])
@@ -358,7 +352,7 @@ public final class OPDEspMountSession {
 
         let tmpMnt = URL(fileURLWithPath: "/private/tmp/opd-esp-\(getpid())-\(UUID().uuidString.prefix(8))")
         try FileManager.default.createDirectory(at: tmpMnt, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpMnt) }
+        defer { _ = rmdir(tmpMnt.path) }
 
         var leaseArmed = false
         if writable {
@@ -405,7 +399,8 @@ public final class OPDEspMountSession {
         var fsckErr: Error? = nil
         if writable && umountErr == nil {
             let rawDev = dev.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
-            if let fsck = try? OPDProcessRunner.run("/sbin/fsck_msdos", ["-n", rawDev]) {
+            do {
+                let fsck = try OPDProcessRunner.run("/sbin/fsck_msdos", ["-n", rawDev])
                 switch OPDFsckMsdosEvaluator.evaluate(exitCode: fsck.exitCode, stdout: fsck.stdout, stderr: fsck.stderr) {
                 case .clean:
                     break
@@ -414,12 +409,15 @@ public final class OPDEspMountSession {
                 case .failed:
                     fsckErr = OPDUpdaterSysError.fsckFailed((fsck.stdout + " " + fsck.stderr).trimmingCharacters(in: .whitespacesAndNewlines))
                 }
+            } catch {
+                fsckErr = error
             }
         }
 
-        // Relock immediately before returning
+        // The defer retries revocation if this first attempt fails.
         if leaseArmed {
-            _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.esp_rw_lease", value: 0)
+            let rc = OPDSystemProbe.writeSysctlInt("kern.opd2515.esp_rw_lease", value: 0)
+            guard rc == 0 else { throw OPDUpdaterSysError.leaseFailed("relock errno=\(rc)") }
             leaseArmed = false
         }
 
@@ -1631,6 +1629,44 @@ public final class OPDUpdaterEngine {
         return out
     }
 
+    static func duoBar(change: OPDDuoBarChange?) throws -> OPDDuoBarStatus {
+        let stale = OPDUpdaterSysError.stateInvalid(OPDL10n.s(
+            en: "The boot entry changed or the request expired. Reload the setting and retry.",
+            zh: "启动项已变化或操作已超时，请重新读取设置后重试。"))
+        if let change, !change.permits(change.slot) { throw stale }
+        let boot = OPDSystemProbe.readBuildInfo().boot
+        let guardInfo = OPDSystemProbe.readBootGuardInfo()
+        let unknownSlot = OPDUpdaterSysError.stateInvalid(OPDL10n.s(
+            en: "Could not identify the running Stable or Next entry.",
+            zh: "无法确认当前启动项，请从 Stable 或 Next 启动后重试。"))
+        guard boot == "esp", guardInfo.sdamOk,
+              let liveArgs = OPDSystemProbe.readSysctlString("kern.bootargs") else { throw unknownSlot }
+        return try OPDEspMountSession.withMountedESP(writable: change != nil, requireUnmounted: true) { mount in
+            let url = mount.appendingPathComponent("EFI/UniXNU/unixnu.toml")
+            let original = try String(contentsOf: url, encoding: .utf8)
+            let defaultEntry = OPDUnixnuToml.parse(original).defaultEntry
+            guard let slot = OPDDuoBarSlot(boot: boot, guardInfo: guardInfo, defaultEntry: defaultEntry) else {
+                throw unknownSlot
+            }
+            guard let change else {
+                return try OPDUnixnuToml.duoBar(original, slot: slot, liveArgs: liveArgs).status
+            }
+            guard change.permits(slot) else { throw stale }
+            let result = try OPDUnixnuToml.duoBar(original, slot: slot, liveArgs: liveArgs, enabled: change.enabled)
+            if result.toml != original {
+                guard try Data(contentsOf: url) == Data(original.utf8),
+                      let current = OPDDuoBarSlot(boot: OPDSystemProbe.readBuildInfo().boot,
+                                                 guardInfo: OPDSystemProbe.readBootGuardInfo(), defaultEntry: defaultEntry),
+                      change.permits(current) else { throw stale }
+                try result.toml.write(to: url, atomically: true, encoding: .utf8)
+                guard try Data(contentsOf: url) == Data(result.toml.utf8) else {
+                    throw OPDUpdaterSysError.stateInvalid("unixnu.toml read-back failed")
+                }
+            }
+            return result.status
+        }
+    }
+
     public static func status(daemonReachable: Bool = false) -> OPDUpdaterStatus {
         let buildInfo = OPDSystemProbe.readBuildInfo()
         let bootGuard = OPDSystemProbe.readBootGuardInfo()
@@ -2130,6 +2166,10 @@ public final class OPDUpdaterEngine {
                 let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
                 let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
                 let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
+                // Validate the merged command line before replacing any kernel files.
+                let patchedToml = hasKernelPayload
+                    ? try OPDUnixnuToml.patchForStageNext(existingToml, nextArgs: effectiveKernelArgs)
+                    : nil
 
                 // Guardrail: never allow any manifest component to overwrite stable slot or IDENTITY.BIN / scratch-data.img
                 for comp in effectiveComponents {
@@ -2167,8 +2207,7 @@ public final class OPDUpdaterEngine {
                 }
 
                 // Patch ONLY macos-next args + default="macos-next" when a kernel payload was staged
-                if hasKernelPayload {
-                    let patchedToml = try OPDUnixnuToml.patchForStageNext(existingToml, nextArgs: effectiveKernelArgs)
+                if let patchedToml {
                     let tomlTmp = uniDir.appendingPathComponent(".unixnu.toml.ota-tmp")
                     try patchedToml.write(to: tomlTmp, atomically: true, encoding: .utf8)
                     if FileManager.default.fileExists(atPath: tomlURL.path) {
@@ -3319,12 +3358,12 @@ public final class OPDUpdaterEngine {
             let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
             let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
             let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
-            let parsed = OPDUnixnuToml.parse(existingToml)
-            guard let nextArgs = parsed.entryArgs["macos-next"], !nextArgs.isEmpty else {
+            let nextArgs = try OPDUnixnuToml.entryArgs(in: existingToml, id: "macos-next")
+            guard !nextArgs.isEmpty else {
                 throw OPDUnixnuTomlError.missingArgsLine("macos-next")
             }
 
-            let patched = try OPDUnixnuToml.patchForPromoteStable(existingToml, stableArgs: nextArgs)
+            let patched = try OPDUnixnuToml.patchForPromoteStable(existingToml, stableArgs: String(nextArgs))
             let suffixes = ["", ".adt", ".vroot", ".trustcache", ".gpuaddon"]
             var copied: [(URL, String)] = []
             for suf in suffixes {
@@ -3521,12 +3560,34 @@ public final class OPDUpdaterDaemon {
             return
         }
 
-        opLock.lock()
+        if cmd == "duo-bar-get" || cmd == "duo-bar-set" {
+            guard opLock.try() else {
+                let err = OPDCommandEnvelope<String>(ok: false, command: cmd, error: "busy")
+                if let data = try? JSONEncoder().encode(err) { writeLine(fd, data) }
+                return
+            }
+        } else {
+            opLock.lock()
+        }
         defer { opLock.unlock() }
         let enc = JSONEncoder()
         do {
             operationLock = try OPDSystemProbe.lockOperation(cmd)
             switch cmd {
+            case "duo-bar-get", "duo-bar-set":
+                let change: OPDDuoBarChange?
+                if cmd == "duo-bar-set" {
+                    guard let value = obj["enabled"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID(),
+                          let name = obj["slot"] as? String, let slot = OPDDuoBarSlot(rawValue: name),
+                          let deadline = obj["deadline"] as? Double else {
+                        throw OPDUpdaterSysError.stateInvalid("Missing or invalid camera-side bar request fields")
+                    }
+                    change = OPDDuoBarChange(enabled: value.boolValue, slot: slot, deadline: deadline)
+                } else {
+                    change = nil
+                }
+                let status = try OPDUpdaterEngine.duoBar(change: change)
+                writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: status)))
             case "status":
                 let st = OPDUpdaterEngine.status(daemonReachable: true)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: st)))
