@@ -1,0 +1,133 @@
+# A failed read of a compressed file's header was kept as "this file is not compressed".
+#
+# decmpfs_file_is_compressed() reads the file's flags and its com.apple.decmpfs attribute and keeps the answer in the cnode, as long as the vnode lives.
+# Any error counted as "not compressed" and was kept too. The data fork of a compressed file is empty, so from then on it had 0 bytes for everybody.
+#
+# This may be what happened to QuartzCore's default.metallib (179 MB): for hours CoreAnimation ended every program that drew for the first time with
+# "empty or invalid metallib data", until the tablet was started anew. No failed read has been caught so far; the log line and the counter
+# kern.decmpfs_failed_looks are there to show the next one.
+#
+# Now a failed read is done again up to three times, 1 ms apart. If all fail (and not each of them found something that is no header), the file is still "not compressed" for that caller, but that is not kept:
+# the next one asks anew. (Somebody who writes into the file in just that moment writes into the empty fork, as before.)
+diff --git a/bsd/kern/decmpfs.c b/bsd/kern/decmpfs.c
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -72,6 +72,8 @@
+ #include <libkern/OSByteOrder.h>
+ #include <libkern/section_keywords.h>
+ #include <sys/fsctl.h>
++#include <sys/sysctl.h>
++#include <kern/clock.h>
+ 
+ #include <sys/kdebug_triage.h>
+ 
+@@ -621,7 +623,7 @@
+ 	}
+ 
+ out:
+-	if (err && (err != ERANGE)) {
++	if (err && (err != ERANGE || hdr == NULL)) {   /* ERANGE also comes from vn_getxattr(), without a header */
+ 		DebugLogWithPath("err %d\n", err);
+ 		kfree_data(data, alloc_size);
+ 		*hdrOut = NULL;
+@@ -637,6 +639,40 @@
+ 	 */
+ 	DECMPFS_EMIT_TRACE_RETURN(DECMPDBG_FETCH_COMPRESSED_HEADER, vp->v_id, err);
+ 	return err;
++}
++
++/*
++ * OPD2515: the cnode keeps what is said about a file as long as the vnode lives, and the data fork of a compressed file is empty. So "not compressed",
++ * only because a read failed, makes it an empty file for everybody. A failed read is done again; what is still unknown then is not kept.
++ * Two errors are about the file itself: it has no such attribute, or it is of a kind that has none.
++ */
++#define DECMPFS_LOOKS 4         /* so often, 1 ms apart */
++#define DECMPFS_LOOKS_SHOWN 32  /* so many lines are written to the log */
++static _Atomic uint32_t decmpfs_failed_looks;
++SYSCTL_UINT(_kern, OID_AUTO, decmpfs_failed_looks, CTLFLAG_RD | CTLFLAG_LOCKED, (uint32_t *)&decmpfs_failed_looks, 0, "looks at compressed files that failed");
++
++static bool
++decmpfs_look_again(int error, int look)
++{
++	if (error == 0 || error == ENOATTR || error == EPERM || look == DECMPFS_LOOKS) {
++		return false;
++	}
++	delay_for_interval(1, NSEC_PER_MSEC);
++	return true;
++}
++
++/* One line for each time somebody asks, not for each look. Names only from read-only volumes, as the one Apple ships. */
++static void
++decmpfs_looks_failed(vnode_t vp, mount_t mp, const char *what, int first, int last, int looks)
++{
++	if (first == 0 || first == ENOATTR || first == EPERM || os_atomic_inc_orig(&decmpfs_failed_looks, relaxed) >= DECMPFS_LOOKS_SHOWN) {
++		return;
++	}
++	const char *name = (mp->mnt_flag & MNT_RDONLY) ? vnode_getname(vp) : NULL;
++	printf("decmpfs: %s of %s (vnode %u): error %d, after %d looks %d\n", what, name ? name : "<private>", vp->v_id, first, looks, last);
++	if (name) {
++		vnode_putname(name);
++	}
+ }
+ 
+ static int
+@@ -757,6 +793,9 @@
+ 	mount_t mp = NULL;
+ 	int cnode_locked = 0;
+ 	int saveInvalid = 0; // save the header data even though the type was out of range
++	bool unsure = false; // the reads failed: nothing is known about the file, so nothing is kept
++	int first = 0, look = 1;
++	bool read = true;   // every look read something, if only nonsense
+ 	uint64_t decompression_flags = 0;
+ 	bool is_mounted, is_local_fs;
+ 
+@@ -829,15 +868,38 @@
+ 
+ 	VATTR_INIT(&va_fetch);
+ 	VATTR_WANTED(&va_fetch, va_flags);
+-	error = vnode_getattr(vp, &va_fetch, decmpfs_ctx);
++	while ((error = vnode_getattr(vp, &va_fetch, decmpfs_ctx)) != 0) {
++		first = first ? first : error;
++		if (!decmpfs_look_again(error, look)) {
++			break;
++		}
++		++look;
++		VATTR_INIT(&va_fetch);
++		VATTR_WANTED(&va_fetch, va_flags);
++	}
++	decmpfs_looks_failed(vp, mp, "flags", first, error, look);
+ 	if (error) {
++		unsure = error != EPERM;
+ 		/* failed to get the bsd flags so the file is not compressed */
+ 		ret = FILE_IS_NOT_COMPRESSED;
+ 		goto done;
+ 	}
+ 	if (va_fetch.va_flags & UF_COMPRESSED) {
+ 		/* UF_COMPRESSED is on, make sure the file has the DECMPFS_XATTR_NAME xattr */
+-		error = decmpfs_fetch_compressed_header(vp, cp, &hdr, 1, &alloc_size);
++		for (first = 0, look = 1;; ++look) {
++			error = decmpfs_fetch_compressed_header(vp, cp, &hdr, 1, &alloc_size);
++			if (error == 0 || (hdr != NULL && error == ERANGE)) {
++				break;
++			}
++			first = first ? first : error;
++			read = read && error == EINVAL;
++			if (!decmpfs_look_again(error, look)) {
++				/* EINVAL every time: what is written there is no header */
++				unsure = error != ENOATTR && error != EPERM && !read;
++				break;
++			}
++		}
++		decmpfs_looks_failed(vp, mp, "header", first, error, look);
+ 		if ((hdr != NULL) && (error == ERANGE)) {
+ 			saveInvalid = 1;
+ 		}
+@@ -905,7 +967,7 @@
+ 			lck_rw_unlock_shared(&decompressorsLock);
+ 			decmpfs_cnode_set_decompression_flags(cp, decompression_flags);
+ 		}
+-	} else {
++	} else if (!unsure) {
+ 		/* we might have already taken the lock above; if so, skip taking it again by passing cnode_locked as the skiplock parameter */
+ 		decmpfs_cnode_set_vnode_state(cp, ret, cnode_locked);
+ 	}
