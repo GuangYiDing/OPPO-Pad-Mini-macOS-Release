@@ -102,6 +102,23 @@ public enum OPDUpdateUIStateMachine {
         return String(format: "%.2f GiB", mb / 1024.0)
     }
 
+    public static func isPureOssOnlyManifest(_ manifest: OPDOtaManifest) -> Bool {
+        manifest.otaMode == "oss_only" &&
+            manifest.sourceBuild == nil &&
+            manifest.prebuiltUnlinked == nil
+    }
+
+    public static func ossOnlyDownloadBytes(for res: OPDCheckResult, repairCompanions: Bool = false) -> UInt64 {
+        if repairCompanions {
+            return res.manifest.companions.reduce(0) { $0 &+ $1.size }
+        }
+        let pending = res.diffPlan.items.filter { $0.kind == "companion" && $0.action == "download" }
+        if !pending.isEmpty {
+            return pending.reduce(0) { $0 &+ $1.size }
+        }
+        return res.manifest.companions.reduce(0) { $0 &+ $1.size }
+    }
+
     public static func diffSummaryText(_ plan: OPDDiffPlan) -> String {
         let dlItems = plan.items.filter { $0.action == "download" }
         let hasUnsizedDownloads = plan.downloadBytes == 0 && !dlItems.isEmpty && dlItems.allSatisfy { $0.size == 0 }
@@ -269,6 +286,8 @@ public enum OPDUpdateUIStateMachine {
             primary = .busy(label: OPDL10n.s(en: "Switching back to stable slot...", zh: "正在切回稳定槽位…"))
         case .stagedReadyToReboot(let rel):
             primary = .rebootToTryCanary(release: rel)
+        case .upToDate:
+            primary = .checkNow
         default:
             if let res = checkResult {
                 let isOnline = OPDGitMainHelper.isOnlineSource(res.source)
@@ -307,16 +326,31 @@ public enum OPDUpdateUIStateMachine {
             return res.blockers.allSatisfy { initResolvable.contains($0.code) }
         }()
 
+        let isReadyToReboot: Bool = {
+            if case .stagedReadyToReboot = phase { return true }
+            return false
+        }()
         let ossFallbackAllowedCodes: Set<OPDBlockerCode> = [.builderNotReady, .ramdiskBoot, .espNotFound, .efiVersionTooOld]
         var canInstallOssOnly = false
         var ossOnlyBytes: UInt64 = 0
-        if let res = checkResult,
-           !res.blockers.isEmpty,
+        if !isReadyToReboot,
+           let res = checkResult,
            (res.source == "github_releases" && res.signatureVerified) || res.source == OPDGitMainHelper.sourceKind,
-           !res.manifest.companions.isEmpty,
-           res.blockers.allSatisfy({ ossFallbackAllowedCodes.contains($0.code) }) {
-            canInstallOssOnly = true
-            ossOnlyBytes = res.manifest.companions.reduce(0) { $0 &+ $1.size }
+           !res.manifest.companions.isEmpty {
+            if !res.blockers.isEmpty {
+                if res.blockers.allSatisfy({ ossFallbackAllowedCodes.contains($0.code) }) {
+                    canInstallOssOnly = true
+                    ossOnlyBytes = ossOnlyDownloadBytes(for: res)
+                }
+            } else if !phase.isBusy && res.canInstall && res.updateAvailable && !isOnlineUpToDate {
+                let pendingCompanions = res.diffPlan.items.filter {
+                    $0.kind == "companion" && $0.action == "download"
+                }
+                if !isPureOssOnlyManifest(res.manifest) && !pendingCompanions.isEmpty {
+                    canInstallOssOnly = true
+                    ossOnlyBytes = ossOnlyDownloadBytes(for: res)
+                }
+            }
         }
 
         let canRunPrimaryInstall: Bool = {
