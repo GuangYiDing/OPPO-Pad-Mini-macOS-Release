@@ -32,6 +32,8 @@
 #include "../OPDUnlock/OPDCurtainPolicy.h"
 #include "../OPDUnlock/OPDIdleDisplayStatus.h"
 #include "OPDRawHdIsp.h"
+#include "OPDLensShading.h"
+#include "OPDPicture.h"
 
 #include <atomic>
 #include <cstdio>
@@ -55,7 +57,8 @@ static_assert(opdcamera::kOpdCameraTransportOther == static_cast<uint32_t>(kIOAu
 
 static os_log_t gLog = nullptr;
 
-// Shared singleton managing the single kernel CSID0/TFE0 pipeline across Front & Rear devices.
+// Holds the driver for a device. With the driver's setting camera.both, looked at once when the extension starts, each camera has its own
+// and both can run. Without it both devices share one, and a start on one takes the camera from the other.
 @class OPDCameraStreamSource;
 
 static inline uint32_t desiredModeForFormat(CamId cam, uint32_t w, uint32_t h) {
@@ -67,10 +70,12 @@ static inline uint32_t desiredModeForFormat(CamId cam, uint32_t w, uint32_t h) {
 
 class HardwareCoordinator {
 public:
-    static HardwareCoordinator &shared() {
-        static HardwareCoordinator inst;
-        return inst;
+    static HardwareCoordinator &forCamera(CamId cam) {
+        static HardwareCoordinator first, second;
+        static const bool both = canRunBoth(first);
+        return (both && cam == kCamRear) ? second : first;
     }
+    static bool oneForEach() { return &forCamera(kCamFront) != &forCamera(kCamRear); }
 
     bool probeCaps(uint64_t out[4]) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -101,12 +106,12 @@ public:
             return true;
         }
         if (activeOwner_ != nullptr) {
-            // Preempt previous device or switch sensor mode cleanly (single CSID0/TFE0 pipeline)
+            // Preempt previous device or switch sensor mode cleanly (of this connection)
             client_.stopStream(activeCam_);
             activeOwner_ = nullptr;
         }
         CamStreamInfo info = {};
-        if (!client_.startStream(cam, &info, mode)) {
+        if (!client_.startStream(cam, &info, mode, oneForEach())) {
             return false;
         }
         activeCam_   = cam;
@@ -132,7 +137,7 @@ public:
             return false; // never preempt desktop camera apps or overlap bridge sessions
         }
         CamStreamInfo info = {};
-        if (!client_.startStream(kCamFront, &info, kCamModeBinned)) {
+        if (!client_.startStream(kCamFront, &info, kCamModeBinned, oneForEach())) {
             return false;
         }
         activeCam_        = kCamFront;
@@ -169,12 +174,21 @@ public:
         return client_.header();
     }
 
+    const uint8_t *lensShading(CamId cam) {
+        return client_.lensShading(cam);
+    }
+
     bool isOwner(OPDCameraStreamSource *owner) {
         std::lock_guard<std::mutex> lk(mu_);
         return activeOwner_ == owner;
     }
 
 private:
+    static bool canRunBoth(HardwareCoordinator &hw) {
+        uint64_t caps[4] = {};
+        return hw.probeCaps(caps) && (caps[0] & kCamCapBoth) != 0ULL;
+    }
+
     std::mutex               mu_;
     OPDCameraClient          client_;
     CamId                    activeCam_        = kCamFront;
@@ -349,7 +363,7 @@ private:
             w = _outW;
             h = _outH;
         }
-        const uint32_t effMode = HardwareCoordinator::shared().clampMode(desiredModeForFormat(_camId, w, h));
+        const uint32_t effMode = HardwareCoordinator::forCamera(_camId).clampMode(desiredModeForFormat(_camId, w, h));
         const bool isFull = (effMode == kCamModeFull);
         CMTime dur = CMTimeMake(1, isFull ? 20 : 30);
         props.frameDuration = CFBridgingRelease(CMTimeCopyAsDictionary(dur, kCFAllocatorDefault));
@@ -386,9 +400,12 @@ private:
     uint64_t lastSeq = 0ULL;
     opd2515_isp::hd::initHdIspState(&_isp);
     std::unique_ptr<HdPipeline> rows; // OPDRawHdIsp.h, made when the first picture of 1920x1080 or 1280x720 is wanted
+    std::unique_ptr<Shading> shading; // the same
+    std::unique_ptr<opd2515_picture::Picture> fine; // the setting camera.picture, made when it is first on
+    uint32_t partsBefore = ~0u;
 
     while (_running.load(std::memory_order_relaxed)) {
-        if (!HardwareCoordinator::shared().isOwner(self)) {
+        if (!HardwareCoordinator::forCamera(_camId).isOwner(self)) {
             break;
         }
         uint32_t reqOutW = 0u, reqOutH = 0u;
@@ -397,12 +414,12 @@ private:
             reqOutW = _outW;
             reqOutH = _outH;
         }
-        const uint32_t wantMode = HardwareCoordinator::shared().clampMode(
+        const uint32_t wantMode = HardwareCoordinator::forCamera(_camId).clampMode(
             desiredModeForFormat(_camId, reqOutW, reqOutH));
         if (wantMode != _activeHwMode) {
             CamStreamInfo newInfo = {};
             uint32_t actualMode = kCamModeBinned;
-            if (HardwareCoordinator::shared().acquireStream(_camId, wantMode, self, &newInfo, &actualMode)) {
+            if (HardwareCoordinator::forCamera(_camId).acquireStream(_camId, wantMode, self, &newInfo, &actualMode)) {
                 _hwInfo = newInfo;
                 _activeHwMode = actualMode;
                 lastSeq = 0ULL;
@@ -415,18 +432,18 @@ private:
         }
 
         CamFrameEvent ev = {};
-        const int rc = HardwareCoordinator::shared().waitFrame(lastSeq, 100u, &ev);
+        const int rc = HardwareCoordinator::forCamera(_camId).waitFrame(lastSeq, 100u, &ev);
         if (rc == 1) continue; // timeout, re-check _running
         if (rc < 0) {
             usleep(10000);
             continue;
         }
-        if (!HardwareCoordinator::shared().isOwner(self)) {
+        if (!HardwareCoordinator::forCamera(_camId).isOwner(self)) {
             break; // preempted while blocked in waitFrame; never read another stream's slot stride
         }
         lastSeq = ev.seq;
 
-        const uint8_t *raw = HardwareCoordinator::shared().slotData(ev.slotIdx, _hwInfo.slotBytes);
+        const uint8_t *raw = HardwareCoordinator::forCamera(_camId).slotData(ev.slotIdx, _hwInfo.slotBytes);
         if (!raw) continue;
 
         CVPixelBufferRef pb = nullptr;
@@ -458,20 +475,44 @@ private:
             const IspState *ispSnapPtr = &ispSnap;
 
             HdPipeline *pipe = nullptr;
+            bool sharp = false; // the picture has been sharpened already, with its noise left out
             if (isHdFormat(outW, outH)) {
                 if (!rows) rows.reset(new (std::nothrow) HdPipeline());
+                if (!shading) {
+                    shading.reset(new (std::nothrow) Shading());
+                    if (shading) {
+                        os_log(gLog, "cam=%u lens shading: table of the module %{public}s", static_cast<unsigned>(_camId),
+                               shadingResultName(shading->load(HardwareCoordinator::forCamera(_camId).lensShading(_camId))));
+                    }
+                }
                 if (rows && rows->prepare(hwW, hwH, hwStride, blackLevel, rotCw, mirrorX, outW, outH)) pipe = rows.get();
             }
             if (pipe) {
                 // 1920x1080 and 1280x720: row by row, and only the part of the frame that is shown
                 static_assert(kHdSlices <= kSlices, "each slice has its colour sums");
-                const HdFrame frame = pipe->frame(raw, ispSnap);
+                HdFrame frame = pipe->frame(raw, ispSnap);
+                const Opd2515CamShmHeader *info = HardwareCoordinator::forCamera(_camId).header();
+                const uint32_t parts = info ? info->picture & kCamPictureAll : 0u;
+                if (parts != partsBefore) {
+                    partsBefore = parts;
+                    os_log(gLog, "cam=%u picture: parts %u", static_cast<unsigned>(_camId), parts);
+                }
+                const uint32_t gainQ10 = info ? info->gainQ10 : 1024u;
+                if (shading && (parts & kCamPictureShading) != 0u) frame.shading = shading->follow(gainQ10);
+                if (parts != 0u && !fine) fine.reset(new (std::nothrow) opd2515_picture::Picture());
+                opd2515_picture::Picture *finer = (fine && fine->begin(pipe->plan, parts, gainQ10, &frame)) ? fine.get() : nullptr;
+                sharp = finer && (parts & kCamPictureSharp) != 0u;
                 const HdFrame *framePtr = &frame;
                 fillHdBars(pipe->plan, dstY, yStride, dstUV, uvStride);
                 dispatch_apply(kHdSlices, ispQueue, ^(size_t s) {
-                    renderHdSlice(pipe->plan, *framePtr, static_cast<uint32_t>(s), kHdSlices, &pipe->scratch[s],
-                                  dstY, yStride, dstUV, uvStride, &sliceAwbPtr[s]);
+                    const uint32_t slice = static_cast<uint32_t>(s);
+                    if (finer) {
+                        finer->render(pipe->plan, *framePtr, slice, &pipe->scratch[s], dstY, yStride, dstUV, uvStride, &sliceAwbPtr[s]);
+                    } else {
+                        renderHdSlice(pipe->plan, *framePtr, slice, kHdSlices, &pipe->scratch[s], dstY, yStride, dstUV, uvStride, &sliceAwbPtr[s]);
+                    }
                 });
+                if (finer) finer->end();
             } else {
                 if (_unpacked.size() < static_cast<size_t>(hwW) * hwH) {
                     _unpacked.resize(static_cast<size_t>(hwW) * hwH);
@@ -514,26 +555,28 @@ private:
                 }
             }
 
-            const opd2515_isp::hd::ActiveRect ar =
-                opd2515_isp::hd::computeActiveRect(hwW, hwH, rotCw, outW, outH);
-            const size_t yBytes = static_cast<size_t>(yStride) * outH;
-            if (_yScratch.size() < yBytes) _yScratch.resize(yBytes);
-            uint8_t *yCopyPtr = _yScratch.data();
-            dispatch_apply(kSlices, ispQueue, ^(size_t s) {
-                const uint32_t y0 = static_cast<uint32_t>((s * outH) / kSlices);
-                const uint32_t y1 = (s + 1 == kSlices) ? outH : static_cast<uint32_t>(((s + 1) * outH) / kSlices);
-                if (y1 > y0) {
-                    std::memcpy(yCopyPtr + static_cast<size_t>(y0) * yStride,
-                                dstY + static_cast<size_t>(y0) * yStride,
-                                static_cast<size_t>(y1 - y0) * yStride);
-                }
-            });
-            dispatch_apply(kSlices, ispQueue, ^(size_t s) {
-                const uint32_t y0 = ar.offY + static_cast<uint32_t>((s * ar.fitH) / kSlices);
-                const uint32_t y1 = (s + 1 == kSlices)
-                    ? (ar.offY + ar.fitH) : (ar.offY + static_cast<uint32_t>(((s + 1) * ar.fitH) / kSlices));
-                opd2515_isp::hd::sharpenYPlaneSlice(yCopyPtr, yStride, dstY, yStride, ar, y0, y1);
-            });
+            if (!sharp) {
+                const opd2515_isp::hd::ActiveRect ar =
+                    opd2515_isp::hd::computeActiveRect(hwW, hwH, rotCw, outW, outH);
+                const size_t yBytes = static_cast<size_t>(yStride) * outH;
+                if (_yScratch.size() < yBytes) _yScratch.resize(yBytes);
+                uint8_t *yCopyPtr = _yScratch.data();
+                dispatch_apply(kSlices, ispQueue, ^(size_t s) {
+                    const uint32_t y0 = static_cast<uint32_t>((s * outH) / kSlices);
+                    const uint32_t y1 = (s + 1 == kSlices) ? outH : static_cast<uint32_t>(((s + 1) * outH) / kSlices);
+                    if (y1 > y0) {
+                        std::memcpy(yCopyPtr + static_cast<size_t>(y0) * yStride,
+                                    dstY + static_cast<size_t>(y0) * yStride,
+                                    static_cast<size_t>(y1 - y0) * yStride);
+                    }
+                });
+                dispatch_apply(kSlices, ispQueue, ^(size_t s) {
+                    const uint32_t y0 = ar.offY + static_cast<uint32_t>((s * ar.fitH) / kSlices);
+                    const uint32_t y1 = (s + 1 == kSlices)
+                        ? (ar.offY + ar.fitH) : (ar.offY + static_cast<uint32_t>(((s + 1) * ar.fitH) / kSlices));
+                    opd2515_isp::hd::sharpenYPlaneSlice(yCopyPtr, yStride, dstY, yStride, ar, y0, y1);
+                });
+            }
 
             AwbAccum totalAwb = {};
             for (size_t s = 0; s < kSlices; ++s) {
@@ -583,7 +626,7 @@ private:
     if (_worker.joinable()) {
         _worker.join();
     }
-    HardwareCoordinator::shared().releaseStream(_camId, self);
+    HardwareCoordinator::forCamera(_camId).releaseStream(_camId, self);
 }
 
 - (BOOL)startStreamAndReturnError:(NSError * _Nullable *)outError {
@@ -600,7 +643,7 @@ private:
     }
     const uint32_t mode = desiredModeForFormat(_camId, startW, startH);
     uint32_t actualMode = kCamModeBinned;
-    if (!HardwareCoordinator::shared().acquireStream(_camId, mode, self, &_hwInfo, &actualMode)) {
+    if (!HardwareCoordinator::forCamera(_camId).acquireStream(_camId, mode, self, &_hwInfo, &actualMode)) {
         _startCount.fetch_sub(1);
         os_log_error(gLog, "startStream failed for cam=%u mode=%u", static_cast<unsigned>(_camId), mode);
         if (outError) {
@@ -769,9 +812,9 @@ private:
         os_log_error(gLog, "addDevice(rear) failed: %{public}@", err);
     }
     uint64_t caps[4] = {};
-    const bool ok = HardwareCoordinator::shared().probeCaps(caps);
-    os_log(gLog, "OPDCameraProvider initialized (ioKit=%d frontId=0x%llx rearId=0x%llx rot=%llu)",
-           ok ? 1 : 0, caps[1] & 0xffffULL, (caps[1] >> 16) & 0xffffULL, caps[2]);
+    const bool ok = HardwareCoordinator::forCamera(kCamFront).probeCaps(caps);
+    os_log(gLog, "OPDCameraProvider initialized (ioKit=%d frontId=0x%llx rearId=0x%llx rot=%llu both=%d)",
+           ok ? 1 : 0, caps[1] & 0xffffULL, (caps[1] >> 16) & 0xffffULL, caps[2], HardwareCoordinator::oneForEach() ? 1 : 0);
     return self;
 }
 
@@ -1035,7 +1078,7 @@ void handleFaceBridgeClient(int cfd) {
     }
 
     CamStreamInfo info = {};
-    if (!HardwareCoordinator::shared().acquireFaceBridgeStream(&info)) {
+    if (!HardwareCoordinator::forCamera(kCamFront).acquireFaceBridgeStream(&info)) {
         os_log(gLog, "[face-bridge] camera busy or start failed");
         sendBridgeStatus(cfd, kStatusCameraBusy);
         close(cfd);
@@ -1047,7 +1090,7 @@ void handleFaceBridgeClient(int cfd) {
         void releaseNow() {
             if (!released) {
                 released = true;
-                HardwareCoordinator::shared().releaseFaceBridgeStream();
+                HardwareCoordinator::forCamera(kCamFront).releaseFaceBridgeStream();
             }
         }
         ~BridgeGuard() { releaseNow(); }
@@ -1064,7 +1107,7 @@ void handleFaceBridgeClient(int cfd) {
     os_log(gLog, "[face-bridge] stream started maxFrames=%u timeout=%ums edge=%u",
            req.maxFrames, req.timeoutMs, req.detEdge);
 
-    while (sentFrames < req.maxFrames && HardwareCoordinator::shared().isFaceBridgeActive()) {
+    while (sentFrames < req.maxFrames && HardwareCoordinator::forCamera(kCamFront).isFaceBridgeActive()) {
         const uint64_t nowMs = opd_idle::uptimeMs();
         if (nowMs - startMs >= req.timeoutMs) break;
 
@@ -1080,18 +1123,18 @@ void handleFaceBridgeClient(int cfd) {
         }
 
         CamFrameEvent ev = {};
-        const int rc = HardwareCoordinator::shared().waitFrame(lastSeq, 120u, &ev);
+        const int rc = HardwareCoordinator::forCamera(kCamFront).waitFrame(lastSeq, 120u, &ev);
         if (rc == 1) continue;
         if (rc < 0) break;
         // Re-check ownership after waitFrame() in case a desktop CMIO app preempted the pipeline.
-        if (!HardwareCoordinator::shared().isFaceBridgeActive()) {
+        if (!HardwareCoordinator::forCamera(kCamFront).isFaceBridgeActive()) {
             endStatus = kStatusCameraBusy;
             break;
         }
         lastSeq = ev.seq;
 
-        const uint8_t *raw = HardwareCoordinator::shared().slotData(ev.slotIdx, info.slotBytes);
-        const Opd2515CamShmHeader *shm = HardwareCoordinator::shared().header();
+        const uint8_t *raw = HardwareCoordinator::forCamera(kCamFront).slotData(ev.slotIdx, info.slotBytes);
+        const Opd2515CamShmHeader *shm = HardwareCoordinator::forCamera(kCamFront).header();
         if (!raw || !shm || shm->activeCam != kCamFront) continue;
 
         const uint32_t bl = (shm->blackLevel > 0u) ? shm->blackLevel : 65u;

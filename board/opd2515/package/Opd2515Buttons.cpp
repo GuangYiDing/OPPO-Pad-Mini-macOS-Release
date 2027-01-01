@@ -399,12 +399,12 @@ void applyScreenOffState(bool wantOff, const char *reason, bool skipLock = false
 }
 
 // Poll without allocating the capture ring (get_caps would allocate it).
-// A zero frame timeout still takes the camera mutex, so sample before
+// A zero frame timeout still takes the mutex of each camera, so sample before
 // acquiring the screen lock and check TTL and input after sampling.
 bool cameraActive() {
     if (opd2515_buttons_is_screen_off()) return false;
     uint64_t frame[4]{};
-    return opd_idle::cameraBusy(opd2515_camera_uc_wait_frame(0, 0, frame));
+    return opd_idle::cameraBusy(opd2515_camera_uc_wait_frame(0, 0, 0, frame));
 }
 
 opd_idle::Hardware idleHardware(bool camera) {

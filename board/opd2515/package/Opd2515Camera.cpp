@@ -10,14 +10,17 @@
 //   - CSIPHY2/0 -> CSID0@0x09253000 -> TFE0@0x09151000 WM[23] (0x2c00) -> apps-smmu@0x15000000
 //     (SID 0x1c00, ACTLR=0x01, dynamic CB in [10..77] & SMR in [16..127]) -> 4x4 MiB shared ring
 //     (IOBufferMemoryDescriptor mapped zero-copy RO to Phase 4 CMIOExtension via clientMemoryForType(0)).
+//   - The second camera, while the first one runs: CSID1 -> TFE1 -> the same SMMU context -> a ring of its own (Opd2515CameraPipes.h).
 //   - 100% lazy OFF at boot: zero power draw until explicitly started; full reverse teardown on stop.
 
 #include "Opd2515CameraCsid.h"
+#include "Opd2515CameraPipes.h"
 #include "Opd2515CameraProto.h"
 #include "Opd2515CameraRing.h"
 #include "Opd2515CameraSensorTables.h"
 #include "Opd2515CameraStop.h"
 #include "Opd2515CameraAf.h"
+#include "Opd2515CameraOtp.h"
 #include "Opd2515CameraExposure.h"
 #include "Opd2515HwMon.h"
 #include "Opd2515IrqSleep.h"
@@ -51,6 +54,8 @@ namespace {
 
 namespace ae = opd2515_cam_ae;
 namespace af = opd2515_cam_af;
+namespace otp = opd2515_cam_otp;
+namespace pipes = opd2515_cam_pipes;
 namespace irqs = opd2515_irq_sleep;
 namespace slots = opd2515_cam_ring;
 namespace stops = opd2515_cam_stop;
@@ -69,8 +74,6 @@ constexpr uint32_t kStatusErrMask = 0x0eu;
 constexpr uint32_t kTlmmOeBit     = 1u << 9;
 
 // ---- CAMCC (camcc-alor.ko verified) ----
-constexpr uint32_t kCamCcPll0         = 0x0000u;
-constexpr uint32_t kCamCcPll3         = 0x3000u;
 constexpr uint32_t kPllMode           = 0x00u;
 constexpr uint32_t kPllOpmode         = 0x04u;
 constexpr uint32_t kPllL              = 0x10u;
@@ -83,8 +86,8 @@ constexpr uint32_t kPllResetN         = 1u << 2;
 constexpr uint32_t kPllVoteRun        = 1u << 25;
 constexpr uint32_t kPllLock           = 1u << 31;
 
-constexpr uint32_t kCamCcTfe0GdscOff  = 0x21004u;
 constexpr uint32_t kCamCcTitanGdscOff = 0x21334u;
+constexpr uint32_t kAoCbcrs[4]        = { 0x21398u, 0x21390u, 0x21364u, 0x21368u };
 constexpr uint32_t kGdscCollapseBit   = 1u << 0;
 constexpr uint32_t kGdscRetainBit     = 1u << 11;
 constexpr uint32_t kGdscWaitsMask     = (0xfu << 20) | (0xfu << 16) | (0xfu << 12);
@@ -92,7 +95,7 @@ constexpr uint32_t kGdscWaitsVal      = (2u << 20) | (2u << 16) | (0xfu << 12);
 constexpr uint32_t kGdscCfgUpBit      = 1u << 16;
 constexpr uint32_t kGdscCfgDownBit    = 1u << 15;
 
-// ---- CSID0 (csid1080) & TFE0 (mc_tfe1080) & CSIPHY (v2.4.1 / ivyfront) ----
+// ---- CSID (csid1080) & TFE (mc_tfe1080) & CSIPHY (v2.4.1 / ivyfront) ----
 constexpr uint32_t kCsidRstCfg        = 0x108u;
 constexpr uint32_t kCsidRstCmd        = 0x10cu;
 constexpr uint32_t kCsidRupCmd        = 0x114u;
@@ -108,7 +111,6 @@ constexpr uint32_t kRdi0Bit           = 1u << 8;
 constexpr uint32_t kRdiSof            = 1u << 12;
 constexpr uint32_t kRdiEof            = 1u << 9;
 constexpr uint32_t kRdiRupDone        = 1u << 23;
-constexpr uint32_t kCsid0IntId        = 32u + 601u;   // stock's device tree: csid0 is SPI 601, rising edge
 
 constexpr uint32_t kVfeCgc            = 0x1008u;
 constexpr uint32_t kVfeTestBus        = 0x1128u;
@@ -119,8 +121,6 @@ constexpr uint32_t kPhyStatusBase     = 0x1138u;
 
 constexpr uint64_t kAppsSmmuSize      = 0x100000ULL;
 constexpr uint32_t kSmmuCbarOurs      = (1u << 16) | (3u << 8) | (0xfu << 12);
-constexpr uint32_t kSmmuL3Tables      = kCamRingDmaBytes / (512u * 0x1000u); // 32 L3 tables for 64 MiB ring
-constexpr uint32_t kSmmuTblPages      = 2u + kSmmuL3Tables; // 1 L1 + 1 L2 + 32 L3 = 34 pages (136 KiB)
 
 // Gunyah EL2 ISV=1 single-instruction 32-bit MMIO helpers.
 __attribute__((noinline))
@@ -350,8 +350,10 @@ struct BitBangI2c {
     }
 };
 
+// One camera that runs. Cleared at every start.
 struct StreamState {
-    uint32_t  no;              // counts the starts
+    uint32_t  no;              // counts the starts of both cameras, 0 = never started
+    uint32_t  engine;          // receiver, write engine and ring: index of pipes::kEngines
     bool      active;
     bool      stopReq;
     bool      threadRunning;
@@ -372,42 +374,14 @@ struct StreamState {
     SmartSensExpRegs sent;     // exposure and gain the sensor has now, if sentAll
     bool      sentAll;
 
-    // Teardown tracking flags
-    bool      csiLdoOn;
-    bool      bcmOn;
-    bool      gccAxiOn;
-    bool      aoCbcrOn;
-    bool      rcgOn;
-    bool      tfeGdscOn;
-    bool      pll0Ours;
-    bool      pll3Ours;
-    bool      branchesOn;
-    bool      smmuOn;
+    // Teardown tracking flags. What both cameras share is in CamState.
+    bool      smmuOn;          // its window
     bool      wmOn;
     bool      csidOn;
     bool      phyOn;
     bool      sensorStreaming;
 
-    uint32_t  tfeGdscSaved;
-    uint32_t  savedGccHfAxi;
-    uint32_t  savedGccSfAxi;
-    uint32_t  savedGccHfAxiClone;
-    uint32_t  savedAoCbcr[4];
-    uint32_t  rcgCmdOffs[5];
-    uint32_t  savedRcgCfg[5];
-    uint32_t  savedBranches[16];
-    uint32_t  branchCount;
-    uint32_t  branchOffs[16];
-
-    // SMMU dynamic allocation
-    uint32_t  smmuBank;
-    uint32_t  smmuSmr;
-    uint32_t  smmuAsid;
-    uint32_t  smmuPage;
-    uint32_t  smmuNpage;
-    uint32_t  smmuSavedSmr;
-    uint32_t  smmuSavedS2cr;
-    uint32_t  smmuLastFsr;
+    uint32_t  smmuLastFsr;     // of the context, which both cameras use
 
     // Ring & telemetry
     slots::Ring book;          // which slot has what
@@ -430,7 +404,28 @@ struct StreamState {
     uint32_t  waitToken;
 };
 
-// The automatic exposure with the setting camera.auto. On the heap: the static data of the drivers is full.
+// Supplies, bus vote and the clocks in front of the camera block, for every stream. The old values are those from before the first one.
+struct BaseState {
+    pipes::Shared users;
+    uint32_t      savedGccHfAxi;
+    uint32_t      savedGccSfAxi;
+    uint32_t      savedGccHfAxiClone;
+    uint32_t      savedAoCbcr[4];
+};
+
+// Stock has one context with one stream ID for all receivers, so there is one page table with a window for each.
+struct SmmuContext {
+    pipes::Shared users;
+    uint32_t      bank;
+    uint32_t      smr;
+    uint32_t      asid;
+    uint32_t      page;
+    uint32_t      npage;
+    uint32_t      savedSmr;
+    uint32_t      savedS2cr;
+};
+
+// The automatic exposure of a camera with the setting camera.auto. On the heap: the static data of the drivers is full.
 struct AutoExposure {
     ae::Control control;
     ae::Stats   stats;         // of the last frame; only the thread of the stream writes it
@@ -440,6 +435,7 @@ struct AutoExposure {
 
 struct CamState {
     IOLock   *lock;
+    IOLock   *frameLock[kCamCount];
     bool      inited;
     bool      spmiProbed;
     bool      vanaWrOk;
@@ -450,8 +446,8 @@ struct CamState {
     MmioWin   mclkCc;
     MmioWin   gcc;
     MmioWin   camCc;
-    MmioWin   csid0;
-    MmioWin   tfe0;
+    MmioWin   csid[pipes::kEngineCount];
+    MmioWin   tfe[pipes::kEngineCount];
     MmioWin   csiphy0;
     MmioWin   csiphy2;
     MmioWin   smmu;
@@ -460,6 +456,11 @@ struct CamState {
     TlmmPin   rSda, rScl, rRst, rMclk;
 
     uint32_t  pwrMask; // bit 0 = front, bit 1 = rear
+    BaseState base;
+    pipes::ClockState clocks;
+    bool      tfeGdscOn[pipes::kEngineCount];
+    uint32_t  tfeGdscSaved[pipes::kEngineCount];
+    pipes::Shared titan;        // power domain of the whole block: streams and sensors
     bool      titanGdscOn;
     bool      titanStuck;       // it did not go on or off in time
     uint32_t  titanGdscSaved;
@@ -472,30 +473,42 @@ struct CamState {
     int32_t   phySelOverride;  // -1 = default (phyIdx + 1), else override value
     int32_t   vtsOverride;     // -1 = default (kFrontBinVts30 / kRearBinVts30), else override value
     bool      pattern;         // "cam pattern on", for the next start
+    volatile uint32_t both;    // the setting camera.both, for programs that start later
     uint32_t  irqWant;         // the setting camera.irq, for the next start
     volatile uint32_t autoWant; // the setting camera.auto, at once
     volatile uint32_t mains;   // the setting camera.hz: 50, 60, 0 = find out
+    volatile uint32_t picture; // the setting camera.picture (CamPicture), for the camera extension
+    uint32_t  shadingTries[kCamCount]; // to read the lens shading of each module, see shareShadingLocked()
     uint8_t   foundHz;         // lamps of the last stream
-    AutoExposure *autoEx;      // there once camera.auto was on
+    AutoExposure *autoEx;      // one for each camera, there once camera.auto was on
 
-    IOBufferMemoryDescriptor *shmDesc;
-    uint8_t                  *shmBase;
+    // Header page and slots of each receiver. The second one is there once both cameras have run at the same time.
+    IOBufferMemoryDescriptor *shmDesc[pipes::kEngineCount];
+    uint8_t                  *shmBase[pipes::kEngineCount];
     IOBufferMemoryDescriptor *smmuTblDesc;
     uint64_t                 *smmuTblBase;
+    SmmuContext               smmuCtx;
 
     uint32_t    streamNo;      // of the last start
-    StreamState st;
+    CamId       last;          // its camera
+    StreamState st[kCamCount];
     af::Focus   af;            // rear camera only; not in `st`, which is cleared at every start
 };
 
 static CamState      gC = {};
 static CamBayerStats gBayStats = {};
 static char          gThumbLine[52] = {};
-static volatile uint32_t gAfRoiPacked   = (50u << 8) | 50u; // upright (xPct << 8) | yPct
-static volatile uint32_t gRoiActive     = 0u;               // 1 after tap-to-meter/focus
-static volatile uint32_t gAeBurstFrames = 0u;               // fast-settle counter after tap
 
-// The interrupt line of the receiver. The handler touches no register of the camera, whose clocks may be off: it closes the
+// Tap-to-meter/focus. A tap goes to both cameras; a start forgets only that of its own.
+struct Tap {
+    volatile uint32_t roi;      // upright (xPct << 8) | yPct
+    volatile uint32_t active;   // 1 after tap-to-meter/focus
+    volatile uint32_t burst;    // fast-settle counter after tap; only the thread of the stream counts it down
+};
+constexpr uint32_t kTapCentre = (50u << 8) | 50u;
+static Tap gTap[kCamCount] = { { kTapCentre, 0u, 0u }, { kTapCentre, 0u, 0u } };
+
+// The interrupt line of a receiver. The handler touches no register of the camera, whose clocks may be off: it closes the
 // line at the interrupt controller and wakes the thread, which reads and clears the receiver as it does without interrupts.
 struct CamLine {
     bool         attached;   // once, for good
@@ -503,7 +516,13 @@ struct CamLine {
     uint64_t     taken;
     irqs::Watch  watch;
 };
-static CamLine gLine = {};
+static CamLine gLine[pipes::kEngineCount] = {};
+
+// gC.lock: power, clocks, memory windows and which camera runs. Every start, every stop and most console commands hold it from beginning
+// to end. frameLock(): one stream, that is its sensor, its receiver, its ring and its numbers. Who needs both takes gC.lock first.
+// The thread that receives frames and the programs that wait for them take only the lock of their own stream: the start of the other
+// camera takes up to half a second, and the write engine has addresses for two frames.
+static inline IOLock *frameLock(const StreamState &s) { return gC.frameLock[&s - gC.st]; }
 
 // ---- SPMI helpers ----
 __attribute__((noinline))
@@ -641,7 +660,7 @@ bool gdscSetLocked(uint32_t off, bool on, bool *flag, uint32_t *saved) {
 }
 
 // The supply rails (Opd2515Rails.h): up before the camera block or a stream needs them, and given back when both are gone for sure
-bool camUsesRailsLocked() { return gC.titanGdscOn || gC.titanStuck || gC.st.bcmOn; }
+bool camUsesRailsLocked() { return gC.titanGdscOn || gC.titanStuck || gC.base.users.users != 0u; }
 void camRailsLocked(bool up) {
     const uint32_t level = up ? opd2515_rails::kNomL1 : 0u;
     (void)opd2515_rail_need(opd2515_rails::kCamera, level, level, level);
@@ -656,6 +675,18 @@ bool setTitanTopGdscLocked(bool on) {
     }
     if (!camUsesRailsLocked()) camRailsLocked(false);
     return ok;
+}
+
+bool titanTakeLocked(uint32_t who) {
+    (void)pipes::take(&gC.titan, who);
+    return setTitanTopGdscLocked(true);   // does nothing if it is on
+}
+
+// True: it is off now.
+bool titanGiveBackLocked(uint32_t who) {
+    if (!pipes::giveBack(&gC.titan, who)) return false;
+    (void)setTitanTopGdscLocked(false);
+    return true;
 }
 
 // Verified against camcc-alor.ko (cam_cc_pll0_config & cam_cc_pll3_config: config_ctl_hi = 0x0a8060e0).
@@ -706,6 +737,22 @@ bool camRcgSetLocked(uint32_t cmdOff, uint32_t cfgVal) {
     return ok;
 }
 
+// The registers for Opd2515CameraPipes.h.
+struct CamCcIo {
+    uint32_t rd(uint32_t off) { return mmioRd32(gC.camCc.va, off); }
+    void wr(uint32_t off, uint32_t v) { mmioWr32(gC.camCc.va, off, v); }
+    bool runs(uint32_t off) { return waitMask(gC.camCc.va, off, 1u << 31, 0u, 500u); }
+    bool rate(uint32_t cmd, uint32_t cfg) { return camRcgSetLocked(cmd, cfg); }
+    bool pll(const pipes::Pll &p, bool on, bool *ours) {
+        if (on) return camPllOnLocked(p.base, p.l, p.alpha, p.user, ours);
+        camPllOffLocked(p.base, ours);
+        return true;
+    }
+    bool domain(uint32_t engine, bool on) {
+        return gdscSetLocked(pipes::kEngines[engine].gdsc, on, &gC.tfeGdscOn[engine], &gC.tfeGdscSaved[engine]);
+    }
+};
+
 __attribute__((noinline))
 bool setMclkLocked(CamId cam, bool on) {
     if (!gC.gcc.open(kGccPa, kGccMapSize)) return false;
@@ -715,7 +762,7 @@ bool setMclkLocked(CamId cam, bool on) {
     const uint32_t cbcrOff = (cam == kCamFront) ? kMclk4CbcrOff : kMclk2CbcrOff;
 
     if (on) {
-        if (!setTitanTopGdscLocked(true)) return false;
+        if (!titanTakeLocked(pipes::sensorUser(cam))) return false;
         mmioWr32(gC.gcc.va, kGccCamBistMclkAhb, mmioRd32(gC.gcc.va, kGccCamBistMclkAhb) | 1u);
         mmioWr32(gC.gcc.va, kGccCamAhbCbcr,     mmioRd32(gC.gcc.va, kGccCamAhbCbcr)     | 1u);
         mmioWr32(gC.gcc.va, kGccCamXoCbcr,      mmioRd32(gC.gcc.va, kGccCamXoCbcr)      | 1u);
@@ -759,10 +806,12 @@ bool powerUpSensorLocked(CamId cam, uint16_t *outChipId) {
     TlmmPin *mclk = isFront ? &gC.fMclk : &gC.rMclk;
 
     rst->setOutput(false);
-    (void)opd2515_rpmh_vrm_vote_client("L8B_E0",  OPD_VRM_CLIENT_CAMERA, 1800u, 7u, 1);
-    (void)setVanaGpioLocked(true);
-    IOSleep(1);
-    (void)opd2515_rpmh_vrm_vote_client("L11B_E0", OPD_VRM_CLIENT_CAMERA, 1200u, 7u, 1);
+    if (gC.pwrMask == 0u) {   // both sensors have these; for the second one they are on
+        (void)opd2515_rpmh_vrm_vote_client("L8B_E0",  OPD_VRM_CLIENT_CAMERA, 1800u, 7u, 1);
+        (void)setVanaGpioLocked(true);
+        IOSleep(1);
+        (void)opd2515_rpmh_vrm_vote_client("L11B_E0", OPD_VRM_CLIENT_CAMERA, 1200u, 7u, 1);
+    }
     if (!isFront) {
         (void)opd2515_rpmh_vrm_vote_client("L14B_E0", OPD_VRM_CLIENT_CAMERA, 2800u, 7u, 1);
     }
@@ -796,6 +845,27 @@ bool powerUpSensorLocked(CamId cam, uint16_t *outChipId) {
     return false;
 }
 
+// ---- Lens shading of the module, for the camera extension: read once, from the EEPROM on the bus of the sensor; always in the first ring ----
+static otp::ShareBlock *shadingShare(CamId cam) {
+    return reinterpret_cast<otp::ShareBlock *>(gC.shmBase[0] + otp::kShareOffset + static_cast<uint32_t>(cam) * otp::kShareStride);
+}
+static_assert(sizeof(Opd2515CamShmHeader) <= otp::kShareOffset, "the tables lie behind the header");
+static_assert(otp::kRearAddr7 == af::kEepromAddr7, "the rear module has one EEPROM");
+
+// 1.8 KB, about 0.13 s on this bus, at the first start of each camera. A module that has no right table is asked three times.
+__attribute__((noinline))
+void shareShadingLocked(CamId cam) {
+    otp::ShareBlock *share = shadingShare(cam);
+    if (share->magic == otp::kShareMagic || gC.shadingTries[cam] >= 3u) return;
+    gC.shadingTries[cam]++;
+    const bool rear = (cam == kCamRear);
+    BitBangI2c i2c = { rear ? &gC.rSda : &gC.fSda, rear ? &gC.rScl : &gC.fScl };
+    if (!i2c.readReg16(rear ? otp::kRearAddr7 : otp::kFrontAddr7, otp::kShadingReg, share->block, otp::kBlockBytes)) return;
+    if (!otp::blockValid(share->block)) return;
+    __asm__ volatile("dmb ishst" ::: "memory");
+    share->magic = otp::kShareMagic;
+}
+
 // ---- Focus motor: same bus as the rear sensor; its supply L14B comes and goes with the sensor ----
 struct MotorBus {
     BitBangI2c i2c = { &gC.rSda, &gC.rScl };
@@ -804,8 +874,9 @@ struct MotorBus {
     void delayUs(uint32_t us) { IODelay(us); }
 };
 
+// The power domain of the camera block stays on as long as a stream or the other sensor needs it.
 __attribute__((noinline))
-void powerDownSensorLocked(CamId cam, bool collapseTitan = true) {
+void powerDownSensorLocked(CamId cam) {
     if (cam == kCamFront) {
         gC.fRst.setOutput(false);
         IOSleep(1);
@@ -833,37 +904,39 @@ void powerDownSensorLocked(CamId cam, bool collapseTitan = true) {
         (void)setVanaGpioLocked(false);
         (void)opd2515_rpmh_vrm_vote_client("L11B_E0", OPD_VRM_CLIENT_CAMERA, 1200u, 7u, 0);
         (void)opd2515_rpmh_vrm_vote_client("L8B_E0",  OPD_VRM_CLIENT_CAMERA, 1800u, 7u, 0);
-        if (collapseTitan) {
-            (void)setTitanTopGdscLocked(false);
-            if (gC.gcc.va) {
-                mmioWr32(gC.gcc.va, kGccCamBistMclkAhb, mmioRd32(gC.gcc.va, kGccCamBistMclkAhb) & ~1u);
-            }
-        }
+    }
+    if (titanGiveBackLocked(pipes::sensorUser(cam)) && gC.gcc.va) {
+        mmioWr32(gC.gcc.va, kGccCamBistMclkAhb, mmioRd32(gC.gcc.va, kGccCamBistMclkAhb) & ~1u);
     }
 }
 
-// ---- Phase 3: Shared 16 MiB Ring + Dynamic SMMU CB[10..77] / SMR[16..127] ----
+// ---- Phase 3: Shared 64 MiB Rings + Dynamic SMMU CB[10..77] / SMR[16..127] ----
+__attribute__((noinline))
+bool ringAllocLocked(uint32_t engine) {
+    if (gC.shmBase[engine]) return true;
+    IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared),
+        kCamShmTotalBytes,
+        0x0000000fffffffffULL);
+    if (!d || d->prepare() != kIOReturnSuccess) {
+        if (d) d->release();
+        return false;
+    }
+    gC.shmDesc[engine] = d;
+    gC.shmBase[engine] = reinterpret_cast<uint8_t *>(d->getBytesNoCopy());
+    bzero(gC.shmBase[engine], kCamShmHeaderBytes);
+    return true;
+}
+
 __attribute__((noinline))
 bool ensureShmAllocatedLocked() {
-    if (gC.shmDesc && gC.shmBase && gC.smmuTblDesc && gC.smmuTblBase) return true;
-    if (!gC.shmDesc) {
-        gC.shmDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task,
-            static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared),
-            kCamShmTotalBytes,
-            0x0000000fffffffffULL);
-        if (!gC.shmDesc || gC.shmDesc->prepare() != kIOReturnSuccess) {
-            if (gC.shmDesc) { gC.shmDesc->release(); gC.shmDesc = nullptr; }
-            return false;
-        }
-        gC.shmBase = reinterpret_cast<uint8_t *>(gC.shmDesc->getBytesNoCopy());
-        bzero(gC.shmBase, kCamShmHeaderBytes);
-    }
+    if (!ringAllocLocked(0u)) return false;
     if (!gC.smmuTblDesc) {
         gC.smmuTblDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
             static_cast<IOOptionBits>(kIODirectionInOut),
-            kSmmuTblPages * 0x1000u,
+            pipes::kTablePages * 0x1000u,
             0x0000000fffffffffULL);
         if (!gC.smmuTblDesc || gC.smmuTblDesc->prepare() != kIOReturnSuccess) {
             if (gC.smmuTblDesc) { gC.smmuTblDesc->release(); gC.smmuTblDesc = nullptr; }
@@ -871,32 +944,33 @@ bool ensureShmAllocatedLocked() {
         }
         gC.smmuTblBase = reinterpret_cast<uint64_t *>(gC.smmuTblDesc->getBytesNoCopy());
     }
-    return gC.shmBase != nullptr && gC.smmuTblBase != nullptr;
+    return true;
 }
 
 __attribute__((noinline))
-void updateShmHeaderLocked() {
-    if (!gC.shmBase) return;
-    Opd2515CamShmHeader *h = reinterpret_cast<Opd2515CamShmHeader *>(gC.shmBase);
+void updateShmHeaderLocked(const StreamState &s) {
+    if (!gC.shmBase[s.engine]) return;
+    Opd2515CamShmHeader *h = reinterpret_cast<Opd2515CamShmHeader *>(gC.shmBase[s.engine]);
     h->version        = kCamShmVersion;
-    h->activeCam      = gC.st.active ? static_cast<uint32_t>(gC.st.cam) : 0xffffffffu;
-    h->streaming      = gC.st.active ? 1u : 0u;
-    h->width          = gC.st.width;
-    h->height         = gC.st.height;
-    h->stride         = gC.st.stride;
-    h->blackLevel     = gC.st.blackLevel;
+    h->activeCam      = s.active ? static_cast<uint32_t>(s.cam) : 0xffffffffu;
+    h->streaming      = s.active ? 1u : 0u;
+    h->width          = s.width;
+    h->height         = s.height;
+    h->stride         = s.stride;
+    h->blackLevel     = s.blackLevel;
     h->slotCount      = kCamRingSlots;
-    __atomic_store_n(&h->slotBytes, sanitizeSlotBytes(gC.st.slotBytes), __ATOMIC_RELEASE);
+    __atomic_store_n(&h->slotBytes, sanitizeSlotBytes(s.slotBytes), __ATOMIC_RELEASE);
     h->dataOffset     = kCamShmHeaderBytes;
-    h->latestSlot     = gC.st.latestSlot;
-    h->frameSeq       = gC.st.frameSeq;
-    h->timestampNs    = gC.st.lastFrameNs;
+    h->latestSlot     = s.latestSlot;
+    h->frameSeq       = s.frameSeq;
+    h->timestampNs    = s.lastFrameNs;
     h->displayRotDeg  = currentDisplayRotDeg();
-    h->sensorMountDeg = (gC.st.cam == kCamFront) ? 270u : 90u;
-    h->patternMode    = gC.st.patternMode ? 1u : 0u;
-    h->smmuFsr        = gC.st.smmuLastFsr;
-    h->expLines       = gC.st.expLines;
-    h->gainQ10        = gC.st.gainQ10;
+    h->sensorMountDeg = (s.cam == kCamFront) ? 270u : 90u;
+    h->patternMode    = s.patternMode ? 1u : 0u;
+    h->smmuFsr        = s.smmuLastFsr;
+    h->expLines       = s.expLines;
+    h->gainQ10        = s.gainQ10;
+    h->picture        = gC.picture;
     __atomic_store_n(&h->magic, kCamShmMagic, __ATOMIC_RELEASE);
     __asm__ volatile("dmb ishst" ::: "memory");
 }
@@ -907,18 +981,18 @@ uint64_t descPagePa(IOBufferMemoryDescriptor *desc, uint64_t byteOff) {
     return static_cast<uint64_t>(desc->getPhysicalSegment(byteOff, &segLen, kIOMemoryMapperNone));
 }
 
+// Takes a free context bank for the stream ID of the camera. 0 = none.
 __attribute__((noinline))
-bool smmuWindowOnLocked() {
-    if (!gC.smmu.open(kAppsSmmuPa, kAppsSmmuSize)) return false;
-    if (!ensureShmAllocatedLocked()) return false;
-
+uint32_t smmuPickBankLocked() {
     const uint32_t id0 = mmioRd32(gC.smmu.va, 0x20u);
     const uint32_t id1 = mmioRd32(gC.smmu.va, 0x24u);
     const uint32_t nsmr = id0 & 0xffu;
     const uint32_t ncb  = id1 & 0xffu;
     const uint32_t page = (id1 >> 31) ? 0x10000u : 0x1000u;
     const uint32_t npage = 1u << (((id1 >> 28) & 7u) + 1u);
-    if (id0 == 0xffffffffu || nsmr == 0u || ncb == 0u) return false;
+    if (id0 == 0xffffffffu || nsmr == 0u || ncb == 0u) return 0u;
+    gC.smmuCtx.page  = page;
+    gC.smmuCtx.npage = npage;
 
     // Pick free CB in [10..77] strictly obeying isSmmuCbAllowedForCamera().
     uint32_t bank = 0u;
@@ -946,7 +1020,7 @@ bool smmuWindowOnLocked() {
     }
     if (!bank) {
         sm8845_usbcon_printf("[cam] smmu: no free CB in [10..77]\r\n");
-        return false;
+        return 0u;
     }
 
     // Refuse if SID 0x1c00 is already routed elsewhere
@@ -954,30 +1028,39 @@ bool smmuWindowOnLocked() {
         const uint32_t smr = mmioRd32(gC.smmu.va, 0x800u + 4u * i);
         if ((smr >> 31) && (((kCamSmmuIfeSid ^ smr) & ~(smr >> 16) & 0x7fffu) == 0u)) {
             sm8845_usbcon_printf("[cam] smmu: SID 0x1c00 already mapped at SMR%u=0x%x\r\n", i, smr);
-            return false;
+            return 0u;
         }
     }
+    return bank;
+}
 
-    // Populate 4 KiB L1/L2/L3 page tables mapping IOVA 0x10000000..0x14000000 -> shmDesc[0x1000..0x4001000]
-    bzero(gC.smmuTblBase, kSmmuTblPages * 0x1000u);
-    uint64_t *l1 = gC.smmuTblBase;
-    uint64_t *l2 = gC.smmuTblBase + 512u;
-    const uint64_t l1Pa = descPagePa(gC.smmuTblDesc, 0u);
-    const uint64_t l2Pa = descPagePa(gC.smmuTblDesc, 0x1000u);
-    l1[(kCamIovaBase >> 30) & 0x1ffu] = l2Pa | 3ULL;
-    for (uint32_t k = 0u; k < kSmmuL3Tables; ++k) {
-        const uint64_t l3Pa = descPagePa(gC.smmuTblDesc, static_cast<uint64_t>(2u + k) * 0x1000u);
-        l2[((kCamIovaBase >> 21) & 0x1ffu) + k] = l3Pa | 3ULL;
-        uint64_t *l3 = gC.smmuTblBase + static_cast<size_t>(2u + k) * 512u;
-        for (uint32_t p = 0u; p < 512u; ++p) {
-            const uint64_t off = kCamShmHeaderBytes + (static_cast<uint64_t>(k) * 512ULL + p) * 0x1000ULL;
-            l3[p] = buildSmmuL3Pte(descPagePa(gC.shmDesc, off));
-        }
-    }
-    cacheCleanInv(gC.smmuTblBase, kSmmuTblPages * 0x1000u);
+// The page tables for Opd2515CameraPipes.h, and the ring of a receiver.
+struct WindowIo {
+    uint32_t engine;
+    uint64_t tablePa(uint32_t page) { return descPagePa(gC.smmuTblDesc, static_cast<uint64_t>(page) * 0x1000ULL); }
+    uint64_t ringPa(uint32_t page) { return descPagePa(gC.shmDesc[engine], kCamShmHeaderBytes + static_cast<uint64_t>(page) * 0x1000ULL); }
+    void clean(const void *va, uint32_t bytes) { cacheCleanInv(va, bytes); }
+};
 
-    const uint32_t cbOff = (npage + bank) * page;
+// What this context has cached is thrown out. The other camera only looks its addresses up again.
+__attribute__((noinline))
+void smmuFlushLocked() {
+    const uint32_t cbOff = (gC.smmuCtx.npage + gC.smmuCtx.bank) * gC.smmuCtx.page;
+    mmioWr32(gC.smmu.va, cbOff + 0x610u, gC.smmuCtx.asid);              // TLBIASID
+    mmioWr32(gC.smmu.va, cbOff + 0x7f0u, 0u);                           // TLBSYNC
+    (void)waitMask(gC.smmu.va, cbOff + 0x7f4u, 1u, 0u, 10000u);
+}
+
+// The tables are ready.
+__attribute__((noinline))
+bool smmuContextOnLocked(uint32_t bank) {
+    const uint32_t page  = gC.smmuCtx.page;
+    const uint32_t nsmr  = mmioRd32(gC.smmu.va, 0x20u) & 0xffu;
+    const uint64_t l1Pa  = descPagePa(gC.smmuTblDesc, 0u);
+    const uint32_t cbOff = (gC.smmuCtx.npage + bank) * page;
     const uint32_t asid  = bank;
+    gC.smmuCtx.bank = bank;
+    gC.smmuCtx.asid = asid;
     mmioWr32(gC.smmu.va, page + 0x800u + 4u * bank, 1u);                // CBA2R = AArch64
     mmioWr32(gC.smmu.va, page + 4u * bank,          kSmmuCbarOurs);     // CBAR S1
     mmioWr32(gC.smmu.va, cbOff + 0x04u,             kCamSmmuIfeActlr);  // ACTLR = 0x01
@@ -987,9 +1070,7 @@ bool smmuWindowOnLocked() {
     mmioWr32(gC.smmu.va, cbOff + 0x30u,             (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8) | 32u);
     mmioWr32(gC.smmu.va, cbOff + 0x38u,             0x44u | (0xffu << 8) | (0x04u << 16) | (0xf4u << 24));
     mmioWr32(gC.smmu.va, cbOff + 0x3cu,             0u);
-    mmioWr32(gC.smmu.va, cbOff + 0x610u,            asid);              // TLBIASID
-    mmioWr32(gC.smmu.va, cbOff + 0x7f0u,            0u);                // TLBSYNC
-    (void)waitMask(gC.smmu.va, cbOff + 0x7f4u, 1u, 0u, 10000u);
+    smmuFlushLocked();
     mmioWr32(gC.smmu.va, cbOff + 0x58u,             mmioRd32(gC.smmu.va, cbOff + 0x58u));
     mmioWr32(gC.smmu.va, cbOff + 0x00u,             (1u << 12) | (1u << 5) | (1u << 2) | (1u << 1) | 1u);
 
@@ -1009,8 +1090,8 @@ bool smmuWindowOnLocked() {
         mmioWr32(gC.smmu.va, 0x800u + 4u * at, wantSmr);
         if (mmioRd32(gC.smmu.va, 0x800u + 4u * at) == wantSmr) {
             chosenSmr = at;
-            gC.st.smmuSavedSmr  = fSmr;
-            gC.st.smmuSavedS2cr = fS2cr;
+            gC.smmuCtx.savedSmr  = fSmr;
+            gC.smmuCtx.savedS2cr = fS2cr;
             break;
         }
         mmioWr32(gC.smmu.va, 0x800u + 4u * at, fSmr);
@@ -1022,25 +1103,37 @@ bool smmuWindowOnLocked() {
         return false;
     }
 
-    gC.st.smmuBank  = bank;
-    gC.st.smmuSmr   = chosenSmr;
-    gC.st.smmuAsid  = asid;
-    gC.st.smmuPage  = page;
-    gC.st.smmuNpage = npage;
-    gC.st.smmuLastFsr = 0u;
-    gC.st.smmuOn    = true;
+    gC.smmuCtx.smr = chosenSmr;
+    return true;
+}
+
+// IOVA of the receiver -> slots of its ring
+__attribute__((noinline))
+bool smmuWindowOnLocked(StreamState &s) {
+    if (!gC.smmu.open(kAppsSmmuPa, kAppsSmmuSize)) return false;
+
+    WindowIo io = { s.engine };
+    const bool first = (gC.smmuCtx.users.users == 0u);
+    const uint32_t bank = first ? smmuPickBankLocked() : gC.smmuCtx.bank;
+    if (bank == 0u) return false;
+    if (first) pipes::emptyTables(io, gC.smmuTblBase);
+    pipes::mapWindow(io, gC.smmuTblBase, s.engine);
+    if (first && !smmuContextOnLocked(bank)) return false;
+    (void)pipes::take(&gC.smmuCtx.users, pipes::streamUser(s.cam));
+    s.smmuLastFsr = 0u;
+    s.smmuOn      = true;
     return true;
 }
 
 __attribute__((noinline))
-uint32_t smmuReadFsrLocked() {
-    if (!gC.st.smmuOn || !gC.smmu.va) return 0u;
-    const uint32_t cbOff = (gC.st.smmuNpage + gC.st.smmuBank) * gC.st.smmuPage;
+uint32_t smmuReadFsrLocked(StreamState &s) {
+    if (!s.smmuOn || !gC.smmu.va) return 0u;
+    const uint32_t cbOff = (gC.smmuCtx.npage + gC.smmuCtx.bank) * gC.smmuCtx.page;
     const uint32_t fsr = mmioRd32(gC.smmu.va, cbOff + 0x58u);
-    gC.st.smmuLastFsr = fsr;
+    s.smmuLastFsr = fsr;
     if ((fsr & ~0x600u) != 0u) {
         sm8845_usbcon_printf("[cam] SMMU_FAULT cb=%u FSR=0x%x FAR=0x%x_%08x FSYNR0=0x%x\r\n",
-                             gC.st.smmuBank, fsr,
+                             gC.smmuCtx.bank, fsr,
                              mmioRd32(gC.smmu.va, cbOff + 0x64u),
                              mmioRd32(gC.smmu.va, cbOff + 0x60u),
                              mmioRd32(gC.smmu.va, cbOff + 0x68u));
@@ -1049,28 +1142,42 @@ uint32_t smmuReadFsrLocked() {
 }
 
 __attribute__((noinline))
-void smmuWindowOffLocked() {
-    if (!gC.st.smmuOn || !gC.smmu.va) return;
-    (void)smmuReadFsrLocked();
-    const uint32_t cbOff = (gC.st.smmuNpage + gC.st.smmuBank) * gC.st.smmuPage;
-    mmioWr32(gC.smmu.va, 0x800u + 4u * gC.st.smmuSmr, gC.st.smmuSavedSmr);
-    mmioWr32(gC.smmu.va, 0xc00u + 4u * gC.st.smmuSmr, gC.st.smmuSavedS2cr);
+void smmuContextOffLocked() {
+    const uint32_t cbOff = (gC.smmuCtx.npage + gC.smmuCtx.bank) * gC.smmuCtx.page;
+    mmioWr32(gC.smmu.va, 0x800u + 4u * gC.smmuCtx.smr, gC.smmuCtx.savedSmr);
+    mmioWr32(gC.smmu.va, 0xc00u + 4u * gC.smmuCtx.smr, gC.smmuCtx.savedS2cr);
     mmioWr32(gC.smmu.va, cbOff + 0x00u,  0u);
-    mmioWr32(gC.smmu.va, cbOff + 0x610u, gC.st.smmuAsid);
-    mmioWr32(gC.smmu.va, cbOff + 0x7f0u, 0u);
-    (void)waitMask(gC.smmu.va, cbOff + 0x7f4u, 1u, 0u, 10000u);
+    smmuFlushLocked();
     mmioWr32(gC.smmu.va, cbOff + 0x58u,  mmioRd32(gC.smmu.va, cbOff + 0x58u));
     mmioWr32(gC.smmu.va, cbOff + 0x20u,  0u);
     mmioWr32(gC.smmu.va, cbOff + 0x24u,  0u);
     mmioWr32(gC.smmu.va, cbOff + 0x30u,  0u);
     mmioWr32(gC.smmu.va, cbOff + 0x10u,  0u);
     mmioWr32(gC.smmu.va, cbOff + 0x38u,  0u);
-    gC.st.smmuOn = false;
 }
 
-// ---- CSIPHY / CSID0 / TFE0 programming ----
+// Its receiver has stopped and what was under way has arrived. The context itself goes with its last user.
 __attribute__((noinline))
-bool camPhyOnLocked(CamId cam) {
+void smmuWindowOffLocked(StreamState &s) {
+    if (!s.smmuOn || !gC.smmu.va) return;
+    (void)smmuReadFsrLocked(s);
+    if (pipes::giveBack(&gC.smmuCtx.users, pipes::streamUser(s.cam))) {
+        smmuContextOffLocked();
+    } else {
+        WindowIo io = { s.engine };
+        pipes::unmapWindow(io, gC.smmuTblBase, s.engine);
+        smmuFlushLocked();
+    }
+    s.smmuOn = false;
+}
+
+// ---- CSIPHY / CSID / TFE programming ----
+static inline volatile uint8_t *csidVa(const StreamState &s) { return gC.csid[s.engine].va; }
+static inline volatile uint8_t *tfeVa(const StreamState &s) { return gC.tfe[s.engine].va; }
+
+__attribute__((noinline))
+bool camPhyOnLocked(StreamState &s) {
+    const CamId cam = s.cam;
     const bool isFront = (cam == kCamFront);
     MmioWin *phyW = isFront ? &gC.csiphy2 : &gC.csiphy0;
     if (!phyW->open(isFront ? kCsiphy2Pa : kCsiphy0Pa, 0x2000u)) return false;
@@ -1080,7 +1187,7 @@ bool camPhyOnLocked(CamId cam) {
     const uint32_t exitVal = (gC.phyExitOverride >= 0)
         ? static_cast<uint32_t>(gC.phyExitOverride) : static_cast<uint32_t>(vp.resetExitVal);
 
-    gC.st.phyOn = true;
+    s.phyOn = true;
     // 1. Hardware reset + version read (csiphy_reset_enter_reg_2_4_1)
     mmioWr32(phyW->va, kPhyCtrlBase + 4u * 0u, 1u);
     IOSleep(6);
@@ -1156,9 +1263,9 @@ bool camPhyOnLocked(CamId cam) {
 }
 
 __attribute__((noinline))
-void camPhyOffLocked() {
-    if (!gC.st.phyOn) return;
-    MmioWin *phyW = (gC.st.cam == kCamFront) ? &gC.csiphy2 : &gC.csiphy0;
+void camPhyOffLocked(StreamState &s) {
+    if (!s.phyOn) return;
+    MmioWin *phyW = (s.cam == kCamFront) ? &gC.csiphy2 : &gC.csiphy0;
     if (phyW->va) {
         mmioWr32(phyW->va, kPhyCtrlBase + 4u * 5u, 0u);
         mmioWr32(phyW->va, kPhyCtrlBase + 4u * 6u, 0u);
@@ -1166,12 +1273,12 @@ void camPhyOffLocked() {
         mmioWr32(phyW->va, kPhyCtrlBase + 4u * 0u, 1u);
         IODelay(30);
     }
-    gC.st.phyOn = false;
+    s.phyOn = false;
 }
 
-static inline void wmSetSlotAddrLocked(uint32_t slot) {
-    const uint32_t iova = slotDmaIova(slot, gC.st.slotBytes);
-    mmioWr32(gC.tfe0.va, kVfeWm23 + 0x04u, iova >> 8);
+static inline void wmSetSlotAddrLocked(const StreamState &s, uint32_t slot) {
+    const uint32_t iova = pipes::slotIova(s.engine, slot, s.slotBytes);
+    mmioWr32(tfeVa(s), kVfeWm23 + 0x04u, iova >> 8);
 }
 
 struct Regs {
@@ -1183,149 +1290,155 @@ struct Regs {
 // The first addresses for the write engine. The slots are filled with the mark already, and the receiver gets its command
 // together with the rest.
 struct FirstSlots {
-    void give(uint32_t slot) const { wmSetSlotAddrLocked(slot); }
+    const StreamState &s;
+    void give(uint32_t slot) const { wmSetSlotAddrLocked(s, slot); }
 };
 
-void lineKick() {
-    __atomic_store_n(&gLine.kick, 1u, __ATOMIC_RELEASE);
-    thread_wakeup(reinterpret_cast<event_t>(&gLine.kick));
+void lineKick(uint32_t e) {
+    __atomic_store_n(&gLine[e].kick, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(&gLine[e].kick));
 }
 
-void lineClose() {
-    (void)armcpu_spi_mask(kCsid0IntId, true);
-    __atomic_store_n(&gLine.closed, 1u, __ATOMIC_RELEASE);
+void lineClose(uint32_t e) {
+    (void)armcpu_spi_mask(pipes::kEngines[e].intid, true);
+    __atomic_store_n(&gLine[e].closed, 1u, __ATOMIC_RELEASE);
 }
 
-void onCamIrq(void *) {
-    lineClose();
-    __atomic_fetch_add(&gLine.taken, 1u, __ATOMIC_ACQ_REL);
-    lineKick();
+void onCamIrq(void *receiver) {
+    const uint32_t e = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(receiver));
+    lineClose(e);
+    __atomic_fetch_add(&gLine[e].taken, 1u, __ATOMIC_ACQ_REL);
+    lineKick(e);
 }
 
 // Before the receiver is set up. False: the thread looks every millisecond, as without the setting.
 __attribute__((noinline))
-bool lineReadyLocked() {
+bool lineReadyLocked(uint32_t e) {
+    CamLine &l = gLine[e];
     if (gC.irqWant == 0u) return false;
-    if (!gLine.attached) {
-        const int rc = armcpu_spi_attach(kCsid0IntId, true, onCamIrq, nullptr, nullptr, nullptr);
-        gLine.attached = (rc == 0);
-        if (!gLine.attached) {
-            sm8845_usbcon_printf("[cam] interrupt %u: no line (rc=0x%x), the thread goes on looking\r\n", kCsid0IntId,
+    if (!l.attached) {
+        const uint32_t intid = pipes::kEngines[e].intid;
+        const int rc = armcpu_spi_attach(intid, true, onCamIrq, reinterpret_cast<void *>(static_cast<uintptr_t>(e)), nullptr, nullptr);
+        l.attached = (rc == 0);
+        if (!l.attached) {
+            sm8845_usbcon_printf("[cam] interrupt %u: no line (rc=0x%x), the thread goes on looking\r\n", intid,
                                  static_cast<uint32_t>(rc));
             return false;
         }
     }
-    lineClose();   // the thread opens it
-    gLine.watch = {};
-    gLine.watch.taken = __atomic_load_n(&gLine.taken, __ATOMIC_ACQUIRE);
+    lineClose(e);   // the thread opens it
+    l.watch = {};
+    l.watch.taken = __atomic_load_n(&l.taken, __ATOMIC_ACQUIRE);
     return true;
 }
 
 __attribute__((noinline))
-bool camCsidAndWmOnLocked(CamId cam) {
-    if (!gC.csid0.open(kCsid0Pa, 0x6000u) || !gC.tfe0.open(kTfe0Pa, 0x4000u)) return false;
-    gC.st.irq = lineReadyLocked();
+bool camCsidAndWmOnLocked(StreamState &s) {
+    const pipes::Engine &e = pipes::kEngines[s.engine];
+    if (!gC.csid[s.engine].open(e.csidPa, 0x6000u) || !gC.tfe[s.engine].open(e.tfePa, 0x4000u)) return false;
+    s.irq = lineReadyLocked(s.engine);
 
-    // 1. Reset CSID0
-    gC.st.csidOn = true;
-    mmioWr32(gC.csid0.va, kCsidTopClear, 0x9u);
-    mmioWr32(gC.csid0.va, kCsidTopMask,  0x9u);
-    mmioWr32(gC.csid0.va, kCsidBufClear, kBufDoneRdi0);
-    mmioWr32(gC.csid0.va, kCsidBufMask,  kBufDoneRdi0);
-    mmioWr32(gC.csid0.va, kCsidIrqCmd,   1u);
-    mmioWr32(gC.csid0.va, kCsidRstCfg,   0x11u);
-    mmioWr32(gC.csid0.va, kCsidRstCmd,   0x5u);
+    // 1. Reset the CSID
+    s.csidOn = true;
+    mmioWr32(csidVa(s), kCsidTopClear, 0x9u);
+    mmioWr32(csidVa(s), kCsidTopMask,  0x9u);
+    mmioWr32(csidVa(s), kCsidBufClear, kBufDoneRdi0);
+    mmioWr32(csidVa(s), kCsidBufMask,  kBufDoneRdi0);
+    mmioWr32(csidVa(s), kCsidIrqCmd,   1u);
+    mmioWr32(csidVa(s), kCsidRstCfg,   0x11u);
+    mmioWr32(csidVa(s), kCsidRstCmd,   0x5u);
     bool rstDone = false;
     for (int t = 0; t < 200 && !rstDone; ++t) {
-        rstDone = (mmioRd32(gC.csid0.va, kCsidTopStatus) & 1u) != 0u;
+        rstDone = (mmioRd32(csidVa(s), kCsidTopStatus) & 1u) != 0u;
         if (!rstDone) IOSleep(1);
     }
-    mmioWr32(gC.csid0.va, kCsidTopClear, 0x1u);
-    mmioWr32(gC.csid0.va, kCsidIrqCmd,   1u);
+    mmioWr32(csidVa(s), kCsidTopClear, 0x1u);
+    mmioWr32(csidVa(s), kCsidIrqCmd,   1u);
 
-    // 2. Program TFE0 WM[23] (RDI0) in frame mode and queue slots 0 & 1
-    gC.st.wmOn = true;
-    mmioWr32(gC.tfe0.va, kVfeCgc, 0x7ffffffu);
-    mmioWr32(gC.tfe0.va, kVfeTestBus, 0u);
-    mmioWr32(gC.tfe0.va, kVfeWm23 + 0x08u, (gC.st.stride * gC.st.height) >> 8);
-    mmioWr32(gC.tfe0.va, kVfeWm23 + 0x0cu, 0xffffu);
-    mmioWr32(gC.tfe0.va, kVfeWm23 + 0x14u, 0xffffu);
-    mmioWr32(gC.tfe0.va, kVfeWm23 + 0x18u, 0u);
-    mmioWr32(gC.tfe0.va, kVfeWm23 + 0x38u, 0u);
-    mmioWr32(gC.tfe0.va, kVfeWm23 + 0x3cu, 1u);
-    mmioWr32(gC.tfe0.va, kVfeWm23 + 0x30u, 0u);
-    mmioWr32(gC.tfe0.va, kVfeWm23 + 0x34u, 1u);
-    mmioWr32(gC.tfe0.va, kVfeWm23 + 0x60u, 1u);
-    mmioWr32(gC.tfe0.va, kVfeWm23 + 0x64u, 0xffffffffu);
-    mmioWr32(gC.tfe0.va, kVfeWm23 + 0x00u, 1u | (1u << 16));
-    FirstSlots first;
-    slots::begin(&gC.st.book, nowNs(), 0u);
-    slots::fill(&gC.st.book, first);
+    // 2. Program WM[23] (RDI0) in frame mode and queue slots 0 & 1
+    s.wmOn = true;
+    mmioWr32(tfeVa(s), kVfeCgc, 0x7ffffffu);
+    mmioWr32(tfeVa(s), kVfeTestBus, 0u);
+    mmioWr32(tfeVa(s), kVfeWm23 + 0x08u, (s.stride * s.height) >> 8);
+    mmioWr32(tfeVa(s), kVfeWm23 + 0x0cu, 0xffffu);
+    mmioWr32(tfeVa(s), kVfeWm23 + 0x14u, 0xffffu);
+    mmioWr32(tfeVa(s), kVfeWm23 + 0x18u, 0u);
+    mmioWr32(tfeVa(s), kVfeWm23 + 0x38u, 0u);
+    mmioWr32(tfeVa(s), kVfeWm23 + 0x3cu, 1u);
+    mmioWr32(tfeVa(s), kVfeWm23 + 0x30u, 0u);
+    mmioWr32(tfeVa(s), kVfeWm23 + 0x34u, 1u);
+    mmioWr32(tfeVa(s), kVfeWm23 + 0x60u, 1u);
+    mmioWr32(tfeVa(s), kVfeWm23 + 0x64u, 0xffffffffu);
+    mmioWr32(tfeVa(s), kVfeWm23 + 0x00u, 1u | (1u << 16));
+    FirstSlots first = { s };
+    slots::begin(&s.book, nowNs(), 0u);
+    slots::fill(&s.book, first);
 
-    // 3. Configure CSID0 RX (phyIdx=2 front -> (2+1)<<20, phyIdx=0 rear -> (0+1)<<20) & RDI0 (RAW10 DT=0x2b)
-    const uint32_t phyIdx = (cam == kCamFront) ? 2u : 0u;
+    // 3. Configure CSID RX (phyIdx=2 front -> (2+1)<<20, phyIdx=0 rear -> (0+1)<<20) & RDI0 (RAW10 DT=0x2b)
+    const uint32_t phyIdx = (s.cam == kCamFront) ? 2u : 0u;
     const uint32_t phySel = (gC.phySelOverride >= 0) ? static_cast<uint32_t>(gC.phySelOverride) : (phyIdx + 1u);
-    mmioWr32(gC.csid0.va, kCsidRxCfg0, 3u | (0x3210u << 4) | (phySel << 20));
-    mmioWr32(gC.csid0.va, kCsidRxCfg1, 1u);
-    mmioWr32(gC.csid0.va, kCsidRdiCfg0, (1u << 6) | (1u << 8) | (1u << 5) | (0xfu << 12) | (0x2bu << 16));
-    mmioWr32(gC.csid0.va, kCsidRdiCfg1, 1u << 15);
-    mmioWr32(gC.csid0.va, kCsidRdiPixStore, (4u << 1) | 1u);
-    mmioWr32(gC.csid0.va, kCsidRdiCtrl, 0u);
-    mmioWr32(gC.csid0.va, kCsidRdiCfg0, mmioRd32(gC.csid0.va, kCsidRdiCfg0) | (1u << 31));
-    mmioWr32(gC.csid0.va, kCsidRxClear,  0xffffffffu);
-    mmioWr32(gC.csid0.va, kCsidRxMask,   0xffffffffu);
-    mmioWr32(gC.csid0.va, kCsidRdiClear, 0xffffffffu);
-    mmioWr32(gC.csid0.va, kCsidRdiMask,  0xffffffffu);
-    mmioWr32(gC.csid0.va, kCsidBufClear, kBufDoneRdi0);
-    mmioWr32(gC.csid0.va, kCsidBufMask,  kBufDoneRdi0);
-    mmioWr32(gC.csid0.va, kCsidTopMask,  gC.st.irq ? kTopBufDone : 0xdu);   // an interrupt only for a finished frame
-    mmioWr32(gC.csid0.va, kCsidIrqCmd,   1u);
+    mmioWr32(csidVa(s), kCsidRxCfg0, 3u | (0x3210u << 4) | (phySel << 20));
+    mmioWr32(csidVa(s), kCsidRxCfg1, 1u);
+    mmioWr32(csidVa(s), kCsidRdiCfg0, (1u << 6) | (1u << 8) | (1u << 5) | (0xfu << 12) | (0x2bu << 16));
+    mmioWr32(csidVa(s), kCsidRdiCfg1, 1u << 15);
+    mmioWr32(csidVa(s), kCsidRdiPixStore, (4u << 1) | 1u);
+    mmioWr32(csidVa(s), kCsidRdiCtrl, 0u);
+    mmioWr32(csidVa(s), kCsidRdiCfg0, mmioRd32(csidVa(s), kCsidRdiCfg0) | (1u << 31));
+    mmioWr32(csidVa(s), kCsidRxClear,  0xffffffffu);
+    mmioWr32(csidVa(s), kCsidRxMask,   0xffffffffu);
+    mmioWr32(csidVa(s), kCsidRdiClear, 0xffffffffu);
+    mmioWr32(csidVa(s), kCsidRdiMask,  0xffffffffu);
+    mmioWr32(csidVa(s), kCsidBufClear, kBufDoneRdi0);
+    mmioWr32(csidVa(s), kCsidBufMask,  kBufDoneRdi0);
+    mmioWr32(csidVa(s), kCsidTopMask,  s.irq ? kTopBufDone : 0xdu);   // an interrupt only for a finished frame
+    mmioWr32(csidVa(s), kCsidIrqCmd,   1u);
     for (int k = 0; k < 2; ++k) {
-        mmioWr32(gC.csid0.va, kCsidAupCmd, kRdi0Bit);
-        mmioWr32(gC.csid0.va, kCsidRupAupCmd, 1u);
+        mmioWr32(csidVa(s), kCsidAupCmd, kRdi0Bit);
+        mmioWr32(csidVa(s), kCsidRupAupCmd, 1u);
     }
-    mmioWr32(gC.csid0.va, kCsidRupCmd, kRdi0Bit);
-    mmioWr32(gC.csid0.va, kCsidRupAupCmd, 1u);
-    mmioWr32(gC.csid0.va, kCsidRdiCtrl, 1u);
+    mmioWr32(csidVa(s), kCsidRupCmd, kRdi0Bit);
+    mmioWr32(csidVa(s), kCsidRupAupCmd, 1u);
+    mmioWr32(csidVa(s), kCsidRdiCtrl, 1u);
 
-    sm8845_usbcon_printf("[cam] csid0+tfe0: rst=%u rxCfg0=0x%x rdiCfg0=0x%x wmCfg=0x%x wmIncr=0x%x\r\n",
-                         rstDone ? 1u : 0u,
-                         mmioRd32(gC.csid0.va, kCsidRxCfg0),
-                         mmioRd32(gC.csid0.va, kCsidRdiCfg0),
-                         mmioRd32(gC.tfe0.va, kVfeWm23),
-                         mmioRd32(gC.tfe0.va, kVfeWm23 + 0x08u));
+    sm8845_usbcon_printf("[cam] csid%u+tfe%u: rst=%u rxCfg0=0x%x rdiCfg0=0x%x wmCfg=0x%x wmIncr=0x%x\r\n",
+                         s.engine, s.engine, rstDone ? 1u : 0u,
+                         mmioRd32(csidVa(s), kCsidRxCfg0),
+                         mmioRd32(csidVa(s), kCsidRdiCfg0),
+                         mmioRd32(tfeVa(s), kVfeWm23),
+                         mmioRd32(tfeVa(s), kVfeWm23 + 0x08u));
     return true;
 }
 
 __attribute__((noinline))
-void camCsidAndWmOffLocked() {
-    if (gC.st.wmOn && gC.tfe0.va) {
-        mmioWr32(gC.tfe0.va, kVfeWm23 + 0x00u, 0u);
-        gC.st.wmOn = false;
+void camCsidAndWmOffLocked(StreamState &s) {
+    if (s.wmOn && tfeVa(s)) {
+        mmioWr32(tfeVa(s), kVfeWm23 + 0x00u, 0u);
+        s.wmOn = false;
     }
-    if (gC.st.csidOn && gC.csid0.va) {
-        mmioWr32(gC.csid0.va, kCsidRdiCtrl, 0u);
-        mmioWr32(gC.csid0.va, kCsidRdiCfg0, mmioRd32(gC.csid0.va, kCsidRdiCfg0) & ~(1u << 31));
-        mmioWr32(gC.csid0.va, kCsidRupCmd, kRdi0Bit);
-        mmioWr32(gC.csid0.va, kCsidRupAupCmd, 1u);
-        mmioWr32(gC.csid0.va, kCsidRxMask,  0u);
-        mmioWr32(gC.csid0.va, kCsidRdiMask, 0u);
-        mmioWr32(gC.csid0.va, kCsidBufMask, 0u);
-        mmioWr32(gC.csid0.va, kCsidTopMask, 0u);
-        if (gC.st.irq) lineClose();
-        gC.st.csidOn = false;
+    if (s.csidOn && csidVa(s)) {
+        mmioWr32(csidVa(s), kCsidRdiCtrl, 0u);
+        mmioWr32(csidVa(s), kCsidRdiCfg0, mmioRd32(csidVa(s), kCsidRdiCfg0) & ~(1u << 31));
+        mmioWr32(csidVa(s), kCsidRupCmd, kRdi0Bit);
+        mmioWr32(csidVa(s), kCsidRupAupCmd, 1u);
+        mmioWr32(csidVa(s), kCsidRxMask,  0u);
+        mmioWr32(csidVa(s), kCsidRdiMask, 0u);
+        mmioWr32(csidVa(s), kCsidBufMask, 0u);
+        mmioWr32(csidVa(s), kCsidTopMask, 0u);
+        if (s.irq) lineClose(s.engine);
+        s.csidOn = false;
     }
 }
 
 __attribute__((noinline))
-bool applySensorExpGainLocked(CamId cam, uint32_t lines, uint32_t gainQ10, bool writeVts = true) {
+bool applySensorExpGainLocked(StreamState &s, uint32_t lines, uint32_t gainQ10, bool writeVts = true) {
+    const CamId cam = s.cam;
     const bool isFront = (cam == kCamFront);
     BitBangI2c i2c = { isFront ? &gC.fSda : &gC.rSda, isFront ? &gC.fScl : &gC.rScl };
     const uint8_t addr7 = isFront ? kFrontI2cAddr7 : kRearI2cAddr7;
-    const SmartSensExpRegs r = encodeSmartSensExposure(cam, lines, gC.st.vts, gainQ10);
+    const SmartSensExpRegs r = encodeSmartSensExposure(cam, lines, s.vts, gainQ10);
     // A quarter of a millisecond each. camera.auto may write with every frame, so what the sensor has already is left out.
-    const SmartSensExpRegs had = gC.st.sent;
-    const bool all = !gC.st.sentAll;
+    const SmartSensExpRegs had = s.sent;
+    const bool all = !s.sentAll;
     bool ok = true;
     const auto put = [&](uint16_t reg, uint8_t val) { ok = i2c.writeReg8(addr7, reg, val) && ok; };
     const bool vts  = writeVts || all;
@@ -1350,13 +1463,15 @@ bool applySensorExpGainLocked(CamId cam, uint32_t lines, uint32_t gainQ10, bool 
         put(r.fineGainAddr,   r.fineGain);
     }
     put(0x3812u, 0x30u);
-    gC.st.sent    = r;
-    gC.st.sentAll = ok;
+    s.sent    = r;
+    s.sentAll = ok;
     return ok;
 }
 
 __attribute__((noinline))
-bool configureSensorTableLocked(CamId cam, bool fullRes) {
+bool configureSensorTableLocked(StreamState &s) {
+    const CamId cam = s.cam;
+    const bool fullRes = s.fullRes;
     const bool isFront = (cam == kCamFront);
     BitBangI2c i2c = { isFront ? &gC.fSda : &gC.rSda, isFront ? &gC.fScl : &gC.rScl };
     const uint8_t addr7 = isFront ? kFrontI2cAddr7 : kRearI2cAddr7;
@@ -1381,97 +1496,70 @@ bool configureSensorTableLocked(CamId cam, bool fullRes) {
         if (!i2c.writeReg8(addr7, modeTbl[i].reg, modeTbl[i].val)) bad++;
         if (modeTbl[i].delayMs) IOSleep(modeTbl[i].delayMs);
     }
-    if (!applySensorExpGainLocked(cam, gC.st.expLines, gC.st.gainQ10)) bad++;
+    if (!applySensorExpGainLocked(s, s.expLines, s.gainQ10)) bad++;
     sm8845_usbcon_printf("[cam] sensor %s cfg(%s): %u+%u regs bad=%u exp=%u vts=%u gainQ10=0x%x\r\n",
                          isFront ? "front" : "rear", fullRes ? "full" : "bin",
                          static_cast<uint32_t>(baseN), static_cast<uint32_t>(modeN),
-                         bad, gC.st.expLines, gC.st.vts, gC.st.gainQ10);
+                         bad, s.expLines, s.vts, s.gainQ10);
     return bad < 8u;
 }
 
+// The last stream is gone: camcc AO CBCRs, then GCC AXI branches, then BCM MM1 + CSIPHY LDOs.
 __attribute__((noinline))
-void streamTeardownLocked() {
-    const CamId cam = gC.st.cam;
+void camBaseOffLocked(uint32_t who) {
+    if (!pipes::giveBack(&gC.base.users, who)) return;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (mmioRd32(gC.camCc.va, kAoCbcrs[i]) != gC.base.savedAoCbcr[i]) {
+            mmioWr32(gC.camCc.va, kAoCbcrs[i], gC.base.savedAoCbcr[i]);
+        }
+    }
+    mmioWr32(gC.gcc.va, kGccCamHfAxiCloneCbcr, gC.base.savedGccHfAxiClone);
+    mmioWr32(gC.gcc.va, kGccCamSfAxiCbcr,      gC.base.savedGccSfAxi);
+    mmioWr32(gC.gcc.va, kGccCamHfAxiCbcr,      gC.base.savedGccHfAxi);
+    mmioWr32(gC.gcc.va, kGccCamBistMclkAhb, mmioRd32(gC.gcc.va, kGccCamBistMclkAhb) & ~1u);
+    (void)opd2515_mm1_need(opd2515_rails::kCamera, 0);
+    if (!camUsesRailsLocked()) camRailsLocked(false);
+    (void)opd2515_rpmh_vrm_vote_client("L2I_E0", OPD_VRM_CLIENT_CAMERA, 880u, 7u, 0);
+    (void)opd2515_rpmh_vrm_vote_client("L2F_E0", OPD_VRM_CLIENT_CAMERA, 1200u, 7u, 0);
+}
+
+static inline uint8_t *slotVa(const StreamState &s, uint32_t slot) {
+    return gC.shmBase[s.engine] + static_cast<size_t>(slotByteOffset(slot, s.slotBytes));
+}
+
+// Needs both locks, and the thread of the stream has ended.
+__attribute__((noinline))
+void streamTeardownLocked(StreamState &s) {
+    const CamId cam = s.cam;
+    const uint32_t who = pipes::streamUser(cam);
     const bool isFront = (cam == kCamFront);
 
-    // 1. Stop WM[23] + CSID0, then CSIPHY, then sensor stream off (exact iceland cam_down order)
-    camCsidAndWmOffLocked();
-    camPhyOffLocked();
-    if (gC.st.sensorStreaming) {
+    // 1. Stop WM[23] + CSID, then CSIPHY, then sensor stream off (exact iceland cam_down order)
+    camCsidAndWmOffLocked(s);
+    camPhyOffLocked(s);
+    if (s.sensorStreaming) {
         BitBangI2c i2c = { isFront ? &gC.fSda : &gC.rSda, isFront ? &gC.fScl : &gC.rScl };
         (void)i2c.writeReg8(isFront ? kFrontI2cAddr7 : kRearI2cAddr7, 0x0100u, 0x00u);
         IOSleep(35);
-        gC.st.sensorStreaming = false;
+        s.sensorStreaming = false;
     }
 
     // 2. SMMU window off while camera NoC clocks & MM1 still run
-    smmuWindowOffLocked();
+    smmuWindowOffLocked(s);
 
-    // 3. Sensor power down WITHOUT collapsing TITAN_TOP_GDSC yet (branches/TFE0/PLLs still running!)
+    // 3. Sensor power down. The stream itself keeps TITAN_TOP_GDSC on until its clocks are off: branches, power domain of the TFE,
+    //    the rates back to XO, and only then the PLLs. What the other camera needs too stays on.
     if (gC.pwrMask & (1u << cam)) {
-        powerDownSensorLocked(cam, false);
+        powerDownSensorLocked(cam);
     }
+    CamCcIo cc;
+    pipes::clocksOff(cc, &gC.clocks, who, s.engine);
+    (void)titanGiveBackLocked(who);
+    camBaseOffLocked(who);
 
-    // 4. camcc branches off, TFE0_GDSC off
-    if (gC.st.branchesOn && gC.camCc.va) {
-        for (int i = static_cast<int>(gC.st.branchCount) - 1; i >= 0; --i) {
-            const uint32_t off = gC.st.branchOffs[i];
-            const uint32_t cur = mmioRd32(gC.camCc.va, off);
-            mmioWr32(gC.camCc.va, off, (cur & ~1u) | (gC.st.savedBranches[i] & 1u));
-        }
-        gC.st.branchesOn = false;
-    }
-    (void)gdscSetLocked(kCamCcTfe0GdscOff, false, &gC.st.tfeGdscOn, &gC.st.tfeGdscSaved);
-
-    // 5. Restore all 5 RCGs back to their saved XO configs BEFORE stopping PLL3 & PLL0!
-    if (gC.st.rcgOn && gC.camCc.va) {
-        for (uint32_t i = 0u; i < 5u; ++i) {
-            if (gC.st.rcgCmdOffs[i] != 0u &&
-                mmioRd32(gC.camCc.va, gC.st.rcgCmdOffs[i] + 4u) != gC.st.savedRcgCfg[i]) {
-                (void)camRcgSetLocked(gC.st.rcgCmdOffs[i], gC.st.savedRcgCfg[i]);
-            }
-        }
-        gC.st.rcgOn = false;
-    }
-    camPllOffLocked(kCamCcPll3, &gC.st.pll3Ours);
-    camPllOffLocked(kCamCcPll0, &gC.st.pll0Ours);
-
-    // 6. Now collapse TITAN_TOP_GDSC cleanly (only after all RCGs=XO and PLLs/TFE0/branches are OFF!)
-    if (gC.titanGdscOn) {
-        (void)setTitanTopGdscLocked(false);
-    }
-
-    // 7. Restore camcc AO CBCRs, then GCC AXI branches, then BCM MM1 + CSIPHY LDOs
-    if (gC.st.aoCbcrOn && gC.camCc.va) {
-        static constexpr uint32_t kAoCbcrs[4] = { 0x21398u, 0x21390u, 0x21364u, 0x21368u };
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            if (mmioRd32(gC.camCc.va, kAoCbcrs[i]) != gC.st.savedAoCbcr[i]) {
-                mmioWr32(gC.camCc.va, kAoCbcrs[i], gC.st.savedAoCbcr[i]);
-            }
-        }
-        gC.st.aoCbcrOn = false;
-    }
-    if (gC.st.gccAxiOn && gC.gcc.va) {
-        mmioWr32(gC.gcc.va, kGccCamHfAxiCloneCbcr, gC.st.savedGccHfAxiClone);
-        mmioWr32(gC.gcc.va, kGccCamSfAxiCbcr,      gC.st.savedGccSfAxi);
-        mmioWr32(gC.gcc.va, kGccCamHfAxiCbcr,      gC.st.savedGccHfAxi);
-        mmioWr32(gC.gcc.va, kGccCamBistMclkAhb, mmioRd32(gC.gcc.va, kGccCamBistMclkAhb) & ~1u);
-        gC.st.gccAxiOn = false;
-    }
-    if (gC.st.bcmOn) {
-        (void)opd2515_mm1_need(opd2515_rails::kCamera, 0);
-        gC.st.bcmOn = false;
-        if (!camUsesRailsLocked()) camRailsLocked(false);
-    }
-    if (gC.st.csiLdoOn) {
-        (void)opd2515_rpmh_vrm_vote_client("L2I_E0", OPD_VRM_CLIENT_CAMERA, 880u, 7u, 0);
-        (void)opd2515_rpmh_vrm_vote_client("L2F_E0", OPD_VRM_CLIENT_CAMERA, 1200u, 7u, 0);
-        gC.st.csiLdoOn = false;
-    }
-
-    gC.st.active = false;
-    updateShmHeaderLocked();
-    IOLockWakeup(gC.lock, &gC.st.waitToken, false);
+    s.active = false;
+    updateShmHeaderLocked(s);
+    IOLockWakeup(frameLock(s), &s.waitToken, false);
 }
 
 __attribute__((noinline))
@@ -1499,23 +1587,23 @@ void generatePatternFrame(uint8_t *slotBuf, uint32_t w, uint32_t h, uint32_t str
 }
 
 __attribute__((noinline))
-bool pollCsidOnceLocked() {
-    if (!gC.csid0.va) return false;
-    Regs io = { gC.csid0.va };
+bool pollCsidOnceLocked(StreamState &s) {
+    if (!csidVa(s)) return false;
+    Regs io = { csidVa(s) };
     const Events e = acknowledge(io);
     if ((e.top | e.buf | e.rdi | e.rx) == 0u) return false;
-    if (e.rdi & kRdiSof)     gC.st.sofCnt++;
-    if (e.rdi & kRdiEof)     gC.st.eofCnt++;
-    if (e.rdi & kRdiRupDone) gC.st.rupCnt++;
-    gC.st.rxBits  |= e.rx;
-    gC.st.rdiBits |= e.rdi;
+    if (e.rdi & kRdiSof)     s.sofCnt++;
+    if (e.rdi & kRdiEof)     s.eofCnt++;
+    if (e.rdi & kRdiRupDone) s.rupCnt++;
+    s.rxBits  |= e.rx;
+    s.rdiBits |= e.rdi;
     return (e.buf & kBufDoneRdi0) != 0u;
 }
 
 __attribute__((noinline))
-void markSlotSentinelLocked(uint32_t slot, uint32_t frameBytes) {
-    if (!gC.shmBase || slot >= kCamRingSlots || frameBytes < 128u) return;
-    uint8_t *p = gC.shmBase + static_cast<size_t>(slotByteOffset(slot, gC.st.slotBytes));
+void markSlotSentinelLocked(const StreamState &s, uint32_t slot, uint32_t frameBytes) {
+    if (slot >= kCamRingSlots || frameBytes < 128u) return;
+    uint8_t *p = slotVa(s, slot);
     memset(p, kCamBufFillByte, 64u);
     memset(p + (frameBytes - 64u), kCamBufFillByte, 64u);
     cacheCleanInv(p, 64u);
@@ -1523,9 +1611,9 @@ void markSlotSentinelLocked(uint32_t slot, uint32_t frameBytes) {
 }
 
 __attribute__((noinline))
-bool isSlotWholeLocked(uint32_t slot, uint32_t frameBytes) {
-    if (!gC.shmBase || slot >= kCamRingSlots || frameBytes < 128u) return false;
-    uint8_t *p = gC.shmBase + static_cast<size_t>(slotByteOffset(slot, gC.st.slotBytes));
+bool isSlotWholeLocked(const StreamState &s, uint32_t slot, uint32_t frameBytes) {
+    if (slot >= kCamRingSlots || frameBytes < 128u) return false;
+    uint8_t *p = slotVa(s, slot);
     cacheCleanInv(p, 64u);
     cacheCleanInv(p + (frameBytes - 64u), 64u);
     return isRingBufferFrameWhole(p, frameBytes, kCamBufFillByte);
@@ -1533,43 +1621,45 @@ bool isSlotWholeLocked(uint32_t slot, uint32_t frameBytes) {
 
 // The write engine as Opd2515CameraRing.h sees it.
 struct SlotPort {
+    const StreamState &s;
     uint32_t    frameBytes;
     EngineState seen;   // at look()
 
-    bool whole(uint32_t slot) const { return isSlotWholeLocked(slot, frameBytes); }
+    bool whole(uint32_t slot) const { return isSlotWholeLocked(s, slot, frameBytes); }
     void give(uint32_t slot) const {
-        markSlotSentinelLocked(slot, frameBytes);
-        wmSetSlotAddrLocked(slot);
-        mmioWr32(gC.csid0.va, kCsidAupCmd, kRdi0Bit);
-        mmioWr32(gC.csid0.va, kCsidRupAupCmd, 1u);
+        markSlotSentinelLocked(s, slot, frameBytes);
+        wmSetSlotAddrLocked(s, slot);
+        mmioWr32(csidVa(s), kCsidAupCmd, kRdi0Bit);
+        mmioWr32(csidVa(s), kCsidRupAupCmd, 1u);
     }
     void look() {
-        Regs io = { gC.tfe0.va };
+        Regs io = { tfeVa(s) };
         seen = readEngine(io);
     }
 };
 
-static inline uint64_t frameNsLocked() {
-    return static_cast<uint64_t>(gC.st.vts) * (gC.st.cam == kCamFront ? kFrontLinePs : kRearLinePs) / 1000ULL;
+static inline uint64_t frameNsOf(const StreamState &s) {
+    return static_cast<uint64_t>(s.vts) * (s.cam == kCamFront ? kFrontLinePs : kRearLinePs) / 1000ULL;
 }
 
 // No frame for a while. The registers were read before anything was done about it.
 __attribute__((noinline))
-void noFramesLocked(slots::Found what, const EngineState &e) {
-    const uint32_t n = (what == slots::kRestarted) ? ++gC.st.rearmCnt : (what == slots::kSilent) ? ++gC.st.silentCnt : ++gC.st.waitCnt;
+void noFramesLocked(StreamState &s, slots::Found what, const EngineState &e) {
+    const uint32_t n = (what == slots::kRestarted) ? ++s.rearmCnt : (what == slots::kSilent) ? ++s.silentCnt : ++s.waitCnt;
     if (n > 8u && (n % 20u) != 0u) return;
     sm8845_usbcon_printf(
-        "[cam] %s #%u after seq=%llu: %s (sof=%u eof=%u catchup=%u unreported=%u torn=%u rx=0x%x rdi=0x%x)\r\n",
-        what == slots::kRestarted ? "rearm" : what == slots::kSilent ? "sensor silent" : "no frames", n,
-        static_cast<unsigned long long>(gC.st.frameSeq), whyStopped(e), gC.st.sofCnt, gC.st.eofCnt, gC.st.catchupCnt,
-        gC.st.unreportedCnt, gC.st.tornCnt, gC.st.rxBits, gC.st.rdiBits);
+        "[cam] %s: %s #%u after seq=%llu: %s (sof=%u eof=%u catchup=%u unreported=%u torn=%u rx=0x%x rdi=0x%x)\r\n",
+        s.cam == kCamFront ? "front" : "rear", what == slots::kRestarted ? "rearm" : what == slots::kSilent ? "sensor silent" : "no frames", n,
+        static_cast<unsigned long long>(s.frameSeq), whyStopped(e), s.sofCnt, s.eofCnt, s.catchupCnt,
+        s.unreportedCnt, s.tornCnt, s.rxBits, s.rdiBits);
     sm8845_usbcon_printf("[cam] engine: used=0x%x last=0x%x fifo=0x%x now=0x%x irq=0x%x/0x%x ccif=0x%x overflow=0x%x size=0x%x\r\n",
                          e.used, e.last, e.fifo, e.now, e.irq0, e.irq1, e.ccif, e.overflow, e.size);
 }
 
-// The supply is asked for as well: "cam probe rear" takes it away under a running stream.
+// Autofocus: gC.af belongs to the stream of the rear camera and is under its lock.
 bool rearStreamsLocked() {
-    return gC.st.active && !gC.st.stopReq && gC.st.sensorStreaming && gC.st.cam == kCamRear && (gC.pwrMask & (1u << kCamRear)) != 0u;
+    const StreamState &s = gC.st[kCamRear];
+    return s.active && !s.stopReq && s.sensorStreaming;
 }
 
 // A motor that does not answer costs this stream its autofocus, not its pictures.
@@ -1583,13 +1673,14 @@ void afBeginLocked(af::AfMode mode) {
 // Autofocus for one published frame. The measurement runs without the lock; what follows is at most one write to the motor.
 __attribute__((noinline))
 void afOnFrame(const uint8_t *frame, uint32_t w, uint32_t h, uint32_t stride, uint32_t black, bool exposureRests) {
-    const uint32_t packed = __atomic_load_n(&gAfRoiPacked, __ATOMIC_RELAXED);
+    const uint32_t packed = __atomic_load_n(&gTap[kCamRear].roi, __ATOMIC_RELAXED);
     const uint32_t ux = (packed >> 8) & 0xffu;
     const uint32_t uy = packed & 0xffu;
     uint32_t sx = 50u, sy = 50u;
     mapUprightPctToSensorPct(kCamRear, currentDisplayRotDeg(), ux, uy, false, &sx, &sy);
     const af::AfMeasure m = af::measureSharpnessRoi(frame, w, h, stride, black, sx, sy);
-    IOLockLock(gC.lock);
+    IOLock *lock = frameLock(gC.st[kCamRear]);
+    IOLockLock(lock);
     if (rearStreamsLocked() && af::focusRuns(gC.af)) {
         MotorBus bus;
         if (!af::focusFrame(&gC.af, bus, m, exposureRests)) {
@@ -1597,27 +1688,28 @@ void afOnFrame(const uint8_t *frame, uint32_t w, uint32_t h, uint32_t stride, ui
                                  gC.af.motor.pos);
         }
     }
-    IOLockUnlock(gC.lock);
+    IOLockUnlock(lock);
 }
 
 // The setting camera.auto, for every frame. The measurement runs without the lock; it takes about 0.1 ms. `hold`: the focus is
 // being searched.
 __attribute__((noinline))
-void autoOnFrame(CamId cam, const uint8_t *frame, uint32_t w, uint32_t h, uint32_t stride, uint32_t black, uint64_t seq, bool hold) {
-    AutoExposure &a = *gC.autoEx;
+void autoOnFrame(StreamState &s, const uint8_t *frame, uint32_t w, uint32_t h, uint32_t stride, uint32_t black, uint64_t seq, bool hold) {
+    const CamId cam = s.cam;
+    AutoExposure &a = gC.autoEx[cam];
     ae::measure(frame, w, h, stride, black, &a.stats);
 
-    IOLockLock(gC.lock);
-    if (gC.st.active && !gC.st.stopReq && gC.st.cam == cam) {
-        const ae::Sensor sensor = { cam == kCamFront ? kFrontLinePs : kRearLinePs, gC.st.baseVts };
+    IOLockLock(frameLock(s));
+    if (s.active && !s.stopReq) {
+        const ae::Sensor sensor = { cam == kCamFront ? kFrontLinePs : kRearLinePs, s.baseVts };
         ae::Control &c = a.control;
         ae::Spot spot = {};
-        if (__atomic_load_n(&gRoiActive, __ATOMIC_RELAXED) != 0u) {
-            const uint32_t packed = __atomic_load_n(&gAfRoiPacked, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&gTap[cam].active, __ATOMIC_RELAXED) != 0u) {
+            const uint32_t packed = __atomic_load_n(&gTap[cam].roi, __ATOMIC_RELAXED);
             spot.on = true;
             mapUprightPctToSensorPct(cam, currentDisplayRotDeg(), (packed >> 8) & 0xffu, packed & 0xffu, false, &spot.xPct, &spot.yPct);
         }
-        if (!a.begun) ae::begin(&c, sensor, gC.st.expLines, gC.st.gainQ10, gC.foundHz);
+        if (!a.begun) ae::begin(&c, sensor, s.expLines, s.gainQ10, gC.foundHz);
         a.begun = true;
         const uint8_t hz = c.hz;
         const ae::Step step = ae::onFrame(&c, static_cast<uint8_t>(gC.mains), sensor, a.stats, seq, hold, spot);
@@ -1626,41 +1718,44 @@ void autoOnFrame(CamId cam, const uint8_t *frame, uint32_t w, uint32_t h, uint32
             sm8845_usbcon_printf("[cam] lamps on %u Hz mains (bands %u of 1000)\r\n", c.hz, c.lamps.permille[c.hz == 50u ? 0 : 1]);
         }
         if (step.write || step.writeVts) {
-            gC.st.vts = step.vts;
-            if (applySensorExpGainLocked(cam, step.ask.lines, step.ask.gain, step.writeVts)) {
-                gC.st.expLines = step.ask.lines;
-                gC.st.gainQ10  = step.ask.gain;
+            s.vts = step.vts;
+            if (applySensorExpGainLocked(s, step.ask.lines, step.ask.gain, step.writeVts)) {
+                s.expLines = step.ask.lines;
+                s.gainQ10  = step.ask.gain;
             } else {        // nobody knows what the sensor has now: all of it again, and a fresh beginning with the next frame
                 a.errors++;
-                gC.st.vts = gC.st.baseVts;
-                (void)applySensorExpGainLocked(cam, gC.st.expLines, gC.st.gainQ10);
+                s.vts = s.baseVts;
+                (void)applySensorExpGainLocked(s, s.expLines, s.gainQ10);
                 a.begun = false;
             }
         }
     }
-    IOLockUnlock(gC.lock);
+    IOLockUnlock(frameLock(s));
 }
 
 // Back to the frame length of the mode when the setting is switched off while frames were longer.
 __attribute__((noinline))
-void autoEndLocked() {
-    gC.autoEx->begun = false;
-    if (gC.st.vts == gC.st.baseVts) return;
-    gC.st.vts = gC.st.baseVts;
-    (void)applySensorExpGainLocked(gC.st.cam, gC.st.expLines, gC.st.gainQ10);
+void autoEndLocked(StreamState &s) {
+    gC.autoEx[s.cam].begun = false;
+    if (s.vts == s.baseVts) return;
+    s.vts = s.baseVts;
+    (void)applySensorExpGainLocked(s, s.expLines, s.gainQ10);
 }
 
 // What irqs::sleepForWork() asks. Only the thread of the stream uses it, and every stop waits for that thread, so the clocks are on.
 struct LinePort {
-    bool kicked() const { return __atomic_load_n(&gLine.kick, __ATOMIC_ACQUIRE) != 0u; }
-    bool entries() const { return (mmioRd32(gC.csid0.va, kCsidBufStatus) & kBufDoneRdi0) != 0u; }
+    uint32_t engine;
+
+    CamLine &line() const { return gLine[engine]; }
+    bool kicked() const { return __atomic_load_n(&line().kick, __ATOMIC_ACQUIRE) != 0u; }
+    bool entries() const { return (mmioRd32(gC.csid[engine].va, kCsidBufStatus) & kBufDoneRdi0) != 0u; }
     void arm() const {
-        if (__atomic_exchange_n(&gLine.closed, 0u, __ATOMIC_ACQ_REL) != 0u) (void)armcpu_spi_mask(kCsid0IntId, false);
+        if (__atomic_exchange_n(&line().closed, 0u, __ATOMIC_ACQ_REL) != 0u) (void)armcpu_spi_mask(pipes::kEngines[engine].intid, false);
     }
     void pause() const { IOSleep(1); }
-    uint64_t interrupts() const { return __atomic_load_n(&gLine.taken, __ATOMIC_ACQUIRE); }
+    uint64_t interrupts() const { return __atomic_load_n(&line().taken, __ATOMIC_ACQUIRE); }
     bool wait(uint32_t ms) const {
-        assert_wait_timeout(reinterpret_cast<event_t>(&gLine.kick), THREAD_UNINT, ms, NSEC_PER_MSEC);
+        assert_wait_timeout(reinterpret_cast<event_t>(&line().kick), THREAD_UNINT, ms, NSEC_PER_MSEC);
         if (kicked()) (void)clear_wait(current_thread(), THREAD_AWAKENED);
         (void)thread_block(THREAD_CONTINUE_NULL);
         return kicked();
@@ -1669,123 +1764,124 @@ struct LinePort {
 
 // Until the next look at the receiver, without the lock.
 __attribute__((noinline))
-void workerRest(bool irq, uint32_t ms) {
+void workerRest(uint32_t engine, bool irq, uint32_t ms) {
     if (!irq) {
         IOSleep(1);
         return;
     }
-    LinePort port;
-    const uint32_t before = gLine.watch.inARow;
-    if (irqs::sleepForWork(gLine.watch, port, ms) == irqs::Slept::lost && before == 0u) {
-        sm8845_usbcon_printf("[cam] an interrupt of the receiver was lost (%u so far)\r\n", gLine.watch.lost);
+    LinePort port = { engine };
+    irqs::Watch &watch = port.line().watch;
+    const uint32_t before = watch.inARow;
+    if (irqs::sleepForWork(watch, port, ms) == irqs::Slept::lost && before == 0u) {
+        sm8845_usbcon_printf("[cam] an interrupt of receiver %u was lost (%u so far)\r\n", engine, watch.lost);
     }
 }
 
 __attribute__((noinline))
-void streamWorkerThread(void *, wait_result_t) {
+void streamWorkerThread(void *stream, wait_result_t) {
+    StreamState &s = *static_cast<StreamState *>(stream);
     uint32_t aeCounter = 0u;
     bool     aeRests   = false;
     for (;;) {
-        __atomic_store_n(&gLine.kick, 0u, __ATOMIC_RELEASE);   // who asks for a stop does so before the kick
-        IOLockLock(gC.lock);
-        if (!gC.st.active || gC.st.stopReq) {
-            gC.st.threadRunning = false;
-            IOLockWakeup(gC.lock, &gC.st.waitToken, false);
-            IOLockUnlock(gC.lock);
+        __atomic_store_n(&gLine[s.engine].kick, 0u, __ATOMIC_RELEASE);   // who asks for a stop does so before the kick
+        IOLockLock(frameLock(s));
+        if (!s.active || s.stopReq) {
+            s.threadRunning = false;
+            IOLockWakeup(frameLock(s), &s.waitToken, false);
+            IOLockUnlock(frameLock(s));
             thread_terminate(current_thread());
             return;
         }
-        if (gC.st.patternMode) {
-            const uint32_t slot = slots::nextSlot(gC.st.book);
+        if (s.patternMode) {
+            const uint32_t slot = slots::nextSlot(s.book);
             if (slot == slots::kNoSlot) {   // cannot be: the engine has no slot in a stream that began with the pattern
-                IOLockUnlock(gC.lock);
+                IOLockUnlock(frameLock(s));
                 IOSleep(33);
                 continue;
             }
-            uint8_t *dst = gC.shmBase + static_cast<size_t>(slotByteOffset(slot, gC.st.slotBytes));
-            generatePatternFrame(dst, gC.st.width, gC.st.height, gC.st.stride, gC.st.frameSeq + 1u);
-            gC.st.latestSlot  = slot;
-            gC.st.lastFrameNs = nowNs();
-            gC.st.frameSeq    = slots::publish(&gC.st.book, slot, gC.st.lastFrameNs);
-            updateShmHeaderLocked();
-            IOLockWakeup(gC.lock, &gC.st.waitToken, false);
-            IOLockUnlock(gC.lock);
+            generatePatternFrame(slotVa(s, slot), s.width, s.height, s.stride, s.frameSeq + 1u);
+            s.latestSlot  = slot;
+            s.lastFrameNs = nowNs();
+            s.frameSeq    = slots::publish(&s.book, slot, s.lastFrameNs);
+            updateShmHeaderLocked(s);
+            IOLockWakeup(frameLock(s), &s.waitToken, false);
+            IOLockUnlock(frameLock(s));
             IOSleep(33);
             continue;
         }
 
-        const uint32_t frameBytes = gC.st.stride * gC.st.height;
-        const uint64_t frameNs = frameNsLocked();
-        SlotPort port = { frameBytes, {} };
-        const bool reported = pollCsidOnceLocked();
+        const uint32_t frameBytes = s.stride * s.height;
+        const uint64_t frameNs = frameNsOf(s);
+        SlotPort port = { s, frameBytes, {} };
+        const bool reported = pollCsidOnceLocked(s);
         const uint64_t now = nowNs();
-        const slots::Turn t = slots::turn(&gC.st.book, port, reported, gC.st.sofCnt, now, frameNs);
-        gC.st.tornCnt += t.torn;
+        const slots::Turn t = slots::turn(&s.book, port, reported, s.sofCnt, now, frameNs);
+        s.tornCnt += t.torn;
         if (t.found != slots::kFrames) {
-            if (t.found != slots::kNothing && t.found != slots::kTorn) noFramesLocked(t.found, port.seen);
-            const bool     irq = gC.st.irq;
-            const uint32_t ms  = slots::restMs(gC.st.book, now, frameNs);
-            IOLockUnlock(gC.lock);
-            if (!reported) workerRest(irq, ms);
+            if (t.found != slots::kNothing && t.found != slots::kTorn) noFramesLocked(s, t.found, port.seen);
+            const bool     irq = s.irq;
+            const uint32_t ms  = slots::restMs(s.book, now, frameNs);
+            IOLockUnlock(frameLock(s));
+            if (!reported) workerRest(s.engine, irq, ms);
             continue;
         }
-        gC.st.catchupCnt += t.frames - 1u;
-        if (t.unreported) gC.st.unreportedCnt++;
+        s.catchupCnt += t.frames - 1u;
+        if (t.unreported) s.unreportedCnt++;
 
-        const uint32_t w    = gC.st.width;
-        const uint32_t h    = gC.st.height;
-        const uint32_t strd = gC.st.stride;
-        const uint32_t bl   = gC.st.blackLevel;
-        const uint32_t vts  = gC.st.vts;
-        const CamId    cam  = gC.st.cam;
-        const uint32_t burst = __atomic_load_n(&gAeBurstFrames, __ATOMIC_RELAXED);
-        const uint32_t aeDiv = (burst > 0u) ? 2u : (gC.st.fullRes ? 4u : 6u);
+        const uint32_t w    = s.width;
+        const uint32_t h    = s.height;
+        const uint32_t strd = s.stride;
+        const uint32_t bl   = s.blackLevel;
+        const uint32_t vts  = s.vts;
+        const CamId    cam  = s.cam;
+        const uint32_t burst = __atomic_load_n(&gTap[cam].burst, __ATOMIC_RELAXED);
+        const uint32_t aeDiv = (burst > 0u) ? 2u : (s.fullRes ? 4u : 6u);
         const bool     doAe = ((++aeCounter % aeDiv) == 0u);
-        uint32_t newExp     = gC.st.expLines;
-        uint32_t newGain    = gC.st.gainQ10;
+        uint32_t newExp     = s.expLines;
+        uint32_t newGain    = s.gainQ10;
 
         // Every frame goes to the readers at once, before the exposure is looked at and set. The cache is cleaned without the
         // lock (2.5 to 15.5 MiB), so that wait_frame, cam status and a stop do not wait for it.
         const uint8_t *slotPtr = nullptr;
-        for (uint32_t k = 0u; k < t.frames && gC.st.active && !gC.st.stopReq; ++k) {
-            slotPtr = gC.shmBase + static_cast<size_t>(slotByteOffset(t.slot[k], gC.st.slotBytes));
-            IOLockUnlock(gC.lock);
+        for (uint32_t k = 0u; k < t.frames && s.active && !s.stopReq; ++k) {
+            slotPtr = slotVa(s, t.slot[k]);
+            IOLockUnlock(frameLock(s));
             cacheCleanInv(slotPtr, frameBytes);
-            IOLockLock(gC.lock);
-            if (!gC.st.active || gC.st.stopReq) break;
-            gC.st.latestSlot  = t.slot[k];
-            gC.st.lastFrameNs = nowNs() - (t.frames - 1u - k) * frameNs;
-            gC.st.frameSeq    = slots::publish(&gC.st.book, gC.st.latestSlot, gC.st.lastFrameNs);
-            slots::fill(&gC.st.book, port);
-            (void)smmuReadFsrLocked();
-            updateShmHeaderLocked();
-            IOLockWakeup(gC.lock, &gC.st.waitToken, false);
+            IOLockLock(frameLock(s));
+            if (!s.active || s.stopReq) break;
+            s.latestSlot  = t.slot[k];
+            s.lastFrameNs = nowNs() - (t.frames - 1u - k) * frameNs;
+            s.frameSeq    = slots::publish(&s.book, s.latestSlot, s.lastFrameNs);
+            slots::fill(&s.book, port);
+            (void)smmuReadFsrLocked(s);
+            updateShmHeaderLocked(s);
+            IOLockWakeup(frameLock(s), &s.waitToken, false);
         }
-        if (!gC.st.active || gC.st.stopReq) {   // the turn above ends the thread
-            IOLockUnlock(gC.lock);
+        if (!s.active || s.stopReq) {   // the turn above ends the thread
+            IOLockUnlock(frameLock(s));
             continue;
         }
         const bool     aeHeld = cam == kCamRear && af::focusRuns(gC.af) && af::holdsExposure(gC.af.search);
         const af::FrameWork work = af::frameWork(&gC.af, cam == kCamRear, doAe, &aeRests);
-        const uint64_t seq = gC.st.frameSeq;
+        const uint64_t seq = s.frameSeq;
         const bool automatic = gC.autoWant != 0u && gC.autoEx != nullptr;
-        if (!automatic && gC.autoEx && gC.autoEx->begun) {
-            autoEndLocked();
+        if (!automatic && gC.autoEx && gC.autoEx[cam].begun) {
+            autoEndLocked(s);
             aeRests = false;
         }
-        IOLockUnlock(gC.lock);
+        IOLockUnlock(frameLock(s));
 
         // Run ultra-fast subsampled flicker-free damped AE (<0.05 ms) AFTER userspace is already debayering!
         // Uses 75% tap ROI + 25% full-frame weighted metering when user tapped screen (both Front & Rear).
         bool aeMoved = false;
         if (automatic) {
-            if (doAe && burst > 0u) __atomic_sub_fetch(&gAeBurstFrames, 1u, __ATOMIC_RELAXED);   // else only the focus looks at it
-            autoOnFrame(cam, slotPtr, w, h, strd, bl, seq, aeHeld);
-            aeRests = ae::steadyEnough(gC.autoEx->control);
+            if (doAe && burst > 0u) __atomic_sub_fetch(&gTap[cam].burst, 1u, __ATOMIC_RELAXED);   // else only the focus looks at it
+            autoOnFrame(s, slotPtr, w, h, strd, bl, seq, aeHeld);
+            aeRests = ae::steadyEnough(gC.autoEx[cam].control);
         } else if (work.exposure) {
             uint32_t gMean8 = 0u;
-            if (__atomic_load_n(&gRoiActive, __ATOMIC_RELAXED) != 0u) {
-                const uint32_t packed = __atomic_load_n(&gAfRoiPacked, __ATOMIC_RELAXED);
+            if (__atomic_load_n(&gTap[cam].active, __ATOMIC_RELAXED) != 0u) {
+                const uint32_t packed = __atomic_load_n(&gTap[cam].roi, __ATOMIC_RELAXED);
                 uint32_t sx = 50u, sy = 50u;
                 mapUprightPctToSensorPct(cam, currentDisplayRotDeg(),
                                          (packed >> 8) & 0xffu, packed & 0xffu,
@@ -1796,262 +1892,232 @@ void streamWorkerThread(void *, wait_result_t) {
             }
             const uint32_t bandLines = (cam == kCamFront) ? 500u : 640u;
             const bool tight = (burst > 0u);
-            if (burst > 0u) __atomic_sub_fetch(&gAeBurstFrames, 1u, __ATOMIC_RELAXED);
+            if (burst > 0u) __atomic_sub_fetch(&gTap[cam].burst, 1u, __ATOMIC_RELAXED);
             aeMoved = stepAutoExposureSmooth(&newExp, &newGain, vts, gMean8, bandLines, tight);
             aeRests = !aeMoved;
-            IOLockLock(gC.lock);
-            if (gC.st.active && !gC.st.stopReq && gC.st.cam == cam) {
-                gC.st.lastGreenMean8 = gMean8;
-                if (aeMoved && applySensorExpGainLocked(cam, newExp, newGain, false)) {
-                    gC.st.expLines = newExp;
-                    gC.st.gainQ10  = newGain;
+            IOLockLock(frameLock(s));
+            if (s.active && !s.stopReq) {
+                s.lastGreenMean8 = gMean8;
+                if (aeMoved && applySensorExpGainLocked(s, newExp, newGain, false)) {
+                    s.expLines = newExp;
+                    s.gainQ10  = newGain;
                 }
             }
-            IOLockUnlock(gC.lock);
+            IOLockUnlock(frameLock(s));
         }
         // The exposure moves in larger steps without the setting: the lens is not looked after in the same turn.
         if (work.lens && !aeMoved) afOnFrame(slotPtr, w, h, strd, bl, aeRests);
     }
 }
 
-// What stops::stopStream() and stops::goesOn() ask, with gC.lock held.
-struct StopPort {
-    CamId cam;         // the wanted stream, for goesOn()
-    bool  fullRes;
-    bool     running() const { return gC.st.active; }
-    uint32_t number() const { return gC.st.no; }
-    bool     threadRuns() const { return gC.st.threadRunning; }
-    bool     stopping() const { return gC.st.stopReq; }
-    bool     wanted() const { return gC.st.cam == cam && gC.st.fullRes == fullRes; }
-    void ask() const {
-        gC.st.stopReq = true;
-        lineKick();
-    }
-    void rest(uint32_t n) const {
-        IOLockUnlock(gC.lock);
-        if (stops::tellsWait(n)) {
-            sm8845_usbcon_printf("[cam] the thread of the stream has not ended for %u ms, still waiting\r\n", n * stops::kRestMs);
-        }
-        IOSleep(stops::kRestMs);
-        IOLockLock(gC.lock);
-    }
-    void tearDown() const { streamTeardownLocked(); }
-};
-
-// Gives gC.lock away while it waits for the thread. Another stream may run afterwards.
+// Steps 1 to 3 of a start: supplies, bus vote, the clocks in front of the camera block. Only for the first stream.
 __attribute__((noinline))
-void stopStreamLocked() {
-    StopPort port = {};
-    stops::stopStream(port);
+void camBaseSwitchOnLocked() {
+    // 1. Power + BCM MM1 + CSIPHY LDOs
+    camRailsLocked(true);
+    (void)opd2515_mm1_need(opd2515_rails::kCamera, 1);
+    (void)opd2515_rpmh_vrm_vote_client("L2F_E0", OPD_VRM_CLIENT_CAMERA, 1200u, 7u, 1);
+    (void)opd2515_rpmh_vrm_vote_client("L2I_E0", OPD_VRM_CLIENT_CAMERA,  880u, 7u, 1);
+
+    // 2. GCC camera branches (save AXI values so teardown restores cleanly)
+    mmioWr32(gC.gcc.va, kGccCamBistMclkAhb, mmioRd32(gC.gcc.va, kGccCamBistMclkAhb) | 1u);
+    mmioWr32(gC.gcc.va, kGccCamAhbCbcr,     mmioRd32(gC.gcc.va, kGccCamAhbCbcr)     | 1u);
+    mmioWr32(gC.gcc.va, kGccCamXoCbcr,      mmioRd32(gC.gcc.va, kGccCamXoCbcr)      | 1u);
+    (void)waitMask(gC.gcc.va, kGccCamAhbCbcr, 1u << 31, 0u, 2000u);
+    gC.base.savedGccHfAxi      = mmioRd32(gC.gcc.va, kGccCamHfAxiCbcr);
+    gC.base.savedGccSfAxi      = mmioRd32(gC.gcc.va, kGccCamSfAxiCbcr);
+    gC.base.savedGccHfAxiClone = mmioRd32(gC.gcc.va, kGccCamHfAxiCloneCbcr);
+    mmioWr32(gC.gcc.va, kGccCamHfAxiCbcr,      gC.base.savedGccHfAxi      | 1u);
+    mmioWr32(gC.gcc.va, kGccCamSfAxiCbcr,      gC.base.savedGccSfAxi      | 1u);
+    mmioWr32(gC.gcc.va, kGccCamHfAxiCloneCbcr, gC.base.savedGccHfAxiClone | 1u);
+    (void)waitMask(gC.gcc.va, kGccCamHfAxiCbcr, 1u << 31, 0u, 2000u);
+
+    // 3. camcc always-on CBCRs (saved!)
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        gC.base.savedAoCbcr[i] = mmioRd32(gC.camCc.va, kAoCbcrs[i]);
+        mmioWr32(gC.camCc.va, kAoCbcrs[i], gC.base.savedAoCbcr[i] | 1u);
+    }
 }
 
-// Whatever runs, and the sensors. A stream that somebody started during the wait ends too.
+// Everything from the supplies to the first frame. After a failure the caller tears down what is on.
 __attribute__((noinline))
-void allOffLocked() {
-    while (gC.st.active) stopStreamLocked();
-    if (gC.pwrMask & (1u << kCamFront)) powerDownSensorLocked(kCamFront);
-    if (gC.pwrMask & (1u << kCamRear))  powerDownSensorLocked(kCamRear);
+bool pipelineOnLocked(StreamState &s) {
+    const CamId cam = s.cam;
+    const bool isFront = (cam == kCamFront);
+    const uint32_t who = pipes::streamUser(cam);
+    if (!gC.gcc.open(kGccPa, kGccMapSize) || !gC.camCc.open(kCamCcPa, 0x30000u)) return false;
+    if (pipes::take(&gC.base.users, who)) camBaseSwitchOnLocked();
+    if (!titanTakeLocked(who)) {
+        sm8845_usbcon_printf("[cam] stream: TITAN_TOP_GDSC failed\r\n");
+        return false;
+    }
+
+    // 4. PLLs, rates, power domain and branches of this camera and its receiver (saved before, so teardown restores cleanly)
+    CamCcIo cc;
+    uint32_t at = 0u;
+    const pipes::ClockResult r = pipes::clocksOn(cc, &gC.clocks, who, pipes::needsOf(cam, s.engine), s.engine, &at);
+    if (r != pipes::kClocksOn) {
+        static constexpr const char *kWhat[] = { "", "PLL", "clock rate", "power domain", "clock branch" };
+        sm8845_usbcon_printf("[cam] stream: %s 0x%x failed (0x%x)\r\n", kWhat[r], at, mmioRd32(gC.camCc.va, at));
+        return false;
+    }
+
+    // 5. Dynamic SMMU window (CB in [10..77], SMR in [16..127], SID 0x1c00)
+    if (!smmuWindowOnLocked(s)) return false;
+
+    // 6. Sensor power up + register table programming
+    uint16_t cid = 0u;
+    if (!powerUpSensorLocked(cam, &cid) || !configureSensorTableLocked(s)) {
+        sm8845_usbcon_printf("[cam] stream: sensor %s init failed (cid=0x%04x)\r\n",
+                             isFront ? "front" : "rear", cid);
+        return false;
+    }
+    if (!isFront) afBeginLocked(gC.af.off ? af::kAfOff : af::kAfOn);
+    shareShadingLocked(cam);
+
+    // 7. Arm WM[23] + CSID + CSIPHY2/0, then trigger sensor STREAM ON (0x0100 = 1)
+    if (!camCsidAndWmOnLocked(s) || !camPhyOnLocked(s)) return false;
+    BitBangI2c i2c = { isFront ? &gC.fSda : &gC.rSda, isFront ? &gC.fScl : &gC.rScl };
+    if (!i2c.writeReg8(isFront ? kFrontI2cAddr7 : kRearI2cAddr7, 0x0100u, 0x01u)) {
+        sm8845_usbcon_printf("[cam] stream: 0x0100=1 NACK\r\n");
+        return false;
+    }
+    s.sensorStreaming = true;
+    return true;
 }
 
-// The other camera, or the other mode, is stopped first.
 __attribute__((noinline))
-bool startStreamLocked(CamId cam, bool fullRes = false) {
-    StopPort port = { cam, fullRes };
-    if (stops::goesOn(port)) return true;
+bool startWorkerLocked(StreamState &s) {
+    s.active        = true;
+    s.stopReq       = false;
+    s.threadRunning = true;
+    s.book.lastNs   = nowNs();
+    updateShmHeaderLocked(s);
 
-    if (!ensureShmAllocatedLocked()) {
+    thread_t th = nullptr;
+    if (kernel_thread_start(streamWorkerThread, &s, &th) != KERN_SUCCESS) {
+        s.threadRunning = false;
+        return false;
+    }
+    thread_deallocate(th);
+    return true;
+}
+
+// Needs both locks.
+__attribute__((noinline))
+bool startOneLocked(StreamState &s, CamId cam, uint32_t engine, bool fullRes) {
+    if (engine >= pipes::kEngineCount) return false;
+    if (!ensureShmAllocatedLocked() || !ringAllocLocked(engine)) {
         sm8845_usbcon_printf("[cam] stream: 64 MiB ring alloc failed\r\n");
         return false;
     }
 
     const bool isFront = (cam == kCamFront);
-    bzero(&gC.st, sizeof(gC.st));
-    gC.st.no          = ++gC.streamNo;
-    gC.st.cam         = cam;
-    gC.st.fullRes     = fullRes;
-    gC.st.patternMode = gC.pattern;
-    gC.st.width       = isFront ? (fullRes ? kFrontFullW : kFrontBinW)
-                                : (fullRes ? kRearFullW  : kRearBinW);
-    gC.st.height      = isFront ? (fullRes ? kFrontFullH : kFrontBinH)
-                                : (fullRes ? kRearFullH  : kRearBinH);
-    gC.st.stride      = raw10Stride16(gC.st.width);
-    gC.st.slotBytes   = activeSlotBytesForMode(fullRes);
+    bzero(&s, sizeof(s));
+    if (++gC.streamNo == 0u) gC.streamNo = 1u;   // 0 means none
+    gC.last       = cam;
+    s.no          = gC.streamNo;
+    s.engine      = engine;
+    s.cam         = cam;
+    s.fullRes     = fullRes;
+    s.patternMode = gC.pattern;
+    s.width       = isFront ? (fullRes ? kFrontFullW : kFrontBinW)
+                            : (fullRes ? kRearFullW  : kRearBinW);
+    s.height      = isFront ? (fullRes ? kFrontFullH : kFrontBinH)
+                            : (fullRes ? kRearFullH  : kRearBinH);
+    s.stride      = raw10Stride16(s.width);
+    s.slotBytes   = activeSlotBytesForMode(fullRes);
     const uint32_t defaultVts = isFront
         ? (fullRes ? kFrontDefaultVts : kFrontBinVts30)
         : (fullRes ? kRearDefaultVts  : kRearBinVts30);
-    gC.st.vts         = (gC.vtsOverride > 0) ? static_cast<uint32_t>(gC.vtsOverride) : defaultVts;
-    gC.st.baseVts     = gC.st.vts;
-    gC.st.blackLevel  = isFront ? 65u : 64u;
-    __atomic_store_n(&gAfRoiPacked, (50u << 8) | 50u, __ATOMIC_RELAXED);
-    __atomic_store_n(&gRoiActive, 0u, __ATOMIC_RELAXED);
-    __atomic_store_n(&gAeBurstFrames, 0u, __ATOMIC_RELAXED);
+    s.vts         = (gC.vtsOverride > 0) ? static_cast<uint32_t>(gC.vtsOverride) : defaultVts;
+    s.baseVts     = s.vts;
+    s.blackLevel  = isFront ? 65u : 64u;
+    __atomic_store_n(&gTap[cam].roi, kTapCentre, __ATOMIC_RELAXED);
+    __atomic_store_n(&gTap[cam].active, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gTap[cam].burst, 0u, __ATOMIC_RELAXED);
     // Start on exact 50 Hz (10 ms) multiples: Rear 1920/1280 lines (30/20 ms), Front 1500/1000 lines (30/20 ms)
-    gC.st.expLines    = isFront ? (fullRes ? 1500u : 1000u) : (fullRes ? 1920u : 1280u);
-    gC.st.gainQ10     = 0x1000u; // 4x initial analog gain
-    if (gC.autoEx) gC.autoEx->begun = false;
+    s.expLines    = isFront ? (fullRes ? 1500u : 1000u) : (fullRes ? 1920u : 1280u);
+    s.gainQ10     = 0x1000u; // 4x initial analog gain
+    if (gC.autoEx) gC.autoEx[cam].begun = false;
 
     // Fill active frame extent (+64 KiB guard) with 0xa5 sentinel
-    const uint32_t frameBytes = gC.st.stride * gC.st.height;
-    const uint32_t slotBytes  = gC.st.slotBytes;
-    const uint32_t stampBytes = (frameBytes + 0x10000u <= slotBytes) ? (frameBytes + 0x10000u) : slotBytes;
-    for (uint32_t s = 0u; s < kCamRingSlots; ++s) {
-        uint8_t *p = gC.shmBase + static_cast<size_t>(slotByteOffset(s, slotBytes));
-        memset(p, kCamBufFillByte, stampBytes);
-        cacheCleanInv(p, stampBytes);
+    const uint32_t frameBytes = s.stride * s.height;
+    const uint32_t stampBytes = (frameBytes + 0x10000u <= s.slotBytes) ? (frameBytes + 0x10000u) : s.slotBytes;
+    for (uint32_t i = 0u; i < kCamRingSlots; ++i) {
+        memset(slotVa(s, i), kCamBufFillByte, stampBytes);
+        cacheCleanInv(slotVa(s, i), stampBytes);
     }
 
-    if (!gC.st.patternMode) {
-        if (!gC.gcc.open(kGccPa, kGccMapSize) || !gC.camCc.open(kCamCcPa, 0x30000u)) {
-            return false;
-        }
-        // 1. Power + BCM MM1 + CSIPHY LDOs
-        camRailsLocked(true);
-        (void)opd2515_mm1_need(opd2515_rails::kCamera, 1);
-        gC.st.bcmOn = true;
-        (void)opd2515_rpmh_vrm_vote_client("L2F_E0", OPD_VRM_CLIENT_CAMERA, 1200u, 7u, 1);
-        (void)opd2515_rpmh_vrm_vote_client("L2I_E0", OPD_VRM_CLIENT_CAMERA,  880u, 7u, 1);
-        gC.st.csiLdoOn = true;
-
-        // 2. GCC camera branches (save AXI values so teardown restores cleanly)
-        mmioWr32(gC.gcc.va, kGccCamBistMclkAhb, mmioRd32(gC.gcc.va, kGccCamBistMclkAhb) | 1u);
-        mmioWr32(gC.gcc.va, kGccCamAhbCbcr,     mmioRd32(gC.gcc.va, kGccCamAhbCbcr)     | 1u);
-        mmioWr32(gC.gcc.va, kGccCamXoCbcr,      mmioRd32(gC.gcc.va, kGccCamXoCbcr)      | 1u);
-        (void)waitMask(gC.gcc.va, kGccCamAhbCbcr, 1u << 31, 0u, 2000u);
-        gC.st.savedGccHfAxi      = mmioRd32(gC.gcc.va, kGccCamHfAxiCbcr);
-        gC.st.savedGccSfAxi      = mmioRd32(gC.gcc.va, kGccCamSfAxiCbcr);
-        gC.st.savedGccHfAxiClone = mmioRd32(gC.gcc.va, kGccCamHfAxiCloneCbcr);
-        mmioWr32(gC.gcc.va, kGccCamHfAxiCbcr,      gC.st.savedGccHfAxi      | 1u);
-        mmioWr32(gC.gcc.va, kGccCamSfAxiCbcr,      gC.st.savedGccSfAxi      | 1u);
-        mmioWr32(gC.gcc.va, kGccCamHfAxiCloneCbcr, gC.st.savedGccHfAxiClone | 1u);
-        (void)waitMask(gC.gcc.va, kGccCamHfAxiCbcr, 1u << 31, 0u, 2000u);
-        gC.st.gccAxiOn = true;
-
-        // 3. camcc always-on CBCRs (saved!) + TITAN_TOP_GDSC + PLL0 (1200 MHz) + PLL3 (720.56 MHz)
-        static constexpr uint32_t kAoCbcrs[4] = { 0x21398u, 0x21390u, 0x21364u, 0x21368u };
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            gC.st.savedAoCbcr[i] = mmioRd32(gC.camCc.va, kAoCbcrs[i]);
-            mmioWr32(gC.camCc.va, kAoCbcrs[i], gC.st.savedAoCbcr[i] | 1u);
-        }
-        gC.st.aoCbcrOn = true;
-
-        if (!setTitanTopGdscLocked(true)) {
-            sm8845_usbcon_printf("[cam] stream: TITAN_TOP_GDSC failed\r\n");
-            streamTeardownLocked();
-            return false;
-        }
-        if (!camPllOnLocked(kCamCcPll0, 0x3eu, 0x8000u, 0x8408u, &gC.st.pll0Ours) ||
-            !camPllOnLocked(kCamCcPll3, 0x25u, 0x8777u, 0x0408u, &gC.st.pll3Ours)) {
-            sm8845_usbcon_printf("[cam] stream: PLL0/PLL3 lock failed\r\n");
-            streamTeardownLocked();
-            return false;
-        }
-
-        // 4. RCGs (save XO configs BEFORE switching to PLL0/PLL3 so teardown restores cleanly!)
-        const uint32_t phyTimerCmd = isFront ? 0x20044u : 0x20000u;
-        const uint32_t rcgOffs[5]  = { 0x21064u, 0x212a4u, phyTimerCmd, 0x21018u, 0x212ccu };
-        const uint32_t rcgCfgs[5]  = {
-            (1u << 8) | 5u,                // cphy_rx 400 MHz
-            (1u << 8) | 5u,                // csid 400 MHz
-            (3u << 8) | 1u,                // csi2/0phytimer 400 MHz
-            (6u << 8) | 1u,                // tfe_0 360.28 MHz
-            (1u << 20) | (2u << 8) | 3u,   // camnoc_rt_axi 300 MHz
-        };
-        bool rcgOk = true;
-        for (uint32_t i = 0u; i < 5u; ++i) {
-            gC.st.rcgCmdOffs[i]  = rcgOffs[i];
-            gC.st.savedRcgCfg[i] = mmioRd32(gC.camCc.va, rcgOffs[i] + 4u);
-            rcgOk &= camRcgSetLocked(rcgOffs[i], rcgCfgs[i]);
-        }
-        gC.st.rcgOn = true;
-        if (!rcgOk || !gdscSetLocked(kCamCcTfe0GdscOff, true, &gC.st.tfeGdscOn, &gC.st.tfeGdscSaved)) {
-            sm8845_usbcon_printf("[cam] stream: RCG/TFE0_GDSC failed\r\n");
-            streamTeardownLocked();
-            return false;
-        }
-
-        static constexpr struct { uint32_t off; uint8_t wait; } kBaseBranches[] = {
-            { 0x2137cu, 1 }, { 0x2136cu, 1 }, { 0x21348u, 0 },
-            { 0x212e4u, 1 }, { 0x212f8u, 0 }, { 0x21330u, 1 },
-            { 0x2105cu, 1 }, { 0x21030u, 1 }, { 0x21040u, 1 },
-            { 0x210bcu, 0 }, { 0x21120u, 0 }, { 0x212bcu, 1 },
-            { 0x20020u, 1 },
-        };
-        gC.st.branchCount = 0u;
-        for (size_t i = 0u; i < sizeof(kBaseBranches) / sizeof(kBaseBranches[0]); ++i) {
-            const uint32_t off = kBaseBranches[i].off;
-            gC.st.branchOffs[gC.st.branchCount]    = off;
-            gC.st.savedBranches[gC.st.branchCount] = mmioRd32(gC.camCc.va, off);
-            gC.st.branchCount++;
-            mmioWr32(gC.camCc.va, off, mmioRd32(gC.camCc.va, off) | 1u);
-            if (kBaseBranches[i].wait && !waitMask(gC.camCc.va, off, 1u << 31, 0u, 500u)) {
-                sm8845_usbcon_printf("[cam] stream: branch 0x%x stuck OFF (0x%x)\r\n", off, mmioRd32(gC.camCc.va, off));
-                gC.st.branchesOn = true;
-                streamTeardownLocked();
-                return false;
-            }
-        }
-        const uint32_t phyBranches[2] = { isFront ? 0x2005cu : 0x20018u, isFront ? 0x20060u : 0x2001cu };
-        for (uint32_t off : phyBranches) {
-            gC.st.branchOffs[gC.st.branchCount]    = off;
-            gC.st.savedBranches[gC.st.branchCount] = mmioRd32(gC.camCc.va, off);
-            gC.st.branchCount++;
-            mmioWr32(gC.camCc.va, off, mmioRd32(gC.camCc.va, off) | 1u);
-            if (!waitMask(gC.camCc.va, off, 1u << 31, 0u, 500u)) {
-                sm8845_usbcon_printf("[cam] stream: phy branch 0x%x stuck OFF\r\n", off);
-                gC.st.branchesOn = true;
-                streamTeardownLocked();
-                return false;
-            }
-        }
-        gC.st.branchesOn = true;
-
-        // 5. Dynamic SMMU window (CB in [10..77], SMR in [16..127], SID 0x1c00)
-        if (!smmuWindowOnLocked()) {
-            streamTeardownLocked();
-            return false;
-        }
-
-        // 6. Sensor power up + register table programming
-        uint16_t cid = 0u;
-        if (!powerUpSensorLocked(cam, &cid) || !configureSensorTableLocked(cam, fullRes)) {
-            sm8845_usbcon_printf("[cam] stream: sensor %s init failed (cid=0x%04x)\r\n",
-                                 isFront ? "front" : "rear", cid);
-            streamTeardownLocked();
-            return false;
-        }
-        if (!isFront) afBeginLocked(gC.af.off ? af::kAfOff : af::kAfOn);
-
-        // 7. Arm TFE0 WM[23] + CSID0 + CSIPHY2/0, then trigger sensor STREAM ON (0x0100 = 1)
-        if (!camCsidAndWmOnLocked(cam) || !camPhyOnLocked(cam)) {
-            streamTeardownLocked();
-            return false;
-        }
-        BitBangI2c i2c = { isFront ? &gC.fSda : &gC.rSda, isFront ? &gC.fScl : &gC.rScl };
-        if (!i2c.writeReg8(isFront ? kFrontI2cAddr7 : kRearI2cAddr7, 0x0100u, 0x01u)) {
-            sm8845_usbcon_printf("[cam] stream: 0x0100=1 NACK\r\n");
-            streamTeardownLocked();
-            return false;
-        }
-        gC.st.sensorStreaming = true;
-    }
-
-    gC.st.active        = true;
-    gC.st.stopReq       = false;
-    gC.st.threadRunning = true;
-    gC.st.book.lastNs   = nowNs();
-    updateShmHeaderLocked();
-
-    thread_t th = nullptr;
-    if (kernel_thread_start(streamWorkerThread, nullptr, &th) != KERN_SUCCESS) {
-        gC.st.threadRunning = false;
-        streamTeardownLocked();
+    if ((!s.patternMode && !pipelineOnLocked(s)) || !startWorkerLocked(s)) {
+        streamTeardownLocked(s);
         return false;
     }
-    thread_deallocate(th);
-    sm8845_usbcon_printf("[cam] stream ON %s %ux%u stride=%u smmu(cb=%u smr=%u) pat=%u irq=%u\r\n",
-                         isFront ? "front" : "rear", gC.st.width, gC.st.height, gC.st.stride,
-                         gC.st.smmuBank, gC.st.smmuSmr, gC.st.patternMode ? 1u : 0u, gC.st.irq ? 1u : 0u);
+    sm8845_usbcon_printf("[cam] stream ON %s %ux%u stride=%u receiver=%u smmu(cb=%u smr=%u) pat=%u irq=%u\r\n",
+                         isFront ? "front" : "rear", s.width, s.height, s.stride, s.engine,
+                         gC.smmuCtx.bank, gC.smmuCtx.smr, s.patternMode ? 1u : 0u, s.irq ? 1u : 0u);
     return true;
+}
+
+// What stops::stopStream() and stops::goesOn() ask, with both locks held. Only that of the stream is given away: the thread never waits
+// for gC.lock, and nobody else can start or stop a camera meanwhile.
+struct StopPort {
+    StreamState &s;
+    bool fullRes, beside;   // the wanted stream, for goesOn()
+    bool     running() const { return s.active; }
+    uint32_t number() const { return s.no; }
+    bool     threadRuns() const { return s.threadRunning; }
+    bool     stopping() const { return s.stopReq; }
+    bool     wanted() const { return s.fullRes == fullRes && (beside || s.engine == 0u); }
+    void ask() const {
+        s.stopReq = true;
+        lineKick(s.engine);
+    }
+    void rest(uint32_t n) const {
+        IOLockUnlock(frameLock(s));
+        if (stops::tellsWait(n)) {
+            sm8845_usbcon_printf("[cam] the thread of the %s camera has not ended for %u ms, still waiting\r\n",
+                                 s.cam == kCamFront ? "front" : "rear", n * stops::kRestMs);
+        }
+        IOSleep(stops::kRestMs);
+        IOLockLock(frameLock(s));
+    }
+    void tearDown() const { streamTeardownLocked(s); }
+};
+
+// Needs gC.lock only, and keeps it.
+__attribute__((noinline))
+void stopStreamLocked(StreamState &s) {
+    IOLockLock(frameLock(s));
+    StopPort port = { s, false, false };
+    stops::stopStream(port);
+    IOLockUnlock(frameLock(s));
+}
+
+// Needs gC.lock only. `beside`: who asks can deal with two cameras, so the other one goes on. Who cannot knows only the first ring.
+// A camera that runs in the other mode starts again. The setting camera.both is not looked at here: a program has asked kCamUcGetCaps
+// once and keeps to the answer. If it changed while the program runs, the program would not notice that a camera was taken from it.
+__attribute__((noinline))
+bool startStreamLocked(CamId cam, bool beside, bool fullRes) {
+    StreamState &s = gC.st[cam];
+    StreamState &other = gC.st[cam == kCamFront ? kCamRear : kCamFront];
+    if (!beside) stopStreamLocked(other);
+    IOLockLock(frameLock(s));
+    StopPort port = { s, fullRes, beside };
+    const bool ok = stops::goesOn(port) || startOneLocked(s, cam, pipes::pickEngine(other.active ? 1u << other.engine : 0u), fullRes);
+    IOLockUnlock(frameLock(s));
+    return ok;
+}
+
+// Both cameras, whoever uses them.
+__attribute__((noinline))
+void allOffLocked() {
+    for (StreamState &s : gC.st) {
+        stopStreamLocked(s);
+        IOLockLock(frameLock(s));
+        if (gC.pwrMask & (1u << s.cam)) powerDownSensorLocked(s.cam);
+        IOLockUnlock(frameLock(s));
+    }
 }
 
 __attribute__((noinline))
@@ -2059,9 +2125,10 @@ void grabFramesUnlocked(CamId cam, uint32_t wantFrames, bool fullRes = false) {
     if (wantFrames < 2u) wantFrames = 2u;
     if (wantFrames > 30u) wantFrames = 30u;
     const char *name = (cam == kCamFront) ? "front" : "rear";
+    StreamState &s = gC.st[cam];
 
     IOLockLock(gC.lock);
-    const bool ok = startStreamLocked(cam, fullRes);
+    const bool ok = startStreamLocked(cam, gC.both != 0u, fullRes);
     IOLockUnlock(gC.lock);
     if (!ok) {
         sm8845_usbcon_printf("[cam] grab %s(%s): startStream FAILED\r\n", name, fullRes ? "full" : "bin");
@@ -2071,30 +2138,31 @@ void grabFramesUnlocked(CamId cam, uint32_t wantFrames, bool fullRes = false) {
     const uint64_t t0 = nowNs();
     uint64_t seq = 0u;
     for (uint32_t waitMs = 0u; waitMs < 3500u; waitMs += 20u) {
-        IOLockLock(gC.lock);
-        seq = gC.st.frameSeq;
-        IOLockUnlock(gC.lock);
+        IOLockLock(frameLock(s));
+        seq = s.frameSeq;
+        IOLockUnlock(frameLock(s));
         if (seq >= wantFrames) break;
         IOSleep(20);
     }
     const uint64_t elapsedMs = (nowNs() - t0) / 1000000ULL;
 
     IOLockLock(gC.lock);
-    const uint32_t slot   = gC.st.latestSlot;
-    const uint32_t w      = gC.st.width;
-    const uint32_t h      = gC.st.height;
-    const uint32_t stride = gC.st.stride;
-    const uint32_t bl     = gC.st.blackLevel;
-    const uint32_t sof    = gC.st.sofCnt;
-    const uint32_t eof    = gC.st.eofCnt;
-    const uint32_t rup    = gC.st.rupCnt;
-    const uint32_t rxB    = gC.st.rxBits;
-    const uint32_t rdiB   = gC.st.rdiBits;
-    const uint32_t fsr    = smmuReadFsrLocked();
-    const uint32_t bank   = gC.st.smmuBank;
-    const uint32_t smr    = gC.st.smmuSmr;
-    const uint32_t slotBytes = sanitizeSlotBytes(gC.st.slotBytes);
-    const uint8_t *frame     = gC.shmBase + static_cast<size_t>(slotByteOffset(slot, slotBytes));
+    IOLockLock(frameLock(s));
+    const uint32_t slot   = s.latestSlot;
+    const uint32_t w      = s.width;
+    const uint32_t h      = s.height;
+    const uint32_t stride = s.stride;
+    const uint32_t bl     = s.blackLevel;
+    const uint32_t sof    = s.sofCnt;
+    const uint32_t eof    = s.eofCnt;
+    const uint32_t rup    = s.rupCnt;
+    const uint32_t rxB    = s.rxBits;
+    const uint32_t rdiB   = s.rdiBits;
+    const uint32_t fsr    = smmuReadFsrLocked(s);
+    const uint32_t bank   = gC.smmuCtx.bank;
+    const uint32_t smr    = gC.smmuCtx.smr;
+    const uint32_t slotBytes = sanitizeSlotBytes(s.slotBytes);
+    const uint8_t *frame  = slotVa(s, slot);
 
     const uint32_t expectedBytes = stride * h;
     uint32_t extent = (expectedBytes + 0x10000u <= slotBytes) ? (expectedBytes + 0x10000u) : slotBytes;
@@ -2120,7 +2188,7 @@ void grabFramesUnlocked(CamId cam, uint32_t wantFrames, bool fullRes = false) {
         gBayStats.greenMean8);
 
     // Rich live diagnostic if 0 frames arrived (single-boot observability)
-    if (seq == 0ULL && !gC.st.patternMode) {
+    if (seq == 0ULL && !s.patternMode) {
         const bool isFront = (cam == kCamFront);
         BitBangI2c i2c = { isFront ? &gC.fSda : &gC.rSda, isFront ? &gC.fScl : &gC.rScl };
         const uint8_t a7 = isFront ? kFrontI2cAddr7 : kRearI2cAddr7;
@@ -2139,12 +2207,12 @@ void grabFramesUnlocked(CamId cam, uint32_t wantFrames, bool fullRes = false) {
             phyW->va ? mmioRd32(phyW->va, kPhyStatusBase + 8u) : 0u,
             phyW->va ? mmioRd32(phyW->va, kPhyStatusBase + 12u) : 0u,
             phyW->va ? mmioRd32(phyW->va, 0x1184u) : 0u,
-            gC.csid0.va ? mmioRd32(gC.csid0.va, kCsidTopStatus) : 0u,
-            gC.csid0.va ? mmioRd32(gC.csid0.va, kCsidRxStatus) : 0u,
-            gC.csid0.va ? mmioRd32(gC.csid0.va, 0x8a0u) : 0u,
-            gC.csid0.va ? mmioRd32(gC.csid0.va, kCsidRdiStatus) : 0u,
-            gC.tfe0.va ? mmioRd32(gC.tfe0.va, kVfeWm23) : 0u,
-            gC.tfe0.va ? mmioRd32(gC.tfe0.va, kVfeWm23 + 4u) : 0u);
+            csidVa(s) ? mmioRd32(csidVa(s), kCsidTopStatus) : 0u,
+            csidVa(s) ? mmioRd32(csidVa(s), kCsidRxStatus) : 0u,
+            csidVa(s) ? mmioRd32(csidVa(s), 0x8a0u) : 0u,
+            csidVa(s) ? mmioRd32(csidVa(s), kCsidRdiStatus) : 0u,
+            tfeVa(s) ? mmioRd32(tfeVa(s), kVfeWm23) : 0u,
+            tfeVa(s) ? mmioRd32(tfeVa(s), kVfeWm23 + 4u) : 0u);
     }
 
     // 48x12 ASCII thumbnail of green channel
@@ -2167,9 +2235,10 @@ void grabFramesUnlocked(CamId cam, uint32_t wantFrames, bool fullRes = false) {
             sm8845_usbcon_printf("[cam] thumb |%s|\r\n", gThumbLine);
         }
     }
+    IOLockUnlock(frameLock(s));
 
-    stopStreamLocked();
-    const bool pass = (seq >= 2ULL) && (extent >= (w * 10u / 8u) * h / 2u) && ((fsr & ~0x600u) == 0u) && (gC.pwrMask == 0u);
+    stopStreamLocked(s);
+    const bool pass = (seq >= 2ULL) && (extent >= (w * 10u / 8u) * h / 2u) && ((fsr & ~0x600u) == 0u) && ((gC.pwrMask & (1u << cam)) == 0u);
     sm8845_usbcon_printf("[cam] grab %s done: pwrAfter=%u titanGdsc=%u %s\r\n",
                          name, gC.pwrMask, gC.titanGdscOn ? 1u : 0u, pass ? "OK" : "FAIL");
     IOLockUnlock(gC.lock);
@@ -2181,6 +2250,10 @@ void probeSensorLocked(CamId cam) {
     const bool isFront = (cam == kCamFront);
     const char *name = isFront ? "front" : "rear";
     const uint16_t expectId = isFront ? kSc820csChipId : kSc1320csChipId;
+    if (gC.st[cam].active) {
+        sm8845_usbcon_printf("[cam] probe %s: it is streaming, stop it first\r\n", name);
+        return;
+    }
 
     uint16_t chipId = 0u;
     const bool ok = powerUpSensorLocked(cam, &chipId);
@@ -2210,11 +2283,13 @@ void surveyCamCcLocked() {
     const bool idle = !camUsesRailsLocked();    // else the rails are up already, and higher
     const int rails = idle ? opd2515_rail_need(opd2515_rails::kCamera, opd2515_rails::kNom, opd2515_rails::kNom, 0u) : 0;
     sm8845_usbcon_printf(
-        "[cam] camcc: rails=%d pll0(m=0x%x L=0x%x) pll3(m=0x%x L=0x%x) tfe0G=0x%x titanG=0x%x\r\n",
+        "[cam] camcc: rails=%d pll0(m=0x%x L=0x%x) pll3(m=0x%x L=0x%x) pll4(m=0x%x L=0x%x) tfe0G=0x%x tfe1G=0x%x titanG=0x%x\r\n",
         rails,
         mmioRd32(gC.camCc.va, 0x0000u), mmioRd32(gC.camCc.va, 0x0010u),
         mmioRd32(gC.camCc.va, 0x3000u), mmioRd32(gC.camCc.va, 0x3010u),
-        mmioRd32(gC.camCc.va, kCamCcTfe0GdscOff), mmioRd32(gC.camCc.va, kCamCcTitanGdscOff));
+        mmioRd32(gC.camCc.va, 0x4000u), mmioRd32(gC.camCc.va, 0x4010u),
+        mmioRd32(gC.camCc.va, pipes::kEngines[0].gdsc), mmioRd32(gC.camCc.va, pipes::kEngines[1].gdsc),
+        mmioRd32(gC.camCc.va, kCamCcTitanGdscOff));
     if (idle) camRailsLocked(false);
 }
 
@@ -2222,16 +2297,16 @@ void surveyCamCcLocked() {
 // so that the pictures go on.
 __attribute__((noinline))
 void afSetUnlocked(bool on) {
-    IOLockLock(gC.lock);
+    IOLockLock(frameLock(gC.st[kCamRear]));
     gC.af.off = !on;
     if (!on) af::endSearch(&gC.af.search);
     else if (rearStreamsLocked()) afBeginLocked(af::kAfOn);
-    IOLockUnlock(gC.lock);
+    IOLockUnlock(frameLock(gC.st[kCamRear]));
     for (uint32_t i = 0u; !on; ++i) {
-        IOLockLock(gC.lock);
+        IOLockLock(frameLock(gC.st[kCamRear]));
         MotorBus bus;
         const bool more = !af::focusRuns(gC.af) && af::motorPark(&gC.af.motor, bus, i);
-        IOLockUnlock(gC.lock);
+        IOLockUnlock(frameLock(gC.st[kCamRear]));
         if (!more) break;
         IOSleep(af::kParkStepMs);
     }
@@ -2248,7 +2323,7 @@ void cmdCamAf(const char *arg) {
     const bool once = strcmp(arg, "once") == 0;
     const bool pos  = strncmp(arg, "pos ", 4) == 0 && af::parseDac(arg + 4, af::kMotorDacMax, &dac);
 
-    IOLockLock(gC.lock);
+    IOLockLock(frameLock(gC.st[kCamRear]));
     const af::Motor &m = gC.af.motor;
     const af::AfSearch &s = gC.af.search;
     bool steps = false;
@@ -2275,31 +2350,51 @@ void cmdCamAf(const char *arg) {
             s.mode, s.phase, s.focused ? 1u : 0u, s.last, s.ref, s.sweeps, s.found, s.already, s.turns, s.flat,
             s.disturbed, s.gaveUp);
     }
-    IOLockUnlock(gC.lock);
+    IOLockUnlock(frameLock(gC.st[kCamRear]));
 
     // The latest search, look by look: 2 trim, 3 climb, 7 last look. Up to 48 lines, so they are printed without the lock.
     for (uint32_t i = 0u; steps; ++i) {
-        IOLockLock(gC.lock);
+        IOLockLock(frameLock(gC.st[kCamRear]));
         steps = i < s.trailN;
         const af::AfSample look = steps ? s.trail[i] : af::AfSample{};
-        IOLockUnlock(gC.lock);
+        IOLockUnlock(frameLock(gC.st[kCamRear]));
         if (steps) sm8845_usbcon_printf("[cam] af step %u: %u -> %u\r\n", look.phase, look.pos, look.sharp);
     }
 }
 
 // What the setting camera.auto does now. Numbers of the exposure only, nothing of the picture.
 __attribute__((noinline))
-void printAutoLocked() {
-    sm8845_usbcon_printf("[cam] auto=%u hz=%u\r\n", gC.autoWant, gC.mains);
-    const AutoExposure *a = gC.autoEx;
-    if (!gC.st.active || !a || !a->begun) return;
-    const ae::Control &c = a->control;
-    const uint64_t us = static_cast<uint64_t>(gC.st.expLines) * (gC.st.cam == kCamFront ? kFrontLinePs : kRearLinePs) / 1000000ULL;
+void printAutoLocked(const StreamState &s, const AutoExposure &a) {
+    const ae::Control &c = a.control;
+    const uint64_t us = static_cast<uint64_t>(s.expLines) * (s.cam == kCamFront ? kFrontLinePs : kRearLinePs) / 1000000ULL;
     sm8845_usbcon_printf("[cam] %s: lines=%u (%llu us, %u flashes) gain=%u/1024 mean=%u off by %d/256 EV %s\r\n",
-                         gC.st.cam == kCamFront ? "front" : "rear", gC.st.expLines, static_cast<unsigned long long>(us), c.flashes,
-                         gC.st.gainQ10, a->stats.mean / 16u, c.error, c.steady ? "steady" : "moving");
+                         s.cam == kCamFront ? "front" : "rear", s.expLines, static_cast<unsigned long long>(us), c.flashes,
+                         s.gainQ10, a.stats.mean / 16u, c.error, c.steady ? "steady" : "moving");
     sm8845_usbcon_printf("[cam] lamps: %u Hz, bands 100/s=%u 120/s=%u of 1000, looks=%u changes=%u; vts=%u/%u errors=%u\r\n",
-                         c.hz, c.lamps.permille[0], c.lamps.permille[1], c.looks, c.changes, gC.st.vts, gC.st.baseVts, a->errors);
+                         c.hz, c.lamps.permille[0], c.lamps.permille[1], c.looks, c.changes, s.vts, s.baseVts, a.errors);
+}
+
+// Who runs on what, and who needs the things that both share: bits 0/1 the streams, 2/3 the sensors of front/rear.
+__attribute__((noinline))
+void printStreamsLocked() {
+    for (const StreamState &s : gC.st) {
+        const char *name = s.cam == kCamFront ? "front" : "rear";
+        const CamLine &l = gLine[s.engine];
+        IOLockLock(frameLock(s));
+        const bool runs = s.active && s.csidOn && gC.tfe[s.engine].va != nullptr;   // else its clocks are off
+        const uint32_t fifo = runs ? mmioRd32(gC.tfe[s.engine].va, kWm + kWmFifo) : 0u;
+        const uint32_t given = s.book.queued;
+        IOLockUnlock(frameLock(s));
+        sm8845_usbcon_printf("[cam] %s: active=%u receiver=%u seq=%llu rearm=%u catchup=%u torn=%u fsr=0x%x\r\n", name, s.active ? 1u : 0u,
+                             s.engine, static_cast<unsigned long long>(s.frameSeq), s.rearmCnt, s.catchupCnt, s.tornCnt, s.smmuLastFsr);
+        sm8845_usbcon_printf("[cam] %s ring: unreported=%u waits=%u silent=%u; interrupt %u: use=%u taken=%llu lost=%u in a row=%u; "
+                             "addresses given=%u left=%u\r\n", name,
+                             s.unreportedCnt, s.waitCnt, s.silentCnt, pipes::kEngines[s.engine].intid, s.irq ? 1u : 0u,
+                             static_cast<unsigned long long>(__atomic_load_n(&l.taken, __ATOMIC_ACQUIRE)), l.watch.lost, l.watch.inARow, given, fifo);
+    }
+    sm8845_usbcon_printf("[cam] both=%u users: supplies=0x%x clocks=0x%x domain=0x%x smmu=0x%x (cb=%u smr=%u) second ring=%u\r\n",
+                         gC.both, gC.base.users.users, gC.clocks.pll[0].users, gC.titan.users, gC.smmuCtx.users.users,
+                         gC.smmuCtx.bank, gC.smmuCtx.smr, gC.shmBase[1] ? 1u : 0u);
 }
 
 __attribute__((noinline))
@@ -2348,7 +2443,7 @@ int cmdCam(const char *line) {
     if (strcmp(arg, "stream stop") == 0 || strcmp(arg, "off") == 0) {
         IOLockLock(gC.lock);
         allOffLocked();
-        sm8845_usbcon_printf("[cam] off pwr=%u active=%u\r\n", gC.pwrMask, gC.st.active ? 1u : 0u);
+        sm8845_usbcon_printf("[cam] off pwr=%u active=%u\r\n", gC.pwrMask, (gC.st[kCamFront].active || gC.st[kCamRear].active) ? 1u : 0u);
         IOLockUnlock(gC.lock);
         return 1;
     }
@@ -2360,40 +2455,45 @@ int cmdCam(const char *line) {
     }
 
     IOLockLock(gC.lock);
+    const StreamState &s = gC.st[gC.last];
     if (*arg == '\0' || strcmp(arg, "status") == 0) {
         sm8845_usbcon_printf(
             "[cam] ready pwr=%u active=%u(cam=%u %ux%u seq=%llu sof=%u eof=%u rearm=%u catchup=%u torn=%u exp=%u/%u gain=0x%x g8=%u pat=%u) probes=%u front=0x%04x(@0x%02x) rear=0x%04x(@0x%02x) vanaApid=%d(wr=%u)\r\n",
-            gC.pwrMask, gC.st.active ? 1u : 0u, static_cast<uint32_t>(gC.st.cam),
-            gC.st.width, gC.st.height,
-            static_cast<unsigned long long>(gC.st.frameSeq),
-            gC.st.sofCnt, gC.st.eofCnt, gC.st.rearmCnt, gC.st.catchupCnt, gC.st.tornCnt,
-            gC.st.expLines, gC.st.vts, gC.st.gainQ10, gC.st.lastGreenMean8,
+            gC.pwrMask, s.active ? 1u : 0u, static_cast<uint32_t>(s.cam),
+            s.width, s.height,
+            static_cast<unsigned long long>(s.frameSeq),
+            s.sofCnt, s.eofCnt, s.rearmCnt, s.catchupCnt, s.tornCnt,
+            s.expLines, s.vts, s.gainQ10, s.lastGreenMean8,
             gC.pattern ? 1u : 0u,
             gC.probeCount, gC.frontChipId, gC.frontAddr7Found, gC.rearChipId, gC.rearAddr7Found,
             gC.vanaApid, gC.vanaWrOk ? 1u : 0u);
-        const bool runs = gC.st.active && gC.st.csidOn && gC.tfe0.va != nullptr;   // else its clocks are off
-        const uint32_t fifo = runs ? mmioRd32(gC.tfe0.va, kWm + kWmFifo) : 0u;
-        sm8845_usbcon_printf("[cam] ring: unreported=%u waits=%u silent=%u; interrupt %u: use=%u taken=%llu lost=%u in a row=%u; "
-                             "addresses given=%u left=%u\r\n",
-                             gC.st.unreportedCnt, gC.st.waitCnt, gC.st.silentCnt, kCsid0IntId, gC.st.irq ? 1u : 0u,
-                             static_cast<unsigned long long>(__atomic_load_n(&gLine.taken, __ATOMIC_ACQUIRE)), gLine.watch.lost,
-                             gLine.watch.inARow, gC.st.book.queued, fifo);
+        printStreamsLocked();
+        const bool there = gC.shmBase[0] != nullptr;
+        sm8845_usbcon_printf("[cam] picture=%u lens shading: front=%u (tries %u) rear=%u (tries %u)\r\n", gC.picture,
+                             there && shadingShare(kCamFront)->magic == otp::kShareMagic ? 1u : 0u, gC.shadingTries[kCamFront],
+                             there && shadingShare(kCamRear)->magic == otp::kShareMagic ? 1u : 0u, gC.shadingTries[kCamRear]);
     } else if (strcmp(arg, "auto") == 0) {
-        printAutoLocked();
+        sm8845_usbcon_printf("[cam] auto=%u hz=%u\r\n", gC.autoWant, gC.mains);
+        for (const StreamState &x : gC.st) {
+            IOLockLock(frameLock(x));
+            if (x.active && gC.autoEx && gC.autoEx[x.cam].begun) printAutoLocked(x, gC.autoEx[x.cam]);
+            IOLockUnlock(frameLock(x));
+        }
     } else if (strcmp(arg, "cc") == 0) {
         surveyCamCcLocked();
-    } else if (strcmp(arg, "probe front") == 0) {
-        probeSensorLocked(kCamFront);
-    } else if (strcmp(arg, "probe rear") == 0) {
-        probeSensorLocked(kCamRear);
+    } else if (strcmp(arg, "probe front") == 0 || strcmp(arg, "probe rear") == 0) {
+        const CamId cam = (arg[6] == 'f') ? kCamFront : kCamRear;
+        IOLockLock(frameLock(gC.st[cam]));
+        probeSensorLocked(cam);
+        IOLockUnlock(frameLock(gC.st[cam]));
     } else if (strcmp(arg, "stream start front") == 0) {
-        (void)startStreamLocked(kCamFront, false);
+        (void)startStreamLocked(kCamFront, gC.both != 0u, false);
     } else if (strcmp(arg, "stream start front full") == 0) {
-        (void)startStreamLocked(kCamFront, true);
+        (void)startStreamLocked(kCamFront, gC.both != 0u, true);
     } else if (strcmp(arg, "stream start rear") == 0) {
-        (void)startStreamLocked(kCamRear, false);
+        (void)startStreamLocked(kCamRear, gC.both != 0u, false);
     } else if (strcmp(arg, "stream start rear full") == 0) {
-        (void)startStreamLocked(kCamRear, true);
+        (void)startStreamLocked(kCamRear, gC.both != 0u, true);
     } else if (strcmp(arg, "pattern on") == 0) {
         gC.pattern = true;
         sm8845_usbcon_printf("[cam] pattern=1 from the next start on\r\n");
@@ -2440,7 +2540,8 @@ int cmdCam(const char *line) {
 void sampleCamHwMon(void *, Opd2515SubsysEntryV1 *out) {
     if (!out) return;
     IOLockLock(gC.lock);
-    out->health = gC.st.active ? OPD_SUBSYS_HEALTH_OK :
+    const StreamState &s = gC.st[gC.last];
+    out->health = s.active ? OPD_SUBSYS_HEALTH_OK :
                   ((gC.frontChipId == kSc820csChipId || gC.rearChipId == kSc1320csChipId)
                        ? OPD_SUBSYS_HEALTH_OK : OPD_SUBSYS_HEALTH_OFF);
     char vbuf[24];
@@ -2448,25 +2549,55 @@ void sampleCamHwMon(void *, Opd2515SubsysEntryV1 *out) {
     opd_subsys_add_kv(out, "front_id", vbuf, "");
     snprintf(vbuf, sizeof(vbuf), "0x%04x", gC.rearChipId);
     opd_subsys_add_kv(out, "rear_id", vbuf, "");
-    snprintf(vbuf, sizeof(vbuf), "%llu", static_cast<unsigned long long>(gC.st.frameSeq));
+    snprintf(vbuf, sizeof(vbuf), "%llu", static_cast<unsigned long long>(s.frameSeq));
     opd_subsys_add_kv(out, "frames", vbuf, "");
     snprintf(out->summary, sizeof(out->summary),
              "SC820CS=0x%04x SC1320CS=0x%04x %s seq=%llu",
              gC.frontChipId, gC.rearChipId,
-             gC.st.active ? (gC.st.cam == kCamFront ? "STREAM(front)" : "STREAM(rear)") : "IDLE",
-             static_cast<unsigned long long>(gC.st.frameSeq));
+             (gC.st[kCamFront].active && gC.st[kCamRear].active) ? "STREAM(front+rear)" :
+             s.active ? (s.cam == kCamFront ? "STREAM(front)" : "STREAM(rear)") : "IDLE",
+             static_cast<unsigned long long>(s.frameSeq));
     IOLockUnlock(gC.lock);
 }
 
 } // namespace
 
 // ---- C Bridge for Opd2515CameraService (IOUserClient) ----
+namespace {
+
+// The stream with this number, 0 = any that runs, with its lock held. Looks at the number without the lock first, for the other camera may
+// hold its lock through a whole start.
+StreamState *lockStream(uint32_t no) {
+    for (StreamState &s : gC.st) {
+        if (no != 0u && __atomic_load_n(&s.no, __ATOMIC_ACQUIRE) != no) continue;
+        IOLockLock(frameLock(s));
+        if (no != 0u ? s.no == no : s.active) return &s;
+        IOLockUnlock(frameLock(s));
+    }
+    return nullptr;
+}
+
+// The first ring, for programs that look at it before they start a camera.
+void refreshFirstRingLocked() {
+    (void)ensureShmAllocatedLocked();
+    const StreamState *shown = nullptr;
+    for (const StreamState &s : gC.st) {
+        if (s.engine == 0u && (!shown || s.active)) shown = &s;
+    }
+    if (!shown) return;
+    IOLockLock(frameLock(*shown));
+    updateShmHeaderLocked(*shown);
+    IOLockUnlock(frameLock(*shown));
+}
+
+} // namespace
+
 extern "C" int opd2515_camera_uc_get_caps(uint64_t out[4]) {
     if (!out || !gC.lock) return -1;
     IOLockLock(gC.lock);
-    (void)ensureShmAllocatedLocked();
-    updateShmHeaderLocked();
-    out[0] = (gC.st.active ? 1ULL : 0ULL) | (gC.pattern ? 2ULL : 0ULL);
+    refreshFirstRingLocked();
+    const bool active = gC.st[kCamFront].active || gC.st[kCamRear].active;
+    out[0] = (active ? 1ULL : 0ULL) | (gC.pattern ? 2ULL : 0ULL) | (gC.both != 0u ? kCamCapBoth : 0ULL);
     out[1] = static_cast<uint64_t>(gC.frontChipId) | (static_cast<uint64_t>(gC.rearChipId) << 16);
     out[2] = currentDisplayRotDeg();
     out[3] = kCamShmTotalBytes;
@@ -2474,88 +2605,88 @@ extern "C" int opd2515_camera_uc_get_caps(uint64_t out[4]) {
     return 0;
 }
 
-extern "C" int opd2515_camera_uc_start(uint32_t cam_id, uint32_t mode, uint64_t out[4]) {
-    if (!gC.lock || cam_id >= kCamCount) return -1;
+extern "C" int opd2515_camera_uc_start(uint32_t cam_id, uint32_t mode, uint64_t out[4], uint32_t *stream) {
+    if (!gC.lock || !out || !stream || cam_id >= kCamCount) return -1;
+    const CamId cam = static_cast<CamId>(cam_id);
     IOLockLock(gC.lock);
-    const bool fullRes = (mode == kCamModeFull);
-    const bool ok = startStreamLocked(static_cast<CamId>(cam_id), fullRes);
+    const bool ok = startStreamLocked(cam, (mode & kCamStartBeside) != 0u, (mode & ~kCamStartBeside) == kCamModeFull);
     if (ok) {
-        gC.st.clientRefCnt++;
-        if (out) {
-            out[0] = gC.st.width;
-            out[1] = gC.st.height;
-            out[2] = gC.st.stride;
-            out[3] = gC.st.slotBytes;
-        }
+        StreamState &s = gC.st[cam];
+        s.clientRefCnt++;
+        *stream = s.no;
+        out[0] = s.width;
+        out[1] = s.height;
+        out[2] = s.stride;
+        out[3] = s.slotBytes | (static_cast<uint64_t>(s.engine) << 32);
     }
     IOLockUnlock(gC.lock);
     return ok ? 0 : -2;
 }
 
-extern "C" void opd2515_camera_uc_stop(uint32_t) {
-    if (!gC.lock) return;
+extern "C" void opd2515_camera_uc_stop(uint32_t stream) {
+    if (!gC.lock || stream == 0u) return;
     IOLockLock(gC.lock);
-    if (gC.st.clientRefCnt > 0u) gC.st.clientRefCnt--;
-    if (gC.st.clientRefCnt == 0u) stopStreamLocked();
+    for (StreamState &s : gC.st) {
+        if (s.no != stream) continue;   // or it has ended meanwhile, and a later one is not ours
+        if (s.clientRefCnt > 0u) s.clientRefCnt--;
+        if (s.clientRefCnt == 0u) stopStreamLocked(s);
+    }
     IOLockUnlock(gC.lock);
 }
 
-extern "C" int opd2515_camera_uc_wait_frame(uint64_t last_seq, uint32_t timeout_ms, uint64_t out[4]) {
+extern "C" int opd2515_camera_uc_wait_frame(uint32_t stream, uint64_t last_seq, uint32_t timeout_ms, uint64_t out[4]) {
     if (!gC.lock || !out) return -1;
     if (timeout_ms > 2000u) timeout_ms = 2000u;
     uint64_t absDeadline = 0ULL;
     clock_interval_to_deadline(timeout_ms, kMillisecondScale, &absDeadline);
-    IOLockLock(gC.lock);
-    for (;;) {
-        if (!gC.st.active) {
-            IOLockUnlock(gC.lock);
-            return -2;
-        }
-        const slots::Frame f = slots::frameAfter(gC.st.book, last_seq, nowNs(), frameNsLocked());
+    StreamState *s = lockStream(stream);
+    if (!s) return -2;
+    int rc = -2;
+    while (s->active && (stream == 0u || s->no == stream)) {
+        const slots::Frame f = slots::frameAfter(s->book, last_seq, nowNs(), frameNsOf(*s));
         if (f.seq != 0u) {
             out[0] = f.seq;
             out[1] = f.slot;
             out[2] = f.at;
             out[3] = currentDisplayRotDeg();
-            IOLockUnlock(gC.lock);
-            return 0;
+            rc = 0;
+            break;
         }
-        const int w = IOLockSleepDeadline(gC.lock, &gC.st.waitToken, absDeadline, THREAD_ABORTSAFE);
-        if (w == THREAD_TIMED_OUT) {
-            IOLockUnlock(gC.lock);
-            return 1; // timeout
-        }
-        if (w == THREAD_INTERRUPTED) {
-            IOLockUnlock(gC.lock);
-            return -3;
-        }
+        const int w = IOLockSleepDeadline(frameLock(*s), &s->waitToken, absDeadline, THREAD_ABORTSAFE);
+        if (w == THREAD_TIMED_OUT) { rc = 1; break; }
+        if (w == THREAD_INTERRUPTED) { rc = -3; break; }
     }
+    IOLockUnlock(frameLock(*s));
+    return rc;
 }
 
-extern "C" int opd2515_camera_uc_get_stats(uint64_t out[4]) {
+extern "C" int opd2515_camera_uc_get_stats(uint32_t stream, uint64_t out[4]) {
     if (!gC.lock || !out) return -1;
-    IOLockLock(gC.lock);
-    out[0] = gC.st.frameSeq;
-    out[1] = gC.st.drops;
-    out[2] = gC.st.smmuBank;
-    out[3] = gC.st.smmuLastFsr;
-    IOLockUnlock(gC.lock);
+    const StreamState *s = lockStream(stream);
+    if (!s) {   // the numbers of the last run
+        s = &gC.st[gC.last];
+        IOLockLock(frameLock(*s));
+    }
+    out[0] = s->frameSeq;
+    out[1] = s->drops;
+    out[2] = gC.smmuCtx.bank;
+    out[3] = s->smmuLastFsr;
+    IOLockUnlock(frameLock(*s));
     return 0;
 }
 
-extern "C" void *opd2515_camera_uc_get_shm_desc(void) {
-    if (!gC.lock) return nullptr;
+extern "C" void *opd2515_camera_uc_get_shm_desc(uint32_t ring) {
+    if (!gC.lock || ring >= pipes::kEngineCount) return nullptr;
     IOLockLock(gC.lock);
-    (void)ensureShmAllocatedLocked();
-    updateShmHeaderLocked();
-    void *d = gC.shmDesc;
+    refreshFirstRingLocked();
+    void *d = gC.shmDesc[ring];
     IOLockUnlock(gC.lock);
     return d;
 }
 
 extern "C" void opd2515_camera_set_auto(uint32_t on) {
     if (on != 0u && !gC.autoEx) {
-        AutoExposure *a = IONewZero(AutoExposure, 1);
+        AutoExposure *a = IONewZero(AutoExposure, kCamCount);
         if (!a) return;       // the exposure goes on as without the setting
         __atomic_store_n(&gC.autoEx, a, __ATOMIC_RELEASE);
     }
@@ -2568,8 +2699,15 @@ extern "C" void opd2515_camera_init(void) {
     gC.phyExitOverride = -1;
     gC.phySelOverride  = -1;
     gC.vtsOverride     = -1;
+    gC.both            = 1u;
     gC.irqWant         = 1u;
+    gC.picture         = 39u;   // all but the even corners (64)
     gC.af.motor.range  = af::kDefaultRange;
+    for (uint32_t c = 0u; c < kCamCount; ++c) {
+        gC.st[c].cam    = static_cast<CamId>(c);
+        gC.frameLock[c] = IOLockAlloc();
+        if (!gC.frameLock[c]) return;
+    }
     gC.lock = IOLockAlloc();
     if (!gC.lock) return;
 
@@ -2599,23 +2737,28 @@ extern "C" int opd2515_camera_tap_focus(uint32_t packed) {
         if (cx > 100u || cy > 100u) return -2;
     }
     const uint32_t clean = (cx << 8) | cy;
-    __atomic_store_n(&gAfRoiPacked, clean, __ATOMIC_RELAXED);
-    __atomic_store_n(&gRoiActive, active ? 1u : 0u, __ATOMIC_RELAXED);
-    __atomic_store_n(&gAeBurstFrames, 4u, __ATOMIC_RELAXED);
-    IOLockLock(gC.lock);
+    for (Tap &t : gTap) {
+        __atomic_store_n(&t.roi, clean, __ATOMIC_RELAXED);
+        __atomic_store_n(&t.active, active ? 1u : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&t.burst, 4u, __ATOMIC_RELAXED);
+    }
+    IOLock *lock = frameLock(gC.st[kCamRear]);
+    IOLockLock(lock);
     if (rearStreamsLocked() && !gC.af.off) {
         afBeginLocked(af::kAfOn);
     }
-    IOLockUnlock(gC.lock);
+    IOLockUnlock(lock);
     return 0;
 }
 
 extern "C" uint32_t opd2515_camera_get_af_roi(void) {
-    return __atomic_load_n(&gAfRoiPacked, __ATOMIC_RELAXED);
+    return __atomic_load_n(&gTap[kCamRear].roi, __ATOMIC_RELAXED);
 }
 
+extern "C" void opd2515_camera_set_both(uint32_t on) { gC.both = on; }
 extern "C" void opd2515_camera_set_irq(uint32_t on) { gC.irqWant = on; }
 extern "C" void opd2515_camera_set_hz(uint32_t hz) { gC.mains = (hz == 50u || hz == 60u) ? hz : 0u; }
+extern "C" void opd2515_camera_set_picture(uint32_t parts) { gC.picture = parts & kCamPictureAll; }
 
 extern "C" void opd2515_camera_set_screen_off(int off) {
     if (!gC.lock || off == 0) return;
@@ -2625,13 +2768,15 @@ extern "C" void opd2515_camera_set_screen_off(int off) {
 }
 
 extern "C" void opd2515_camera_emergency_off(void) {
-    if (gC.st.wmOn && gC.tfe0.va) mmioWr32(gC.tfe0.va, kVfeWm23, 0u);
+    for (const StreamState &s : gC.st) {
+        if (s.wmOn && tfeVa(s)) mmioWr32(tfeVa(s), kVfeWm23, 0u);
+    }
     if (gC.fRst.w.va) gC.fRst.setOutput(false);
     if (gC.rRst.w.va) gC.rRst.setOutput(false);
     if (gC.vanaWrOk && gC.vanaChn.va) {
         (void)spmiWrite8(gC.vanaChn.va, 0x44u, 0x00u);
     }
     gC.pwrMask = 0u;
-    gC.st.active = false;
+    gC.st[kCamFront].active = gC.st[kCamRear].active = false;
     gC.af.motor.on = false;   // no ramp here: the supply goes with the restart
 }

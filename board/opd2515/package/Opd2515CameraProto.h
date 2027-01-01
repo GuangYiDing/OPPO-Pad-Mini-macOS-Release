@@ -76,7 +76,6 @@ constexpr uint16_t kSc820csChipId       = 0xd154u; // Front 8MP
 constexpr uint16_t kSc1320csChipId      = 0xc658u; // Rear 13MP
 constexpr uint8_t  kFrontI2cAddr7       = 0x10u;   // 8-bit 0x20
 constexpr uint8_t  kRearI2cAddr7        = 0x36u;   // 8-bit 0x6c
-constexpr uint8_t  kFrontEepromAddr7    = 0x50u;
 
 // TLMM pins (verified from live.dts + gpio_pinctrl diff).
 constexpr uint32_t kFrontSdaGpio        = 0u;   // eGPIO
@@ -443,10 +442,10 @@ static inline bool isRingBufferFrameWhole(const uint8_t *slotBase,
     return headWritten && tailWritten;
 }
 
-// Shared ring geometry (Phase 3 DMA + Phase 4 IOUserClient clientMemoryForType(0)).
+// Shared ring geometry (Phase 3 DMA + Phase 4 IOUserClient clientMemoryForType(0), and type 1 for the second camera at the same time).
 // Layout in the single IOBufferMemoryDescriptor:
 //   [0x0000000 .. 0x0001000) : Opd2515CamShmHeader (4 KiB metadata page)
-//   [0x0001000 .. 0x4001000) : 64 MiB DMA ring mapped contiguously at IOVA 0x10000000..0x14000000.
+//   [0x0001000 .. 0x4001000) : 64 MiB DMA ring mapped contiguously at IOVA 0x10000000..0x14000000, the second ring behind it.
 //     - kCamModeBinned (mode=0): 4 x 4 MiB slots (0/4/8/12 MiB) — 100% ABI-compatible with legacy pre-#388
 //       OPDCamera.systemextension clients that hardcode 4 MiB slot stride AND dynamic #388+ clients.
 //     - kCamModeFull   (mode=1): 4 x 16 MiB slots (0/16/32/48 MiB) for unbinned 13MP/8MP streaming.
@@ -491,11 +490,17 @@ static inline uint32_t resolveClientSlotBytes(uint32_t headerSlotBytes, uint64_t
 // IOUserClient externalMethod selectors (Phase 4 CMIOExtension <-> Opd2515CameraUserClient).
 enum CamUcSelector : uint32_t {
     kCamUcGetCaps   = 0u, // out[0]=flags, out[1]=frontChipId|(rearChipId<<16), out[2]=displayRotDeg, out[3]=shmBytes
-    kCamUcStart     = 1u, // in[0]=camId (0=front,1=rear), in[1]=mode (0=binned,1=full) -> out[0]=w, out[1]=h, out[2]=stride, out[3]=slotBytes
+    kCamUcStart     = 1u, // in[0]=camId (0=front,1=rear), in[1]=mode (0=binned,1=full), plus kCamStartBeside -> out[0]=w, out[1]=h, out[2]=stride, out[3]=slotBytes|(ring<<32)
     kCamUcStop      = 2u, // in[0]=camId
     kCamUcWaitFrame = 3u, // in[0]=lastSeq, in[1]=timeoutMs -> out[0]=seq, out[1]=slotIdx, out[2]=timestampNs, out[3]=displayRotDeg
     kCamUcGetStats  = 4u, // out[0]=frames, out[1]=drops, out[2]=smmuBank, out[3]=smmuFsr
 };
+
+// Both cameras at the same time. Who asks with kCamStartBeside leaves the other camera running and finds the frames in the ring that
+// kCamUcStart names, which is its type for clientMemoryForType(). Without it the other camera stops, and the ring is always the first one:
+// that is all a program knows that was made before.
+constexpr uint32_t kCamStartBeside = 1u << 8;
+constexpr uint64_t kCamCapBoth     = 1ULL << 4;   // in the flags of kCamUcGetCaps: the driver can do it, and the setting camera.both allows it
 
 struct Opd2515CamShmHeader {
     uint32_t magic;         // kCamShmMagic
@@ -518,6 +523,18 @@ struct Opd2515CamShmHeader {
     uint32_t smmuFsr;       // last observed SMMU CB FSR
     uint32_t expLines;      // current exposure lines
     uint32_t gainQ10;       // current analog gain Q10
+    uint32_t picture;       // CamPicture; 0 in kernels without the setting camera.picture
+};
+
+// Setting camera.picture: what the camera extension does with HD pictures on the CPU. Each part alone or together with others,
+// 0 = the picture as it was. 8 and 16 are free for tone and white balance, which need numbers measured for these sensors.
+enum CamPicture : uint32_t {
+    kCamPictureTime    = 1u << 0,   // less noise: average with the last pictures where nothing moves
+    kCamPictureColours = 1u << 1,   // no spots of false colour in dim light
+    kCamPictureSharp   = 1u << 2,   // sharpens without raising the noise; without it the finished picture is sharpened as with 0
+    kCamPicturePixels  = 1u << 5,   // single pixels that are always bright or dark
+    kCamPictureShading = 1u << 6,   // corners as bright and as white as the middle, from the table in the camera module
+    kCamPictureAll     = kCamPictureTime | kCamPictureColours | kCamPictureSharp | kCamPicturePixels | kCamPictureShading,
 };
 
 // ARMv8 stage-1 4 KiB L3 page descriptor for apps-smmu@0x15000000 camera DMA:

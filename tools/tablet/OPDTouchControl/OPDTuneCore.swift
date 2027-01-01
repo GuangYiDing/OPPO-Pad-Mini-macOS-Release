@@ -20,11 +20,14 @@ enum OPDTuneKey: String, CaseIterable {
     case clock12 = "clock.h12", clockChinese = "clock.zh"
     case thermalSystem = "thermal.macos"
     case torchDark = "torch.dark"
+    case cameraPicture = "camera.picture"
+    case cameraBoth = "camera.both"
 
     var stock: Int {
         switch self {
-        case .memoryAuto, .cpuAhead, .cpuDark, .sensorsSystem, .touchWake: return 1
+        case .memoryAuto, .cpuAhead, .cpuDark, .sensorsSystem, .touchWake, .cameraBoth: return 1
         case .dispPromotion: return 4 // 4 = restore kernel boot default (respects opd-dispidle=0/1)
+        case .cameraPicture: return 39
         default: return 0
         }
     }
@@ -40,7 +43,7 @@ enum OPDTuneKey: String, CaseIterable {
         case .cpuOff: return 0...125
         case .batteryEmpty: return 0...1
         case .caseMore: return 0...5
-        case .cpuAhead, .cpuBusyMiddle, .cpuDark, .memoryAuto, .memoryHigh, .sensorsSystem, .clock12, .clockChinese, .screenAodSleep, .wifiFollow, .thermalSystem, .torchDark: return 0...1
+        case .cpuAhead, .cpuBusyMiddle, .cpuDark, .memoryAuto, .memoryHigh, .sensorsSystem, .clock12, .clockChinese, .screenAodSleep, .wifiFollow, .thermalSystem, .torchDark, .cameraBoth: return 0...1
         case .dispPromotion: return 0...4
         case .cpuRamp: return 0...160
         case .cpuBackground: return 0...3322
@@ -49,6 +52,7 @@ enum OPDTuneKey: String, CaseIterable {
         case .gpuMemory, .touchWake, .screenAodStyle: return 0...2
         case .screenAod: return 0...3
         case .screenAodFrom, .screenAodTo: return 0...1439
+        case .cameraPicture: return 0...103
         }
     }
 }
