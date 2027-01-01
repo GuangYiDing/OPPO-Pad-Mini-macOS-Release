@@ -845,6 +845,7 @@ def _kpatch_watched_files(root: Path = ROOT) -> list[Path]:
         root / "board/opd2515/package/KeyStoreProbe.cpp",
         root / "board/opd2515/package/Opd2515VideoProbe.cpp",
         root / "board/opd2515/package/Opd2515Ethernet.cpp",
+        root / "board/opd2515/package/Opd2515UsbNet.cpp",
         root / "board/opd2515/package/Opd2515BtService.cpp",
         root / "board/opd2515/package/Opd2515HwMon.cpp",
         root / "board/opd2515/package/qcom_iris/kernel/VtWire.h",

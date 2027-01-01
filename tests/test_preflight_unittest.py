@@ -93,6 +93,7 @@ class Probe(unittest.TestCase):
     def test_kpatch_watched_invalidates_on_board_toml_and_legacy_display_abi(self):
         watched_real = audit._kpatch_watched_files(audit.ROOT)
         self.assertIn(audit.ROOT / "board/opd2515/board.toml", watched_real)
+        self.assertIn(audit.ROOT / "board/opd2515/package/Opd2515UsbNet.cpp", watched_real)
         self.assertIn(audit.ROOT / "board/opd2515/scripts/legacy-display-26C5035r.json", watched_real)
         self.assertIn(audit.ROOT / "board/opd2515/scripts/build-opd2515-drivers.py", watched_real)
         self.assertIn(audit.ROOT / "work/UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp", watched_real)
@@ -163,6 +164,19 @@ class Probe(unittest.TestCase):
                 "test_unixnu_kernel_patches", audit._kpatch_watched_files(ws), []
             )
             self.assertNotEqual(k8, k9, "Gate C cache key must invalidate when files appear in forbidden patch dirs")
+
+            usbnet_cpp = ws / "board/opd2515/package/Opd2515UsbNet.cpp"
+            usbnet_cpp.parent.mkdir(parents=True, exist_ok=True)
+            usbnet_cpp.write_text("// Opd2515UsbNet v1\n", encoding="utf-8")
+            k10 = audit._compute_cache_key(
+                "test_unixnu_kernel_patches", audit._kpatch_watched_files(ws), []
+            )
+            self.assertNotEqual(k9, k10, "Gate C cache key must invalidate when Opd2515UsbNet.cpp appears")
+            usbnet_cpp.write_text("// Opd2515UsbNet v2\n", encoding="utf-8")
+            k11 = audit._compute_cache_key(
+                "test_unixnu_kernel_patches", audit._kpatch_watched_files(ws), []
+            )
+            self.assertNotEqual(k10, k11, "Gate C cache key must invalidate when Opd2515UsbNet.cpp changes")
 
 
 if __name__ == "__main__":

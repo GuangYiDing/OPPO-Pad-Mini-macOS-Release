@@ -1,0 +1,280 @@
+Count DLIL RX stats on Skywalk compat netif interfaces without RX interception.
+
+IONetworkInterface push-TX drivers (such as OPD2515 en0, awdl0, en1, and ap1)
+do not set IFEF_TXSTART. On macOS 27.3, dlil_attach_netif_compat_nexus()
+attaches a compat netif nexus and sets IFCAP_SKYWALK, while
+dlil_attach_flowswitch_nexus() skips flowswitch attachment, so
+nx_netif_compat_catch_rx() is never called and ifp->if_input_dlil remains
+dlil_input_handler.
+
+Because dlil_input_sync(), dlil_input_thread_cont(), and LPW accounting in
+dlil_input_packet_list_common() previously skipped RX stats solely on
+(ifp->if_capabilities & IFCAP_SKYWALK), interfaces whose RX path was never
+intercepted by Skywalk reported permanent zero Ipkts/Ibytes.
+
+Split Skywalk-already-counted flowswitch delivery (fsw_host_sendup()) onto
+dlil_input_skywalk_handler() (count_stats=FALSE) while keeping direct
+ifnet_input_common() delivery on dlil_input_handler()
+(count_stats=!(if_eflags & IFEF_SKYWALK_NATIVE)). This attributes RX packet and
+byte stats strictly by the packet's actual receive path with zero races across
+concurrent Skywalk attach/detach transitions (and counts compat-netif LPW
+packets on the same path). When count_stats is FALSE but DLIL burst-limit queue
+trimming drops packets locally, still record only those newly dropped packets
+in dlth_stats.dropped without double-counting upstream packets or bytes.
+Synchronize in dlil_input_sync(), dlil_input_async() (main input thread), and
+dlil_input_thread_cont() whenever !(if_capabilities & IFCAP_SKYWALK) or
+dlil_input_stats_pending(inp) is true.
+
+diff --git a/bsd/net/dlil.h b/bsd/net/dlil.h
+--- a/bsd/net/dlil.h
++++ b/bsd/net/dlil.h
+@@ -435,6 +435,9 @@ extern errno_t dlil_input_handler(struct ifnet *, struct mbuf *,
+ extern void dlil_ifclassq_setup(struct ifnet *, struct ifclassq *);
+ 
+ #if SKYWALK
++extern errno_t dlil_input_skywalk_handler(struct ifnet *, struct mbuf *,
++    struct mbuf *, const struct ifnet_stat_increment_param *,
++    boolean_t, struct thread *);
+ extern errno_t dlil_set_input_handler(struct ifnet *ifp, dlil_input_func fn);
+ extern errno_t dlil_set_output_handler(struct ifnet *ifp, dlil_output_func fn);
+ extern void dlil_reset_input_handler(struct ifnet *ifp);
+diff --git a/bsd/net/dlil_input.c b/bsd/net/dlil_input.c
+--- a/bsd/net/dlil_input.c
++++ b/bsd/net/dlil_input.c
+@@ -56,7 +56,9 @@ struct timespec dlil_dbgrate = { .tv_sec = 1, .tv_nsec = 0 };
+ 
+ extern void proto_input_run(void);
+ 
++static errno_t dlil_input_async_common(struct dlil_threading_info *inp, struct ifnet *ifp, struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s, boolean_t poll, struct thread *tp, boolean_t count_stats);
+ static errno_t dlil_input_async(struct dlil_threading_info *inp, struct ifnet *ifp, struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s, boolean_t poll, struct thread *tp);
++static errno_t dlil_input_sync_common(struct dlil_threading_info *inp, struct ifnet *ifp, struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s, boolean_t poll, struct thread *tp, boolean_t count_stats);
+ static errno_t dlil_input_sync(struct dlil_threading_info *inp, struct ifnet *ifp, struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s, boolean_t poll, struct thread *tp);
+ static void dlil_input_cksum_dbg(struct ifnet *ifp, struct mbuf *m, char *frame_header, protocol_family_t pf);
+ static void dlil_input_packet_list_common(struct ifnet *, mbuf_ref_t, u_int32_t, ifnet_model_t, boolean_t);
+@@ -276,10 +278,21 @@ dlil_is_rxpoll_input(thread_continue_t func)
+ 	return func == dlil_rxpoll_input_thread_func;
+ }
+ 
+-errno_t
+-dlil_input_handler(struct ifnet *ifp, struct mbuf *m_head,
++#if SKYWALK
++static inline boolean_t
++dlil_input_stats_pending(const struct dlil_threading_info *inp)
++{
++	const struct ifnet_stat_increment_param *s = &inp->dlth_stats;
++	return s->packets_in != 0 || s->bytes_in != 0 || s->errors_in != 0 ||
++	       s->packets_out != 0 || s->bytes_out != 0 || s->errors_out != 0 ||
++	       s->collisions != 0 || s->dropped != 0;
++}
++#endif /* SKYWALK */
++
++static errno_t
++dlil_input_handler_common(struct ifnet *ifp, struct mbuf *m_head,
+     struct mbuf *m_tail, const struct ifnet_stat_increment_param *s,
+-    boolean_t poll, struct thread *tp)
++    boolean_t poll, struct thread *tp, boolean_t count_stats)
+ {
+ 	dlil_threading_info_ref_t inp = ifp->if_inp;
+ 
+@@ -289,14 +302,41 @@ dlil_input_handler(struct ifnet *ifp, struct mbuf *m_head,
+ 
+ #if (DEVELOPMENT || DEBUG)
+ 	if (__improbable(net_thread_is_marked(NET_THREAD_SYNC_RX))) {
+-		return dlil_input_sync(inp, ifp, m_head, m_tail, s, poll, tp);
++		return dlil_input_sync_common(inp, ifp, m_head, m_tail, s, poll, tp, count_stats);
+ 	} else
+ #endif /* (DEVELOPMENT || DEBUG) */
+-	{
++	if (inp->dlth_strategy == dlil_input_async) {
++		return dlil_input_async_common(inp, ifp, m_head, m_tail, s, poll, tp, count_stats);
++	} else if (inp->dlth_strategy == dlil_input_sync) {
++		return dlil_input_sync_common(inp, ifp, m_head, m_tail, s, poll, tp, count_stats);
++	} else {
+ 		return inp->dlth_strategy(inp, ifp, m_head, m_tail, s, poll, tp);
+ 	}
+ }
+ 
++errno_t
++dlil_input_handler(struct ifnet *ifp, struct mbuf *m_head,
++    struct mbuf *m_tail, const struct ifnet_stat_increment_param *s,
++    boolean_t poll, struct thread *tp)
++{
++#if SKYWALK
++	const boolean_t count_stats = !(ifp->if_eflags & IFEF_SKYWALK_NATIVE);
++#else
++	const boolean_t count_stats = TRUE;
++#endif /* SKYWALK */
++	return dlil_input_handler_common(ifp, m_head, m_tail, s, poll, tp, count_stats);
++}
++
++#if SKYWALK
++errno_t
++dlil_input_skywalk_handler(struct ifnet *ifp, struct mbuf *m_head,
++    struct mbuf *m_tail, const struct ifnet_stat_increment_param *s,
++    boolean_t poll, struct thread *tp)
++{
++	return dlil_input_handler_common(ifp, m_head, m_tail, s, poll, tp, FALSE);
++}
++#endif /* SKYWALK */
++
+ __private_extern__ void
+ dlil_input_packet_list(struct ifnet *ifp, struct mbuf *m)
+ {
+@@ -357,10 +397,20 @@ dlil_input_async(struct dlil_threading_info *inp,
+     struct ifnet *ifp, struct mbuf *m_head, struct mbuf *m_tail,
+     const struct ifnet_stat_increment_param *s, boolean_t poll,
+     struct thread *tp)
++{
++	return dlil_input_async_common(inp, ifp, m_head, m_tail, s, poll, tp, TRUE);
++}
++
++static errno_t
++dlil_input_async_common(struct dlil_threading_info *inp,
++    struct ifnet *ifp, struct mbuf *m_head, struct mbuf *m_tail,
++    const struct ifnet_stat_increment_param *s, boolean_t poll,
++    struct thread *tp, boolean_t count_stats)
+ {
+ 	u_int32_t m_cnt = s->packets_in;
+ 	u_int32_t m_size = s->bytes_in;
+ 	boolean_t notify = FALSE;
++	u_int32_t trim_dropped = 0;
+ 	struct ifnet_stat_increment_param s_adj = *s;
+ 	dlil_freeq_t freeq;
+ 	MBUFQ_INIT(&freeq);
+@@ -422,7 +472,7 @@ dlil_input_async(struct dlil_threading_info *inp,
+ 		_addq_multi(input_queue, &head, &tail, m_cnt, m_size);
+ 
+ 		if (MBUF_QUEUE_IS_OVERCOMMITTED(input_queue)) {
+-			dlil_trim_overcomitted_queue_locked(input_queue, &freeq, &s_adj);
++			trim_dropped = dlil_trim_overcomitted_queue_locked(input_queue, &freeq, &s_adj);
+ 			inp->dlth_trim_pkts_dropped += s_adj.dropped;
+ 			inp->dlth_trim_cnt += 1;
+ 
+@@ -470,7 +520,21 @@ dlil_input_async(struct dlil_threading_info *inp,
+ #endif /* IFNET_INPUT_SANITY_CHK */
+ 
+ 	/* NOTE: use the adjusted parameter, vs the original one */
+-	dlil_input_stats_add(&s_adj, inp, ifp, poll);
++	if (count_stats) {
++		dlil_input_stats_add(&s_adj, inp, ifp, poll);
++#if SKYWALK
++		if ((ifp->if_capabilities & IFCAP_SKYWALK) &&
++		    __improbable(is_net_lpw_mode()) && s_adj.packets_in > 0) {
++			os_atomic_add(&ifp->if_data.ifi_lpw_ipackets, s_adj.packets_in, relaxed);
++			os_atomic_add(&if_ports_used_stats.ifpu_lpw_rx_packets, s_adj.packets_in, relaxed);
++		}
++#endif /* SKYWALK */
++	} else if (__improbable(trim_dropped != 0)) {
++		struct ifnet_stat_increment_param s_drop;
++		bzero(&s_drop, sizeof(s_drop));
++		s_drop.dropped = trim_dropped;
++		dlil_input_stats_add(&s_drop, inp, ifp, poll);
++	}
+ 	/*
+ 	 * If we're using the main input thread, synchronize the
+ 	 * stats now since we have the interface context.  All
+@@ -478,6 +542,9 @@ dlil_input_async(struct dlil_threading_info *inp,
+ 	 * have their stats synchronized there.
+ 	 */
+ 	if (inp == dlil_main_input_thread) {
++#if SKYWALK
++		if (!(ifp->if_capabilities & IFCAP_SKYWALK) || dlil_input_stats_pending(inp))
++#endif /* SKYWALK */
+ 		notify = dlil_input_stats_sync(ifp, inp);
+ 	}
+ 
+@@ -504,11 +571,21 @@ dlil_input_sync(struct dlil_threading_info *inp,
+     struct ifnet *ifp, struct mbuf *m_head, struct mbuf *m_tail,
+     const struct ifnet_stat_increment_param *s, boolean_t poll,
+     struct thread *tp)
++{
++	return dlil_input_sync_common(inp, ifp, m_head, m_tail, s, poll, tp, TRUE);
++}
++
++static errno_t
++dlil_input_sync_common(struct dlil_threading_info *inp,
++    struct ifnet *ifp, struct mbuf *m_head, struct mbuf *m_tail,
++    const struct ifnet_stat_increment_param *s, boolean_t poll,
++    struct thread *tp, boolean_t count_stats)
+ {
+ #pragma unused(tp)
+ 	u_int32_t m_cnt = s->packets_in;
+ 	u_int32_t m_size = s->bytes_in;
+ 	boolean_t notify = FALSE;
++	u_int32_t trim_dropped = 0;
+ 	classq_pkt_t head, tail;
+ 	struct ifnet_stat_increment_param s_adj = *s;
+ 	dlil_freeq_t freeq;
+@@ -528,7 +605,7 @@ dlil_input_sync(struct dlil_threading_info *inp,
+ 	_addq_multi(&inp->dlth_pkts, &head, &tail, m_cnt, m_size);
+ 
+ 	if (MBUF_QUEUE_IS_OVERCOMMITTED(&inp->dlth_pkts)) {
+-		dlil_trim_overcomitted_queue_locked(&inp->dlth_pkts, &freeq, &s_adj);
++		trim_dropped = dlil_trim_overcomitted_queue_locked(&inp->dlth_pkts, &freeq, &s_adj);
+ 		inp->dlth_trim_pkts_dropped += s_adj.dropped;
+ 		inp->dlth_trim_cnt += 1;
+ 
+@@ -570,18 +647,31 @@ dlil_input_sync(struct dlil_threading_info *inp,
+ #endif /* IFNET_INPUT_SANITY_CHK */
+ 
+ 	/* NOTE: use the adjusted parameter, vs the original one */
+-	dlil_input_stats_add(&s_adj, inp, ifp, poll);
++	if (count_stats) {
++		dlil_input_stats_add(&s_adj, inp, ifp, poll);
++#if SKYWALK
++		if ((ifp->if_capabilities & IFCAP_SKYWALK) &&
++		    __improbable(is_net_lpw_mode()) && s_adj.packets_in > 0) {
++			os_atomic_add(&ifp->if_data.ifi_lpw_ipackets, s_adj.packets_in, relaxed);
++			os_atomic_add(&if_ports_used_stats.ifpu_lpw_rx_packets, s_adj.packets_in, relaxed);
++		}
++#endif /* SKYWALK */
++	} else if (__improbable(trim_dropped != 0)) {
++		struct ifnet_stat_increment_param s_drop;
++		bzero(&s_drop, sizeof(s_drop));
++		s_drop.dropped = trim_dropped;
++		dlil_input_stats_add(&s_drop, inp, ifp, poll);
++	}
+ 
+ 	m_cnt = qlen(&inp->dlth_pkts);
+ 	_getq_all(&inp->dlth_pkts, &head, NULL, NULL, NULL);
+ 
+ #if SKYWALK
+ 	/*
+-	 * If this interface is attached to a netif nexus,
+-	 * the stats are already incremented there; otherwise
+-	 * do it here.
++	 * Synchronize stats for non-Skywalk interfaces or whenever uncounted
++	 * compat-netif packets were accumulated on this input thread.
+ 	 */
+-	if (!(ifp->if_capabilities & IFCAP_SKYWALK))
++	if (!(ifp->if_capabilities & IFCAP_SKYWALK) || dlil_input_stats_pending(inp))
+ #endif /* SKYWALK */
+ 	notify = dlil_input_stats_sync(ifp, inp);
+ 
+@@ -1228,11 +1318,10 @@ dlil_input_thread_cont(void *v, wait_result_t wres)
+ 
+ #if SKYWALK
+ 		/*
+-		 * If this interface is attached to a netif nexus,
+-		 * the stats are already incremented there; otherwise
+-		 * do it here.
++		 * Synchronize stats for non-Skywalk interfaces or whenever uncounted
++		 * compat-netif packets were accumulated on this input thread.
+ 		 */
+-		if (!(ifp->if_capabilities & IFCAP_SKYWALK))
++		if (!(ifp->if_capabilities & IFCAP_SKYWALK) || dlil_input_stats_pending(inp))
+ #endif /* SKYWALK */
+ 		notify = dlil_input_stats_sync(ifp, inp);
+ 
+diff --git a/bsd/skywalk/nexus/flowswitch/fsw_dp.c b/bsd/skywalk/nexus/flowswitch/fsw_dp.c
+--- a/bsd/skywalk/nexus/flowswitch/fsw_dp.c
++++ b/bsd/skywalk/nexus/flowswitch/fsw_dp.c
+@@ -1602,7 +1602,7 @@ fsw_host_sendup(struct ifnet *ifp, struct mbufq *host_mq)
+ 	bzero(&s, sizeof(s));
+ 	s.packets_in = host_mq->count;
+ 	s.bytes_in = host_mq->bytes;
+-	dlil_input_handler(ifp, mbufq_first(host_mq), mbufq_last(host_mq), &s, FALSE, NULL);
++	dlil_input_skywalk_handler(ifp, mbufq_first(host_mq), mbufq_last(host_mq), &s, FALSE, NULL);
+ }
+ 
+ void

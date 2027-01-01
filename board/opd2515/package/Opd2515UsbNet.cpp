@@ -70,6 +70,9 @@ class Opd2515UsbNet : public IOEthernetController {
     uint8_t                fAddress[6] = {};
     volatile uint32_t      fEnabled   = 0;
     volatile uint32_t      fStopping  = 0;
+    volatile uint32_t      fRxRunning = 0;
+    volatile uint32_t      fStatusUsers = 0;
+    volatile uint32_t      fLinkOps   = 0;
     uint64_t               fTxCalls   = 0;
     uint64_t               fRxDelivered = 0;
     uint64_t               fRxErrs    = 0;
@@ -78,7 +81,9 @@ class Opd2515UsbNet : public IOEthernetController {
     uint32_t               fLastRxLen = 0;
 
     static void rxWorkerEntry(void *arg, wait_result_t) {
-        static_cast<Opd2515UsbNet *>(arg)->rxLoop();
+        auto *self = static_cast<Opd2515UsbNet *>(arg);
+        self->rxLoop();
+        __atomic_store_n(&self->fRxRunning, 0u, __ATOMIC_RELEASE);
         thread_terminate(current_thread());
     }
 
@@ -92,7 +97,7 @@ class Opd2515UsbNet : public IOEthernetController {
                 continue;
             }
             uint32_t batch = 0;
-            while (batch < 16u) {
+            while (batch < 16u && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
                 uint32_t len = sm8845_usbnet_rx(fRxBuf, kUsbNetFrameCap);
                 if (len < 14u) break;
                 mbuf_t m = allocatePacket(len);
@@ -104,10 +109,15 @@ class Opd2515UsbNet : public IOEthernetController {
                 }
                 fLastRxEth = static_cast<uint16_t>((fRxBuf[12] << 8) | fRxBuf[13]);
                 fLastRxLen = len;
-                fInterface->inputPacket(m, len);
+                // Queue + flushInputQueue() uses IONetworkInterface::pushInputQueue() (zero-initialized
+                // member _inputDeltas) instead of pushInputPacket(), whose stack inputDeltas.dropped is
+                // left uninitialized (0xaaaaaaaa) in macOS 27.3 26C5035r IONetworkingFamily.
+                fInterface->inputPacket(m, len, IONetworkInterface::kInputOptionQueuePacket);
                 fRxDelivered++;
                 batch++;
             }
+            if (batch > 0u) (void)fInterface->flushInputQueue();
+            if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) break;
             empty = batch > 0u ? 0u : empty < 1000u ? empty + 1u : empty;
             const uint32_t quietMs = (empty >= 250u) ? opd2515_quiet_delay_ms(2u) : 0u;
             // Nothing for two seconds: 16 ms. The console thread puts at most one frame a millisecond into the ring of 32.
@@ -130,39 +140,77 @@ public:
     }
 
     IOReturn enable(IONetworkInterface *) override {
+        if (fTxLock) IOLockLock(fTxLock);
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fInterface) {
+            if (fTxLock) IOLockUnlock(fTxLock);
+            return kIOReturnOffline;
+        }
         __atomic_store_n(&fEnabled, 1u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&fLinkOps, 1u, __ATOMIC_ACQ_REL);
+        if (fTxLock) IOLockUnlock(fTxLock);
         setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, fMedium, kUsbNetLinkSpeedBps);
+        __atomic_sub_fetch(&fLinkOps, 1u, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
     }
 
     IOReturn disable(IONetworkInterface *) override {
+        if (fTxLock) IOLockLock(fTxLock);
         __atomic_store_n(&fEnabled, 0u, __ATOMIC_RELEASE);
-        setLinkStatus(kIONetworkLinkValid, nullptr);
+        const bool runLink = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u && fInterface != nullptr);
+        if (runLink) __atomic_add_fetch(&fLinkOps, 1u, __ATOMIC_ACQ_REL);
+        if (fTxLock) IOLockUnlock(fTxLock);
+        if (runLink) {
+            setLinkStatus(kIONetworkLinkValid, nullptr);
+            __atomic_sub_fetch(&fLinkOps, 1u, __ATOMIC_RELEASE);
+        }
         return kIOReturnSuccess;
     }
 
     // Return Darwin errno_t directly (0, ENOBUFS, EINVAL), never kIOReturnOutputDropped (1 == EPERM).
     UInt32 outputPacket(mbuf_t packet, void *) override {
         if (!packet) return EINVAL;
+        if (!fTxLock) {
+            freePacket(packet);
+            return ENOBUFS;
+        }
+        IOLockLock(fTxLock);
         fTxCalls++;
-        if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fTxBuf || !fTxLock || !sm8845_usbnet_active()) {
+        const bool stopping = __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u;
+        IOEthernetInterface *iface = fInterface;
+        ifnet_t ifp = (!stopping && iface) ? iface->getIfnet() : nullptr;
+        if (stopping || !__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !iface || !fTxBuf || !sm8845_usbnet_active()) {
+            if (ifp) ifnet_stat_increment_out(ifp, 0u, 0u, 1u);
+            IOLockUnlock(fTxLock);
             freePacket(packet);
             return ENOBUFS;
         }
         size_t total = mbuf_pkthdr_len(packet);
         if (total < 14u || total > kUsbNetFrameCap) {
+            if (ifp) ifnet_stat_increment_out(ifp, 0u, 0u, 1u);
+            IOLockUnlock(fTxLock);
             freePacket(packet);
             return EINVAL;
         }
-        IOLockLock(fTxLock);
         int sent = 0;
         if (mbuf_copydata(packet, 0, total, fTxBuf) == 0) {
             fLastTxEth = static_cast<uint16_t>((fTxBuf[12] << 8) | fTxBuf[13]);
             sent = sm8845_usbnet_tx(fTxBuf, static_cast<uint32_t>(total));
         }
+        if (ifp) {
+            // IONetworkInterface::if_output() counts Obytes only under the push output model.
+            ifnet_stat_increment_out(ifp, sent ? 1u : 0u, 0u, sent ? 0u : 1u);
+        }
         IOLockUnlock(fTxLock);
         freePacket(packet);
         return sent ? 0u : static_cast<UInt32>(ENOBUFS);
+    }
+
+    void beginStatusRead() { __atomic_add_fetch(&fStatusUsers, 1u, __ATOMIC_ACQ_REL); }
+    void endStatusRead() { __atomic_sub_fetch(&fStatusUsers, 1u, __ATOMIC_RELEASE); }
+    void waitStatusReadersDrain() {
+        while (__atomic_load_n(&fStatusUsers, __ATOMIC_ACQUIRE) != 0u) {
+            IOSleep(1u);
+        }
     }
 
     void printStatus() const {
@@ -213,14 +261,65 @@ public:
 
 OSDefineMetaClassAndStructors(Opd2515UsbNet, IOEthernetController)
 
-static Opd2515UsbNet *volatile gUsbNetController = nullptr;
+static IOLock *volatile gUsbNetCtrlLock = nullptr;
+static Opd2515UsbNet *gUsbNetController = nullptr;
+
+static IOLock *ensureUsbNetCtrlLock() {
+    IOLock *l = __atomic_load_n(&gUsbNetCtrlLock, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&gUsbNetCtrlLock, &expected, fresh, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOLockFree(fresh);
+        return expected;
+    }
+    return fresh;
+}
+
+static Opd2515UsbNet *acquireUsbNetController() {
+    IOLock *l = __atomic_load_n(&gUsbNetCtrlLock, __ATOMIC_ACQUIRE);
+    if (!l) return nullptr;
+    IOLockLock(l);
+    Opd2515UsbNet *c = gUsbNetController;
+    if (c) c->beginStatusRead();
+    IOLockUnlock(l);
+    return c;
+}
+
+static void releaseUsbNetController(Opd2515UsbNet *c) {
+    if (c) c->endStatusRead();
+}
+
+static void publishUsbNetController(Opd2515UsbNet *c) {
+    IOLock *l = ensureUsbNetCtrlLock();
+    if (!l) return;
+    IOLockLock(l);
+    gUsbNetController = c;
+    IOLockUnlock(l);
+}
+
+static void unpublishUsbNetController(Opd2515UsbNet *c) {
+    IOLock *l = __atomic_load_n(&gUsbNetCtrlLock, __ATOMIC_ACQUIRE);
+    if (l) {
+        IOLockLock(l);
+        if (gUsbNetController == c) gUsbNetController = nullptr;
+        IOLockUnlock(l);
+    }
+    if (c) c->waitStatusReadersDrain();
+}
 
 static int opd2515UsbNetCmd(const char *line) {
     if (strcmp(line, "usbnet") != 0 && strncmp(line, "usbnet ", 7) != 0) return 0;
-    Opd2515UsbNet *c = __atomic_load_n(&gUsbNetController, __ATOMIC_ACQUIRE);
+    Opd2515UsbNet *c = acquireUsbNetController();
     sm8845_usbcon_printf("\r\n");
-    if (c) c->printStatus();
-    else sm8845_usbcon_printf("[net] en1 (USB-C ECM) not started (state=%d)\r\n", opd2515_usbnet_state);
+    if (c) {
+        c->printStatus();
+        releaseUsbNetController(c);
+    } else {
+        sm8845_usbcon_printf("[net] en1 (USB-C ECM) not started (state=%d)\r\n", opd2515_usbnet_state);
+    }
     return 1;
 }
 
@@ -228,10 +327,18 @@ bool Opd2515UsbNet::start(IOService *provider) {
     memcpy(fAddress, kUsbNetMac, sizeof(fAddress));
     if (!IOEthernetController::start(provider)) return false;
 
-    fTxLock = IOLockAlloc();
-    fTxBuf = static_cast<uint8_t *>(IOMallocData(kUsbNetFrameCap));
-    fRxBuf = static_cast<uint8_t *>(IOMallocData(kUsbNetFrameCap));
-    if (!fTxLock || !fTxBuf || !fRxBuf) return false;
+    __atomic_store_n(&fEnabled, 0u, __ATOMIC_RELEASE);
+    if (!ensureUsbNetCtrlLock()) {
+        IOEthernetController::stop(provider);
+        return false;
+    }
+    if (!fTxLock) fTxLock = IOLockAlloc();
+    if (!fTxBuf) fTxBuf = static_cast<uint8_t *>(IOMallocData(kUsbNetFrameCap));
+    if (!fRxBuf) fRxBuf = static_cast<uint8_t *>(IOMallocData(kUsbNetFrameCap));
+    if (!fTxLock || !fTxBuf || !fRxBuf) {
+        IOEthernetController::stop(provider);
+        return false;
+    }
 
     OSDictionary *media = OSDictionary::withCapacity(1);
     IONetworkMedium *autoMed = IONetworkMedium::medium(
@@ -241,7 +348,10 @@ bool Opd2515UsbNet::start(IOService *provider) {
     fMedium = ok ? IONetworkMedium::getMediumWithType(getMediumDictionary(), autoMed->getType()) : nullptr;
     OSSafeReleaseNULL(autoMed);
     OSSafeReleaseNULL(media);
-    if (!ok || !fMedium || !setSelectedMedium(fMedium)) return false;
+    if (!ok || !fMedium || !setSelectedMedium(fMedium)) {
+        IOEthernetController::stop(provider);
+        return false;
+    }
 
     setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, fMedium, kUsbNetLinkSpeedBps);
     setProperty("IOBuiltin", false);
@@ -254,18 +364,34 @@ bool Opd2515UsbNet::start(IOService *provider) {
     }
 
     if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&fInterface), false)) {
+        IOEthernetController::stop(provider);
         return false;
     }
     fInterface->setProperty("IOBuiltin", false);
     fInterface->setProperty("IOInterfaceName", "en1");
-    fInterface->registerService();
-    __atomic_store_n(&gUsbNetController, this, __ATOMIC_RELEASE);
-    sm8845_usbcon_register_cmd(opd2515UsbNetCmd);
 
+    __atomic_store_n(&fStopping, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&fRxRunning, 1u, __ATOMIC_RELEASE);
     thread_t rxTh = nullptr;
-    if (kernel_thread_start(rxWorkerEntry, this, &rxTh) == KERN_SUCCESS) {
-        thread_deallocate(rxTh);
+    if (kernel_thread_start(rxWorkerEntry, this, &rxTh) != KERN_SUCCESS) {
+        __atomic_store_n(&fRxRunning, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
+        IOLockLock(fTxLock);
+        IOEthernetInterface *iface = fInterface;
+        fInterface = nullptr;
+        IOLockUnlock(fTxLock);
+        if (iface) {
+            detachInterface(iface);
+            OSSafeReleaseNULL(iface);
+        }
+        IOEthernetController::stop(provider);
+        return false;
     }
+    thread_deallocate(rxTh);
+
+    fInterface->registerService();
+    publishUsbNetController(this);
+    sm8845_usbcon_register_cmd(opd2515UsbNetCmd);
 
     IOLog("OPD2515-UsbNet: management en1 registered (MAC %02x:%02x:%02x:%02x:%02x:%02x, IOBuiltin=false)\n",
           fAddress[0], fAddress[1], fAddress[2], fAddress[3], fAddress[4], fAddress[5]);
@@ -276,9 +402,34 @@ bool Opd2515UsbNet::start(IOService *provider) {
 
 void Opd2515UsbNet::stop(IOService *provider) {
     __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
-    if (fInterface) {
-        detachInterface(fInterface);
-        OSSafeReleaseNULL(fInterface);
+    __atomic_store_n(&fEnabled, 0u, __ATOMIC_RELEASE);
+    // Two-phase shutdown barrier (L-20):
+    // 1. Unpublish status handle and drain any active console/status reader.
+    unpublishUsbNetController(this);
+    // 2. Wait for rxWorkerEntry to finish any in-flight batch + flushInputQueue().
+    while (__atomic_load_n(&fRxRunning, __ATOMIC_ACQUIRE) != 0u) {
+        IOSleep(2u);
+    }
+    // 3. Synchronize with any in-flight outputPacket()/enable()/disable() before detaching/releasing fInterface.
+    IOEthernetInterface *iface = nullptr;
+    if (fTxLock) {
+        IOLockLock(fTxLock);
+        __atomic_store_n(&fEnabled, 0u, __ATOMIC_RELEASE);
+        iface = fInterface;
+        fInterface = nullptr;
+        IOLockUnlock(fTxLock);
+    } else {
+        iface = fInterface;
+        fInterface = nullptr;
+    }
+    // 4. Wait for any in-flight setLinkStatus() to finish before publishing link-down & detaching.
+    while (__atomic_load_n(&fLinkOps, __ATOMIC_ACQUIRE) != 0u) {
+        IOSleep(3u);
+    }
+    if (iface) {
+        setLinkStatus(kIONetworkLinkValid, nullptr);
+        detachInterface(iface);
+        OSSafeReleaseNULL(iface);
     }
     IOEthernetController::stop(provider);
 }
@@ -291,9 +442,12 @@ void Opd2515UsbNet::free() {
 }
 
 extern "C" void opd2515_usbnet_dump_status(void) {
-    Opd2515UsbNet *c = __atomic_load_n(&gUsbNetController, __ATOMIC_ACQUIRE);
-    if (c) c->printStatus();
-    else sm8845_usbcon_printf("[net] en1 (USB-C ECM) not started (state=%d)\r\n", opd2515_usbnet_state);
+    if (Opd2515UsbNet *c = acquireUsbNetController()) {
+        c->printStatus();
+        releaseUsbNetController(c);
+    } else {
+        sm8845_usbcon_printf("[net] en1 (USB-C ECM) not started (state=%d)\r\n", opd2515_usbnet_state);
+    }
 }
 
 extern "C" void opd2515_usbnet_attach_after_ionet(void) {
