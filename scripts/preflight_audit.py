@@ -907,6 +907,7 @@ def gate_c_host_unit_test(
     if suite_filter == "macos-only" and sys.platform != "darwin":
         return ["Gate C: --suite-filter macos-only requires macOS (darwin)"]
     cpp_suites = [
+        ("desktop_policy_host_test", ROOT / "tests/desktop_policy_host_test.cpp"),
         ("wifi_host_test", HOST_TEST_CPP),
         ("wifi_txpower_host_test", WIFI_TXPOWER_HOST_TEST_CPP),
         ("wifi_rate_host_test", WIFI_RATE_HOST_TEST_CPP),
@@ -2085,6 +2086,10 @@ def gate_c_host_unit_test(
             "tools/tablet/OPDTouchControl/build_and_install.sh",
             "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
         ]),
+        ("test_opd_desktop", "tests/test_opd_desktop.py", [
+            *(str(p.relative_to(ROOT)) for p in sorted((ROOT / "tools/tablet/OPDDesktop").glob("*")) if p.is_file()),
+            "board/opd2515/package/Opd2515KbdProto.h", "board/opd2515/package/Opd2515TouchGesture.h",
+        ]),
         ("test_opd_keyboard_fn_esc", "tests/test_opd_keyboard_fn_esc.py", [
             "tools/tablet/opd-keyboard-fn-esc/install.sh",
             "tools/tablet/opd-keyboard-fn-esc/opd-keyboard-fn-esc.sh",
@@ -2251,7 +2256,7 @@ def gate_c_host_unit_test(
         ),
     ):
         tpath = ROOT / test_rel
-        if run_portable and tpath.is_file():
+        if (run_portable or (run_macos and py_label == "test_opd_desktop")) and tpath.is_file():
             wpaths = [ROOT / w for w in watched_rels]
             if py_label in ("test_probe_suite", "test_verify_scenario"):
                 wpaths.extend(all_probe_steps)

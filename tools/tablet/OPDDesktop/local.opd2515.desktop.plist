@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>local.opd2515.desktop</string>
+<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>exec "$HOME/Library/Application Support/OPDDesktop/opd-desktop"</string></array>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>ThrottleInterval</key><integer>12</integer>
+<key>ProcessType</key><string>Interactive</string>
+</dict></plist>
