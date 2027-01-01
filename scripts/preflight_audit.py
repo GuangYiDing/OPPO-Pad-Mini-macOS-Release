@@ -116,6 +116,7 @@ OPD_CHIME_HOST_TEST_CPP = ROOT / "tests/opd_chime_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 AGX_MAP_PROTO_HOST_TEST_CPP = ROOT / "tests/agx_map_proto_host_test.cpp"
 GPU_JOBS_HOST_TEST_CPP = ROOT / "tests/gpu_jobs_host_test.cpp"
+GPU_CUT_OFF_HOST_TEST_CPP = ROOT / "tests/gpu_cut_off_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 AGX_NM_FALLBACK_HOST_TEST_CPP = ROOT / "tests/agx_nm_fallback_host_test.cpp"
 AGX_SURFACE_HOST_TEST_CPP = ROOT / "tests/agx_surface_host_test.cpp"
@@ -990,6 +991,7 @@ def gate_c_host_unit_test(
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
         ("agx_map_proto_host_test", AGX_MAP_PROTO_HOST_TEST_CPP),
         ("gpu_jobs_host_test", GPU_JOBS_HOST_TEST_CPP),
+        ("gpu_cut_off_host_test", GPU_CUT_OFF_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
         ("agx_nm_fallback_host_test", AGX_NM_FALLBACK_HOST_TEST_CPP),
         ("agx_surface_host_test", AGX_SURFACE_HOST_TEST_CPP),

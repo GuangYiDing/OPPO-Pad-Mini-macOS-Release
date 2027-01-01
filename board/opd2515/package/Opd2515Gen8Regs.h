@@ -58,6 +58,8 @@ constexpr uint32_t GBIF_SCACHE_CNTL1                  = 0x03c02;
 constexpr uint32_t GBIF_QSB_SIDE0                     = 0x03c03;
 constexpr uint32_t GBIF_HALT                          = 0x03c45;
 constexpr uint32_t GBIF_HALT_ACK                      = 0x03c46;
+constexpr uint32_t GBIF_REINIT_ENABLE                 = 0x03c49;
+constexpr uint32_t GBIF_REINIT_DONE                   = 0x03c4a;
 // CX-domain GBIF / GBIF_PWR performance counters (IFPC-safe, verified in msm_kgsl.ko)
 constexpr uint32_t GBIF_PERF_PWR_CNT_EN               = 0x03cc0;
 constexpr uint32_t GBIF_PERF_PWR_CNT_CLR              = 0x03cc1;
