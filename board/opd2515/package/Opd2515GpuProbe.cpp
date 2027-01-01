@@ -24,6 +24,7 @@
 #include "Opd2515Gen8Regs.h"
 #include "Opd2515PowerProto.h"
 #include "Opd2515GpuJobs.h"
+#include "Opd2515HidIdle.h"
 
 using namespace opd2515_gen8;
 
@@ -58,6 +59,7 @@ extern volatile uint64_t opd2515_ui_fast_swap_abs;
 extern volatile uint32_t opd2515_ui_swap_boost;
 extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
+extern volatile uint64_t opd2515_ui_other_abs;
 
 bool     opd2515_gpu_agx_up(void);
 int      opd2515_gpu_space_create(uint32_t *space);
@@ -1750,7 +1752,8 @@ static bool gpuIsUiActive(uint64_t nowAbs) {
     if (opd2515_buttons_is_screen_off()) return false;
     const uint64_t fastSwapAbs = __atomic_load_n(&opd2515_ui_fast_swap_abs, __ATOMIC_ACQUIRE);
     const uint64_t touchAbs    = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
-    const uint64_t hidAbs      = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+    const uint64_t hidAbs      = opd2515_hid_idle::later(__atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE),
+                                                         __atomic_load_n(&opd2515_ui_other_abs, __ATOMIC_ACQUIRE));
     uint64_t uiNs = 0ULL;
     if (fastSwapAbs != 0ULL && nowAbs > fastSwapAbs) {
         absolutetime_to_nanoseconds(nowAbs - fastSwapAbs, &uiNs);
@@ -1771,7 +1774,8 @@ static bool gpuIsUiActive(uint64_t nowAbs) {
 static bool gpuIsHandsOff(uint64_t nowAbs) {
     if (opd2515_buttons_is_screen_off()) return true;
     const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
-    const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+    const uint64_t hidAbs   = opd2515_hid_idle::later(__atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE),
+                                                      __atomic_load_n(&opd2515_ui_other_abs, __ATOMIC_ACQUIRE));
     auto recent = [&](uint64_t t, uint64_t ms) -> bool {
         if (t == 0ULL) return false;
         if (nowAbs <= t) return true;

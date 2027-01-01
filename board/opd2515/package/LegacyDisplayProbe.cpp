@@ -17,6 +17,7 @@
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
 #include "Opd2515FbSnapProto.h"
+#include "Opd2515HidIdle.h"
 #include "Opd2515PowerProto.h"
 
 extern "C" kmod_info_t g_kernel_kmod_info;
@@ -287,6 +288,7 @@ extern "C" volatile uint32_t opd2515_fb_active_exempt    = 1u;    // 1=exempt su
 extern "C" volatile uint32_t opd2515_ui_vrr_en           = 0u;    // 0=obey vsync-fixed, 1=expose 24..hz VRR range
 extern "C" volatile uint64_t opd2515_ui_touch_abs;
 extern "C" volatile uint64_t opd2515_ui_hid_abs;
+extern "C" volatile uint64_t opd2515_ui_other_abs;
 extern "C" uint32_t opd2515_power_mode_get(void);
 extern "C" int      opd2515_audio_dp_is_running(void);
 extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, uint8_t *outSuspended,
@@ -368,7 +370,8 @@ extern "C" uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs) {
     const bool powerFree = (opd2515_power_mode_get() == 2u); // kPowerFree
     if (powerFree) return 0u;
     const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
-    const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+    const uint64_t hidAbs   = opd2515_hid_idle::later(__atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE),
+                                                      __atomic_load_n(&opd2515_ui_other_abs, __ATOMIC_ACQUIRE));
     uint64_t nowNs = 0ULL, touchNs = 0ULL, hidNs = 0ULL;
     absolutetime_to_nanoseconds(nowAbs, &nowNs);
     if (touchAbs != 0ULL) absolutetime_to_nanoseconds(touchAbs, &touchNs);
