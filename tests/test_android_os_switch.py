@@ -49,7 +49,8 @@ def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
         )
         if probe.returncode:
             # Only the system stub's explicit missing-runtime result is optional.
-            if path == f"/usr/bin/{name}" and "Unable to locate a Java Runtime" in (probe.stderr or ""):
+            if ("Unable to locate a Java Runtime" in (probe.stderr or "")
+                    and Path(path).resolve() == Path("/usr/bin", name).resolve()):
                 raise unittest.SkipTest(f"JDK runtime for {name} not available on host")
             probe.check_returncode()
         resolved[name] = path
@@ -490,8 +491,10 @@ class AndroidOsSwitchTests(unittest.TestCase):
         ),
     )
     def test_jdk_stub_javac_skips_cleanly(self, _run, _which) -> None:
-        with self.assertRaises(unittest.SkipTest):
-            _require_usable_jdk_tools("javac")
+        for path in ("/usr/bin/javac", "/usr/bin/./javac"):
+            _which.return_value = path
+            with self.subTest(path=path), self.assertRaises(unittest.SkipTest):
+                _require_usable_jdk_tools("javac")
 
     @mock.patch.object(shutil, "which", return_value="/usr/bin/javac")
     @mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["javac", "-version"], 5))
