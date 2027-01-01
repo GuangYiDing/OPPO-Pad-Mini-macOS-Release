@@ -622,9 +622,7 @@ private struct OPDDockFloatMenuView: View {
     let isDark: Bool
     /// Lock screen only offers split + floating; the full-width docked keyboard is excluded.
     let lockScreenOnly: Bool
-    let isBarPinned: Bool
     let onChoose: (OPDKeyboardPresentationMode) -> Void
-    let onTogglePin: (() -> Void)?
     let onCollapseToOrb: (() -> Void)?
     let onDismiss: () -> Void
 
@@ -651,13 +649,6 @@ private struct OPDDockFloatMenuView: View {
                 .opacity(isDark ? 0.25 : 0.18)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 2)
-            if !lockScreenOnly, currentMode == .bar, let onTogglePin {
-                menuRow(icon: isBarPinned ? "pin.fill" : "pin",
-                        title: OPDL10n.s(en: "Pin Shortcut Bar", zh: "固定快捷条"),
-                        selected: isBarPinned) {
-                    onTogglePin()
-                }
-            }
             if !lockScreenOnly, currentMode == .bar, let onCollapseToOrb {
                 menuRow(icon: "circle.inset.filled", title: OPDL10n.s(en: "Floating Orb", zh: "悬浮球"), selected: false) {
                     onCollapseToOrb()
@@ -4592,21 +4583,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {
         let lockOnly = nativeLockSpaceActive
-        let canBarActions = (!lockOnly && presentationMode == .bar && !isBarMiniOrb)
+        let canCollapseOrb = (!lockOnly && presentationMode == .bar && !isBarMiniOrb)
         let view = OPDDockFloatMenuView(
             currentMode: presentationMode,
             isDark: effectiveDark,
             lockScreenOnly: lockOnly,
-            isBarPinned: isBarPinned,
             onChoose: { [weak self] mode in
                 self?.dismissPopover()
                 self?.setDefaultMode(mode)
             },
-            onTogglePin: canBarActions ? { [weak self] in
-                self?.dismissPopover()
-                self?.keyboardViewDidToggleBarPin()
-            } : nil,
-            onCollapseToOrb: canBarActions ? { [weak self] in
+            onCollapseToOrb: canCollapseOrb ? { [weak self] in
                 self?.dismissPopover()
                 self?.keyboardViewDidSetBarMiniOrb(true)
             } : nil,
@@ -4616,7 +4602,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
         )
         showNonActivatingPopover(rootView: view,
-                                 size: NSSize(width: 236, height: lockOnly ? 160 : (canBarActions ? 318 : 236)),
+                                 size: NSSize(width: 236, height: lockOnly ? 160 : (canCollapseOrb ? 276 : 236)),
                                  anchorRectInScreen: anchorRectInScreen)
     }
 
