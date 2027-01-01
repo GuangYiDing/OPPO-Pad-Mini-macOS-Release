@@ -719,6 +719,54 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 f.seek(int(off, 16))
                 self.assertEqual(f.read(len(orig) // 2).hex(), orig)
 
+    def test_vcp_removes_only_require_hardware_decoder(self) -> None:
+        # Pre-change 26C5035r VideoProcessing runtime symbol scan (unslid VAs).
+        # A separate on-disk scan uniquely mapped this code to shard .19.
+        shard, base = "dyld_shared_cache_arm64e.19", 0x1C8400000
+        enable_load, require_load = 0x1CBDB8DB8, 0x1CBDBA258
+        create = 0x1CBDBA290  # VTDecompressionSessionCreateWithOptions
+        call = require_load + 7 * 4
+        window = call - 2 * 4
+
+        # Reject any other edit from the Enable reference through session
+        # creation, even a window starting before and overlapping Enable.
+        board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
+        matches = []
+        for entry in board["payload"]["text_fixups"]:
+            name, off, before, after = entry.split(",")
+            if name != shard:
+                continue
+            va = base + int(off, 16)
+            orig = bytes.fromhex(before)
+            if va < create + 4 and va + len(orig) > enable_load:
+                matches.append((va, orig, bytes.fromhex(after)))
+        self.assertEqual([va for va, _, _ in matches], [window], "Expected only the RequireHardware call window")
+        _, orig, repl = matches[0]
+        self.assertEqual(len(orig), 16)
+        mov_dict, mov_key, bl, context = struct.unpack("<4I", orig)
+        mov = 0xAA0003E0  # MOV Xd, Xm (ORR Xd, XZR, Xm)
+        self.assertEqual(mov_dict, mov | (21 << 16))     # x0 <- x21
+        self.assertEqual(mov_key, mov | (19 << 16) | 1)  # x1 <- x19
+        self._assert_arm64_branch(call, bl, 0x1D00EFCC0, link=True)  # independently resolved CFDictionarySetValue
+        self.assertEqual(context, 0xD101A3A4)  # SUB x4, x29, #0x68
+        self.assertEqual(repl, orig[:8] + struct.pack("<I", 0xD503201F) + orig[12:])  # NOP only the BL
+
+        if cache_dir := os.environ.get("OPD_DSC_DIR"):
+            # Check the canonical ADRP/LDR pair against the observed GOT slot.
+            with (Path(cache_dir) / shard).open("rb") as f:
+                f.seek(require_load - 4 - base)
+                adrp, load, deref = struct.unpack("<3I", f.read(12))
+                f.seek(window - base)
+                self.assertEqual(f.read(len(orig)), orig)
+            self.assertEqual(adrp & 0x9F00001F, 0x90000008)  # ADRP x8
+            pages = ((adrp >> 5 & 0x7FFFF) << 2) | (adrp >> 29 & 3)
+            if pages & (1 << 20):
+                pages -= 1 << 21
+            page = ((require_load - 4) & ~0xFFF) + (pages << 12)
+            self.assertEqual(load & 0xFFC003FF, 0xF9400108)  # LDR x8, [x8, #imm]
+            self.assertEqual(page + ((load >> 10 & 0xFFF) * 8), 0x1E01861A8)  # Require GOT slot
+            self.assertEqual(deref, 0xF9400113)  # LDR x19, [x8]
+
     def test_display_rounded_corners_text_fixups_and_adt(self) -> None:
         import hashlib
 
@@ -806,13 +854,6 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         self.assertIn("dyld_shared_cache_arm64e.03,2ce675c,0010601e,00b0601e", entries)
         self.assertEqual(parsed["dyld_shared_cache_arm64e.03", appkit_offset],
                          (struct.pack("<I", 0x1E601000), struct.pack("<I", 0x1E60B000)))
-
-        # VCPDecompressionSessionCreate (26C5035r): NOP only the BL setting RequireHardware.
-        vcp = ("dyld_shared_cache_arm64e.19", 0x39BA26C)
-        self.assertIn(vcp, parsed)
-        orig, repl = parsed[vcp]
-        self.assertEqual(orig, bytes.fromhex("e00315aae10313aa93d60c95a4a301d1"))
-        self.assertEqual(repl, orig[:8] + bytes.fromhex("1f2003d5") + orig[12:])
 
         # 3. Required rounded-corner, orientation-aware Menu Bar height, ATLM cursor & DP mirroring fixups (26C5035r)
         # QuartzCore IOMFBDisplay::clone_update: allow MetalContext::copy_surface GPU fallback for Display Mirroring
