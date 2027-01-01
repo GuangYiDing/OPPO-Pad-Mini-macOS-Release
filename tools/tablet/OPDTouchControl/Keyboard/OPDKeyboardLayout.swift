@@ -73,6 +73,7 @@ enum OPDKeyRole: Equatable {
     case tab
     case space
     case globe
+    case cnEnToggle
     case emoji
     case dictation
     case japaneseMode(String)
@@ -1056,21 +1057,22 @@ enum OPDKeyboardLayoutBuilder {
         isPortrait: Bool = true,
         landscapeStyle: OPDLandscapeLayoutStyle = .comfort,
         contextKind: OPDInputContextKind = .normal,
-        keymap: OPDSystemKeymap? = nil
+        keymap: OPDSystemKeymap? = nil,
+        showCnEnToggle: Bool = false
     ) -> [[OPDKeySpec]] {
         if compact && layer != .letters {
-            return floatingSymbols(layer: layer, isChinese: isChinese, context: contextKind)
+            return floatingSymbols(layer: layer, isChinese: isChinese, context: contextKind, showCnEnToggle: showCnEnToggle)
         }
         let showDesktopSideKeys = !compact && !isPortrait && !isSplit && (landscapeStyle == .pro)
         let showArrowCluster = !compact && !isPortrait && !isSplit && (landscapeStyle == .pro)
         var baseRows: [[OPDKeySpec]]
         switch layer {
         case .letters:
-            baseRows = letterRows(isChinese: isChinese, compact: compact, showSideKeys: showDesktopSideKeys, showArrows: showArrowCluster, isPortrait: isPortrait, contextKind: contextKind)
+            baseRows = letterRows(isChinese: isChinese, compact: compact, showSideKeys: showDesktopSideKeys, showArrows: showArrowCluster, isPortrait: isPortrait, contextKind: contextKind, showCnEnToggle: showCnEnToggle)
         case .numbers:
-            baseRows = numberRows(isChinese: isChinese, compact: compact, showSideKeys: showDesktopSideKeys, showArrows: showArrowCluster, isPortrait: isPortrait, contextKind: contextKind)
+            baseRows = numberRows(isChinese: isChinese, compact: compact, showSideKeys: showDesktopSideKeys, showArrows: showArrowCluster, isPortrait: isPortrait, contextKind: contextKind, showCnEnToggle: showCnEnToggle)
         case .symbols:
-            baseRows = symbolRows(isChinese: isChinese, compact: compact, showSideKeys: showDesktopSideKeys, showArrows: showArrowCluster, isPortrait: isPortrait, contextKind: contextKind)
+            baseRows = symbolRows(isChinese: isChinese, compact: compact, showSideKeys: showDesktopSideKeys, showArrows: showArrowCluster, isPortrait: isPortrait, contextKind: contextKind, showCnEnToggle: showCnEnToggle)
         }
         if layer == .letters, let keymap, !keymap.isQWERTY {
             baseRows = keymap.localizedRows(baseRows, compact: compact)
@@ -1117,7 +1119,8 @@ enum OPDKeyboardLayoutBuilder {
         showSideKeys: Bool,
         showArrows: Bool,
         isPortrait: Bool,
-        contextKind: OPDInputContextKind
+        contextKind: OPDInputContextKind,
+        showCnEnToggle: Bool
     ) -> [[OPDKeySpec]] {
         let delete = OPDKeySpec(id: "bs", role: .backspace, style: .function, weight: showSideKeys ? 1.45 : 1.24,
                                 sfSymbol: "delete.left")
@@ -1191,12 +1194,12 @@ enum OPDKeyboardLayoutBuilder {
             role: .modifier(bit: OPDHidMod.shift, symbol: "shift", compactLabel: "⇧"),
             style: .function, weight: showSideKeys ? 1.45 : 1.24, sfSymbol: "shift"))
 
-        let r4 = bottomRow(layer: .letters, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, contextKind: contextKind)
+        let r4 = bottomRow(layer: .letters, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, contextKind: contextKind, showCnEnToggle: showCnEnToggle)
         return [r1, r2, r3, r4]
     }
 
     private static func floatingSymbols(
-        layer: OPDKeyboardLayer, isChinese: Bool, context: OPDInputContextKind
+        layer: OPDKeyboardLayer, isChinese: Bool, context: OPDInputContextKind, showCnEnToggle: Bool
     ) -> [[OPDKeySpec]] {
         let numbers = layer == .numbers
         let first: [OPDKeySpec]
@@ -1239,11 +1242,23 @@ enum OPDKeyboardLayoutBuilder {
             sym("quote", OPDHidKey.quote, false, "'"),
             OPDKeySpec(id: "bs", role: .backspace, style: .function, sfSymbol: "delete.left"),
         ]
-        return [first, second, third, floatingBottomRow(layer: layer, context: context)]
+        return [first, second, third, floatingBottomRow(layer: layer, context: context, showCnEnToggle: showCnEnToggle)]
     }
 
-    private static func floatingBottomRow(layer: OPDKeyboardLayer, context: OPDInputContextKind) -> [OPDKeySpec] {
+    private static func floatingBottomRow(layer: OPDKeyboardLayer, context: OPDInputContextKind, showCnEnToggle: Bool) -> [OPDKeySpec] {
         let letters = layer == .letters
+        if showCnEnToggle {
+            // Symmetrical 5-key bottom row: [123 (0.95)] [☺ (0.85)] [Space (1.85)] [中/英 (0.85)] [⏎ (0.95)]
+            // Left total = 1.80, Space = 1.85 (dead-center), Right total = 1.80.
+            return [
+                OPDKeySpec(id: "layer_l", role: .layerSwitch(target: letters ? .numbers : .letters,
+                                                            label: letters ? "123" : "ABC"), style: .function, weight: 0.95),
+                OPDKeySpec(id: "emoji", role: .emoji, style: .function, weight: 0.85, sfSymbol: "face.smiling"),
+                OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 1.85),
+                OPDKeySpec(id: "cnen", role: .cnEnToggle, style: .function, weight: 0.85),
+                returnKey(contextKind: context, compact: true, weight: 0.95),
+            ]
+        }
         return [
             OPDKeySpec(id: "layer_l", role: .layerSwitch(target: letters ? .numbers : .letters,
                                                         label: letters ? "123" : "ABC"), style: .function),
@@ -1295,7 +1310,8 @@ enum OPDKeyboardLayoutBuilder {
         showSideKeys: Bool,
         showArrows: Bool,
         isPortrait: Bool,
-        contextKind: OPDInputContextKind
+        contextKind: OPDInputContextKind,
+        showCnEnToggle: Bool
     ) -> [[OPDKeySpec]] {
         let r1: [OPDKeySpec] = (showSideKeys ? [
             OPDKeySpec(id: "tab", role: .tab, style: .function, weight: 1.25, sfSymbol: "arrow.right.to.line"),
@@ -1348,7 +1364,7 @@ enum OPDKeyboardLayoutBuilder {
         }
         r3.append(OPDKeySpec(id: "sym_sw3", role: .layerSwitch(target: .symbols, label: "#+="), style: .function, weight: 1.24))
 
-        return [r1, r2, r3, bottomRow(layer: .numbers, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, contextKind: contextKind)]
+        return [r1, r2, r3, bottomRow(layer: .numbers, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, contextKind: contextKind, showCnEnToggle: showCnEnToggle)]
     }
 
     private static func symbolRows(
@@ -1357,7 +1373,8 @@ enum OPDKeyboardLayoutBuilder {
         showSideKeys: Bool,
         showArrows: Bool,
         isPortrait: Bool,
-        contextKind: OPDInputContextKind
+        contextKind: OPDInputContextKind,
+        showCnEnToggle: Bool
     ) -> [[OPDKeySpec]] {
         let r1: [OPDKeySpec] = (showSideKeys ? [
             OPDKeySpec(id: "tab", role: .tab, style: .function, weight: 1.25, sfSymbol: "arrow.right.to.line"),
@@ -1410,7 +1427,7 @@ enum OPDKeyboardLayoutBuilder {
         }
         r3.append(OPDKeySpec(id: "num_sw3", role: .layerSwitch(target: .numbers, label: "123"), style: .function, weight: compact ? 1.30 : 1.30))
 
-        return [r1, r2, r3, bottomRow(layer: .symbols, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, contextKind: contextKind)]
+        return [r1, r2, r3, bottomRow(layer: .symbols, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, contextKind: contextKind, showCnEnToggle: showCnEnToggle)]
     }
 
     private static func bottomRow(
@@ -1419,12 +1436,13 @@ enum OPDKeyboardLayoutBuilder {
         isPortrait: Bool,
         showArrows: Bool,
         showDesktopMods: Bool,
-        contextKind: OPDInputContextKind
+        contextKind: OPDInputContextKind,
+        showCnEnToggle: Bool
     ) -> [OPDKeySpec] {
         let swTarget: OPDKeyboardLayer = (layer == .letters) ? .numbers : .letters
         let swLabel = (layer == .letters) ? ".?123" : "ABC"
 
-        if compact { return floatingBottomRow(layer: layer, context: contextKind) }
+        if compact { return floatingBottomRow(layer: layer, context: contextKind, showCnEnToggle: showCnEnToggle) }
 
         if isPortrait || !showArrows {
             let mode = OPDKeyRole.layerSwitch(target: swTarget, label: layer == .letters ? "123" : "ABC")
@@ -1438,14 +1456,20 @@ enum OPDKeyboardLayoutBuilder {
             } else {
                 row.append(OPDKeySpec(id: "dictation", role: .dictation, style: .function, sfSymbol: "mic"))
             }
-            row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: contextKind == .url ? 4.8 : 5.8))
+            let spaceWeight: CGFloat = showCnEnToggle
+                ? (contextKind == .url ? 3.8 : 4.8)
+                : (contextKind == .url ? 4.8 : 5.8)
+            row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: spaceWeight))
             if contextKind == .url {
                 row.append(OPDKeySpec(id: "url_sl", role: .literalText("/"), style: .function))
+            } else if showCnEnToggle && layer == .letters {
+                // Balanced 3-key left [🌐, 123, 🎙] vs 3-key right [中/英, 123, ⌨⌄] (also mirrors Split wings 5.3 vs 5.3).
+                row.append(OPDKeySpec(id: "cnen", role: .cnEnToggle, style: .function, weight: 1.0))
             } else if layer != .letters {
                 row.append(OPDKeySpec(id: "undo", role: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.z,
                                       symbol: "arrow.uturn.backward", label: ""), style: .function, sfSymbol: "arrow.uturn.backward"))
             }
-            let endWeight: CGFloat = layer == .letters ? 1.6 : 1
+            let endWeight: CGFloat = (layer == .letters && !showCnEnToggle && contextKind != .url) ? 1.6 : 1.0
             row.append(OPDKeySpec(id: "layer_r", role: mode, style: .function, weight: endWeight))
             row.append(OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: endWeight,
                                   sfSymbol: "keyboard.chevron.compact.down"))
@@ -1465,7 +1489,14 @@ enum OPDKeyboardLayoutBuilder {
                 OPDKeySpec(id: "cmd_l",  role: .modifier(bit: OPDHidMod.cmd,  symbol: "command", compactLabel: "⌘"), style: .function, weight: 0.96, sfSymbol: "command"),
             ]
         }
-        row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: showArrows ? 4.40 : 6.20))
+        let proSpaceWeight: CGFloat = showCnEnToggle
+            ? (showArrows ? 3.42 : 5.20)
+            : (showArrows ? 4.40 : 6.20)
+        row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: proSpaceWeight))
+        if showCnEnToggle {
+            // Balances 6 left keys [.?123, 🌐, ☺, ⌃, ⌥, ⌘] with 6 right keys [中/英, ←, ↑, ↓, →, ⌨⌄].
+            row.append(OPDKeySpec(id: "cnen", role: .cnEnToggle, style: .function, weight: 1.02))
+        }
         if showArrows {
             row += [
                 OPDKeySpec(id: "arr_l", role: .arrow(usage: OPDHidKey.leftArrow,  symbol: "arrow.left"),  style: .function, weight: 0.82, sfSymbol: "arrow.left"),

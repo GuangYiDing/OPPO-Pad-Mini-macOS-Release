@@ -362,7 +362,7 @@ final class OPDMultiTouchKeyView: NSView {
         let scale = window?.backingScaleFactor ?? endpointScale ?? 2.0
         var modSig = 0
         for (bit, st) in modifierTracker.states { modSig ^= (Int(bit) &* 17 &+ st.rawValue) }
-        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isShortcutBar ? 1 : 0)|\(isBarMiniOrb ? 1 : 0)|\(barEdge.rawValue)|\(barSpecialKey.rawValue)|\(barSwapOrbs ? 1 : 0)|\(barSingleKeyIDs.joined(separator: ","))|\(barComboKeyIDs.joined(separator: ","))|\(isDPadExpanded ? 1 : 0)|\(isBarPinned ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
+        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(usesExternalChineseCandidates ? 1 : 0)|\(externalImeEnglishMode ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isShortcutBar ? 1 : 0)|\(isBarMiniOrb ? 1 : 0)|\(barEdge.rawValue)|\(barSpecialKey.rawValue)|\(barSwapOrbs ? 1 : 0)|\(barSingleKeyIDs.joined(separator: ","))|\(barComboKeyIDs.joined(separator: ","))|\(isDPadExpanded ? 1 : 0)|\(isBarPinned ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
     }
 
     private func ensureStaticKeyplaneCache(shiftEngaged: Bool, cmdEngaged: Bool) -> CGImage? {
@@ -559,6 +559,7 @@ final class OPDMultiTouchKeyView: NSView {
     var currentSourceName: String = "English" {
         didSet {
             if oldValue != currentSourceName {
+                externalImeEnglishMode = false
                 invalidateKeyplaneCache()
                 needsDisplay = true
             }
@@ -613,9 +614,25 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
     /// True when a third-party Chinese IME (e.g. Doubao, WeType, Sogou, Squirrel) is active.
-    /// Allows a standalone Shift tap on the letters layer to pass straight through as a clean
-    /// HID Shift down->up (matching a physical Mac keyboard's native CN/EN switch).
-    var usesExternalChineseCandidates = false
+    /// Shows a dedicated symmetrical 中/英 toggle key on Docked / Split / Floating keyboards.
+    var usesExternalChineseCandidates = false {
+        didSet {
+            if oldValue != usesExternalChineseCandidates {
+                externalImeEnglishMode = false
+                rebuildLayout()
+            }
+        }
+    }
+    /// Visual CN/EN state for the dedicated 中/英 key when a third-party Chinese IME is active.
+    private(set) var externalImeEnglishMode: Bool = false {
+        didSet {
+            if oldValue != externalImeEnglishMode {
+                invalidateKeyplaneCache()
+                needsDisplay = true
+                syncAllLayersNow()
+            }
+        }
+    }
     var debugTouchLogging: Bool = false
 
     private func syncEngineFlags() {
@@ -1086,7 +1103,8 @@ final class OPDMultiTouchKeyView: NSView {
                 isPortrait: isPortrait,
                 landscapeStyle: landscapeStyle,
                 contextKind: inputContextKind,
-                keymap: kanaPlane ? nil : systemKeymap
+                keymap: kanaPlane ? nil : systemKeymap,
+                showCnEnToggle: usesExternalChineseCandidates && inputContextKind != .password
             )
 
             let usableH = max(b.height - padTop - padBottom - grabberH, 80)
@@ -1749,6 +1767,14 @@ final class OPDMultiTouchKeyView: NSView {
             contacts[id]?.longPressWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
 
+        case .cnEnToggle:
+            // Send a clean standalone Left Shift down on touch-down; releasing on touch-up
+            // triggers native in-IME CN/EN switching (Doubao / WeType / Sogou / Squirrel)
+            // while keeping Shift free for uppercase and Caps Lock.
+            contact.heldModBit = OPDHidMod.shift
+            contacts[id] = contact
+            syncHeldHidState()
+
         case .dismiss:
             contacts[id] = contact
             let work = DispatchWorkItem { [weak self] in
@@ -2256,13 +2282,7 @@ final class OPDMultiTouchKeyView: NSView {
                     modifierTracker.setState(.off, for: bit)
                     modifierTracker.consumeOneShots()
                 } else if !c.usedModifierAsChord {
-                    if bit == OPDHidMod.shift && usesExternalChineseCandidates && currentLayer == .letters {
-                        // Third-party Chinese IMEs toggle CN/EN on a clean Shift down -> Shift up tap.
-                        // Keep Shift off (no one-shot latch) so syncHeldHidState() immediately releases 0x02.
-                        modifierTracker.setState(.off, for: bit)
-                    } else {
-                        modifierTracker.toggleTap(bit: bit, timestamp: now)
-                    }
+                    modifierTracker.toggleTap(bit: bit, timestamp: now)
                 }
                 syncHeldHidState()
                 invalidateKeyplaneCache()
@@ -2287,6 +2307,13 @@ final class OPDMultiTouchKeyView: NSView {
                 }
             case .globe:
                 if !c.didFlick { delegate?.keyboardViewDidRequestGlobeTap() }
+
+            case .cnEnToggle:
+                syncHeldHidState()
+                if !c.didFlick {
+                    externalImeEnglishMode.toggle()
+                }
+                needFullRedraw = true
 
             case .dismiss:
                 if !c.didFlick { delegate?.keyboardViewDidRequestDismiss() }
@@ -3030,6 +3057,8 @@ final class OPDMultiTouchKeyView: NSView {
         other.landscapeStyle = landscapeStyle
         other.inputContextKind = inputContextKind
         other.isChineseActive = isChineseActive
+        other.usesExternalChineseCandidates = usesExternalChineseCandidates
+        other.externalImeEnglishMode = externalImeEnglishMode
         other.currentSourceName = currentSourceName
         other.systemKeymap = systemKeymap
         other.japaneseMode = japaneseMode
@@ -3149,6 +3178,14 @@ final class OPDMultiTouchKeyView: NSView {
         if usesAccent(cell) {
             return nsColor(pressed ? palette.accentKeyPressedBg : palette.accentKeyBg).cgColor
         }
+        if case .cnEnToggle = cell.spec.role, externalImeEnglishMode {
+            // Style B: subtle elevated keycap lift when English mode is active inside a Chinese IME.
+            if isDarkAppearance {
+                return CGColor(gray: 1, alpha: pressed ? 0.36 : 0.27)
+            } else {
+                return CGColor(gray: 1, alpha: pressed ? 0.92 : 0.98)
+            }
+        }
         return nsColor(pressed ? palette.standardKeyPressedBg : palette.standardKeyBg).cgColor
     }
 
@@ -3259,7 +3296,7 @@ final class OPDMultiTouchKeyView: NSView {
         cmdEngaged: Bool,
         scale: CGFloat
     ) -> CGImage? {
-        let key = "\(cell.frame.size)|\(currentLayer.rawValue)|\(inputContextKind.rawValue)|\(isChineseActive)|\(cell.spec.id)|\(isPressed ? 1 : 0)|\(isFlicking ? 1 : 0)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(Int((scale * 10).rounded()))"
+        let key = "\(cell.frame.size)|\(currentLayer.rawValue)|\(inputContextKind.rawValue)|\(isChineseActive)|\(usesExternalChineseCandidates ? 1 : 0)|\(externalImeEnglishMode ? 1 : 0)|\(cell.spec.id)|\(isPressed ? 1 : 0)|\(isFlicking ? 1 : 0)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(Int((scale * 10).rounded()))"
         if let hit = pressedKeyImageCache[key] { return hit }
         let w = cell.frame.width
         let h = cell.frame.height
@@ -3473,13 +3510,40 @@ final class OPDMultiTouchKeyView: NSView {
                 drawCenteredText("空白", in: gr, font: .systemFont(ofSize: 16), color: fgColor)
                 return
             }
-            let source = japaneseMode == .romaji || japaneseMode == .latin ? "あ" : currentSourceName.contains("拼音") ? "拼" : (currentSourceName == "ABC" ? "A" : currentSourceName)
+            let source: String
+            if usesExternalChineseCandidates {
+                source = externalImeEnglishMode ? "En" : "拼"
+            } else {
+                source = japaneseMode == .romaji || japaneseMode == .latin ? "あ" : currentSourceName.contains("拼音") ? "拼" : (currentSourceName == "ABC" ? "A" : currentSourceName)
+            }
             let font = NSFont.systemFont(ofSize: isCompactFloating ? 12 : 14)
             let attr: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fgColor.withAlphaComponent(0.26)]
             let size = (source as NSString).size(withAttributes: attr)
             if size.width < gr.width - 12 {
                 (source as NSString).draw(at: NSPoint(x: gr.maxX - size.width - 6, y: gr.maxY - size.height - 3), withAttributes: attr)
             }
+
+        case .cnEnToggle:
+            // WeType-style dual-weight 中/英 glyph: active language large+semibold, inactive small+muted.
+            let mainSize = min(isCompactFloating ? 13.5 : 15.5, gr.height * 0.38, gr.width * 0.34)
+            let subSize = max(9.5, mainSize * 0.72)
+            let mainFont = NSFont.systemFont(ofSize: mainSize, weight: .semibold)
+            let subFont = NSFont.systemFont(ofSize: subSize, weight: .regular)
+            let slashFont = NSFont.systemFont(ofSize: subSize * 0.92, weight: .regular)
+            let mutedColor = fgColor.withAlphaComponent(isDarkAppearance ? 0.44 : 0.42)
+            let str = NSMutableAttributedString()
+            if externalImeEnglishMode {
+                str.append(NSAttributedString(string: "中", attributes: [.font: subFont, .foregroundColor: mutedColor]))
+                str.append(NSAttributedString(string: "/", attributes: [.font: slashFont, .foregroundColor: mutedColor.withAlphaComponent(0.55)]))
+                str.append(NSAttributedString(string: "英", attributes: [.font: mainFont, .foregroundColor: fgColor]))
+            } else {
+                str.append(NSAttributedString(string: "中", attributes: [.font: mainFont, .foregroundColor: fgColor]))
+                str.append(NSAttributedString(string: "/", attributes: [.font: slashFont, .foregroundColor: mutedColor.withAlphaComponent(0.55)]))
+                str.append(NSAttributedString(string: "英", attributes: [.font: subFont, .foregroundColor: mutedColor]))
+            }
+            let sz = str.size()
+            let drawPt = NSPoint(x: gr.midX - sz.width / 2, y: gr.midY - sz.height / 2)
+            str.draw(at: drawPt)
 
         case .enter:
             if let lbl = cell.spec.secondaryHint, !lbl.isEmpty, gr.width >= 58 {
