@@ -3,6 +3,7 @@
 // C++ Opd2515TouchGesture.h / IOKit HID Feature Report kernel bridge.
 
 #import <Foundation/Foundation.h>
+#import "OPDAirplane.h"
 #import "OPDTelemetryBridge.h"
 
 NS_ASSUME_NONNULL_BEGIN

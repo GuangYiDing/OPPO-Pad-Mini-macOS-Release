@@ -507,6 +507,8 @@ struct OPDTuneSettingsView: View {
             }
             .disabled(!tune.serviceInstalled)
 
+            OPDAirplaneSection()
+
             Section(OPDL10n.s(en: "Touch", zh: "触控")) {
                 Picker(OPDL10n.s(en: "Tap screen to wake", zh: "息屏点击唤醒"), selection: Binding(get: { tune[.touchWake] }, set: { tune.set(.touchWake, $0) })) {
                     Text(OPDL10n.s(en: "Off", zh: "关闭")).tag(0)
@@ -584,6 +586,7 @@ struct OPDTuneSettingsView: View {
 struct OPDTuneQuickCard: View {
     @ObservedObject private var tune = OPDTuneStore.shared
     @ObservedObject private var hotspot = OPDHotspotStore.shared
+    @ObservedObject private var airplane = OPDAirplaneStore.shared
     let tint: Color
 
     var body: some View {
@@ -596,6 +599,8 @@ struct OPDTuneQuickCard: View {
                 row(OPDL10n.s(en: "Hotspot", zh: "热点"), symbol: "personalhotspot", note: hotspot.hint, choices: [(OPDL10n.s(en: "Off", zh: "关"), 0), (OPDL10n.s(en: "On", zh: "开"), 1)],
                     current: hotspot.status.on ? 1 : 0, usable: !hotspot.busy) { hotspot.turn($0 == 1) }
             }
+            row(OPDL10n.s(en: "Airplane mode", zh: "飞行模式"), symbol: "airplane", note: airplane.asking ? OPDL10n.s(en: "macOS asks about Bluetooth, please answer", zh: "请回答 macOS 关于蓝牙的询问") : airplane.trouble == nil ? nil : OPDL10n.s(en: "Look at Performance & Hardware", zh: "请看「性能与硬件」"),
+                choices: [(OPDL10n.s(en: "Off", zh: "关"), 0), (OPDL10n.s(en: "On", zh: "开"), 1)], current: airplane.on ? 1 : 0, usable: !airplane.busy) { airplane.turn($0 == 1) }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
