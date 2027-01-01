@@ -4395,10 +4395,33 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         barEdge = barEdge.next
     }
 
+    private func resolveEnabledMode(
+        _ preferred: OPDKeyboardPresentationMode,
+        preferNonBar: Bool = false,
+        excluding current: OPDKeyboardPresentationMode? = nil
+    ) -> OPDKeyboardPresentationMode {
+        if enabledKeyboardModes.contains(preferred), preferred != current {
+            return preferred
+        }
+        let ordered = OPDKeyboardPresentationMode.allCases.filter { enabledKeyboardModes.contains($0) }
+        if preferNonBar, let nonBar = ordered.first(where: { $0 != .bar && $0 != current }) {
+            return nonBar
+        }
+        if let other = ordered.first(where: { $0 != current }) {
+            return other
+        }
+        return ordered.first ?? preferred
+    }
+
     func keyboardViewDidRequestExpandKeyboard() {
         dismissPopover()
         isBarMiniOrb = false
-        let target = modeState.expandFromBar(isLockScreen: nativeLockSpaceActive)
+        var target = modeState.expandFromBar(isLockScreen: nativeLockSpaceActive)
+        if !nativeLockSpaceActive {
+            target = resolveEnabledMode(target, preferNonBar: true, excluding: .bar)
+            modeState.presentationMode = target
+            if target != .bar { modeState.lastFullKeyboardMode = target }
+        }
         isSyncingModeState = true
         presentationMode = target
         isSyncingModeState = false
@@ -4414,7 +4437,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             isSyncingModeState = false
             return
         }
-        let target = modeState.switchToPreviousMode(isLockScreen: false)
+        let current = presentationMode
+        var target = modeState.switchToPreviousMode(isLockScreen: false)
+        target = resolveEnabledMode(target, preferNonBar: current == .bar, excluding: current)
+        modeState.presentationMode = target
+        if target != .bar { modeState.lastFullKeyboardMode = target }
         isSyncingModeState = true
         presentationMode = target
         isSyncingModeState = false
@@ -4778,10 +4805,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             presentationMode = shrink ? .floating : .split
             return
         }
-        if shrink && presentationMode != .floating {
+        if shrink && presentationMode != .floating, enabledKeyboardModes.contains(.floating) {
             presentationMode = .floating
         } else if !shrink && presentationMode != .docked {
-            presentationMode = .docked
+            if enabledKeyboardModes.contains(.docked) {
+                presentationMode = .docked
+            } else if enabledKeyboardModes.contains(.split) {
+                presentationMode = .split
+            }
         }
     }
 
