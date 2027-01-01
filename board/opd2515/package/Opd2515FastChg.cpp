@@ -2585,7 +2585,7 @@ void diagAppendWasAndCp(uint32_t *pos) {
 
 __attribute__((noinline))
 void diagAppendBuck(uint32_t *pos) {
-    char line[128] = {};
+    char line[176] = {};
     (void)opd2515_battery_guard_line(line, sizeof(line));
     diagAppend(pos, "buck: %s\n", line);   // a question mark: not confirmed yet
     Opd2515PlugState p = {};
@@ -2815,7 +2815,7 @@ void querySoccpSummaryRo() {
                          __atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE),
                          __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE),
                          __atomic_load_n(&gFc.sessionActive, __ATOMIC_ACQUIRE));
-    char line[128] = {};
+    char line[176] = {};
     (void)opd2515_battery_guard_line(line, sizeof(line));
     sm8845_usbcon_printf("[chg] therm: cgcl=%u gate(hi=%u lo=%u) buck(%s) press=%u scr=%u\r\n",
                          gFc.cgcl.idx, gFc.gate.overTempLocked ? 1u : 0u, gFc.gate.underTempLocked ? 1u : 0u, line,

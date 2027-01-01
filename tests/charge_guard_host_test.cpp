@@ -32,7 +32,7 @@ struct Sim {
     GiveStep told = kGiveNone;
     Sim() {
         l.now = 1000000u;
-        l.screenOn = true;
+        l.screenOn = l.rules = true;
         l.iclUa = -1;
         l.s.up = l.s.plug = l.s.tempOk = true;
         l.s.socPct = 50u;
@@ -45,6 +45,7 @@ struct Sim {
         l.now += ms;
         l.newTemp = l.s.ageMs[opd2515_watch::kTemp] < ms;
         l.newCurr = l.s.ageMs[opd2515_watch::kCurr] < ms;
+        l.newVolt = l.s.ageMs[opd2515_watch::kVolt] < ms;
         events |= guardStep(g, l);
         told = giveBack(g, l, [this](uint32_t prop, int32_t val) {
             if (prop == opd2515_fastchg::kPropCpWorkStart) { assert(fw.wantMv == 0); fw.pumps = val; }
@@ -119,6 +120,457 @@ void testWarmWithoutFastCharging() {
     d.l.session = false;
     d.step();
     assert(d.fw.v[kVolt] == 4130 && d.fw.v[kCurr] == 1000000 && d.fw.v[kInput] == -1);
+}
+
+// "oplus_spec,dec-vol-cc-full-thr" = 0 200 400 600 800 1000 and "oplus_spec,dec-vol-fv-full-mv" = 0 0 20 20 40 40 (live.dts:38284-38285), taken
+// off "oplus_spec,fv-mv" of every temperature (oplus_chg_comm.c:1154), whatever is plugged in.
+void testOlderBattery() {
+    const struct { int32_t cycles, less; } kRows[] = { {0, 0}, {199, 0}, {200, 0}, {399, 0}, {400, 20}, {599, 20}, {600, 20}, {799, 20}, {800, 40}, {1000, 40}, {4999, 40},
+                                                       {5001, 40}, {-1, 40} };   // more than 5000 is no battery's number (:2486), -1: not read. The careful step
+    for (const auto &row : kRows) {
+        for (const bool wall : { true, false }) {
+            Sim s;
+            s.l.plug = true;
+            s.l.wall = wall;
+            s.l.cycles = row.cycles;
+            s.steps(2u);
+            assert(s.fw.v[kVolt] == 4490 - row.less);
+            assert(wall || row.less != 0 || !s.g.k[kVolt].used);   // a battery that is not old on a computer's port: the firmware's own stays
+            s.l.s.centiC = 3600;
+            s.step();
+            assert(s.fw.v[kVolt] == 4470 - row.less);
+            s.l.s.centiC = 4600;
+            s.step();
+            assert(s.fw.v[kVolt] == 4130 - row.less);
+            s.l.s.centiC = 4000;                                   // between the two limits of the warm band everything stays as it was
+            s.steps(2u);
+            assert(s.fw.v[kVolt] == 4130 - row.less);
+            s.l.s.centiC = 3000;
+            s.steps(2u);
+            assert(s.fw.v[kVolt] == 4490 - row.less);
+        }
+    }
+    // The number comes later than the plug: careful until then. Nothing is sent under the pumps.
+    Sim s;
+    s.l.plug = s.l.wall = true;
+    s.l.cycles = -1;
+    s.step();
+    assert(s.fw.v[kVolt] == 4450);
+    s.l.cycles = 120;
+    s.step();
+    assert(s.fw.v[kVolt] == 4490);
+    s.l.session = true;
+    s.l.cycles = 450;
+    s.steps(3u);
+    assert(s.fw.v[kVolt] == 4490);
+    s.l.session = false;
+    s.step();
+    assert(s.fw.v[kVolt] == 4470 && keepDone(s.g.k[kVolt]));
+    // Afterwards a number that is missing, impossible or smaller changes nothing, also with the next plug and after the firmware has started again.
+    for (const int32_t odd : { -1, 5001, -2147483647, 2147483647, 0, 30 }) {
+        Sim o = s;
+        o.l.cycles = odd;
+        o.steps(3u);
+        assert(o.fw.v[kVolt] == 4470);
+        o.l.plug = false;
+        o.steps(2u);
+        o.fw.restart();
+        guardAnew(o.g);
+        o.l.plug = true;
+        o.steps(3u);
+        assert(o.fw.v[kVolt] == 4470);
+    }
+}
+
+// The stock driver's own look at the voltage, with this tablet's device tree (live.dts:38287-38302) and the counts of oplus_chg_comm.c: 4600 mV
+// (:2759), "sw-over-fv-mv" 4500/4480/4140 (:1932), "fv-mv" + "hw-fv-inc-mv" 4508/4488/4148 (:1614), "sw-fv-mv" 4440/4420/4080 with 401 mA (:1481),
+// "wired-vbatdet-mv" 4390/4370/4030, and 4290 from 0 to 5 C (:2660).
+void testFull() {
+    const auto charging = [](int32_t centiC, int32_t mv, int32_t ma, uint32_t soc) {
+        Sim s;
+        s.l.plug = s.l.wall = true;
+        s.l.s.centiC = centiC;
+        s.step();
+        s.l.s.vbatMv = mv;
+        s.l.s.ibatMa = ma;
+        s.l.s.socPct = soc;
+        return s;
+    };
+    const auto looks = [](Sim &s, int32_t prop, int32_t until, int most = 40) {   // so many until the firmware has been told this
+        int n = 0;
+        while (s.fw.v[prop] != until && n < most) { s.step(); n++; }
+        return n;
+    };
+    // 4600 mV once, whatever the temperature; charged again below 4400.
+    for (const int32_t t : { 200, 3000, 4600 }) {
+        Sim s = charging(t, 4600, 500, 80u);
+        s.step();
+        assert(s.fw.v[kOutput] == 0 && (s.events & kEvFull) != 0u);
+        s.l.s.vbatMv = 4400;
+        s.steps(20u);
+        assert(s.fw.v[kOutput] == 0);
+        s.l.s.vbatMv = t == 4600 ? 4020 : 4300;
+        s.l.s.centiC = t;
+        s.step();
+        assert(s.g.full.over == false && s.fw.v[kOutput] == 1);
+    }
+    {
+        Sim s = charging(3000, 4599, 2000, 80u);
+        s.step();
+        assert(s.fw.v[kOutput] == 1);
+        s.l.s.vbatMv = 4600;                       // also when nobody knows the temperature
+        s.l.s.tempOk = false;
+        s.step();
+        assert(s.fw.v[kOutput] == 0);
+    }
+    // Above the end voltage: 8 mV lower at the third look in a row, and again at the sixth.
+    const struct { int32_t t, end, again; } kBands[] = { {200, 4490, 4290}, {3000, 4490, 4390}, {4000, 4470, 4370} };
+    for (const auto &b : kBands) {
+        for (const int32_t cycles : { 0, 500, 900 }) {
+            const int32_t end = b.end - (cycles == 900 ? 40 : cycles == 500 ? 20 : 0), again = b.again - (b.end - end);
+            Sim s = charging(b.t, end + 10, 2000, 80u);
+            s.l.cycles = cycles;
+            s.steps(50u);
+            assert(s.fw.v[kVolt] == end && s.fw.v[kOutput] == 1);
+            s.l.s.vbatMv = end + 11;
+            assert(looks(s, kVolt, end - 8) == 3 && looks(s, kVolt, end - 16) == 3);
+            for (int i = 0; i < 20; ++i) { s.l.s.vbatMv = end + 11; s.steps(2u); s.l.s.vbatMv = end + 10; s.step(); }
+            assert(s.fw.v[kVolt] == end - 16);
+            s.l.s.vbatMv = end + 18;                                    // the gauge may be wrong: 80 mV are the most
+            s.steps(100u);
+            assert(s.fw.v[kVolt] == end - 80 && s.fw.v[kOutput] == 1);
+            // Five above the end voltage + 18 mV: full. The end voltage is back, charging is not.
+            s.l.s.vbatMv = end + 19;
+            assert(looks(s, kOutput, 0) == 5 && s.fw.v[kVolt] == end);
+            s.l.s.vbatMv = again + 1;
+            s.steps(50u);
+            assert(s.fw.v[kOutput] == 0);
+            s.l.s.vbatMv = again;
+            assert(looks(s, kOutput, 1) == 6 && !s.g.full.full);
+            for (int i = 0; i < 20; ++i) { s.l.s.vbatMv = end + 19; s.steps(4u); s.l.s.vbatMv = end + 10; s.step(); }
+            assert(s.fw.v[kOutput] == 1);
+            // Near the end with little current: six, with none eleven. From 95 % on.
+            s.l.s.socPct = 95u;
+            s.l.s.vbatMv = end - 49;
+            s.l.s.ibatMa = 402;
+            s.steps(50u);
+            assert(s.fw.v[kOutput] == 1);
+            s.l.s.ibatMa = 401;
+            Sim z = s, e = s, d = s;
+            assert(looks(s, kOutput, 0) == 6);
+            z.l.s.ibatMa = 0;
+            assert(looks(z, kOutput, 0) == 11);
+            e.l.s.socPct = 94u;
+            e.steps(50u);
+            d.l.s.vbatMv = end - 50;
+            d.steps(50u);
+            assert(e.fw.v[kOutput] == 1 && d.fw.v[kOutput] == 1);
+        }
+    }
+    // Warm: full at 4130 mV means only that. At 44 C it goes on at once; and the end voltage is not lowered further.
+    {
+        Sim s = charging(4600, 4141, 800, 60u);
+        s.steps(50u);
+        assert(s.fw.v[kVolt] == 4130 && s.fw.v[kOutput] == 1);
+        Sim w = s;
+        w.l.s.centiC = 4400;
+        w.steps(3u);
+        assert(w.fw.v[kVolt] == 4470);
+        s.l.s.vbatMv = 4149;
+        assert(looks(s, kOutput, 0) == 5);
+        Sim c = s;
+        c.l.s.centiC = 4400;
+        c.step();
+        assert(c.fw.v[kOutput] == 1);
+        s.l.s.vbatMv = 4031;
+        s.steps(50u);
+        assert(s.fw.v[kOutput] == 0);
+        s.l.s.vbatMv = 4030;
+        assert(looks(s, kOutput, 1) == 6);
+    }
+    // While a charger is there everything is read twice a second. The looks stay four seconds apart, and an old reading is none.
+    {
+        Sim s = charging(3000, 4501, 2000, 80u);
+        unsigned n = 0u;
+        while (s.fw.v[kVolt] == 4490 && n < 100u) { s.step(500u); n++; }
+        assert(n >= 17u && n <= 24u);
+        Sim o = charging(3000, 4501, 2000, 80u);
+        o.l.s.ageMs[opd2515_watch::kVolt] = 6000u;
+        o.steps(50u);
+        assert(o.fw.v[kOutput] == 1 && o.fw.v[kVolt] == 4490);
+    }
+    // The pumps go up to 4560 mV: nothing is counted under them, nor while they are tried. Neither when somebody else holds the charging back.
+    for (int k = 0; k < 5; ++k) {
+        Sim s = charging(3000, 4555, 300, 97u);
+        s.l.session = k == 0;
+        s.l.trying = k == 1;
+        s.l.atLimit = k == 2;
+        s.l.userOff = k == 3;
+        s.l.plugOff = k == 4;
+        s.steps(50u);
+        assert(!s.g.full.full && s.g.full.lessMv == 0u);
+        s.l.session = s.l.trying = s.l.atLimit = s.l.userOff = s.l.plugOff = false;
+        assert(looks(s, kVolt, 4482) == 3 && looks(s, kOutput, 0) == 2);
+        // The next plug knows nothing of it.
+        s.l.plug = false;
+        s.step();
+        s.l.plug = true;
+        s.l.s.vbatMv = 4450;
+        s.l.s.ibatMa = 1000;
+        s.step();
+        assert(s.fw.v[kOutput] == 1 && s.fw.v[kVolt] == 4490);
+    }
+    // A session in between begins the count anew. Below 0 C nothing is charged and nothing is full.
+    {
+        Sim s = charging(3000, 4555, 2000, 80u);
+        s.steps(4u);
+        s.l.session = true;
+        s.step();
+        s.l.session = false;
+        assert(looks(s, kOutput, 0) == 5);
+        Sim c = charging(-500, 4300, 0, 97u);
+        c.steps(50u);
+        assert(!c.g.full.full && c.fw.v[kCurr] == 0);
+    }
+    // A computer's port: the firmware's own end voltage stays until it is too much for a battery that is not old.
+    {
+        Sim s;
+        s.l.plug = true;
+        s.steps(3u);
+        assert(!s.g.k[kVolt].used);
+        s.l.s.vbatMv = 4501;
+        assert(looks(s, kVolt, 4482) == 3);
+    }
+}
+
+// What is not read, or cannot be true, ends in less charging. The numbers beside it are testFull's.
+void testFullWithoutReadings() {
+    using opd2515_watch::kSoc;
+    const auto near = [] {                          // near the end, a charger's full current still goes in
+        Sim s;
+        s.l.plug = s.l.wall = true;
+        s.step();
+        s.l.s.vbatMv = 4480;
+        s.l.s.ibatMa = 2000;
+        s.l.s.socPct = 60u;
+        s.steps(30u);
+        assert(s.fw.v[kOutput] == 1);
+        return s;
+    };
+    // No voltage: too old, never read, the channel down, or nothing a battery can have. Half a minute, then the charging ends, but not the tablet's supply.
+    for (int k = 0; k < 6; ++k) {
+        Sim s = near();
+        const Look good = s.l;
+        const auto lose = [&] {
+            if (k == 0) s.l.s.ageMs[opd2515_watch::kVolt] = kTempAgeMs + 1u;
+            if (k == 1) s.l.s.ageMs[opd2515_watch::kVolt] = kNever;
+            if (k == 2) s.l.s.up = false;
+            if (k == 3) s.l.s.vbatMv = 0;
+            if (k == 4) s.l.s.vbatMv = 2499;
+            if (k == 5) s.l.s.vbatMv = -1;
+        };
+        const auto find = [&] { const uint64_t now = s.l.now; s.l = good; s.l.now = now; };
+        lose();
+        s.steps(6u);
+        assert(s.fw.v[kOutput] == 1);
+        find();                                     // one reading in between, and the half minute begins again
+        s.step();
+        lose();
+        s.steps(6u);
+        assert(s.fw.v[kOutput] == 1 && !s.g.full.blind);
+        s.events = 0u;
+        s.step();
+        assert(s.fw.v[kOutput] == 0 && s.g.full.blind && (s.events & kEvFull) != 0u);
+        assert(k == 2 || s.fw.v[kInput] == -1);     // without the channel the temperature is gone, too: its own rule
+        s.steps(1000u);
+        assert(s.fw.v[kOutput] == 0);
+        find();
+        s.steps(k == 2 ? 13u : 1u);
+        assert(s.fw.v[kOutput] == 1 && !s.g.full.blind);
+    }
+    // More than a battery can have is too much, not nothing; and what stopped the charging stays while the voltage is not known, over or full.
+    for (const int32_t mv : { 4600, 5001, 12000, 2147483647 }) {
+        Sim s = near();
+        s.l.s.vbatMv = mv;
+        s.step();
+        assert(s.g.full.over && s.fw.v[kOutput] == 0);
+        s.l.s.vbatMv = 0;
+        s.steps(100u);
+        s.l.s.vbatMv = 4400;
+        s.steps(100u);
+        assert(s.g.full.over && s.fw.v[kOutput] == 0);
+        s.l.s.vbatMv = 4399;
+        s.step();
+        assert(!s.g.full.over && s.fw.v[kOutput] == 1);
+    }
+    {
+        Sim s = near();
+        s.l.s.vbatMv = 4509;
+        s.steps(5u);
+        assert(s.g.full.full && s.fw.v[kOutput] == 0);
+        s.l.s.vbatMv = 4390;
+        s.steps(5u);                                // one look short of the six
+        s.l.s.vbatMv = 0;
+        s.steps(100u);
+        s.l.s.vbatMv = 4390;
+        s.steps(5u);
+        assert(s.g.full.full && s.fw.v[kOutput] == 0);
+        s.step();
+        assert(!s.g.full.full && s.fw.v[kOutput] == 1);
+    }
+    // The state of charge or the current is not known: then neither keeps the battery from being full.
+    const auto looks = [](Sim &s) { int n = 0; while (s.fw.v[kOutput] == 1 && n < 40) { s.step(); n++; } return n; };
+    for (const uint32_t age : { kTempAgeMs + 1u, kNever }) {
+        Sim s = near();
+        s.l.s.ibatMa = 300;                         // little current at 60 %: a weak port
+        s.steps(40u);
+        assert(s.fw.v[kOutput] == 1);
+        Sim odd = s, none = s, old = near();
+        s.l.s.ageMs[kSoc] = age;
+        assert(looks(s) == 6);
+        odd.l.s.socPct = 101u;
+        assert(looks(odd) == 6);
+        none.l.s.ageMs[kSoc] = none.l.s.ageMs[opd2515_watch::kCurr] = age;
+        assert(looks(none) == 11);
+        old.l.s.socPct = 97u;                       // 2 A into it, a while ago
+        old.l.s.ageMs[opd2515_watch::kCurr] = age;
+        assert(looks(old) == 11);
+    }
+    // The temperature is not known: nothing is counted, and charging stops by the older rule.
+    {
+        Sim s = near();
+        s.l.s.vbatMv = 4555;
+        s.l.s.tempOk = false;
+        s.steps(5u);
+        assert(!s.g.full.full && s.g.full.lessMv == 0u);
+        s.steps(5u);
+        assert(s.g.noTemp && s.fw.v[kOutput] == 0);
+    }
+    // Unplugged nothing is stopped and nothing is sent.
+    {
+        Sim s;
+        s.l.s.ageMs[opd2515_watch::kVolt] = kNever;
+        s.steps(100u);
+        assert(s.fw.got == 0u && s.events == 0u);
+    }
+}
+
+// kern.opd2515.charge_rules=0: as before, at once, and also with something to take back.
+void testRulesOff() {
+    Sim s;
+    s.l.plug = s.l.wall = true;
+    s.l.cycles = 900;
+    s.steps(2u);
+    s.l.s.vbatMv = 4461;
+    s.steps(4u);
+    assert(s.fw.v[kVolt] == 4442);
+    s.l.s.vbatMv = 4600;
+    s.step();
+    assert(s.fw.v[kOutput] == 0);
+    s.l.rules = false;
+    s.step();
+    assert(s.fw.v[kVolt] == 4490 && s.fw.v[kOutput] == 1 && !fullHolds(s.g.full));
+    s.l.wall = false;                               // on a computer's port it is taken back as well
+    s.l.rules = true;
+    s.l.s.vbatMv = 4000;
+    s.step();
+    assert(s.fw.v[kVolt] == 4450);
+    s.l.rules = false;
+    s.step();
+    assert(s.fw.v[kVolt] == 4490);
+    s.l.s.ageMs[opd2515_watch::kVolt] = kNever;
+    s.steps(50u);
+    assert(s.fw.v[kOutput] == 1);
+    s.l.rules = true;
+    s.steps(8u);
+    assert(s.fw.v[kVolt] == 4450 && s.fw.v[kOutput] == 0);
+
+    // Between 41 and 39 C on the way down nothing new comes from the temperature, and without one nothing at all: the switch counts there too.
+    for (const int32_t from : { 4200, 4600 }) {
+        const int32_t end = from >= 4500 ? 4130 : 4470;
+        for (const bool noTemp : { false, true }) {
+            Sim w;
+            w.l.plug = w.l.wall = true;
+            w.l.cycles = 900;
+            w.l.s.centiC = from;
+            w.steps(2u);
+            w.l.s.centiC = 4000;
+            w.steps(3u);
+            assert(w.g.capped && w.fw.v[kVolt] == end - 40);
+            w.l.s.tempOk = !noTemp;
+            w.l.rules = false;
+            w.step();
+            assert(w.fw.v[kVolt] == end);
+            const unsigned got = w.fw.got;
+            w.steps(3u);
+            assert(w.fw.got == got);                // told once
+            w.l.rules = true;
+            w.step();
+            assert(w.fw.v[kVolt] == end - 40);
+        }
+    }
+}
+
+// Plugged in while nobody knows the temperature: there is no end voltage yet to take something off, so none is sent.
+void testNoEndBeforeATemperature() {
+    for (const bool rules : { false, true }) {
+        Sim s;
+        s.l.plug = s.l.wall = true;
+        s.l.rules = rules;
+        s.l.cycles = 900;
+        s.l.s.tempOk = false;
+        s.steps(20u);
+        assert(!s.g.k[kVolt].used && s.fw.v[kVolt] == 4490);   // the firmware's own
+        s.l.s.tempOk = true;
+        s.steps(20u);
+        assert(s.fw.v[kVolt] == (rules ? 4450 : 4490));
+        s.l.plug = false;                                      // and the next plug begins without one again
+        s.steps(2u);
+        s.fw.restart();
+        s.l.s.tempOk = false;
+        s.l.cycles = rules ? 300 : 900;
+        s.l.plug = true;
+        s.steps(20u);
+        assert(!s.g.k[kVolt].used && s.fw.v[kVolt] == 4490);
+    }
+}
+
+// The switch is off as the tablet comes: an old battery at any voltage, warm, cold, warm again, hears exactly what a new one at a harmless voltage hears.
+void testRulesOffSaysNothingNew() {
+    for (const bool wall : { true, false }) {
+        Sim old, fresh;
+        old.l.plug = fresh.l.plug = true;
+        old.l.wall = fresh.l.wall = wall;
+        old.l.rules = fresh.l.rules = false;
+        old.l.cycles = 900;
+        fresh.l.cycles = 0;
+        for (const int32_t c : { 3000, 3600, 4000, 4200, 4000, 4600, 4000, 3800, 3000, 1000, 300, 1000, 3000, 5400, 4000, 3000 }) {
+            for (const int32_t mv : { 4000, 4461, 4520, 4650, 2400 }) {
+                old.l.s.centiC = fresh.l.s.centiC = c;
+                old.l.s.vbatMv = mv;
+                old.l.s.socPct = 99u;
+                old.steps(6u);
+                fresh.steps(6u);
+                assert(old.fw.got == fresh.fw.got);
+                for (unsigned i = 0u; i < kSettings; ++i) assert(old.fw.v[i] == fresh.fw.v[i]);
+            }
+        }
+    }
+}
+
+// What a voltage above the end took off is for a battery that is not warm: from 45 C on the 4130 mV of the table stay whole.
+void testLessIsNotForWarm() {
+    Sim s;
+    s.l.plug = s.l.wall = true;
+    s.l.cycles = 0;
+    s.steps(2u);
+    s.l.s.vbatMv = 4501;
+    s.steps(4u);
+    assert(s.g.full.lessMv == 8u && s.fw.v[kVolt] == 4482);
+    s.l.s.vbatMv = 4000;
+    s.l.s.centiC = 4600;
+    s.steps(2u);
+    assert(s.fw.v[kVolt] == 4130);
 }
 
 void testLimitsCountOnlyWhenConfirmed() {
@@ -1043,6 +1495,13 @@ void testPlainCharger() {
 
 int main() {
     testWarmWithoutFastCharging();
+    testOlderBattery();
+    testFull();
+    testFullWithoutReadings();
+    testRulesOff();
+    testRulesOffSaysNothingNew();
+    testLessIsNotForWarm();
+    testNoEndBeforeATemperature();
     testLimitsCountOnlyWhenConfirmed();
     testRefused();
     testChargeLimitHolds();

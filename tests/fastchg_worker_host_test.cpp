@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <functional>
 #include <vector>
@@ -29,6 +31,7 @@
 using namespace opd2515_fastchg;
 
 static bool gSay = false;
+static bool gRules = false;   // kern.opd2515.charge_rules, off as the tablet comes
 
 // ---- The clock ----
 static uint64_t gUs = 5000000ULL;
@@ -482,7 +485,8 @@ static void askAnew(uint32_t &what, uint32_t on) {
 }
 extern "C" void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t, uint32_t) { askAnew(D.fcActive, active); }
 extern "C" uint32_t opd2515_battery_charging_paused(void) {
-    return (W.paused ? kOpdChargingSuspended : 0u) | (D.guard.noTemp ? kOpdChargingNoTemp : 0u) | (D.guard.back.due ? kOpdChargingGiveBack : 0u);
+    return (W.paused ? kOpdChargingSuspended : 0u) | (D.guard.noTemp ? kOpdChargingNoTemp : 0u) | (D.guard.back.due ? kOpdChargingGiveBack : 0u) |
+           (opd2515_guard::fullHolds(D.guard.full) ? kOpdChargingFull : 0u);
 }
 extern "C" uint32_t opd2515_battery_supply(void) { return D.supply.count; }
 extern "C" void opd2515_battery_trying(void) { D.fcWatch |= kOpdWatchTrying; }
@@ -583,7 +587,8 @@ static void guardCharger() {
         l.session = false;
     }
     if (!l.plug && D.guard.plug) D.fcWatch = 0u;
-    l.newTemp = l.newCurr = D.readAt != D.sawAt;
+    l.newTemp = l.newCurr = l.newVolt = D.readAt != D.sawAt;
+    l.rules = gRules;
     D.sawAt = D.readAt;
     l.iclUa = D.supply.iclUa;
     l.vbusMv = D.vbusMv;
@@ -1582,9 +1587,7 @@ static void testLongAndLopsided() {
     assert(before > 30u && after == 30u && W.sessions == 1u);
 }
 
-int main(int argc, char **) {
-    gSay = argc > 1;
-    setvbuf(stdout, nullptr, _IONBF, 0u);
+static int allTests() {
     testCharges();
     testOrderedEndsAreNotCounted();
     testReturnIsNoPlug();
@@ -1609,7 +1612,24 @@ int main(int argc, char **) {
     testLongAndLopsided();
     testHangs();
     testDriverHangs();
-    if (gWrong != 0u) return 1;
+    return gWrong != 0u ? 1 : 0;
+}
+
+int main(int argc, char **) {
+    gSay = argc > 1;
+    setvbuf(stdout, nullptr, _IONBF, 0u);
+    pid_t child[2] = {};
+    for (int rules = 0; rules < 2; ++rules) {   // with the switch off and on, each in a process of its own: the thread's state is static
+        gRules = rules != 0;
+        child[rules] = fork();
+        if (child[rules] == 0) _exit(allTests());
+    }
+    bool good = true;
+    for (const pid_t c : child) {
+        int status = 1;
+        good = c > 0 && waitpid(c, &status, 0) == c && status == 0 && good;
+    }
+    if (!good) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;
 }

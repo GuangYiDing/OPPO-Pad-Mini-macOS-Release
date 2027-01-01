@@ -197,6 +197,7 @@ static struct sysctl_oid       gOidBuildInfo = {};
 static struct sysctl_oid       gOidRootVolnameStatus = {};
 static struct sysctl_oid       gOidEspRwLease = {};
 static struct sysctl_oid       gOidDiskAsync = {};
+static struct sysctl_oid       gOidChargeRules = {};
 static struct sysctl_oid       gOidDiskZero = {};
 static struct sysctl_oid       gOidBootGuard = {};
 static struct sysctl_oid       gOidCmd = {};
@@ -1259,6 +1260,18 @@ static int sysctlBattSleepPollMs(struct sysctl_oid *, void *, int, struct sysctl
     return opd2515_battery_set_sleep_poll_ms(static_cast<uint32_t>(ms));
 }
 
+extern "C" uint32_t opd2515_battery_get_charge_rules(void);
+extern "C" void opd2515_battery_set_charge_rules(uint32_t on);
+
+static int sysctlChargeRules(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_battery_get_charge_rules());
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 0 || val > 1) return EINVAL;
+    opd2515_battery_set_charge_rules(static_cast<uint32_t>(val));
+    return 0;
+}
+
 static void registerSysctls() {
     if (gSysctlRegistered) return;
     gSysctlRegistered = true;
@@ -1339,6 +1352,7 @@ static void registerSysctls() {
     regChild(&gOidRootVolnameStatus, "root_volname_status", kRoString, sysctlRootVolnameStatus, "A", "System volume named Macintosh HD on pinned builds: on (default 0, 1 with boot argument root-volname=1), pinned windows, reads of the pinned block changed, pinned windows left alone while off, reads of the pinned block left alone for another SHA-256");
     regChild(&gOidDiskZero, "disk_zero_copy", kRwIntRoot, sysctlDiskZero, "I", "1: the storage controller reads and writes the memory of a request itself; 0: through a buffer");
     regChild(&gOidDiskAsync, "disk_async_kb", kRwIntRoot, sysctlDiskAsync, "I", "Requests to the Data disk of this size (KB) and more (system volume: a quarter of it) are done by threads of their own; 0: by the caller");
+    regChild(&gOidChargeRules, "charge_rules", kRwIntRoot, sysctlChargeRules, "I", "1: ordinary charging follows the stock rules for an old battery, too high a voltage and a full battery; 0 (default): the charger firmware's alone");
     regChild(&gOidEspRwLease,  "esp_rw_lease", kRwIntRoot, sysctlEspRwLease, "I", "Root-only p17 unixnu_esp RW lease timer (0=lock RO, 1..180s timed RW)");
     regChild(&gOidCmd, "cmd", static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlCmd, "A", "Root only: one s6 console line without the USB cable (s6 wall, s6 tune <name> <number>), or dp wide, dp errors. The answer comes in klog a moment later");
     regChild(&gOidBootGuard,   "boot_guard",   kRoString, sysctlBootGuard,   "A", "OPD2515 Dual-Slot Boot Guard status (PMK8550 sdam@7100@0xb8)");
