@@ -380,6 +380,10 @@ static void testWhoWakesIt() {
     // an alarm is no person: the panel stays dark unless somebody asked for it as well
     EXPECT_EQ(wakeOf(true, false, Reason::kAlarm).screen, false);
     EXPECT_EQ(wakeOf(true, true, Reason::kAlarm).screen, true);
+    // somebody's date: awake, and to be seen
+    EXPECT_EQ(wakeOf(true, false, Reason::kSchedule).active, true);
+    EXPECT_EQ(wakeOf(true, false, Reason::kSchedule).screen, true);
+    EXPECT_EQ(nextRow(5, kPartRefused, Reason::kSchedule), 0);
 }
 
 static void testHowLong() {
@@ -388,6 +392,43 @@ static void testHowLong() {
     EXPECT_EQ(secondsOf(60u, 7200u, false), 60);
     EXPECT_EQ(secondsOf(60u, 7200u, true), 60);        // a charger never makes it longer
     for (uint32_t planned : {0u, 1000u}) for (uint32_t longest : {0u, 7200u}) EXPECT_EQ(secondsOf(planned, longest, true), 5 * 60);
+}
+
+// The tablet falls asleep again and again, as opd-sleepd and the time limit do it; when does the screen come on?
+static void testScheduledWake() {
+    constexpr int64_t kNow = 1798466400, kDate = 1798498800;   // 2026-12-28 22:00 and 2026-12-29 07:00 in Shanghai (`date`)
+    for (bool charger : {false, true}) {
+        int64_t now = kNow, rang = 0;
+        unsigned dark = 0, lit = 0;
+        while (now < kDate + 6 * 3600) {
+            const uint32_t longest = secondsOf(0u, 7200u, charger), toDate = secondsTo(kDate, now, rang);   // nobody takes the date away: it goes on being asked for
+            const bool dated = comesFirst(toDate, longest);
+            now += dated ? toDate : longest;
+            if (dated) { rang = kDate; ++lit; EXPECT_EQ(now, kDate + 1); } else ++dark;
+        }
+        EXPECT_EQ(lit, 1);
+        // Not one dark wake more than the time limit has made before: 15 h in steps of 2 h, or of 5 min with a charger, where the date takes the place of one.
+        EXPECT_EQ(dark, charger ? 179 : 7);
+    }
+    EXPECT_EQ(secondsTo(0, kNow, 0), 0);                     // none asked for: the sleep is as long as before
+    EXPECT_EQ(comesFirst(0u, 7200u), false);
+    EXPECT_EQ(comesFirst(0u, 0u), false);
+    EXPECT_EQ(comesFirst(32401u, 0u), true);                 // no time limit
+    EXPECT_EQ(comesFirst(7200u, 7200u), true);
+    EXPECT_EQ(comesFirst(7260u, 7200u), true);               // right after the time limit: one sleep, not a dark wake just before it
+    EXPECT_EQ(comesFirst(7261u, 7200u), false);
+    EXPECT_EQ(secondsTo(kDate, kDate - 5, 0), 6);            // within the next seconds
+    EXPECT_EQ(secondsTo(kDate, kDate, 0), 1);
+    EXPECT_EQ(secondsTo(kDate, kDate + 40, 0), 1);           // it passed while the tablet was on its way down
+    EXPECT_EQ(secondsTo(kDate, kDate + 600, 0), 1);
+    EXPECT_EQ(secondsTo(kDate, kDate + 601, 0), 0);          // the clock was wrong, or somebody was awake at the time
+    EXPECT_EQ(secondsTo(kDate, kDate - 2, kDate), 0);        // it has ended a sleep, then the clock was set back by three seconds
+    EXPECT_EQ(secondsTo(kDate, kDate - 599, kDate), 0);
+    EXPECT_EQ(secondsTo(kDate, kDate - 600, kDate), 601);
+    EXPECT_EQ(secondsTo(kDate, kDate - 86400, kDate), 86401);   // set back by a day: it is due once more
+    EXPECT_EQ(secondsTo(kDate + 86400, kDate + 5, kDate), 86396);   // tomorrow's
+    EXPECT_EQ(secondsTo(INT64_MAX / 2, kNow, 0), 0x7fffffff);
+    EXPECT_EQ(secondsTo(kDate, 0, 0), 0);                    // no clock
 }
 
 void testVotesOnlyWithEverythingAtRest() {
@@ -452,6 +493,7 @@ int main() {
     testEverySleepAsksForItsMode();
     testVotesOnlyWithEverythingAtRest();
     testHowLong();
+    testScheduledWake();
     testPlanIsLookedAtAgain();
     testChargingDoesNotEnd();
     testBlankingOnTheWay();
@@ -459,6 +501,6 @@ int main() {
     testShallowSleepsGetRarer();
     testWhoWakesIt();
     if (gFail) { std::fprintf(stderr, "sleep_plan_host_test: %d failure(s)\n", gFail); return 1; }
-    std::printf("sleep_plan_host_test: ALL PASSED (plan looked at again, somebody waits, shallow sleeps, who wakes it, how long)\n");
+    std::printf("sleep_plan_host_test: ALL PASSED (plan looked at again, somebody waits, shallow sleeps, who wakes it, how long, scheduled wake)\n");
     return 0;
 }

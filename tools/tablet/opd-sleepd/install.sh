@@ -211,6 +211,7 @@ back() {   # the tablet stays awake as before
 fail() {   # also when a new version was to replace one that ran
     rm -f "$P.new" "$B.new" "$B.prev"
     "$LAUNCHCTL" bootout "system/$L" 2>/dev/null || true
+    "$SYSCTL" -w kern.opd2515.sleep_until=0 >/dev/null 2>&1 || true   # as for remove
     rm -f "$P" "$B"
     back
     echo "$1, the tablet stays awake" >&2
@@ -369,6 +370,7 @@ ensure)
 remove)
     acquire_lock
     "$LAUNCHCTL" bootout "system/$L" 2>/dev/null || true
+    "$SYSCTL" -w kern.opd2515.sleep_until=0 >/dev/null 2>&1 || true   # no alarm lights the screen when nothing puts the tablet back to sleep
     rm -f "$P" "$B" "$P.new" "$B.new" "$B.prev"
     back
     mkdir -p "$STATE_DIR" || { echo "could not create state directory" >&2; exit 1; }

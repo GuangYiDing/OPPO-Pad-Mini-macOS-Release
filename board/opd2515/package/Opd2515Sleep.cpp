@@ -9,6 +9,8 @@
 //   - with depth 3 the sleep and wake votes for the power controller go out as well (Opd2515SleepVotes.h);
 //   - what ends a sleep: the power key, a charger, a time limit, the PMIC's clock alarm, with `slp cover 1` the cover, and with
 //     a double tap (controlled by `s6 tune touch.wake`, default 1);
+//   - a wake somebody has asked for (an alarm, `pmset schedule wake`) ends it as well, with the screen on. macOS hands the kernel only the earliest date
+//     of all, mostly one of its own, so opd-sleepd picks the person's and says it here (kern.opd2515.sleep_until; sleep_alarms=0 ignores it);
 //   - a guard (kern.opd2515.sleep_guard): a watchdog of 30 s, from prepare() until the parts are back in comeUp(), pinged on the way. A hang there
 //     ends in a restart, not in the memory dump, which is switched off at the start (Opd2515SleepGuard.h). 1 = the hypervisor's (Gunyah), 2 = the
 //     SoC's own. The hypervisor's does not count while the SoC is in its deepest states, and nothing watches over goDown();
@@ -161,6 +163,10 @@ volatile uint32_t gAlarmS;             // slp alarm: wake by the PMIC's clock al
 volatile int32_t  gAlarmRc = 1;
 volatile uint32_t gLongestS = 7200u;   // no sleep is longer: the tablet looks after its battery and its mail, then sleeps again (0 = no limit)
 volatile uint32_t gLongestOurs, gLongestWas;   // the time was set here; what was planned before
+volatile uint32_t gDateOn = 1u;        // kern.opd2515.sleep_alarms: somebody's date ends a sleep
+volatile int64_t  gDate;               // kern.opd2515.sleep_until: that date in seconds since 1970, 0 = none. opd-sleepd says it before each sleep
+int64_t gDateDue, gDateRang;           // the date this sleep is to end at, 0 = something else comes first; the one that has ended a sleep
+volatile uint32_t gByDate;             // it ended the last sleep
 uint32_t gEntriesSeen;                 // the last sleep whose end comeUp() has dealt with
 
 // What each part answered in the last sleep, and which of them take part.
@@ -501,7 +507,7 @@ uint64_t counterMs(uint64_t ticks) {   // counter ticks (CNTFRQ), not the Mach t
     return hz >= 1000u ? ticks / (hz / 1000u) : 0u;
 }
 const char *wokeBy(uint32_t reason) {
-    if (reason == kReasonTimer) return "timer";
+    if (reason == kReasonTimer) return gByDate != 0u ? "schedule" : "timer";
     if (reason != kReasonSource) return reason == 3u ? "interrupt storm" : "nothing";
     switch (gPollSays) {
     case OpdPmicPowerKey: return "power key";
@@ -515,9 +521,11 @@ const char *wokeBy(uint32_t reason) {
     }
 }
 bool wokeByPerson(void) { return armcpu_sleep_stats.last_reason == kReasonSource && gPollSays != OpdPmicAlarm && gPollSays != kSaysAgain && gPollSays != kSaysEmpty; }
+bool wokeByDate(void) { return armcpu_sleep_stats.last_reason == kReasonTimer && gDateDue != 0; }
 const char *personName(void) {
     return gPollSays == OpdPmicPlug ? "opd2515 charger" : gPollSays == OpdPmicTap ? "opd2515 double tap" : "opd2515 power key";
 }
+constexpr const char *kDateName = "opd2515 scheduled wake";
 
 // ---- The votes of a deep sleep ----
 // Everything the main processor asks of the buses is given back while it sleeps, and asked for again by the power controller itself as it
@@ -575,6 +583,12 @@ bool wakingTake(uint32_t ms) {   // one at a time: the messages come from the ro
     return true;
 }
 void wakingGive(void) { __atomic_store_n(&gWaking, 0u, __ATOMIC_SEQ_CST); }
+int64_t utcNow(void) {
+    clock_sec_t s = 0;
+    clock_usec_t us = 0;
+    clock_get_calendar_microtime(&s, &us);
+    return static_cast<int64_t>(s);
+}
 void goDown(void) {
     if (wakingTake(10000u)) wakingGive();   // the end of a late check
     if (__atomic_load_n(&gDown, __ATOMIC_ACQUIRE) != 0u) return;
@@ -595,8 +609,6 @@ void goDown(void) {
     Opd2515BatteryTelemetry battery = {};
     opd2515_battery_get_telemetry(&battery);
     const bool charger = battery.up && (battery.usbOnline != 0u || opd2515_fastchg_plug_out() == 0);   // VBUS may be away only since the session ended
-    const uint32_t was = armcpu_sleep_wake_after(0, 0u), after = opd2515_sleep::secondsOf(was, gLongestS, charger);
-    if (after != was) { gLongestWas = was; gLongestOurs = 1u; (void)armcpu_sleep_wake_after(1, after); }
     if (gCharging != 0u) IOLog("opd2515 sleep: a charging session did not end, a shallow sleep only\n");
     if (gVideoRest == 1u && gVideoRc < 0) gVideoRc = opd2515_video_sleep(1);   // the display and the charger took a while: it may be done by now
     fillVotes();
@@ -611,7 +623,15 @@ void goDown(void) {
     opd2515_wifi_net_sleep(1);   // the access point is told, so it accepts a new join at once after the wake
     gAudioRc = opd2515_audio_sleep(1);
     gBtRc = opd2515_bt_sleep(1);
-    IOLog("opd2515 sleep: going to sleep, for %u s at most%s\n", after, charger ? " (charger)" : "");
+    // Late, because these seconds count from the moment the cores go off.
+    const uint32_t was = armcpu_sleep_wake_after(0, 0u), longest = opd2515_sleep::secondsOf(was, gLongestS, charger);
+    const int64_t date = gDateOn != 0u ? __atomic_load_n(&gDate, __ATOMIC_RELAXED) : 0;
+    const uint32_t toDate = opd2515_sleep::secondsTo(date, utcNow(), gDateRang);
+    const bool dated = opd2515_sleep::comesFirst(toDate, longest);
+    const uint32_t after = dated ? toDate : longest;
+    gDateDue = dated ? date : 0;
+    if (after != was) { gLongestWas = was; gLongestOurs = 1u; (void)armcpu_sleep_wake_after(1, after); }
+    IOLog("opd2515 sleep: going to sleep, for %u s at most%s\n", after, dated ? " (a scheduled wake)" : charger ? " (charger)" : "");
     gParkRc = gGpuPark && gDepthNow == 3u ? opd2515_gpu_park(1, 600u) : 1;
     if (gDepthNow == 3u) (void)opd2515_rpmh_sleep_votes_wake_as_before();   // after everybody above has changed its votes
     gUsbRc[0] = gUsbRest ? opd2515_usb_console_sleep(1) : 1;
@@ -683,16 +703,24 @@ void comeUp(const char *how) {
     gEntriesSeen = armcpu_sleep_stats.entries;
     const bool wanted = __atomic_exchange_n(&gScreenWanted, 0u, __ATOMIC_SEQ_CST) != 0u;
     const uint32_t reason = armcpu_sleep_stats.last_reason;
-    const bool slept = armcpu_sleep_stats.entries != gEntriesBefore;
+    const bool slept = armcpu_sleep_stats.entries != gEntriesBefore, byDate = slept && wokeByDate();
+    if (byDate) {
+        gDateRang = gDateDue;
+        int64_t said = gDateDue;   // opd-sleepd sees by this that it has had its wake
+        (void)__atomic_compare_exchange_n(&gDate, &said, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+    if (slept) gByDate = byDate ? 1u : 0u;
+    gDateDue = 0;
     using opd2515_sleep::Reason;
-    const Reason who = reason == kReasonTimer ? (ours ? Reason::kTimerLongest : Reason::kTimerTest) : reason != kReasonSource ? Reason::kNone :
-                       gPollSays == OpdPmicAlarm ? Reason::kAlarm : gPollSays == kSaysAgain || gPollSays == kSaysEmpty ? Reason::kAgain :
+    const Reason who = byDate ? Reason::kSchedule : reason == kReasonTimer ? (ours ? Reason::kTimerLongest : Reason::kTimerTest) :
+                       reason != kReasonSource ? Reason::kNone : gPollSays == OpdPmicAlarm ? Reason::kAlarm :
+                       gPollSays == kSaysAgain || gPollSays == kSaysEmpty ? Reason::kAgain :
                        gPollSays == OpdPmicTap ? Reason::kTouch : Reason::kKey;
     const opd2515_sleep::Wake wake = opd2515_sleep::wakeOf(slept, wanted, who);
     resumeTap(slept && who == Reason::kTouch);
     if (slept) gCutRow = opd2515_sleep::nextRow(gCutRow, gCut, who);
-    // Whoever woke it is a person at the tablet (or a test): ask for a full wake, or the system goes back to sleep in the dark.
-    if (wake.active && root) root->requestUserActive(root, who == Reason::kKey || who == Reason::kTouch ? personName() : "opd2515 wake timer");
+    // Whoever woke it is a person at the tablet, or somebody's date (or a test): ask for a full wake, or the system goes back to sleep in the dark.
+    if (wake.active && root) root->requestUserActive(root, who == Reason::kKey || who == Reason::kTouch ? personName() : byDate ? kDateName : "opd2515 wake timer");
     if (wake.screen) opd2515_buttons_wake_by_power();   // the timer wake exists for tests: the panel stays off then
     (void)opd2515_video_sleep(0);   // before the radios: whoever has pictures for it waits until here, and Wi-Fi may take seconds
     (void)opd2515_bt_sleep(0);
@@ -734,8 +762,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *arg, vm
         if (p->changeFlags & kIOPMSystemCapabilityWillChange) {
             if (lit && !stays && !opd2515_buttons_is_screen_off()) opd2515_buttons_screen_off_for_sleep();
             if (had && !has) goDown();
-            if (!had && has && root && armcpu_sleep_stats.entries != gEntriesBefore && wokeByPerson())
-                root->claimSystemWakeEvent(root, kWakeEventSource, personName());
+            if (!had && has && root && armcpu_sleep_stats.entries != gEntriesBefore && (wokeByPerson() || wokeByDate()))
+                root->claimSystemWakeEvent(root, kWakeEventSource, wokeByDate() ? kDateName : personName());
         } else if ((p->changeFlags & kIOPMSystemCapabilityDidChange) && !had && has) {
             comeUp(stays ? "full wake" : "dark wake");
         }
@@ -1008,6 +1036,22 @@ extern "C" int opd2515_sleep_wakes_blank_screen(int wanted) {
 extern "C" int opd2515_sleep_wake_after(int set, uint32_t seconds) {
     if (gStage != 2) return -1;
     return static_cast<int>(armcpu_sleep_wake_after(set, seconds));
+}
+
+extern "C" int opd2515_sleep_alarms(int set, uint32_t on) {
+    if (set) {
+        if (on > 1u) return -1;
+        gDateOn = on;
+    }
+    return static_cast<int>(gDateOn);
+}
+
+extern "C" int64_t opd2515_sleep_until(int set, int64_t date) {
+    if (set) {
+        if (date < 0) return -1;
+        __atomic_store_n(&gDate, date, __ATOMIC_RELAXED);
+    }
+    return __atomic_load_n(&gDate, __ATOMIC_RELAXED);
 }
 
 extern "C" int opd2515_sleep_guard(int set, uint32_t which) {

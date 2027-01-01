@@ -940,6 +940,7 @@ static volatile uint32_t gKbdDropped = 0;
 static volatile uint32_t gKeepaliveSec = 45u; // silent IOPMrootDomain::reportUserInput() keepalive (0=off)
 static volatile uint32_t gKeepaliveCount = 0;
 static volatile uint32_t gWakeCount = 0;
+static volatile uint64_t gWakeAbs = 0;       // when the last of these wakes was sent, 0 = none
 static opd2515_kbd::KbdWatchdogState gKbdWdog = {};
 
 static uint64_t hidNowMs64() {
@@ -1188,6 +1189,7 @@ void kbdWorkerThread(void *, wait_result_t) {
             }
             lastKeepaliveAbs = mach_absolute_time();
             __atomic_fetch_add(&gWakeCount, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gWakeAbs, lastKeepaliveAbs, __ATOMIC_RELEASE);
         } else if (ev.type == 4) {
             // type == 4: publish updated Opd2515TouchMode/Seq to IORegistry & notify user-space UI
             uint32_t seq = __atomic_load_n(&gModeSeq, __ATOMIC_ACQUIRE);
@@ -2281,6 +2283,8 @@ void opd2515_touch_hid_start(void) {
         thread_deallocate(th);
     }
 }
+
+uint64_t opd2515_kbd_wake_abs(void) { return __atomic_load_n(&gWakeAbs, __ATOMIC_ACQUIRE); }
 
 void opd2515_kbd_send_wake(void) {
     if (!__atomic_load_n(&gKbdDev, __ATOMIC_ACQUIRE)) return;
