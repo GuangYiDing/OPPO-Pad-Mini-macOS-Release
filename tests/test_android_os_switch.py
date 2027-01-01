@@ -41,28 +41,22 @@ def _jdk_probe(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _matches_java_home_diagnostic(launcher: str, finder: str, tool: str, *, runtime_found: bool) -> bool:
-    # Reject additional diagnostics before normalizing localized line wrapping.
-    for output, prefix in ((launcher, tool + ":"), (finder, "java_home:")):
-        for line in output.splitlines():
-            detail = line.strip().removeprefix(prefix).lstrip()
-            if detail.startswith(("Picked up ", "NOTE: Picked up ", "Unrecognized ", "Invalid ",
-                                  "Error:", "Error occurred ", "Warning:", "WARNING:", "-")):
-                return False
-    launcher = " ".join(launcher.strip().removeprefix(tool + ":").split())
-    finder = " ".join(finder.strip().removeprefix("java_home:").split())
-    link = re.search(r"(?<![=\w])https?://www\.java\.com(?=$|[^.\w-]|\.(?:\s|$))", finder, re.ASCII)
-    if not link or "Java" not in finder[:link.start()]:
-        return False
-    if launcher == finder:
-        return not runtime_found
+    def normalize(text: str, prefix: str) -> str:
+        text = " ".join(text.strip().removeprefix(prefix + ":").split())
+        return text.replace("’", "'").removeprefix("The operation couldn't be completed. ")
 
-    # Only remove a known runtime qualifier. An arbitrary line mentioning
-    # the tool may be a launcher failure, even without an "Error:" prefix.
-    for qualifier in (f" that supports {tool}", f"支持 {tool} 的"):
-        before, found, after = launcher.partition(qualifier)
-        if found and len(before) < link.start() and before + after == finder:
-            return True
-    return False
+    # Both programs can print the same installation error. Only recognize
+    # complete absence messages, with the qualifier in the runtime clause.
+    launcher = normalize(launcher, tool)
+    finder = normalize(finder, "java_home")
+    if re.fullmatch(r"Unable to locate a Java Runtime\.?"
+                    r"(?: Please visit https?://www\.java\.com for information on installing Java\.)?", finder):
+        qualified = (finder.replace("Java Runtime", f"Java Runtime that supports {tool}"),)
+    elif re.fullmatch(r"找不到 Java 运行时。 请访问 https?://www\.java\.com(?: 了解安装信息。|[.。])", finder):
+        qualified = (finder.replace("找不到", f"找不到支持 {tool} 的"), f"支持 {tool} 的" + finder)
+    else:
+        return False
+    return launcher in qualified or (not runtime_found and launcher == finder)
 
 
 def _runtime_home(output: str) -> Path | None:
@@ -94,21 +88,11 @@ def _runtime_lacks_tool(output: str, tool: str) -> bool:
 
 
 def _missing_system_jdk_tool(tool: str, message: str) -> bool:
-    def generic(text: str, prefix: str = tool) -> bool:
-        text = " ".join(text.strip().removeprefix(prefix + ":").split())
-        english = text.replace("’", "'").removeprefix("The operation couldn't be completed. ")
-        return re.fullmatch(r"Unable to locate a Java Runtime\.?"
-                            r"(?:\s+Please visit https?://www\.java\.com for information on installing Java\.)?",
-                            english) is not None
-
-    if "\ufffd" in message or ("://www.java.com" not in message and not generic(message)):
+    if "\ufffd" in message or not any(s in message for s in ("Unable to locate a Java Runtime", "找不到")):
         return False
 
     finder = "/usr/libexec/java_home"
     lookup = _jdk_probe(finder, "-F")
-    # A registered compiler can forward a nested launcher's error.
-    if generic(message):
-        return lookup.returncode == 1 and not lookup.stdout and generic(lookup.stderr, "java_home")
     runtime_found = lookup.returncode == 0
     if runtime_found:
         if lookup.stderr or not _runtime_lacks_tool(lookup.stdout, tool):
@@ -124,10 +108,9 @@ def _missing_system_jdk_tool(tool: str, message: str) -> bool:
 class _JdkProbeError(subprocess.CalledProcessError):
     def __str__(self) -> str:
         # Keep the captured streams, but don't echo JVM environment options in CI.
-        lines = (self.stderr or self.stdout or "").splitlines()
-        reason = next((s.strip() for s in lines if s.strip()
-                       and not s.lstrip().startswith(("Picked up ", "NOTE: Picked up "))), "")
-        return f"{super().__str__()} {reason[:300]}".rstrip()
+        reason = re.search(r"^(Unrecognized (?:VM )?option|Invalid (?:initial|maximum) heap size|"
+                           r"Error: Could not create the Java Virtual Machine)", self.stderr or "", re.M)
+        return f"{super().__str__()} {reason[1]}" if reason else super().__str__()
 
 
 def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
@@ -141,7 +124,7 @@ def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
         probe_flag = "-help" if name == "keytool" else "-version"
         probe = _jdk_probe(path, probe_flag)
         if probe.returncode:
-            if (sys.platform == "darwin" and probe.returncode == 1
+            if (sys.platform == "darwin" and probe.returncode == 1 and not probe.stdout
                     and Path(path).resolve() == Path("/usr/bin", name).resolve()
                     and _missing_system_jdk_tool(name, probe.stderr or "")):
                 raise unittest.SkipTest(f"JDK runtime for {name} not available on host")
@@ -684,6 +667,28 @@ class AndroidOsSwitchTests(unittest.TestCase):
                         _require_usable_jdk_tools(tool)
                     self.assertEqual(run.call_args.args[0], home.args)
 
+    @mock.patch.object(sys, "platform", "darwin")
+    @mock.patch.object(shutil, "which", return_value="/usr/bin/java")
+    def test_jdk_corrupt_or_mixed_diagnostics_are_not_absence(self, _which) -> None:
+        missing = "Unable to locate a Java Runtime."
+        link = " Please visit http://www.java.com for information on installing Java."
+        for stdout, diagnostic in (
+            ("", "Java installation is damaged." + link),
+            ("", "Java 配置损坏。请访问 http://www.java.com 了解安装信息。"),
+            ("unexpected output", missing + link),
+        ):
+            with self.subTest(stdout=stdout, diagnostic=diagnostic):
+                failed = subprocess.CompletedProcess(["/usr/bin/java", "-version"], 1, stdout, diagnostic)
+                finder = subprocess.CompletedProcess(["/usr/libexec/java_home", "-F"], 1, "", diagnostic)
+                with mock.patch.object(subprocess, "run", side_effect=[failed, finder]):
+                    try:
+                        with self.assertRaises(subprocess.CalledProcessError) as error:
+                            _require_usable_jdk_tools("java")
+                    except unittest.SkipTest:
+                        self.fail("mixed output or a damaged runtime cannot skip a JDK check")
+                self.assertEqual(error.exception.stderr, diagnostic)
+                self.assertEqual(error.exception.stdout, stdout)
+
     def test_localized_jdk_probe_rejects_unconfirmed_failures(self) -> None:
         guidance = "请访问 http://www.java.com 了解安装信息。"
         launcher = f"找不到支持 javac 的 Java 运行时。\n{guidance}"
@@ -779,6 +784,12 @@ class AndroidOsSwitchTests(unittest.TestCase):
                 self.assertIn("Unrecognized VM option", str(caught.exception))
                 self.assertNotIn("JAVA_TOOL_OPTIONS", str(caught.exception))
                 self.assertEqual(caught.exception.stderr, failure.stderr)
+            failure.stderr = "Picked up JAVA_TOOL_OPTIONS: -Dsample=private-value\nUnrecognized option: -Dsample=private-value"
+            with mock.patch.object(subprocess, "run", return_value=failure):
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
+                    _require_usable_jdk_tools("java")
+                self.assertIn("Unrecognized option", str(caught.exception))
+                self.assertNotIn("private-value", str(caught.exception))
             with mock.patch.object(subprocess, "run", side_effect=BlockingIOError("busy")):
                 with self.assertRaises(BlockingIOError):
                     _require_usable_jdk_tools("java")
