@@ -61,6 +61,7 @@ FOUNDATION_EXPORT BOOL OPDDisplaySaveAcknowledged(NSDictionary *response, NSStri
 @property (nonatomic, readonly) BOOL fourFingerVert;
 @property (nonatomic, readonly) BOOL fourFingerHoriz;
 @property (nonatomic, readonly) BOOL rightEdgeNotif;
+@property (nonatomic, readonly) BOOL topRightSwipePanelEnabled;
 @property (nonatomic, readonly) BOOL showDesktopPinch;
 @property (nonatomic, readonly) BOOL smartZoom;
 @property (nonatomic, readonly) BOOL fourFingerSingleTapToggle;
@@ -116,6 +117,7 @@ FOUNDATION_EXPORT BOOL OPDDisplaySaveAcknowledged(NSDictionary *response, NSStri
 - (void)setFourFingerVertValue:(BOOL)v;
 - (void)setFourFingerHorizValue:(BOOL)v;
 - (void)setRightEdgeNotifValue:(BOOL)v;
+- (void)setTopRightSwipePanelEnabledValue:(BOOL)v;
 - (void)setShowDesktopPinchValue:(BOOL)v;
 - (void)setSmartZoomValue:(BOOL)v;
 - (void)setFourFingerSingleTapToggleValue:(BOOL)v;

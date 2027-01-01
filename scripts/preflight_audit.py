@@ -1553,6 +1553,13 @@ def gate_c_host_unit_test(
             "-framework", "Foundation", "-framework", "IOKit", "-framework", "CoreGraphics",
         )))
 
+    panel_gesture_test = ROOT / "tests/opd_panel_gesture_host_test.mm"
+    if run_macos and panel_gesture_test.is_file():
+        jobs.append(lambda: _run_cpp("opd_panel_gesture_host_test", panel_gesture_test, (
+            "-fobjc-arc", "-framework", "AppKit", "-framework", "CoreGraphics",
+            "-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "IOKit",
+        )))
+
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
     swift_l10n = ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"
     swift_l10n_test = ROOT / "tests/l10n_swift_test.swift"

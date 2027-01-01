@@ -98,6 +98,24 @@ struct OPDTouchSettingsView: View {
             }
 
             Section(OPDL10n.s(en: "System Gestures", zh: "系统多指手势")) {
+                Toggle(
+                    isOn: Binding(
+                        get: { store.topRightSwipePanelEnabled },
+                        set: { store.bridge.setTopRightSwipePanelEnabledValue($0) }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(OPDL10n.s(en: "Top-right edge swipe down · Quick Control Panel", zh: "右上角边缘下拉 · 快捷控制面板"))
+                        if !store.topRightSwipePanelEnabled {
+                            Text(OPDL10n.s(
+                                en: "The system still intercepts this edge swipe when the panel shortcut is off.",
+                                zh: "关闭后，系统仍会拦截右上角的下拉触摸。"
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 Toggle(OPDL10n.s(en: "Swipe left with two fingers on the right edge · Notification Center", zh: "右边缘双指左滑 · 通知中心"), isOn: Binding(get: { store.rightEdgeNotif }, set: { store.bridge.setRightEdgeNotifValue($0) }))
                 Toggle(OPDL10n.s(en: "Four to five fingers spread/pinch · Desktop/launch pad", zh: "四~五指张开/捏合 · 桌面/启动台"), isOn: Binding(get: { store.showDesktopPinch }, set: { store.bridge.setShowDesktopPinchValue($0) }))
                 Toggle(OPDL10n.s(en: "Touchpad with three fingers up and down·Scheduling center", zh: "触控板三指上下 · 调度中心"), isOn: Binding(get: { store.threeFingerVert }, set: { store.bridge.setThreeFingerVertValue($0) }))
