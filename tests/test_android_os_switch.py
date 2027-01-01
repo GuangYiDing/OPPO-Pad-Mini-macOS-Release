@@ -39,7 +39,11 @@ GUID_EFI_EF00 = bytes([
 def _matches_java_home_diagnostic(launcher: str, finder: str, tool: str) -> bool:
     launcher = " ".join(launcher.strip().removeprefix(tool + ":").split())
     finder = " ".join(finder.strip().removeprefix("java_home:").split())
-    link = re.search(r"(?<![=\w])https?://www\.java\.com(?![.\w-])", finder, re.ASCII)
+    # JVM diagnostics can echo both the tool name and the installation URL.
+    if launcher.startswith(("Picked up ", "NOTE: Picked up ", "Unrecognized ", "Invalid ",
+                            "Error:", "Error occurred ", "Warning:", "WARNING:", "-")):
+        return False
+    link = re.search(r"(?<![=\w])https?://www\.java\.com(?=$|[^.\w-]|\.(?:\s|$))", finder, re.ASCII)
     if not link or "Java" not in finder[:link.start()]:
         return False
     if launcher == finder:
@@ -49,9 +53,11 @@ def _matches_java_home_diagnostic(launcher: str, finder: str, tool: str) -> bool
     # Everything around it, including the installation guidance, must match.
     start = len(os.path.commonprefix([launcher, finder]))
     end = start + len(launcher) - len(finder)
-    return (0 < start < link.start() and end > start
+    phrase = launcher[start:end]
+    return (start < link.start() and end > start
             and launcher[end:] == finder[start:]
-            and re.search(rf"\b{re.escape(tool)}\b", launcher[start:end], re.ASCII) is not None)
+            and not re.search(r"://|=|(?:^|\s)-\S", phrase)
+            and re.search(rf"\b{re.escape(tool)}\b", phrase, re.ASCII) is not None)
 
 
 def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
@@ -227,7 +233,7 @@ class MockAndroidEnv:
             ["sh", str(CORE_SH), *args],
             env=self.env(extra_env),
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=30,
         )
 
@@ -601,16 +607,24 @@ class AndroidOsSwitchTests(unittest.TestCase):
     @mock.patch.object(sys, "platform", "darwin")
     def test_localized_jdk_tool_phrase_with_generic_java_home(self) -> None:
         guidance = "请访问 http://www.java.com 了解安装信息。"
-        for tool in ("javac", "keytool", "java"):
+        runtime = "找不到 Java 运行时。"
+        for tool, message, hint in (
+            ("javac", "找不到支持 javac 的 Java 运行时。", guidance),
+            ("keytool", "找不到支持 keytool 的 Java 运行时。", guidance),
+            ("java", "找不到支持 java 的 Java 运行时。", guidance),
+            ("javac", "支持 javac 的" + runtime, guidance),
+            ("javac", runtime, "请访问 http://www.java.com."),
+            ("javac", runtime, "请访问 http://www.java.com。"),
+        ):
             path = f"/usr/bin/{tool}"
-            launcher = f"找不到支持 {tool} 的 Java 运行时。\n{guidance}"
-            finder = f"找不到 Java 运行时。\n{guidance}"
+            launcher = f"{message}\n{hint}"
+            finder = f"{runtime}\n{hint}"
             if tool != "javac":
                 launcher = f"{tool}: " + launcher.replace(" 的 ", "\n的 ")
                 finder = "java_home: " + finder.replace("\n", " ")
             stub = subprocess.CompletedProcess([path], 1, "", launcher)
             home = subprocess.CompletedProcess(["/usr/libexec/java_home", "-F"], 1, "", finder)
-            with self.subTest(tool=tool), mock.patch.object(shutil, "which", return_value=path):
+            with self.subTest(launcher=launcher), mock.patch.object(shutil, "which", return_value=path):
                 with mock.patch.object(subprocess, "run", side_effect=[stub, home]) as run:
                     with self.assertRaises(unittest.SkipTest):
                         _require_usable_jdk_tools(tool)
@@ -621,10 +635,20 @@ class AndroidOsSwitchTests(unittest.TestCase):
         launcher = f"找不到支持 javac 的 Java 运行时。\n{guidance}"
         finder = f"找不到 Java 运行时。\n{guidance}"
         echo = "Picked up JAVA_TOOL_OPTIONS: -DJava.url=http://www.java.com\nUnrecognized VM option"
+        bad_host = finder.replace("java.com", "java.com.foo")
+        options = "Picked up JAVA_TOOL_OPTIONS: -Djavac=http://www.java.com\n" + finder
         path = "/usr/bin/javac"
         for platform, binary, error, status, diagnostic in (
             ("darwin", path, echo, 1, finder),
             ("darwin", path, echo, 1, echo),
+            ("darwin", path, bad_host, 1, bad_host),
+            ("darwin", path, options, 1, finder),
+            ("darwin", path, options, 1, options),
+            ("darwin", path, "NOTE: Picked up JDK_JAVA_OPTIONS: -Dfoo=javac\n" + finder, 1, finder),
+            ("darwin", path, "-Dfoo=javac\n" + finder, 1, finder),
+            ("darwin", path, "Unrecognized VM option 'javac'\n" + finder, 1, finder),
+            ("darwin", path, "Error: javac failed\n" + finder, 1, finder),
+            ("darwin", path, "支持 keytool 的" + finder, 1, finder),
             ("darwin", path, "http://www.java.com", 1, "http://www.java.com"),
             ("darwin", path, f"javac: 无法读取 Java 文件。\n{guidance}", 1, finder),
             ("darwin", path, launcher.replace("javac", "keytool"), 1, finder),
