@@ -28,7 +28,7 @@ actor OPDInlineConverter {
         func resolve(_ first: Choice?, reading: String) -> Choice {
             guard let first else { return Choice(text: reading + suffix, consumed: reading.count) }
             guard !suffix.isEmpty else { return first }
-            return Choice(text: first.text + reading.dropFirst(first.consumed) + suffix, consumed: reading.count)
+            return Choice(text: first.text + String(reading.dropFirst(first.consumed)) + suffix, consumed: reading.count)
         }
     }
 
