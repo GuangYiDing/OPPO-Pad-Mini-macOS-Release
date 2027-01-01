@@ -287,7 +287,7 @@ exec "$REAL_DD" "$@"
 class SwitchRunnerHostTests(unittest.TestCase):
     def test_late_su_result_survives_new_runner(self) -> None:
         javac, java = shutil.which("javac"), shutil.which("java")
-        if not javac or not java:
+        if not javac or not java or not (_android._jdk_tool_ready("javac") and _android._jdk_tool_ready("java")):
             self.skipTest("JDK (javac/java) not available on host")
         # The command builder checks the canonical script path, including its parents.
         with tempfile.TemporaryDirectory(prefix="opd-runner-", dir="/tmp") as root:

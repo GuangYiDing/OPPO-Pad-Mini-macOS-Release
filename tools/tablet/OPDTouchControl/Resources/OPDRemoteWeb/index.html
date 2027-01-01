@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>OPPO Pad Mini — Phone Keyboard</title>
+<style>
+  body { font-family: -apple-system, system-ui, sans-serif; margin: 0; padding: 16px; background: #f2f2f7; color: #111; }
+  @media (prefers-color-scheme: dark) { body { background: #1c1c1e; color: #f5f5f7; } .card { background: #2c2c2e; } textarea, input { background: #1c1c1e; color: #f5f5f7; border-color: #48484a; } button { background: #2c2c2e; color: #f5f5f7; border-color: #48484a; } }
+  .card { background: #fff; border-radius: 16px; padding: 16px; margin-bottom: 12px; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  #status { font-size: 13px; color: #6e6e73; }
+  #status.ok { color: #34c759; } #status.err { color: #ff3b30; }
+  .cap { font-size: 12px; color: #8e8e93; margin-top: 4px; }
+  textarea { width: 100%; min-height: 96px; font-size: 17px; border-radius: 12px; border: 1px solid #c7c7cc; padding: 10px; box-sizing: border-box; resize: vertical; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .row button { flex: 1 1 auto; min-width: 62px; padding: 12px 8px; font-size: 15px; border-radius: 12px; border: 1px solid #c7c7cc; background: #fff; color: inherit; }
+  .row button:active { background: #e5e5ea; }
+  #token { width: 128px; font-size: 15px; padding: 8px; border-radius: 10px; border: 1px solid #c7c7cc; font-family: ui-monospace, Menlo, monospace; letter-spacing: 1px; }
+  .hidden { display: none; }
+  .modeRow { display: flex; gap: 8px; margin-bottom: 12px; }
+  .modeBtn { flex: 1; padding: 12px 8px; font-size: 15px; border-radius: 12px; border: 1px solid #c7c7cc; background: #fff; color: inherit; font-weight: 600; }
+  .modeBtn.active { background: #007aff; border-color: #007aff; color: #fff; }
+  #localHint { background: #e8e8ed; border-radius: 12px; padding: 10px 12px; font-size: 14px; margin-bottom: 10px; color: #3a3a3c; }
+  @media (prefers-color-scheme: dark) { .modeBtn { background: #2c2c2e; color: #f5f5f7; } .modeBtn.active { background: #0a84ff; border-color: #0a84ff; } #localHint { background: #2c2c2e; color: #e5e5ea; } }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>OPPO Pad Mini — phone keyboard</h1>
+    <div id="status">connecting…</div>
+    <div id="tabletCap" class="cap"></div>
+  </div>
+
+  <div id="tokenCard" class="card hidden">
+    <div style="margin-bottom:8px">Pairing token (6–12 letters/digits, shown in the tablet's settings)</div>
+    <input id="token" maxlength="12" placeholder="e.g. K7QM2XRA" autocomplete="off" autocorrect="off" spellcheck="false">
+    <button id="tokenBtn" style="margin-left:8px;padding:8px 14px;font-size:15px;border-radius:10px">Pair</button>
+  </div>
+
+  <div class="card">
+    <div class="modeRow">
+      <button id="modePhone" class="modeBtn active">手机键盘 · Phone</button>
+      <button id="modeLocal" class="modeBtn">本机触屏 · Tablet</button>
+    </div>
+    <div id="localHint" class="hidden">本机触屏模式 — 平板虚拟键盘已恢复，手机输入暂停</div>
+    <textarea id="pad" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Type here — text lands in the tablet's focused field"></textarea>
+    <div class="row">
+      <button data-key="leftArrow">←</button>
+      <button data-key="upArrow">↑</button>
+      <button data-key="downArrow">↓</button>
+      <button data-key="rightArrow">→</button>
+      <button data-key="home">Home</button>
+      <button data-key="end">End</button>
+      <button data-key="pageUp">PgUp</button>
+      <button data-key="pageDown">PgDn</button>
+      <button data-key="escape">Esc</button>
+      <button data-key="forwardDelete">Del</button>
+    </div>
+    <div class="row">
+      <button data-key="space">␣</button>
+      <button data-key="backspace">⌫</button>
+      <button data-key="tab">⇥</button>
+      <button data-key="enter">⏎</button>
+      <button data-combo="cmd" data-key="a">⌘A</button>
+      <button data-combo="cmd" data-key="c">⌘C</button>
+      <button data-combo="cmd" data-key="v">⌘V</button>
+      <button data-combo="cmd" data-key="z">⌘Z</button>
+      <button data-combo="cmd" data-key="s">⌘S</button>
+    </div>
+  </div>
+
+<script src="opd_remote_core.js"></script>
+<script>
+  "use strict";
+  // M20: PAGE_VERSION 4 — the pairing credential is a high-entropy token
+  // (envelope key `token`); stale v3 pages degrade to 400 bad_request on the
+  // missing credential and re-pair through the token card.
+  var PAGE_VERSION = 4;
+  var pad = document.getElementById("pad");
+  var statusEl = document.getElementById("status");
+  var tokenCard = document.getElementById("tokenCard");
+  var tokenInput = document.getElementById("token");
+  var connected = false;
+  var manualAccept = false;
+  var accepted = false;
+  var you = "none";       // server truth via /status?owner=: "owner" | "other" | "none"
+  var displaced = false;  // another phone holds the keyboard (takeover, §6)
+  var draft = { sent: "" };            // last text acknowledged by the tablet
+  var draftGen = 0;         // M12: bumped on tablet-field switch — stale in-flight
+                            // drafts must not re-seed `sent` after the clear
+  var pushTimer = null;
+  var localMode = false;    // phone ⇄ tablet switch (server `local` bit is truth)
+  var modePending = false;  // a toggle POST is in flight — don't let the poll clobber it
+  var modePhoneBtn = document.getElementById("modePhone");
+  var modeLocalBtn = document.getElementById("modeLocal");
+  var localHint = document.getElementById("localHint");
+  var lastFocus = null;     // tablet focus token baseline (/status `focus`, M7)
+
+  function refreshUI() {
+    // M11: with manual accept ON, the pad stays locked until the tablet approves
+    // (the server 403s every non-handshake event before approval anyway).
+    var locked = localMode || displaced || (manualAccept && !accepted);
+    pad.disabled = locked;
+    document.querySelectorAll(".row button").forEach(function (b) { b.disabled = locked; });
+    modePhoneBtn.disabled = displaced;
+    modeLocalBtn.disabled = displaced;
+    modePhoneBtn.classList.toggle("active", !localMode);
+    modeLocalBtn.classList.toggle("active", localMode);
+    localHint.classList.toggle("hidden", !localMode || displaced);
+  }
+
+  function clearDraft() {
+    clearTimeout(pushTimer);
+    draftGen++;
+    pad.value = "";
+    draft = {sent: ""};
+  }
+
+  function switchMode(phone) {
+    var currentlyPhone = !localMode;
+    if (phone === currentlyPhone) return;   // already in the requested mode
+    clearDraft();
+    localMode = !phone;
+    modePending = true;
+    refreshUI();
+    send([{ type: "local", active: phone }], function () { modePending = false; });
+  }
+
+  modePhoneBtn.addEventListener("click", function () { switchMode(true); });
+  modeLocalBtn.addEventListener("click", function () { switchMode(false); });
+
+  // Per-tab session identity: two tabs / two phones = two sessions, which is
+  // what the server's single-owner takeover keys off (§6). sessionStorage
+  // survives reloads of the same tab; the token stays in localStorage.
+  var owner = sessionStorage.getItem("opdOwner");
+  if (!owner) {
+    owner = "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    sessionStorage.setItem("opdOwner", owner);
+  }
+  var token = localStorage.getItem("opdToken") || "";
+
+  function setStatus(txt, cls) { statusEl.textContent = txt; statusEl.className = cls || ""; }
+
+  // rawSend — the queue's sender: one request per batch. `seq` is the page's
+  // strictly-increasing batch number (wire-observable; decode ignores extras).
+  function rawSend(events, seq, done) {
+    var envelope = { v: 1, token: token, owner: owner, name: "Phone", seq: seq, focus: lastFocus, events: events };
+    var body = JSON.stringify(envelope);
+    fetch("/event", { method: "POST", headers: { "Content-Type": "application/json" }, body: body })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (j) { return { r: r, j: j }; });
+      })
+      .then(function (res) {
+        var r = res.r, j = res.j;
+        if (r.ok) {
+          connected = true;
+          if (token) localStorage.setItem("opdToken", token);
+          tokenCard.classList.add("hidden");
+          if (events[0] && events[0].type === "hello") {
+            // Pairing accepted → this session holds the keyboard now (no poll wait).
+            // The document may have been edited by another session while this
+            // page was out of the loop (idle takeover — no 409 was seen), so
+            // the acked mirror is stale: drop it so later deletions compute
+            // against fresh semantics (M21, live repro: A "aa" → B "bb" →
+            // A re-pair → A's backspace ate B's "b").
+            clearDraft();
+            displaced = false;
+            you = "owner";
+            refreshUI();
+          }
+          if (j.local !== undefined) {
+            localMode = !!j.local;
+            modePending = false;
+            refreshUI();
+            setStatus(localMode ? "tablet mode — phone typing paused" : "connected", "ok");
+          } else {
+            setStatus("connected · " + (j.events || events.length) + " events", "ok");
+          }
+          done(true);
+        } else if (r.status === 401) {
+          tokenCard.classList.remove("hidden");
+          setStatus("wrong token", "err");
+          done(false);
+        } else if (r.status === 409 && j.error === "focus_changed") {
+          clearDraft();
+          setStatus("tablet field changed — buffer cleared", "");
+          done(false);
+        } else if (r.status === 409) {
+          // Displaced by another phone (takeover, §6): lock the pad, offer
+          // one-tap re-pair with the stored token. The acked mirror is stale
+          // the moment another session owns the keyboard — drop it so later
+          // deletions never erase the other phone's freshly typed text
+          // (M21, same precedent as the field-switch clear above).
+          clearDraft();
+          displaced = true;
+          you = "other";
+          refreshUI();
+          setStatus("another phone is typing — enter the pairing token to take back", "err");
+          tokenInput.value = token;
+          tokenCard.classList.remove("hidden");
+          done(false);
+        } else if (r.status === 403) {
+          if (j.error === "local_mode") {
+            localMode = true;
+            clearDraft();
+            refreshUI();
+            setStatus("tablet mode — phone typing paused", "");
+          } else if (j.error === "rate_limited") {
+            // M20: per-IP budget + global exponential backoff — surface the token
+            // card and the server's real wait time (retry_after seconds).
+            var wait = j.retry_after ? " in about " + j.retry_after + " s" : "";
+            setStatus("too many wrong tokens — try again" + wait, "err");
+            tokenInput.value = token;
+            tokenCard.classList.remove("hidden");
+          } else if (typeof j.error === "string" && j.error.indexOf("header_") === 0) {
+            // M20: cross-site simple-request guard rejected the POST (foreign
+            // Host/Origin/Content-Type) — the page itself is same-origin, so
+            // this means a stale/mis-routed tab; re-pair to recover.
+            tokenCard.classList.remove("hidden");
+            setStatus("blocked by the tablet's origin check — re-pair", "err");
+          } else {
+            // M11: the TABLET approves (settings → Phone as Keyboard); the page just waits.
+            setStatus("waiting for accept on the tablet", "err");
+          }
+          done(false);
+        } else {
+          setStatus("error " + r.status, "err");
+          done(false);
+        }
+      })
+      .catch(function () {
+        connected = false;
+        setStatus("reconnecting…", "err");
+        done(false);
+      });
+  }
+
+  // M12 (audit item 4): ONE serial queue for every POST — one in-flight request
+  // at a time, FIFO arrival, strictly increasing batch numbers. Draft text and
+  // real-time keys share the queue: a key always lands AFTER the text it
+  // terminates/edits (no cross-request debounce race); mode toggles and hello
+  // re-pairs order against in-flight typing the same way.
+  var queue = new OPDRemoteCore.SerialQueue(rawSend);
+
+  function send(events, cb) { queue.enqueue(events, cb); }
+
+  // M12: expand events to the wire caps — each text ≤ 4096 UTF-8 bytes at
+  // CHARACTER boundaries (a 1400-汉 paste = 4200 B → 4095+105 B chunks, never a
+  // server-side oversizeText 400), split into ≤ 64-event requests.
+  function expandCapped(events) {
+    var expanded = [];
+    for (var i = 0; i < events.length; i++) {
+      var e = events[i];
+      if (e.type === "text" && OPDRemoteCore.utf8Size(e.text) > OPDRemoteCore.MAX_TEXT_BYTES) {
+        var chunks = OPDRemoteCore.chunkText(e.text, OPDRemoteCore.MAX_TEXT_BYTES);
+        for (var c = 0; c < chunks.length; c++) expanded.push({ type: "text", text: chunks[c] });
+      } else {
+        expanded.push(e);
+      }
+    }
+    var requests = [];
+    for (var s = 0; s < expanded.length; s += OPDRemoteCore.MAX_EVENTS_PER_REQUEST) {
+      requests.push(expanded.slice(s, s + OPDRemoteCore.MAX_EVENTS_PER_REQUEST));
+    }
+    return requests;
+  }
+
+  // M12: lazily-built, capped, serially-sent batch. `build()` runs AT SEND TIME
+  // against the freshest acked `sent` mirror — a job queued behind an in-flight
+  // one never ships a stale delta (pre-M12 the Enter-before-debounce race
+  // duplicated text: the batch was built at enqueue time, before the in-flight
+  // batch's ack landed). Requests ride the serial queue in order; cb fires once
+  // after the LAST request, with the AND of all results.
+  function sendLazy(build, cb, mirror, gen) {
+    queue.enqueueBatch(function () {
+      var events = build();
+      if (!events || !events.length) return [];
+      return expandCapped(events);
+    }, cb, function (events) {
+      if (gen === draftGen) mirror.sent = OPDRemoteCore.applyTextEvents(mirror.sent, events);
+    }, function () { return gen === draftGen && !localMode; });
+  }
+
+  function pushText() {
+    if (localMode || displaced) return;
+    var v = pad.value;
+    // M12 (audit item 4): append-only deltas vs suffix correction for edited buffers —
+    // the core module decides (same code the Gate C JSC test evaluates).
+    var gen = draftGen, mirror = draft;
+    sendLazy(function () { return gen === draftGen ? OPDRemoteCore.buildTextBatch(mirror.sent, v) : []; },
+              function (ok) { if (ok && gen === draftGen) mirror.sent = v; }, mirror, gen);
+  }
+
+  pad.addEventListener("input", function (e) {
+    if (e.isComposing) return;           // IME composition — send only the final text
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(pushText, 200);
+  });
+  pad.addEventListener("compositionend", pushText);
+
+  // Real-time key sync — Enter (Return) and Backspace (delete) forward as the
+  // tablet's own keys, no separate button click. M12: the batch is built by the
+  // core module — pending text flushes in the SAME request (buildTextBatch delta
+  // or suffix correction) with the key LAST, so the key always lands after the text it
+  // terminates/edits (ordered arrival through the serial queue, no cross-request
+  // race). Backspace drops the phone buffer by one UAX #29 GRAPHEME (🙂 is two
+  // UTF-16 code units and dies together — pre-M12 slice(0,-1) left a lone
+  // surrogate); the tablet's own backspace deletes one composed character, so the
+  // mirrors stay in step. preventDefault keeps the buffer under our control; IME
+  // composition is excluded (the key confirms/edits candidates there).
+  function sendKeyRealtime(usage, sliceBuffer, combo) {
+    if (localMode || displaced) return;
+    clearTimeout(pushTimer);
+    var gen = draftGen, mirror = draft, before = pad.value;
+    var after = before;
+    if (sliceBuffer && before) {
+      var start = pad.selectionStart, end = pad.selectionEnd;
+      after = start === end
+        ? OPDRemoteCore.sliceLastGrapheme(before.slice(0, start)) + before.slice(end)
+        : before.slice(0, start) + before.slice(end);
+      pad.value = after;
+      var caret = Math.max(0, start - (before.length - after.length));
+      pad.setSelectionRange(caret, caret);
+    } else if (!sliceBuffer) {
+      // Navigation/Return/shortcuts can move the target caret or change its
+      // contents. End this mirror now; later typing belongs to a fresh draft.
+      pad.value = "";
+      draft = {sent: ""};
+    }
+    sendLazy(function () {
+      if (gen !== draftGen) return [];
+      if (sliceBuffer && before) return OPDRemoteCore.buildTextBatch(mirror.sent, after);
+      var events = OPDRemoteCore.buildTextBatch(mirror.sent, before);
+      events.push(combo ? {type: "combo", mods: [combo], usage: usage} : {type: "key", usage: usage});
+      return events;
+    }, function (ok) { if (ok && gen === draftGen) mirror.sent = after; }, mirror, gen);
+  }
+
+  pad.addEventListener("keydown", function (e) {
+    if (e.isComposing) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      sendKeyRealtime("enter", false);
+    } else if (e.key === "Backspace") {
+      e.preventDefault();
+      sendKeyRealtime("backspace", true);
+    }
+  });
+
+  document.querySelectorAll("button[data-key]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var usage = b.getAttribute("data-key");
+      var combo = b.getAttribute("data-combo");
+      if (usage === "backspace" && !combo) { sendKeyRealtime("backspace", true); return; }
+      sendKeyRealtime(usage, false, combo);
+    });
+  });
+
+  document.getElementById("tokenBtn").addEventListener("click", function () {
+    var v = tokenInput.value.trim().toUpperCase();
+    if (!/^[A-HJ-NP-Z2-9]{6,12}$/.test(v)) { setStatus("token must be 6–12 letters/digits (no 0/O/1/I)", "err"); return; }
+    token = v;
+    localStorage.setItem("opdToken", token);
+    tokenCard.classList.add("hidden");
+    send([{ type: "hello", pageVersion: PAGE_VERSION }], null);
+  });
+
+  function refresh(done) {
+    var held = false;
+    fetch("/status?owner=" + encodeURIComponent(owner) + "&wait=1&focus=" + encodeURIComponent(lastFocus || ""))
+      .then(function (r) { return r.json(); })
+      .then(function (s) {
+        held = !!s.held;   // M18: long-poll answer flag — drives the next-poll delay
+        connected = !!s.connected;
+        manualAccept = !!s.manualAccept;
+        accepted = !!s.accepted;
+        var prevYou = you;
+        you = s.you || "none";
+        displaced = you === "other";
+        // M21 (Issue 2, third route — both phones backgrounded): this page was
+        // NOT the owner and the server now says it IS (a displaced re-claim, or
+        // an idle-expiry claim after the other phone released). Another phone
+        // may have typed while this page was out of the loop, so the acked
+        // mirror is stale: drop it before any later deletion computes against
+        // it (the 409/hello paths above cover the seen-displacement routes).
+        if (prevYou !== "owner" && you === "owner") clearDraft();
+        document.getElementById("tabletCap").textContent = s.tablet ? "tablet · " + s.tablet : "";
+        if (!modePending && s.local !== undefined) {
+          localMode = !!s.local;
+        }
+        refreshUI();
+        if (displaced) {
+          setStatus("another phone is typing — enter the pairing token to take back", "err");
+          tokenInput.value = token;
+          tokenCard.classList.remove("hidden");
+        } else if (connected) {
+          if (manualAccept && !accepted) {
+            // M11: paired but awaiting the tablet's approval — typing unlocks when accepted.
+            setStatus("connected · waiting for accept on the tablet", "");
+          } else {
+            setStatus(localMode ? "tablet mode — phone typing paused" : "connected · " + (s.owner || "phone"), localMode ? "" : "ok");
+          }
+          tokenCard.classList.add("hidden");
+        } else {
+          setStatus(localMode ? "tablet mode — phone typing paused" : (token ? "waiting for phone…" : "enter the pairing token to connect"), "");
+          // Fresh visitor (no stored token): expose the pairing card so zero-install
+          // pairing works on first visit — not only after a 401.
+          if (!token) tokenCard.classList.remove("hidden");
+        }
+        if (s.pageVersion && s.pageVersion !== PAGE_VERSION) {
+          setStatus("page version mismatch (tablet " + s.pageVersion + ")", "err");
+        }
+        // M7 (§7): the tablet switched input field — clear the phone buffer so
+        // stale text never lands in the next field. First poll only establishes
+        // the baseline (no clear); the token is "<pid>:<seq>" from /status.
+        if (s.focus !== undefined) {
+          if (lastFocus !== null && s.focus !== lastFocus) {
+            clearDraft();
+            setStatus("tablet field changed — buffer cleared", "");
+          }
+          lastFocus = s.focus;
+        }
+      })
+      .catch(function () { connected = false; setStatus("reconnecting…", "err"); })
+      .then(function () { if (done) done(held); });
+  }
+
+  // M18: long-poll /status — the server holds each request until the focus
+  // token changes (or 20 s idle) and marks the response `held: true`, so a
+  // tablet field switch clears the phone buffer at bump time instead of waiting
+  // for the next 3 s poll (measured 0.5–2.5 s phase-random before M18). The
+  // loop re-arms itself on every response; `pollDelayMs` (core-module seam)
+  // backs off 1 s on an instant answer (old server / failed fetch) so the loop
+  // never hot-spins.
+  var statusInFlight = false;
+  function pollStatus() {
+    if (statusInFlight) return;
+    statusInFlight = true;
+    refresh(function (held) {
+      statusInFlight = false;
+      setTimeout(pollStatus, OPDRemoteCore.pollDelayMs(held));
+    });
+  }
+  pollStatus();
+  if (token) send([{ type: "hello", pageVersion: PAGE_VERSION }], null);
+
+  // M15 (audit item): keep-alive ping. The server's 60 s idle watchdog releases
+  // the owner session on POST silence — the /status GET poll does NOT refresh it —
+  // so a paired phone that stops typing loses the keyboard, and Safari throttles
+  // timers once the tab is backgrounded. A ping every 25 s (core-module seam +
+  // parity vector: well under the 60 s timeout) keeps the session; on tab resume
+  // an immediate ping re-arms before the user types. Tablet mode stays quiet (the
+  // server's ping-only claim guard is the backstop for in-flight pings across the
+  // mode switch); an unpaired visitor stays quiet too (no 401 spam).
+  var lastPingAt = 0;
+  function sendPing() {
+    lastPingAt = Date.now();
+    send([{ type: "ping" }], null);
+  }
+  setInterval(function () {
+    if (!token || localMode) return;
+    if (!OPDRemoteCore.pingDue(lastPingAt, Date.now(), OPDRemoteCore.KEEPALIVE_INTERVAL_MS)) return;
+    sendPing();
+  }, 5000);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && token && !localMode) sendPing();
+  });
+</script>
+</body>
+</html>

@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -22,6 +23,65 @@ BUILD_APK_SH = ROOT / "tools" / "android" / "build_companion_apk.sh"
 APP_CORE_JAVA = ROOT / "tools" / "android" / "opd-switch-app" / "src" / "org" / "opd2515" / "osswitch" / "OpdSwitchCore.java"
 APP_HOST_TEST_JAVA = ROOT / "tests" / "OpdSwitchCoreHostTest.java"
 REBOOT_MACOS_SH = ROOT / "scripts" / "reboot_to_macos.sh"
+
+# Apple ships /usr/bin/javac|java launcher stubs that exit 0 while printing
+# "Unable to locate a Java Runtime", so neither shutil.which() nor a bare rc
+# probe detects a JDK-less host. Real JDKs print version strings
+# (`javac 17.0.9`, `openjdk version "17.0.9"` on stderr for `java -version`).
+_JDK_PROBE_CACHE: dict[str, bool] = {}
+
+
+def _jdk_version_output_ok(returncode: int, output: str) -> bool:
+    """Pure classifier for a `-version` probe result (stub exit 0 must be rejected)."""
+    if returncode != 0:
+        return False
+    if "Unable to locate a Java Runtime" in output:
+        return False
+    return re.search(r"\d+\.\d+", output) is not None
+
+
+def _jdk_tool_ready(exe: str) -> bool:
+    """True only when `exe -version` really answers with a version string."""
+    cached = _JDK_PROBE_CACHE.get(exe)
+    if cached is not None:
+        return cached
+    ok = False
+    path = shutil.which(exe)
+    if path:
+        try:
+            res = subprocess.run([path, "-version"], capture_output=True, text=True, timeout=15)
+            ok = _jdk_version_output_ok(res.returncode, (res.stdout or "") + (res.stderr or ""))
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+    _JDK_PROBE_CACHE[exe] = ok
+    return ok
+
+
+class JdkProbeClassificationTests(unittest.TestCase):
+    """Independent vectors for the stub-vs-real JDK classification."""
+
+    STUB = (
+        "The operation couldn't be completed. Unable to locate a Java Runtime.\n"
+        "Please visit http://www.java.com for information on installing Java."
+    )
+    REAL_JAVAC = "javac 17.0.9\n"
+    REAL_JAVA_STDERR = 'openjdk version "17.0.9" 2021-10-19\nOpenJDK Runtime Environment (build 17.0.9+11)\n'
+
+    def test_stub_exit_zero_is_rejected(self) -> None:
+        self.assertFalse(_jdk_version_output_ok(0, self.STUB))
+
+    def test_real_javac_version_is_accepted(self) -> None:
+        self.assertTrue(_jdk_version_output_ok(0, self.REAL_JAVAC))
+
+    def test_real_java_version_on_stderr_is_accepted(self) -> None:
+        self.assertTrue(_jdk_version_output_ok(0, self.REAL_JAVA_STDERR))
+
+    def test_nonzero_exit_is_rejected(self) -> None:
+        self.assertFalse(_jdk_version_output_ok(1, self.REAL_JAVAC))
+
+    def test_empty_output_is_rejected(self) -> None:
+        self.assertFalse(_jdk_version_output_ok(0, ""))
+
 
 GUID_BASIC_0700 = bytes([
     0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
@@ -458,7 +518,7 @@ class AndroidOsSwitchTests(unittest.TestCase):
     def test_android_companion_java_core_host_suite(self) -> None:
         javac = shutil.which("javac")
         java = shutil.which("java")
-        if not javac or not java:
+        if not javac or not java or not (_jdk_tool_ready("javac") and _jdk_tool_ready("java")):
             self.skipTest("JDK (javac/java) not available on host")
         cls_dir = self.tmp / "java_cls"
         cls_dir.mkdir()
@@ -503,7 +563,9 @@ class AndroidOsSwitchTests(unittest.TestCase):
             )
             if cand
         )
-        if not sdk_found or not shutil.which("javac") or not shutil.which("keytool"):
+        javac = shutil.which("javac")
+        keytool = shutil.which("keytool")
+        if not sdk_found or not javac or not keytool or not _jdk_tool_ready("javac"):
             self.skipTest("Android SDK build-tools or JDK not installed on host")
         out_apk = self.tmp / "opd2515-os-switch.apk"
         res = subprocess.run(

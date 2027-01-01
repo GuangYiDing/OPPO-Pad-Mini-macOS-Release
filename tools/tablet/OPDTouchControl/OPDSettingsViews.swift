@@ -144,6 +144,12 @@ struct OPDKeyboardSettingsView: View {
     @ObservedObject var kbd: OPDKeyboardController
     var onOpenUnlockSettings: (() -> Void)? = nil
 
+    // M20 (cold-review follow-up, D6): the pairing-token field commits on
+    // Return (or via "New token") — per-keystroke reverting made typed entry
+    // unusable, so the draft lives locally and invalid input shows a hint.
+    @State private var tokenDraft = ""
+    @State private var tokenFeedback: String? = nil
+
     var body: some View {
         Form {
             Section(OPDL10n.s(en: "Status", zh: "状态")) {
@@ -207,6 +213,108 @@ struct OPDKeyboardSettingsView: View {
                         Button(OPDL10n.s(en: "Authorize…", zh: "去授权…")) {
                             store.openAccessibilitySettings()
                         }
+                    }
+                }
+            }
+
+            Section(OPDL10n.s(en: "Phone as Keyboard (iPhone · Safari, zero install)", zh: "手机当键盘（iPhone · Safari 零安装）")) {
+                Toggle(OPDL10n.s(en: "Listen for phone keyboard on this tablet", zh: "监听手机键盘（本平板）"), isOn: $store.remoteEnabled)
+                HStack {
+                    Text(OPDL10n.s(en: "Pairing token", zh: "配对令牌"))
+                    Spacer()
+                    TextField(OPDL10n.s(en: "Token", zh: "令牌"), text: $tokenDraft)
+                        .frame(width: 160)
+                        .multilineTextAlignment(.center)
+                        .font(.system(.body, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .onAppear { tokenDraft = store.remoteToken }
+                        .onSubmit {
+                            if let normalized = OPDRemoteProto.normalizedToken(tokenDraft) {
+                                store.remoteToken = normalized
+                                tokenDraft = normalized
+                                tokenFeedback = nil
+                            } else {
+                                tokenFeedback = OPDL10n.s(en: "6–12 letters/digits (no 0/O/1/I)", zh: "6–12 位字母/数字（无 0/O/1/I）")
+                            }
+                        }
+                    Button(OPDL10n.s(en: "New token", zh: "新令牌")) {
+                        let fresh = OPDRemoteProto.randomToken()
+                        store.remoteToken = fresh
+                        tokenDraft = fresh
+                        tokenFeedback = nil
+                    }
+                }
+                if let tokenFeedback {
+                    Text(tokenFeedback).font(.caption).foregroundStyle(.orange)
+                }
+                HStack {
+                    Text(OPDL10n.s(en: "Port", zh: "端口"))
+                    Spacer()
+                    TextField(OPDL10n.s(en: "Port", zh: "端口"), value: $store.remotePort, format: .number.grouping(.never))
+                        .frame(width: 96)
+                        .multilineTextAlignment(.center)
+                }
+                Toggle(OPDL10n.s(en: "Manual accept (tablet confirms each phone)", zh: "手动接受（平板逐台确认）"), isOn: $store.remoteManualAccept)
+                if store.remoteEnabled {
+                    let remotePort = UInt16(min(65535, max(1, store.remotePort)))
+                    Text(OPDL10n.s(en: "Open on the phone:", zh: "手机打开："))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    // Plain-interpolation seam, NOT a Text literal: LocalizedStringKey
+                    // interpolation groups integers (host probe, macOS 26 SDK —
+                    // `String(localized: "…:\(8765)/")` renders `…:8,765/`), which
+                    // corrupted the port inside the URL (M4 only fixed the TextField
+                    // `.number.grouping(.never)` path).
+                    Text(OPDRemoteServer.mdnsURL(port: remotePort))
+                        .font(.caption)
+                        .monospaced()
+                        .textSelection(.enabled)
+                    ForEach(OPDRemoteServer.localURLs(port: remotePort), id: \.self) { url in
+                        Text(url)
+                            .font(.caption)
+                            .monospaced()
+                            .textSelection(.enabled)
+                    }
+                    Text(OPDL10n.s(en: "This tablet · \(store.remoteServer.tabletID) — several tablets on one network? Open the IP URL of the tablet you mean (the mDNS name can collide)", zh: "本机 · \(store.remoteServer.tabletID) —— 多台平板同一网段？请用目标平板上方的本机 IP 打开（mDNS 名称可能重复）"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Label(store.remoteConnected ? OPDL10n.s(en: "\(store.remoteOwnerName) is typing", zh: "\(store.remoteOwnerName) 正在输入") : OPDL10n.s(en: "Waiting for a phone…", zh: "等待手机连接…"),
+                              systemImage: store.remoteConnected ? "link" : "antenna.radiowaves.left.and.right")
+                            .foregroundStyle(store.remoteConnected ? .green : .secondary)
+                        Spacer()
+                        if store.remoteConnected {
+                            Button(OPDL10n.s(en: "Take over keyboard", zh: "接管键盘")) {
+                                store.remoteServer.takeOver()
+                            }
+                        }
+                    }
+                    // M11 (audit item 1): manual accept is a TABLET-side decision —
+                    // the phone page no longer carries an "accept" button; the phone
+                    // waits here until this tablet approves (or revokes) the session.
+                    if store.remoteConnected && store.remoteManualAccept {
+                        HStack {
+                            Label(store.remoteAccepted
+                                    ? OPDL10n.s(en: "\(store.remoteOwnerName) accepted — typing enabled", zh: "\(store.remoteOwnerName) 已接受 — 输入已启用")
+                                    : OPDL10n.s(en: "Waiting for your accept", zh: "等待你接受"),
+                                  systemImage: store.remoteAccepted ? "checkmark.circle.fill" : "hourglass")
+                                .foregroundStyle(store.remoteAccepted ? .green : .orange)
+                            Spacer()
+                            Button(store.remoteAccepted ? OPDL10n.s(en: "Revoke", zh: "撤回") : OPDL10n.s(en: "Approve", zh: "接受")) {
+                                if store.remoteAccepted {
+                                    store.remoteServer.revokeOwner()
+                                } else {
+                                    store.remoteServer.approveOwner()
+                                }
+                            }
+                        }
+                    }
+                    // M10 (audit item 3): real listener state — the toggle above
+                    // is intent; this line is what the listener actually is.
+                    if !store.remoteListenerRunning {
+                        Text(store.remoteListenerFailure.map { "listener: \($0)" } ?? OPDL10n.s(en: "Listener not running", zh: "监听未运行"))
+                            .font(.caption)
+                            .foregroundStyle(.orange)
                     }
                 }
             }
@@ -1605,7 +1713,9 @@ struct OPDUnlockMainSettingsView: View {
     private func requestKeyboard(explicit: Bool) {
         if explicit {
             kbd.toggle()
-        } else if !kbd.isVisible && !(kbd.silenceOnExternalKeyboard && store.hasExternalHardwareKeyboard) {
+        } else if !kbd.isVisible && !OPDFocusSuppressionPolicy.shouldSuppressAutoShow(
+            silenceOnExternalKeyboard: kbd.silenceOnExternalKeyboard,
+            hasKeyboardPeer: store.bridge.hasKeyboardPeer) {
             kbd.show(animated: true)
         }
     }

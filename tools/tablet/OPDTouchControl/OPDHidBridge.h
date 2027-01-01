@@ -35,6 +35,11 @@ FOUNDATION_EXPORT BOOL OPDDisplaySaveAcknowledged(NSDictionary *response, NSStri
 @property (nonatomic, readonly) uint32_t modeSeq;
 @property (nonatomic, readonly) BOOL hidConnected;
 @property (nonatomic, readonly) BOOL hasExternalHardwareKeyboard;
+// Phone-as-keyboard session flag (written by OPDRemoteServer via TouchControlStore).
+// hasKeyboardPeer = external hardware keyboard OR an active phone session — the
+// single OR-in surface every keyboard-visibility decision site reads (design §4).
+@property (nonatomic, assign) BOOL remoteKeyboardActive;
+@property (nonatomic, readonly) BOOL hasKeyboardPeer;
 
 // Trackpad parameters synced 1:1 with macOS System Settings -> Trackpad
 @property (nonatomic, readonly) double trackingScale; // 0.0 .. 3.0 (com.apple.trackpad.scaling)

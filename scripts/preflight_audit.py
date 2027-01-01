@@ -1385,8 +1385,10 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
-    def _run_swift(label: str, srcs: list[Path], frameworks: list[str] | None = None, pass_tmpdir: bool = False):
-        key = _compute_cache_key(label, srcs, ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
+    def _run_swift(label: str, srcs: list[Path], frameworks: list[str] | None = None, pass_tmpdir: bool = False, extra_args: list[Path] | None = None):
+        # extra_args (e.g. a JS module the test reads by path) are content-hashed
+        # into the cache key but NOT compiled — they are appended to argv.
+        key = _compute_cache_key(label, srcs + list(extra_args or []), ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
         if use_cache:
             cached = _read_gate_c_cache(label, key)
             if cached is not None:
@@ -1408,6 +1410,8 @@ def gate_c_host_unit_test(
                 out_dir = Path(td) / "out"
                 out_dir.mkdir()
                 run_cmd.append(str(out_dir))
+            if extra_args:
+                run_cmd.extend(str(a) for a in extra_args)
             r = subprocess.run(run_cmd, capture_output=True, text=True)
             if r.returncode != 0:
                 return label, "FAIL", f"Gate C ({label}): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
@@ -1514,6 +1518,7 @@ def gate_c_host_unit_test(
 
     jobs = []
     if run_portable:
+        jobs.append(lambda: _run_cpp("hid_device_slot_host_test", ROOT / "tests/hid_device_slot_host_test.cpp", ("-pthread",)))
         for label, src_path in cpp_suites:
             jobs.append(lambda l=label, p=src_path: _run_cpp(l, p))
             if src_path in (KEYSTORE_STATE_HOST_TEST_CPP, KEYSTORE_CONFIG_HOST_TEST_CPP):
@@ -1564,6 +1569,46 @@ def gate_c_host_unit_test(
                 frameworks=["Foundation"],
             )
         )
+    swift_remote_proto = ROOT / "tools/tablet/OPDTouchControl/OPDRemoteProto.swift"
+    swift_remote_server = ROOT / "tools/tablet/OPDTouchControl/OPDRemoteServer.swift"
+    swift_remote_proto_test = ROOT / "tests/remote_proto_swift_test.swift"
+    if (run_macos and swift_remote_proto.is_file() and swift_remote_server.is_file()
+            and swift_remote_proto_test.is_file()):
+        jobs.append(
+            lambda: _run_swift(
+                "remote_proto_swift_test",
+                [swift_remote_proto, swift_remote_server, swift_remote_proto_test],
+                frameworks=["Foundation", "Network"],
+            )
+        )
+    swift_page_core = ROOT / "tools/tablet/OPDTouchControl/Resources/OPDRemoteWeb/opd_remote_core.js"
+    swift_page_js_test = ROOT / "tests/remote_page_js_test.swift"
+    if run_macos and swift_page_core.is_file() and swift_page_js_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "remote_page_js_test",
+                [swift_page_js_test],
+                frameworks=["Foundation", "JavaScriptCore"],
+                extra_args=[swift_page_core, swift_page_core.with_name("index.html"), ROOT / "tests/fixtures/remote_page_dom.js"],
+            )
+        )
+    swift_remote_clipboard = ROOT / "tools/tablet/OPDTouchControl/OPDRemoteClipboard.swift"
+    swift_clipboard_test = ROOT / "tests/remote_clipboard_swift_test.swift"
+    if run_macos and swift_remote_clipboard.is_file() and swift_clipboard_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "remote_clipboard_swift_test",
+                [swift_remote_clipboard, swift_clipboard_test],
+            )
+        )
+    swift_remote_injector = ROOT / "tools/tablet/OPDTouchControl/OPDRemoteInjector.swift"
+    swift_injector_test = ROOT / "tests/remote_injector_swift_test.swift"
+    if run_macos and swift_injector_test.is_file():
+        jobs.append(lambda: _run_swift(
+            "remote_injector_swift_test",
+            [swift_remote_proto, swift_remote_clipboard, swift_remote_injector, swift_injector_test],
+            frameworks=["Foundation", "AppKit"],
+        ))
     swift_engine = kbd_dir / "OPDKeyboardEngine.swift"
     swift_test = ROOT / "tests/kbd_engine_swift_test.swift"
     if run_macos and swift_l10n.is_file() and swift_engine.is_file() and swift_test.is_file():
@@ -1574,6 +1619,13 @@ def gate_c_host_unit_test(
     if run_macos and swift_source_policy.is_file() and swift_source_policy_test.is_file():
         jobs.append(
             lambda: _run_swift("kbd_input_source_swift_test", [swift_source_policy, swift_source_policy_test])
+        )
+
+    swift_focus_policy = kbd_dir / "OPDFocusPolicy.swift"
+    swift_focus_policy_test = ROOT / "tests/kbd_focus_policy_swift_test.swift"
+    if run_macos and swift_focus_policy.is_file() and swift_focus_policy_test.is_file():
+        jobs.append(
+            lambda: _run_swift("kbd_focus_policy_swift_test", [swift_l10n, swift_focus_policy, swift_focus_policy_test])
         )
 
     swift_interact = ROOT / "tools/tablet/OPDTouchControl/OPDInteractionCore.swift"

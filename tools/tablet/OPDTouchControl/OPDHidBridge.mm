@@ -26,7 +26,11 @@
 #include "Opd2515OrientProto.h"
 #include "OPDUnlockCore.h"
 #include "OPDIdleDisplayStatus.h"
+#include "OPDRetainedSlot.h"
 #include <notify.h>
+
+static void retainControlDevice(IOHIDDeviceRef device) { CFRetain(device); }
+static void releaseControlDevice(IOHIDDeviceRef device) { CFRelease(device); }
 
 #define OPD_DISPLAY_SCALE_EMBEDDED
 #define OPD_DISPLAY_SCALE_DAEMON
@@ -397,6 +401,7 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     double                _lastTouchNormX;
     double                _lastTouchNormY;
     IOHIDDeviceRef        _ctrlDev;
+    OPDRetainedSlot<IOHIDDeviceRef, retainControlDevice, releaseControlDevice> _kbdDeviceSlot;
     IOHIDManagerRef       _extKbdMgr;
     NSMutableSet<NSValue *> *_extKbdSet;
     IONotificationPortRef _notifyPort;
@@ -443,6 +448,7 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     uint8_t  _directRectSecondary[opd2515_kbd::kKbdInjectReportLen];
     BOOL     _curtainLockActive;
     BOOL     _hasExternalHardwareKeyboard;
+    BOOL     _remoteKeyboardActive;
     BOOL     _suppressPrefLoop;
     opd2515_touch::GestureConfig _cfg;
 }
@@ -474,6 +480,7 @@ static void onHidDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDevic
     (void)res; (void)sender;
     OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
     if (self->_ctrlDev == dev) {
+        self->_kbdDeviceSlot.reset();
         self->_ctrlDev = NULL;
         self->_hidConnected = NO;
         [self notifyStateChanged];
@@ -632,6 +639,11 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self clearAllKeys];
     [self clearDirectTouchRect];
     [self setCurtainLockActive:NO];
+    // Every report has a retained device. Complete releases before closing the
+    // HID manager; this queue never synchronously calls back to the main queue.
+    dispatch_sync(_hidIoQueue, ^{});
+    _kbdDeviceSlot.reset();
+    _ctrlDev = NULL;
     [self hideMirrorShield];
     _mirrorShieldWindow = nil;
     [_pollTimer invalidate];
@@ -662,6 +674,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (uint32_t)modeSeq             { return _modeSeq; }
 - (BOOL)hidConnected            { return _hidConnected; }
 - (BOOL)hasExternalHardwareKeyboard { return _hasExternalHardwareKeyboard; }
+- (BOOL)remoteKeyboardActive { return _remoteKeyboardActive; }
+- (BOOL)hasKeyboardPeer { return _hasExternalHardwareKeyboard || _remoteKeyboardActive; }
 - (double)trackingScale         { return opd2515_touch::gainQ4ToMacosTrackingScale(opd2515_touch::encodeGainQ4(_cfg)); }
 - (double)gainMultiplier        { return (double)opd2515_touch::encodeGainQ4(_cfg) / 16.0; }
 - (double)scrollScale           { return opd2515_touch::scrollStepPxToMacosScrollScale((uint8_t)_cfg.scrollStepPx); }
@@ -1717,6 +1731,7 @@ static void onTouchScreenRemoved(void *ctx, IOReturn res, void *sender, IOHIDDev
     _ctrlDev = dev;
     IOReturn rc = IOHIDDeviceOpen(_ctrlDev, kIOHIDOptionsTypeNone);
     _hidConnected = (rc == kIOReturnSuccess || rc == kIOReturnExclusiveAccess);
+    _kbdDeviceSlot.reset(_hidConnected ? dev : NULL);
     if (_hidConnected) {
         [self pullFromKernelNotify:NO];
         [self pushConfigToKernelWithMode:0];
@@ -1966,13 +1981,21 @@ static void onTouchScreenRemoved(void *ctx, IOReturn res, void *sender, IOHIDDev
     const uint64_t token = _lifecycleToken.load();
     // stop still needs to release keys and clear touch regions on the old device.
     const bool teardown = !_started.load();
-    if (!_ctrlDev) {
+    IOHIDDeviceRef dev = _kbdDeviceSlot.copy();
+    if (!dev) {
         if (teardown) return NO;
-        [self reconnectIOKitIfNeeded];
-        if (!_ctrlDev) return NO;
+        if (!_ctrlDev) {
+            // Remote injection arrives on a worker. Matching/reconnect still
+            // belongs to the main run loop; do not sync there (stop drains workers).
+            if (![NSThread isMainThread]) {
+                dispatch_async(dispatch_get_main_queue(), ^{ if (self->_hidMgr) [self reconnectIOKitIfNeeded]; });
+                return NO;
+            }
+            [self reconnectIOKitIfNeeded];
+        }
+        dev = _kbdDeviceSlot.copy();
+        if (!dev) return NO;
     }
-    IOHIDDeviceRef dev = _ctrlDev;
-    CFRetain(dev);
     NSData *payload = [NSData dataWithBytes:pkt length:opd2515_kbd::kKbdInjectReportLen];
     __weak OPDTouchBridge *weakSelf = self;
     dispatch_async(_hidIoQueue, ^{

@@ -1387,7 +1387,9 @@ private struct OPDUnlockStepView: View {
                     onRequestKeyboard: { explicit in
                         if explicit {
                             kbd.toggle()
-                        } else if !kbd.isVisible && !(kbd.silenceOnExternalKeyboard && store.hasExternalHardwareKeyboard) {
+                        } else if !kbd.isVisible && !OPDFocusSuppressionPolicy.shouldSuppressAutoShow(
+                            silenceOnExternalKeyboard: kbd.silenceOnExternalKeyboard,
+                            hasKeyboardPeer: store.bridge.hasKeyboardPeer) {
                             kbd.show(animated: true)
                         }
                     }

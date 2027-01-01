@@ -95,7 +95,10 @@ static uint32_t poll_events(void) { return sends ? 0 : look(); }
 static uint32_t pump(void) { return sends ? look() : 0; }
 @SWITCH@
 @THREAD@
-static void thread(void) { u.state = S_RUN; usbcon_thread(NULL, 0); }
+/* The kernel exposes usbcon_rounds through SYSCTL_QUAD, but the harness stubs that
+   macro away; read the counter here so -Werror parity with the kernel build holds. */
+static void harness_reads_counters(void) { (void)usbcon_rounds; }
+static void thread(void) { u.state = S_RUN; usbcon_thread(NULL, 0); harness_reads_counters(); }
 
 int main(void) {
     CHECK(opd2515_usb_idle == 0);   /* Hot-Toggle First: default OFF */
