@@ -487,6 +487,77 @@ final class OPDMultiTouchKeyView: NSView {
     }
     var barSwapOrbs: Bool = false { didSet { if oldValue != barSwapOrbs { rebuildLayout() } } }
     var isDPadExpanded: Bool = false { didSet { if oldValue != isDPadExpanded { rebuildLayout() } } }
+
+    func animateDPadKeys(expanding: Bool, edge: OPDBarEdge) {
+        // Flipped coordinates (+y is downward)
+        let offset: CGPoint
+        switch edge {
+        case .bottom: offset = CGPoint(x: 0, y: 10)
+        case .top:    offset = CGPoint(x: 0, y: -10)
+        case .left:   offset = CGPoint(x: -10, y: 0)
+        case .right:  offset = CGPoint(x: 10, y: 0)
+        }
+        let dpadCells = cells.filter { $0.spec.id.hasPrefix("dp_") }
+        guard !dpadCells.isEmpty else { return }
+        let union = dpadCells.reduce(dpadCells[0].frame) { $0.union($1.frame) }
+        let s: CGFloat = expanding ? 0.76 : 0.80
+        for cell in dpadCells {
+            guard let layer = highlightLayers[cell.spec.id] else { continue }
+            layer.removeAnimation(forKey: "dpadScale")
+            layer.removeAnimation(forKey: "dpadOpacity")
+            // Scale around the D-Pad island center so all 5 buttons morph as one cohesive unit.
+            let dx = union.midX - cell.frame.midX
+            let dy = union.midY - cell.frame.midY
+            var compact = CATransform3DIdentity
+            compact = CATransform3DTranslate(compact, dx + offset.x, dy + offset.y, 0)
+            compact = CATransform3DScale(compact, s, s, 1)
+            compact = CATransform3DTranslate(compact, -dx, -dy, 0)
+            if expanding {
+                layer.opacity = 1
+                layer.transform = CATransform3DIdentity
+                let spring = CASpringAnimation(keyPath: "transform")
+                spring.mass = 1.0
+                spring.stiffness = 380.0
+                spring.damping = 28.0
+                spring.fromValue = NSValue(caTransform3D: compact)
+                spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+                spring.duration = spring.settlingDuration
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = Float(0.0)
+                fade.toValue = Float(1.0)
+                fade.duration = 0.14
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                layer.add(spring, forKey: "dpadScale")
+                layer.add(fade, forKey: "dpadOpacity")
+            } else {
+                let move = CABasicAnimation(keyPath: "transform")
+                move.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+                move.toValue = NSValue(caTransform3D: compact)
+                move.duration = 0.15
+                move.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                move.fillMode = .forwards
+                move.isRemovedOnCompletion = false
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = Float(1.0)
+                fade.toValue = Float(0.0)
+                fade.duration = 0.14
+                fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                fade.fillMode = .forwards
+                fade.isRemovedOnCompletion = false
+                layer.add(move, forKey: "dpadScale")
+                layer.add(fade, forKey: "dpadOpacity")
+            }
+        }
+    }
+
+    func resetDPadKeysAnimation() {
+        for (id, layer) in highlightLayers where id.hasPrefix("dp_") {
+            layer.removeAnimation(forKey: "dpadScale")
+            layer.removeAnimation(forKey: "dpadOpacity")
+            layer.opacity = 1
+            layer.transform = CATransform3DIdentity
+        }
+    }
     var isBarPinned: Bool = false {
         didSet {
             if oldValue != isBarPinned {

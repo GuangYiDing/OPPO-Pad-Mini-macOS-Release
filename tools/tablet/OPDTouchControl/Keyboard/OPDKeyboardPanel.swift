@@ -398,6 +398,80 @@ final class OPDKeyboardBackdropView: NSView {
             cards[1].frame = wings.right
         }
     }
+
+    func animateDPadIsland(expanding: Bool, edge: OPDBarEdge, completion: (() -> Void)? = nil) {
+        let glass = glassCards[3]
+        glass.wantsLayer = true
+        guard let layer = glass.layer else {
+            completion?()
+            return
+        }
+        layer.removeAnimation(forKey: "dpadScale")
+        layer.removeAnimation(forKey: "dpadOpacity")
+        // Non-flipped AppKit coordinates (+y is upward)
+        let offset: CGPoint
+        switch edge {
+        case .bottom: offset = CGPoint(x: 0, y: -10)
+        case .top:    offset = CGPoint(x: 0, y: 10)
+        case .left:   offset = CGPoint(x: -10, y: 0)
+        case .right:  offset = CGPoint(x: 10, y: 0)
+        }
+        let cx = layer.bounds.midX
+        let cy = layer.bounds.midY
+        let s: CGFloat = expanding ? 0.76 : 0.80
+        var compact = CATransform3DIdentity
+        compact = CATransform3DTranslate(compact, cx + offset.x, cy + offset.y, 0)
+        compact = CATransform3DScale(compact, s, s, 1)
+        compact = CATransform3DTranslate(compact, -cx, -cy, 0)
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock {
+            completion?()
+        }
+        if expanding {
+            layer.opacity = 1
+            layer.transform = CATransform3DIdentity
+            let spring = CASpringAnimation(keyPath: "transform")
+            spring.mass = 1.0
+            spring.stiffness = 380.0
+            spring.damping = 28.0
+            spring.fromValue = NSValue(caTransform3D: compact)
+            spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+            spring.duration = spring.settlingDuration
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = Float(0.0)
+            fade.toValue = Float(1.0)
+            fade.duration = 0.14
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(spring, forKey: "dpadScale")
+            layer.add(fade, forKey: "dpadOpacity")
+        } else {
+            let move = CABasicAnimation(keyPath: "transform")
+            move.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+            move.toValue = NSValue(caTransform3D: compact)
+            move.duration = 0.15
+            move.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            move.fillMode = .forwards
+            move.isRemovedOnCompletion = false
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = Float(1.0)
+            fade.toValue = Float(0.0)
+            fade.duration = 0.14
+            fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            fade.fillMode = .forwards
+            fade.isRemovedOnCompletion = false
+            layer.add(move, forKey: "dpadScale")
+            layer.add(fade, forKey: "dpadOpacity")
+        }
+        CATransaction.commit()
+    }
+
+    func resetDPadIslandAnimation() {
+        glassCards[3].layer?.removeAnimation(forKey: "dpadScale")
+        glassCards[3].layer?.removeAnimation(forKey: "dpadOpacity")
+        glassCards[3].layer?.opacity = 1
+        glassCards[3].layer?.transform = CATransform3DIdentity
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1619,6 +1693,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             updateBackdrop()
         }
     }
+    private var dpadAnimGeneration: UInt64 = 0
+    private var isCollapsingDPad: Bool = false
     /// Shortcut bar pinned mode (swipe up on keyboard orb): blocks auto-hide until swiped down.
     private var isBarPinned: Bool = false {
         didSet { keyView.isBarPinned = isBarPinned }
@@ -4385,8 +4461,43 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     func keyboardViewDidRequestDPadToggle() {
         guard presentationMode == .bar else { return }
-        isDPadExpanded.toggle()
-        if isVisible { relayoutPanel(animated: true) }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !isDPadExpanded || isCollapsingDPad {
+            // Expand D-Pad island smoothly without stretching or squashing the shortcut bar!
+            dpadAnimGeneration &+= 1
+            isCollapsingDPad = false
+            backdropView.resetDPadIslandAnimation()
+            keyView.resetDPadKeysAnimation()
+            isDPadExpanded = true
+            if isVisible {
+                relayoutPanel(animated: false)
+                if !reduceMotion {
+                    backdropView.animateDPadIsland(expanding: true, edge: barEdge)
+                    keyView.animateDPadKeys(expanding: true, edge: barEdge)
+                }
+            }
+        } else {
+            // Collapse D-Pad island smoothly in place, then silently reclaim panel frame.
+            dpadAnimGeneration &+= 1
+            let gen = dpadAnimGeneration
+            if !isVisible || reduceMotion {
+                isDPadExpanded = false
+                if isVisible { relayoutPanel(animated: false) }
+                return
+            }
+            isCollapsingDPad = true
+            keyView.animateDPadKeys(expanding: false, edge: barEdge)
+            backdropView.animateDPadIsland(expanding: false, edge: barEdge) { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.dpadAnimGeneration == gen else { return }
+                    self.isCollapsingDPad = false
+                    self.backdropView.resetDPadIslandAnimation()
+                    self.keyView.resetDPadKeysAnimation()
+                    self.isDPadExpanded = false
+                    if self.isVisible { self.relayoutPanel(animated: false) }
+                }
+            }
+        }
     }
 
     func keyboardViewDidRequestCycleBarEdge() {
