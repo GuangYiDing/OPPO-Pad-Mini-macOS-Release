@@ -2690,6 +2690,7 @@ extern "C" void opd2515_camera_set_irq(uint32_t on);
 extern "C" void opd2515_camera_set_auto(uint32_t on);
 extern "C" void opd2515_camera_set_hz(uint32_t hz);
 extern "C" void opd2515_audio_tune_rest(uint32_t on);   // Opd2515Rproc.cpp
+extern "C" void opd2515_wifi_tune_watch(uint32_t on);  // Opd2515Wifi.cpp
 static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
 static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
 static void tunePolicy(uint32_t) { applyThermalProfile(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE), false); }
@@ -2763,6 +2764,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "power.macos", 1u,   1u,     nullptr,       opd2515_power_report_set },   // 1 (default) = powermetrics can read the clocks, 0 = not (Opd2515PowerReport.cpp)
     { "thermal.macos", 1u, 1u,     nullptr,       opd2515_thermal_mac_set },   // 1 = macOS and its programs learn how hot the tablet is, 0 (default) = off
     { "torch.dark", 1u,    1u,     nullptr,       opd2515_flash_torch_dark },   // 1 = the torch stays on when the screen goes dark, 0 (default) = off
+    { "wifi.watch", 1u,    1u,     nullptr,       opd2515_wifi_tune_watch },   // 1 (default) = a connection on which nothing comes back is repaired
 };
 static bool tuneCmd(const char *p) {
     for (const auto &t : kTunes) {
