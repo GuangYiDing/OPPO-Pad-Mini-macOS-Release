@@ -622,25 +622,33 @@ private struct OPDDockFloatMenuView: View {
     let isDark: Bool
     /// Lock screen only offers split + floating; the full-width docked keyboard is excluded.
     let lockScreenOnly: Bool
+    let enabledModes: Set<OPDKeyboardPresentationMode>
     let onChoose: (OPDKeyboardPresentationMode) -> Void
     let onCollapseToOrb: (() -> Void)?
     let onDismiss: () -> Void
 
     var body: some View {
         let tint = isDark ? Color.black.opacity(0.36) : Color.white.opacity(0.72)
+        let showMode: (OPDKeyboardPresentationMode) -> Bool = { m in
+            enabledModes.contains(m) || currentMode == m
+        }
         VStack(alignment: .leading, spacing: 3) {
-            if !lockScreenOnly {
+            if !lockScreenOnly, showMode(.docked) {
                 menuRow(icon: "rectangle.bottomhalf.inset.filled", title: OPDL10n.s(en: "Docked Keyboard", zh: "停靠键盘"), selected: currentMode == .docked) {
                     onChoose(.docked)
                 }
             }
-            menuRow(icon: "rectangle.split.2x1", title: OPDL10n.s(en: "Split Keyboard", zh: "分裂键盘"), selected: currentMode == .split) {
-                onChoose(.split)
+            if lockScreenOnly || showMode(.split) {
+                menuRow(icon: "rectangle.split.2x1", title: OPDL10n.s(en: "Split Keyboard", zh: "分裂键盘"), selected: currentMode == .split) {
+                    onChoose(.split)
+                }
             }
-            menuRow(icon: "macwindow.on.rectangle", title: OPDL10n.s(en: "Floating Keyboard", zh: "悬浮键盘"), selected: currentMode == .floating) {
-                onChoose(.floating)
+            if lockScreenOnly || showMode(.floating) {
+                menuRow(icon: "macwindow.on.rectangle", title: OPDL10n.s(en: "Floating Keyboard", zh: "悬浮键盘"), selected: currentMode == .floating) {
+                    onChoose(.floating)
+                }
             }
-            if !lockScreenOnly {
+            if !lockScreenOnly, showMode(.bar) {
                 menuRow(icon: "capsule", title: OPDL10n.s(en: "Shortcut Bar", zh: "快捷条"), selected: currentMode == .bar) {
                     onChoose(.bar)
                 }
@@ -1204,10 +1212,40 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     /// longer than the 4-digit default but one-handed to type).
     static let defaultLockPinLength = 6
     private static let prefKeyExtCandCount = "KbdExternalCandidateCount"
+    private static let prefKeyEnabledModes = "KbdEnabledModes"
 
     /// Login-window sessions run as root (`geteuid() < 500`). They host the keyboard in the
     /// native lock space and must never auto-summon it — only the 48 pt toggle may expand it.
     static var isLoginWindowSession: Bool { geteuid() < 500 }
+
+    @Published var enabledKeyboardModes: Set<OPDKeyboardPresentationMode> = Set(OPDKeyboardPresentationMode.allCases) {
+        didSet {
+            if enabledKeyboardModes.isEmpty {
+                enabledKeyboardModes = Set(OPDKeyboardPresentationMode.allCases)
+                return
+            }
+            let raw = OPDKeyboardPresentationMode.allCases
+                .filter { enabledKeyboardModes.contains($0) }
+                .map { $0.rawValue }
+            UserDefaults.standard.set(raw, forKey: Self.prefKeyEnabledModes)
+        }
+    }
+
+    func setKeyboardModeEnabled(_ mode: OPDKeyboardPresentationMode, enabled: Bool) {
+        if enabled {
+            enabledKeyboardModes.insert(mode)
+        } else {
+            guard enabledKeyboardModes.count > 1 else { return }
+            enabledKeyboardModes.remove(mode)
+            if !enabledKeyboardModes.contains(defaultMode),
+               let fallback = OPDKeyboardPresentationMode.allCases.first(where: { enabledKeyboardModes.contains($0) }) {
+                setDefaultMode(fallback)
+            } else if !enabledKeyboardModes.contains(presentationMode),
+                      let fallback = OPDKeyboardPresentationMode.allCases.first(where: { enabledKeyboardModes.contains($0) }) {
+                setDefaultMode(fallback)
+            }
+        }
+    }
 
     @Published var externalCandidateCount: Int = 5 {
         didSet {
@@ -2833,10 +2871,19 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             barEdge = savedEdge
             keyView.barEdge = savedEdge
         }
+        if let savedModes = ud.array(forKey: Self.prefKeyEnabledModes) as? [Int] {
+            let parsed = Set(savedModes.compactMap { OPDKeyboardPresentationMode(rawValue: $0) })
+            if !parsed.isEmpty {
+                enabledKeyboardModes = parsed
+            }
+        }
         if ud.object(forKey: Self.prefKeyDefaultMode) != nil,
            let mode = OPDKeyboardPresentationMode(rawValue: ud.integer(forKey: Self.prefKeyDefaultMode)) {
+            let resolved = enabledKeyboardModes.contains(mode)
+                ? mode
+                : (OPDKeyboardPresentationMode.allCases.first { enabledKeyboardModes.contains($0) } ?? mode)
             suppressPresentationModePersistence = true
-            setDefaultMode(mode)
+            setDefaultMode(resolved)
             suppressPresentationModePersistence = false
         } else {
             suppressPresentationModePersistence = true
@@ -4584,10 +4631,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {
         let lockOnly = nativeLockSpaceActive
         let canCollapseOrb = (!lockOnly && presentationMode == .bar && !isBarMiniOrb)
+        let visibleModeCount: Int = lockOnly
+            ? 2
+            : OPDKeyboardPresentationMode.allCases.filter { enabledKeyboardModes.contains($0) || presentationMode == $0 }.count
+        let bottomRows = (canCollapseOrb ? 2 : 1)
+        let popoverH = CGFloat((visibleModeCount + bottomRows) * 41 + 32)
         let view = OPDDockFloatMenuView(
             currentMode: presentationMode,
             isDark: effectiveDark,
             lockScreenOnly: lockOnly,
+            enabledModes: enabledKeyboardModes,
             onChoose: { [weak self] mode in
                 self?.dismissPopover()
                 self?.setDefaultMode(mode)
@@ -4602,7 +4655,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
         )
         showNonActivatingPopover(rootView: view,
-                                 size: NSSize(width: 236, height: lockOnly ? 160 : (canCollapseOrb ? 276 : 236)),
+                                 size: NSSize(width: 236, height: popoverH),
                                  anchorRectInScreen: anchorRectInScreen)
     }
 
