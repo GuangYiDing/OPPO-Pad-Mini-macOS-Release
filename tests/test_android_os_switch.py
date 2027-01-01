@@ -36,7 +36,11 @@ GUID_EFI_EF00 = bytes([
 ])
 
 
-def _matches_java_home_diagnostic(launcher: str, finder: str, tool: str) -> bool:
+def _jdk_probe(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(list(args), capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+
+
+def _matches_java_home_diagnostic(launcher: str, finder: str, tool: str, *, runtime_found: bool) -> bool:
     launcher = " ".join(launcher.strip().removeprefix(tool + ":").split())
     finder = " ".join(finder.strip().removeprefix("java_home:").split())
     # JVM diagnostics can echo both the tool name and the installation URL.
@@ -47,7 +51,7 @@ def _matches_java_home_diagnostic(launcher: str, finder: str, tool: str) -> bool
     if not link or "Java" not in finder[:link.start()]:
         return False
     if launcher == finder:
-        return True
+        return not runtime_found
 
     # The launcher can insert a tool-specific phrase into the runtime message.
     # Everything around it, including the installation guidance, must match.
@@ -60,6 +64,48 @@ def _matches_java_home_diagnostic(launcher: str, finder: str, tool: str) -> bool
             and re.search(rf"\b{re.escape(tool)}\b", phrase, re.ASCII) is not None)
 
 
+def _runtime_lacks_tool(output: str, tool: str) -> bool:
+    paths = output.splitlines()
+    if len(paths) != 1 or "\x00" in output or "\ufffd" in output:
+        return False
+    home = Path(paths[0])
+    java = home / "bin" / "java"
+    if not home.is_absolute() or not java.is_file() or not os.access(java, os.X_OK):
+        return False
+    # Only an absent entry qualifies. A dangling symlink is a broken tool.
+    try:
+        (home / "bin" / tool).lstat()
+    except FileNotFoundError:
+        version = _jdk_probe(str(java), "-version")
+        return version.returncode == 0 and bool(
+            re.search(r'^(?:openjdk|java) version "\d[^"]*"', version.stderr, re.M)
+        )
+    return False
+
+
+def _missing_system_jdk_tool(tool: str, message: str) -> bool:
+    # The captured English no-runtime diagnostic needs no further lookup.
+    english = message.strip().replace("’", "'").removeprefix("The operation couldn't be completed. ")
+    if re.fullmatch(r"Unable to locate a Java Runtime\.?"
+                    r"(?:\s+Please visit https?://www\.java\.com for information on installing Java\.)?", english):
+        return True
+    if "://www.java.com" not in message or "\ufffd" in message:
+        return False
+
+    finder = "/usr/libexec/java_home"
+    lookup = _jdk_probe(finder, "-F")
+    runtime_found = lookup.returncode == 0
+    if runtime_found:
+        if lookup.stderr or not _runtime_lacks_tool(lookup.stdout, tool):
+            return False
+        # Obtain only a generic diagnostic for comparison. A failed version
+        # search says nothing about the availability of the default runtime.
+        lookup = _jdk_probe(finder, "-F", "-v", "999.0")
+
+    return (lookup.returncode == 1 and not lookup.stdout
+            and _matches_java_home_diagnostic(message, lookup.stderr, tool, runtime_found=runtime_found))
+
+
 def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
     resolved: dict[str, str] = {}
     for name in tool_names:
@@ -69,30 +115,12 @@ def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
         resolved[name] = path
     for name, path in resolved.items():
         probe_flag = "-help" if name == "keytool" else "-version"
-        probe = subprocess.run(
-            [path, probe_flag],
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-        )
+        probe = _jdk_probe(path, probe_flag)
         if probe.returncode:
-            # Only the system stub's explicit missing-runtime result is optional.
-            # Restrict recognition to the launcher diagnostic, never a JVM option echo.
-            message = (probe.stderr or "").strip().replace("’", "'")
-            message = message.removeprefix("The operation couldn't be completed. ").strip()
             if (sys.platform == "darwin" and probe.returncode == 1
-                    and Path(path).resolve() == Path("/usr/bin", name).resolve()):
-                missing = message.startswith("Unable to locate a Java Runtime")
-                # For localized launchers require the system runtime finder to
-                # independently report the same Java installation guidance.
-                if not missing and "://www.java.com" in message:
-                    home = subprocess.run(["/usr/libexec/java_home", "-F"], capture_output=True,
-                                          encoding="utf-8", errors="replace", timeout=30)
-                    missing = (home.returncode == 1 and
-                               _matches_java_home_diagnostic(probe.stderr, home.stderr, name))
-                if missing:
-                    raise unittest.SkipTest(f"JDK runtime for {name} not available on host")
+                    and Path(path).resolve() == Path("/usr/bin", name).resolve()
+                    and _missing_system_jdk_tool(name, probe.stderr or "")):
+                raise unittest.SkipTest(f"JDK runtime for {name} not available on host")
             probe.check_returncode()
     return resolved
 
@@ -834,6 +862,124 @@ class AndroidOsSwitchTests(unittest.TestCase):
             self.assertEqual(zf.getinfo("resources.arsc").compress_type, zipfile.ZIP_STORED)
             # Single-source invariant: bundled asset MUST be byte-for-byte identical to opd_switch_core.sh
             self.assertEqual(zf.read("assets/opd_switch_core.sh"), CORE_SH.read_bytes())
+
+
+class JdkRuntimeOnlyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name) / "Java Home"
+        self.java = home / "bin" / "java"
+        self.java.parent.mkdir(parents=True)
+        self.java.write_text(
+            "#!/bin/sh\n"
+            '[ "$1" = -version ] || exit 2\n'
+            "echo 'openjdk version \"17\"' >&2\n",
+            encoding="utf-8",
+        )
+        self.java.chmod(0o755)
+
+        # Synthetic translations. The system launcher still emitted English
+        # under zh_CN.UTF-8, ja_JP.UTF-8 and de_DE.UTF-8 on the sampled Mac.
+        guidance = "\n请访问 http://www.java.com 了解安装信息。"
+        self.stub = subprocess.CompletedProcess(["/usr/bin/javac", "-version"], 1, "",
+                                                "找不到支持 javac 的 Java 运行时。" + guidance)
+        self.home = subprocess.CompletedProcess(["/usr/libexec/java_home", "-F"], 0, f"{home}\n", "")
+        self.generic = subprocess.CompletedProcess([*self.home.args, "-v", "999.0"], 1, "",
+                                                   "找不到 Java 运行时。" + guidance)
+
+    def probe(self, timeout_at: list[str] | None = None) -> None:
+        run = subprocess.run
+
+        def launch(args, **kwargs):
+            self.assertEqual(kwargs["timeout"], 30)
+            if args == timeout_at:
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            for result in (self.stub, self.home, self.generic):
+                if args == result.args:
+                    return result
+            self.assertEqual(args, [str(self.java), "-version"])
+            return run(args, **kwargs)
+
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(shutil, "which", return_value=self.stub.args[0]),
+            mock.patch.object(subprocess, "run", side_effect=launch),
+        ):
+            _require_usable_jdk_tools(Path(self.stub.args[0]).name)
+
+    def test_missing_javac_with_working_runtime(self) -> None:
+        with self.assertRaises(unittest.SkipTest):
+            self.probe()
+
+    def test_missing_keytool_with_compiler_present(self) -> None:
+        self.java.with_name("javac").touch()
+        self.stub.args = ["/usr/bin/keytool", "-help"]
+        self.stub.stderr = self.stub.stderr.replace("javac", "keytool")
+        with self.assertRaises(unittest.SkipTest):
+            self.probe()
+
+    def assert_probe_fails(self) -> None:
+        try:
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                self.probe()
+            self.assertEqual(error.exception.cmd, self.stub.args)
+            self.assertEqual(error.exception.stderr, self.stub.stderr)
+        except unittest.SkipTest:
+            self.fail("an unconfirmed tool failure must not skip JDK checks")
+
+    def test_broken_compiler_is_present(self) -> None:
+        compiler = self.java.with_name("javac")
+        compiler.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        self.assert_probe_fails()
+        compiler.chmod(0o755)
+        self.assert_probe_fails()
+        compiler.unlink()
+        compiler.symlink_to("missing-compiler")
+        self.assert_probe_fails()
+
+    def test_home_must_identify_one_real_runtime(self) -> None:
+        path = self.home.stdout
+        for output in ("", "relative/home\n", path + path, path + "\n", path.rstrip() + "\x00",
+                       str(self.java.parent / "nonexistent"), str(self.java)):
+            with self.subTest(output=output):
+                self.home.stdout = output
+                self.assert_probe_fails()
+
+    def test_missing_or_broken_runtime(self) -> None:
+        for script in ("exit 1", "exit 0", "echo garbage >&2"):
+            with self.subTest(script=script):
+                self.java.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+                self.assert_probe_fails()
+        self.java.unlink()
+        self.assert_probe_fails()
+
+    def test_search_must_supply_matching_generic_diagnostic(self) -> None:
+        generic = self.generic.stderr
+        for status, diagnostic in ((0, generic), (2, generic), (1, ""), (1, "other failure"),
+                                   (1, generic.replace("安装", "更新")), (1, self.stub.stderr)):
+            with self.subTest(status=status, diagnostic=diagnostic):
+                self.generic.returncode = status
+                self.generic.stderr = diagnostic
+                self.assert_probe_fails()
+
+    def test_launcher_must_identify_requested_tool(self) -> None:
+        for message in (self.generic.stderr, self.stub.stderr.replace("javac", "keytool"),
+                        "Unrecognized VM option 'javac'\n" + self.generic.stderr,
+                        "Picked up JAVA_TOOL_OPTIONS: -Dfoo=javac\n" + self.generic.stderr):
+            with self.subTest(message=message):
+                self.stub.stderr = message
+                self.assert_probe_fails()
+
+    def test_runtime_and_diagnostic_timeouts_propagate(self) -> None:
+        for command in ([str(self.java), "-version"], self.generic.args):
+            with self.subTest(command=command):
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired) as error:
+                        self.probe(timeout_at=command)
+                    self.assertEqual(error.exception.cmd, command)
+                except unittest.SkipTest:
+                    self.fail("a timeout cannot establish a missing compiler")
 
 
 if __name__ == "__main__":
