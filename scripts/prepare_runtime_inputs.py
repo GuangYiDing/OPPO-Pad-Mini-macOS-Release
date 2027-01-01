@@ -1346,9 +1346,19 @@ MUSIC_FILES = {
 }
 
 
-def strip_addon_entries(original: Path, names: set[str], output: Path) -> None:
-    """Copy an NGPUADD2 addon while dropping entries in `names` (byte-preserving all other records)."""
-    records = [raw for name, raw, _ in _addon_records(original) if name not in names]
+def strip_addon_entries(
+    original: Path,
+    names: set[str],
+    output: Path,
+    *,
+    prefixes: tuple[str, ...] = (),
+) -> None:
+    """Copy an NGPUADD2 addon while dropping entries in `names` or matching `prefixes`."""
+    records = [
+        raw
+        for name, raw, _ in _addon_records(original)
+        if name not in names and not any(name.startswith(p) for p in prefixes)
+    ]
     body = b"".join(records)
     output.write_bytes(struct.pack("<8sIIQ", b"NGPUADD2", len(records), 0, len(body) + 24) + body)
     validate_gpu_addon(output)
@@ -1596,8 +1606,15 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
             [sys.executable, str(corefp_build), str(corefp_out), "macos27", "--pagesize", "4096"],
             check=True,
         )
+        local_corefp_dir = os.environ.get("UNIXNU_COREFP_LOCAL_DIR")
+        has_local_corefp = bool(local_corefp_dir and (Path(local_corefp_dir) / "libCoreFP.so").is_file())
         stripped = destination / "addon-no-music.bin"
-        strip_addon_entries(addon, MUSIC_FILES, stripped)
+        strip_addon_entries(
+            addon,
+            MUSIC_FILES,
+            stripped,
+            prefixes=("lib/corefp/",) if has_local_corefp else (),
+        )
         with_music = destination / "addon-with-music.bin"
         music_add_args = [
             sys.executable, str(unixnu / "scripts/addon-add-dir.py"),
@@ -1607,8 +1624,7 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
             "bin", str(corefp_out / "bin"),
             "Library/LaunchDaemons", str(corefp_out / "daemons"),
         ]
-        local_corefp_dir = os.environ.get("UNIXNU_COREFP_LOCAL_DIR")
-        if local_corefp_dir and (Path(local_corefp_dir) / "libCoreFP.so").is_file():
+        if has_local_corefp and local_corefp_dir:
             music_add_args.extend(["lib/corefp", local_corefp_dir])
         subprocess.run(music_add_args, check=True)
         validate_gpu_addon(with_music)
