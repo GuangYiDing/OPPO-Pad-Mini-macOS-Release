@@ -1051,6 +1051,35 @@ inline uint32_t videoFloorKhz(bool fast, uint32_t mhz) {
     return (least < 600u ? 600u : least) * 1000u;
 }
 
+// A 3D program that runs by itself: the cores keep a low clock although a higher one gives more pictures. What the display shows does not tell
+// (activeRenderFloorKhz needs 55 pictures a second and a touch), the GPU's work does: the cycles it was busy (opd2515_gpu_work), on average over
+// about kGpuFloorSpanMs, in MHz. From kGpuFloorOnMhz on no core goes below the floor, until the work is below kGpuFloorEndMhz. The GPU has 1225 MHz
+// at most, and its own control aims at using half of its clock while somebody touches the screen, at 85 % otherwise.
+constexpr uint32_t kGpuFloorMhz = 1200u, kGpuFloorOff = 1u, kGpuFloorOnMhz = 800u, kGpuFloorEndMhz = 650u, kGpuFloorSpanMs = 512u;
+struct GpuFloor {
+    uint64_t lastUs;
+    uint32_t load, last;   // kHz of work; the GPU's count at the last look
+    bool     seen, on;
+    // work: thousands of busy cycles since the start, may wrap; nowUs: the time, not whole ms, which would be up to 8 % too few for a look of 12;
+    // mhz: `s6 tune cpu.gpu`, 0 = the default, kGpuFloorOff = none.
+    // The lowest clock in kHz, 0 = any. The GPU counts every 16 ms or later and the governor looks every 12: a sum loses nothing between the two.
+    uint32_t step(uint32_t work, uint64_t nowUs, uint32_t mhz) {
+        constexpr uint64_t span = kGpuFloorSpanMs * 1000ULL;
+        const uint64_t done = seen ? work - last : 0u, dt = seen && nowUs > lastUs ? nowUs - lastUs : 0ULL;
+        last = work;
+        lastUs = nowUs;
+        seen = true;
+        const uint64_t sum = dt < span ? load * (span - dt) / span + done * 1000000ULL / span : done * 1000000ULL / dt;
+        load = sum < 4000000u ? static_cast<uint32_t>(sum) : 4000000u;
+        on = load >= (on ? kGpuFloorEndMhz : kGpuFloorOnMhz) * 1000u;
+        if (!on || mhz == kGpuFloorOff) return 0u;
+        const uint32_t least = mhz == 0u ? kGpuFloorMhz : mhz;
+        return (least < 600u ? 600u : least) * 1000u;
+    }
+};
+// In force: not in the dark, not without a temperature, and only below the first level of thermal pressure.
+inline bool gpuFloorHolds(uint32_t khz, bool dark, uint8_t pressure, bool lowest) { return khz != 0u && !dark && pressure == 0u && !lowest; }
+
 // For how many ms from now no core goes into the deep idle state; khz: what DiskFloor or videoFloorKhz said. Longer than two looks of the governor (12 ms).
 inline uint32_t diskAwakeMs(uint32_t khz, bool dark, uint8_t pressure, bool lowest) { return khz != 0u && !dark && pressure < 2u && !lowest ? 30u : 0u; }
 

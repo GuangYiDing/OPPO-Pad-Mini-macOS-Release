@@ -690,6 +690,7 @@ volatile uint32_t gGpuDcvsWant = 0u;
 volatile uint32_t gGpuDcvsOn   = 0u;
 int gGpuDcvsEvt = 0;
 volatile uint32_t gGpuBusyPct  = 0u;
+volatile uint32_t gGpuWork     = 0u;   // opd2515_gpu_work
 opd2515_power::GpuDcvsState gDcvs = {};
 uint32_t gDcvsSaved[3] = {};
 uint64_t gDcvsLastBusyTicks = 0ULL;
@@ -1953,6 +1954,7 @@ void gpuDcvsTick() {
 
     const uint32_t prevOpp = gDcvs.curOpp;
     opd2515_power_report_gpu_look(nowAbs, spanNs, busyNs, prevOpp);
+    __atomic_fetch_add(&gGpuWork, static_cast<uint32_t>((busyNs < spanNs ? busyNs : spanNs) * gGpuMhz[prevOpp] / 1000000ULL), __ATOMIC_RELAXED);
     const uint32_t prevBwIdx = __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE);
     const bool prevMinBw = (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u);
 
@@ -5232,6 +5234,9 @@ void opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out) {
         out->cb0Fsr = rd32(gSmmu + smmuCb(0) + kCbFsr) & kFsrAll;
     }
 }
+
+// Thousands of cycles in which the GPU was busy, as its clock control counts them; wraps. Stands still when that is off or sees nothing.
+uint32_t opd2515_gpu_work(void) { return __atomic_load_n(&gGpuWork, __ATOMIC_RELAXED); }
 
 static volatile uint32_t gPendingGpuOpp = 0u;
 static void gpuOppWorker(void *, wait_result_t) {

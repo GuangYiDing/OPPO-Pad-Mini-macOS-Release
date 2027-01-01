@@ -1197,6 +1197,118 @@ static void testVideoFloor() {
     assert(videoFloorKhz(true, kVideoFloorOff) == 0u && videoFloorKhz(true, 100u) == 600000u && videoFloorKhz(true, 0u) == 2016000u);
 }
 
+// The GPU and the two that look at it: in every workMs + pauseMs it is busy for workMs; its clock control counts every 16 ms, the governor looks every 12.
+struct GpuSim {
+    GpuFloor f = {};
+    uint32_t t = 0u, busy = 0u, work = 0u;
+    uint32_t looks, lifted, changes;   // of the last run
+    uint32_t last = 0u;
+    void run(uint32_t workMs, uint32_t pauseMs, uint32_t mhz, uint32_t ms, uint32_t tune = 0u) {
+        looks = lifted = changes = 0u;
+        for (const uint32_t end = t + ms; t < end;) {
+            busy += t % (workMs + pauseMs) < workMs ? 1u : 0u;
+            ++t;
+            if (t % 16u == 0u) { work += busy * mhz; busy = 0u; }   // ms * MHz = thousands of cycles
+            if (t % 12u != 0u) continue;
+            const uint32_t now = f.step(work, t * 1000ULL, tune);
+            ++looks;
+            lifted += now != 0u ? 1u : 0u;
+            changes += (now != 0u) != (last != 0u) ? 1u : 0u;
+            last = now;
+        }
+    }
+};
+
+static void testGpuFloor() {
+    // Measured: 13 pictures a second, the GPU at 1225 MHz and 84 % busy. Not for a short flash of work, then within 1.2 s, and then without a gap.
+    GpuSim game;
+    game.run(64u, 12u, 1225u, 300u);
+    assert(game.lifted == 0u);
+    game.run(64u, 12u, 1225u, 900u);
+    assert(game.last == 1200000u && game.changes == 1u);
+    game.run(64u, 12u, 1225u, 60000u);
+    assert(game.lifted == game.looks);
+    game.run(0u, 76u, 1225u, 600u);
+    assert(game.last == 0u && game.changes == 1u);                                // the program has ended
+    // Where it begins and ends. Counts of 16 ms seen every 12 let the average swing by 10 MHz: 788 MHz of work never, 806 yes; then 661 goes on, 640 does not.
+    GpuSim edge;
+    edge.run(1u, 0u, 788u, 20000u);
+    assert(edge.lifted == 0u);
+    edge.run(1u, 0u, 806u, 20000u);
+    assert(edge.last != 0u && edge.changes == 1u);
+    edge.run(1u, 0u, 661u, 20000u);
+    assert(edge.lifted == edge.looks);
+    edge.run(1u, 0u, 640u, 20000u);
+    assert(edge.last == 0u && edge.changes == 1u);
+    // How fast: full load is there after n looks with 1 - (1 - 12/512)^n >= 800/1225, n = 45; gone with (1 - 12/512)^n < 650/1225, n = 27.
+    GpuFloor pace = {};
+    uint32_t work = 0u, n = 0u;
+    uint64_t us = 7000000ULL;
+    (void)pace.step(0u, us, 0u);
+    while (pace.step(work += 1225u * 12u, us += 12000u, 0u) == 0u) ++n;
+    assert(n == 44u);
+    for (uint32_t i = 0u; i < 1000u; ++i) assert(pace.step(work += 1225u * 12u, us += 12000u, 0u) != 0u);
+    for (n = 0u; pace.step(work, us += 12000u, 0u) != 0u;) ++n;
+    assert(n == 26u);
+    // The governor's look takes a little longer than 12 ms. 780 MHz of work stay 780, also when one look comes half a second or an hour late.
+    GpuFloor real = {};
+    uint64_t cycles = 0ULL;
+    us = 0ULL;
+    for (uint32_t i = 0u; i < 20000u; ++i) {
+        const uint32_t dt = i == 9000u ? 530000u : i == 12000u ? 3600000000u : 12100u + i * 37u % 900u;
+        us += dt;
+        cycles += 780ULL * dt;
+        assert(real.step(static_cast<uint32_t>(cycles / 1000ULL), us, 0u) == 0u && (i < 500u || (real.load > 778000u && real.load < 782000u)));
+    }
+    // Slow programs, 8 to 30 pictures a second, whatever share of the time the GPU needs for one: once decided it does not go back and forth.
+    for (uint32_t fps = 8u; fps <= 30u; ++fps) {
+        const uint32_t whole = 1000u / fps;
+        for (uint32_t part = whole / 3u; part <= whole; ++part) {
+            GpuSim slow;
+            slow.run(part, whole - part, 1225u, 5000u);
+            slow.run(part, whole - part, 1225u, 20000u);
+            assert(slow.changes <= 1u);
+        }
+    }
+    // A program that gets its 60 pictures with 700 MHz of work, 975 MHz and 72 % busy, needs no help.
+    GpuSim even;
+    even.run(72u, 28u, 975u, 20000u);
+    assert(even.lifted == 0u);
+    // With a finger on the screen the GPU's control keeps it half busy. After a second of full work the floor goes, at every clock.
+    for (uint32_t mhz = 443u; mhz <= 1225u; mhz += 46u) {
+        GpuSim hand;
+        hand.run(1u, 0u, 1225u, 1000u);
+        assert(hand.last != 0u);
+        hand.run(8u, 8u, mhz, 1800u);
+        assert(hand.last == 0u && hand.changes == 1u);
+    }
+    // The desktop: an animation of 200 ms every second, and a film at a low clock.
+    GpuSim desk;
+    desk.run(200u, 800u, 1225u, 20000u);
+    assert(desk.lifted == 0u);
+    desk.run(15u, 1u, 443u, 20000u);
+    assert(desk.lifted == 0u);
+    // By hand: off, another clock, never below 600 MHz. Switched off it still knows.
+    GpuSim own;
+    own.run(64u, 12u, 1225u, 3000u, kGpuFloorOff);
+    assert(own.lifted == 0u && own.f.on);
+    own.run(64u, 12u, 1225u, 12u, 2000u);
+    assert(own.last == 2000000u);
+    own.run(64u, 12u, 1225u, 12u, 100u);
+    assert(own.last == 600000u);
+    // The first look only takes the count. The count may wrap, a long gap between two looks is one look, and a clock that stands still does no harm.
+    GpuFloor late = {};
+    assert(late.step(4000000000u, 12000u, 0u) == 0u && late.load == 0u);
+    assert(late.step(4000000000u + 1225u * 200u, 212000u, 0u) == 0u);             // 200 ms of full work
+    assert(late.step(4000000000u + 1225u * 5200u, 5212000u, 0u) == 1200000u && late.load == 1225000u);
+    assert(late.step(late.last, 10212000u, 0u) == 0u && late.load == 0u);
+    assert(late.step(late.last + 1225u, 10212000u, 0u) == 0u && late.step(late.last, 5u, 0u) == 0u);
+    assert(late.step(late.last + 0x7fffffffu, 6u, 0u) == 1200000u && late.load == 4000000u);
+    // In force only with light, a temperature, and below the first level of pressure.
+    assert(gpuFloorHolds(1200000u, false, 0u, false) && !gpuFloorHolds(0u, false, 0u, false) && !gpuFloorHolds(1200000u, true, 0u, false));
+    assert(!gpuFloorHolds(1200000u, false, 1u, false) && !gpuFloorHolds(1200000u, false, 3u, false) && !gpuFloorHolds(1200000u, false, 0u, true));
+}
+
 static void testPowerModes() {
     // Until somebody chooses nothing is different: the default profile, and busy threads stay where patch 0033 puts them.
     assert(kPowerAtStart == kPowerNone && powerModeBusyToPrime(kPowerNone) && !powerModeBusyToPrime(kPowerSaver) && powerModeBusyToPrime(kPowerStock));
@@ -2991,6 +3103,7 @@ int main() {
     testScmiPerf();
     testDiskFloor();
     testVideoFloor();
+    testGpuFloor();
     testPowerModes();
     testConsoleWords();
     testTunes();

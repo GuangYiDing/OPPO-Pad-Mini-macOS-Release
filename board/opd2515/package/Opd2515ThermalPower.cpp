@@ -89,6 +89,7 @@ void opd2515_sensors_set_sleep(int sleeping);
 void opd2515_penchg_set_screen_on(int on);
 uint32_t opd2515_sensors_get_cb_fsr(void);
 void opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out);
+uint32_t opd2515_gpu_work(void);
 void opd2515_gpu_set_dcvs(int on);
 void opd2515_gpu_set_ifpc(int on);
 uint32_t opd2515_adsp_get_cb7_fsr(void);
@@ -613,7 +614,9 @@ static volatile uint8_t gOwnProfile = kThermalProfileBalanced;   // the profile 
 static CpuBounce gBounce[kScmiMaxDomains];
 // The owner's own values, `s6 tune <name> <value>`; 0 = what the mode says. The largest clocks are gUserCpuCapKhz.
 static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneCaseC;
-static volatile uint32_t gTuneDisk, gTuneVideo;
+static volatile uint32_t gTuneDisk, gTuneVideo, gTuneGpuWork;
+static GpuFloor gGpuFloor;             // mutated solely by govTickOnce
+static volatile uint32_t gGpuFloorMs;  // how long it was in force since the start
 static DiskFloor gDiskFloor;           // mutated solely by govTickOnce
 static volatile uint32_t gTuneDark = 1u, gTuneAhead = 1u;   // these two are on by themselves, 0 = off
 static uint32_t gHoldLoadMs[kScmiMaxDomains];
@@ -1339,7 +1342,12 @@ static void govTickOnce() {
         const uint32_t diskKhz = gDiskFloor.step(static_cast<uint32_t>(sm8845_ufs_get_io_ops()), tickMs, gTuneDisk);
         const uint32_t videoKhz = videoFloorKhz(nowAbs < __atomic_load_n(&vt_host_fast_until, __ATOMIC_RELAXED), powerModeNow == kPowerSaver ? kVideoFloorOff : gTuneVideo);
         const uint32_t workKhz = diskKhz > videoKhz ? diskKhz : videoKhz;
+        uint64_t gpuNs = 0ULL;
+        absolutetime_to_nanoseconds(nowAbs, &gpuNs);
+        const uint32_t gpuWorkKhz = gGpuFloor.step(opd2515_gpu_work(), gpuNs / 1000ULL, powerModeNow == kPowerSaver ? kGpuFloorOff : gTuneGpuWork);
         const bool lowest = gGov.shutdown.latchedReason != 0u || blindNow != ThermalBlind::kSees;
+        const bool gpuWork = gpuFloorHolds(gpuWorkKhz, off, p, lowest);
+        if (gpuWork) gGpuFloorMs = gGpuFloorMs + tickMs;
 
         // M2-A Fast-loop elastic burst (1-2s window at die < policy limit && shell < 41C) + G0 continuous-render floor
         InteractiveBurstConfig burstCfg = {};
@@ -1410,6 +1418,11 @@ static void govTickOnce() {
             }
             if (workKhz != 0u && p < 2u && !lowest) {
                 uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, workKhz);
+                if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
+                if (next < f) gGov.dom[d].curIdx = next = f;
+            }
+            if (gpuWork) {
+                uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, gpuWorkKhz);
                 if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
                 if (next < f) gGov.dom[d].curIdx = next = f;
             }
@@ -2720,12 +2733,14 @@ extern "C" void opd2515_aod_in_sleep(uint32_t on);
 extern "C" void opd2515_thermal_mac_init(void);        // Opd2515ThermalMac.cpp
 extern "C" void opd2515_thermal_mac_set(uint32_t on);
 extern "C" void opd2515_thermal_mac_print(void);
+static void gpuFloorTell(uint32_t) { sm8845_usbcon_printf("\r\n[tune] cpu.gpu: in force for %u ms since the start\r\n", gGpuFloorMs); }
 static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; void (*then)(uint32_t); } kTunes[] = {
     { "cpu.max0",   600u,  3801u,  nullptr,       tuneCpuMax0 },   // MHz, the six middle cores
     { "cpu.max1",   600u,  3801u,  nullptr,       tuneCpuMax1 },   // MHz, the two prime cores
     { "cpu.min",    600u,  2400u,  &gTuneCpuMin,  nullptr },       // MHz while the screen is on
     { "cpu.disk",   1u,    2400u,  &gTuneDisk,    nullptr },       // MHz while the storage works (1700, up to 1000 more when it lasts), 1 = no floor, deep idle too
     { "cpu.video",  1u,    2400u,  &gTuneVideo,   nullptr },       // MHz while video is decoded or coded as fast as it goes (2016), 1 = no floor
+    { "cpu.gpu",    1u,    2400u,  &gTuneGpuWork, gpuFloorTell },  // MHz while the GPU does much work (1200), 1 = no floor; also says how long it was in force
     { "cpu.hold",   1500u, 3300u,  &gTuneHoldMhz, nullptr },       // MHz a lasting load keeps in the stock mode
     { "cpu.holdms", 100u,  600000u, &gTuneHoldMs, nullptr },       // ms at full speed before that
     { "cpu.temp",   60u,   kWallMaxC - 4u, &gTuneDieC, tunePolicy }, // C; above 93 only with a higher cpu.wall
