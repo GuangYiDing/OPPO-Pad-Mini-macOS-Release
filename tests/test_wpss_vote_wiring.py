@@ -87,13 +87,15 @@ class WpssVoteWiringTests(unittest.TestCase):
     def test_awdl_quiesce_always_queues_a_stop(self) -> None:
         quiesce = function_body(self.wifi, 'extern "C" void opd2515_wifi_awdl_sleep_quiesce_hw(void) {')
         self.assertIn("opdAwdlQuiesce(gWifi.awdlEnabled || gWifi.awdlVdevUp,", quiesce)
-        self.assertIn("opd2515_wifi_awdl_configure(enable, mode, nullptr);", quiesce)
+        self.assertIn("opd2515_wifi_awdl_configure(enable, mode);", quiesce)
+        configure = function_body(self.wifi, 'extern "C" int opd2515_wifi_awdl_configure(int enable, uint32_t oper_mode) {')
+        self.assertIn("gWifi.awdlTarget.request(want);", configure)
         self.assertNotRegex(quiesce, re.escape("if (!gWifi.awdlEnabled && !gWifi.awdlVdevUp) return;"))
 
     def test_airportd_hears_of_a_restart_before_the_link_goes_down(self) -> None:
         begin = function_body(self.net, 'extern "C" uint32_t opd2515_wifi_net_begin_recovery(void) {')
         self.assertLess(begin.index("gNet.recovery.begin();"),
-                        begin.index("if (gNet.recovery.sayGone(gNet.power, gNet.attached, gNet.sleeping)) postDriverAvailable(false);"))
+                        begin.index("if (gNet.recovery.sayGone(gNet.power, gNet.attached, gNet.recovery.sleep != OpdWifiRecovery::Awake)) postDriverAvailable(false);"))
         recover = function_body(self.wifi, "void recoverWifi() {")
         self.assertLess(recover.index("opd2515_wifi_net_begin_recovery();"), recover.index("gWifi.cb.onLinkLost(1);"))
         self.assertIn("gNet.recovery.gone = !avail;", function_body(self.net, "void postDriverAvailable("))

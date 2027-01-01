@@ -165,6 +165,86 @@ inline int selectBssEvictionSlot(const Opd2515WifiBss *aps, uint32_t count,
     return bestStale >= 0 ? bestStale : bestFresh; // -1 if every slot is protected.
 }
 
+// Explicit cancellation clears the generation. Internal teardown also
+// toggles pendDisconnect, but it must not hide a completed join's result.
+inline bool joinRequestCurrent(uint32_t gen) {
+    return gen != 0u && gen == opd2515_wifi_get_queued_join_gen();
+}
+
+inline bool acceptIntermediateJoin(uint32_t active, uint32_t expected, bool pending, bool notified) {
+    return pending && !notified && active == expected && joinRequestCurrent(active);
+}
+
+inline bool hasJoinOwner(uint32_t expected, uint32_t manual, bool pending) {
+    return (pending || manual == expected) && joinRequestCurrent(expected);
+}
+
+template <typename Station, typename Disconnect>
+inline bool activateJoinAfterDrain(Station &sta, uint32_t gen, Disconnect disconnect) {
+    if (sta.vdevUp || sta.peerCreated || sta.vdevStarted) (void)disconnect();
+    if (!joinRequestCurrent(gen) || __atomic_load_n(&sta.pendDisconnect, __ATOMIC_ACQUIRE)) return false;
+    __atomic_store_n(&sta.activeConnGen, gen, __ATOMIC_RELEASE);
+    return true;
+}
+
+// Caller holds the existing request lock. Never overwrite a replacement
+// or resurrect an explicitly cancelled join while the old peer is closing.
+template <typename Station, typename Request>
+inline bool retainJoinDuringClose(Station &sta, const Request &req) {
+    if (!joinRequestCurrent(req.gen) || sta.pendConn.pending ||
+        !__atomic_load_n(&sta.pendDisconnect, __ATOMIC_ACQUIRE)) return false;
+    sta.pendConn = req;
+    sta.pendConn.pending = true;
+    return true;
+}
+
+// Draining the old link can synchronously finish this join. A matching
+// generation alone is stale after wrap, so require a new completion too.
+template <typename Station, typename Disconnect>
+inline bool completeJoinTimeoutAfterDrain(Station &sta, Disconnect disconnect) {
+    const uint32_t seq = __atomic_load_n(&sta.connDoneSeq, __ATOMIC_ACQUIRE);
+    const uint32_t owner = __atomic_load_n(&sta.activeConnGen, __ATOMIC_ACQUIRE);
+    (void)disconnect();
+    if (owner && __atomic_load_n(&sta.connDoneSeq, __ATOMIC_ACQUIRE) != seq &&
+        __atomic_load_n(&sta.doneConnGen, __ATOMIC_ACQUIRE) == owner) return false;
+    sta.lastConnResult = OPD_WIFI_RES_TIMEOUT;
+    __atomic_store_n(&sta.doneConnGen, owner, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&sta.connDoneSeq, 1u, __ATOMIC_RELEASE);
+    return true;
+}
+
+template <typename Poll, typename Stop>
+inline bool waitForDirectedJoinScan(uint32_t gen, const volatile bool &active, Poll poll, Stop stop) {
+    for (uint32_t ms = 0; ms < 4500u && active && joinRequestCurrent(gen); ms += 5u) poll(5u);
+    if (active) stop(500u);
+    // Completion and STOP_SCAN can both drain events after the last poll.
+    return joinRequestCurrent(gen);
+}
+
+// Serialized by WifiNet's ioctlLock. A stale callback cannot claim the
+// next serial request, even when generation numbers wrap past zero.
+inline bool takeManualJoin(uint32_t &owner, uint32_t done) {
+    if (!done || done != owner) return false;
+    owner = 0;
+    return true;
+}
+
+struct ManualJoin {
+    uint32_t gen = 0;
+    int result = -1;
+    uint32_t state = OPD_STA_IDLE;
+};
+
+template <typename Read, typename Sleep>
+inline ManualJoin waitForManualJoin(uint32_t gen, Read read, Sleep sleep) {
+    for (uint32_t ms = 0; ; ms += 50u) {
+        const auto snapshot = read();
+        if (snapshot.gen != gen) return {};
+        if (snapshot.result >= 0 || ms >= 12000u) return snapshot;
+        sleep(50u);
+    }
+}
+
 // A non-null target pins the BSSID, including when a directed scan is needed.
 inline int selectJoinBss(const Opd2515WifiBss *aps, uint32_t count, const uint8_t *ssid,
                          uint8_t ssidLen, const uint8_t *target, uint64_t nowMs) {
@@ -221,6 +301,20 @@ enum AssocResultCode : int32_t {
     kAssocFailed  = 2,
     kAssocTimeout = 9,
     kAssocBadKey  = 21,
+};
+
+// A legacy association event carries no result. After a serial cancellation
+// GET 21 must still answer for that UI request, even if a serial join has
+// since completed. Only an admitted UI join replaces the delivery mode.
+class AssocDelivery {
+    enum Format : uint8_t { Modern, Legacy, CancelledLegacy } format = Modern;
+public:
+    void begin(bool useModern) { format = useModern ? Modern : Legacy; }
+    bool modern() const { return format == Modern; }
+    void cancel() { if (!modern()) format = CancelledLegacy; }
+    uint32_t query(int32_t latest) const {
+        return static_cast<uint32_t>(format == CancelledLegacy ? kAssocFailed : latest);
+    }
 };
 
 struct Apple80211Req {

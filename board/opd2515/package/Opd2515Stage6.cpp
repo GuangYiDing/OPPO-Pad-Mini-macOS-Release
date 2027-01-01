@@ -1250,8 +1250,7 @@ void wifiStepBarReadOnly(const char *tag = "mission", uint32_t customOff = 0xfff
     }
 }
 
-void runWifiMissionProbe() {
-    uint32_t mode = __atomic_load_n(&gWifiMissionMode, __ATOMIC_ACQUIRE);
+void runWifiMissionProbe(uint32_t mode) {
     sm8845_usbcon_printf("\r\n[s6] === Stage-6b WCN7750 Wi-Fi Stock-Truth Sequence (%s) ===\r\n",
                          mode == 1u ? "bin+cal" : (mode == 2u ? "elf-nocal" : "elf+qmp+cal+vregcyc+ini+cfg+mission+smp2p"));
     gWifiBoardId = 0xffu; gWifiVoltageMv = 958u;
@@ -1378,10 +1377,20 @@ static bool parseDecStep(const char **pp, uint32_t *out) {
 }
 
 void runWifiStepCmd() {
-    wifiBindQmi(false);
     const char *s = gWifiStepArg;
     while (*s == ' ') s++;
     sm8845_usbcon_printf("\r\n[s6] wifi step: '%s'\r\n", s);
+    if (strcmp(s, "restart") == 0) {
+        if (!opd2515_wifi_begin_probe()) return;
+        opd2515_wifi_reset_state();
+        gWifiInMission = false;
+        const int rc = opd2515_wpss_restart();
+        wifiBindQmi(true);
+        opd2515_wifi_end_probe(rc == 0);
+        sm8845_usbcon_printf("[s6] wifi step restart -> rc=%d\r\n", rc);
+        return;
+    }
+    wifiBindQmi(false);
     if (strcmp(s, "smmu") == 0) { (void)ensureWifiSmmu(); wifiSmmuDumpFsr("step"); return; }
     if (strcmp(s, "smem") == 0) { opd2515_wpss_dump_crash_reason(); wifiSmmuDumpFsr("smem"); return; }
     if (strcmp(s, "smp2p") == 0) { opd2515_wpss_smp2p_dump(); return; }
@@ -1389,15 +1398,6 @@ void runWifiStepCmd() {
     if (strcmp(s, "vreg 0") == 0) { wifiStepVregOnly(false); return; }
     if (strcmp(s, "power") == 0 || strcmp(s, "power 1") == 0) { (void)wifiStepPower(true); return; }
     if (strcmp(s, "power 0") == 0) { (void)wifiStepPower(false); return; }
-    if (strcmp(s, "restart") == 0) {
-        opd2515_wifi_reset_state();
-        IOSleep(60); // let wifiWorkerLoop observe ceReady=false before WPSS reset
-        gWifiInMission = false;
-        int rc = opd2515_wpss_restart();
-        wifiBindQmi(true);
-        sm8845_usbcon_printf("[s6] wifi step restart -> rc=%d\r\n", rc);
-        return;
-    }
     if (strncmp(s, "qmp", 3) == 0) {
         uint32_t mv = gWifiVoltageMv ? gWifiVoltageMv : 958u;
         const char *p = s + 3; (void)parseDecStep(&p, &mv);
@@ -3076,7 +3076,8 @@ bool launchMicLive(bool byHand) {
 
 void s6Worker(void *, wait_result_t) {
     uint32_t c = __atomic_load_n(&gS6Cmd, __ATOMIC_ACQUIRE);
-    switch (c) {
+    // Keep large probe frames out of the shared worker, including Wi-Fi commands.
+    [[clang::noinline]] switch (c) {
     case kS6All:
         runWifiSurveyReadOnly();
         runBtSurveyReadOnly();
@@ -3084,7 +3085,12 @@ void s6Worker(void *, wait_result_t) {
         break;
     case kS6WifiSurvey:  runWifiSurveyReadOnly(); break;
     case kS6WifiProbe:   runWifiQmiProbe(); break;
-    case kS6WifiMission: runWifiMissionProbe(); break;
+    case kS6WifiMission:
+        if (opd2515_wifi_begin_probe()) {
+            runWifiMissionProbe(gWifiMissionMode);
+            opd2515_wifi_end_probe(false);
+        }
+        break;
     case kS6WpssStop:    (void)opd2515_wpss_trigger_stop(); break;
     case kS6BtSurvey:    runBtSurveyReadOnly(); break;
     case kS6BtProbe:     runBtStageAProbe(); break;
@@ -3112,10 +3118,31 @@ void s6Worker(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 
-bool launchS6Cmd(uint32_t cmd) {
+bool parseHex(const char **pp, uint32_t *out);
+bool launchS6Cmd(uint32_t cmd, const char *wifiArg = nullptr) {
     if (__atomic_exchange_n(&gS6Busy, 1u, __ATOMIC_ACQ_REL) != 0u) {
         sm8845_usbcon_printf("\r\n[s6] worker busy\r\n");
         return false;
+    }
+    // A timed-out handoff can still be running. With gS6Busy held no new
+    // handoff can start, so protect only the commands that bypass its slot.
+    if ((cmd == kS6WifiProbe || cmd == kS6WifiM3 || cmd == kS6WifiMode ||
+         cmd == kS6WifiStep || cmd == kS6WpssStop) && opd2515_wifi_debug_executing()) {
+        __atomic_store_n(&gS6Busy, 0u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[s6] Wi-Fi debug command executing; request refused\r\n");
+        return false;
+    }
+    // A rejected command must not change what the admitted worker runs.
+    if (wifiArg) {
+        if (cmd == kS6WifiStep) strlcpy(gWifiStepArg, wifiArg, sizeof(gWifiStepArg));
+        else if (cmd == kS6WifiDatapath) strlcpy(gWifiDpArg, wifiArg, sizeof(gWifiDpArg));
+        else if (cmd == kS6WifiMission) {
+            gWifiMissionMode = !strcmp(wifiArg, " bin") ? 1u : (!strcmp(wifiArg, " nocal") ? 2u : 0u);
+        } else if (cmd == kS6WifiMode) {
+            uint32_t mode = 0;
+            (void)parseHex(&wifiArg, &mode);
+            __atomic_store_n(&gWifiManualMode, mode, __ATOMIC_RELEASE);
+        }
     }
     __atomic_store_n(&gS6Cmd, cmd, __ATOMIC_RELEASE);
     thread_t th = nullptr;
@@ -3123,6 +3150,7 @@ bool launchS6Cmd(uint32_t cmd) {
         thread_deallocate(th);
         return true;
     }
+    if (cmd == kS6WifiDatapath) memset_s(gWifiDpArg, sizeof(gWifiDpArg), 0, sizeof(gWifiDpArg));
     __atomic_store_n(&gS6Busy, 0u, __ATOMIC_RELEASE);
     return false;
 }
@@ -3198,6 +3226,7 @@ int cmdS6(const char *line) {
     const char *arg = line + 2;
     while (*arg == ' ') arg++;
     uint32_t cmd = kS6None;
+    const char *wifiArg = nullptr;
     if (!*arg || strcmp(arg, "help") == 0) {
         sm8845_usbcon_printf(
             "\r\n[s6] Stage-6 parallel bring-up + hot-debug commands:\r\n"
@@ -3217,16 +3246,10 @@ int cmdS6(const char *line) {
     else if (strcmp(arg, "wifi probe") == 0)    cmd = kS6WifiProbe;
     else if (strcmp(arg, "wifi m3") == 0)       cmd = kS6WifiM3;
     else if (strncmp(arg, "wifi step ", 10) == 0) {
-        size_t len = strlen(arg + 10);
-        if (len >= sizeof(gWifiStepArg)) len = sizeof(gWifiStepArg) - 1u;
-        memcpy(gWifiStepArg, arg + 10, len);
-        gWifiStepArg[len] = '\0';
+        wifiArg = arg + 10;
         cmd = kS6WifiStep;
     } else if (strncmp(arg, "wifi mode ", 10) == 0) {
-        const char *p = arg + 10;
-        uint32_t m = 0;
-        (void)parseHex(&p, &m);
-        __atomic_store_n(&gWifiManualMode, m, __ATOMIC_RELEASE);
+        wifiArg = arg + 10;
         cmd = kS6WifiMode;
     } else if (strcmp(arg, "wifi scan") == 0 || strncmp(arg, "wifi scan ", 10) == 0 ||
                strcmp(arg, "wifi pscan") == 0 || strncmp(arg, "wifi pscan ", 11) == 0 ||
@@ -3260,22 +3283,10 @@ int cmdS6(const char *line) {
                strncmp(arg, "wifi join ", 10) == 0 ||
                strcmp(arg, "wifi follow") == 0 || strncmp(arg, "wifi follow ", 12) == 0 ||
                strcmp(arg, "wifi leave") == 0 || strcmp(arg, "wifi status") == 0) {
-        if (__atomic_load_n(&gS6Busy, __ATOMIC_ACQUIRE) != 0u) {   // its argument is still in use, and nobody would wipe this one
-            sm8845_usbcon_printf("\r\n[s6] worker busy\r\n");
-            return 1;
-        }
-        size_t len = strlen(arg + 5);
-        if (len >= sizeof(gWifiDpArg)) len = sizeof(gWifiDpArg) - 1u;
-        memcpy(gWifiDpArg, arg + 5, len);
-        gWifiDpArg[len] = '\0';
+        wifiArg = arg + 5;
         cmd = kS6WifiDatapath;
     } else if (strcmp(arg, "wifi mission") == 0 || strncmp(arg, "wifi mission ", 13) == 0) {
-        uint32_t m = 0u;
-        if (arg[12] == ' ') {
-            if (strcmp(arg + 13, "bin") == 0) m = 1u;
-            else if (strcmp(arg + 13, "nocal") == 0) m = 2u;
-        }
-        __atomic_store_n(&gWifiMissionMode, m, __ATOMIC_RELEASE);
+        wifiArg = arg + 12;
         cmd = kS6WifiMission;
     }
     else if (strcmp(arg, "wpss stop") == 0)     cmd = kS6WpssStop;
@@ -3338,11 +3349,16 @@ int cmdS6(const char *line) {
     }
     else { sm8845_usbcon_printf("\r\n[s6] unknown subcommand; try 's6 help'\r\n"); return 1; }
 
-    if (!launchS6Cmd(cmd) && cmd == kS6WifiDatapath) memset_s(gWifiDpArg, sizeof(gWifiDpArg), 0, sizeof(gWifiDpArg));
+    (void)launchS6Cmd(cmd, wifiArg);
     return 1;
 }
 
 } // namespace
+
+// Only for lines that opd2515_power::consoleWordAllowed() has admitted.
+extern "C" int opd2515_stage6_wifi_console(const char *arg) {
+    return launchS6Cmd(kS6WifiDatapath, arg) ? 1 : -1;
+}
 
 extern "C" bool opd2515_wifi_get_hw(struct Opd2515WifiHwInfo *out) {
     if (!out) return false;
@@ -3368,8 +3384,7 @@ extern "C" bool opd2515_wifi_ensure_mission(void) {
     if (gWifiMissionLock) IOLockLock(gWifiMissionLock);
     bool ok = (gWifiInMission && gWifiSmmu.live && gWifiBarAddr != 0u);
     if (!ok) {
-        __atomic_store_n(&gWifiMissionMode, 0u, __ATOMIC_RELEASE);
-        runWifiMissionProbe();
+        runWifiMissionProbe(0u);
         ok = (gWifiInMission && gWifiSmmu.live && gWifiBarAddr != 0u);
     }
     if (gWifiMissionLock) IOLockUnlock(gWifiMissionLock);

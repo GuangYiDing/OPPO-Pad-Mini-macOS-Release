@@ -11,11 +11,15 @@
 // and AddressSanitizer + UndefinedBehaviorSanitizer.
 
 #include "Opd2515WifiDiagProto.h"
+#include "Opd2515AwdlProto.h"
+#include "Opd2515WifiAwdlReceipt.h"
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiRecoveryProto.h"
 #include "Opd2515WpssProto.h"
 #include "Opd2515WifiDpProto.h"
 #include "Opd2515WifiProto.h"
+#include "Opd2515WifiFollow.h"
+#include "Opd2515WifiAp.h"
 #include "Opd2515WifiScan.h"
 #include "Opd2515Wpa2.h"
 
@@ -60,6 +64,1010 @@ static std::vector<std::pair<uint16_t, uint16_t>> walkTlvs(const uint8_t *buf, u
     }
     assert(off == totalLen);
     return out;
+}
+
+static void testTxDoorbell() {
+    struct Ring { uint32_t hp, r2, shadowIdx; bool isDst; };
+    Ring ring{24u, 0xc6000u, 12u, false};
+    uint32_t offsets[2] = {}, count = 0;
+    bool fault = true;
+    auto write = [&](uint32_t off, uint32_t hp) {
+        assert(count < 2u && hp == 0u);
+        offsets[count++] = off;
+        fault = true; // a later fault cannot turn a posted frame into a refund
+        return true;
+    };
+    // A fault after descriptor preparation must leave the head unchanged.
+    assert(!publishTxHead(ring, 0u, kDbDirect, fault, write));
+    assert(ring.hp == 24u && count == 0u);
+    fault = false;
+    assert(publishTxHead(ring, 0u, kDbBoth, fault, write));
+    assert(ring.hp == 0u && count == 2u && offsets[0] == 0xc6000u && offsets[1] == 0x534u);
+    assert(!publishTxHead(ring, 8u, kDbDirect, fault, write));
+    assert(ring.hp == 0u && count == 2u);
+
+    // #166 blocks MMIO while asleep. Mode selection alone cannot commit HP.
+    for (unsigned mask = 0u; mask < 4u; ++mask) {
+        ring.hp = 24u;
+        unsigned attempts = 0u;
+        auto maybeWrite = [&](uint32_t off, uint32_t hp) {
+            assert(ring.hp == 24u && hp == 0u);
+            assert(off == (attempts == 0u ? 0xc6000u : 0x534u));
+            return (mask & (1u << attempts++)) != 0u;
+        };
+        assert(publishTxHead(ring, 0u, kDbBoth, false, maybeWrite) == (mask != 0u));
+        assert(attempts == 2u && ring.hp == (mask ? 0u : 24u));
+    }
+
+    // 1024 entries, one reserved. A BAR TP of 8 cannot override DMA TP 0:
+    // admitting the wrap would let the next send publish HP == 8 as well.
+    struct Tcl { uint32_t hp, esz, ringSizeWords; } tcl{8184u, 8u, 8192u};
+    uint32_t next = tcl.hp;
+    assert(!nextSourceHead(tcl, 0u, next) && next == 8184u);
+    assert(!nextSourceHead(tcl, 0u, next) && next == 8184u);
+    assert(nextSourceHead(tcl, 8u, next) && next == 0u);
+    tcl.hp = next;
+    assert(!nextSourceHead(tcl, 8u, next) && next == 0u);
+    assert(nextSourceHead(tcl, 16u, next) && next == 8u);
+
+    // WCN7750 REO_CMD uses 64 ten-word entries. The head and number move
+    // together only on a real post, including the 16-bit command wrap.
+    struct ReoRing { uint32_t hp, esz, ringSizeWords; } reo{630u, 10u, 640u};
+    uint16_t number = 65535u;
+    unsigned attempts = 0u;
+    auto blocked = [&](uint32_t next, uint16_t seq) {
+        ++attempts;
+        assert(next == 0u && seq == 65535u);
+        return false;
+    };
+    assert(!postReoCommand(reo, 0u, number, blocked) && !attempts);
+    assert(!postReoCommand(reo, 20u, number, blocked) && attempts == 1u);
+    assert(number == 65535u && reo.hp == 630u);
+    auto post = [&](uint32_t next, uint16_t seq) {
+        ++attempts;
+        assert(next == (attempts == 2u ? 0u : 10u));
+        assert(seq == (attempts == 2u ? 65535u : 1u));
+        reo.hp = next;
+        return true;
+    };
+    assert(postReoCommand(reo, 20u, number, post) && reo.hp == 0u);
+    assert(postReoCommand(reo, 20u, number, post) && reo.hp == 10u && number == 2u);
+    assert(!postReoCommand(reo, 20u, number, post) && attempts == 3u);
+
+    for (uint32_t bad : {UINT32_MAX, 640u, 3u}) {
+        assert(invalidDmaPointers(bad, 0, 640, 10) == RingDma);
+        assert(invalidDmaPointers(0, bad, 640, 10) == RingSoftware);
+    }
+
+    // A shadow-only ring without a valid shadow has no publication path.
+    ring = {4u, 0x106400u, 40u, false};
+    count = 0;
+    assert(!publishTxHead(ring, 0u, kDbShadow, false, write));
+    assert(ring.hp == 4u && count == 0u);
+    assert(publishTxHead(ring, 0u, kDbBoth, false, write));
+    assert(ring.hp == 0u && count == 1u && offsets[0] == 0x106400u);
+    ring.isDst = true;
+    assert(issueDoorbell(ring, 0u, kDbDirect, write));
+    assert(count == 2u && offsets[1] == 0x106404u);
+}
+
+// OPPO ffca9066, wmi_tlv_defs.h:6127-6143 and wmi_services.h:127,140,430,792-827.
+static void testWmiPeerServices() {
+    uint8_t ready[324] = {}, avail[32] = {};
+    wrLe32(ready, 0x00200080);
+    wrLe32(ready + 132, 0x00210038);
+    wrLe32(ready + 192, 0x00100080);
+    wrLe32(ready + 272, 8); // 79, low nibble of word 19
+    wrLe32(ready + 288, 1); // 92, low nibble of word 23
+    wrLe32(avail, 0x022f0014);
+    wrLe32(avail + 4, 128);
+    wrLe32(avail + 20, 0x400); // 234, word 3 of the 128..255 segment
+    WmiPeerServices s{};
+    auto check = [&](char c, char a, char d) {
+        assert(s.create.value() == c && s.assoc.value() == a && s.syncDelete.value() == d);
+    };
+    check('?', '?', '?');
+    for (unsigned n = 0; n < sizeof(ready); ++n) s.ready(ready, n);
+    for (unsigned n = 0; n < 24; ++n) assert(!s.available(avail, n));
+    check('?', '?', '?');
+    assert(s.badReady == 132 && s.badReg == 60 && s.badMap == 132 && s.badAvailable == 24);
+    assert(s.available(avail, 24));
+    check('1', '?', '?');
+    s.ready(ready, sizeof(ready));
+    check('1', '1', '1');
+    s = {};
+    check('?', '?', '?');
+    assert(!s.badReady && !s.badReg && !s.badMap && !s.badAvailable);
+    for (unsigned off : {0u, 132u, 192u}) {
+        ready[off + 2] ^= 1;
+        s.ready(ready, sizeof(ready));
+        ready[off + 2] ^= 1;
+    }
+    uint8_t shortPrefix[324] = {};
+    wrLe32(shortPrefix, 0x00200004);
+    memcpy(shortPrefix + 8, ready + 132, 192);
+    s.ready(shortPrefix, 200);
+    memcpy(shortPrefix, ready, 132);
+    wrLe32(shortPrefix + 132, 0x00210004);
+    memcpy(shortPrefix + 140, ready + 192, 132);
+    s.ready(shortPrefix, 272);
+    check('?', '?', '?');
+    wrLe32(ready + 192, 0x0010005c); // would read word 23 from the next TLV
+    wrLe32(ready + 288, 0x00100001);
+    s.ready(ready, sizeof(ready));
+    wrLe32(avail, 0x022e0014);
+    assert(!s.available(avail, 24));
+    wrLe32(avail, 0x022f0010); // adjacent data must not supply the last word
+    assert(!s.available(avail, 24));
+    wrLe32(avail, 0x022f0014);
+    wrLe32(avail + 4, 256);
+    assert(!s.available(avail, 24));
+    assert(s.badReady == 2 && s.badReg == 2 && s.badMap == 2 && s.badAvailable == 2 && s.otherSegment == 1);
+    check('?', '?', '?');
+    wrLe32(ready + 192, 0x00100080);
+    wrLe32(ready + 272, 0xfffffff7);
+    wrLe32(ready + 288, 0xfffffffe);
+    s.ready(ready, sizeof(ready));
+    check('?', '0', '0');
+    wrLe32(avail + 4, 128);
+    wrLe32(avail + 20, 0xfffffbff);
+    wrLe32(avail + 24, 0x00100004);
+    wrLe32(avail + 28, 0x400);
+    assert(s.available(avail, sizeof(avail)));
+    check('0', '0', '0');
+    wrLe32(ready + 272, 8);
+    s.ready(ready, sizeof(ready));
+    s.ready(ready, sizeof(ready)); // conflicting declarations stay unknown
+    check('0', '?', '0');
+}
+
+// OPPO L1 ffca9066 wmi_unified.h:20423-20480,31845-31914 and
+// wmi_tlv_defs.h:6369-6398,7178-7212. Header length excludes the TLV header.
+static void testAwdlCommandReplies() {
+    AwdlWmiWait w{};
+    using Op = AwdlWmiWait::Op;
+    {
+        // Never count a retry or a late STOP as completion of DOWN.
+        assert(!w.deferStop(100) && w.retryStopAt == 140);
+        assert(!w.deferStop(140) && w.retryStopAt == 180);
+        assert(!w.stopExpired(699) && w.stopExpired(700));
+        assert(w.begin(Op::Stop));
+        const uint8_t ack[8] = {4,0,0x29,0,1};
+        assert(w.receive(kWmiEvtVdevStopped, ack, sizeof(ack)));
+        assert(!w.stopExpired(700));  // consume the valid reply first
+        w.clear();
+        assert(w.stopExpired(701));
+        w.stopped();
+        assert(!w.stopExpired(9999) && !w.retryStopAt);
+    }
+    const uint8_t mac[6] = {2, 4, 6, 1, 3, 5};
+    uint8_t buf[64]{};
+    wrLe32(buf, 0x00280038);
+    wrLe32(buf + 4, 1);
+    wrLe32(buf + 8, 87); // No assumption that the firmware echoes zero.
+    assert(w.handle(0x5001, nullptr, 0)); // a bad event cannot complete STA
+    assert(w.handle(0x5001, buf, 60) && !w.done); // drained before posting
+    buf[4] = 0;
+    assert(!w.handle(0x5001, buf, 60)); // STA handles its own complete reply
+    assert(w.handle(0x5001, buf, 12));
+    buf[4] = 2;
+    assert(w.handle(0x5001, buf, 60));
+    buf[4] = 1;
+    assert(w.begin(Op::Start));
+    assert(!w.begin(Op::Stop));
+    for (unsigned n = 0; n < 60; ++n) assert(!w.receive(0x5001, buf, n));
+    wrLe32(buf, 0x00280008);
+    assert(!w.receive(0x5001, buf, 60)); // trailing bytes cannot provide status
+    wrLe32(buf, 0x00290038);
+    assert(!w.receive(0x5001, buf, 60));
+    wrLe32(buf, 0x00280038);
+    buf[4] = 2;
+    assert(!w.receive(0x5001, buf, 60));
+    buf[4] = 1;
+    buf[12] = 1;
+    assert(!w.receive(0x5001, buf, 60)); // RESTART is not START
+    buf[12] = 0;
+    buf[16] = 4;
+    assert(w.receive(0x5001, buf, 60));
+    buf[16] = 0;
+    assert(!w.receive(0x5001, buf, 60) && w.status == 4 && w.done);
+    assert(!w.begin(Op::Start)); // until the worker has consumed it
+    w.clear();
+    assert(w.begin(Op::Start));
+    wrLe32(buf, 0x00280010); // synthetic complete prefix through status
+    assert(w.receive(0x5001, buf, 20) && !w.status);
+    w.clear();
+    assert(w.begin(Op::Stop));
+    wrLe32(buf, 0x00280004);
+    assert(!w.receive(0x5002, buf, 8));
+    wrLe32(buf, 0x00290004);
+    assert(!w.receive(0x5006, buf, 8));
+    assert(!w.done && !w.begin(Op::Start)); // no reply yet, same reservation
+    assert(w.receive(0x5002, buf, 8));
+    w.clear();
+    assert(w.begin(Op::Delete));
+    wrLe32(buf, 0x01c20004);
+    assert(w.receive(0x5006, buf, 8));
+    struct Vector { Op op; uint32_t event, header; };
+    const Vector peers[] = {
+        {Op::BssCreate, 0x601a, 0x03640010}, {Op::PeerCreate, 0x601a, 0x03640010},
+        {Op::PeerAssoc, 0x6006, 0x01b20010}, {Op::PeerDelete, 0x6007, 0x01c30010},
+        {Op::BssDelete, 0x6007, 0x01c30010}
+    };
+    for (auto v : peers) {
+        w.clear();
+        wrLe32(buf, v.header);
+        assert(!w.begin(v.op) && w.begin(v.op, mac));
+        assert(!w.receive(v.event, buf, 20)); // unrelated BSS or peer
+        memcpy(buf + 8, mac, 6);
+        assert(!w.receive(0x601b, buf, 20));
+        assert(!w.receive(v.event, buf, 19));
+        assert(w.receive(v.event, buf, 20) && !w.status);
+        memset(buf + 8, 0, 6);
+    }
+    w.clear();
+    assert(w.begin(Op::PeerDelete, mac));
+    memcpy(buf + 8, mac, 6);
+    wrLe32(buf + 16, 1); // WMI_PEER_DELETE_REPLAY_FOR_UMAC
+    assert(!w.receive(0x6007, buf, 20) && !w.done);
+    wrLe32(buf + 16, 0);
+    assert(!w.receive(0x6007, buf, 20) && !w.begin(Op::Start));
+    w.clear();
+    assert(w.begin(Op::BssDelete, mac));
+    wrLe32(buf, 0x01c3000c); // declared prefix ends before optional replay_type
+    assert(w.receive(0x6007, buf, 16));
+    assert(w.badHeader && w.foreign && w.unexpected && w.replay);
+}
+
+static void testMgmtCompletionOwner() {
+    using S = WmiFrameSlots;
+    // A hotspot reports vdev 2 with bit 15 clear, exactly like STA descriptors.
+    for (const auto owner : {S::Sta, S::Awdl, S::Ap}) {
+        const unsigned expected = owner == S::Sta ? 0 : owner == S::Awdl ? 1 : 2;
+        S pool;
+        uint32_t seq = 1;
+        for (unsigned i = 0; i < 2 * S::count; ++i) {
+            uint32_t id;
+            assert(pool.reserve(owner, seq, id));
+            const bool retired = owner == S::Awdl && i % 2;
+            if (retired) pool.retireAwdl();
+            uint8_t tlv[48]{};
+            wrLe32(tlv, 0x01a7002c);
+            wrLe32(tlv + 4, id);
+            const auto take = [&](uint32_t vdev) {
+                wrLe32(tlv + 44, 8u | (vdev << 4));
+                const auto r = parseWmiTxReports(0x7006, tlv, sizeof(tlv), 0);
+                return r.count ? pool.release(rdLe32(r.ids), r.vdev).kind : S::Free;
+            };
+            for (uint32_t other : {0u, 1u, 2u, 3u})
+                if (other != expected) assert(take(other) == S::Free && pool.used == 1);
+            if (i == S::count) {
+                wrLe32(tlv, 0x01a7000c); // old firmware has no explicit vdev
+                const auto r = parseWmiTxReports(0x7006, tlv, 16, 0);
+                assert(r.count && pool.release(rdLe32(r.ids), r.vdev).kind == owner && !pool.used);
+            } else assert(take(expected) == (retired ? S::Retired : owner) && !pool.used);
+        }
+    }
+}
+
+static void testWmiFrameSlots() {
+    using S = WmiFrameSlots;
+    S mgmt, off;
+    uint32_t seq = UINT32_MAX, id, first;
+    assert(!mgmt.canReserve(S::Free) && !mgmt.canReserve(S::Retired));
+    assert(mgmt.reserve(S::Awdl, seq, first, true) && first == 0xffffu && seq == 0u);
+    for (unsigned i = 0; i < 30; ++i) assert(mgmt.reserve(S::Awdl, seq, id));
+    assert(!mgmt.canReserve(S::Awdl) && mgmt.canReserve(S::Sta) && !mgmt.stalls);
+    assert(!mgmt.reserve(S::Awdl, seq, id) && seq == 30u && mgmt.stalls == 1u);
+    for (unsigned i = 0; i < 64; ++i) { // an ordered STA exchange retains admission
+        assert(mgmt.reserve(S::Sta, seq, id) && !(id & 0x8000u) && mgmt.full());
+        assert(!mgmt.canReserve(S::Sta) && !mgmt.reserve(S::Sta, seq, id));
+        assert(mgmt.release(id).kind == S::Sta && !mgmt.full());
+        assert(mgmt.blocked == S::Awdl); // The reserved STA slot cannot relieve AWDL.
+    }
+    assert(mgmt.release(first ^ 0x10000u).kind == S::Free);
+    assert(mgmt.release(first).unicast && mgmt.release(first).kind == S::Free);
+    assert(mgmt.canReserve(S::Awdl) && mgmt.reserve(S::Awdl, seq, id) && (id & 31u) == 31u && id != first);
+    assert(mgmt.release(first).kind == S::Free);
+    uint32_t sta;
+    assert(mgmt.reserve(S::Sta, seq, sta));
+    mgmt.retireAwdl();
+    assert(mgmt.full() && mgmt.release(sta).kind == S::Sta);
+    assert(mgmt.release(id).kind == S::Retired && mgmt.release(id).kind == S::Free);
+
+    seq = 1u;
+    assert(off.reserve(S::Offchan, seq, first) && first == 0x4021u);
+    for (unsigned i = 0; i < 1024; ++i) {
+        assert(off.reserve(S::Offchan, seq, id) && (id & 31u) != 1u);
+        assert(off.release(id ^ 32u).kind == S::Free && off.release(id).kind == S::Offchan);
+    }
+    off.retireAwdl();
+    assert(off.release(first).kind == S::Retired && !off.used);
+    for (unsigned i = 0; i < S::count; ++i)
+        assert(off.canReserve(S::Offchan) && off.reserve(S::Offchan, seq, id));
+    assert(!off.canReserve(S::Offchan) && !off.reserve(S::Offchan, seq, id));
+
+    // OPPO ffca9066 wmi_tlv_defs.h 6341–6360. Independent wire words.
+    uint8_t b[180] = {};
+    auto single = [&](uint32_t n) { return parseWmiTxReports(0x7006, b, n, 0).count; };
+    wrLe32(b, 0x01a7002c); wrLe32(b + 4, 0x8001); wrLe32(b + 44, 0x18);
+    for (uint32_t n = 0; n < 48; ++n) assert(!single(n));
+    assert(single(48) == 1);
+    for (unsigned st = 0; st <= 4; ++st) {
+        wrLe32(b + 8, st);
+        assert(single(48) == (st < 4u)); // COMPLETE_OK..COMPLETE_NO_ACK, then MAX
+    }
+    wrLe32(b + 8, 0);
+    wrLe32(b + 48, 0x00120040); wrLe32(b + 52, 0x0329003c);
+    wrLe32(b + 52 + 56, 8); // independent optional capture tx_status (SW abort)
+    assert(single(116) == 1 && !single(112));
+    wrLe32(b + 48, 0x00120044); wrLe32(b + 52, 0x03290040);
+    assert(single(120) == 1 && !single(116));
+    wrLe32(b + 52, 0x03280040); assert(!single(120));
+    wrLe32(b + 44, 8); assert(!single(48)); // explicit vdev 0 on an AWDL descriptor
+    wrLe32(b, 0x01a7000c); assert(single(16) == 1);
+    wrLe32(b, 0x02820010); wrLe32(b + 4, 0x4021); assert(!single(20));
+    assert(!parseWmiTxReports(0x7009, b, 16, 0).count);
+    assert(parseWmiTxReports(0x7009, b, 20, 0).count == 1);
+    wrLe32(b + 12, 4); assert(!parseWmiTxReports(0x7009, b, 20, 0).count);
+
+    auto bundle = [&](uint32_t n) { return parseWmiTxReports(0x7007, b, n, 0).count; };
+    memset(b, 0, sizeof(b));
+    wrLe32(b, 0x02280004); wrLe32(b + 4, 2);
+    wrLe32(b + 8, 0x00100008); wrLe32(b + 12, 0x8001); wrLe32(b + 16, 2);
+    wrLe32(b + 20, 0x00100008); wrLe32(b + 28, 3);
+    for (uint32_t n = 0; n < 32; ++n) assert(!bundle(n));
+    assert(bundle(32) == 2);
+    wrLe32(b + 4, 1); assert(bundle(32) == 1); // arrays can exceed num_reports
+    wrLe32(b + 4, UINT32_MAX); assert(!bundle(32)); wrLe32(b + 4, 2);
+    wrLe32(b + 20, 0x00100004); assert(!bundle(28)); wrLe32(b + 20, 0x00100008);
+    // WMI_MGMT_TX_COMP_TYPE_MAX is not a completion. Keep its slot
+    // pending, even when the other entry can return its own buffer.
+    for (unsigned bad : {0u, 1u}) {
+        wrLe32(b + 24, bad ? 0 : UINT32_MAX); wrLe32(b + 28, bad ? 4 : 3);
+        assert(bundle(32) == 2 && !bundle(28));
+        const auto reports = parseWmiTxReports(0x7007, b, 32, 0);
+        assert(!reports.knownStatus(bad) && reports.knownStatus(1 - bad));
+        assert(rdLe32(reports.ids + 4 * (1 - bad)) == (bad ? 0x8001u : 2u));
+    }
+    wrLe32(b + 28, 0);
+    wrLe32(b + 32, 0x00100008); wrLe32(b + 44, 0x00100000);
+    wrLe32(b + 48, 0x00120080); wrLe32(b + 52, 0x0329003c); wrLe32(b + 116, 0x0329003c);
+    assert(bundle(sizeof(b)) == 2 && !bundle(sizeof(b) - 4));
+    wrLe32(b + 116, 0x03290038); assert(!bundle(sizeof(b)));
+    // The optional capture headers may grow together. OPPO ffca9066
+    // wmi_tlv_helper.c uses the first element's declared stride.
+    uint8_t expanded[188] = {};
+    memcpy(expanded, b, 48);
+    wrLe32(expanded + 48, 0x00120088);
+    wrLe32(expanded + 52, 0x03290040);
+    wrLe32(expanded + 120, 0x03290040);
+    auto capture = [&](uint32_t n) { return parseWmiTxReports(0x7007, expanded, n, 0).count; };
+    assert(capture(188) == 2 && !capture(184));
+    wrLe32(expanded + 120, 0x0329003c); assert(!capture(188)); // mixed lengths
+    wrLe32(expanded + 120, 0x03280040); assert(!capture(188)); // wrong second tag
+    wrLe32(expanded + 52, 0x0329003e); assert(!capture(188)); // unaligned
+    wrLe32(expanded + 52, 0x03290000); assert(!capture(188)); // undersized
+    wrLe32(expanded + 52, 0x0329fffc); assert(!capture(188)); // declared overrun
+
+    // OPPO ffca9066 wmi_tlv_helper.c:894-907,965-969 consumes the full
+    // declared fixed TLV and reads the known prefix. Synthetic +4 extensions.
+    memset(b, 0, sizeof(b));
+    wrLe32(b, 0x01a70030); wrLe32(b + 4, 0x8001); wrLe32(b + 44, 0x18);
+    wrLe32(b + 48, UINT32_MAX);
+    assert(single(52) == 1 && !single(48) && !single(56));
+    wrLe32(b + 52, 0x00120000); assert(single(56) == 1);
+    wrLe32(b + 44, 8); assert(!single(52)); // still check the vdev
+    wrLe32(b, 0x02820014); wrLe32(b + 4, 0x4021);
+    auto offchan = [&](uint32_t n) { return parseWmiTxReports(0x7009, b, n, 1).count; };
+    assert(offchan(24) == 1 && !offchan(20) && !offchan(28));
+    wrLe32(b + 8, 4); assert(!offchan(24));
+    wrLe32(b, 0x02280008); wrLe32(b + 4, 1); wrLe32(b + 8, UINT32_MAX);
+    wrLe32(b + 12, 0x00100004); wrLe32(b + 16, 2);
+    wrLe32(b + 20, 0x00100004); wrLe32(b + 24, 3);
+    const auto ext = parseWmiTxReports(0x7007, b, 28, 0);
+    assert(ext.count == 1 && rdLe32(ext.ids) == 2 && rdLe32(ext.status) == 3);
+    assert(!bundle(24) && !bundle(32));
+    wrLe32(b, 0x02280006); assert(!bundle(28));
+    wrLe32(b, 0x02280000); assert(!bundle(28));
+}
+
+static void testWmiPreflightLengths() {
+    // The size consulted before taking WMI scratch must match the actual encoding.
+    uint8_t buf[2048] = {}, data[128] = {}, addr[6] = {2,1,2,3,4,5};
+    uint32_t freqs[58] = {};
+    HostMemChunk chunks[16] = {};
+    PeerReoQueueParam queues[15] = {};
+    for (unsigned n = 0; n <= 16; ++n)
+        assert(buildWmiInitCmd(buf, sizeof(buf), nullptr, false, 2, 16, 2, chunks, n) == wmiInitLen(n));
+    for (unsigned n = 1; n <= 58; ++n) {
+        freqs[n-1] = 5220;
+        assert(buildWmiScanChanListCmd(buf, sizeof(buf), freqs, n) == wmiChanListLen(n));
+    }
+    for (unsigned n = 1; n <= 15; ++n)
+        assert(buildWmiPeerMultiReoSetupCmd(buf, sizeof(buf), 1, addr, queues, n) == wmiMultiReoLen(n));
+    for (unsigned i = 0; i < 16; ++i) {
+        const bool band5 = i & 1, ht = i & 2, he = i & 4, he160 = i & 8;
+        assert(buildWmiPeerAssocCmd(buf, sizeof(buf), 0, addr, 1, 0, band5, true, ht, false, false, he, he160)
+               == wmiPeerAssocLen(band5, ht, he, he160));
+    }
+    for (unsigned n = 1; n <= sizeof(data); ++n) {
+        assert(buildWmiOffchanDataTxCmd(buf, sizeof(buf), 1, 1, 5220, 1, data, n) == wmiFrameLen(n, true));
+        assert(buildWmiMgmtTxCmd(buf, sizeof(buf), 1, 1, 5220, 1, data, n) == wmiFrameLen(n, false));
+    }
+}
+
+static void testStaStartReply() {
+    AwdlWmiWait events{};
+    // OPPO ffca9066 wmi_tlv_defs.h:6369, wmi_unified.h:20423-20480. START and
+    // RESTART share the event. The requestor is not a sequence number.
+    uint8_t start[60] = {56, 0, 0x28, 0, 0, 0, 0, 0, 87};
+    assert(!events.handle(0x5001, start, sizeof(start)));
+    start[12] = 1;
+    assert(events.handle(0x5001, start, sizeof(start)));
+    start[12] = 0;
+    start[2] = 0x29;
+    assert(events.handle(0x5001, start, sizeof(start)));
+    start[2] = 0x28;
+    for (uint8_t len : {12, 17, 60}) {
+        start[0] = len;
+        assert(events.handle(0x5001, start, sizeof(start)));
+    }
+    start[0] = 16;
+    assert(!events.handle(0x5001, start, 20));
+
+    // A full CE2 burst precedes the response in the last sleep. No
+    // response at all must still terminate after at most one ring.
+    for (bool arrives : {false, true}) {
+        StaStartReply reply{};
+        unsigned ms = 0, bursts = 0;
+        auto drain = [&](unsigned n, bool) {
+            if (ms < 1500) return 0u;
+            ++bursts;
+            assert(n == 16 && bursts <= 4);
+            if (!arrives || bursts == 1) return n;
+            reply.note(0);
+            return 1u;
+        };
+        assert(reply.wait(64, drain, [&](unsigned n) { ms += n; }) == arrives);
+        assert(ms == 1500 && bursts == (arrives ? 2u : 4u));
+        assert(reply.accepted == arrives && !reply.rejected());
+    }
+    for (unsigned first : {0u, 4u}) {
+        StaStartReply reply{};
+        reply.note(first);
+        assert(reply.rejected() == (first == 4));
+        reply.note(first ? 0 : 4);
+        assert(reply.accepted && reply.refusal == 4 && !reply.rejected());
+    }
+
+    // CSA Follow VDEV_RESTART uses resp_type=1, shares credits=2, and must arm StaClose on timeout.
+    {
+        uint8_t ev[60] = {56, 0, 0x28, 0, 0, 0, 0, 0, 87};
+        // Normal START rejects type=1; Follow RESTART accepts type=1 and rejects stray type=0.
+        AwdlWmiWait w{};
+        ev[12] = 1;
+        assert(w.handle(kWmiEvtVdevStartResp, ev, sizeof(ev), false));
+        assert(!w.handle(kWmiEvtVdevStartResp, ev, sizeof(ev), true));
+        ev[12] = 0;
+        assert(w.handle(kWmiEvtVdevStartResp, ev, sizeof(ev), true));
+        assert(!w.handle(kWmiEvtVdevStartResp, ev, sizeof(ev), false));
+        assert(w.foreign == 2u);
+
+        // End-to-end Follow::move through real AwdlWmiWait + StaStartReply + HtcWmiLimits(credits=2) + StaClose.
+        auto runFollow = [](int mode) {
+            // mode: 0 = RESTART ok (status=0), 1 = RESTART refused (status=4), 2 = RESTART timeout, 3 = param credit exhaustion
+            AwdlWmiWait events{};
+            StaStartReply staStart{};
+            StaClose staClose{};
+            WmiPeerServices svcs{};
+            HtcWmiLimits htc{2u, 256u, 2048u};
+            uint32_t credits = 2u;
+            uint32_t drainedCredits = 0u;
+            uint32_t sentCmds = 0u;
+            bool peerOk = true;
+            auto waitAndSend = [&](uint32_t cmdLen, bool allowDrain) -> bool {
+                auto ch = htc.plan(cmdLen, 2048u, credits, false);
+                if (ch.result == HtcTxResult::Blocked && allowDrain) {
+                    assert(htc.giveBack(credits, htc.capacity - credits));
+                    drainedCredits++;
+                    ch = htc.plan(cmdLen, 2048u, credits, false);
+                }
+                if (!ch.publish(credits, [](bool) { return true; })) return false;
+                sentCmds++;
+                return true;
+            };
+            struct SimIo {
+                AwdlWmiWait &events;
+                StaStartReply &staStart;
+                StaClose &staClose;
+                WmiPeerServices &svcs;
+                decltype(waitAndSend) &send;
+                bool &peerOk;
+                int mode;
+                bool restart() {
+                    if (!send(opd2515_follow::kRestartBytes, true)) return false;
+                    staStart = {};
+                    staStart.expectRestart = true;
+                    return true;
+                }
+                int answer() {
+                    auto drain = [&](uint32_t, bool) -> uint32_t {
+                        if (mode == 2) return 0u;
+                        uint8_t rsp[20] = {16, 0, 0x28, 0};
+                        rsp[12] = 1u; // WMI_VDEV_RESTART_RESP_EVENT
+                        rsp[16] = (mode == 1) ? 4u : 0u;
+                        if (!events.handle(kWmiEvtVdevStartResp, rsp, sizeof(rsp), staStart.expectRestart)) {
+                            staStart.note(rdLe32(rsp + 16));
+                        }
+                        return 1u;
+                    };
+                    uint32_t ms = 0u;
+                    const bool got = staStart.wait(64u, drain, [&](uint32_t step) { ms += step; });
+                    staStart.expectRestart = false;
+                    if (!got) {
+                        staClose.replyTimeout(kWmiCmdVdevRestart, svcs, 5000u);
+                        return -1;
+                    }
+                    return staStart.accepted && !staStart.refusal ? 0 : 1;
+                }
+                void peer() {
+                    if (!send(0x18u, true)) peerOk = false;
+                    if (!send(0x18u, mode != 3)) peerOk = false;
+                }
+                bool up() {
+                    if (!peerOk) return false;
+                    return send(0x28u, true);
+                }
+            } io{events, staStart, staClose, svcs, waitAndSend, peerOk, mode};
+            opd2515_follow::Follow f{};
+            const auto out = f.move(io);
+            assert(!staStart.expectRestart);
+            assert(events.foreign == 0u);
+            if (mode == 0) {
+                assert(out == opd2515_follow::kMoved && sentCmds == 4u && drainedCredits >= 1u && staClose.command == 0u);
+            } else if (mode == 1) {
+                assert(out == opd2515_follow::kRefused && staStart.refusal == 4u && staClose.command == 0u);
+            } else if (mode == 2) {
+                assert(out == opd2515_follow::kNoAnswer && staClose.command == kWmiCmdVdevRestart && staClose.expired(5000u));
+            } else {
+                assert(out == opd2515_follow::kNotUp && !peerOk);
+            }
+        };
+        for (int m = 0; m < 4; ++m) runFollow(m);
+
+        // AWDL paused + directed wake during a 1500 ms follow move must not false-fail when compensated with expire(now, true).
+        opd_awdl_watch::Receipt r{};
+        constexpr uint64_t ms = 1000000ULL;
+        assert(r.pause(1000u * ms, 1u, 5180u));
+        assert(r.beginStop(1001u * ms, true));
+        r.stopped(true, 1010u * ms);
+        r.systemRequest(opd_awdl_watch::Receipt::Browse, 120u, 1100u * ms);
+        assert(r.wakeBeforeScan());
+        r.expire(2600u * ms, true); // follow waited 1500 ms
+        assert(!r.wakeBlocked(2650u * ms));
+        assert(r.view.state == opd_awdl_watch::Receipt::Paused);
+    }
+}
+
+static void testStaCloseAndWait() {
+    // OPPO ffca9066 wmi_tlv_defs.h:6384,7178 and wmi_unified.h:31845-31914.
+    // handle returns false only when the event may complete a STA operation.
+    AwdlWmiWait events{};
+    uint8_t stop[8] = {4, 0, 0x29, 0};
+    assert(!events.handle(0x5002, stop, sizeof(stop)));
+    stop[2] = 0x28;
+    assert(events.handle(0x5002, stop, sizeof(stop)));
+    stop[2] = 0x29;
+    stop[4] = 1;
+    assert(events.handle(0x5002, stop, sizeof(stop)));
+    uint8_t del[24] = {16, 0, 0xc3, 1, 0, 0, 0, 0, 2, 4, 6, 1, 3, 5};
+    const uint8_t peer[6] = {2, 4, 6, 1, 3, 5};
+    StaClose close{};
+    auto rejected = [&](unsigned len) { return !close.peerDeleted(events, del, len, peer); };
+    assert(!rejected(20) && rejected(16)); // declared 20, actual 16
+    del[13] ^= 1;
+    del[16] = 1;
+    assert(rejected(20) && !close.deleteReplay); // replay belongs to another peer
+    del[13] ^= 1;
+    assert(rejected(20) && close.deleteReplay);
+    del[16] = 0;
+    assert(rejected(20)); // a replay was requested but never posted
+    close = {};
+    del[16] = 1;
+    del[0] = 12;
+    assert(!rejected(16) && !rejected(20)); // legacy prefix ends before replay_type
+    for (uint8_t n : {4, 8, 13, 15}) {
+        del[0] = n;
+        assert(rejected(20));
+    }
+    del[16] = 0;
+    del[0] = 20;
+    assert(!rejected(24)); // known prefix in a longer structure
+    del[2] = 0xc2;
+    assert(rejected(24));
+    del[2] = 0xc3;
+    del[4] = 1;
+    assert(events.begin(AwdlWmiWait::Op::PeerDelete, peer));
+    assert(rejected(24) && events.done); // vdev 1 retains its original owner
+
+    close = {};
+    assert(!close.expired(0) && close.shouldDeauth(true, true));
+    assert(!close.shouldDeauth(false, true) && !close.shouldDeauth(true, false));
+    close.blocked(kWmiCmdVdevStop, 10);
+    assert(!close.shouldDeauth(true, true) && !close.expired(609));
+    close.blocked(kWmiCmdVdevDown, 200);
+    close.blocked(kWmiCmdPeerDelete, 450);
+    assert(!close.expired(609) && close.expired(610) && close.command == kWmiCmdPeerDelete);
+    close = {};
+    assert(close.shouldDeauth(true, true) && !close.expired(700));
+
+    // wma_dev_if.c:2634-2644 waits for deletion only with service 92.
+    WmiPeerServices services{};
+    assert(!close.replyTimeout(kWmiCmdPeerDelete, services, 700)); // unknown
+    services.syncDelete.note(false);
+    assert(!close.replyTimeout(kWmiCmdPeerDelete, services, 700)); // legacy
+    services.syncDelete.note(true);
+    assert(!close.replyTimeout(kWmiCmdPeerDelete, services, 700)); // conflicting
+    assert(!close.command && close.replyTimeout(kWmiCmdVdevStop, services, 700));
+    assert(close.expired(700) && close.command == kWmiCmdVdevStop);
+    close = {};
+    close.blocked(kWmiCmdVdevDown, 700);
+    services = {};
+    services.syncDelete.note(true);
+    assert(close.replyTimeout(kWmiCmdPeerDelete, services, 800));
+    assert(close.expired(800) && close.command == kWmiCmdPeerDelete);
+
+    // The capability governs a missing response only. A matching
+    // WMI_PEER_DELETE_REPLAY_FOR_UMAC cannot complete this submission.
+    for (unsigned flags : {0u, 1u, 2u, 3u}) {
+        services = {};
+        if (flags & 1) services.syncDelete.note(true);
+        if (flags & 2) services.syncDelete.note(false);
+        close = {};
+        del[0] = 16;
+        del[4] = 0;
+        del[16] = 1;
+        assert(rejected(20));
+        del[16] = 0;
+        assert(rejected(20));
+        assert(close.replyTimeout(0x6002, services, 900) && close.expired(900));
+        close = {};
+        assert(close.replyTimeout(0x5003, services, 901));
+        assert(close.command == 0x5003 && close.expired(901));
+    }
+
+    // The drain returned after the deadline. It may have delivered the
+    // credit or cancelled the request. Never touch the ring after cancel.
+    auto ready = [] { return true; };
+    auto blocked = [] { return false; };
+    assert(wmiWaitStep(true, 49, 50, blocked) == HtcTxResult::Blocked);
+    assert(wmiWaitStep(true, 50, 50, blocked) == HtcTxResult::Invalid);
+    assert(wmiWaitStep(true, 51, 50, ready) == HtcTxResult::Ready);
+    assert(wmiWaitStep(false, 51, 50, [] { assert(false); return true; }) == HtcTxResult::Invalid);
+}
+
+static void testRxMgmtPending() {
+    RxMgmtPending<2> pending{};
+    MgmtRequest add{};
+    add.generation = 5;
+    add.peer[0] = 2;
+    add.kind = MgmtRequest::Addba;
+    add.tid = 4;
+    add.token[0] = 7;
+    assert(pending.push(add));
+    pending.entries[pending.head].phase = MgmtRequest::Reply;
+    assert(pending.push(add) && pending.count == 1);
+    assert(pending.entries[pending.head].phase == MgmtRequest::Reply);
+    MgmtRequest query = add;
+    query.kind = MgmtRequest::Query;
+    query.phase = MgmtRequest::Reply;
+    assert(pending.push(query) && pending.push(query) && pending.count == 2);
+    ++query.token[1];
+    assert(!pending.push(query));
+    add.kind = MgmtRequest::Delba;
+    assert(pending.push(add) && pending.entries[pending.head].kind == MgmtRequest::Delba);
+    pending.pop();
+    assert(pending.push(query) && pending.entries[pending.head].token[1] == 0);
+    pending.pop();
+    assert(pending.entries[pending.head].token[1] == 1);
+    auto other = query;
+    other.vdevId = 1;
+    assert(pending.push(other));
+    pending.defer();
+    assert(pending.entries[pending.head].vdevId == 1);
+    pending.discard(0);
+    assert(pending.count == 1 && pending.entries[pending.head].vdevId == 1);
+    assert(pending.discard(1, other.peer) == 1);
+    assert(!pending.count);
+    // A pending reply for the previous binding must not cross a peer
+    // deletion, even when the same radio and MAC are immediately reused.
+    other.kind = MgmtRequest::Addba;
+    other.phase = MgmtRequest::Reply;
+    assert(pending.push(other) && pending.push(query));
+    assert(pending.discard(1, other.peer) == 1);
+    assert(!pending.discard(1, other.peer));
+    assert(pending.count == 1 && pending.entries[pending.head].vdevId == 0);
+    pending.pop();
+
+    // Vdev 2 can reuse a MAC and TID after an AWDL handoff. Neither
+    // a stale unmap nor a stalled AP bind may consume the other owner's reply.
+    RxMgmtPending<4> shared{};
+    auto ap = other;
+    ap.vdevId = opd2515_ap::kVdevId;
+    auto sta = other;
+    sta.vdevId = 0;
+    assert(shared.push(ap) && shared.push(other) && shared.push(sta) && shared.count == 3);
+    auto htt = ap;
+    htt.kind = MgmtRequest::Htt;
+    assert(shared.push(htt) && shared.count == 3);
+    assert(shared.entries[shared.head].kind == MgmtRequest::Addba);
+    unsigned seen = 0;
+    shared.step([&](MgmtRequest &r) {
+        ++seen;
+        return r.vdevId == 0;
+    });
+    assert(seen == 3 && shared.count == 2);
+    assert(shared.discard(ap.vdevId, ap.peer) == 1 && shared.count == 1);
+    assert(shared.entries[shared.head].vdevId == 1);
+    assert(shared.push(ap) && shared.discard(1, other.peer) == 1);
+    assert(shared.entries[shared.head].vdevId == ap.vdevId);
+    assert(shared.discard(ap.vdevId) == 1 && !shared.count);
+
+    // A busy AWDL REO ring is independent of STA management TX. A second
+    // request for the same peer must not overtake the suspended agreement.
+    const struct { MgmtRequest::Phase pause; const char *before, *after; } stages[] = {
+        {MgmtRequest::Setup, "", "SRB3RB4"},
+        {MgmtRequest::Bind, "R", "RSB3RB4"},
+        {MgmtRequest::Reply, "RB", "RBS3RB4"},
+    };
+    for (const auto &stage : stages) {
+        RxMgmtPending<3> q{};
+        MgmtRequest first{};
+        first.vdevId = 1;
+        first.tid = 3;
+        auto second = first;
+        second.tid = 4;
+        assert(q.push(first) && q.push(query) && q.push(second));
+        std::string posted;
+        unsigned visits = 0;
+        bool holdSta = true, holdAwdl = true;
+        auto advance = [&](MgmtRequest &r) {
+            assert(++visits <= 3);
+            bool busy = false;
+            const auto blocked = [&](const MgmtRequest &req) {
+                return req.vdevId == 1 ? holdAwdl && req.tid == 3 && req.phase == stage.pause : holdSta;
+            };
+            const bool sent = r.advance([&](MgmtRequest &req, bool &wait) {
+                if (req.phase == MgmtRequest::Setup) {
+                    if (blocked(req)) { wait = true; return false; }
+                    posted += 'R';
+                    req.phase = MgmtRequest::Bind;
+                }
+                if (blocked(req)) { wait = true; return false; }
+                posted += 'B';
+                return true;
+            }, [&](MgmtRequest &req, bool &wait) {
+                if (blocked(req)) { wait = true; return false; }
+                posted += req.vdevId == 1 ? static_cast<char>('0' + req.tid) : 'S';
+                return true;
+            }, busy);
+            assert(sent != busy);
+            return sent;
+        };
+        q.step(advance);
+        assert(visits == 2 && q.count == 3 && q.entries[q.head].tid == 3);
+        assert(q.entries[q.head].phase == stage.pause && posted == stage.before);
+        holdSta = false;
+        visits = 0;
+        q.step(advance);
+        assert(visits == 2 && q.count == 2 && posted == std::string(stage.before) + "S");
+        holdAwdl = false;
+        visits = 0;
+        q.step(advance);
+        assert(visits == 2 && !q.count && posted == stage.after);
+    }
+
+    // Two independent ADDBAs take a bind and reply each. DELBA only
+    // resets the queue. Credits can run out between any two submissions.
+    for (unsigned initial : {0u, 1u, 2u}) {
+        RxMgmtPending<3> work{};
+        for (uint8_t tid : {2, 3, 5}) {
+            MgmtRequest r{};
+            r.tid = tid;
+            r.kind = tid == 5 ? MgmtRequest::Delba : MgmtRequest::Addba;
+            assert(work.push(r));
+        }
+        unsigned credits = initial;
+        std::string sequence;
+        auto post = [&](unsigned tid, bool &blocked) {
+            if (!credits) { blocked = true; return false; }
+            --credits;
+            sequence += static_cast<char>('0' + tid);
+            return true;
+        };
+        auto bind = [&](MgmtRequest &r, bool &blocked) { return post(r.tid, blocked); };
+        auto reply = [&](MgmtRequest &r, bool &blocked) {
+            assert(r.phase == MgmtRequest::Reply);
+            return post(r.tid, blocked);
+        };
+        for (unsigned available = initial; available <= 5; ++available) {
+            while (work.count) {
+                bool blocked = false;
+                const bool sent = work.entries[work.head].advance(bind, reply, blocked);
+                if (blocked) { assert(!sent); break; }
+                assert(sent);
+                work.pop();
+            }
+            assert(sequence == std::string("22335", available));
+            ++credits;
+        }
+        assert(!work.count);
+    }
+}
+
+static void testHtcWireCredits() {
+    // OPPO SM8845 ffca9066, fw-api/fw/htc.h HTC_FRAME_HDR, HTC_RECORD_HDR
+    // and HTC_CREDIT_REPORT, htc_recv.c htc_process_trailer. Literal bytes,
+    // including the non-WMI and reserved fields ignored by the stock parser.
+    // HTC frame header, four bytes of HTT payload, then reports for EP2 and EP1.
+    // Non-zero reserved bytes must never become additional credit entries.
+    const uint8_t mixed[] = {2,2,16,0,12,0,0,0, 9,8,7,6,
+                             1,8,1,9, 2,4,1,6, 1,2,1,5};
+    HtcRx rx{};
+    assert(decodeHtcFrame(mixed, sizeof(mixed), 9, 1, rx) == HtcRxError::Ok);
+    assert(rx.dataLen == 4 && rx.wmiCredits == 2 && rx.otherReports == 1);
+    for (unsigned n = 0; n < sizeof(mixed); ++n) {
+        rx = {};
+        assert(decodeHtcFrame(mixed, n, 9, 1, rx) != HtcRxError::Ok);
+        assert(rx.wmiCredits == 0);
+    }
+
+    // These are trailer-only frames carried on EP0. Validate the entire trailer
+    // before exposing any credit, including when a late record is incomplete.
+    auto trailer = [&](std::initializer_list<uint8_t> tail, HtcRxError error, unsigned credits) {
+        uint8_t wire[64] = {0,2};
+        wire[2] = wire[4] = uint8_t(tail.size());
+        std::memcpy(wire + 8, tail.begin(), tail.size());
+        rx = {};
+        assert(decodeHtcFrame(wire, 8 + tail.size(), 9, 1, rx) == error);
+        assert(rx.dataLen == 0 && rx.wmiCredits == credits);
+    };
+    trailer({1,4,0,0, 1,2,0,0, 1,4,0,0, 1,3,0,0}, HtcRxError::Ok, 5);
+    trailer({2,12,0,0, 0x55,0,0,0, 2,0,0x20,1, 0xaa,0,0,0, 1,4,0,0, 1,2,0,0}, HtcRxError::Ok, 2);
+    trailer({3,8,0,0, 2,0,0x40,0, 2,0,0x20,1, 1,4,0,0, 1,2,0,0}, HtcRxError::Ok, 2);
+    trailer({1,4,0,0, 1,2}, HtcRxError::Trailer, 0);
+    trailer({1,4,0,0, 1,2,0,0, 1,4,0,0, 1,2}, HtcRxError::Trailer, 0);
+    trailer({1,4,0,0, 1,2,0,0, 1,4}, HtcRxError::Trailer, 0);
+    trailer({1,0,0,0}, HtcRxError::Credit, 0);
+    trailer({1,5,0,0, 1,2,0,0,1}, HtcRxError::Credit, 0);
+    trailer({1,4,0,0, 9,1,0,0}, HtcRxError::Endpoint, 0);
+    uint8_t hdr[] = {0,2,4,0,0,0,0,0, 1,0,0,0};
+    for (unsigned n : {0u, 3u, 5u}) {
+        hdr[4] = uint8_t(n);
+        assert(decodeHtcFrame(hdr, sizeof(hdr), 9, 1, rx) == HtcRxError::Trailer);
+    }
+    hdr[1] = 0; // Trailer length ignored unless the RX trailer bit is set.
+    assert(decodeHtcFrame(hdr, sizeof(hdr), 9, 1, rx) == HtcRxError::Ok && rx.dataLen == 4);
+    assert(decodeHtcFrame(mixed, sizeof(mixed), 2, 1, rx) == HtcRxError::Endpoint);
+
+    // READY base and extended forms. Only the complete version 2.0 prefix
+    // is required here. The extension carries no fields used by this driver.
+    uint8_t ready[] = {1,0, 0x2c,1, 0x80,8, 9,0, 1,1,0,0};
+    HtcReady info{};
+    assert(decodeHtcReady(ready, 8, info));
+    assert(!decodeHtcReady(ready, 7, info) && !decodeHtcReady(ready, 11, info));
+    assert(decodeHtcReady(ready, 12, info));
+    assert(info.count == 300 && info.unit == 2176 && info.allocation() == 255);
+    ready[2] = ready[3] = 0;
+    assert(!decodeHtcReady(ready, 12, info));
+    ready[2] = 2;
+    assert(decodeHtcReady(ready, 12, info) && info.allocation() == 2);
+    ready[4] = ready[5] = 0;
+    assert(!decodeHtcReady(ready, 12, info));
+    uint8_t resp[] = {3,0, 0,1, 0,1, 0xb8,0x0d, 0,0,0,0};
+    HtcService svc{};
+    auto connect = [&](unsigned n, unsigned id, unsigned used) {
+        return decodeHtcConnectResp(resp, n, id, 9, used, svc);
+    };
+    assert(connect(12, 0x100, 0) && svc.ep == 1 && svc.maxMsg == 3512);
+    // Retain the existing complete eight-byte service prefix. A declared
+    // full response short on the wire is rejected by decodeHtcFrame first.
+    assert(connect(8, 0x100, 0) && !connect(7, 0x100, 0) && !connect(11, 0x100, 0));
+    assert(!connect(12, 0x300, 0) && !connect(12, 0x100, 1));
+    for (unsigned off : {4u, 5u, 8u}) {
+        const auto saved = resp[off];
+        resp[off] = 9;
+        assert(!connect(12, 0x100, 0));
+        resp[off] = saved;
+    }
+    resp[5] = 0;
+    assert(!connect(12, 0x100, 0));
+    resp[5] = 1;
+    resp[6] = resp[7] = 0;
+    assert(!connect(12, 0x100, 0));
+
+    for (uint16_t id : {kHtcSvcWmiControl, kHtcSvcHttData}) {
+        opd2515_wmi::wrLe16(resp + 2, id);
+        opd2515_wmi::wrLe16(resp + 6, 3);
+        assert(!connect(12, id, 0));
+        opd2515_wmi::wrLe16(resp + 6, 4);
+        assert(connect(12, id, 0) && svc.maxMsg == 4);
+    }
+    HtcWmiLimits small{1, 11, 4};
+    assert(small.plan(0, 3520, 1, false).result == HtcTxResult::Invalid);
+    assert(small.plan(0, 3520, 1, true).result == HtcTxResult::Ready);
+    small.unit = 12;
+    assert(small.plan(0, 3520, 1, false).result == HtcTxResult::Ready);
+
+    // Historical ColorOS 17 startup fields, synthetic surrounding bytes.
+    // No firmware-version switch. The .310 and .500 raw replies need HIL.
+    uint8_t stockReady[] = {1,0, 2,0, 0x80,8, 5,0, 1,1,0,0};
+    uint8_t stockWmi[]   = {3,0, 0,1, 0,1, 0xb8,0xd, 0,0,0,0};
+    uint8_t stockHtt[]   = {3,0, 0,3, 0,2, 0xf8,7, 0,0,0,0};
+    assert(decodeHtcReady(stockReady, sizeof(stockReady), info) && info.allocation() == 2);
+    assert(decodeHtcConnectResp(stockWmi, sizeof(stockWmi), 0x100, info.maxEp, 0, svc));
+    assert(svc.ep == 1 && svc.maxMsg == 3512);
+    assert(decodeHtcConnectResp(stockHtt, sizeof(stockHtt), 0x300, info.maxEp, svc.ep, svc));
+    assert(svc.ep == 2 && svc.maxMsg == 2040);
+
+    // OPPO htc_send.c 1251-1304 and htc_services.c 344-349.
+    // TLV excludes the 4-byte WMI header. The CE limit includes the 8-byte HTC header.
+    HtcWmiLimits limits{2, 2176, 3512};
+    auto plan = [&](uint32_t len, uint32_t avail) { return limits.plan(len, 3520, avail, false); };
+    auto one = plan(2164, 1);
+    assert(one.result == HtcTxResult::Ready && one.cost == 1 && one.needUpdate);
+    assert(plan(2168, 1).result == HtcTxResult::Blocked && plan(0, 0).result == HtcTxResult::Blocked);
+    assert(plan(2168, 2).cost == 2 && plan(3508, 2).result == HtcTxResult::Ready);
+    assert(plan(3509, 2).result == HtcTxResult::Invalid && plan(UINT32_MAX, 2).result == HtcTxResult::Invalid);
+    assert(limits.plan(3508, 3519, 2, false).result == HtcTxResult::Invalid);
+    limits.capacity = 1;
+    assert(plan(2168, 1).result == HtcTxResult::Invalid);
+    limits.capacity = 4;
+    assert(plan(0, 3).needUpdate && !plan(0, 4).needUpdate);
+    auto noFlow = limits.plan(0, 3520, 0, true);
+    assert(noFlow.result == HtcTxResult::Ready && !noFlow.needUpdate && !noFlow.cost);
+    uint8_t tx[12] = {};
+    assert(encodeHtcFrame(tx, 12, 1, resp, 4, one.needUpdate) == 12 && tx[1] == 1);
+    uint32_t balance = 2;
+    assert(!limits.giveBack(balance, 3) && balance == 2);
+    assert(limits.giveBack(balance, 2) && balance == 4);
+    // A CE failure cannot consume a credit. A successful publication is
+    // final even when the device later reports failure. Two identical
+    // returns can be distinct. Reject a third return with no debt.
+    limits.capacity = balance = 2;
+    unsigned attempts = 0;
+    auto send = [&](uint32_t len, bool post) {
+        return plan(len, balance).publish(balance, [&](bool update) {
+            assert(update);
+            ++attempts;
+            return post;
+        });
+    };
+    assert(!send(2168, false) && balance == 2 && attempts == 1);
+    assert(send(2168, true) && balance == 0 && attempts == 2);
+    assert(!send(0, true) && balance == 0 && attempts == 2);
+    assert(limits.giveBack(balance, 1) && !send(2168, true) && attempts == 2);
+    assert(limits.giveBack(balance, 1) && balance == 2);
+    assert(!limits.giveBack(balance, 1) && balance == 2);
+    assert(send(0, true) && balance == 1 && attempts == 3);
+    assert(!send(UINT32_MAX, true) && balance == 1 && attempts == 3);
+    assert(noFlow.publish(balance, [](bool update) { return !update; }) && balance == 1);
+
+    // A pure EP0 return cannot complete a pending system suspend.
+    uint8_t ctrl[] = {0,2,8,0,8,0,0,0, 1,4,0,0, 1,1,0,0};
+    assert(decodeHtcFrame(ctrl, sizeof(ctrl), 5, 1, rx) == HtcRxError::Ok);
+    assert(rx.wmiCredits == 1 && !rx.suspendReply(ctrl));
+    ctrl[1] = 0;
+    for (uint8_t id : {1, 3, 6, 7, 8}) {
+        ctrl[8] = id;
+        ctrl[9] = 0;
+        assert(decodeHtcFrame(ctrl, sizeof(ctrl), 5, 1, rx) == HtcRxError::Ok);
+        assert(rx.suspendReply(ctrl) == ((id == 6 || id == 7) ? id : 0));
+    }
+    limits.unit = 0;
+    assert(plan(0, 1).result == HtcTxResult::Invalid);
+    assert(!encodeHtcFrame(tx, 11, 1, resp, 4) && !encodeHtcFrame(tx, 12, 1, nullptr, 4));
 }
 
 static void testCeHtcWmiWire() {
@@ -248,6 +1256,70 @@ static void testCeHtcWmiWire() {
     assert(tlvs.size() == 2u);
     assert(opd2515_wmi::rdLe32(buf + 0x14u) == 0u); // WMI_KEY_PAIRWISE == 0
     assert(opd2515_wmi::rdLe32(buf + 0x18u) == 4u); // WMI_CIPHER_AES_CCM == 4
+    // INSTALL_KEY_COMPLETE has a single fixed TLV. It echoes the command
+    // identity, while the last word is the actual device status.
+    for (uint32_t idx : {0u, 1u, 4u}) {
+        const auto flags = idx ? kWmiKeyGroup : kWmiKeyPairwise;
+        const auto cipher = idx == 4u ? kWmiCipherAesCmac : kWmiCipherAesCcm;
+        assert(buildWmiVdevInstallKeyCmd(buf, sizeof(buf), 0, bssid, idx, flags, cipher, tk, 16) ==
+               wmiInstallKeyTlvLen(16));
+        uint8_t rsp[28] = {};
+        wrLe32(rsp, 0x002a0018);
+        memcpy(rsp + 4, buf + 4, 20);
+        wrLe32(rsp + 24, 1);
+        uint32_t st = 99;
+        for (uint32_t n = 0; n < sizeof(rsp); ++n)
+            assert(!matchStaInstallKey(rsp, n, bssid, idx, flags, st));
+        for (uint32_t off : {0u, 2u, 4u, 8u, 13u, 16u, 20u}) {
+            rsp[off] ^= 1;
+            assert(!matchStaInstallKey(rsp, sizeof(rsp), bssid, idx, flags, st));
+            rsp[off] ^= 1;
+        }
+        assert(st == 99 && matchStaInstallKey(rsp, sizeof(rsp), bssid, idx, flags, st) && st == 1);
+        wrLe32(rsp + 24, 0);
+        assert(matchStaInstallKey(rsp, sizeof(rsp), bssid, idx, flags, st) && !st);
+        uint8_t extended[32] = {};
+        memcpy(extended, rsp, sizeof(rsp));
+        assert(!matchStaInstallKey(extended, 32, bssid, idx, flags, st)); // undeclared suffix
+        wrLe32(extended, 0x002a001c);
+        wrLe32(extended + 24, 7);
+        assert(!matchStaInstallKey(extended, 28, bssid, idx, flags, st));
+        assert(!matchStaInstallKey(extended, 32, bssid, idx + 1, flags, st));
+        assert(!st && matchStaInstallKey(extended, 32, bssid, idx, flags, st) && st == 7);
+        wrLe32(extended, 0x002a001a);
+        assert(!matchStaInstallKey(extended, 30, bssid, idx, flags, st) && st == 7);
+    }
+    // Only an in-flight key operation may consume a reply. The next key
+    // stays pending until the previous completion reports success.
+    EapolWork keys{};
+    EapolAction action{};
+    action.installPtk = action.installGtk = action.installIgtk = true;
+    keys.start(action, 7u, bssid, 100);
+    assert(!keys.awaiting(100) && keys.gen == 7 && !memcmp(keys.peer, bssid, 6));
+    for (unsigned elapsed : {79u, 81u, 499u, 500u}) {
+        keys.sentM4(100);
+        keys.pollM4(false, 99 + elapsed);
+        assert(keys.phase == EapolWork::M4 && keys.deadline == 600);
+        assert(keys.warnM4(99 + elapsed) == (elapsed > 80));
+        if (elapsed > 80) assert(!keys.warnM4(100 + elapsed));
+        keys.pollM4(elapsed != 500, 100 + elapsed);
+        if (elapsed == 500) assert(keys.phase == EapolWork::Await && !keys.got && !keys.awaiting(600));
+        else assert(keys.phase == EapolWork::Install && keys.deadline == 600 + elapsed);
+    }
+    // If the worker first polls after the deadline, WBM may already have
+    // returned the slot. Only a still-outstanding M4 counts as a timeout.
+    keys.sentM4(100);
+    keys.pollM4(true, 601);
+    assert(keys.phase == EapolWork::Install && keys.deadline == 1101);
+    keys.posted(0, 0, 101);
+    assert(keys.awaiting(600) && !keys.awaiting(601));
+    keys.got = true;
+    assert(!keys.awaiting(300));
+    keys.installed(300);
+    assert(!keys.action.installPtk && keys.action.installGtk && keys.action.installIgtk);
+    keys.posted(1, 1, 302);
+    keys.installed(305);
+    assert(!keys.action.installGtk && keys.action.installIgtk && !keys.awaiting(305));
     assert(buildWmiPeerSetParamCmd(buf, 0u, bssid, kPeerParamAuthorize, 1u) == 0x18u);
     assert(opd2515_wmi::rdLe32(buf + 0x10u) == 0x03u && opd2515_wmi::rdLe32(buf + 0x14u) == 1u);
     assert(buildWmiVdevDownCmd(buf, 0u) == 8u);
@@ -873,10 +1945,29 @@ static void testDpAndHttCodecs() {
         assert(qs[2] == 0xb016e200u);
         assert(qs[3] == (1u | 0x100u));
     }
+    // CE, REO and WBM use different strides. A leading register must
+    // wait for the same 20 ms at both the first slot and wraparound.
+    for (auto [words, stride] : {std::pair{256u, 4u},   // CE2 status
+                                 std::pair{1792u, 28u}, // REO status
+                                 std::pair{4096u, 8u},  // REO destination
+                                 std::pair{8192u, 8u},  // WBM TX completion
+                                 std::pair{2048u, 8u}}) { // WBM RX release
+        for (uint32_t tail : {0u, words - stride}) {
+            RingHead h{};
+            const uint32_t next = (tail + stride) % words;
+            auto reg = [next] { return next; };
+            assert(h.look(tail, tail, words, stride, 1000, reg).head == tail);
+            assert(h.look(tail, tail, words, stride, 1019, reg).head == tail);
+            assert(h.look(tail, tail, words, stride, 1020, reg).head == next);
+            assert(h.look(tail, next, words, stride, 1021, reg).head == next);
+        }
+    }
     assert(invalidRingHead(8, 16, 0, 32, 8) == RingValid && invalidRingHead(24, 0, 24, 32, 8) == RingValid);
     for (uint32_t bad : {0xffffffffu, 32u, 7u}) {
         assert(invalidRingHead(8, bad, 8, 32, 8) == RingBar && invalidRingHead(16, bad, 8, 32, 8) == RingBar);
         assert(invalidRingHead(bad, 8, 8, 32, 8) == RingDma && invalidRingHead(0, 8, bad, 32, 8) == RingSoftware);
+        assert(invalidRingHead(bad, bad, bad, 32, 8) == RingBar);
+        assert(invalidRingHead(bad, 8, bad, 32, 8) == RingDma);
     }
     testRingHead();
     assert(!validRingOffset(0, 32, 0));
@@ -984,6 +2075,34 @@ static void testDpAndHttCodecs() {
     wbm[2] = 0u; // TQM source, FRAME_ACKED(0), hw_cc_done=0
     TxCompInfo comp = decodeWbmTxComp(wbm);
     assert(!comp.hwCcDone && comp.swCookie == 0x123u && comp.releaseReason == 0u);
+
+    // OPPO ffca906674b2, WCN7750 wbm2sw_completion_ring_tx.h and htt.h V3.
+    // Both sources have reason 2. Only TQM reports a peer r2 event.
+    bool busy[] = {true, false};
+    auto classify = [&](uint32_t word2, uint32_t cookie) {
+        const uint32_t record[8] = {0x00600000u, 0x501u | (cookie << 12), word2};
+        return decodeWbmTxComp(record).disposition(busy);
+    };
+    assert(classify(0x00000000u, 1) == TxReturn);
+    assert(classify(0x00000003u, 1) == TxReturn);
+    assert(classify(0x0000a000u, 1) == TxReturn);  // TQM 5
+    assert(classify(0x0000a003u, 1) == TxMecNotice);
+    for (uint32_t src : {1u, 2u, 4u, 5u, 6u, 7u}) assert(classify(src, 1) == TxOtherSource);
+    for (uint32_t src : {0u, 3u}) {
+        assert(classify(src | 0x80000000u, 1) == TxWbmError);
+        assert(classify(src | 0x40000000u, 1) == TxConverted);
+        assert(classify(src, 0) == TxBadCookie);
+        assert(classify(src, 3) == TxBadCookie);
+        assert(classify(src, 2) == TxIdleSlot);
+    }
+    busy[1] = true;
+    assert(classify(3, 2) == TxReturn);
+    busy[1] = false;
+    assert(classify(3, 2) == TxIdleSlot);
+    wbm[2] = 0x4000u;
+    assert(decodeWbmTxComp(wbm).tqmR2());
+    wbm[2] = 0x4003u; // FW TTL
+    assert(!decodeWbmTxComp(wbm).tqmR2());
 
     // 4. RXDMA_BUF -> REO_DEST -> rx_pkt_tlvs (120B + l3_header_padding=2!)
     uint32_t rxd[2] = {};
@@ -2092,8 +3211,39 @@ static void testWpa3SaePmfAndHe160() {
     assert(m2Tr[113u + 28u] == 244u && m2Tr[113u + 29u] == 1u && m2Tr[113u + 30u] == 0x20u);
 }
 
+static void testDebugHandoff() {
+    for (const char *s : {"awdl auto on", "awdl auto off", "awdl auto status"})
+        assert(OpdWifiDebugSlot::needsWorker(s));
+    for (const char *s : {"awdl auto", "awdl auto on ", "awdl auto  on", "awdl auto status x"})
+        assert(!OpdWifiDebugSlot::needsWorker(s));
+    for (const char *s : {"ce", "ce direct", "ce dump", "htc noflow", "wmi 0", "dp", "dp dump",
+                          "sar", "sar body", "sar turned", "ba", "qstats 3", "pdev 1 2", "vdev 1 2", "reg 1", "country CN",
+                          "hwmode 1", "ant 1", "wakeup", "coex 1", "temp", "tsf 0", "stats",
+                          "keepalive 20", "diag on", "diag off", "diag 3"})
+        assert(OpdWifiDebugSlot::needsWorker(s));
+    for (const char *s : {"scan", "join x", "leave", "recover", "awdl psf", "ps on", "sarx", "regcc", "status"})
+        assert(!OpdWifiDebugSlot::needsWorker(s));
+
+    OpdWifiDebugSlot slot;
+    assert(slot.takeCold(OpdWifiDebugSlot::Serial));
+    assert(!slot.takeCold(OpdWifiDebugSlot::Worker));
+    slot.publish(OpdWifiDebugSlot::Cold);
+    assert(slot.takeCold(OpdWifiDebugSlot::Worker));
+    assert(!slot.takeCold(OpdWifiDebugSlot::Serial));
+    slot.publish(OpdWifiDebugSlot::Pending);
+    assert(!slot.idle() && !slot.takeCold(OpdWifiDebugSlot::Serial));
+    assert(slot.takePending(OpdWifiDebugSlot::Executing));
+    assert(!slot.takePending(OpdWifiDebugSlot::Worker)); // timeout cannot revoke an executing command
+    slot.publish(OpdWifiDebugSlot::Worker);
+    assert(slot.idle() && !slot.takeCold(OpdWifiDebugSlot::Serial));
+    slot.publish(OpdWifiDebugSlot::Pending);
+    assert(slot.takePending(OpdWifiDebugSlot::Worker)); // timeout beat the worker
+    assert(slot.idle() && !slot.takePending(OpdWifiDebugSlot::Executing));
+}
+
 static void testWifiFirstFault() {
-    const char *const labels[] = {"none", "BAR"};
+    const OpdFaultLabel labels[] = {"none", "BAR", "alignment"};
+    assert(!strcmp(opd_fault_label(labels, 3, 2), "alignment"));
     assert(!strcmp(opd_fault_label(labels, 2, 1), "BAR"));
     assert(!strcmp(opd_fault_label(labels, 2, 2), "unknown"));
     assert(!strcmp(opd_fault_label(labels, 2, UINT32_MAX), "unknown"));
@@ -2334,6 +3484,37 @@ static void testWifiDiagAndVrmAgg() {
         assert(rdLe32(dbg + 0x0cu) == 0x00100040u && rdLe32(dbg + 0x10u) == 0xffffffffu && rdLe32(dbg + 0x14u) == 0x1fu);
         assert(rdLe32(dbg + 0x18u) == 0u && rdLe32(dbg + 0x4cu) == 0u);
     }
+    // Post-connect commands, stock seq 971 and 1429-1437. No cursor
+    // movement until submission, even at the last PS command.
+    {
+        StaParamWork w{7u, StaParamWork::Wmm};
+        const uint32_t params[][2] = {
+            {4, 0}, {6, 0}, {3, 200}, {13, 1}, {12, 0}, {0, 0}, {1, 1}, {2, 0}
+        };
+        uint8_t buf[124];
+        for (unsigned i = 0; i < 11; ++i) {
+            const uint32_t len = i == 0 ? 124 : i == 1 ? 40 : i == 10 ? 12 : 16;
+            assert(w.next(7, true, 0) == len && w.next(7, true, 0) == len);
+            const auto cmd = w.encode(buf);
+            if (i == 0) assert(cmd == kWmiCmdVdevSetWmmParams);
+            else if (i == 1) assert(cmd == kWmiCmdStaKeepalive && rdLe32(buf + 12) == 1 && rdLe32(buf + 16) == 30);
+            else if (i == 10) assert(cmd == kWmiCmdStaPowersaveMode && rdLe32(buf + 8) == 1);
+            else assert(cmd == kWmiCmdStaPowersaveParam && rdLe32(buf + 8) == params[i - 2][0] &&
+                        rdLe32(buf + 12) == params[i - 2][1]);
+            auto stale = w;
+            assert(!stale.next(8, true, 0));
+            w.posted();
+        }
+        assert(!w.next(7, true, 0));
+        assert(w.next(7, true, 2) == 16);
+        assert(w.next(7, false, 1) == 12 && w.encode(buf) == kWmiCmdStaPowersaveMode && !rdLe32(buf + 8));
+        w.posted();
+        assert(!w.next(7, false, 0));
+        w = {8, StaParamWork::Keepalive};
+        assert(w.next(8, false, 0) == 40);
+        w.posted();
+        assert(!w.next(8, false, 0));
+    }
     // WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID (0x7009) + AWDL txmode selector (Bug #4)
     {
         uint8_t ev[0x10u] = {};
@@ -2341,10 +3522,10 @@ static void testWifiDiagAndVrmAgg() {
         wrLe32(ev + 0x04u, 0x4000u | (7u << 5) | 19u);
         wrLe32(ev + 0x08u, 0u);
         wrLe32(ev + 0x0cu, 1u);
-        WmiOffchanDataTxComp oc = parseWmiOffchanDataTxComp(ev, sizeof(ev));
-        assert(oc.valid && oc.descId == (0x4000u | (7u << 5) | 19u) && (oc.descId & 31u) == 19u);
-        assert(oc.status == 0u && oc.pdevId == 1u);
-        assert(!parseWmiOffchanDataTxComp(ev, 8u).valid);
+        const auto oc = parseWmiTxReports(kWmiEvtOffchanDataTxComp, ev, sizeof(ev), 1u);
+        assert(oc.count == 1u && rdLe32(oc.ids) == (0x4000u | (7u << 5) | 19u));
+        assert(!rdLe32(oc.status) && !parseWmiTxReports(kWmiEvtOffchanDataTxComp, ev, 8u, 1u).count);
+        assert(!parseWmiTxReports(kWmiEvtOffchanDataTxComp, ev, sizeof(ev), 2u).count);
 
         // Full (txMode, crossChan, isMulticast, hasHwPeer) matrix:
         // auto (0): unicast with HW peer -> TCL RAW on both same-channel (.310 baseline) & cross-channel MCC;
@@ -2423,6 +3604,29 @@ static void testWifiDiagAndVrmAgg() {
         assert(awdlSelectDataTxOffchan(0u, true, true, true, false));   // MCC multicast -> 0x7009
         assert(!awdlSelectDataTxOffchan(2u, true, false, true, true));  // force TCL overrides sparse cold
 
+        // Preserve an immediate request across credit stalls, including
+        // a request arriving during a successful or failed publication.
+        for (bool pending : {false, true}) {
+            for (bool arrival : {false, true}) {
+                for (bool sent : {false, true}) {
+                    bool immediate = pending;
+                    uint64_t last = 10;
+                    awdlPostTimed(130, last, [&] {
+                        assert(!__atomic_load_n(&immediate, __ATOMIC_RELAXED));
+                        if (arrival) __atomic_store_n(&immediate, true, __ATOMIC_RELAXED);
+                        return sent;
+                    }, pending ? &immediate : nullptr);
+                    assert(last == (sent ? 130u : 10u));
+                    assert(immediate == (arrival || (pending && !sent)));
+                }
+            }
+        }
+        uint64_t lastTsf = 10;
+        awdlPostTimed(2010, lastTsf, [] { return false; });
+        assert(lastTsf == 10);
+        awdlPostTimed(2011, lastTsf, [] { return true; });
+        assert(lastTsf == 2011);
+
         // 8. Finding 4C: rate-limited immediate & AW-aligned MIF during idle cross-channel MCC
         //    (unblocks iPhone -> Pad discovery while protecting en0 coexistence throughput)
         // 8a. Idle cross-channel MCC, en0 idle: immMif >= 250ms, masterSlot >= 450ms, fallback >= 500ms
@@ -2457,27 +3661,117 @@ static void testWifiDiagAndVrmAgg() {
 }
 
 // Run the driver's request handlers and worker queue against a ready, idle radio.
+static constexpr uint8_t currentBssid[6] = {2, 1, 2, 3, 4, 5};
+extern "C" void opd2515_wifi_get_status(Opd2515WifiStatus *st) {
+    *st = {};
+    memcpy(st->bssid, currentBssid, sizeof(currentBssid));
+}
+namespace opd_awdl_watch {
+static Receipt receipt{};
+uint64_t timestamp();
+bool receiptLive() { return receipt.live(); }
+static bool parkedLink() { return receipt.paused(); }
+template <class Update> static void edit(Update update) { update(receipt); }
+}
+
 namespace wifi_queue_test {
+using opd2515_wmi::rdLe16;
+using opd2515_wmi::wrLe16;
 using IOLock = bool;
-static void IOLockLock(IOLock *lock) { assert(!*lock); *lock = true; }
+static IOLock ioctlMutex;
+static bool serialLeave;
+static void IOLockLock(IOLock *lock) {
+    if (serialLeave && lock != &ioctlMutex) assert(ioctlMutex);
+    assert(!*lock);
+    *lock = true;
+}
 static void IOLockUnlock(IOLock *lock) { assert(*lock); *lock = false; }
 static void wifiEnsureLocks() {}
-static bool recovering() { return false; }
+static bool recoveryActive;
+static bool recovering() { return recoveryActive; }
+static void opd2515_wifi_set_recovering(bool active) {
+    assert(ioctlMutex);
+    recoveryActive = active;
+}
 
 template <typename Request>
 struct WifiQueueFixture {
+    opd2515_awdl::AwdlPublished awdlPublished{};
+    OpdWifiDebugSlot pendDebug{};
+    StaClose staClose{};
+    struct { bool pending = false; } pendScan;
+    struct { struct { uint32_t nent = 64; } status; } ce2;
+    WmiFrameSlots offchanSlots{};
+    bool awdlVdevCreated = false, awdlBssPeerCreated = false;
+    opd2515_awdl::AwdlHwPeer awdlHwPeers[8] = {};
+    RxMgmtPending<2> rxMgmt{};
+    uint32_t peerDelTimeoutCnt = 0, vdevStopTimeoutCnt = 0, rxMgmtDropped = 0;
+    volatile uint8_t *barVa = nullptr;
+    bool awdlVdevUp = true;
+    AwdlWmiWait awdlReply{};
+    opd2515_awdl::AwdlTarget awdlTarget{};
+    bool awdlEnabled = false, awdlVdevStarted = false, awdlDownOwed = false, pendAwdlSleep = false;
+    uint64_t awdlRun = 0, awdlLastPsfTxMs = 0;
+    uint32_t awdlOperMode = 0, awdlChanSeqCount = 0, awdlChanSeqFreqs[1] = {};
+    uint8_t awdlVdevMac[6] = {2, 3};
+    unsigned awdlVdevStopTo = 0, m4Slot = 0;
+    unsigned awdlMgmtTxConsecErr = 0, awdlRecoverCount = 0;
+    uint64_t awdlLastRecoverMs = 0;
+    EapolWork eapol{};
+    uint64_t stateDeadlineMs = 0;
+    Wpa2Session wpa2{};
+    OpdWifiDiagRing diagRing{};
+    Opd2515WifiNetCallbacks cb{};
+    unsigned eapolRxCount = 0, eapolTxCount = 0, connFreqMhz = 0;
+    unsigned connBwMhz = 0, connHe = 0, connPmf = 0, connAid = 0;
+    uint8_t connAkm = 0, connSsidLen = 0, connSsid[32] = {};
+    uint8_t connBssid[6] = {}, eapolReplyBuf[113] = {};
+    uint32_t awdlFreqMhz = 5220;
+    uint8_t awdlMac[6] = {2, 3}, awdlTxFrameBuf[2048] = {};
+    opd2515_awdl::AwdlEngineState awdl{};
     IOLock mutex = false;
-    IOLock *lock = &mutex;
+    IOLock *lock = &mutex, *txLock = &mutex;
+    bool workerStarted = false;
     bool vdevCreated = true, dpReady = true, scanActive = false;
+    bool autoInitDone = true, ceReady = true, htcReady = true, wmiEp = true, debugSending = false, debugDrained = false;
+    bool dbglogEnabled = false, disableCreditFlow = false;
+    HtcWmiLimits wmiLimits{2, 2176, 3512};
+    uint32_t wmiTxCredits = 0;
+    struct { uint32_t maxPkt = 3520; } ce3;
+    bool vdevCreatePosted = false, staPsEnabled = false, staPsAutoEnable = false;
+    uint32_t staPsListen = kListenEvery;
+    uint8_t pendStaPsOp = 0, macAddr[6] = {2, 1};
+    uint32_t vdevPdevId = 0;
+    StaParamWork staParams{};
+    WmiFrameSlots mgmtSlots{};
+    uint8_t wmiTlvBuf[2048] = {};
+    Opd2515WifiHwInfo hw{};
+    uint8_t httEp = 2;
+    uint8_t *mgmtRxRingVa = nullptr;
+    uint64_t mgmtRxRingIova = 0xb0142000, mgmtRxHpIova = 0xb0150300, mgmtRxTpIova = 0xb0150340;
+    uint32_t *mgmtRxHpVa = nullptr, *mgmtRxTpVa = nullptr;
+    uint32_t mgmtRxHp = 254;
+    uint32_t mgmtRxReapIdx = 0, mgmtRxAllocIdx = 127, mgmtRxSrngReapCount = 0, mgmtRxSrngOtherLogged = 0;
+    bool mgmtRxSrngReady = false;
+    bool vdevUp = false, peerCreated = false, vdevStarted = false;
     bool pendDisconnect = false, pendAbortScan = false;
-    uint32_t nextConnGen = 0, queuedConnGen = 0, doneConnGen = 0;
+    uint32_t nextConnGen = 0, queuedConnGen = 0, activeConnGen = 0, doneConnGen = 0;
+    uint32_t connDoneSeq = 0, staState = OPD_STA_IDLE;
+    int lastConnResult = OPD_WIFI_RES_FAIL;
+    opd2515_sae::SaeSession sae{};
+    uint8_t mgmtFrameBuf[128] = {}, saeConfirmTxBuf[64] = {};
+    uint32_t mgmtSeqNum = 0, saeConfirmTxLen = 0;
+    volatile uint8_t saeRxState = 0;
+    uint16_t awdlStaMhz = 0;
     Request pendConn = {}, activeConnReq = {};
 };
 
 static std::string started;
+static bool detached();
 template <typename Request>
 static void wifiDoConnect(const Request &req) {
     assert(!opd2515_wifi_teardown_pending());
+    assert(!detached()); // The worker owns the request until this call returns.
     assert(req.ssidLen == 1);
     started.push_back(static_cast<char>(req.ssid[0]));
 }
@@ -2487,15 +3781,1781 @@ static void queueJoin(uint8_t ssid) {
     assert(opd2515_wifi_has_pending_connect());
 }
 
+static uint64_t wifiAwdlActionTsf() { return 1000u; }
+static bool wifiSendMgmtFrameOnVdev(uint32_t, const uint8_t *, uint32_t, uint32_t, bool, uint16_t *, bool * = nullptr);
+
 static void wifiStopActiveScan(uint32_t) {
     // Inject both requests between the worker's disconnect poll and dequeue.
     opd2515_wifi_req_disconnect();
     queueJoin('D');
 }
 
+static bool wifiWaitMgmt(uint32_t, uint32_t);
+static bool wifiSendMgmtFrame(const uint8_t *, uint32_t, uint32_t);
+static void wmiDrainEvents(unsigned, bool);
+static unsigned debugReo, dbgPosts, creditReturn;
+static void (*frameCompletion)();
+static void dpReapReoStatus() { ++debugReo; }
+static unsigned nowMs, drains, creditAt, created, psOff;
+static bool testingReadiness, allowCreate, allowRx;
+static void (*sleepStep)();
+static void IOSleep(unsigned ms) {
+    nowMs += ms;
+    if (ms == 10 && sleepStep) sleepStep();
+}
+static uint64_t wifiNowMs() { return nowMs; }
+static bool pollFault;
+static bool ringFaulted() { return pollFault; }
+static unsigned pollsDone, advanced, threads;
+static unsigned wifiDrainDp() { return ++pollsDone; }
+static void wifiAdvanceEapol() { advanced = pollsDone; }
+using thread_t = int *;
+static constexpr int KERN_SUCCESS = 0;
+static void wifiWorkerLoop() {}
+static bool *gTxPublishLock;
+static void IOSimpleLockLock(bool *lock) { IOLockLock(lock); }
+static void IOSimpleLockUnlock(bool *lock) { IOLockUnlock(lock); }
+static unsigned starts, stops, restored;
+static bool wifiAwdlStartRadio(uint32_t mhz, bool repair) {
+    assert(!*gTxPublishLock && repair && mhz == 5220);
+    return true;
+}
+static void wifiEnsureAwdlHwPeerWorker(const uint8_t *mac) {
+    assert(!*gTxPublishLock && mac[5] == 9);
+    ++restored;
+}
+struct ApRuntime;
+static const Opd2515WifiApEvents *gApEvents;
+static void barWr32(volatile uint8_t *, uint32_t, uint32_t) {}
+static ApRuntime *testingAp;
+static ApRuntime *apRuntime() { return testingAp; }
+static void apPause(ApRuntime &) { assert(false); }
+static bool wifiAwdlDoStart(uint32_t) { assert(!*gTxPublishLock); ++starts; return true; }
+static constexpr unsigned kAwdlHwMaxPeers = 8;
+static constexpr unsigned kOffAwdlReoQdescs = 0, kAwdlReoPeerStride = 0x3000;
+static unsigned deletes;
+static bool wifiAwdlDeletePeer(unsigned, unsigned);
+static bool stopDeferred;
+static bool wifiAwdlDoStop(uint32_t = 400, bool = false) { assert(!*gTxPublishLock); ++stops; return !stopDeferred; }
+static void wifiAwdlDiscardQueued() {}
+static bool wifiAwdlSendAction(uint8_t) { return true; }
+static int kernel_thread_start(void (*)(), void *, int **) { ++threads; return KERN_SUCCESS; }
+static void thread_deallocate(int *) {}
+static void setRingFault(bool fault) { pollFault = fault; }
+static void wifiAwdlPublish();
+static void wifiAwdlLateReply() { assert(false); }
+static int opd2515_wpss_smp2p_power_save(int) { return 0; }
+static bool failWake;
+static int opd2515_wpss_smp2p_soc_wake(int wake) { return wake && failWake ? -35 : 0; }
+static unsigned suspendAnswer, suspendPosts, resumePosts, idleOff;
+static bool testingSleep, rejectResume, answerResume;
+static unsigned awdlAckAt, ceAt, m4At;
+static bool wmiCanPost(unsigned);
+static HtcCharge wmiCharge(unsigned);
+static bool postAp(uint32_t, const uint8_t *, uint32_t);
+static unsigned reoAttempt, cancelReo;
+static bool validTicket(uint64_t ticket);
+static bool wmiSendCmd(uint32_t cmd, const uint8_t *buf, uint32_t len, uint64_t ticket = 0) {
+    if (testingAp) return postAp(cmd, buf, len);
+    if (cmd == kWmiCmdPeerMultiReoSetup) {
+        assert(ticket);
+        ++reoAttempt;
+        return validTicket(ticket);
+    }
+    if (ticket && !validTicket(ticket)) return false;
+    if (testingSleep) {
+        if (cmd == 0x11001u) ++suspendPosts;
+        else {
+            assert(cmd == 0x11002u);
+            if (rejectResume) return false;
+            ++resumePosts;
+        }
+        return true;
+    }
+    if (awdlAckAt || ceAt) {
+        assert(cmd == kWmiCmdPeerDelete || cmd == kWmiCmdVdevStop ||
+               cmd == kWmiCmdPeerCreate || cmd == kWmiCmdVdevStart);
+        assert(wmiCanPost(0));
+        if (ceAt) ceAt = nowMs + 180;
+        return true;
+    }
+    assert(cmd == kWmiCmdStaPowersaveMode);
+    ++psOff;
+    return true;
+}
+static bool wifiPostOrdered(uint32_t, const uint8_t *, uint32_t);
+static uint32_t listenSent;
+static bool wmiSetVdevParam(uint32_t param, uint32_t value, uint32_t vdev = 0) {
+    if (testingAp) {
+        if (vdev) return true; // Start the measured burst with two credits at WMM.
+        uint8_t buf[16];
+        return wifiPostOrdered(kWmiCmdVdevSetParam, buf, buildWmiVdevSetParamCmd(buf, vdev, param, value));
+    }
+    if (param == kVdevParamListenInterval) listenSent = value;
+    return param != kVdevParamRxDecapType || allowRx;
+}
+static void sm8845_usbcon_printf(const char *, ...);
+static unsigned debugInits, debugDumps;
+extern "C" bool opd2515_wifi_ensure_mission() { return true; }
+static bool wifiInitStaVdev();
+static bool wifiRunWmiInitAndVdev() { ++debugInits; return wifiInitStaVdev(); }
+static void wifiDumpDpRegs(const char *) { ++debugDumps; }
+
+static constexpr unsigned kOffMgmtRxBufs = 0, kMgmtRxBufStride = 4096;
+static bool acceptMgmtRing;
+static unsigned thresholdAttempts;
+static bool htcSend(uint8_t ep, const uint8_t *msg, uint16_t len) {
+    assert(ep == 2 && len == 56 && rdLe32(msg) == 0x020f000b);
+    return acceptMgmtRing;
+}
+static void wifiCleanInvDcache(const void *, uint32_t) {}
+static void reportRingFault(OpdRingKind, unsigned, RingSource, unsigned, unsigned, unsigned, unsigned, unsigned) { assert(false); }
+static void parseMgmtRxEvent(const uint8_t *, uint32_t len) { assert(len == 4); }
+
+static constexpr unsigned kDpTxCount = 1024;
+static unsigned keyPosts, groupReplies;
+static const char *lastError;
+static void wifiPostStaKey(uint32_t, uint32_t, uint32_t, const uint8_t *, uint32_t, const uint8_t *) { ++keyPosts; }
+static void wifiApplyPostConnectParams() { assert(false); }
+
+int wifiTxEthFrame(const uint8_t *, uint32_t len, bool force, uint32_t *slot = nullptr, uint32_t = 0) {
+    assert(force && len == 113);
+    if (!slot) {
+        if (nowMs < 5) return ENOBUFS;
+        ++groupReplies;
+        return 0;
+    }
+    assert(!m4At);
+    if (nowMs < 5) return ENOBUFS;
+    *slot = 7;
+    m4At = nowMs;
+    return 0;
+}
+
 #define OPD2515_WIFI_QUEUE_HOST_TEST
 #include "../board/opd2515/package/Opd2515Wifi.cpp"
+
+static void wifiAwdlPublish() {
+    assert(!*gTxPublishLock && !gWifi.awdlTarget.ticket() && !opd_awdl_watch::receiptLive());
+}
+
+static bool wifiPostOrdered(uint32_t cmd, const uint8_t *buf, uint32_t len) {
+    if (testingAp) return wifiPostOrdered(cmd, buf, len, 0);
+    if (testingSleep) {
+        assert(cmd == 0x4003u && len == 16 && rdLe32(buf + 8) == 0x2c);
+        if (!rdLe32(buf + 12)) ++idleOff;
+        return true;
+    }
+    if (testingReadiness && cmd == kWmiCmdPdevSetParam) {
+        assert(len == 16 && rdLe32(buf + 8) == 0xf6 && rdLe32(buf + 12) == 1);
+        assert(!gWifi.mgmtRxSrngReady);
+        ++thresholdAttempts;
+        return wifiWaitWmi(len);
+    }
+    if (cmd == kWmiCmdDbglogCfg) {
+        assert(len == 80 && rdLe32(buf + 4) == dbgPosts + 4);
+        if (!gWifi.wmiTxCredits) return false;
+        --gWifi.wmiTxCredits;
+        ++dbgPosts;
+        return true;
+    }
+    if (cmd == kWmiCmdStaKeepalive) return wifiWaitWmi(len);
+    assert(cmd == kWmiCmdVdevCreate);
+    if (!allowCreate) return false;
+    ++created;
+    return true;
+}
+
+// Same two 2176-byte HTC credits as stockReady in testHtcWireCredits.
+// Only an RX drain can return credits or advance the CE3 tail.
+static std::vector<uint32_t> apSent;
+static bool dropDelete;
+static HtcCharge wmiCharge(unsigned n) {
+    if (testingAp) return gWifi.wmiLimits.plan(n, 3520, gWifi.wmiTxCredits, false);
+    return {drains >= creditAt ? HtcTxResult::Ready : HtcTxResult::Blocked, 1, false};
+}
+static bool wmiCanPost(unsigned n) {
+    if (testingAp) return nowMs >= ceAt && wmiCharge(n).result == HtcTxResult::Ready;
+    return ceAt ? nowMs >= ceAt : drains >= creditAt;
+}
+static bool postAp(uint32_t cmd, const uint8_t *buf, uint32_t len) {
+    if (!wmiCanPost(len)) return false;
+    if (cmd == 0x7003 || cmd == 0x7007) assert(rdLe32(buf + 4) == 2);
+    if (cmd == 0x6005) assert(rdLe32(buf + 12) == 2 && len == 408);
+    return wmiCharge(len).publish(gWifi.wmiTxCredits, [&](bool) {
+        apSent.push_back(cmd);
+        return true;
+    });
+}
+
+static void drainAp() {
+    assert(!gWifi.mutex);
+    ++drains;
+    auto &a = *testingAp;
+    if (gWifi.wmiTxCredits == 0 || nowMs < ceAt) {
+        // A previous command completed while waiting. Also reuse the shared encoder.
+        memset(gWifi.wmiTlvBuf, 0xa5, sizeof(gWifi.wmiTlvBuf));
+        if (apSent.empty()) a.gotVdevDelete = true;
+    }
+    if (gWifi.wmiTxCredits < 2) assert(gWifi.wmiLimits.giveBack(gWifi.wmiTxCredits, 1));
+    if (apSent.empty()) return;
+    switch (apSent.back()) {
+    case 0x5003: a.startStatus = 0; a.gotStart = true; break;
+    case 0x6001: a.peerCreate.status = 0; a.peerCreate.got = true; break;
+    case 0x6005: a.peerAssoc.status = 0; a.peerAssoc.got = true; break;
+    case 0x5006: a.gotStopped = true; break;
+    case 0x6002: a.peerDelete.got = true; break;
+    case 0x5002: if (!dropDelete) a.gotVdevDelete = true; break;
+    case 0x5009: a.key.status = 0; a.key.got = true; break;
+    }
+}
+
+static void testApTransport() {
+    const auto saved = gWifi;
+    ApRuntime ap{};
+    testingAp = &ap;
+    ap.core.cfg.chan = opd2515_ap::apChannel(5180);
+    ap.core.cfg.ssidLen = 1;
+    ap.core.cfg.ssid[0] = 'A';
+    gWifi.wmiTxCredits = 0;
+    assert(apStartVdev(ap));
+    assert((apSent == std::vector<uint32_t>{0x5001, 0x6001, 0x5003}));
+    apSent.clear();
+    gWifi.wmiTxCredits = 2;
+    assert(apGoUp(ap));
+    assert((apSent == std::vector<uint32_t>{0x500d, 0x7003, 0x7007, 0x5005, 0x5009}));
+    apSent.clear();
+    std::vector<uint8_t> dma(kOffApReoQdescs + kAwdlReoPeerStride);
+    gWifi.hw.dmaVa = dma.data();
+    auto &caps = ap.core.clients[0].caps;
+    caps.ht = true;
+    caps.htMcs[0] = 0x1f; // 5 MCS entries occupy 8 bytes
+    assert(apAddClient(ap, 0) && apLetIn(ap, 0));
+    assert((apSent == std::vector<uint32_t>{0x6001, 0x6004, 0x6026, 0x6026, 0x6026, 0x6005, 0x5009, 0x6004}));
+    for (unsigned delay : {0u, 10u}) {
+        apSent.clear();
+        nowMs = drains = 0;
+        ceAt = delay;
+        gWifi.wmiTxCredits = delay ? 2 : 0;
+        ap.vdevCreated = ap.started = ap.wentUp = ap.peerCreated = true;
+        apDown(ap);
+        assert(!ap.stuck && !ap.vdevCreated && nowMs == delay);
+        assert((apSent == std::vector<uint32_t>{0x5006, 0x5007, 0x6002, 0x5002}));
+    }
+    ceAt = 0;
+    gWifi.staState = OPD_STA_UP;
+    gWifi.staPsAutoEnable = ap.psOff = true;
+    apSent.clear();
+    apDown(ap);
+    assert(gWifi.staPsEnabled && apSent.size() == 10 && apSent[8] == 0x9001 && apSent[9] == 0x5008);
+    for (unsigned i = 0; i < 8; ++i) assert(apSent[i] == 0x9002);
+    auto &peer = gWifi.awdlHwPeers[0];
+    peer.mac[0] = 2;
+    peer.mac[1] = 4;
+    peer.held = true;
+    assert(!peer.inUse && apAddressTaken(peer.mac));
+    peer.held = false;
+    assert(!apAddressTaken(peer.mac));
+    // The pre-post drain reports an old DELETE. The new one must still time out exactly once.
+    nowMs = 0;
+    gWifi.wmiTxCredits = 0;
+    apSent.clear();
+    dropDelete = ap.vdevCreated = true;
+    apDown(ap);
+    apDown(ap);
+    assert(ap.stuck && ap.vdevCreated && nowMs == 600 && apSent.size() == 1 && apSent[0] == 0x5002);
+    testingAp = nullptr;
+    dropDelete = false;
+    nowMs = drains = pollsDone = advanced = 0;
+    gWifi = saved;
+}
+
+static void testMgmtRxSubmission() {
+    const auto saved = gWifi;
+    std::vector<uint8_t> bufs(128 * kMgmtRxBufStride);
+    testingReadiness = true;
+    for (bool posted : {true, false}) {
+        for (unsigned credit : {UINT32_MAX, 1u}) {
+            gWifi = saved;
+            uint32_t ring[256] = {}, hp = 254, tp = 2;
+            gWifi.hw.dmaVa = bufs.data();
+            gWifi.hw.dmaIova = 0xb0400000;
+            gWifi.mgmtRxHpVa = &hp;
+            gWifi.mgmtRxTpVa = &tp;
+            for (unsigned i : {0u, 1u}) {
+                auto *buf = bufs.data() + i * kMgmtRxBufStride;
+                wrLe16(buf, 12);
+                wrLe32(buf + 4, 0x7001);
+            }
+            acceptMgmtRing = posted;
+            drains = thresholdAttempts = nowMs = 0;
+            creditAt = credit;
+            wifiPostMgmtRxRing(reinterpret_cast<uint8_t *>(ring));
+            // The first completion is visible while wifiWaitWmi drains RX.
+            assert(gWifi.mgmtRxSrngReapCount == unsigned(posted) && hp == (posted ? 0u : 254u));
+            assert(thresholdAttempts == unsigned(posted));
+            assert(nowMs == (posted && credit == UINT32_MAX ? 50u : 0u));
+            assert(gWifi.mgmtRxSrngReady == (posted && credit == 1));
+            tp = 4;
+            wifiReapMgmtRxSrng();
+            wifiReapMgmtRxSrng();
+            assert(gWifi.mgmtRxSrngReapCount == (posted ? 2u : 0u) && hp == (posted ? 2u : 254u));
+            assert(!gWifi.mgmtRxSrngOtherLogged);
+        }
+    }
+    testingReadiness = false;
+    creditAt = drains = nowMs = 0;
+    gWifi = saved;
+}
+
+static void testWorkerGates() {
+    const auto lock = gWifi.lock;
+    for (auto p : {&gWifi.lock, &gWifi.txLock, &gTxPublishLock}) {
+        gTxPublishLock = lock;
+        *p = nullptr;
+        opd2515_wifi_autostart();
+        assert(!threads && !gWifi.workerStarted);
+        *p = lock;
+    }
+    opd2515_wifi_autostart();
+    opd2515_wifi_autostart();
+    assert(threads == 1);
+    // The AWDL waits and the main loop must both use the complete poll.
+    assert(wifiPollDp() == 1 && advanced == 1);
+    assert(wifiPollDp() == 2 && advanced == 2);
+    pollFault = true;
+    assert(wifiPollDp() == 3 && advanced == 2);
+    pollFault = false;
+}
+
+static void testJoinDeadline() {
+    const auto saved = gWifi;
+    for (unsigned cutoff : {8000u, 30000u}) {
+        gWifi = saved;
+        gWifi.staState = OPD_STA_KEYS;
+        gWifi.nextConnGen = gWifi.queuedConnGen = gWifi.activeConnGen = 1;
+        gWifi.stateDeadlineMs = cutoff;
+        auto &job = gWifi.eapol;
+        assert(!wifiJoinTimeoutDue(cutoff - 1) && wifiJoinTimeoutDue(cutoff));
+        EapolAction action{};
+        action.sendReply = action.installGtk = true;
+        action.replyLen = 113;
+        job.start(action, 1, gWifi.connBssid, cutoff - 3);
+        assert(wifiJoinTimeoutDue(cutoff)); // Group-only work cannot prolong a join.
+        job = {};
+        action.installGtk = false;
+        action.completed = action.installPtk = true;
+        nowMs = cutoff - 3;
+        m4At = keyPosts = 0;
+        job.start(action, 1, gWifi.connBssid, nowMs);
+        wifiStepEapol();
+        assert(job.phase == EapolWork::M4 && m4At == nowMs);
+        gWifi.m4Slot = kDpTxCount; // WBM released M4.
+        ++nowMs;
+        wifiStepEapol();
+        assert(keyPosts == 1);
+        job.posted(0, kWmiKeyPairwise, nowMs); // The fixture only counts posts.
+        nowMs = cutoff;
+        wifiStepEapol();
+        assert(job.awaiting(cutoff + 1) && !wifiJoinTimeoutDue(cutoff));
+        const auto pending = gWifi;
+        opd2515_wifi_req_disconnect();
+        assert(wifiJoinTimeoutDue(cutoff));
+        gWifi = pending;
+        queueJoin('B');
+        assert(wifiJoinTimeoutDue(cutoff) && gWifi.pendConn.gen == 2);
+        gWifi = pending;
+        nowMs = cutoff + 497;
+        wifiStepEapol();
+        assert(job.awaiting(nowMs) && !gWifi.connDoneSeq);
+        ++nowMs; // The original post + 500 ms remains binding.
+        wifiStepEapol();
+        assert(job.phase == EapolWork::Idle && gWifi.connDoneSeq == 1);
+        assert(gWifi.lastConnResult == OPD_WIFI_RES_FAIL && gWifi.pendDisconnect);
+    }
+    gWifi = saved;
+    nowMs = m4At = keyPosts = 0;
+}
+
+static void testRekeyOrder() {
+    const auto saved = gWifi;
+    enum Outcome { Accepted, Rejected, NoCompletion, ReplyBusy };
+    static unsigned lost;
+    for (auto outcome : {Accepted, Rejected, NoCompletion, ReplyBusy}) {
+        gWifi = saved;
+        gWifi.staState = OPD_STA_UP;
+        gWifi.queuedConnGen = gWifi.activeConnGen = 1;
+        gWifi.cb.onLinkLost = [](int reason) { assert(reason == 4); ++lost; };
+        auto &s = gWifi.wpa2;
+        s.gtkLen = 16;
+        s.gtkKeyIdx = 2;
+        s.igtkKeyIdx = 4;
+        EapolAction act{};
+        act.sendReply = act.replyLast = act.installGtk = act.installIgtk = true;
+        act.replyLen = 113;
+        auto &job = gWifi.eapol;
+        nowMs = outcome == ReplyBusy ? 1 : 10;
+        lost = groupReplies = keyPosts = 0;
+        job.start(act, 1, gWifi.connBssid, nowMs);
+        wifiStepEapol();
+        assert(!groupReplies && keyPosts == 1 && !s.gtkInLen && !s.igtkInIdx);
+        job.posted(2, kWmiKeyGroup, nowMs);
+        job.got = true;
+        wifiStepEapol();
+        assert(!groupReplies && keyPosts == 2 && s.gtkInLen == 16 && s.gtkInIdx == 2 && !s.igtkInIdx);
+        job.posted(4, kWmiKeyGroup, nowMs);
+        job.got = outcome != NoCompletion;
+        job.status = outcome == Rejected ? 1u : 0u;
+        wifiStepEapol();
+        if (job.phase != EapolWork::Idle) wifiStepEapol();
+        if (outcome == NoCompletion || outcome == ReplyBusy) {
+            assert(job.phase == (outcome == ReplyBusy ? EapolWork::Reply : EapolWork::Await));
+            nowMs = job.deadline;
+            wifiStepEapol();
+        }
+        assert(job.phase == EapolWork::Idle && keyPosts == 2);
+        assert(gWifi.pendDisconnect == (outcome == NoCompletion));
+        assert(lost == (outcome == NoCompletion ? 1u : 0u));
+        assert(groupReplies == (outcome == Accepted ? 1u : 0u));
+        assert(s.igtkInIdx == (outcome == Accepted || outcome == ReplyBusy ? 4 : 0));
+    }
+    gWifi = saved;
+    gWifi.staState = OPD_STA_UP;
+    gWifi.queuedConnGen = gWifi.activeConnGen = 1;
+    EapolAction pair{};
+    pair.sendReply = pair.installPtk = pair.completed = true;
+    pair.replyLen = 113;
+    auto &job = gWifi.eapol;
+    m4At = keyPosts = 0;
+    job.start(pair, 1, gWifi.connBssid, nowMs);
+    wifiStepEapol();
+    assert(m4At && !keyPosts && !gWifi.wpa2.ptkIn);
+    gWifi.m4Slot = kDpTxCount;
+    wifiStepEapol();
+    assert(keyPosts == 1 && !gWifi.wpa2.ptkIn);
+    job.posted(0, kWmiKeyPairwise, nowMs);
+    job.got = true;
+    wifiStepEapol();
+    assert(job.phase == EapolWork::Idle && gWifi.wpa2.ptkIn);
+    gWifi = saved;
+    groupReplies = keyPosts = m4At = nowMs = 0;
+}
+
+static void testEapolTimeout() {
+    const auto saved = gWifi;
+    static unsigned failed, lost;
+    static int lossReason;
+    for (auto state : {OPD_STA_KEYS, OPD_STA_UP}) {
+        for (auto phase : {EapolWork::Reply, EapolWork::M4, EapolWork::Await}) {
+            failed = lost = keyPosts = 0;
+            lastError = nullptr;
+            gWifi.cb.onConnectDone = [](int result) { assert(result == OPD_WIFI_RES_FAIL); ++failed; };
+            gWifi.cb.onLinkLost = [](int reason) { lossReason = reason; ++lost; };
+            gWifi.staState = state;
+            gWifi.queuedConnGen = gWifi.activeConnGen = 1;
+            gWifi.eapolRxCount = 0x103;
+            gWifi.eapolTxCount = phase == EapolWork::Reply ? 1 : 2;
+            EapolAction action{};
+            action.sendReply = action.installPtk = true;
+            action.replyLen = 113;
+            gWifi.eapol.start(action, 1, gWifi.connBssid, 0);
+            gWifi.m4Slot = kDpTxCount;
+            if (phase == EapolWork::Await) gWifi.eapol.posted(0, 0, 0);
+            if (phase == EapolWork::M4) {
+                gWifi.eapol.sentM4(0);
+                gWifi.m4Slot = 7;
+            }
+            nowMs = 500;
+            wifiStepEapol();
+            const bool reply = phase != EapolWork::Await;
+            assert(lastError && std::strstr(lastError, reply ? "EAPOL" : "INSTALL_KEY"));
+            assert(!keyPosts && gWifi.eapol.phase == EapolWork::Idle && gWifi.m4Slot == kDpTxCount);
+            assert(gWifi.pendDisconnect && !gWifi.mutex);
+            if (state == OPD_STA_KEYS) {
+                assert(failed == 1 && !lost && gWifi.staState == OPD_STA_IDLE && gWifi.connDoneSeq == 1);
+                const auto &entry = gWifi.diagRing.entries[0];
+                assert(gWifi.diagRing.nextSeq == 1 && entry.stage == (reply ? OPD_JSTG_EAPOL_TO : OPD_JSTG_KEY_INSTALL));
+                assert(entry.status == (reply ? (phase == EapolWork::Reply ? 0x301 : 0x302) : 0xfe));
+            } else {
+                assert(!failed && lost == 1 && gWifi.staState == OPD_STA_UP);
+                assert(lossReason == (reply ? 1 : 4));
+                assert(gWifi.diagRing.nextSeq == 1 && gWifi.diagRing.entries[0].stage ==
+                       (reply ? OPD_JSTG_EAPOL_TO : OPD_JSTG_KEY_INSTALL));
+            }
+            gWifi = saved;
+        }
+    }
+    nowMs = 0;
+}
+
+static bool validTicket(uint64_t ticket) {
+    if (cancelReo && reoAttempt == cancelReo) gWifi.awdlTarget.request(false);
+    return gWifi.awdlTarget.canPost(ticket, nullptr);
+}
+
+static void testAwdlJoinWaits() {
+    const uint8_t cmd[44] = {2, 1};
+    // OFF invalidates a rate reset even after WMI credit has become available.
+    auto &link = gWifi.awdlTarget;
+    link.request(true);
+    const auto run = link.generation;
+    link.complete(run, true);
+    link.request(false);
+    for (auto op : {AwdlOp::PeerDelete, AwdlOp::PeerCreate, AwdlOp::PeerAssoc}) {
+        auto id = op == AwdlOp::PeerDelete ? kWmiCmdPeerDelete :
+                  op == AwdlOp::PeerCreate ? kWmiCmdPeerCreate : kWmiCmdPeerAssoc;
+        assert(!wifiAwdlCommand(op, id, cmd, sizeof(cmd), 200, cmd, nullptr, run));
+        assert(!gWifi.awdlReply.busy());
+    }
+    // Cancel at each REO doorbell after a successful CREATE.
+    alignas(64) static uint8_t dma[kAwdlReoPeerStride];
+    auto saved = gWifi.hw;
+    gWifi.hw.dmaVa = dma;
+    for (unsigned step = 1; step <= 4; ++step) {
+        link.request(true);
+        link.complete(link.generation, true);
+        cancelReo = step;
+        reoAttempt = 0;
+        assert(wifiAwdlSetupPeerReo(0, cmd, link.generation) == (step == 4));
+        assert(reoAttempt == (step == 4 ? 3 : step));
+    }
+    cancelReo = 0;
+    gWifi.hw = saved;
+    link = {};
+    // A peer delete and STOP can both meet their budgets and together
+    // outlast a pending station reply. Neither wait may starve the worker.
+    for (auto state : {OPD_STA_KEYS, OPD_STA_UP, OPD_STA_ASSOC}) {
+        gWifi.staState = state;
+        nowMs = pollsDone = advanced = 0;
+        awdlAckAt = 140;
+        assert(wifiAwdlCommand(AwdlOp::PeerDelete, kWmiCmdPeerDelete, cmd, 20, 150, cmd));
+        const unsigned first = advanced;
+        awdlAckAt += 380;
+        assert(wifiAwdlCommand(AwdlOp::Stop, kWmiCmdVdevStop, cmd, 12, 400));
+        assert(nowMs == 520 && !gWifi.awdlReply.busy());
+        if (state == OPD_STA_ASSOC) assert(!pollsDone);
+        else assert(first && advanced > first);
+    }
+    awdlAckAt = 0;
+    gWifi.staState = OPD_STA_KEYS;
+    gWifi.queuedConnGen = gWifi.activeConnGen = 1;
+    EapolAction action{};
+    action.installPtk = true;
+    action.replyLen = 113;
+    // Immediate replies bypass both response loops. Each command must
+    // still get the next CE slot. Only M4 can use the independent TCL.
+    nowMs = pollsDone = advanced = 0;
+    ceAt = 180;
+    gWifi.eapol.start(action, 1, gWifi.connBssid, 0);
+    assert(wifiAwdlCommand(AwdlOp::BssCreate, kWmiCmdPeerCreate, cmd, sizeof(cmd), 400, cmd));
+    assert(wifiAwdlCommand(AwdlOp::Start, kWmiCmdVdevStart, cmd, sizeof(cmd), 500));
+    assert(wifiWaitWmi(40) && nowMs == 540);
+    assert(m4At >= 5 && m4At < 180 && gWifi.m4Slot == 7 && gWifi.eapol.phase == EapolWork::M4);
+    assert(!advanced && !pollsDone);
+    for (auto phase : {EapolWork::Install, EapolWork::Authorize, EapolWork::Reply}) {
+        gWifi.eapol.phase = phase;
+        gWifi.eapol.deadline = nowMs + 500;
+        gWifi.eapol.action.installPtk = phase != EapolWork::Reply;
+        ceAt = nowMs + 10;
+        assert(wifiWaitWmi(12) && gWifi.eapol.phase == phase && !pollsDone);
+    }
+    // During a rekey, retry M4 on TCL while waiting for a WMI credit.
+    // Eleven drains two milliseconds apart take us from 470 to 490 ms.
+    gWifi.staState = OPD_STA_UP;
+    gWifi.eapol.start(action, 1, gWifi.connBssid, 0);
+    nowMs = 470;
+    m4At = ceAt = drains = 0;
+    testingReadiness = true;
+    creditAt = 11;
+    assert(wifiWaitWmi(40) && nowMs == 490);
+    assert(m4At >= 470 && m4At < 490 && gWifi.eapol.phase == EapolWork::M4 && !pollsDone);
+    testingReadiness = false;
+    creditAt = drains = 0;
+
+    // GTK reply already left on TCL. DELETE completes immediately, but CE
+    // takes another 180 ms. Service the key before starting another AWDL wait.
+    for (auto mode : {0u, 1u, 2u, 3u}) {
+        nowMs = ceAt = 1;
+        auto &target = gWifi.awdlTarget;
+        target.request(true);
+        gWifi.awdlRun = target.generation;
+        if (mode == 1) target.request(false);
+        gWifi.pendAwdlSleep = mode == 2;
+        keyPosts = 0;
+        EapolAction group{};
+        group.installGtk = true;
+        gWifi.eapol.start(group, 1, gWifi.connBssid, nowMs);
+        gWifi.eapol.phase = EapolWork::Install;
+        if (mode == 3) gWifi.eapol.deadline = nowMs;
+        assert(wifiAwdlCommand(AwdlOp::PeerDelete, kWmiCmdPeerDelete, cmd, 20, 150, cmd));
+        assert(keyPosts == unsigned(mode == 0) && !pollsDone);
+        assert(nowMs == (mode == 0 ? 181u : 1u) && !gWifi.awdlReply.busy());
+        gWifi.pendAwdlSleep = false;
+        gWifi.awdlRun = 0;
+        target = {};
+        gWifi.eapol = {};
+    }
+
+    // Never revive an expired, superseded or unavailable join.
+    gWifi.staState = OPD_STA_KEYS;
+    gWifi.eapol.start(action, 1, gWifi.connBssid, nowMs);
+    pollFault = true;
+    assert(!wifiWaitWmi(12));
+    pollFault = false;
+    gWifi.dpReady = false;
+    ceAt = nowMs + 10;
+    assert(wifiWaitWmi(12));
+    gWifi.dpReady = true;
+    ++gWifi.queuedConnGen;
+    ceAt = nowMs + 10;
+    assert(wifiWaitWmi(12));
+    --gWifi.queuedConnGen;
+    gWifi.eapol.deadline = nowMs;
+    ceAt = nowMs + 10;
+    assert(wifiWaitWmi(12) && gWifi.eapol.phase == EapolWork::Reply);
+    gWifi.eapol = {};
+    gWifi.queuedConnGen = gWifi.activeConnGen = 0;
+    gWifi.staState = OPD_STA_IDLE;
+    ceAt = nowMs = m4At = 0;
+}
+
+static bool wifiAwdlDeletePeer(unsigned, unsigned) {
+    if (!deletes++) { // A group rekey arrived while waiting for the first DEL.
+        gWifi.eapol.start({}, 1, gWifi.connBssid, nowMs);
+        gWifi.eapol.phase = EapolWork::Install;
+    }
+    return true;
+}
+
+static void testAwdlStopDuringRekey() {
+    const auto saved = gWifi;
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        gWifi = {};
+        gWifi.staState = OPD_STA_UP;
+        gWifi.queuedConnGen = gWifi.activeConnGen = mode == 4 ? 2 : 1;
+        gWifi.pendAwdlSleep = mode == 2;
+        if (mode == 3) gWifi.awdlReply.deferStop(0);
+        deletes = 0;
+        const bool finished = wifiDeleteAllAwdlHwPeers(mode != 1);
+        assert(finished == (mode != 0));
+        assert(deletes == (finished ? kAwdlHwMaxPeers : 1u));
+    }
+    gWifi = saved;
+}
+
+static void testDeferredRadioDown() {
+    const auto saved = gWifi;
+    const auto count = stops;
+    auto &t = gWifi.awdlTarget;
+    t = {};
+    t.seed(gWifi.awdlMac);
+    t.request(true);
+    const auto id = gWifi.awdlRun = t.generation;
+    t.pending = false;
+    gWifi.awdlVdevUp = gWifi.awdlVdevStarted = gWifi.awdlEnabled = false;
+    gWifi.awdlDownOwed = true; // STOP confirmed, DOWN could not be posted.
+    gWifi.awdlReply.deferStop(10);
+    wifiFinishAwdlRadio(id, false);
+    assert(t.pending && !t.wantsStart() && !t.ticket());
+    const auto attempts = starts;
+    wifiAwdlApplyTarget();
+    assert(stops == count + 1 && starts == attempts && !t.pending);
+    t.request(true);
+    const auto next = t.generation;
+    t.pending = false;
+    t.complete(next, true);
+    wifiFinishAwdlRadio(id, false);
+    assert(!t.pending && t.accepts(next));
+    stops = count;
+    gWifi = saved;
+}
+
+static void testHotspotHandoff() {
+    const auto saved = gWifi;
+    const auto oldStops = stops;
+    auto &pause = opd_awdl_watch::receipt;
+    for (bool parked : {false, true}) for (bool off : {false, true}) for (bool late : {false, true}) {
+        gWifi = saved;
+        auto &t = gWifi.awdlTarget;
+        t.seed(gWifi.awdlMac);
+        t.request(true);
+        const auto id = gWifi.awdlRun = t.generation;
+        t.pending = false;
+        t.complete(id, true);
+        gWifi.awdlEnabled = !parked;
+        gWifi.awdlFreqMhz = 5745;
+        pause = {};
+        if (parked) {
+            assert(pause.pause(1, id, 5180) && pause.beginStop(2, true));
+            pause.stopped(true, 3);
+            t.ready = 0;
+        }
+        opd2515_ap::AwdlDebt debt{};
+        const auto before = stops;
+        assert(wifiAwdlYieldToAp(debt, 5745) && !debt.owed && stops == before);
+        assert(pause.live() == parked && t.ticket() == (parked ? 0 : id));
+        stopDeferred = late;
+        assert(wifiAwdlYieldToAp(debt, 5180) == !late);
+        assert(debt.owed && !pause.live() && !t.ticket() && t.want && t.pending == late);
+        assert(stops == before + 1);
+        if (off) t.request(false);
+        if (late) {
+            assert(!debt.back(false, true) && debt.owed);
+            stopDeferred = false;
+            wifiAwdlApplyTarget();
+        }
+        assert(debt.back(false, false));
+        wifiAwdlResume();
+        assert(t.want == !off && !t.ticket());
+        if (!off) assert(t.pending && t.generation != id && t.wantsStart());
+        else assert(!t.wantsStart());
+    }
+    pause = {};
+    gWifi = saved;
+    stops = oldStops;
+}
+
+static void testAwdlTargetDuringJoin() {
+    auto &target = gWifi.awdlTarget;
+    // Only a required START step can be postponed by a MAC change.
+    // Read-only probes (peer restore, rekey, narrow fallback) must not retry.
+    const uint8_t next[6] = {6,3};
+    for (bool required : {false, true}) {
+        target.seed(gWifi.awdlMac);
+        target.request(true);
+        target.pending = false;
+        gWifi.awdlRun = target.generation;
+        assert(target.beginMac(next) == opd2515_awdl::MacChange::Apply);
+        assert(!wifiAwdlStarting(required));
+        target.endMac(nullptr);
+        target.complete(gWifi.awdlRun, false);
+        assert(target.pending == required && target.failed != required);
+        target = {};
+        gWifi.awdlRun = 0;
+    }
+    auto &job = gWifi.eapol;
+    gWifi.queuedConnGen = gWifi.activeConnGen = 1;
+    job.start({}, 1, gWifi.connBssid, 0);
+    gWifi.awdlVdevUp = false;
+    target.seed(gWifi.awdlMac);
+    target.request(true);
+    job.phase = EapolWork::Install;
+    for (auto state : {OPD_STA_UP, OPD_STA_KEYS}) {
+        gWifi.staState = state;
+        wifiAwdlApplyTarget();
+        assert(target.pending && !target.ticket() && !starts);
+    }
+    nowMs = 2000;
+    job.phase = EapolWork::Idle; // Waiting for enterprise EAP alone is no reason to defer.
+    wifiAwdlApplyTarget();
+    const auto id = target.ticket();
+    assert(id && !target.pending && starts == 1);
+    assert(gWifi.awdlLastPsfTxMs == nowMs);
+    nowMs = 0;
+
+    gWifi.awdlVdevStarted = gWifi.awdlVdevUp = true;
+    target.request(false);
+    for (auto state : {OPD_STA_KEYS, OPD_STA_UP}) {
+        gWifi.staState = state;
+        for (auto phase : {EapolWork::Reply, EapolWork::M4, EapolWork::Await,
+                           EapolWork::Install, EapolWork::Authorize}) {
+            if (state == OPD_STA_UP && phase == EapolWork::Authorize) continue;
+            job.phase = phase;
+            wifiAwdlApplyTarget();
+            assert(!target.canPost(id, nullptr) && target.stopping() && !stops);
+        }
+    }
+    job = {}; // A completed join clears its work before reporting UP.
+    wifiAwdlApplyTarget();
+    assert(!target.pending && stops == 1);
+
+    // Forced and unfinished closes take priority over joins and rekeys.
+    job.start({}, 1, gWifi.connBssid, 0);
+    job.phase = EapolWork::Install;
+    const auto close = [&] {
+        for (auto state : {OPD_STA_KEYS, OPD_STA_UP}) {
+            gWifi.staState = state;
+            target.request(true);
+            target.request(false);
+            const auto before = stops;
+            wifiAwdlApplyTarget();
+            assert(stops == before + 1); // Entry into cleanup, not a firmware acknowledgement.
+        }
+    };
+    for (auto forced : {&gWifi.pendAwdlSleep, &gWifi.pendDisconnect}) {
+        *forced = true;
+        close();
+        *forced = false;
+    }
+    gWifi.awdlReply.stopDeadline = 600;
+    close();
+    gWifi.awdlReply.stopped();
+    assert(gWifi.awdlReply.begin(AwdlOp::Stop));
+    close();
+    gWifi.awdlReply.clear();
+    gWifi.awdlVdevUp = false;
+    close(); // Late START, no UP.
+    gWifi.awdlVdevStarted = false;
+    gWifi.awdlDownOwed = true;
+    close();
+    gWifi.awdlDownOwed = false;
+
+    // A deferred in-place STOP must restore the same peer without
+    // depending on a new announcement. A new ON starts with no peers.
+    job = {};
+    gWifi.awdlFreqMhz = 5220;
+    auto &peer = gWifi.awdl.peers[2];
+    peer.inUse = true;
+    peer.mac[5] = 9;
+    target = {};
+    target.seed(gWifi.awdlMac);
+    target.request(true);
+    target.pending = false;
+    target.complete(target.generation, true);
+    const auto fresh = starts;
+    target.invalidate(true);
+    target.pending = false;
+    target.defer(target.generation);
+    wifiAwdlApplyTarget();
+    assert(target.ticket() && restored == 1 && starts == fresh && gWifi.awdlRecoverCount == 1);
+    target.invalidate(true);
+    target.request(false);
+    target.request(true);
+    wifiAwdlApplyTarget();
+    assert(target.ticket() && restored == 1 && starts == fresh + 1);
+    peer = {};
+    gWifi.awdlEnabled = false;
+    target = {};
+    job = {};
+    gWifi.awdlVdevUp = true;
+    gWifi.queuedConnGen = gWifi.activeConnGen = 0;
+    gWifi.staState = OPD_STA_IDLE;
+}
+
+// A successful restart returns the firmware to an empty resource table.
+// Merely reconfiguring the same endpoint does not release DMA ownership.
+static void testColdProbe() {
+    using Slot = OpdWifiDebugSlot;
+    auto &slot = gWifi.pendDebug;
+    // A Stage6 timeout can only retract an unstarted handoff.
+    slot.publish(Slot::Pending);
+    assert(slot.takePending(Slot::Executing));
+    assert(!slot.takePending(Slot::Worker) && opd2515_wifi_debug_executing());
+    slot.publish(Slot::Worker);
+    assert(!opd2515_wifi_debug_executing());
+    slot.publish(Slot::Pending);
+    assert(slot.takePending(Slot::Worker) && !opd2515_wifi_debug_executing());
+
+    const bool wasUp = gWifi.awdlVdevUp, wasStarted = gWifi.awdlVdevStarted;
+    for (auto owner : {Slot::Worker, Slot::Pending, Slot::Executing, Slot::Serial}) {
+        slot.publish(owner);
+        assert(!opd2515_wifi_begin_probe() && slot.owner == owner);
+    }
+    slot.publish(Slot::Cold);
+    assert(!opd2515_wifi_debug_executing());
+    assert(opd2515_wifi_begin_probe() && !slot.takeCold(Slot::Worker));
+    gWifi.vdevCreated = false; // Software state is down, CREATE was already posted.
+    gWifi.awdlVdevCreated = gWifi.awdlBssPeerCreated = gWifi.awdlDownOwed = true;
+    gWifi.awdlHwPeers[0].held = 1;
+    uint32_t next = 0, desc;
+    assert(gWifi.mgmtSlots.reserve(WmiFrameSlots::Sta, next, desc));
+    assert(gWifi.offchanSlots.reserve(WmiFrameSlots::Offchan, next, desc));
+    assert(gWifi.awdlReply.begin(AwdlWmiWait::Op::Stop));
+    opd2515_wifi_end_probe(false);
+    assert(slot.owner == Slot::Cold && gWifi.awdlReply.busy() && gWifi.awdlDownOwed);
+    assert(gWifi.mgmtSlots.used && gWifi.offchanSlots.used && gWifi.awdlHwPeers[0].held);
+    assert(gWifi.vdevCreatePosted && wifiInitStaVdev() && created == 1);
+
+    bool publish = false;
+    auto *saved = gTxPublishLock;
+    gTxPublishLock = &publish;
+    assert(opd2515_wifi_begin_probe());
+    gWifi.vdevCreated = false;
+    opd2515_wifi_end_probe(true);
+    gTxPublishLock = saved;
+    assert(!publish && !gWifi.mutex && slot.owner == Slot::Cold && !gWifi.vdevCreatePosted);
+    assert(!gWifi.awdlReply.busy() && !gWifi.awdlDownOwed && !gWifi.awdlVdevCreated && !gWifi.awdlBssPeerCreated);
+    assert(!gWifi.mgmtSlots.used && !gWifi.offchanSlots.used && !gWifi.awdlHwPeers[0].held);
+    assert(wifiInitStaVdev() && gWifi.vdevCreated && created == 2);
+    assert(!gWifi.awdlVdevStarted && !gWifi.awdlVdevUp);
+    gWifi.awdlVdevStarted = wasStarted;
+    gWifi.awdlVdevUp = wasUp;
+}
+
+static void testDebugReadiness() {
+    testingReadiness = true;
+    wifiDebugPump(false, false);
+    wifiDebugPump(false, true);
+    assert(!drains && !debugReo); // the serial waiter cannot race the worker
+    pollFault = true;
+    wifiDebugPump(true, false);
+    pollFault = false;
+    assert(!drains);
+    wifiDebugPump(true, true);
+    assert(!drains && debugReo == 1);
+    wifiDebugPump(true, false);
+    assert(drains == 1 && debugReo == 1);
+    drains = 0;
+    gWifi.debugSending = true;
+    creditAt = 1;
+    assert(wifiWaitWmi(24) && drains == 1 && !nowMs);
+    creditAt = 3;
+    assert(!wifiWaitWmi(24) && drains == 1 && !nowMs); // Another send in the same command.
+    gWifi.debugSending = false;
+    assert(wifiWaitWmi(24) && drains == 3 && nowMs == 2);
+
+    // Same negotiated budget as the HTC startup vector. Both 80-byte
+    // DBGLOG_CFG messages cost one credit. Only the first drain is allowed.
+    gWifi.debugSending = true;
+    for (unsigned returned : {0u, 1u}) {
+        drains = dbgPosts = 0;
+        gWifi.debugDrained = false;
+        gWifi.wmiTxCredits = 1;
+        creditReturn = returned;
+        creditAt = 0;
+        assert(wifiSetDbglogEnable(true) == (returned != 0));
+        assert(drains == 1 && dbgPosts == 2 * returned && gWifi.dbglogEnabled == (returned != 0));
+    }
+    drains = creditReturn = 0;
+    gWifi.debugDrained = false;
+    creditAt = 1;
+    assert(wifiSetStaKeepalive(30) && drains == 1 && nowMs == 2);
+    // A successful manual interval must outlive this join's pending
+    // 30 s default, without suppressing WMM or the PS tail (stock seq 971, 1429).
+    gWifi.activeConnGen = 7;
+    auto &params = gWifi.staParams;
+    for (auto step : {StaParamWork::Wmm, StaParamWork::Keepalive}) {
+        for (unsigned interval : {0u, 45u}) for (bool sent : {true, false}) {
+            params = {7, step};
+            creditAt = drains + !sent; // The single debug drain was used above.
+            assert(wifiSetStaKeepalive(interval) == sent);
+            if (step == StaParamWork::Wmm) {
+                assert(params.next(7, true, 0) == 124);
+                params.posted();
+            }
+            if (!sent) {
+                assert(params.next(7, true, 0) == 40);
+                params.posted();
+            }
+            assert(params.next(7, true, 0) == 16 && params.step == StaParamWork::FirstPs);
+            params = {8, StaParamWork::Wmm};
+            params.posted();
+            assert(params.next(8, false, 0) == 40);
+        }
+    }
+    params = {};
+    gWifi.activeConnGen = 0;
+    gWifi.debugSending = false;
+    creditAt = 0;
+
+    gWifi.vdevCreated = false;
+    gWifi.pendStaPsOp = 1;
+    wifiStepStaParams();
+    assert(!psOff && gWifi.pendStaPsOp == 1);
+    assert(!wifiInitStaVdev() && !gWifi.vdevCreatePosted && !created);
+    allowCreate = true;
+    assert(!wifiInitStaVdev() && !gWifi.vdevCreated && gWifi.vdevCreatePosted && created == 1);
+    wifiStepStaParams();
+    assert(!psOff && gWifi.pendStaPsOp == 1);
+    allowRx = true;
+    assert(wifiInitStaVdev() && gWifi.vdevCreated && created == 1);
+    wifiStepStaParams();
+    assert(psOff == 1 && !gWifi.pendStaPsOp);
+    // The ordered worker path must also restore the listen interval after PS mode.
+    const auto beforePs = gWifi;
+    gWifi.staState = OPD_STA_UP;
+    gWifi.queuedConnGen = gWifi.activeConnGen = 7;
+    gWifi.staPsAutoEnable = true;
+    for (auto interval : {1u, 3u, 10u}) {
+        gWifi.staPsListen = interval;
+        gWifi.staParams = {7u, StaParamWork::Enable};
+        listenSent = 0;
+        creditAt = drains + 1;
+        wifiStepStaParams();
+        assert(!listenSent && gWifi.staParams.step == StaParamWork::Enable);
+        creditAt = 0;
+        wifiStepStaParams();
+        assert(listenSent == interval && gWifi.staPsEnabled);
+    }
+    gWifi = beforePs;
+    testColdProbe();
+    testingReadiness = false;
+
+    uint32_t mhz = 5180;
+    assert(parseAwdlMhz("", true, mhz) && mhz == 0);
+    assert(!parseAwdlMhz("", false, mhz));
+    for (const char *s : {"0", "0x", "x", "149", "5181", "5180junk", "5180 2", "4294972476", "0x10000143c"})
+        for (bool optional : {false, true}) assert(!parseAwdlMhz(s, optional, mhz));
+    assert(parseAwdlMhz(" 2412 ", true, mhz) && mhz == 2412);
+    assert(parseAwdlMhz("0X1671", false, mhz) && mhz == 5745);
+    assert(parseAwdlMhz("5885", false, mhz) && mhz == 5885);
+    const char *multi = "5180 250";
+    assert(parseHexOrDecU32(&multi, &mhz) && mhz == 5180);
+    assert(parseHexOrDecU32(&multi, &mhz) && mhz == 250);
+}
+
+// Inject only the results of already processed RX events. No radio or wall clock.
+enum class PeerAt {
+    Poll, Wait, Batch, CommitRetry, ConfirmRetry, Cancel, Replace, Stalled, Refused,
+    ReplaceOnPoll, NewCommit, Failed
+};
+static PeerAt peerAt;
+static unsigned commits, confirmCalls, confirms;
+
+static void wmiDrainEvents(unsigned burst, bool) {
+    if (testingAp) return drainAp();
+    if (testingSleep) {
+        ++drains;
+        if (suspendPosts && suspendAnswer) {
+            gHtcEp0Last = suspendAnswer;
+            ++gHtcEp0Seq;
+            suspendAnswer = 0;
+        }
+        if (resumePosts && answerResume) { ++gFwResumeSeq; answerResume = false; }
+        return;
+    }
+    if (awdlAckAt || ceAt) {
+        assert(!gWifi.mutex);
+        if (gWifi.awdlReply.busy() && nowMs >= awdlAckAt) gWifi.awdlReply.done = true;
+        return;
+    }
+    if (testingReadiness) {
+        wifiReapMgmtRxSrng();
+        if (frameCompletion && burst == gWifi.ce2.status.nent) frameCompletion();
+        if (burst == 8) ++drains;
+        if (creditReturn) assert(gWifi.wmiLimits.giveBack(gWifi.wmiTxCredits, creditReturn));
+        return;
+    }
+    if (!gWifi.saeConfirmTxLen) {
+        if (peerAt == PeerAt::CommitRetry) return; // Both events arrive during the next wait.
+        gWifi.saeConfirmTxLen = sizeof(gWifi.saeConfirmTxBuf);
+        gWifi.saeRxState = 2u;
+        if (peerAt == PeerAt::Batch || peerAt == PeerAt::NewCommit || peerAt == PeerAt::Failed)
+            gWifi.saeRxState = 3u;
+    } else if (confirms && (peerAt == PeerAt::Poll || peerAt == PeerAt::ReplaceOnPoll)) {
+        gWifi.saeRxState = 3u;
+        if (peerAt == PeerAt::ReplaceOnPoll) queueJoin('B');
+    }
+}
+
+static bool wifiWaitMgmt(uint32_t len, uint32_t gen) {
+    assert(len == 64 && !gWifi.mutex);
+    if (!commits) {
+        assert(!gWifi.saeConfirmTxLen && !gWifi.saeRxState);
+        return true;
+    }
+    // The last drain while waiting for a credit may also deliver a peer result.
+    assert(wmiWaitStep(staRequestCurrent(gen), 49, 50, [] { return false; }) == HtcTxResult::Blocked);
+    switch (peerAt) {
+        case PeerAt::Poll: case PeerAt::ReplaceOnPoll: case PeerAt::Batch: break;
+        case PeerAt::NewCommit: gWifi.saeRxState = 2u; break;
+        case PeerAt::Failed: gWifi.saeRxState = 4u; break;
+        case PeerAt::CommitRetry:
+            if (gWifi.saeConfirmTxLen) break;
+            gWifi.saeConfirmTxLen = sizeof(gWifi.saeConfirmTxBuf);
+            gWifi.saeRxState = 3u;
+            break;
+        case PeerAt::ConfirmRetry: if (confirms) gWifi.saeRxState = 3u; break;
+        default: gWifi.saeRxState = 3u; break;
+    }
+    if (peerAt == PeerAt::Cancel) opd2515_wifi_req_disconnect();
+    const auto step = wmiWaitStep(staRequestCurrent(gen), 50, 50, [] { return peerAt != PeerAt::Stalled; });
+    if (peerAt == PeerAt::Replace) queueJoin('B'); // After the transport found room.
+    return step == HtcTxResult::Ready;
+}
+
+static bool wifiSendMgmtFrame(const uint8_t *buf, uint32_t len, uint32_t) {
+    if (buf == gWifi.mgmtFrameBuf) { ++commits; return true; }
+    assert(buf == gWifi.saeConfirmTxBuf && len == 64);
+    ++confirmCalls;
+    if (peerAt == PeerAt::Refused) return false;
+    ++confirms;
+    return true;
+}
+
+static void testSaeConfirmOrdering() {
+    using At = PeerAt;
+    using R = SaeResult;
+    const struct { At at; R result; unsigned calls, sent; } cases[] = {
+        {At::CommitRetry, R::Accepted, 1, 1}, {At::ConfirmRetry, R::Accepted, 1, 1},
+        {At::Poll, R::Accepted, 1, 1}, {At::Wait, R::Accepted, 1, 1},
+        {At::Batch, R::Accepted, 1, 1}, {At::NewCommit, R::Failed, 3, 3},
+        {At::Cancel, R::NotSent, 0, 0}, {At::Replace, R::NotSent, 0, 0},
+        {At::Stalled, R::NotSent, 0, 0}, {At::Refused, R::NotSent, 1, 0},
+        {At::ReplaceOnPoll, R::NotSent, 1, 1}, {At::Failed, R::Failed, 0, 0},
+    };
+    for (auto c : cases) {
+        queueJoin('A');
+        runQueueStep();
+        gWifi.activeConnGen = gWifi.activeConnReq.gen;
+        gWifi.sae.committed = true;
+        gWifi.saeConfirmTxLen = 64; // Left over from a previous exchange.
+        commits = confirmCalls = confirms = 0;
+        peerAt = c.at;
+        assert(wifiExchangeSae(gWifi.activeConnReq) == c.result);
+        assert(commits == 1 && confirmCalls == c.calls && confirms == c.sent);
+        if (c.at == At::Replace || c.at == At::ReplaceOnPoll) {
+            assert(opd2515_wifi_has_pending_connect());
+            runQueueStep();
+            assert(gWifi.activeConnReq.ssid[0] == 'B');
+        }
+        opd2515_wifi_req_disconnect();
+        runQueueStep();
+    }
+}
+
+// Compile the bridge callbacks with the same queue and observed event sinks.
+static struct Bridge {
+    IOLock *ioctlLock = &ioctlMutex;
+    OpdWifiRecovery recovery;
+    bool power = true, linkSuppressed = false, linkDownPosted = false, joinPending = false, enterpriseAssocAccepted = false;
+    uint32_t expectedJoinGen = 0, manualJoinGen = 0;
+    AssocDelivery assocDelivery;
+    AssocEvent27 assocEvTmp = {};
+    DriverAvailableEvent availEvTmp = {};
+    bool attached = true;
+    uint8_t event[548] = {};
+    size_t eventLen = 0;
+    int assocResult = kAssocPending;
+    unsigned down = 0, assoc = 0, linkUp = 0, linkOff = 0;
+    bool announceDriver = false;
+    unsigned available = 0, unavailable = 0, powerEvents = 0;
+    uint32_t scanning = 0;
+    uint64_t scanStartMs = 0;
+    bool keyed = false;
+    uint32_t connectionId = 0u;
+} gNet;
+static void ensureLocks() {}
+static void opd_wifi_fault_note(OpdFaultEvent, int) {}
+static void opd2515_wifi_forget_scan_coverage() {}
+static void postLinkDown(bool involuntary, int) {
+    assert(ioctlMutex && !gWifi.mutex);
+    if (!involuntary) assert(!opd2515_wifi_get_queued_join_gen() && opd2515_wifi_teardown_pending());
+    ++gNet.down;
+}
+
+static void sm8845_usbcon_printf(const char *fmt, ...) {
+    if (std::strstr(fmt, "ERROR:")) lastError = fmt;
+}
+static void opd_wifi_fault_note(OpdFaultEvent, uint32_t, int) {}
+static void opd2515_ethernet_wifi_speed(uint64_t) {}
+static void opd2515_wifi_awdl_radio_power(int) {}
+static void postEvent(uint32_t code, const void *payload, size_t len) {
+    assert(ioctlMutex);
+    if (code == 55) {
+        assert(payload && len == 248);
+        if (static_cast<const DriverAvailableEvent *>(payload)->available) ++gNet.available;
+        else ++gNet.unavailable;
+    }
+    if (code == kEvPowerChanged) ++gNet.powerEvents;
+    if (code != 9) return; // KEV_IEEE80211 association result
+    assert((!payload && !len) || (payload && len == sizeof(gNet.event)));
+    ++gNet.assoc;
+    gNet.eventLen = len;
+    if (len) memcpy(gNet.event, payload, len);
+}
+static void postLink(bool up) { assert(ioctlMutex); if (up) ++gNet.linkUp; else ++gNet.linkOff; }
+
+#include "../board/opd2515/package/Opd2515WifiNet.cpp"
 #undef OPD2515_WIFI_QUEUE_HOST_TEST
+
+static unsigned attachCalls;
+extern "C" void opd2515_wifi_net_attach() {
+    assert(!ioctlMutex && !recovering() && gWifi.autoInitDone && !gNet.attached);
+    ++attachCalls;
+    gNet.attached = true;
+}
+
+// OPPO ffca9066 WMI_MGMT_TX and OFFCHAN completion ownership, see
+// testWmiFrameSlots. Hold the completion while leaving HTC/CE available.
+static void testWmiFrameRecovery() {
+    using S = WmiFrameSlots;
+    const auto saved = gWifi;
+    const auto net = gNet;
+    bool publish = false;
+    auto *const lock = gTxPublishLock;
+    gTxPublishLock = &publish;
+    testingReadiness = true;
+    for (auto kind : {S::Sta, S::Awdl, S::Offchan}) {
+        gWifi = saved;
+        gNet = {};
+        gWifi.staState = OPD_STA_IDLE;
+        gWifi.awdlVdevUp = true;
+        auto &pool = kind == S::Offchan ? gWifi.offchanSlots : gWifi.mgmtSlots;
+        uint32_t next = 0, id = 0;
+        for (unsigned i = 0; i < (kind == S::Offchan ? 32u : 31u); ++i)
+            assert(pool.reserve(kind == S::Offchan ? S::Offchan : S::Awdl, next, id));
+        nowMs = creditAt = drains = 0;
+        if (kind == S::Sta) {
+            gWifi.activeConnGen = gWifi.queuedConnGen = 1;
+            gWifi.staState = OPD_STA_AUTH;
+            assert(wifiWaitWmi(wmiFrameLen(30, false), 1, 0, WmiWait::Management));
+            assert(pool.reserve(kind, next, id) && pool.full());
+            assert(!pool.reserve(S::Sta, next, id) && pool.blocked == S::Free); // A nonblocking reply.
+            // Neither cancellation nor an exhausted transport proves a slot stall.
+            assert(!wifiWaitWmi(wmiFrameLen(30, false), 2, 0, WmiWait::Management) && !nowMs);
+            assert(pool.blocked == S::Free);
+            creditAt = UINT32_MAX;
+            assert(!wifiWaitWmi(wmiFrameLen(30, false), 1, 0, WmiWait::Management) && nowMs == 50);
+            assert(pool.blocked == S::Free);
+            nowMs = drains = creditAt = 0;
+            gWifi.staState = OPD_STA_ASSOC;
+            assert(!wifiWaitWmi(wmiFrameLen(64, false), 1, 0, WmiWait::Management));
+            assert(nowMs == 200 && drains == 100 && !wifiFrameRecoveryNeeded());
+            uint32_t ignored;
+            assert(!pool.reserve(S::Awdl, next, ignored)); // Do not hide an ordered stall.
+            gWifi.staState = OPD_STA_IDLE;
+            assert(!wifiFrameRecoveryNeeded()); // Keep a working direct link.
+            pool.retireAwdl();
+            gWifi.awdlVdevUp = false;
+            // A same-channel hotspot can outlive a failed station join.
+            ApRuntime ap{};
+            testingAp = &ap;
+            ap.up = true;
+            assert(!wifiFrameRecoveryNeeded());
+            ap.up = false;
+            assert(wifiFrameRecoveryNeeded());
+            testingAp = nullptr;
+        } else {
+            gNet.power = false;
+            gWifi.awdlVdevUp = false;
+            assert(!wifiFrameRecoveryNeeded()); // Occupancy alone is not a failure.
+            gNet.power = true;
+            gWifi.awdlVdevUp = true;
+            assert(!pool.reserve(kind, next, id));
+            assert(!wifiFrameRecoveryNeeded()); // No bounce during AWDL.
+            pool.retireAwdl();
+            gWifi.awdlVdevUp = false;
+            assert(!wifiFrameRecoveryNeeded()); // An in-place STOP isn't radio-off.
+            for (auto sleep : {OpdWifiRecovery::Sleeping, OpdWifiRecovery::Waking}) {
+                gNet.recovery.sleep = sleep;
+                assert(opd2515_wifi_net_radio_off(true) && !wifiFrameRecoveryNeeded());
+            }
+            gNet.recovery.sleep = OpdWifiRecovery::Awake;
+            gNet.power = false;
+        }
+        for (auto state : {OPD_STA_UP, OPD_STA_KEYS, OPD_STA_AUTH, OPD_STA_ASSOC}) {
+            gWifi.staState = state;
+            assert(!wifiFrameRecoveryNeeded());
+        }
+        gWifi.staState = OPD_STA_IDLE;
+        for (auto *busy : {&gWifi.scanActive, &gWifi.pendDisconnect, &gWifi.pendScan.pending,
+                           &gWifi.pendConn.pending, &gWifi.vdevStarted, &gWifi.peerCreated, &gWifi.vdevUp,
+                           &gWifi.awdlEnabled, &gWifi.awdlVdevStarted, &gWifi.awdlDownOwed,
+                           &gWifi.awdlTarget.pending, &gWifi.awdlTarget.changing, &gSocAsleep}) {
+            *busy = true;
+            assert(!wifiFrameRecoveryNeeded());
+            *busy = false;
+        }
+        assert(gWifi.awdlReply.begin(AwdlOp::Stop));
+        assert(!wifiFrameRecoveryNeeded());
+        gWifi.awdlReply.clear();
+        gWifi.awdlReply.deferStop(nowMs);
+        assert(!wifiFrameRecoveryNeeded());
+        gWifi.awdlReply.stopped();
+        gSocWantAsleep = 1;
+        assert(!wifiFrameRecoveryNeeded());
+        gSocWantAsleep = 0;
+        assert(pool.release(id ^ 0x10000u).kind == S::Free);
+        assert(wifiFrameRecoveryNeeded() && !pool.canReserve(kind)); // No early DMA release.
+        if (kind == S::Sta) {
+            frameCompletion = [] { assert(gWifi.mgmtSlots.release(31).kind == S::Sta); };
+            assert(!wifiFrameRecoveryNeeded()); // A report queued on CE2 wins.
+            frameCompletion = nullptr;
+        } else {
+            assert(pool.release(id).kind == S::Retired);
+        }
+        assert(pool.canReserve(kind) && !wifiFrameRecoveryNeeded());
+        assert(pool.reserve(kind, next, id) && !wifiFrameRecoveryNeeded());
+    }
+    gTxPublishLock = lock;
+    testingReadiness = false;
+    nowMs = drains = 0;
+    gWifi = saved;
+    gNet = net;
+}
+
+// The worker owns the radio after the first boot attempt, even without en0.
+// Only an explicit retry can revive it. Attachment itself announces readiness.
+static void testFirstBringupRetry() {
+    for (bool ce : {false, true}) {
+        gNet = {};
+        gNet.attached = false;
+        gWifi.ceReady = ce;
+        gWifi.autoInitDone = false;
+        attachCalls = 0;
+        // Direct initialization is valid before the worker's first attempt.
+        wifiDebugBringup(true);
+        assert(debugInits == 1 && debugDumps == 1);
+        debugInits = debugDumps = 0;
+        wifiFinishBringup(false);
+        assert(gNet.recovery.offline() && !opd2515_wifi_net_retry_pending());
+        wifiDebugBringup(true);
+        assert(opd2515_wifi_net_retry_pending() && !debugInits && !debugDumps);
+        gNet.power = false;
+        gNet.recovery.setPower(false);
+        assert(gNet.recovery.offline() && !opd2515_wifi_net_retry_pending());
+        assert(opd2515_wifi_net_retry_offline() && gNet.power);
+        auto epoch = opd2515_wifi_net_begin_recovery();
+        wifiFinishBringup(false, &epoch);
+        assert(gNet.recovery.offline() && !recovering() && !attachCalls && !gWifi.autoInitDone);
+        assert(opd2515_wifi_net_retry_offline());
+        epoch = opd2515_wifi_net_begin_recovery();
+        gWifi.ceReady = true;
+        wifiFinishBringup(true, &epoch);
+        assert(gNet.attached && attachCalls == 1 && gNet.recovery.acceptsRequests(gNet.power));
+        assert(!gNet.available && !gNet.unavailable && !gNet.powerEvents);
+        epoch = opd2515_wifi_net_begin_recovery();
+        wifiFinishBringup(true, &epoch);
+        assert(attachCalls == 1 && gNet.available == 1 && gNet.powerEvents == 1);
+    }
+}
+
+// Exercise the actual sleep worker and bridge. HTC 6/7 and WMI IDs use the
+// independent Linux ath12k vectors in testWifiSuspendCommands().
+static void testSocWake() {
+    testingSleep = true;
+    gWifi.awdlVdevUp = gWifi.awdlVdevStarted = gWifi.awdlDownOwed = false;
+    gWifi.awdlReply = {};
+    gWifi.staState = OPD_STA_IDLE;
+    gWifi.scanActive = false;
+    gWifi.ceReady = gWifi.autoInitDone = true;
+    awdlAckAt = ceAt = 0;
+    auto start = [](unsigned reply = 6, bool powered = true) {
+        gNet = {};
+        gNet.power = powered;
+        gSocAsleep = pollFault = recoveryActive = rejectResume = failWake = false;
+        gSocWantAsleep = 0;
+        gSocDone.publish(OpdWifiSoc::Awake);
+        answerResume = true;
+        suspendAnswer = reply;
+        suspendPosts = resumePosts = idleOff = drains = creditAt = 0;
+        sleepStep = [] {
+            assert(!ioctlMutex);
+            if (opd2515_wifi_teardown_pending()) wifiDoDisconnect();
+            else wifiSocTick();
+        };
+    };
+    auto open = [] {
+        opd2515_wifi_net_on_client_opened();
+        IOLockLock(&ioctlMutex);
+        announceClientOpen();
+        IOLockUnlock(&ioctlMutex);
+    };
+    auto power = [](bool on) {
+        IOLockLock(&ioctlMutex);
+        setUserPower(on);
+        IOLockUnlock(&ioctlMutex);
+    };
+    for (unsigned reply : {6u, 7u, 0u}) {
+        start(reply);
+        gHtcEp0Last = 6; // A previous DONE is not this suspend's reply.
+        opd2515_wifi_net_sleep(1);
+        assert(socAsleep() && suspendPosts == 1);
+        creditAt = UINT32_MAX;
+        opd2515_wifi_net_sleep(0);
+        assert(!resumePosts && ringFaulted() == (reply == 6));
+        assert(idleOff == (reply != 6) && gNet.available == (reply != 6));
+    }
+    start(0);
+    creditAt = UINT32_MAX;
+    opd2515_wifi_net_sleep(1);
+    opd2515_wifi_net_sleep(0);
+    assert(!suspendPosts && !resumePosts && !ringFaulted() && gNet.available == 1);
+    start();
+    opd2515_wifi_net_sleep(1);
+    rejectResume = true;
+    opd2515_wifi_net_sleep(0);
+    open();
+    assert(ringFaulted() && !gNet.available && !idleOff && opd2515_wifi_soc_sleep(0));
+    start();
+    opd2515_wifi_net_sleep(1);
+    answerResume = false;
+    opd2515_wifi_net_sleep(0);
+    assert(!ringFaulted() && resumePosts == 1 && idleOff == 1 && gNet.available == 1);
+    start();
+    opd2515_wifi_net_sleep(1);
+    failWake = true;
+    opd2515_wifi_net_sleep(0);
+    assert(ringFaulted() && !resumePosts && !gNet.available);
+    start();
+    opd2515_wifi_net_on_client_opened();
+    opd2515_wifi_net_sleep(1);
+    assert(!gNet.announceDriver);
+    open();
+    assert(!gNet.available);
+    opd2515_wifi_net_sleep(0);
+    open();
+    assert(gNet.available == 2); // one wake, one genuinely new open
+    start(6, false);
+    opd2515_wifi_net_sleep(1);
+    power(true);
+    open();
+    assert(gNet.power && !gNet.available && !gNet.powerEvents);
+    sleepStep = nullptr;
+    opd2515_wifi_net_sleep(0); // caller times out, worker completes later
+    open();
+    assert(!gNet.available && socAsleep());
+    assert(!wifiSocTick() && gNet.available == 1 && gNet.powerEvents == 1);
+    // A late completion must not open the bridge after another sleep.
+    start();
+    opd2515_wifi_net_sleep(1);
+    const auto pump = sleepStep;
+    sleepStep = nullptr;
+    opd2515_wifi_net_sleep(0);
+    opd2515_wifi_net_sleep(1);
+    opd2515_wifi_net_wake_done();
+    open();
+    assert(!gNet.available && !gNet.recovery.acceptsRequests(true));
+    sleepStep = pump;
+    opd2515_wifi_net_sleep(0);
+    assert(gNet.available == 1 && resumePosts == 1);
+    // The next suspend has no reply. The previous DONE cannot force a reset.
+    opd2515_wifi_net_sleep(1);
+    creditAt = UINT32_MAX;
+    opd2515_wifi_net_sleep(0);
+    assert(!ringFaulted() && gNet.available == 2 && suspendPosts == 2 && resumePosts == 1);
+    // Disassociate after PM returns. Neither a repeated wake nor a late
+    // completion (SSR or the original worker) may undo that newer request.
+    for (bool recover : {true, false}) {
+        start();
+        opd2515_wifi_net_sleep(1);
+        if (recover) rejectResume = true;
+        else sleepStep = nullptr;
+        opd2515_wifi_net_sleep(0);
+        assert(ringFaulted() == recover && gNet.recovery.sleep == OpdWifiRecovery::Waking);
+        const auto epoch = recover ? opd2515_wifi_net_begin_recovery() : 0u;
+        IOLockLock(&ioctlMutex);
+        disconnectUser();
+        IOLockUnlock(&ioctlMutex);
+        const auto intent = gNet.recovery.intent;
+        opd2515_wifi_net_sleep(0);
+        if (recover) {
+            pollFault = false;
+            gSocDone.publish(OpdWifiSoc::Awake);
+            opd2515_wifi_net_end_recovery(epoch, true);
+        } else assert(!wifiSocTick());
+        open();
+        assert(gNet.recovery.sleep == OpdWifiRecovery::Awake && gNet.recovery.intent == intent);
+        assert(gNet.recovery.cancelled && gNet.linkSuppressed && !gNet.available && !gNet.powerEvents);
+        power(true);
+        open();
+        assert(!gNet.recovery.cancelled && gNet.available == 1 && gNet.powerEvents == 1);
+    }
+    for (bool early : {false, true}) for (bool ready : {false, true}) {
+        start();
+        opd2515_wifi_net_sleep(1);
+        power(true);
+        const auto epoch = opd2515_wifi_net_begin_recovery();
+        gSocAsleep = false;
+        gSocDone.publish(OpdWifiSoc::Awake);
+        if (early) opd2515_wifi_net_end_recovery(epoch, ready);
+        open();
+        assert(!gNet.available);
+        opd2515_wifi_net_sleep(0);
+        opd2515_wifi_net_end_recovery(epoch, ready);
+        opd2515_wifi_net_end_recovery(epoch, ready);
+        assert(gNet.available == ready && gNet.unavailable == !ready);
+        assert(!gNet.recovery.retryPending() && gNet.recovery.offline() == !ready);
+        assert(gNet.recovery.sleep == OpdWifiRecovery::Awake);
+        if (!ready) {
+            power(true);
+            assert(gNet.recovery.retryPending());
+            const auto retry = opd2515_wifi_net_begin_recovery();
+            opd2515_wifi_net_end_recovery(epoch, true);
+            assert(!gNet.available && gNet.recovery.current(retry));
+            opd2515_wifi_net_end_recovery(retry, true);
+            assert(gNet.available == 1 && !gNet.recovery.retryPending());
+        }
+    }
+    // The radio restart straddles a whole sleep/wake cycle. Paying the
+    // outstanding "driver gone" notification must also reopen admission.
+    for (bool tell : {true, false}) {
+        start();
+        sleepStep = nullptr;
+        gNet.recovery.tell = tell;
+        const auto epoch = opd2515_wifi_net_begin_recovery();
+        assert(gNet.recovery.gone == tell);
+        opd2515_wifi_net_sleep(1);
+        opd2515_wifi_net_sleep(0);
+        assert(gNet.recovery.sleep == OpdWifiRecovery::Waking);
+        opd2515_wifi_net_end_recovery(epoch, true);
+        if (opd2515_wifi_teardown_pending()) wifiDoDisconnect();
+        assert(!wifiSocTick());
+        assert(gNet.unavailable == tell && gNet.available == 1 && gNet.powerEvents == 1);
+        assert(!gNet.recovery.gone && !gNet.linkSuppressed && gNet.recovery.acceptsRequests(true));
+    }
+    testingSleep = false;
+    sleepStep = nullptr;
+}
+
+static void checkAssocEvent(bool modern, uint32_t result, const uint8_t *bssid);
+
+static void testRetiringLinkLoss() {
+    enum Case { Active, Queued, Dequeued, Cancelled, Manual, Recovery };
+    for (auto scenario : {Active, Queued, Dequeued, Cancelled, Manual, Recovery}) {
+        gNet = {};
+        queueJoin('A');
+        runQueueStep();
+        gWifi.activeConnGen = gWifi.activeConnReq.gen;
+        if (scenario != Active) queueJoin('B');
+        gNet.expectedJoinGen = opd2515_wifi_get_queued_join_gen();
+        gNet.joinPending = scenario != Active && scenario != Manual && scenario != Cancelled;
+        if (scenario == Dequeued) runQueueStep();  // B dequeued, draining A
+        if (scenario == Manual) gNet.manualJoinGen = gNet.expectedJoinGen;
+        const uint32_t epoch = scenario == Recovery ? opd2515_wifi_net_begin_recovery() : 0u;
+        if (scenario == Cancelled) opd2515_wifi_req_disconnect();
+        onLinkLost(1);
+        const bool waiting = scenario == Queued || scenario == Dequeued;
+        assert(gNet.joinPending == waiting && gNet.linkSuppressed == !waiting);
+        assert(gNet.down == (waiting ? 0u : 1u));
+        if (scenario == Recovery) {
+            checkAssocEvent(true, kAssocFailed, nullptr);
+            assert(gNet.recovery.finish(epoch, true, gNet.power, gNet.linkSuppressed));
+            recoveryActive = false;
+        } else {
+            assert(!gNet.assoc);
+        }
+        if (scenario == Manual) assert(gNet.manualJoinGen == gNet.expectedJoinGen);
+        opd2515_wifi_req_disconnect();
+        runQueueStep();
+    }
+
+    // Interleaved KICKOUT/ROAM during VDEV_RESTART wait followed by recovery,
+    // plus direct recovery on a live link with no prior KICKOUT and no pending join:
+    //   mode 0: KICKOUT then recovery (no new join)      -> down == 1 (deduplicated)
+    //   mode 1: join B queued before KICKOUT, recovery   -> down == 1 + join B failed
+    //   mode 2: KICKOUT then join B queued, recovery     -> down == 2 + join B failed
+    //   mode 3: direct recovery on live link (no KICKOUT)-> down == 1 (begin_recovery's linkSuppressed must not suppress!)
+    for (int mode : {0, 1, 2, 3}) {
+        gNet = {};
+        queueJoin('A');
+        runQueueStep();
+        gWifi.activeConnGen = gWifi.activeConnReq.gen;
+        gNet.expectedJoinGen = gWifi.activeConnGen;
+        if (mode == 1) {
+            queueJoin('B');
+            finishJoinAdmission(0, true, false);
+        }
+        if (mode != 3) {
+            onLinkLost(4); // KICKOUT/ROAM arrives while FollowIo::answer() drains WMI events
+            assert(gNet.down == (mode == 1 ? 0u : 1u));
+        }
+        if (mode == 2) {
+            queueJoin('B');
+            finishJoinAdmission(0, true, false);
+        }
+        const uint32_t epoch = opd2515_wifi_net_begin_recovery();
+        assert(gNet.linkSuppressed);
+        onLinkLost(1); // recoverWifi() runs after RESTART timeout / fatal fault
+        if (mode == 0 || mode == 3) {
+            assert(gNet.down == 1u && !gNet.assoc && gNet.linkSuppressed && gNet.linkDownPosted);
+        } else {
+            assert(gNet.down == (mode == 1 ? 1u : 2u) && !gNet.joinPending && gNet.linkSuppressed && gNet.linkDownPosted);
+            checkAssocEvent(true, kAssocFailed, nullptr);
+        }
+        assert(gNet.recovery.finish(epoch, true, gNet.power, gNet.linkSuppressed));
+        recoveryActive = false;
+        opd2515_wifi_req_disconnect();
+        runQueueStep();
+    }
+    // After a prior link-down and reconnect (UI or manual), a subsequent direct recovery must notify link-down again.
+    {
+        gNet = {};
+        queueJoin('A');
+        runQueueStep();
+        gWifi.activeConnGen = gWifi.activeConnReq.gen;
+        gNet.expectedJoinGen = gWifi.activeConnGen;
+        onLinkLost(4);
+        assert(gNet.down == 1u && gNet.linkDownPosted);
+        queueJoin('B');
+        finishJoinAdmission(0, true, false);
+        assert(!gNet.linkDownPosted);
+        runQueueStep();
+        gWifi.activeConnGen = gWifi.activeConnReq.gen;
+        gWifi.doneConnGen = gWifi.activeConnGen;
+        onConnectDone(OPD_WIFI_RES_OK);
+        assert(!gNet.joinPending && !gNet.linkDownPosted);
+        const uint32_t epoch = opd2515_wifi_net_begin_recovery();
+        onLinkLost(1);
+        assert(gNet.down == 2u && gNet.linkDownPosted);
+        assert(gNet.recovery.finish(epoch, true, gNet.power, gNet.linkSuppressed));
+        recoveryActive = false;
+        opd2515_wifi_req_disconnect();
+        runQueueStep();
+    }
+}
+
+static opd2515_awdl::AwdlPost rawResult;
+static bool rawLocked;
+static bool wifiSendMgmtFrameOnVdev(uint32_t id, const uint8_t *frame, uint32_t len, uint32_t freq,
+                                   bool awdl, uint16_t *, bool *blocked) {
+    assert(id == 1 && awdl && freq == 5220 && len == 40 && frame[0] == 0xd0);
+    rawLocked = gWifi.mutex;
+    *blocked = rawResult == opd2515_awdl::AwdlPost::Busy;
+    return rawResult == opd2515_awdl::AwdlPost::Sent;
+}
+
+static void testRawActionSequence() {
+    using opd2515_awdl::AwdlPost;
+    const uint8_t dst[6] = {2, 4};
+    uint8_t body[16] = {};
+    body[6] = opd2515_awdl::kAwdlSubtypeMif;
+    body[8] = body[12] = 1; // Caller already supplied timestamps.
+    gWifi.awdl.tx80211Seq = 4095;
+    for (auto result : {AwdlPost::Busy, AwdlPost::Rejected, AwdlPost::Sent}) {
+        rawResult = result;
+        rawLocked = false;
+        bool busy = false;
+        const bool sent = wifiAwdlSendRawActionBody(dst, 0, body, sizeof(body), &busy);
+        assert(sent == (result == AwdlPost::Sent) && busy == (result == AwdlPost::Busy));
+        assert(gWifi.awdl.tx80211Seq == 4095 + sent && gWifi.awdl.txMifTotal == unsigned(sent));
+        assert(rawLocked && !gWifi.mutex && opd2515_wmi::rdLe16(gWifi.awdlTxFrameBuf + 22) == 0xfff0);
+        assert(!memcmp(gWifi.awdlTxFrameBuf + 24, body, sizeof(body)));
+    }
+    body[8] = body[12] = 0;
+    bool busy = false;
+    assert(wifiAwdlSendRawActionBody(dst, 0, body, sizeof(body), &busy));
+    assert(!busy && gWifi.awdl.tx80211Seq == 4097 && opd2515_wmi::rdLe16(gWifi.awdlTxFrameBuf + 22) == 0);
+    assert(opd2515_wmi::rdLe32(gWifi.awdlTxFrameBuf + 32) == 1000);
+    assert(opd2515_wmi::rdLe32(gWifi.awdlTxFrameBuf + 36) == 1000);
+}
+
+static void drainDisconnect() {
+    opd2515_wifi_req_disconnect();
+    runQueueStep();
+}
+
+static uint32_t resetAndDequeueJoin(uint8_t id) {
+    gNet = {};
+    queueJoin(id);
+    runQueueStep();
+    return gWifi.activeConnReq.gen;
+}
+
+static void testBlockedJoinDrain() {
+    // A synchronous scan can finish without a single intervening worker tick.
+    // A missed snapshot on return still gets its ordinary START budget.
+    using R = opd_awdl_watch::Receipt;
+    auto &r = opd_awdl_watch::receipt;
+    const auto savedTime = nowMs;
+    r = {};
+    assert(r.pause(100 * R::Ms, 42, 5180) && r.beginStop(120 * R::Ms, true));
+    r.stopped(true, 200 * R::Ms);
+    r.systemRequest(R::Traffic, 164, 250 * R::Ms);
+    gNet = {};
+    queueJoin('A');
+    nowMs = 2250;
+    runQueueStep();
+    assert(!r.wakeBlocked(2250 * R::Ms) && r.wakeAt == 250 * R::Ms);
+    assert(!r.wakeBlocked(3749 * R::Ms) && r.wakeBlocked(3750 * R::Ms));
+    r = {};
+    nowMs = savedTime;
+    const auto current = gWifi.activeConnReq;
+    assert(activateJoinAfterDrain(gWifi, current.gen, [] { assert(false); }));
+    gWifi.peerCreated = true;
+    queueJoin('B');
+    runQueueStep();
+    const auto next = gWifi.activeConnReq;
+    assert(!activateJoinAfterDrain(gWifi, next.gen, [] { gWifi.pendDisconnect = true; }));
+    assert(gWifi.activeConnGen == current.gen);
+    assert(retainJoinDuringClose(gWifi, next) && gWifi.pendConn.gen == next.gen);
+    // A stalled close still has a chance to finish. Once recovery needs
+    // Stage6, release just the serial wait and keep the request for recovery.
+    const auto seq = gWifi.connDoneSeq;
+    unsigned elapsed = 0;
+    const auto result = waitForManualJoin(next.gen, [&] { return wifiManualJoinStatus(next.gen, seq); },
+        [&](unsigned ms) { elapsed += ms; wifiYieldJoinWait(); });
+    assert(elapsed == 50 && !result.gen && gWifi.connDoneSeq == seq && gWifi.pendConn.pending);
+    queueJoin('C');
+    const auto c = gWifi.pendConn.gen;
+    assert(wifiManualJoinStatus(c, seq).gen == c && !wifiManualJoinStatus(next.gen, seq).gen);
+    wifiYieldJoinWait(); // A new Stage6 waiter can also block the same recovery.
+    assert(!wifiManualJoinStatus(c, seq).gen && gWifi.pendConn.pending && gWifi.pendConn.gen == c);
+    assert(!retainJoinDuringClose(gWifi, next) && gWifi.pendConn.ssid[0] == 'C');
+    opd2515_wifi_req_disconnect();
+    assert(!retainJoinDuringClose(gWifi, next));
+    gWifi.peerCreated = false;
+    runQueueStep();
+
+    // Recovery owns the one failure event for a retained replacement.
+    // The previous connection's BSSID must not escape in that event.
+    queueJoin('D');
+    runQueueStep();
+    const auto waiting = gWifi.activeConnReq;
+    gWifi.pendDisconnect = true;
+    assert(retainJoinDuringClose(gWifi, waiting));
+    gNet.expectedJoinGen = waiting.gen;
+    gNet.joinPending = true;
+    gNet.assocDelivery.begin(true);
+    const auto epoch = opd2515_wifi_net_begin_recovery();
+    gWifi.pendConn.pending = false;
+    onLinkLost(1);
+    checkAssocEvent(true, kAssocFailed, nullptr);
+    assert(!gNet.joinPending && gNet.down == 1);
+    assert(gNet.recovery.finish(epoch, true, gNet.power, gNet.linkSuppressed));
+    recoveryActive = false;
+    drainDisconnect();
+}
+
+static void testJoinDrainOwnership() {
+    enum Change { Keep, Replace, Cancel };
+    for (auto change : {Keep, Replace, Cancel}) {
+        const auto a = resetAndDequeueJoin('A');
+        assert(activateJoinAfterDrain(gWifi, a, [] { assert(false); }));
+        gWifi.vdevUp = change == Keep;
+        gWifi.peerCreated = change == Replace;
+        gWifi.vdevStarted = change == Cancel;
+        queueJoin('B');
+        runQueueStep();
+        const auto b = gWifi.activeConnReq.gen;
+        gNet.expectedJoinGen = b;
+        gNet.joinPending = true;
+        unsigned drains = 0;
+        const bool activated = activateJoinAfterDrain(gWifi, b, [&] {
+            ++drains;
+            onLinkLost(1);  // A's callback must not consume B's waiter.
+            assert(gNet.joinPending && !gNet.assoc && !gNet.down);
+            assert(opd2515_wifi_get_active_join_gen() == a);
+            if (change == Replace) queueJoin('C');
+            if (change == Cancel) opd2515_wifi_req_disconnect();
+        });
+        assert(drains == 1 && activated == (change == Keep));
+        assert(opd2515_wifi_get_active_join_gen() == (activated ? b : a));
+        assert(opd2515_wifi_has_pending_connect() == (change == Replace));
+        gWifi.vdevUp = gWifi.peerCreated = gWifi.vdevStarted = false;
+        drainDisconnect();
+    }
+}
+
+static void testSerialLeaveOrdering() {
+    enum Case { Queued, Dequeued, Accepted };
+    for (auto scenario : {Queued, Dequeued, Accepted}) {
+        gNet = {};
+        queueJoin('A');
+        const auto a = opd2515_wifi_get_queued_join_gen();
+        gNet.joinPending = true;
+        gNet.expectedJoinGen = a;
+        if (scenario != Queued) {
+            runQueueStep();
+            gWifi.activeConnGen = a;
+        }
+        if (scenario == Accepted) onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED);
+        assert(gNet.assoc == (scenario == Accepted ? 1u : 0u));
+        serialLeave = true;
+        opd2515_wifi_net_on_manual_leave();
+        serialLeave = false;
+        assert(!ioctlMutex && !gNet.joinPending && gNet.down == 1 && !opd2515_wifi_has_pending_connect());
+        assert(!gNet.enterpriseAssocAccepted && !gNet.expectedJoinGen);
+        assert(gNet.assoc == 1 && gNet.assocResult == kAssocFailed);
+        opd2515_wifi_net_on_manual_leave();
+        assert(gNet.assoc == 1 && gNet.assocResult == kAssocFailed);
+        runQueueStep();
+        queueJoin('B');
+        assert(opd2515_wifi_get_queued_join_gen() != a);
+        runQueueStep();
+    }
+}
 
 static void testDisconnectOrdering() {
     queueJoin('A');
@@ -2519,7 +5579,632 @@ static void testDisconnectOrdering() {
     runQueueStep();
     assert(started == "BCD" && !opd2515_wifi_has_pending_connect());
 }
+
+// #185 covers cancellation before dequeue. While SCANNING (< AUTH), SET 20
+// can also replace a dequeued join without first requesting a disconnect.
+static void testDirectedJoinCancellation() {
+    enum class At { During, Completion, Stop };
+    struct Request { bool disconnect; bool replace; };
+    const Request actions[] = {{false, false}, {true, false}, {false, true}, {true, true}};
+    for (At at : {At::During, At::Completion, At::Stop}) {
+        for (auto action : actions) {
+            started.clear();
+            queueJoin('A');
+            runQueueStep();
+            const uint32_t gen = gWifi.activeConnReq.gen;
+            assert(started == "A" && joinRequestCurrent(gen));
+            auto inject = [&] {
+                assert(!gWifi.mutex);
+                if (action.disconnect) opd2515_wifi_req_disconnect();
+                if (action.replace) queueJoin('B');
+            };
+            unsigned polls = 0, stops = 0;
+            gWifi.scanActive = true;
+            const bool current = waitForDirectedJoinScan(gen, gWifi.scanActive,
+                [&](uint32_t ms) {
+                    assert(ms == 5 && !gWifi.mutex);
+                    ++polls;
+                    if (at == At::Completion) gWifi.scanActive = false;
+                    if (polls == 1 && at != At::Stop) inject();
+                },
+                [&](uint32_t ms) {
+                    assert(ms == 500 && !gWifi.mutex);
+                    ++stops;
+                    if (at == At::Stop) inject();
+                    gWifi.scanActive = false;
+                });
+            const bool cancelled = action.disconnect || action.replace;
+            const bool early = at == At::Completion || (at == At::During && cancelled);
+            assert(current == !cancelled);
+            assert(polls == (early ? 1u : 900u));
+            assert(stops == (at == At::Completion ? 0u : 1u));
+            assert(!gWifi.scanActive);
+            assert(opd2515_wifi_has_pending_connect() == action.replace);
+            assert(opd2515_wifi_teardown_pending() == action.disconnect);
+            runQueueStep();
+            assert(started == (action.replace ? "AB" : "A"));
+            assert(!opd2515_wifi_has_pending_connect() && !opd2515_wifi_teardown_pending());
+        }
+    }
+}
+// A replacement owns both the terminal callback and the serial wait. A's
+// failure must not release B, including at non-zero generation wraparound.
+static void testManualJoinOrdering() {
+    for (uint32_t start : {0u, UINT32_MAX - 1u}) {
+        gWifi.nextConnGen = start;
+        queueJoin('A');
+        runQueueStep();
+        const uint32_t a = gWifi.activeConnReq.gen;
+        queueJoin('B');
+        const uint32_t b = opd2515_wifi_get_queued_join_gen();
+        assert(b && b != a);
+        uint32_t owner = b;
+        const uint32_t prevSeq = gWifi.connDoneSeq;
+        unsigned sleeps = 0;
+        auto result = waitForManualJoin(b, [&] { return wifiManualJoinStatus(b, prevSeq); }, [&](uint32_t ms) {
+            assert(ms == 50u && !gWifi.mutex && ++sleeps <= 2u);
+            if (sleeps == 1) {
+                gWifi.lastConnResult = OPD_WIFI_RES_FAIL;
+                gWifi.doneConnGen = a;
+                ++gWifi.connDoneSeq;
+                assert(!takeManualJoin(owner, a) && !takeManualJoin(owner, 0) && owner == b);
+                runQueueStep();
+                assert(gWifi.activeConnReq.gen == b);
+            } else {
+                gWifi.lastConnResult = OPD_WIFI_RES_OK;
+                gWifi.staState = OPD_STA_UP;
+                gWifi.doneConnGen = b;
+                ++gWifi.connDoneSeq;
+                assert(takeManualJoin(owner, b) && !takeManualJoin(owner, b));
+            }
+        });
+        assert(sleeps == 2 && result.gen == b && result.result == OPD_WIFI_RES_OK && result.state == OPD_STA_UP);
+    }
+    queueJoin('B');
+    const uint32_t gen = opd2515_wifi_get_queued_join_gen(), seq = gWifi.connDoneSeq;
+    auto read = [&] { return wifiManualJoinStatus(gen, seq); };
+    unsigned elapsed = 0;
+    auto timeout = waitForManualJoin(gen, read, [&](uint32_t ms) { elapsed += ms; });
+    assert(elapsed == 12000 && timeout.gen == gen && timeout.result < 0);
+    auto replaced = waitForManualJoin(gen, read, [](uint32_t) { queueJoin('C'); });
+    assert(!replaced.gen && replaced.result < 0);
+    opd2515_wifi_req_disconnect();
+    queueJoin('D'); // D was accepted after the disconnect, before the worker drained it.
+    const uint32_t d = opd2515_wifi_get_queued_join_gen();
+    assert(wifiManualJoinStatus(d, seq).gen == d);
+    opd2515_wifi_req_disconnect();
+    assert(!wifiManualJoinStatus(d, seq).gen);
+    runQueueStep();
+}
+
+static void testManualCancellationLifetime() {
+    for (bool dequeued : {false, true}) {
+        queueJoin('A');
+        if (dequeued) runQueueStep();
+        const uint32_t gen = opd2515_wifi_get_queued_join_gen();
+        const uint32_t seq = gWifi.connDoneSeq;
+        opd2515_wifi_req_disconnect();
+        runQueueStep();
+        assert(!opd2515_wifi_teardown_pending());
+        assert(!wifiManualJoinStatus(gen, seq).gen);
+    }
+}
+
+static void testManualInternalFailure() {
+    queueJoin('A');
+    runQueueStep();
+    const auto gen = gWifi.activeConnReq.gen;
+    const auto seq = gWifi.connDoneSeq;
+    // Internal failure schedules cleanup along with its terminal result.
+    gWifi.pendDisconnect = true;
+    gWifi.lastConnResult = OPD_WIFI_RES_FAIL;
+    gWifi.doneConnGen = gen;
+    ++gWifi.connDoneSeq;
+    // Even a matching completion cannot be read without the queue lock.
+    IOLock *const lock = gWifi.lock;
+    gWifi.lock = nullptr;
+    const auto unavailable = wifiManualJoinStatus(gen, seq);
+    gWifi.lock = lock;
+    assert(!unavailable.gen && unavailable.result < 0 && unavailable.state == OPD_STA_IDLE);
+    for (int n = 0; n < 2; ++n) {
+        const auto result = wifiManualJoinStatus(gen, seq);
+        assert(result.gen == gen && result.result == OPD_WIFI_RES_FAIL);
+        runQueueStep();
+    }
+}
+
+static void testIntermediateJoinOwnership() {
+    queueJoin('A');
+    runQueueStep();
+    gWifi.activeConnGen = gWifi.activeConnReq.gen;
+    const auto a = opd2515_wifi_get_active_join_gen();
+    assert(acceptIntermediateJoin(a, a, true, false));
+    assert(!acceptIntermediateJoin(a, a, true, true));  // already notified
+    assert(!acceptIntermediateJoin(a, a, false, false));
+    assert(hasJoinOwner(a, 0, true) && hasJoinOwner(a, a, false));
+    assert(!hasJoinOwner(a, 0, false));
+    queueJoin('B');
+    const auto b = opd2515_wifi_get_queued_join_gen();
+    assert(!acceptIntermediateJoin(a, a, true, false));
+    assert(!acceptIntermediateJoin(a, b, true, false));
+    assert(!hasJoinOwner(a, a, false) && hasJoinOwner(b, 0, true));
+    opd2515_wifi_req_disconnect();
+    runQueueStep();
+    assert(!hasJoinOwner(b, b, true));
+    assert(!acceptIntermediateJoin(b, b, true, false));
+}
+
+static void testPreparedJoinIdentity() {
+    // The worker populated A's identity, then lost ownership before starting
+    // it. An unmatched B must not inherit A's address in its result event.
+    struct Identity {
+        bool gotPeerCreateConf = true;
+        uint32_t peerCreateStatus = 0u;
+        uint8_t connBssid[6] = {2, 1, 2, 3, 4, 5};
+        uint8_t connSsid[32] = {'A'};
+        uint8_t connSsidLen = 1;
+        uint16_t connFreqMhz = 5180;
+        int16_t connRssiDbm = -45;
+        // Opaque occupancy markers only. No live session material.
+        uint8_t wpa2 = 1, sae = 1, saeRxState = 1, enterprisePmk[2] = {1, 1};
+        uint16_t connAid = 1;
+        bool connEnterprise = true, enterpriseMskPending = true, enterpriseMskReady = true;
+        uint8_t connAkm = 0, enterpriseMskLen = 1;
+        bool connPmf = true, connH2e = true, connHasAkmPsk = true;
+        bool connHe = true, connHe160 = true, connHasHeCap = true, connVht80 = true;
+        uint32_t connHeCap = 1, connHeOps = 1;
+        uint8_t connBwMhz = 160;
+        void checkCleared() const {
+            assert(!wpa2 && !sae && !saeRxState && !enterprisePmk[0] && !enterprisePmk[1]);
+            assert(!connAid && !connEnterprise && connAkm == opd2515_wpa2::kRsnAkmPsk);
+            assert(!enterpriseMskPending && !enterpriseMskReady && !enterpriseMskLen);
+            assert(!connPmf && !connH2e && !connHasAkmPsk);
+            assert(!connHe && !connHe160 && !connHasHeCap && !connHeCap && !connHeOps);
+            assert(connBwMhz == 20 && connVht80);
+        }
+    };
+    enum At { Matched, KeysReady, Yielding };
+    struct Action { bool disconnect, replace; };
+    const Action actions[] = {{false, false}, {true, false}, {false, true}, {true, true}};
+    for (auto at : {Matched, KeysReady, Yielding}) for (auto action : actions) {
+        queueJoin('A');
+        runQueueStep();
+        const uint32_t gen = gWifi.activeConnReq.gen;
+        Identity sta;
+        clearPreparedJoin(sta); // A previous attempt may have exited before the final check.
+        sta.checkCleared();
+        assert(!sta.connBssid[5] && !sta.connSsid[0] && !sta.connSsidLen && !sta.connFreqMhz && !sta.connRssiDbm);
+        sta = {};
+        assert(!discardSupersededJoin(gen, sta));
+        assert(sta.wpa2 && sta.sae && sta.connHe && sta.connBwMhz == 160);
+        assert(sta.connBssid[5] == 5 && sta.connSsid[0] == 'A' && sta.connFreqMhz == 5180);
+        // The hotspot must keep its channel and client if A has already been superseded.
+        opd2515_ap::Core ap = {};
+        ap.clients[0].state = opd2515_ap::kUp;
+        ap.clients[0].fwPeer = true;
+        memcpy(ap.clients[0].mac, sta.connBssid, 6);
+        if (at != Matched) sta.connFreqMhz = 5745;
+        uint32_t queued = gen;
+        auto inject = [&] {
+            assert(!gWifi.mutex);
+            if (action.disconnect) opd2515_wifi_req_disconnect();
+            if (action.replace) queueJoin('B');
+            queued = opd2515_wifi_get_queued_join_gen();
+        };
+        std::string calls;
+        bool paused = false;
+        auto makeRoom = [&](uint32_t mhz) {
+            assert(!gWifi.mutex);
+            calls += 'R';
+            paused = opd2515_ap::mustLeave(true, true, mhz, opd2515_ap::apChannel(5745), {});
+        };
+        auto yield = [&](const uint8_t *mac) {
+            assert(!gWifi.mutex);
+            calls += 'Y';
+            if (!paused) assert(ap.yield(mac).dropPeer);
+            if (at == Yielding) inject();
+        };
+        if (at == Matched) inject();
+        if (prepareJoinChannel(gen, sta, makeRoom)) {
+            if (at == KeysReady) inject();
+            uint8_t cmd[0x2c];
+            if (prepareJoinPeer(gen, sta, cmd, yield)) {
+                assert(!sta.gotPeerCreateConf && sta.peerCreateStatus == 0xffu);
+                assert(!memcmp(cmd + 8, sta.connBssid, 6));
+                calls += 'P';
+            }
+        }
+        if (!action.disconnect && !action.replace) {
+            assert(calls == "RYP" && paused == (at == Matched));
+            assert(ap.stats.gaveWay == (paused ? 0u : 1u));
+            continue;
+        }
+        assert(!paused && calls == (at == Matched ? "" : at == KeysReady ? "R" : "RY"));
+        assert(ap.count(opd2515_ap::kUp) == (at == Yielding ? 0u : 1u));
+        sta.checkCleared();
+        assert(opd2515_wifi_get_queued_join_gen() == queued && opd2515_wifi_teardown_pending() == action.disconnect);
+        for (auto v : sta.connBssid) assert(!v);
+        for (auto v : sta.connSsid) assert(!v);
+        assert(!sta.connSsidLen && !sta.connFreqMhz && !sta.connRssiDbm);
+        assert(opd2515_wifi_has_pending_connect() == action.replace);
+        runQueueStep();
+        if (action.replace) assert(gWifi.activeConnReq.ssid[0] == 'B');
+    }
+}
+
+// 26C5035r event layout. Check the posted bytes, not the bridge's scratch object.
+static void checkAssocEvent(bool modern, uint32_t result, const uint8_t *bssid) {
+    assert(gNet.assoc == 1 && gNet.eventLen == (modern ? 548u : 0u));
+    if (!modern) return;
+    uint8_t expected[548] = {};
+    memcpy(expected + 0x214, &result, sizeof(result));
+    expected[0x218] = 1;
+    if (bssid) {
+        memcpy(expected, bssid, 6);
+        memcpy(expected + 0x21c, bssid, 6);
+    }
+    assert(!memcmp(gNet.event, expected, sizeof(expected)));
+}
+
+static void testAssociationEventDuringRecovery() {
+    // An enterprise acceptance already posted event 9. A pending ordinary
+    // join still needs one failure. Both need a link-down indication.
+    for (bool modern : {false, true}) for (bool accepted : {false, true}) {
+        gNet.expectedJoinGen = gWifi.activeConnGen = resetAndDequeueJoin('A');
+        gNet.assocDelivery.begin(modern);
+        gNet.joinPending = true;
+        if (accepted) onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED);
+        assert(gNet.assoc == (accepted ? 1u : 0u));
+        const auto epoch = opd2515_wifi_net_begin_recovery();
+        assert(recovering() && gNet.recovery.current(epoch));
+        assert(gNet.unavailable == 1 && gNet.recovery.gone);
+        onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED); // late intermediate result
+        assert(gNet.assoc == (accepted ? 1u : 0u));
+        onLinkLost(1);
+        // The nonzero status stub deliberately models a stale address during recovery.
+        checkAssocEvent(modern, accepted ? kAssocOk : kAssocFailed, accepted ? currentBssid : nullptr);
+        assert(gNet.down == 1 && gNet.assocResult == kAssocFailed);
+        if (!accepted) assert(gNet.assocDelivery.query(gNet.assocResult) == kAssocFailed);
+        assert(!gNet.joinPending && !gNet.enterpriseAssocAccepted);
+        assert(gNet.recovery.finish(epoch, true, gNet.power, gNet.linkSuppressed));
+        recoveryActive = false;
+        drainDisconnect();
+    }
+}
+
+static void testRejectedHandoff() {
+    // The admission decision is made after the old connection has drained.
+    auto admit = [](uint8_t id, bool modern) {
+        IOLockLock(gNet.ioctlLock);
+        int rc = opd2515_wifi_req_connect_ex(&id, 1, nullptr, nullptr, 0, false);
+        finishJoinAdmission(rc, modern, false);
+        IOLockUnlock(gNet.ioctlLock);
+        return rc;
+    };
+    enum State { Waiting, Accepted, Lost, LiveUi, LiveManual, Replace };
+    for (bool modern : {false, true}) for (auto state : {Waiting, Accepted, Lost, LiveUi, LiveManual, Replace}) {
+        gNet = {};
+        const uint8_t a = 'A';
+        if (state == LiveManual) assert(opd2515_wifi_net_manual_join(&a, 1, nullptr, 0));
+        else assert(admit(a, modern) == 0);
+        runQueueStep();
+        const auto gen = gWifi.activeConnGen = gWifi.doneConnGen = gWifi.activeConnReq.gen;
+        if (state == Accepted) onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED);
+        if (state == Lost) {
+            onLinkLost(1);
+            checkAssocEvent(modern, kAssocFailed, currentBssid);
+        }
+        if (state != LiveUi && state != LiveManual) {
+            opd2515_wifi_req_disconnect();
+            onConnectDone(OPD_WIFI_RES_FAIL); // A is stale during B's drain.
+            runQueueStep();
+        }
+        gWifi.dpReady = state == Replace;
+        assert(admit('B', !modern) == (state == Replace ? 0 : ENETDOWN));
+        if (state == Replace) {
+            assert(gNet.joinPending && gNet.expectedJoinGen != gen && !gNet.assoc);
+            runQueueStep();
+        } else if (state == LiveUi || state == LiveManual) {
+            assert(gNet.expectedJoinGen == gen && !gNet.assoc);
+            assert(gNet.joinPending == (state == LiveUi));
+            assert(gNet.manualJoinGen == (state == LiveManual ? gen : 0u));
+        } else {
+            assert(!gNet.joinPending && !gNet.expectedJoinGen && !gNet.manualJoinGen);
+            assert(admit('B', !modern) == ENETDOWN);
+            assert(gNet.assoc == 1); // No second event after acceptance, loss, or a retry.
+        }
+        gWifi.dpReady = true;
+        if (state == Waiting) {
+            checkAssocEvent(modern, kAssocFailed, nullptr);
+            const uint8_t m = 'M';
+            const auto serial = opd2515_wifi_net_manual_join(&m, 1, nullptr, 0);
+            assert(serial);
+            runQueueStep();
+            gWifi.activeConnGen = gWifi.doneConnGen = serial;
+            onConnectDone(OPD_WIFI_RES_OK);
+            for (int i = 0; i < 2; ++i)
+                assert(gNet.assocDelivery.query(gNet.assocResult) == (modern ? kAssocOk : kAssocFailed));
+            assert(admit('C', !modern) == 0);
+            gWifi.doneConnGen = gen;
+            onConnectDone(OPD_WIFI_RES_FAIL);
+            assert(gNet.joinPending && gNet.assoc == 1 && gNet.assocDelivery.query(gNet.assocResult) == kAssocPending);
+        }
+        opd2515_wifi_req_disconnect();
+        runQueueStep();
+    }
+}
+
+static void testUiCancellationDelivery() {
+    enum Action { Cancel, PowerOff, AcceptedCancel, AcceptedTakeover };
+    for (bool modern : {false, true}) for (auto action : {Cancel, PowerOff, AcceptedCancel, AcceptedTakeover}) {
+        gNet = {};
+        const bool accepted = action == AcceptedCancel || action == AcceptedTakeover;
+        queueJoin('A');
+        IOLockLock(gNet.ioctlLock);
+        finishJoinAdmission(0, modern, false);
+        IOLockUnlock(gNet.ioctlLock);
+        if (accepted) {
+            runQueueStep();
+            gWifi.activeConnGen = gWifi.activeConnReq.gen;
+            onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED);
+            assert(gNet.assoc == 1 && gNet.assocResult == kAssocOk);
+        }
+        if (action != AcceptedTakeover) {
+            IOLockLock(gNet.ioctlLock);
+            gNet.power = action != PowerOff;
+            disconnectUser();
+            IOLockUnlock(gNet.ioctlLock);
+            runQueueStep();
+        }
+        const uint8_t id = 'B';
+        const auto b = opd2515_wifi_net_manual_join(&id, 1, nullptr, 0);
+        assert(b && gNet.assocResult == kAssocFailed && !gNet.joinPending);
+        checkAssocEvent(modern, accepted ? kAssocOk : kAssocFailed, accepted ? currentBssid : nullptr);
+        runQueueStep();
+        gWifi.activeConnGen = gWifi.doneConnGen = b;
+        onConnectDone(OPD_WIFI_RES_OK);
+        assert(gNet.assoc == 1 && gNet.assocResult == kAssocOk);
+        if (!accepted)
+            assert(gNet.assocDelivery.query(gNet.assocResult) == (modern ? kAssocOk : kAssocFailed));
+        queueJoin('C');
+        IOLockLock(gNet.ioctlLock);
+        finishJoinAdmission(0, !modern, false);
+        assert(gNet.assocDelivery.query(gNet.assocResult) == kAssocPending);
+        disconnectUser();
+        IOLockUnlock(gNet.ioctlLock);
+        runQueueStep();
+    }
+}
+
+static bool detached() {
+    IOLockLock(gWifi.lock);
+    const bool result = wifiAwdlDetachedLocked();
+    IOLockUnlock(gWifi.lock);
+    return result;
+}
+
+static void testDetachedAfterRejectedJoin() {
+    const auto saved = gWifi;
+    const auto before = started;
+    gWifi.staState = OPD_STA_IDLE;
+    gWifi.vdevStarted = gWifi.vdevUp = gWifi.peerCreated = false;
+    gWifi.staClose = {};
+    gWifi.awdlFreqMhz = 5745;
+    assert(detached());
+    queueJoin('A');
+    assert(!detached());
+    runQueueStep();
+    assert(started == before + 'A');
+    gWifi.connFreqMhz = 5180; // failed candidate is still available to the callback
+    assert(detached());
+    gWifi.staState = OPD_STA_SCANNING;
+    assert(detached());
+    gWifi.staState = OPD_STA_IDLE;
+    gWifi.awdlStaMhz = 5180;
+    assert(!detached());
+    opd2515_wifi_req_disconnect();
+    assert(!detached());
+    runQueueStep();
+    assert(detached() && !gWifi.awdlStaMhz);
+    opd2515_wifi_req_disconnect();
+    assert(!detached()); // no published frequency, but leave is still queued
+    runQueueStep();
+    assert(detached());
+    gWifi.staState = OPD_STA_UP;
+    gWifi.vdevStarted = gWifi.vdevUp = gWifi.peerCreated = true;
+    gWifi.awdlStaMhz = gWifi.connFreqMhz = 5180;
+    assert(!detached());
+    gWifi.awdlStaMhz = gWifi.connFreqMhz = gWifi.awdlFreqMhz;
+    assert(!detached());
+    gWifi = saved;
+    started = before;
+}
+
+static void testSerialCancelQuery() {
+    const struct { int result; uint32_t query; } cases[] = {
+        {OPD_WIFI_RES_OK, kAssocOk}, {OPD_WIFI_RES_TIMEOUT, kAssocTimeout},
+        {OPD_WIFI_RES_BAD_KEY, kAssocBadKey},
+    };
+    enum Cancel { Replace, Leave, Recovery };
+    for (bool modern : {false, true}) for (auto cancel : {Replace, Leave, Recovery}) for (const auto &entry : cases) {
+        gNet = {};
+        gNet.assocDelivery.begin(modern);
+        memset(&gNet.assocEvTmp, 0xa5, sizeof(gNet.assocEvTmp));
+        queueJoin('A');
+        gNet.expectedJoinGen = opd2515_wifi_get_queued_join_gen();
+        gNet.joinPending = true;
+        if (cancel == Leave) {
+            opd2515_wifi_net_on_manual_leave();
+            runQueueStep();
+        } else if (cancel == Recovery) {
+            runQueueStep();
+            gWifi.activeConnGen = gWifi.activeConnReq.gen;
+            const auto epoch = opd2515_wifi_net_begin_recovery();
+            onLinkLost(1);
+            assert(gNet.recovery.finish(epoch, true, gNet.power, gNet.linkSuppressed));
+            recoveryActive = false;
+            checkAssocEvent(modern, kAssocFailed, nullptr);
+        }
+        const uint8_t id = 'B';
+        const auto b = opd2515_wifi_net_manual_join(&id, 1, nullptr, 0);
+        assert(b && gNet.assoc == 1 && gNet.assocResult == kAssocFailed);
+        checkAssocEvent(modern, kAssocFailed, nullptr);
+        runQueueStep();
+        gWifi.activeConnGen = gWifi.doneConnGen = b;
+        onConnectDone(entry.result);
+        assert(gNet.assoc == 1 && uint32_t(gNet.assocResult) == entry.query);
+        checkAssocEvent(modern, kAssocFailed, nullptr);
+        // Modern notifications carry their own value. Legacy readers may
+        // first ask after B has finished, and can read the result twice.
+        for (int i = 0; i < 2; ++i)
+            assert(gNet.assocDelivery.query(gNet.assocResult) == (modern ? entry.query : kAssocFailed));
+        IOLockLock(gNet.ioctlLock);
+        queueJoin('C');
+        finishJoinAdmission(0, !modern, false);
+        IOLockUnlock(gNet.ioctlLock);
+        assert(gNet.assocDelivery.query(gNet.assocResult) == kAssocPending);
+        runQueueStep();
+        gWifi.activeConnGen = gWifi.doneConnGen = gWifi.activeConnReq.gen;
+        onConnectDone(OPD_WIFI_RES_BAD_KEY);
+        assert(gNet.assoc == 2 && gNet.assocDelivery.query(gNet.assocResult) == kAssocBadKey);
+    }
+}
+
+static void leaveCompletedJoin(int result, int afterLeave) {
+    assert(!gNet.joinPending && gNet.assocResult == result);
+    const auto events = gNet.assoc;
+    for (int i = 0; i < 2; ++i) {
+        opd2515_wifi_net_on_manual_leave();
+        // Leave clears success to the baseline GET value (0). It must not
+        // replace an error or send a second association result.
+        assert(gNet.assocResult == afterLeave && gNet.assoc == events);
+        runQueueStep();
+        assert(!opd2515_wifi_teardown_pending() && gNet.assocResult == afterLeave);
+    }
+}
+
+static void testJoinTimeoutDrain() {
+    for (const uint32_t start : {0u, UINT32_MAX}) for (bool completed : {false, true}) {
+        gNet = {};
+        const uint8_t b = 'B';
+        const uint32_t gen = opd2515_wifi_net_manual_join(&b, 1, nullptr, 0);
+        assert(gen);
+        runQueueStep();
+        gWifi.activeConnGen = gen;
+        gWifi.connDoneSeq = start;
+        gWifi.doneConnGen = gen; // An old numeric match alone is not a new completion.
+        gWifi.lastConnResult = OPD_WIFI_RES_FAIL;
+        bool drained = false;
+        if (completeJoinTimeoutAfterDrain(gWifi, [&] {
+                assert(!drained);
+                drained = true;
+                if (completed) {
+                    gWifi.lastConnResult = OPD_WIFI_RES_BAD_KEY;
+                    gWifi.doneConnGen = gen;
+                    ++gWifi.connDoneSeq;
+                    onConnectDone(OPD_WIFI_RES_BAD_KEY);
+                }
+            })) onConnectDone(OPD_WIFI_RES_TIMEOUT);
+        assert(drained && gWifi.connDoneSeq == start + 1u && gWifi.doneConnGen == gen);
+        assert(wifiManualJoinStatus(gen, start).result == (completed ? OPD_WIFI_RES_BAD_KEY : OPD_WIFI_RES_TIMEOUT));
+        assert(gNet.assocResult == (completed ? kAssocBadKey : kAssocTimeout));
+        assert(gNet.linkOff == 1 && !gNet.manualJoinGen && !gNet.assoc);
+        opd2515_wifi_req_disconnect();
+        runQueueStep();
+    }
+}
+
+static void testTerminalJoinOwnership() {
+    // A final result may be delivered during timeout teardown. A later
+    // timeout for that same generation has no waiter left to complete.
+    for (bool modern : {false, true}) for (bool manual : {false, true}) {
+        gNet.expectedJoinGen = gWifi.activeConnGen = gWifi.doneConnGen = resetAndDequeueJoin('A');
+        gNet.assocDelivery.begin(modern);
+        gNet.joinPending = true;
+        if (manual) {
+            onConnectDone(OPD_WIFI_RES_OK);
+            const uint8_t b = 'B';
+            assert(opd2515_wifi_net_manual_join(&b, 1, nullptr, 0));
+            runQueueStep();
+            gWifi.activeConnGen = gWifi.doneConnGen = gWifi.activeConnReq.gen;
+        }
+        onConnectDone(OPD_WIFI_RES_BAD_KEY);
+        assert(gNet.assoc == 1 && gNet.linkOff == 1 && gNet.assocResult == kAssocBadKey);
+        onConnectDone(OPD_WIFI_RES_TIMEOUT);
+        assert(gNet.assocDelivery.query(gNet.assocResult) == kAssocBadKey);
+        assert(gNet.linkOff == 1 && !gNet.joinPending && !gNet.manualJoinGen);
+        checkAssocEvent(modern, manual ? kAssocOk : kAssocBadKey, currentBssid);
+        drainDisconnect();
+    }
+}
+
+static void testRealCompletionAndManualJoin() {
+    gNet = {};
+    gWifi.staState = OPD_STA_IDLE;
+    queueJoin('A');
+    runQueueStep();
+    const auto a = gWifi.activeConnReq.gen;
+    gWifi.activeConnGen = gNet.expectedJoinGen = a;
+    gNet.joinPending = true;
+    const uint8_t id = 'B';
+    gNet.recovery.sleep = OpdWifiRecovery::Sleeping;
+    assert(!opd2515_wifi_net_manual_join(&id, 1, nullptr, 0));
+    gNet.recovery.sleep = OpdWifiRecovery::Awake;
+    gWifi.dpReady = false;
+    assert(!opd2515_wifi_net_manual_join(&id, 1, nullptr, 0));
+    gWifi.dpReady = true;
+    assert(gNet.expectedJoinGen == a && gNet.joinPending && !gNet.assoc && !gNet.manualJoinGen);
+    const auto seq = gWifi.connDoneSeq;
+    const auto b = opd2515_wifi_net_manual_join(&id, 1, nullptr, 0);
+    assert(b && b != a && gNet.expectedJoinGen == b && gNet.manualJoinGen == b);
+    assert(gNet.assoc == 1 && !gNet.joinPending);
+    gWifi.doneConnGen = a;
+    onConnectDone(OPD_WIFI_RES_FAIL);
+    onConnectDone(OPD_WIFI_RES_OK);
+    assert(gNet.manualJoinGen == b && !gNet.linkUp && gNet.assoc == 1);
+    runQueueStep();
+    gWifi.activeConnGen = gWifi.doneConnGen = b;
+    gWifi.lastConnResult = OPD_WIFI_RES_OK;
+    gWifi.staState = OPD_STA_UP;
+    ++gWifi.connDoneSeq;
+    onConnectDone(OPD_WIFI_RES_OK);
+    assert(gNet.linkUp == 1 && gNet.connectionId == 1 && !gNet.manualJoinGen && gNet.assoc == 1);
+    assert(wifiManualJoinStatus(b, seq).result == OPD_WIFI_RES_OK);
+    leaveCompletedJoin(kAssocOk, kAssocPending);
+    gNet = {};
+    gWifi.staState = OPD_STA_IDLE;
+    queueJoin('C');
+    runQueueStep();
+    gNet.expectedJoinGen = gWifi.activeConnGen = gWifi.activeConnReq.gen;
+    gNet.joinPending = true;
+    onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED);
+    onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED);
+    assert(gNet.assoc == 1 && gNet.joinPending && !gNet.linkUp);
+    gWifi.doneConnGen = gWifi.activeConnGen;
+    onConnectDone(OPD_WIFI_RES_OK);
+    assert(gNet.linkUp == 1 && gNet.assoc == 1 && !gNet.joinPending);
+    leaveCompletedJoin(kAssocOk, kAssocPending);
+
+    const struct { int result, before, after; } cases[] = {
+        {OPD_WIFI_RES_OK, kAssocOk, kAssocPending},
+        {OPD_WIFI_RES_BAD_KEY, kAssocBadKey, kAssocBadKey},
+        {OPD_WIFI_RES_TIMEOUT, kAssocTimeout, kAssocTimeout},
+    };
+    for (const auto &entry : cases) {
+        gNet = {};
+        queueJoin('D');
+        runQueueStep();
+        gNet.expectedJoinGen = gWifi.activeConnGen = gWifi.doneConnGen = gWifi.activeConnReq.gen;
+        gNet.joinPending = true;
+        onConnectDone(entry.result);
+        assert(gNet.assoc == 1);
+        checkAssocEvent(true, entry.before, currentBssid);
+        leaveCompletedJoin(entry.before, entry.after);
+    }
+}
 } // namespace wifi_queue_test
+
+uint64_t opd_awdl_watch::timestamp() { return wifi_queue_test::nowMs * Receipt::Ms; }
 
 static void testJoinBssSelection() {
     constexpr uint64_t now = 400000;
@@ -3088,37 +6773,44 @@ static void testBssPrimaryChannelAndBleed() {
 }
 
 static void testAwdlQuiesceDuringRestart() {
-    // The configure slot as opd2515_wifi_awdl_configure() fills it and the worker consumes it after recovery.
-    struct Slot { bool pending; int enable; uint32_t mode; };
-    auto quiesce = [](Slot &s, bool up) {
-        return opdAwdlQuiesce(up, [&](int enable, uint32_t mode) { s = {true, enable, mode}; });
+    // Keep the two upstream #251 orderings, with the same target as the Wi-Fi worker.
+    opd2515_awdl::AwdlTarget s{};
+    auto quiesce = [&](bool up) {
+        return opdAwdlQuiesce(up, [&](int enable, uint32_t mode) { s.request(enable && mode); });
     };
-    auto resume = [](Slot &s, bool up) {
-        bool hasMac = false;
-        s.pending = opdWifiResumeAwdl(up, s.pending, s.enable, s.mode, hasMac);
+    auto resume = [&]() {
+        if (opdWifiResumeAwdl(s.pending, s.want)) s.invalidate();
     };
-    auto starts = [](const Slot &s) { return s.pending && s.enable && s.mode; };
-
-    Slot s{false, 1, 1}; // AWDL runs, WPSS faults, then Wi-Fi goes off or the system sleeps while no interface is up
-    resume(s, true);
-    assert(starts(s));
-    assert(!quiesce(s, false) && s.pending && !starts(s));
-    s = {false, 1, 1}; // the stop comes before recoverWifi() looks at the slot
-    assert(quiesce(s, true));
-    resume(s, true);
-    assert(s.pending && !starts(s));
+    auto start = [&]() {
+        s.request(true);
+        s.pending = false;
+        s.complete(s.generation, true);
+        assert(s.ticket());
+    };
+    start();
+    resume();
+    assert(s.pending && s.want && !s.ticket());
+    assert(!quiesce(false) && s.pending && !s.want);
+    start();
+    assert(quiesce(true));
+    resume();
+    assert(s.pending && !s.want && !s.ticket());
+    assert(s.stopping());
+    s.pending = false; // worker claimed and completed OFF
+    assert(!s.stopping());
+    s.defer(s.generation); // unposted or incomplete
+    assert(s.stopping());
+    s.request(true);
+    assert(!s.stopping()); // later ON supersedes the wait
 }
 
 static void testWifiRecovery() {
     using Recovery = OpdWifiRecovery;
     bool suppressed = true;
-    bool hasMac = true;
-    assert(!opdWifiResumeAwdl(false, false, 1, 1, hasMac));
-    assert(opdWifiResumeAwdl(true, false, 1, 1, hasMac) && !hasMac); // retain rotated MAC
-    assert(!opdWifiResumeAwdl(true, false, 0, 0, hasMac));
-    hasMac = true;
-    assert(opdWifiResumeAwdl(true, true, 1, 1, hasMac) && hasMac); // newer config wins
-    assert(opdWifiResumeAwdl(true, true, 0, 0, hasMac)); // pending stop remains queued
+    assert(opdWifiResumeAwdl(false, true)); // including failure while START was in flight
+    assert(!opdWifiResumeAwdl(false, false));
+    assert(opdWifiResumeAwdl(true, true));
+    assert(opdWifiResumeAwdl(true, false)); // pending stop remains queued
 
     {
         Recovery m;
@@ -3390,9 +7082,282 @@ static void testConsoleLineInLog() {
     for (const char *other : { "stats", "temp", "status", "leave", "joined", "scan 5180", "ps on" }) assert(std::strcmp(opd2515_wmi::loggedConsoleLine(other), other) == 0);
 }
 
+// Ethernet A is still queued when the peer appears, vanishes or changes
+// channel schedule. B for the same address must not pass A on another path.
+static void testAwdlPendingData() {
+    assert(awdlQueuedDataUsesTcl(0u, true, true, false, true));
+    assert(awdlQueuedDataUsesTcl(0u, false, true, true, true));
+    assert(!awdlQueuedDataUsesTcl(0u, true, false, false, true)); // not configured
+    assert(!awdlQueuedDataUsesTcl(0u, true, true, true, true));   // sparse, cross-channel
+    assert(!awdlQueuedDataUsesTcl(0u, true, true, false, false)); // listening elsewhere
+    assert(!awdlQueuedDataUsesTcl(1u, true, true, false, true));  // forced WMI
+    assert(!awdlQueuedDataUsesTcl(2u, true, false, false, true)); // forced TCL still needs a peer
+    using Path = AwdlDataPath;
+    using namespace opd2515_awdl;
+    struct Frame { uint16_t len; uint8_t frame[64]; };
+    struct Queues {
+        uint32_t awdlDataTxMode = 0;
+        AwdlWakeQueueMeta awdlWakeMeta;
+        AwdlTxQueue<2> awdlOffTx, awdlDefer;
+        Frame pendAwdlOffTx[2] = {}, awdlDeferQ[2] = {};
+    } q;
+    AwdlTxCounters tally;
+    const uint8_t peer[] = {2, 3, 4, 5, 6, 7}, other[] = {2, 3, 4, 5, 6, 8};
+    auto enqueue = [&](auto &fifo, Frame *buf, const uint8_t *dst) {
+        const auto i = fifo.push();
+        assert(i >= 0);
+        buf[i].len = kAwdlRawDataHdrLen;
+        memcpy(buf[i].frame + 4, dst, 6); // IEEE 802.11 QoS Addr1
+    };
+    enqueue(q.awdlOffTx, q.pendAwdlOffTx, peer);
+    assert(!q.awdlOffTx.finish(0, AwdlPost::Busy, tally));
+    assert(awdlDataPath(q, peer, false, true, false) == Path::Offchan);
+    assert(awdlDataPath(q, peer, true, true, true) == Path::Offchan);
+    assert(awdlDataPath(q, peer, false, true, true, true) == Path::Offchan);
+    assert(awdlDataPath(q, other, true, true, false) == Path::Tcl);
+    assert(q.awdlOffTx.finish(0, AwdlPost::Sent, tally));
+    assert(awdlDataPath(q, peer, false, true, false) == Path::Tcl);
+    enqueue(q.awdlOffTx, q.pendAwdlOffTx, other);
+    enqueue(q.awdlOffTx, q.pendAwdlOffTx, peer); // wrapped tail
+    assert(awdlDataPath(q, peer, true, true, false) == Path::Offchan);
+    q.awdlOffTx.reset(tally);
+    assert(q.awdlWakeMeta.pushSlot(peer, 90) == 0);
+    assert(awdlDataPath(q, peer, true, false, false) == Path::Wake);
+    q.awdlWakeMeta.resetAll(&tally);
+    assert(awdlDataPath(q, peer, true, true, true) == Path::Wake);
+    assert(awdlDataPath(q, peer, false, true, true, true) == Path::Wake);
+    assert(awdlDataPath(q, peer, false, true, true, false) == Path::Tcl);
+    assert(awdlDataPath(q, peer, false, true, false, true) == Path::Tcl);
+    assert(awdlDataPath(q, peer, false, false, true, true) == Path::Offchan);
+    enqueue(q.awdlDefer, q.awdlDeferQ, peer);
+    assert(awdlDataPath(q, peer, false, true, true, true) == Path::Defer);
+    assert(awdlDataPath(q, other, false, true, true, true) == Path::Defer);
+    assert(awdlDataPath(q, peer, true, true, true) == Path::Defer);
+    assert(awdlDataPath(q, peer, true, false, false) == Path::Defer);
+    assert(awdlDataPath(q, other, true, false, false) == Path::Offchan);
+    q.awdlDefer.reset(tally);
+    q.awdlDataTxMode = 2;
+    assert(awdlDataPath(q, peer, true, false, false) == Path::Defer);
+    assert(awdlDataPath(q, peer, true, true, true) == Path::Tcl);
+    assert(awdlDataPath(q, kAwdlBcast, false, false, false) == Path::Tcl);
+    assert(awdlDataPath(q, peer, false, true, true, true) == Path::Tcl);
+    q.awdlDataTxMode = 1;
+    assert(awdlDataPath(q, peer, false, true, true, true) == Path::Offchan);
+
+    uint64_t first = 0;
+    awdlPostTimed(4500, first, [] { return false; });
+    assert(!first);
+    awdlPostTimed(4503, first, [] { return true; });
+    assert(first == 4503);
+}
+
+static void testAwdlIdlePause() {
+    using R = opd_awdl_watch::Receipt;
+    constexpr uint64_t ms = 1000000;
+    R r{};
+    assert(!r.live() && !r.resume(0) && !r.pause(0, 0, 5180));
+    const auto begin = [&] {
+        r = {};
+        assert(r.pause(100 * ms, 42, 5180));
+        assert(r.run == 42 && r.view.state == R::Pending);
+        assert(!r.pause(110 * ms, 99, 5220));
+        assert(r.beginStop(120 * ms, true));
+    };
+    const auto park = [&] {
+        begin();
+        r.stopped(true, 200 * ms);
+        assert(r.paused() && r.view.stoppedAt == 200 * ms);
+    };
+    const auto wake = [&](uint64_t at) {
+        assert(r.beginWake(at) && !r.beginWake(at + ms));
+        r.view.startAt = at;
+        r.view.upAt = at + 64 * ms;
+        r.finished(true, r.view.upAt);
+        assert(!r.live() && r.view.state == R::Done);
+    };
+    const auto airdrop = [&](uint64_t at) { r.systemRequest(R::Airdrop, 120, at); };
+
+    // _airdrop._tcp during Pending, Stopping, Paused, Waking and exact deadline races.
+    assert(r.pause(100 * ms, 42, 5180));
+    airdrop(101 * ms);
+    assert(r.view.state == R::Cancelled && r.view.reason == R::Activity && !r.beginStop(102 * ms, true));
+    for (bool stopping : {false, true}) {
+        begin();
+        if (stopping) airdrop(150 * ms);
+        r.stopped(true, 200 * ms);
+        if (!stopping) airdrop(210 * ms);
+        const auto first = (stopping ? 150 : 210) * ms;
+        r.systemRequest(R::Asquic, 120, 211 * ms);
+        assert(!strcmp(r.requestText(), "airdrop+") && r.view.nativeAt == first && r.view.native == 120);
+        assert(r.view.reason == R::Activity && r.wakeAt == first && r.beginWake(212 * ms));
+        airdrop(213 * ms);
+        assert(!r.beginWake(214 * ms) && r.wakeAt == first && r.view.nativeAt == first);
+    }
+    const auto deadline = 200 * ms + R::Window;
+    park(); r.systemRequest(R::Resolve, 120, deadline); airdrop(deadline);
+    assert(r.beginWake(deadline) && r.view.reason == R::Activity && r.first == R::Resolve);
+    park(); airdrop(deadline);
+    assert(r.beginWake(deadline) && r.view.reason == R::Activity && r.first == R::Airdrop);
+    park();
+    assert(r.beginWake(deadline));
+    airdrop(deadline);
+    assert(r.view.reason == R::Timeout && !r.first && !r.view.nativeAt);
+
+    // The 25 second limit starts at confirmed STOP.
+    park();
+    assert(!r.wakeBeforeScan());
+    assert(!r.pause(25000 * ms, 42, 5180) && !r.beginWake(25199 * ms));
+    wake(25200 * ms);
+    assert(r.view.reason == R::Timeout && !r.view.nativeAt);
+    r.expire(55000 * ms);
+    assert(!r.live() && !r.pause(55263 * ms, 42, 5180));
+    assert(r.pause(55264 * ms, 42, 5180) && !r.view.nativeAt && !r.view.stoppedAt);
+    assert(r.resume(55265 * ms) && !r.live() && !r.beginStop(55266 * ms, true));
+
+    // Section 8: traffic registration preceded asquic by 9878 ms.
+    park();
+    r.systemRequest(R::Traffic, 164, 1000 * ms);
+    assert(r.view.reason == R::Activity && r.wakeAt == 1000 * ms);
+    r.systemRequest(R::Asquic, 120, 1001 * ms);
+    wake(1002 * ms);
+    r.systemRequest(R::Asquic, 120, 10878 * ms);
+    assert(r.first == R::Traffic && r.view.native == 164 && r.view.nativeAt == 1000 * ms);
+    assert(r.view.upAt - r.view.startAt == 64 * ms);
+    for (auto request : {R::Asquic, R::Airdrop, R::Browse, R::Resolve, R::Sync}) {
+        park();
+        r.systemRequest(request, request == R::Sync ? 117 : 120, 300 * ms);
+        r.input(R::Action, 301 * ms);
+        assert(r.first == request && r.view.nativeAt == 300 * ms);
+        wake(301 * ms);
+    }
+    park(); assert(r.resume(400 * ms)); wake(400 * ms);
+    assert(!r.view.nativeAt && !r.resume(500 * ms));
+    park(); r.input(R::Data, 250 * ms);
+    assert(!r.view.nativeAt && r.view.dataAt == 250 * ms);
+    wake(250 * ms);
+    begin();
+    r.systemRequest(R::Traffic, 164, 150 * ms); // overlaps STOP
+    r.stopped(true, 200 * ms);
+    assert(r.beginWake(200 * ms));
+    r.view.startAt = 200 * ms;
+    r.finished(false, 600 * ms, true);
+    assert(r.waitingReply && r.failedAt - r.view.startAt == 400 * ms);
+    assert(!r.live() && r.view.state == R::Failed && r.view.reason == R::Start && !r.view.upAt);
+    begin(); r.stopped(false, 130 * ms);
+    assert(!r.live() && r.view.reason == R::Stop);
+    park();
+    r.systemRequest(R::Asquic, 120, 250 * ms);
+    assert(!r.wakeBlocked(1749 * ms) && r.wakeBlocked(1750 * ms));
+    assert(r.view.reason == R::Blocked && !r.live() && !r.view.upAt && !r.beginWake(1800 * ms));
+    assert(!r.waitingReply && r.failedAt == 1750 * ms);
+    // Scan / key exchange in flight must not consume START's Fresh budget.
+    park();
+    r.systemRequest(R::Asquic, 120, 250 * ms);
+    assert(r.wakeBeforeScan());
+    r.expire(2250 * ms, true);
+    assert(!r.wakeBlocked(2251 * ms) && r.wakeAt == 250 * ms);
+    auto stuck = r;
+    assert(!stuck.wakeBlocked(3749 * ms) && stuck.wakeBlocked(3750 * ms));
+    wake(2300 * ms);
+    auto &sta = wifi_queue_test::gWifi;
+    const auto savedState = sta.staState;
+    const bool savedScan = sta.scanActive;
+    sta.scanActive = false;
+    park();
+    r.systemRequest(R::Traffic, 164, 250 * ms);
+    sta.staState = OPD_STA_KEYS;
+    r.expire(2250 * ms, wifi_queue_test::wifiAwdlStaBusy());
+    assert(!r.wakeBlocked(2250 * ms) && r.wakeAt == 250 * ms);
+    sta.staState = OPD_STA_UP;
+    r.expire(2251 * ms, wifi_queue_test::wifiAwdlStaBusy());
+    stuck = r;
+    assert(!stuck.wakeBlocked(3749 * ms) && stuck.wakeBlocked(3750 * ms));
+    wake(2251 * ms);
+    sta.staState = savedState;
+    sta.scanActive = savedScan;
+    park(); assert(!r.wakeBlocked(300 * ms) && r.view.reason == R::Unsafe); wake(400 * ms);
+    park(); r.cancel(R::Reset); assert(!r.beginWake(300 * ms) && !r.live());
+    park(); assert(!r.beginWake(270 * ms));
+    r.input(R::Action, 280 * ms);
+    assert(r.view.actionAt == 280 * ms && !r.view.nativeAt);
+    wake(281 * ms);
+    r = {};
+    assert(r.pause(0, 42, 5180));
+    r.systemRequest(R::Traffic, 164, ms);
+    assert(!r.beginStop(2 * ms, true) && !r.live());
+    assert(r.pause(3 * ms, 42, 5180) && !r.beginStop(1503 * ms, true) && !r.live());
+    std::puts("PASS: AWDL idle pause, AirDrop races, 25s timeout, auto off, errors and 30s hold");
+}
+
+static void testAwdlParkedTicket() {
+    // A temporary radio stop leaves the original system link installed.
+    // The producer can retain a frame, never ring a hardware doorbell.
+    opd2515_awdl::AwdlTarget target{};
+    target.request(true);
+    const auto run = target.generation;
+    target.pending = false;
+    target.complete(run, true);
+    assert(target.queueTicket(0, 0) == run);
+    target.ready = 0;
+    assert(!target.queueTicket(run, run));  // ordinary teardown
+    target.rotating = true;
+    assert(target.queueTicket(run, run) == run && !target.ticket() && !target.canPost(run, nullptr));
+    assert(!target.queueTicket(0, run) && !target.queueTicket(run, 0));
+    assert(!target.queueTicket(run + 1, run + 1) && !target.queueTicket(run, run + 1));
+    target.changing = true;
+    assert(!target.queueTicket(run, run));
+    target.changing = false;
+    target.pending = true;
+    assert(!target.queueTicket(run, run));
+    target.pending = false;
+    target.failed = true;
+    assert(!target.queueTicket(run, run));
+    target.failed = false;
+    target.request(false);
+    assert(!target.queueTicket(run, run) && !target.ticket());
+}
+
 int main() {
+    testAwdlIdlePause();
+    testAwdlParkedTicket();
+    testAwdlPendingData();
     testWifiSuspendCommands();
+    wifi_queue_test::testWmiFrameRecovery();
+    wifi_queue_test::testMgmtRxSubmission();
+    wifi_queue_test::testWorkerGates();
+    wifi_queue_test::testRekeyOrder();
+    wifi_queue_test::testEapolTimeout();
+    wifi_queue_test::testJoinDeadline();
+    wifi_queue_test::testApTransport();
+    wifi_queue_test::testAwdlJoinWaits();
+    wifi_queue_test::testAwdlStopDuringRekey();
+    wifi_queue_test::testDeferredRadioDown();
+    wifi_queue_test::testHotspotHandoff();
+    wifi_queue_test::testAwdlTargetDuringJoin();
+    wifi_queue_test::testDebugReadiness();
     wifi_queue_test::testDisconnectOrdering();
+    wifi_queue_test::testSaeConfirmOrdering();
+    wifi_queue_test::testDirectedJoinCancellation();
+    wifi_queue_test::testManualJoinOrdering();
+    wifi_queue_test::testManualCancellationLifetime();
+    wifi_queue_test::testManualInternalFailure();
+    wifi_queue_test::testIntermediateJoinOwnership();
+    wifi_queue_test::testPreparedJoinIdentity();
+    wifi_queue_test::testRetiringLinkLoss();
+    wifi_queue_test::testRawActionSequence();
+    wifi_queue_test::testBlockedJoinDrain();
+    wifi_queue_test::testJoinDrainOwnership();
+    wifi_queue_test::testSerialLeaveOrdering();
+    wifi_queue_test::testAssociationEventDuringRecovery();
+    wifi_queue_test::testRejectedHandoff();
+    wifi_queue_test::testUiCancellationDelivery();
+    wifi_queue_test::testDetachedAfterRejectedJoin();
+    wifi_queue_test::testSerialCancelQuery();
+    wifi_queue_test::testJoinTimeoutDrain();
+    wifi_queue_test::testTerminalJoinOwnership();
+    wifi_queue_test::testRealCompletionAndManualJoin();
+    wifi_queue_test::testFirstBringupRetry();
+    wifi_queue_test::testSocWake();
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();
     testConsoleLineInLog();
@@ -3411,6 +7376,16 @@ int main() {
     testAuthTxTracker();
     testBssChannelGrid();
     testBssPrimaryChannelAndBleed();
+    testTxDoorbell();
+    testWmiPeerServices();
+    testAwdlCommandReplies();
+    testMgmtCompletionOwner();
+    testWmiFrameSlots();
+    testWmiPreflightLengths();
+    testStaStartReply();
+    testStaCloseAndWait();
+    testRxMgmtPending();
+    testHtcWireCredits();
     testCeHtcWmiWire();
     testDpAndHttCodecs();
     testWpa2And80211Loopback();
@@ -3419,6 +7394,7 @@ int main() {
     testHttAddbaAndReoCmd();
     testWpa3Interop();
     testWpa3SaePmfAndHe160();
+    testDebugHandoff();
     testWifiFirstFault();
     testWifiDiagAndVrmAgg();
     testIfOutputCountsEachByteOnce();

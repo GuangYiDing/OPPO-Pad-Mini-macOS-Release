@@ -7,6 +7,19 @@
 #include <errno.h>
 #endif
 
+// MMIO must open before RESUME can be sent. Publish completion separately.
+// Only a DONE observed during this SUSPEND makes posting RESUME mandatory.
+struct OpdWifiSoc {
+    enum State { Awake, Changing, Released, Suspended };
+    unsigned state = Awake;
+    void publish(State next) { __atomic_store_n(&state, unsigned(next), __ATOMIC_RELEASE); }
+    unsigned get() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE); }
+    bool done(bool sleep) const {
+        const unsigned s = get();
+        return sleep ? s == Released || s == Suspended : s == Awake;
+    }
+};
+
 // Serialized by WifiNet's ioctlLock. The caller owns the actual power switch.
 // No stored network identity, credentials or synthetic association state.
 struct OpdWifiRecovery {
@@ -22,12 +35,13 @@ public:
     bool cancelled = false;
     bool tell = true;    // macOS hears when a restart begins, not only when it is over (`s6 wifi rejoin 0`: as before)
     bool gone = false;   // the last word was "driver gone": it has to be taken back
+    enum { Awake, Sleeping, Waking } sleep = Awake;
 
     bool transient() const { return phase == Recovering || retryPending(); }
     bool powerOn(bool power, bool rawOn) const {
         return power && phase != Offline && (rawOn || transient());
     }
-    bool acceptsRequests(bool power) const { return power && phase == Running; }
+    bool acceptsRequests(bool power) const { return power && phase == Running && sleep == Awake; }
     int associateError(bool power) const { return acceptsRequests(power) ? 0 : ENETDOWN; }
     bool allowOpen(bool power) const { return acceptsRequests(power) && !cancelled; }
     static bool dataReady(bool recovering, bool dp, bool ringFault) {
@@ -48,6 +62,15 @@ public:
         // Only explicit power-on / serial retry can re-arm an exhausted SSR.
         if (on && offline()) transition(RetryPending);
         if (!on && retryPending()) transition(Offline);
+    }
+    // PM, a late worker and recovery share one notification. A failed
+    // recovery stays offline until an explicit user request.
+    bool finishWake(bool ready, bool power, bool &linkSuppressed) {
+        if (sleep != Waking || transient() || (!ready && !offline())) return false;
+        sleep = Awake;
+        if (!allowOpen(power)) return false;
+        linkSuppressed = false;
+        return true;
     }
     void disconnect() { ++intent; cancelled = true; }
     // A restart begins: does airportd hear of it now? Not while the system sleeps, and not if the network was left before.
@@ -82,11 +105,9 @@ void opdWifiNotify(bool announce, bool ready, Available available, Power changed
 
 // Called with the configuration queue locked, before clearing the vdev state.
 // The normal worker consumes the latest configure request after recovery.
-inline bool opdWifiResumeAwdl(bool up, bool pending, int enable, uint32_t mode, bool &hasMac) {
-    if (pending) return true; // preserve an explicit stop or replacement address
-    if (!up || !enable || !mode) return false;
-    hasMac = false; // the worker retains the live, possibly rotated awdlMac across reset
-    return true;
+inline bool opdWifiResumeAwdl(bool pending, bool want) {
+    // The old radio can already be down during START or in-place repair.
+    return pending || want;
 }
 
 // AWDL has to stop: Wi-Fi goes off or the system goes to sleep. During a WPSS restart no AWDL interface is up, but

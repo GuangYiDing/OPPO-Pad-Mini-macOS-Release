@@ -20,24 +20,28 @@ class BodyLimits(unittest.TestCase):
         return found.group(1)
 
     def test_ordered_after_every_start(self) -> None:
-        self.assertIn("wifiSendSar();", self.body("void wifiSendPostReadyRfConfig()"))
-        self.assertRegex(self.body("bool wifiRunWmiInitAndVdev()"), r"if \(!gWifi\.chanListSent\) \{\s*wifiSendPostReadyRfConfig\(\);")
+        cfg = self.body("bool wifiSendPostReadyRfConfig()")
+        self.assertIn("const bool sarSent = wifiSendSar();", cfg)
+        self.assertIn("if (gWifi.power.table == opd2515_txpower::kTableDbs && !sarSent) return false;", cfg)
+        self.assertRegex(self.body("bool wifiRunWmiInitAndVdev()"), r"if \(!gWifi\.chanListSent\) \{\s*if \(!wifiSendPostReadyRfConfig\(\) \|\| !wifiWaitWmi\(wmiChanListLen\(kDefaultScanFreqCount\)\)\) return false;")
         self.assertIn("gWifi.chanListSent = false;", self.body('extern "C" void opd2515_wifi_reset_state(void)'))
 
     def test_a_start_goes_back_to_the_pair_for_every_case(self) -> None:
-        body = self.body("void wifiSendPostReadyRfConfig()")
+        body = self.body("bool wifiSendPostReadyRfConfig()")
         self.assertLess(body.index("gWifi.power.rows = opd2515_txpower::kBody;"), body.index("wifiSendSar();"))
 
     def test_another_country(self) -> None:
         self.assertRegex(self.text, r"statusCode == 0u &&\s+gWifi\.power\.rules\.take\([^;]*\)\)\s+__atomic_store_n\(&gWifi\.pendChanList, true")
-        self.assertRegex(self.text, r"if \(gWifi\.chanListSent && __atomic_exchange_n\(&gWifi\.pendChanList, false, __ATOMIC_ACQ_REL\)\) \(void\)wifiSendChanList\(\);")
+        self.assertRegex(self.text, r"if \(gWifi\.chanListSent && __atomic_load_n\(&gWifi\.pendChanList, __ATOMIC_ACQUIRE\) &&\s+"
+                                    r"wmiCanPost\(wmiChanListLen\(kDefaultScanFreqCount\)\) && wifiSendChanList\(\)\)\s+"
+                                    r"__atomic_store_n\(&gWifi\.pendChanList, false, __ATOMIC_RELEASE\);")
 
     def test_the_console_knows_the_command(self) -> None:
         text = CONSOLE.read_text(encoding="utf-8")
         self.assertRegex(text, r'"wifi sar"\) == 0 \|\| strncmp\(arg, "wifi sar ", 9\)|strncmp\(arg, "wifi ", 5\)')
 
     def test_every_channel_passes_the_rules(self) -> None:
-        send = self.body("bool wmiSendCmd(uint32_t cmdId, const uint8_t *tlvBuf, uint32_t tlvLen)")
+        send = self.body("bool wmiSendCmd(uint32_t cmdId, const uint8_t *tlvBuf, uint32_t tlvLen,\n                uint64_t ticket, bool *blocked)")
         self.assertRegex(send, r"hasChannels\(cmdId\)\) gWifi\.power\.rules\.lower\(")
         self.assertLess(send.index("memcpy(pkt"), send.index("rules.lower("))
         self.assertLess(send.index("rules.lower("), send.index("htcSend("))

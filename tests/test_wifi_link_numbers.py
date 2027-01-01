@@ -33,7 +33,7 @@ class LinkNumbers(unittest.TestCase):
 
     def test_a_join_starts_with_an_empty_ring(self) -> None:
         connect = body(DRIVER, "void wifiDoConnect(const PendingConnectReq &req)")
-        steps = ["if (replacingLink && wifiDoDisconnect()) return failEarly();\n",
+        steps = ["if (!opd2515_a80211::activateJoinAfterDrain(gWifi, req.gen, wifiDoDisconnect)) {\n",
                  "\n        if (gWifi.dpReady && gWifi.txLock) {\n            IOLockLock(gWifi.txLock);\n"
                  "            for (uint32_t n = 0u; n < kDpTxCount; n += 256u) dpReapTxCompLocked();\n            IOLockUnlock(gWifi.txLock);\n        }\n"
                  "        if (gWifi.lock) IOLockLock(gWifi.lock);\n",
@@ -64,7 +64,7 @@ class LinkNumbers(unittest.TestCase):
         self.assertLess(loop.index("if (wifiSocTick()) {"), loop.index(tick))
 
     def test_only_a_program_or_the_console_asks(self) -> None:
-        self.assertEqual(len(re.findall(r"wmiSendCmd\(kWmiCmdRequestStats", DRIVER)), 2)
+        self.assertEqual(len(re.findall(r"(?:wmiSendCmd|wifiPostOrdered)\(kWmiCmdRequestStats", DRIVER)), 2)
         self.assertIn("return wmiSendCmd(kWmiCmdRequestStats, cmd, buildWmiRequestStatsCmd(cmd, 0x04u, 0u, gWifi.vdevPdevId));",   # 4 = the radio
                       body(DRIVER, "bool wifiAskPower()"))
         self.assertEqual(len(re.findall(r"\bwifiAskPower\b", DRIVER)), 2)

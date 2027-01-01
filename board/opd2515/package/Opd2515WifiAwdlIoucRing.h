@@ -19,6 +19,8 @@ extern "C" {
 #define OPD_AWDL_IOUC_STATE_PAD    0x50u  /* 'P': 4-byte wraparound padding word */
 #define OPD_AWDL_IOUC_MAX_PAYLOAD  4080u
 
+enum { SHENG_A80211_EV_AWDL_SYNC_STATE = 46 }; /* 0x2e, uint32_t role */
+
 struct opd_awdl_iouc_ring_state {
     uint32_t read_offset;
     uint32_t write_offset;
@@ -113,6 +115,27 @@ static inline int opd_awdl_iouc_ring_write(
 
 #ifdef __cplusplus
 }
+
+// One writer per client, under the event pipe lock. Remember a missed write,
+// never a stale role. Only the worker supplies a fresh snapshot or final OFF.
+struct OpdAwdlIoucWriter {
+    uint16_t sequence = 0;
+    bool missedSync = false;
+
+    bool push(uint8_t *ring, uint32_t bytes, volatile opd_awdl_iouc_ring_state *state,
+              uint32_t code, const void *payload, size_t length, uint64_t sec, uint64_t usec,
+              bool retrySync) {
+        uint32_t role = UINT32_MAX;
+        if (code == SHENG_A80211_EV_AWDL_SYNC_STATE && payload && length == sizeof(role))
+            memcpy(&role, payload, sizeof(role));
+        if (retrySync && (!missedSync || role > 2u)) return false;
+        const bool written = opd_awdl_iouc_ring_write(ring, bytes, state, &sequence, code,
+                                                      "awdl0", payload, length, sec, usec);
+        // OFF completion consumes the last opportunity even if the ring is still full.
+        if (role <= 2u) missedSync = !written && (!retrySync || role != 0);
+        return written;
+    }
+};
 #endif
 
 #endif /* OPD2515_WIFI_AWDL_IOUC_RING_H */

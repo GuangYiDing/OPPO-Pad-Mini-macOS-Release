@@ -69,11 +69,138 @@ constexpr uint16_t kHtcMsgSuspendRefused  = 0x0007u; // HTC_MSG_NACK_SUSPEND
 constexpr uint16_t kHtcSvcWmiControl      = 0x0100u;
 constexpr uint16_t kHtcSvcHttData         = 0x0300u;
 
+// WCN7750 HTC wire format (fw-api/fw/htc.h, htc_packet.h). Endpoint 0 is control.
+constexpr uint8_t kHtcEndpointCount = 9u;
+constexpr uint16_t kHtcMaxPayload = 4096u - 8u;
+
+struct HtcReady {
+    uint16_t count, unit;
+    uint8_t maxEp;
+    // A single WMI service. CONNECT carries only eight allocation bits.
+    uint8_t allocation() const { return count > 255u ? 255u : static_cast<uint8_t>(count); }
+};
+
+inline bool decodeHtcReady(const uint8_t *p, uint32_t len, HtcReady &ready) {
+    // HTC_READY_MSG (v2.0) is eight bytes. The extended form adds a full
+    // word, independent of the credit count and size used on SNOC.
+    if (!p || (len != 8u && len < 12u) || rdLe16(p) != kHtcMsgReady) return false;
+    HtcReady r{rdLe16(p + 2), rdLe16(p + 4), p[6]};
+    if (!r.count || !r.unit || !r.maxEp) return false;
+    ready = r;
+    return true;
+}
+
+struct HtcService { uint8_t ep; uint16_t maxMsg; };
+
+inline bool decodeHtcConnectResp(const uint8_t *p, uint32_t len, uint16_t svc, uint8_t maxEp,
+                                 uint8_t usedEp, HtcService &out) {
+    // WMI command IDs and HTT VERSION_REQ each require one full word.
+    // Preserve the eight-byte response accepted by the previous driver.
+    // For extended responses the metadata must fit entirely after word 3.
+    if (!p || (len != 8u && len < 12u) || rdLe16(p) != kHtcMsgConnectSvcResp || rdLe16(p + 2) != svc ||
+        p[4] || !p[5] || p[5] >= maxEp || p[5] >= kHtcEndpointCount || p[5] == usedEp ||
+        rdLe16(p + 6) < 4u || (len >= 12u && (p[8] > 128u || p[8] > len - 12u))) return false;
+    out = {p[5], rdLe16(p + 6)};
+    return true;
+}
+
+enum class HtcRxError : uint8_t { Ok, Frame, Endpoint, Trailer, Credit };
+struct HtcRx {
+    uint16_t dataLen, wmiCredits;
+    uint8_t otherReports;
+
+    uint16_t suspendReply(const uint8_t *raw) const {
+        if (raw[0] || dataLen < 2u) return 0;
+        const auto id = rdLe16(raw + 8u);
+        return id == kHtcMsgSuspendDone || id == kHtcMsgSuspendRefused ? id : 0;
+    }
+};
+
+inline HtcRxError decodeHtcFrame(const uint8_t *raw, uint32_t got, uint8_t maxEp,
+                                 uint8_t wmiEp, HtcRx &out) {
+    if (!raw || got < 8u) return HtcRxError::Frame;
+    if (raw[0] >= maxEp || raw[0] >= kHtcEndpointCount) return HtcRxError::Endpoint;
+    const uint16_t payload = rdLe16(raw + 2);
+    if (payload > kHtcMaxPayload || payload > got - 8u) return HtcRxError::Frame;
+    const bool hasTrailer = raw[1] & 2u;
+    uint32_t left = hasTrailer ? raw[4] : 0u;
+    if (hasTrailer && (left < 4u || left > payload)) return HtcRxError::Trailer;
+    HtcRx rx{static_cast<uint16_t>(payload - left), 0u, 0u};
+    const uint8_t *p = raw + 8u + rx.dataLen;
+    while (left) {
+        if (left < 4u || p[1] > left - 4u) return HtcRxError::Trailer;
+        const uint32_t bytes = p[1]; // Excludes the 4-byte HTC_RECORD_HDR.
+        if (p[0] == 1u) {
+            if (!bytes || bytes % 4u) return HtcRxError::Credit;
+            for (uint32_t i = 4u; i < bytes + 4u; i += 4u) {
+                const uint8_t owner = p[i]; // HTC_CREDIT_REPORT, independent of raw[0].
+                if (owner >= maxEp || owner >= kHtcEndpointCount) return HtcRxError::Endpoint;
+                if (wmiEp && owner == wmiEp) rx.wmiCredits += p[i + 1u];
+                else ++rx.otherReports;
+            }
+        }
+        p += 4u + bytes;
+        left -= 4u + bytes;
+    }
+    out = rx; // No partial return from an invalid trailer.
+    return HtcRxError::Ok;
+}
+
+enum class WmiWait : uint8_t { Command, Management, Rekey };
+enum class HtcTxResult : uint8_t { Invalid, Blocked, Ready };
+// A drain may deliver a credit on its last pass. A cancelled request or
+// a fault takes precedence even when that pass also made space available.
+template <typename CanPost>
+inline HtcTxResult wmiWaitStep(bool live, uint64_t now, uint64_t deadline, CanPost canPost) {
+    if (!live) return HtcTxResult::Invalid;
+    if (canPost()) return HtcTxResult::Ready;
+    return now < deadline ? HtcTxResult::Blocked : HtcTxResult::Invalid;
+}
+
+struct HtcCharge {
+    HtcTxResult result;
+    uint32_t cost;
+    bool needUpdate;
+
+    // The caller serializes this nonblocking post with credit returns. The
+    // debit commits with the CE doorbell, never on a failed reservation.
+    template <typename Post>
+    bool publish(uint32_t &available, Post post) const {
+        if (result != HtcTxResult::Ready || cost > available || !post(needUpdate)) return false;
+        available -= cost;
+        return true;
+    }
+};
+
+struct HtcWmiLimits {
+    uint8_t capacity;
+    uint16_t unit, maxMsg;
+
+    HtcCharge plan(uint32_t tlvLen, uint32_t ceMax, uint32_t available, bool noFlow) const {
+        if (tlvLen > kHtcMaxPayload - 4u || tlvLen + 4u > maxMsg || tlvLen + 12u > ceMax)
+            return {HtcTxResult::Invalid, 0, false};
+        if (noFlow) return {HtcTxResult::Ready, 0, false};
+        if (!capacity || !unit || available > capacity) return {HtcTxResult::Invalid, 0, false};
+        const uint32_t cost = (tlvLen + 12u + unit - 1u) / unit;
+        if (cost > capacity) return {HtcTxResult::Invalid, 0, false};
+        if (cost > available) return {HtcTxResult::Blocked, 0, false};
+        const uint32_t low = (maxMsg + unit - 1u) / unit;
+        return {HtcTxResult::Ready, cost, available - cost <= low};
+    }
+
+    bool giveBack(uint32_t &available, uint32_t count) const {
+        if (available > capacity || count > capacity - available) return false;
+        available += count;
+        return true;
+    }
+};
+
 inline uint32_t encodeHtcFrame(uint8_t *out, uint32_t cap, uint8_t ep,
-                               const uint8_t *payload, uint16_t payloadLen) {
-    if (cap < 8u + payloadLen) return 0u;
+                               const uint8_t *payload, uint16_t payloadLen, bool needUpdate = false) {
+    if (!out || ep >= kHtcEndpointCount || payloadLen > kHtcMaxPayload || cap < 8u + payloadLen ||
+        (payloadLen && !payload)) return 0u;
     out[0] = ep;
-    out[1] = 0u;
+    out[1] = needUpdate ? 1u : 0u; // HTC_FLAGS_NEED_CREDIT_UPDATE
     wrLe16(out + 2u, payloadLen);
     out[4] = 0u; out[5] = 0u; out[6] = 0u; out[7] = 0u;
     if (payloadLen > 0u && payload) memcpy(out + 8u, payload, payloadLen);
@@ -156,8 +283,112 @@ constexpr uint32_t kWmiEvtVdevTsfReport       = 0x00005005u; // extract_vdev_tsf
 constexpr uint32_t kWmiEvtVdevDeleteResp      = 0x00005006u; // extract_vdev_delete_resp_tlv @ 0x103ca8 & wpss 0xc03e5bf0 (TLV 0x01c2)
 constexpr uint32_t kWmiEvtPeerStaKickout      = 0x00006001u; // wma_peer_sta_kickout_event_handler @ 0x389d90
 constexpr uint32_t kWmiEvtPeerAssocConf       = 0x00006006u; // TLV 0x01b2: +0x10 status
-constexpr uint32_t kWmiEvtPeerDeleteResp      = 0x00006007u; // TLV 0x01c3: +0x10 status
+constexpr uint32_t kWmiEvtPeerDeleteResp      = 0x00006007u; // TLV 0x01c3: +0x10 replay_type
 constexpr uint32_t kWmiEvtPeerCreateConf      = 0x0000601au; // TLV 0x0364: +0x10 status
+
+// Only the Wi-Fi worker drains WMI. Keep one unresolved operation on vdev 1.
+// Begin after draining for transport space. A timeout is not a completion:
+// the same address or ID must not be reused until a reply or hardware reset.
+struct AwdlWmiWait {
+    enum class Op : uint8_t { None, Start, Stop, Delete, BssCreate, BssDelete, PeerCreate, PeerAssoc, PeerDelete };
+    Op op = Op::None;
+    uint8_t mac[6] = {};
+    bool done = false, disputed = false;
+    uint32_t status = 0;
+    uint32_t badHeader = 0, foreign = 0, unexpected = 0, replay = 0;
+
+    // A failed STOP spans several commands. A reply settles only its own
+    // command. The close is over after DOWN or a confirmed cold restart.
+    uint64_t retryStopAt = 0, stopDeadline = 0;
+    bool deferStop(uint64_t now) {
+        if (!stopDeadline) stopDeadline = now + 600u;  // same budget as STA close
+        retryStopAt = now + 40u;
+        return false;
+    }
+    void stopped() { retryStopAt = stopDeadline = 0; }
+    bool stopExpired(uint64_t now) const { return stopDeadline && now >= stopDeadline && (!done || disputed); }
+    bool busy() const { return op != Op::None; }
+    bool begin(Op next, const uint8_t *key = nullptr) {
+        if (busy() || next == Op::None || (next >= Op::BssCreate && !key)) return false;
+        if (key) memcpy(mac, key, 6);
+        op = next;
+        return true;
+    }
+    void clear() {
+        op = Op::None;
+        done = disputed = false;
+        status = 0;
+    }
+
+    // Return false only for a complete STA prefix. Missing/foreign vdev
+    // IDs must never set station success flags.
+    bool handle(uint32_t event, const uint8_t *p, uint32_t size, bool allowStaRestart = false) {
+        const uint32_t len = p && size >= 4u ? rdLe16(p) + 4u : 0u;
+        if (len < 8u || len > size) { ++badHeader; return true; }
+        if (rdLe32(p + 4)) {
+            (void)receive(event, p, size);
+            return true;
+        }
+        if (event == kWmiEvtVdevStopped || event == kWmiEvtPeerDeleteResp) {
+            const bool del = event == kWmiEvtPeerDeleteResp;
+            if ((len & 3u) || rdLe16(p + 2) != (del ? 0x1c3u : 0x29u) || (del && len < 16u)) {
+                ++badHeader;
+                return true;
+            }
+        }
+        if ((event == kWmiEvtVdevStartResp || event == kWmiEvtPeerCreateConf ||
+             event == kWmiEvtPeerAssocConf) && len < 20u) {
+            ++badHeader;
+            return true;
+        }
+        if (event == kWmiEvtVdevStartResp) {
+            if ((len & 3u) || rdLe16(p + 2) != 0x28u) { ++badHeader; return true; }
+            if (rdLe32(p + 12) != (allowStaRestart ? 1u : 0u)) { ++foreign; return true; }
+        }
+        return false;
+    }
+
+    // OPPO L1 ffca9066, fw-api/fw/wmi_unified.h and wmi_tlv_defs.h.
+    // Accept a complete declared prefix, never status from an adjacent TLV.
+    bool receive(uint32_t event, const uint8_t *p, uint32_t size) {
+        if (done || disputed || !busy()) { ++unexpected; return false; }
+        uint32_t expected, tag;
+        switch (op) {
+        case Op::Start:      expected = kWmiEvtVdevStartResp; tag = 0x28; break;
+        case Op::Stop:       expected = kWmiEvtVdevStopped; tag = 0x29; break;
+        case Op::Delete:     expected = kWmiEvtVdevDeleteResp; tag = 0x1c2; break;
+        case Op::BssCreate:
+        case Op::PeerCreate: expected = kWmiEvtPeerCreateConf; tag = 0x364; break;
+        case Op::PeerAssoc:  expected = kWmiEvtPeerAssocConf; tag = 0x1b2; break;
+        case Op::BssDelete:
+        case Op::PeerDelete: expected = kWmiEvtPeerDeleteResp; tag = 0x1c3; break;
+        default: ++unexpected; return false;
+        }
+        if (event != expected) { ++unexpected; return false; }
+        const bool deletion = event == kWmiEvtPeerDeleteResp;
+        const unsigned need = deletion ? 16u : (op == Op::Stop || op == Op::Delete ? 8u : 20u);
+        const unsigned len = p && size >= 4 ? 4u + rdLe16(p) : 0u;
+        if (len < need || len > size || (len & 3u) || rdLe16(p + 2) != tag) {
+            ++badHeader;
+            return false;
+        }
+        if (rdLe32(p + 4) != 1u || (op == Op::Start && rdLe32(p + 12) != 0u) ||
+            (op >= Op::BssCreate && memcmp(p + 8, mac, sizeof(mac)))) {
+            ++foreign;
+            return false;
+        }
+        if (deletion && len >= 20u && rdLe32(p + 16)) {
+            // A UMAC recovery replay is not proof that this slot is free.
+            ++replay;
+            disputed = true;
+            return false;
+        }
+        status = need == 20u ? rdLe32(p + 16) : 0u;
+        done = true;
+        return true;
+    }
+};
+
 constexpr uint32_t kWmiEvtMgmtRx              = 0x00007001u; // wmi_tlv_attach @ 0x101d20!
 constexpr uint32_t kWmiEvtMgmtTxComp          = 0x00007006u; // wmi_tlv_attach @ 0x101d5c!
 constexpr uint32_t kWmiEvtMgmtTxBundleComp    = 0x00007007u; // WMI_MGMT_TX_BUNDLE_COMPLETION_EVENTID
@@ -226,6 +457,43 @@ constexpr uint16_t kTlvMloPeerCreateParams    = 0x03d5u;
 constexpr uint16_t kTlvMloVdevStartParams     = 0x03d6u;
 constexpr uint16_t kTlvPeerMultiReoFixed      = 0x04c5u;
 constexpr uint16_t kTlvPeerMultiReoEntry      = 0x04c6u;
+
+// OPPO ffca9066, wmi_tlv_defs.h:6127-6143 and wmi_services.h:792-827.
+// Only explicit SYNC_DELETE_CMDS support makes a STA delete reply mandatory.
+struct WmiPeerServices {
+    struct Flag {
+        bool set = false, clear = false;
+        void note(bool enabled) { (enabled ? set : clear) = true; }
+        bool confirmed() const { return set && !clear; }
+        char value() const { return set == clear ? '?' : (set ? '1' : '0'); }
+    } create, assoc, syncDelete;
+    uint32_t badReady = 0, badReg = 0, badMap = 0, badAvailable = 0, otherSegment = 0;
+
+    void ready(const uint8_t *p, uint32_t n) {
+        // Skip the two self-sized structures. A later UINT32 array is the DBS list.
+        auto skip = [&](uint16_t tag, unsigned minimum) {
+            if (!p || n < 4 || rdLe16(p + 2) != tag) return false;
+            const uint32_t len = 4u + rdLe16(p);
+            if (len < minimum || len > n || (len & 3u)) return false;
+            p += len;
+            n -= len;
+            return true;
+        };
+        if (!skip(0x20, 132)) { ++badReady; return; } // wmi_unified.h:3336-3419
+        if (!skip(0x21, 60)) { ++badReg; return; }    // wlan_defs.h:489-505
+        if (n < 132 || rdLe32(p) != makeTlvHdr(kTlvArrayUint32, 128)) { ++badMap; return; }
+        // The first 128 services use just four bits per word.
+        assoc.note(rdLe32(p + 4 + 19 * 4) & 8u);      // 79
+        syncDelete.note(rdLe32(p + 4 + 23 * 4) & 1u); // 92
+    }
+
+    bool available(const uint8_t *p, uint32_t n) {
+        if (!p || n < 24 || rdLe32(p) != makeTlvHdr(0x22f, 20)) { ++badAvailable; return false; }
+        if (rdLe32(p + 4) != 128u) { ++otherSegment; return false; }
+        create.note(rdLe32(p + 20) & 0x400u); // 234 in the 128..255 segment
+        return true;
+    }
+};
 
 // ---- WMI VDEV/PEER parameter IDs & key constants ----
 constexpr uint32_t kVdevParamRtsThres         = 0x01u;
@@ -347,12 +615,13 @@ inline void encodeWmiChannel(uint8_t out[28], uint32_t mhz, uint32_t cfreq1,
 }
 
 // ---- 1. WMI_INIT_CMDID (0x0001) ----
+inline uint32_t wmiInitLen(uint32_t chunks) { return 0x184u + 20u * chunks; }
 inline uint32_t buildWmiInitCmd(uint8_t *tlv, uint32_t cap,
                                 const uint8_t abiVer[24], bool hasAbiVer,
                                 uint32_t numVdevs, uint32_t numPeers,
                                 uint32_t rxDecapMode,
                                 const HostMemChunk *chunks, uint32_t numChunks) {
-    const uint32_t total = 0x184u + numChunks * 20u;
+    const uint32_t total = wmiInitLen(numChunks);
     if (cap < total) return 0u;
     memset(tlv, 0, total);
     wrLe32(tlv + 0x000u, makeTlvHdr(kTlvInitCmdFixed, 0x1cu));
@@ -422,11 +691,12 @@ inline uint32_t buildWmiInitCmd(uint8_t *tlv, uint32_t cap,
 }
 
 // ---- 2. WMI_SCAN_CHAN_LIST_CMDID (0x3003, send_scan_chan_list_cmd_tlv @ 0x0ed068) ----
+inline uint32_t wmiChanListLen(uint32_t n) { return 0x14u + 28u * n; }
 inline uint32_t buildWmiScanChanListCmd(uint8_t *out, uint32_t cap,
                                         const uint32_t *freqs, uint32_t numFreqs,
                                         uint32_t pdevId = 0u, bool append = false) {
     if (numFreqs == 0u || numFreqs > 58u) return 0u;
-    const uint32_t total = 0x14u + 28u * numFreqs;
+    const uint32_t total = wmiChanListLen(numFreqs);
     if (cap < total) return 0u;
     memset(out, 0, total);
     wrLe32(out + 0x00u, makeTlvHdr(kTlvScanChanListFixed, 0x0cu)); // 0x004f000c
@@ -707,12 +977,16 @@ inline uint32_t buildWmiStopScanCmd(uint8_t out[0x18], uint32_t scanId, uint32_t
 
 // ---- 8b. WMI_OFFCHAN_DATA_TX_SEND_CMDID (0x7009, send_offchan_data_tx_cmd_tlv @ 0xed7b0) ----
 // Verified from .ko: TLV0 is 0x02830020 (32 B), TLV2 (0x02840008) omitted when tx_params_valid==0.
+inline uint32_t wmiFrameLen(uint32_t len, bool offchan) {
+    const uint32_t bytes = len < 64u ? len : 64u;
+    return (offchan ? 0x28u : 0x3cu) + ((bytes + 3u) & ~3u);
+}
 inline uint32_t buildWmiOffchanDataTxCmd(uint8_t *out, uint32_t cap,
                                          uint32_t vdevId, uint32_t descId, uint32_t chanFreqMhz,
                                          uint64_t frameIova, const uint8_t *frame, uint32_t frameLen) {
     const uint32_t inlineLen = frameLen < 64u ? frameLen : 64u;
     const uint32_t alignedLen = (inlineLen + 3u) & ~3u;
-    const uint32_t total = 0x28u + alignedLen;
+    const uint32_t total = wmiFrameLen(frameLen, true);
     if (cap < total) return 0u;
     memset(out, 0, total);
     wrLe32(out + 0x00u, makeTlvHdr(kTlvOffchanDataTxFixed, 0x20u));
@@ -735,7 +1009,7 @@ inline uint32_t buildWmiMgmtTxCmd(uint8_t *out, uint32_t cap,
                                   uint64_t frameIova, const uint8_t *frame, uint32_t frameLen) {
     const uint32_t inlineLen = frameLen < 64u ? frameLen : 64u;
     const uint32_t alignedLen = (inlineLen + 3u) & ~3u;
-    const uint32_t total = 0x3cu + alignedLen;
+    const uint32_t total = wmiFrameLen(frameLen, false);
     if (cap < total) return 0u;
     memset(out, 0, total);
     wrLe32(out + 0x00u, makeTlvHdr(kTlvMgmtTxSendFixed, 0x28u));
@@ -762,6 +1036,10 @@ struct PeerHeCap {
 };
 
 // ---- 9. WMI_PEER_ASSOC_CMDID (0x6005, send_peer_assoc_cmd_tlv @ 0x0eb9b4) ----
+inline uint32_t wmiPeerAssocLen(bool band5, bool ht, bool he = false, bool he160 = false) {
+    const uint32_t rates = he && ht ? (he160 && band5 ? 2u : 1u) : 0u;
+    return 0x190u + (band5 ? 8u : 12u) + (ht ? 16u : 0u) + rates * 12u;
+}
 inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
                                      uint32_t vdevId, const uint8_t bssid[6],
                                      uint16_t aid, uint16_t peerCaps,
@@ -785,7 +1063,7 @@ inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
     const uint32_t htAl  = (nHt + 3u) & ~3u;
     const uint32_t nHeRates = useHe ? (useHe160 ? 2u : 1u) : 0u;
     const uint32_t heRateBytes = nHeRates * 12u; // each WMI_TAG_HE_RATE_SET (0x0285) = 4B hdr + 8B payload
-    const uint32_t total = 0x190u + legAl + htAl + heRateBytes;
+    const uint32_t total = wmiPeerAssocLen(is5Ghz, htSupported, he, he160);
     if (cap < total) return 0u;
     memset(out, 0, total);
 
@@ -906,11 +1184,12 @@ struct PeerReoQueueParam {
     uint8_t  baWinValid;
 };
 
+inline uint32_t wmiMultiReoLen(uint32_t n) { return 0x14u + 0x1cu * n; }
 inline uint32_t buildWmiPeerMultiReoSetupCmd(uint8_t *out, uint32_t cap,
                                              uint32_t vdevId, const uint8_t bssid[6],
                                              const PeerReoQueueParam *entries, uint32_t numEntries) {
     const uint32_t arrBytes = numEntries * 0x1cu;
-    const uint32_t total = 0x14u + arrBytes;
+    const uint32_t total = wmiMultiReoLen(numEntries);
     if (cap < total || numEntries == 0u) return 0u;
     memset(out, 0, total);
     wrLe32(out + 0x00u, makeTlvHdr(kTlvPeerMultiReoFixed, 0x0cu)); // 0x04c5000c
@@ -960,13 +1239,28 @@ inline uint32_t buildWmiVdevUpCmd(uint8_t out[0x28], uint32_t vdevId, uint16_t a
 }
 
 // ---- 11. WMI_VDEV_INSTALL_KEY_CMDID (0x5009, send_setup_install_key_cmd_tlv @ 0x0ee930) ----
+constexpr uint32_t wmiInstallKeyTlvLen(uint32_t keyLen) {
+    return 0x6cu + ((keyLen + 3u) & ~3u);
+}
+
+// OPPO ffca9066 wmi_vdev_install_key_complete_event_fixed_param.
+// Compare exactly the fields written by buildWmiVdevInstallKeyCmd for STA.
+inline bool matchStaInstallKey(const uint8_t *p, uint32_t len, const uint8_t *peer,
+                               uint32_t index, uint32_t flags, uint32_t &status) {
+    if (!p || !peer || len < 28u || (len & 3u) || rdLe16(p + 2u) != 0x2au || 4u + rdLe16(p) != len ||
+        rdLe32(p + 4u) != 0u || memcmp(p + 8u, peer, 6u) ||
+        rdLe32(p + 16u) != index || rdLe32(p + 20u) != flags) return false;
+    status = rdLe32(p + 24u);
+    return true;
+}
+
 inline uint32_t buildWmiVdevInstallKeyCmd(uint8_t *out, uint32_t cap,
                                           uint32_t vdevId, const uint8_t bssid[6],
                                           uint32_t keyIdx, uint32_t keyFlags,
                                           uint32_t keyCipher, const uint8_t *keyData,
                                           uint32_t keyLen, const uint8_t rsc[8] = nullptr) {
     const uint32_t keyAl = (keyLen + 3u) & ~3u;
-    const uint32_t total = 0x6cu + keyAl;
+    const uint32_t total = wmiInstallKeyTlvLen(keyLen);
     if (cap < total) return 0u;
     memset(out, 0, total);
     wrLe32(out + 0x00u, makeTlvHdr(kTlvVdevInstallKeyFixed, 0x64u));
@@ -1397,22 +1691,331 @@ inline uint32_t buildWmiDbglogCfgCmd(uint8_t out[0x50], uint32_t cfgId, uint32_t
     return 0x50u;
 }
 
-// ---- WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID (0x7009, wpss_seg06.elf @ 0xc039776c..0xc0397798) ----
-// TLV 0x0282 (len=0x10): +0x04 = desc_id, +0x08 = tx_status (0=OK), +0x0c = pdev_id.
-struct WmiOffchanDataTxComp {
-    bool     valid;
-    uint32_t descId;
-    uint32_t status;
-    uint32_t pdevId;
+// One connection owns the WMM, keepalive and PS sequence. No encoded
+// command survives a blocked send. Manual PS can replace the PS tail.
+struct StaParamWork {
+    enum : uint8_t { Wmm, Keepalive, FirstPs, Enable = FirstPs + 8, Disable, Idle };
+    uint32_t generation = 0;
+    uint8_t step = Idle;
+    bool manualKeepalive = false; // Replaced with the rest of the work on each join.
+
+    uint32_t next(uint32_t active, bool autoPs, uint8_t request) {
+        if (!active || generation != active) step = Idle;
+        generation = active;
+        if (step == Wmm) return 124u;
+        if (step == Keepalive) {
+            if (!manualKeepalive) return 40u;
+            step = FirstPs;
+        }
+        if (request == 1) step = Disable;
+        else if (!active || !autoPs) step = Idle;
+        else if (request == 2 && (step == Idle || step == Disable)) step = FirstPs;
+        if (step == Idle) return 0;
+        return step < Enable ? 16u : 12u;
+    }
+
+    uint32_t encode(uint8_t buf[124]) const {
+        if (step == Wmm) {
+            buildWmiVdevSetWmmParamsCmd(buf, 0);
+            return kWmiCmdVdevSetWmmParams;
+        }
+        if (step == Keepalive) {
+            buildWmiStaKeepaliveCmd(buf, 0, 1, 30); // NULL every 30s
+            return kWmiCmdStaKeepalive;
+        }
+        if (step < Enable) {
+            // Preserve the stock eight PS parameters, including the 200ms inactivity timeout.
+            static constexpr uint8_t params[][2] = {
+                {4, 0}, {6, 0}, {3, 0xc8}, {0xd, 1}, {0xc, 0}, {0, 0}, {1, 1}, {2, 0}
+            };
+            const auto &p = params[step - FirstPs];
+            buildWmiStaPsParamCmd(buf, 0, p[0], p[1]);
+            return kWmiCmdStaPowersaveParam;
+        }
+        buildWmiStaPsModeCmd(buf, 0, step == Enable);
+        return kWmiCmdStaPowersaveMode;
+    }
+
+    void posted() { step = step < Enable ? step + 1u : Idle; }
 };
 
-inline WmiOffchanDataTxComp parseWmiOffchanDataTxComp(const uint8_t *tlvs, uint32_t tlvLen) {
-    WmiOffchanDataTxComp r = {};
-    if (!tlvs || tlvLen < 0x0cu) return r;
-    r.descId = rdLe32(tlvs + 0x04u);
-    r.status = rdLe32(tlvs + 0x08u);
-    r.pdevId = (tlvLen >= 0x10u) ? rdLe32(tlvs + 0x0cu) : 0u;
-    r.valid  = true;
+// A response from the last sleep may be behind a full CE2 burst.
+template <typename Drain>
+inline void drainStaReplies(uint32_t entries, Drain drain) {
+    for (uint32_t n = 0; n < entries; n += 16u) {
+        if (drain(16u, false) < 16u) break;
+    }
+}
+
+// Keep the STOP obligation even if the same drain also saw a rejection.
+struct StaStartReply {
+    bool accepted = false;
+    uint32_t refusal = 0;
+    bool expectRestart = false;
+    void note(uint32_t status) {
+        if (status) refusal = status;
+        else accepted = true;
+    }
+    bool rejected() const { return refusal && !accepted; }
+
+    template <typename Drain, typename Sleep>
+    bool wait(uint32_t entries, Drain drain, Sleep sleep) {
+        for (uint32_t ms = 0; ms < 1500u && !accepted && !refusal; ms += 2u) {
+            drain(8u, false);
+            sleep(2);
+        }
+        drainStaReplies(entries, drain);
+        return accepted || refusal;
+    }
+};
+
+// Worker only. Reuse one teardown reply budget for all unposted steps.
+// A prior refusal also identifies a resumed close, independently of the
+// association state (which is already idle after a key failure).
+struct StaClose {
+    uint64_t deadline = 0;
+    uint32_t command = 0;
+    bool deleteReplay = false;
+
+    bool peerDeleted(AwdlWmiWait &events, const uint8_t *p, uint32_t size, const uint8_t *peer) {
+        if (events.handle(kWmiEvtPeerDeleteResp, p, size)) return false;
+        if (!peer || memcmp(p + 8, peer, 6)) { ++events.foreign; return false; }
+        // A replay request cannot be settled by a duplicate. We never
+        // reissue this DELETE. The legacy 16-byte prefix omits replay_type.
+        if (rdLe16(p) >= 16u && rdLe32(p + 16)) { ++events.replay; deleteReplay = true; }
+        return !deleteReplay;
+    }
+    bool shouldDeauth(bool up, bool peer) const { return up && peer && !command; }
+    void blocked(uint32_t cmd, uint64_t now) {
+        if (!command) deadline = now + 600u;
+        command = cmd;
+    }
+    // A posted command already spent its wait budget. Make the worker
+    // recover before it can retry the close or start a replacement join.
+    bool replyTimeout(uint32_t cmd, const WmiPeerServices &services, uint64_t now) {
+        if (cmd != kWmiCmdVdevStart && cmd != kWmiCmdVdevRestart && cmd != kWmiCmdVdevStop &&
+            !(cmd == kWmiCmdPeerDelete && (deleteReplay || services.syncDelete.confirmed())))
+            return false;
+        command = cmd;
+        deadline = now;
+        return true;
+    }
+    bool expired(uint64_t now) const { return command && now >= deadline; }
+};
+
+// Receive callbacks only retain decoded requests. The worker owns the
+// sequence number, WMI scratch and DMA slot until a successful publication.
+struct MgmtRequest {
+    enum Kind : uint8_t { Addba, Delba, Htt, Query };
+    enum Phase : uint8_t { Setup, Bind, Reply, Decline };
+    uint64_t generation;
+    uint8_t vdevId;
+    uint16_t win, ssn;
+    uint8_t peer[6], tid, token[2];
+    Kind kind;
+    Phase phase;
+
+    // A blocked operation retains the first unpublished phase. DELBA and
+    // HTT need only the bind. A permanent ADDBA failure requires a decline.
+    template <typename BindQueue, typename SendReply>
+    bool advance(BindQueue bindQueue, SendReply sendReply, bool &blocked) {
+        if (phase == Setup || phase == Bind) {
+            const bool bound = bindQueue(*this, blocked);
+            if (blocked) return false;
+            phase = bound ? Reply : Decline;
+        }
+        if (kind == Delba || kind == Htt) return phase == Reply;
+        return sendReply(*this, blocked);
+    }
+};
+
+template <unsigned N>
+struct RxMgmtPending {
+    static constexpr unsigned kVdevCount = 3; // STA, AWDL and hotspot
+    MgmtRequest entries[N] = {};
+    unsigned head = 0, count = 0;
+
+    bool push(const MgmtRequest &r) {
+        if (r.vdevId >= kVdevCount) return false;
+        for (unsigned i = 0; i < count; ++i) {
+            auto &p = entries[(head + i) % N];
+            if (p.vdevId != r.vdevId || p.generation != r.generation || memcmp(p.peer, r.peer, 6)) continue;
+            if (r.kind == MgmtRequest::Query || p.kind == MgmtRequest::Query) {
+                if (p.kind == r.kind && !memcmp(p.token, r.token, 2)) return true;
+                continue;
+            }
+            if (p.tid != r.tid) continue;
+            if (r.kind == MgmtRequest::Htt) return true; // no token, never supersede an ADDBA response
+            // An identical retransmission must not restart a completed bind.
+            // A later DELBA or distinct ADDBA replaces the pending agreement.
+            if (p.kind != r.kind || p.token[0] != r.token[0] || p.win != r.win || p.ssn != r.ssn) p = r;
+            return true;
+        }
+        if (count == N) return false;
+        entries[(head + count++) % N] = r;
+        return true;
+    }
+
+    void pop() {
+        head = (head + 1u) % N;
+        --count;
+    }
+
+    void defer() {
+        const auto r = entries[head];
+        pop();
+        entries[(head + count++) % N] = r;
+    }
+
+    // Keep each interface in order. A blocked AWDL or hotspot request
+    // leaves the reserved STA slot usable. An ordered STA stall holds all.
+    template <typename Consume>
+    void step(Consume consume) {
+        bool held[kVdevCount] = {};
+        for (unsigned left = count; left; --left) {
+            auto &r = entries[head];
+            if (!held[0] && !held[r.vdevId] && consume(r)) {
+                pop();
+                continue;
+            }
+            held[r.vdevId] = true;
+            defer(); // Finish the rotation even if STA also stalled.
+        }
+    }
+
+    unsigned discard(uint8_t vdevId, const uint8_t *peer = nullptr) {
+        const auto before = count;
+        for (unsigned left = count; left; --left) {
+            const auto &r = entries[head];
+            if (r.vdevId == vdevId && (!peer || !memcmp(r.peer, peer, 6))) pop();
+            else defer();
+        }
+        return before - count;
+    }
+};
+
+// The worker owns both DMA pools. Retiring an AWDL run suppresses its
+// statistics, but only completion or a confirmed WPSS restart frees a post.
+struct WmiFrameSlots {
+    static constexpr uint32_t count = 32u;
+    enum Kind : uint8_t { Free, Sta, Awdl, Offchan, Retired, Ap };
+    struct Slot { uint16_t desc; Kind kind; bool unicast; } slots[count] = {};
+    uint32_t used = 0, stalls = 0;
+    Kind blocked = Free; // Unresolved admission failure, independent of cumulative stalls.
+
+    bool full() const { return used == count; }
+
+    // Leave the final shared MGMT buffer for an ordered STA exchange.
+    bool canReserve(Kind kind) const {
+        if (kind == Awdl || kind == Ap) return used < count - 1u;
+        return (kind == Sta || kind == Offchan) && !full();
+    }
+
+    bool reserve(Kind kind, uint32_t &next, uint32_t &desc, bool unicast = false) {
+        if (!canReserve(kind)) {
+            // A nonblocking STA reply cannot establish a failed join.
+            if ((kind == Awdl || kind == Offchan) && blocked != Sta) blocked = kind;
+            ++stalls;
+            return false;
+        }
+        uint32_t slot = next & (count - 1u);
+        while (slots[slot].kind != Free) slot = (slot + 1u) & (count - 1u);
+        if (kind == Offchan) {
+            desc = 0x4000u | ((next++ & 0x1ffu) << 5) | slot;
+        } else {
+            next += (slot - next) & (count - 1u);
+            desc = (next++ & 0x7fffu) | (kind == Awdl ? 0x8000u : 0u);
+        }
+        slots[slot] = {static_cast<uint16_t>(desc), kind, unicast};
+        ++used;
+        return true;
+    }
+
+    Slot release(uint32_t desc, uint32_t vdev = UINT32_MAX) {
+        auto &s = slots[desc & (count - 1u)];
+        if (s.kind == Free || s.desc != desc) return {};
+        // Bit 15 marks AWDL. STA and hotspot share the same descriptor space.
+        if (vdev != UINT32_MAX && vdev != (s.kind == Sta ? 0u : s.kind == Ap ? 2u : 1u)) return {};
+        const auto posted = s;
+        s = {};
+        --used;
+        if (canReserve(blocked)) blocked = Free;
+        return posted;
+    }
+
+    void retireAwdl() {
+        for (auto &s : slots)
+            if (s.kind == Awdl || s.kind == Offchan) s.kind = Retired;
+    }
+};
+
+// OPPO ffca9066 wmi_unified.h 10778-10899, wmi_tlv_defs.h 6341-6360.
+// Validate the whole structure before processing any report. An unknown
+// status invalidates only its own pair in an otherwise complete bundle.
+struct WmiTxReports {
+    const uint8_t *ids, *status;
+    uint32_t count;
+    uint32_t vdev = UINT32_MAX; // absent on short reports and bundles
+
+    bool knownStatus(uint32_t i) const {
+        return i < count && rdLe32(status + i * 4u) < 4u; // WMI_MGMT_TX_COMP_TYPE_MAX
+    }
+};
+
+inline WmiTxReports parseWmiTxReports(uint32_t evt, const uint8_t *p, uint32_t n, uint32_t pdev) {
+    if (!p || n < 8u || (n & 3u)) return {};
+    WmiTxReports r = {};
+    const uint32_t hdr = rdLe32(p);
+    uint32_t pos = 4u + (hdr & 0xffffu);
+    if (pos > n || (pos & 3u)) return {};
+    if (evt == kWmiEvtMgmtTxBundleComp) {
+        if ((hdr >> 16) != 0x228u || pos < 8u) return {};
+        r.count = rdLe32(p + 4u);
+        if (!r.count || r.count > (n - pos) / 8u) return {};
+        // Mandatory parallel arrays, then optional PPDU and ACK RSSI arrays.
+        for (uint32_t i = 0; i < 4u; ++i) {
+            if (i >= 2u && (pos == n || rdLe16(p + pos + 2u) == kTlvArrayStruc)) break;
+            if (pos == n || rdLe16(p + pos + 2u) != kTlvArrayUint32) return {};
+            const auto len = rdLe16(p + pos);
+            pos += 4u;
+            if ((len & 3u) || len > n - pos) return {};
+            if ((i < 2u || len) && len / 4u < r.count) return {};
+            if (i == 0u) r.ids = p + pos;
+            if (i == 1u) r.status = p + pos;
+            pos += len;
+        }
+    } else {
+        const bool mgmt = evt == kWmiEvtMgmtTxComp;
+        if (!mgmt && evt != kWmiEvtOffchanDataTxComp) return {};
+        // Older self-sized TLVs can omit trailing telemetry. Require all
+        // three ownership fields through pdev, never truncate a declared TLV.
+        if ((hdr >> 16) != (mgmt ? 0x1a7u : 0x282u) || pos < 16u || (!mgmt && pos != n)) return {};
+        const auto radio = rdLe32(p + 12u);
+        if (radio > 3u || (pdev && radio && radio != pdev)) return {};
+        r = {p + 4u, p + 8u, 1u};
+        if (mgmt && pos >= 48u) {
+            const auto info = rdLe32(p + 44u);
+            if (info & 8u) {
+                r.vdev = (info >> 4) & 0xffu;
+                if (r.vdev > 2u || (r.vdev == 1u) != bool(rdLe32(r.ids) & 0x8000u)) return {};
+            }
+        }
+    }
+    if (pos < n) { // optional MGMT header array
+        if (rdLe16(p + pos + 2u) != kTlvArrayStruc || rdLe16(p + pos) != n - pos - 4u) return {};
+        pos += 4u;
+        if (pos < n) {
+            // A newer wmi_mgmt_hdr may append telemetry. Require one
+            // uniform, complete structure per report, including its tag.
+            const auto tag = rdLe32(p + pos);
+            const uint32_t stride = 4u + (tag & 0xffffu);
+            if ((tag >> 16) != 0x329u || stride < 64u || (stride & 3u) ||
+                (n - pos) % stride || (n - pos) / stride != r.count) return {};
+            for (pos += stride; pos < n; pos += stride)
+                if (rdLe32(p + pos) != tag) return {};
+        }
+    }
+    if (r.count == 1u && !r.knownStatus(0u)) return {};
     return r;
 }
 
@@ -1433,6 +2036,35 @@ inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan, bool isMult
     return isMulticast || !hasHwPeer || (crossChan && peerSparse);
 }
 
+// A unicast already accepted for WMI may use TCL once its peer is configured
+// and listening. Never wait here: the WMI path still covers other slots.
+inline bool awdlQueuedDataUsesTcl(uint32_t txMode, bool crossChan, bool hasHwPeer, bool peerSparse, bool onChan) {
+    return hasHwPeer && onChan && !awdlSelectDataTxOffchan(txMode, crossChan, false, hasHwPeer, peerSparse);
+}
+
+// Select and enqueue under the same lock. A transport stall must not
+// let a new path to the same receiver bypass a previously accepted frame.
+enum class AwdlDataPath { Tcl, Defer, Offchan, Wake };
+
+template <typename Queues>
+inline AwdlDataPath awdlDataPath(const Queues &q, const uint8_t dst[6], bool crossChan,
+                                 bool hasPeer, bool sparse, bool detached = false) {
+    const bool multicast = (dst[0] & 1u) != 0u;
+    const auto mode = q.awdlDataTxMode;
+    const bool off = awdlSelectDataTxOffchan(mode, crossChan, multicast, hasPeer, sparse);
+    if (!multicast) {
+        if (q.awdlWakeMeta.hasPendingForPeer(dst)) return AwdlDataPath::Wake;
+        if (q.awdlOffTx.hasRawForPeer(q.pendAwdlOffTx, dst)) return AwdlDataPath::Offchan;
+        // Only scan the long FIFO when crossing from deferred TCL to WMI.
+        if (!off && (!hasPeer || q.awdlDefer.count)) return AwdlDataPath::Defer;
+        if (off && q.awdlDefer.hasRawForPeer(q.awdlDeferQ, dst)) return AwdlDataPath::Defer;
+        // With the STA idle, the peer's sparse receive window still applies.
+        // Only redirect new unicast after respecting older queued traffic.
+        if ((off || (detached && sparse)) && mode == 0u && hasPeer) return AwdlDataPath::Wake;
+    }
+    return off ? AwdlDataPath::Offchan : AwdlDataPath::Tcl;
+}
+
 // AWDL vdev 1 auto-recover policy:
 //   - Enforces a 5000 ms cooldown (and suppresses boot-up noise when lastRecoverMs == 0 && nowMs < 5000).
 //   - Keeps the original .310 threshold of 6 consecutive mgmt TX errors when idle OR when TCL data plane
@@ -1445,6 +2077,16 @@ inline bool awdlShouldAutoRecover(uint32_t mgmtConsecErr, uint64_t nowMs, uint64
     if (nowMs < lastRecoverMs || (nowMs - lastRecoverMs) < 5000u) return false;
     const uint32_t thresh = (dataActive && (tclConsecErr < 8u || hasRecentPeerRx)) ? 24u : 6u;
     return mgmtConsecErr >= thresh;
+}
+
+// Only a published command starts the next interval. Claim an observed
+// immediate request before submission so a new one arriving during the
+// send survives. Failure restores the claim without clearing a new request.
+template <typename Send>
+inline void awdlPostTimed(uint64_t now, uint64_t &last, Send send, bool *immediate = nullptr) {
+    const bool claimed = immediate && __atomic_exchange_n(immediate, false, __ATOMIC_RELAXED);
+    if (send()) last = now;
+    else if (claimed) __atomic_store_n(immediate, true, __ATOMIC_RELAXED);
 }
 
 // AWDL MIF transmit cadence policy (Finding 4C):
