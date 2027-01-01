@@ -578,8 +578,8 @@ private struct OPDAutoSleepSection: View {
                 }
             }
             Text(OPDL10n.s(
-                en: "When enabled, opd-sleepd replaces org.unixnu.desktop-awake (caffeinate) and puts the tablet into hardware deep sleep after the screen turns off, unless audio, downloads, or a USB device keeps it busy.",
-                zh: "启用后将由 opd-sleepd 接管并停用 org.unixnu.desktop-awake（caffeinate）；息屏后若无音乐播放、下载任务或外接 USB 设备，系统会自动进入硬件深睡，按电源键即可唤醒。"
+                en: "When enabled, opd-sleepd replaces org.unixnu.desktop-awake (caffeinate) and puts the tablet into hardware deep sleep after the screen turns off, unless audio plays, the hotspot or caffeinate is on, or a USB device is connected. Any other program can hold it off for 10 minutes at most on battery.",
+                zh: "启用后将由 opd-sleepd 接管并停用 org.unixnu.desktop-awake（caffeinate）；息屏后若没有放音乐、开热点、运行 caffeinate 或外接 USB 设备，系统会自动进入硬件深睡（用电池时，其他程序最多再拦 10 分钟），按电源键即可唤醒。"
             ))
             .font(.caption)
             .foregroundStyle(.secondary)

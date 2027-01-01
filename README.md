@@ -185,7 +185,7 @@
 | **存储、系统与诊断** | 512 GB UFS 4.0（LUN0） | 已完备 | `QD=16` GIC 并发（**`73,648 IOPS` / `1,079 MB/s`**）、306 GiB 持久 Data 卷、**ROSV 共享空间 + `/Library/Apple` 自动迁移（#4，支持 Xcode CLT / `.pkg`）**、脱线双系统、`512 KiB klog` 黑匣子与 `collect_logs.py` |
 | **USB-C 外接屏、扩展坞与音频** | DWC3 xHCI + QMP DP Alt-Mode + UCSI 2.1 | 已完备 | **USB-C DisplayPort 原生外接双屏（含 DP 音频）** + **`AppleUSBAudio` USB-C 数字耳机/声卡** + **有源 PD/DP 扩展坞无 5V 升压自动 Host 边充边用**；无源 OTG 默认关闭，可在 **OPPO Pad 控制中心**一键开启 5V 反向供电（无外设 10 分钟自动关闭，插电脑保持串口与 `en1` 网卡） |
 | **前后双摄与手电筒** | SC1320CS 13MP + SC820CS 8MP + PM8550 Torch | 已完备 | 零固件内核 RAW10 30 fps 出流 + 原生 macOS 27.3 `CMIOExtension` 前后双摄（QuickTime / WebRTC）+ 4 档调光后置手电筒 |
-| **自动深睡** | PSCI SS3 + 随行套件 `opd-sleepd` | 可用，持续调优 | 用电池时，息屏约 10 秒后自动深睡（有音乐、下载或已接 USB 设备时不睡），按电源键、双击屏幕或插充电器唤醒；经 OTA 或 `opd-updater install-daemon` 装好套件后默认开启，可在 **OPPO Pad 控制中心**改回常亮，见 [启动指南](docs/BOOT_GUIDE.md) 与 [FAQ 与路线图](docs/FAQ_AND_RECOVERY.md) |
+| **自动深睡** | PSCI SS3 + 随行套件 `opd-sleepd` | 可用，持续调优 | 用电池时，息屏约 10 秒后自动深睡（放音乐、开着热点或 `caffeinate`、接着 USB 设备时不睡；其他程序最多再拦 10 分钟），按电源键、双击屏幕或插充电器唤醒；经 OTA 或 `opd-updater install-daemon` 装好套件后默认开启，可在 **OPPO Pad 控制中心**改回常亮，见 [启动指南](docs/BOOT_GUIDE.md) 与 [FAQ 与路线图](docs/FAQ_AND_RECOVERY.md) |
 
 ---
 
