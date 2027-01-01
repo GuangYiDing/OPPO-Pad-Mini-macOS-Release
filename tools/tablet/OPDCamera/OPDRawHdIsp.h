@@ -12,9 +12,12 @@
 //             -> 4-tap resampling, except for the 1:1 cut-out that makes 1920x1080
 //             -> colour matrix, curve, BT.709 video range, 2x2 chroma average
 //
+// With the setting camera.picture, the darkening and the colour cast towards the corners are taken back with the gains, pixels that are
+// always bright or dark are replaced, and OPDPicture.h takes the linear lines and does the last step itself.
+//
 // 1280x720 upright between black bars is so small that 4 taps would not do: there the 2x2 quads are resampled.
 //
-// All stages work on a few rows in a scratch block (135 KiB per slice), so nothing large is touched except the RAW frame
+// All stages work on a few rows in a scratch block (189 KiB per slice), so nothing large is touched except the RAW frame
 // and the output. The inner loops use the vector extension of clang and gcc: one source for NEON on the tablet and SSE on
 // the test machine.
 #ifndef OPD2515_RAW_HD_ISP_H
@@ -53,6 +56,16 @@ constexpr uint32_t kGreenGainQ10 = 1094u; // same fixed green gain as OPDRaw10Is
 static inline bool isHdFormat(uint32_t dstW, uint32_t dstH) {
     return (dstW == 1920u && dstH == 1080u) || (dstW == 1280u && dstH == 720u);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Lens shading: one gain for each colour of the mosaic on a grid of 17x13 nodes over the whole RAW frame, straight lines in between
+
+constexpr uint32_t kMeshW = 17u;
+constexpr uint32_t kMeshH = 13u;
+
+struct ShadingMesh {
+    uint16_t gainQ12[4][kMeshH][kMeshW]; // [B, Gb, Gr, R] = [odd row * 2 + odd column]; 4096 = 1.0
+};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Plan: geometry and filter tables. It changes only with the format, the camera or the rotation of the tablet.
@@ -160,6 +173,7 @@ static inline bool makeHdPlan(uint32_t rawW, uint32_t rawH, uint32_t rawStride, 
 typedef uint8_t  U8x16 __attribute__((vector_size(16)));
 typedef uint8_t  U8x8  __attribute__((vector_size(8)));
 typedef uint16_t U16x8 __attribute__((vector_size(16)));
+typedef uint16_t U16x4 __attribute__((vector_size(8)));
 typedef int16_t  S16x8 __attribute__((vector_size(16)));
 typedef int16_t  S16x4 __attribute__((vector_size(8)));
 typedef int32_t  S32x4 __attribute__((vector_size(16)));
@@ -181,11 +195,11 @@ static inline U16x8 absDiff(S16x8 a, S16x8 b) {
 }
 
 // (value - black) * gain, 10-bit input, 14-bit output, kFloor..kWhite.
-static inline S16x8 gainVector(U16x8 v, U16x8 black, uint32_t gainQ10) {
+static inline S16x8 gainVector(U16x8 v, U16x8 black, S32x4 gainLoQ10, S32x4 gainHiQ10) {
     const S16x8 a = reinterpret_cast<S16x8>(v) - reinterpret_cast<S16x8>(black);
-    const S32x4 gain = S32x4{} + static_cast<int32_t>(gainQ10), low = S32x4{} + kFloor, top = S32x4{} + kWhite;
-    S32x4 lo = (__builtin_convertvector(__builtin_shufflevector(a, a, 0, 1, 2, 3), S32x4) * gain) >> 6;
-    S32x4 hi = (__builtin_convertvector(__builtin_shufflevector(a, a, 4, 5, 6, 7), S32x4) * gain) >> 6;
+    const S32x4 low = S32x4{} + kFloor, top = S32x4{} + kWhite;
+    S32x4 lo = (__builtin_convertvector(__builtin_shufflevector(a, a, 0, 1, 2, 3), S32x4) * gainLoQ10) >> 6;
+    S32x4 hi = (__builtin_convertvector(__builtin_shufflevector(a, a, 4, 5, 6, 7), S32x4) * gainHiQ10) >> 6;
     lo = (lo < low) ? low : lo;
     hi = (hi < low) ? low : hi;
     lo = (lo > top) ? top : lo;
@@ -194,10 +208,21 @@ static inline S16x8 gainVector(U16x8 v, U16x8 black, uint32_t gainQ10) {
     return __builtin_shufflevector(l, h, 0, 1, 2, 3, 4, 5, 6, 7);
 }
 
+// Gains for the columns of one row: the same for all, or one for each.
+struct SameGain {
+    S32x4 gain;
+    explicit SameGain(uint32_t gainQ10) : gain(S32x4{} + static_cast<int32_t>(gainQ10)) {}
+    S32x4 operator()(uint32_t) const { return gain; }
+};
+struct ColumnGains {
+    const uint16_t *gainQ10;
+    S32x4 operator()(uint32_t i) const { return __builtin_convertvector(loadV<U16x4>(gainQ10 + i), S32x4); }
+};
+
 // Unpack a RAW10 row of `n` pixels (a multiple of 4, at least 16) into even and odd columns and apply the gains.
 // Not one byte after the last 5-byte group is read.
-static inline void unpackRow(const uint8_t *src, uint32_t n, uint32_t black, uint32_t gainE, uint32_t gainO,
-                             int16_t *outE, int16_t *outO) {
+template <class Gain> static inline void unpackRow(const uint8_t *src, uint32_t n, uint32_t black, const Gain &gainE, const Gain &gainO,
+                                                   int16_t *outE, int16_t *outO) {
     const uint32_t half = n >> 1;
     const U16x8 zero = {}, vBlack = zero + static_cast<uint16_t>(black), three = zero + static_cast<uint16_t>(3);
     const U16x8 shE = { 0, 4, 0, 4, 0, 4, 0, 4 }, shO = { 2, 6, 2, 6, 2, 6, 2, 6 };
@@ -212,8 +237,8 @@ static inline void unpackRow(const uint8_t *src, uint32_t n, uint32_t black, uin
         const U16x8 low = __builtin_convertvector(l8, U16x8);
         const U16x8 e = (__builtin_convertvector(e8, U16x8) << 2) | ((low >> shE) & three);
         const U16x8 o = (__builtin_convertvector(o8, U16x8) << 2) | ((low >> shO) & three);
-        storeV(outE + i, gainVector(e, vBlack, gainE));
-        storeV(outO + i, gainVector(o, vBlack, gainO));
+        storeV(outE + i, gainVector(e, vBlack, gainE(i), gainE(i + 4u)));
+        storeV(outO + i, gainVector(o, vBlack, gainO(i), gainO(i + 4u)));
     }
 }
 
@@ -378,11 +403,14 @@ struct HdFrame {
     const uint8_t *raw;
     uint32_t       gainRQ10, gainBQ10;
     const uint8_t *curve;   // linear 14 bit >> 2 -> 8 bit
+    int16_t        oddPixel; // a pixel so far (14 bit) outside its eight neighbours is broken; 0: nobody looks
+    const ShadingMesh *shading; // null: the corners stay as they are
 };
 
 // Working memory of one slice. Too large for a stack; keep one per slice for the life of the stream.
 struct HdScratch {
     alignas(64) int16_t raw[8][2][kHalfRow];    // [row][even/odd column]
+    alignas(64) int16_t plain[8][2][kHalfRow];  // the same before broken pixels are replaced
     alignas(64) int16_t green[4][kHalfRow];
     alignas(64) int16_t diff[4][kHalfRow];
     alignas(64) int16_t rgb[4][3][2][kHalfRow]; // even/odd columns; quads: index 0 only
@@ -391,15 +419,19 @@ struct HdScratch {
     alignas(64) uint8_t out[2][3][kMaxLine];
     alignas(64) uint8_t luma[2][kMaxLine];
     alignas(64) uint8_t chroma[kMaxLine];
-    int32_t rawTag[8], greenTag[4], rgbTag[4];  // which row a slot holds, -1: none
+    alignas(64) uint16_t mesh[2][4][kMaxRawW / 2u]; // two rows of the grid with a value for every column, white balance included
+    alignas(64) uint16_t gain[2][kMaxRawW / 2u];    // of the even and odd columns of one row
+    int32_t rawTag[8], plainTag[8], greenTag[4], rgbTag[4], meshTag[2]; // which row a slot holds, -1: none
 };
 
 class HdSlice {
 public:
     HdSlice(const HdPlan &plan, const HdFrame &frame, HdScratch *s) : p_(plan), f_(frame), s_(s) {
         for (int32_t &t : s->rawTag) t = -1;
+        for (int32_t &t : s->plainTag) t = -1;
         for (int32_t &t : s->greenTag) t = -1;
         for (int32_t &t : s->rgbTag) t = -1;
+        for (int32_t &t : s->meshTag) t = -1;
         first_ = kPad + (p_.oneToOne ? p_.cropX / 2u : 0u);
         count_ = (p_.oneToOne ? p_.cropW : p_.rawW) / 2u;
     }
@@ -439,7 +471,32 @@ public:
         }
     }
 
+    // Line `l` as linear RGB in output order, after the colour matrix, 14 bit, 0..white. `out`: room for lineLen values, rounded up to 16.
+    void linearLine(uint32_t l, int16_t *const out[3]) {
+        const uint32_t n = p_.lineLen;
+        if (p_.oneToOne) {
+            int16_t (*c)[2][kHalfRow] = s_->rgb[rgbFor(static_cast<int32_t>(p_.cropY + l))];
+            for (uint32_t k = 0u; k < 3u; ++k) joinColumns(c[k][0] + first_, c[k][1] + first_, count_, p_.flipLine, out[k]);
+        } else {
+            uint32_t slot[4];
+            for (uint32_t k = 0u; k < 4u; ++k) slot[k] = rgbFor(static_cast<int32_t>(p_.linePos[l] + k));
+            for (uint32_t c = 0u; c < 3u; ++c) scaledRow(slot, l, c, out[c]);
+        }
+        matrixRow(out, n, out);
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            for (uint32_t i = 0u; i < n; i += 8u) storeV(out[k] + i, clampTo(loadV<S16x8>(out[k] + i), 0, kWhite));
+        }
+    }
+
 private:
+    static void joinColumns(const int16_t *__restrict e, const int16_t *__restrict o, uint32_t half, bool flip, int16_t *__restrict out) {
+        if (!flip) {
+            for (uint32_t i = 0u; i < half; ++i) { out[2u * i] = e[i]; out[2u * i + 1u] = o[i]; }
+        } else {
+            for (uint32_t i = 0u; i < half; ++i) { out[2u * i] = o[half - 1u - i]; out[2u * i + 1u] = e[half - 1u - i]; }
+        }
+    }
+
     // Reflect at the frame edge. The parity stays, so a red row is replaced by a red row.
     int32_t mirrorY(int32_t y) const {
         const int32_t h = static_cast<int32_t>(p_.rawH);
@@ -450,22 +507,110 @@ private:
     const int16_t *rawRow(int32_t yAny, uint32_t odd) {
         const int32_t y = mirrorY(yAny);
         const uint32_t slot = static_cast<uint32_t>(y) & 7u;
-        int16_t *e = s_->raw[slot][0], *o = s_->raw[slot][1];
         if (s_->rawTag[slot] != y) {
             s_->rawTag[slot] = y;
-            const bool red = (y & 1) != 0; // B G B G on even rows, G R G R on odd rows
-            unpackRow(f_.raw + static_cast<size_t>(y) * p_.rawStride, p_.rawW, p_.blackLevel,
-                      red ? kGreenGainQ10 : f_.gainBQ10, red ? f_.gainRQ10 : kGreenGainQ10, e + kPad, o + kPad);
-            // Column -1 is column 1, column -2 is column 2 ...
-            const uint32_t end = kPad + p_.rawW / 2u;
-            e[kPad - 1u] = e[kPad + 1u];
-            o[kPad - 1u] = o[kPad];
-            o[kPad - 2u] = o[kPad + 1u];
-            e[end]      = e[end - 1u];
-            e[end + 1u] = e[end - 2u];
-            o[end]      = o[end - 2u];
+            if (f_.oddPixel == 0) {
+                unpackInto(y, s_->raw[slot]);
+            } else {
+                for (uint32_t c = 0u; c < 2u; ++c) {
+                    replaceOdd(plainRow(y - 2)[c] + kPad, plainRow(y)[c] + kPad, plainRow(y + 2)[c] + kPad, p_.rawW / 2u, f_.oddPixel,
+                               s_->raw[slot][c] + kPad);
+                }
+                mirrorColumns(s_->raw[slot]);
+            }
         }
-        return odd ? o : e;
+        return s_->raw[slot][odd];
+    }
+
+    int16_t (*plainRow(int32_t yAny))[kHalfRow] {
+        const int32_t y = mirrorY(yAny);
+        const uint32_t slot = static_cast<uint32_t>(y) & 7u;
+        if (s_->plainTag[slot] != y) {
+            s_->plainTag[slot] = y;
+            unpackInto(y, s_->plain[slot]);
+        }
+        return s_->plain[slot];
+    }
+
+    void unpackInto(int32_t y, int16_t (*row)[kHalfRow]) {
+        const bool red = (y & 1) != 0; // B G B G on even rows, G R G R on odd rows
+        const uint8_t *src = f_.raw + static_cast<size_t>(y) * p_.rawStride;
+        if (f_.shading) {
+            gainsFor(static_cast<uint32_t>(y));
+            unpackRow(src, p_.rawW, p_.blackLevel, ColumnGains{ s_->gain[0] }, ColumnGains{ s_->gain[1] }, row[0] + kPad, row[1] + kPad);
+        } else {
+            unpackRow(src, p_.rawW, p_.blackLevel, SameGain(red ? kGreenGainQ10 : f_.gainBQ10), SameGain(red ? f_.gainRQ10 : kGreenGainQ10),
+                      row[0] + kPad, row[1] + kPad);
+        }
+        mirrorColumns(row);
+    }
+
+    // Row `j` of the grid, for each of the four colours a gain for every column of that colour. A RAW row has an even number of pixels,
+    // so the step is rounded down and the last column stays in front of the last node.
+    uint16_t (*widenMesh(uint32_t j))[kMaxRawW / 2u] {
+        uint16_t (*out)[kMaxRawW / 2u] = s_->mesh[j & 1u];
+        if (s_->meshTag[j & 1u] == static_cast<int32_t>(j)) return out;
+        s_->meshTag[j & 1u] = static_cast<int32_t>(j);
+        const uint32_t step = ((kMeshW - 1u) << 20) / (p_.rawW - 1u); // nodes per column, Q20
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            const uint16_t *m = f_.shading->gainQ12[c][j];
+            const uint32_t balance = c == 0u ? f_.gainBQ10 : (c == 3u ? f_.gainRQ10 : kGreenGainQ10);
+            for (uint32_t i = 0u; i < p_.rawW / 2u; ++i) {
+                const uint32_t at = (2u * i + (c & 1u)) * step, part = (at >> 5) & 0x7fffu;
+                const uint32_t g = (m[at >> 20] * (32768u - part) + m[(at >> 20) + 1u] * part) >> 15;
+                const uint32_t all = (g * balance + 2048u) >> 12;
+                out[c][i] = static_cast<uint16_t>(all < 65535u ? all : 65535u);
+            }
+        }
+        return out;
+    }
+
+    // Gains of RAW row y, white balance included, in s_->gain.
+    void gainsFor(uint32_t y) {
+        const uint32_t at = y * (((kMeshH - 1u) << 20) / (p_.rawH - 1u)), part = (at >> 5) & 0x7fffu;
+        uint16_t (*above)[kMaxRawW / 2u] = widenMesh(at >> 20), (*below)[kMaxRawW / 2u] = widenMesh((at >> 20) + 1u);
+        for (uint32_t odd = 0u; odd < 2u; ++odd) {
+            const uint16_t *__restrict a = above[(y & 1u) * 2u + odd], *__restrict b = below[(y & 1u) * 2u + odd];
+            uint16_t *__restrict g = s_->gain[odd];
+            for (uint32_t i = 0u; i < p_.rawW / 2u; ++i) g[i] = static_cast<uint16_t>((a[i] * (32768u - part) + b[i] * part) >> 15);
+        }
+    }
+
+    // Column -1 is column 1, column -2 is column 2 ...
+    void mirrorColumns(int16_t (*row)[kHalfRow]) const {
+        int16_t *e = row[0], *o = row[1];
+        const uint32_t end = kPad + p_.rawW / 2u;
+        e[kPad - 1u] = e[kPad + 1u];
+        o[kPad - 1u] = o[kPad];
+        o[kPad - 2u] = o[kPad + 1u];
+        e[end]      = e[end - 1u];
+        e[end + 1u] = e[end - 2u];
+        o[end]      = o[end - 2u];
+    }
+
+    // One colour of one row, with the rows of the same colour above and below. A pixel that lies further outside its eight neighbours
+    // than half of what they lie apart, plus `limit`, takes the value of the nearest of them. A line or an edge has neighbours of its
+    // own kind and stays.
+    static void replaceOdd(const int16_t *up, const int16_t *c, const int16_t *down, uint32_t n, int16_t limit, int16_t *out) {
+        for (uint32_t i = 0u; i < n; i += 8u) {
+            S16x8 lo = loadV<S16x8>(up + i - 1), hi = lo;
+            const auto take = [&](const int16_t *p) {
+                const S16x8 v = loadV<S16x8>(p);
+                lo = (v < lo) ? v : lo;
+                hi = (v > hi) ? v : hi;
+            };
+            take(up + i);
+            take(up + i + 1);
+            take(c + i - 1);
+            take(c + i + 1);
+            take(down + i - 1);
+            take(down + i);
+            take(down + i + 1);
+            const S16x8 v = loadV<S16x8>(c + i), far = ((hi - lo) >> 1) + limit;
+            S16x8 r = (v - hi > far) ? hi : v;
+            r = (lo - v > far) ? lo : r;
+            storeV(out + i, r);
+        }
     }
 
     // Green at the red or blue sites of row y, and the difference colour - green. Returns the ring slot.
@@ -537,17 +682,22 @@ private:
         uint32_t slot[4];
         for (uint32_t k = 0u; k < 4u; ++k) slot[k] = rgbFor(static_cast<int32_t>(p_.linePos[l] + k));
         for (uint32_t c = 0u; c < 3u; ++c) {
-            const int16_t *e[4], *o[4];
-            for (uint32_t k = 0u; k < 4u; ++k) {
-                e[k] = s_->rgb[slot[k]][c][0] + kPad;
-                o[k] = s_->rgb[slot[k]][c][1] + kPad;
-            }
-            blendRows(e, p_.quads ? nullptr : o, p_.lineTap[l], count_, s_->wide);
-            resampleRow(s_->wide, p_.smpPos, p_.smpTap, n, s_->line[c]);
+            scaledRow(slot, l, c, s_->line[c]);
         }
         int16_t *const rgb[3] = { s_->line[0], s_->line[1], s_->line[2] };
         matrixRow(rgb, n, rgb);
         for (uint32_t c = 0u; c < 3u; ++c) curveRow<1>(f_.curve, s_->line[c], n, out[c]);
+    }
+
+    // One colour of line `l` from the four source rows in `slot`.
+    void scaledRow(const uint32_t slot[4], uint32_t l, uint32_t c, int16_t *out) {
+        const int16_t *e[4], *o[4];
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            e[k] = s_->rgb[slot[k]][c][0] + kPad;
+            o[k] = s_->rgb[slot[k]][c][1] + kPad;
+        }
+        blendRows(e, p_.quads ? nullptr : o, p_.lineTap[l], count_, s_->wide);
+        resampleRow(s_->wide, p_.smpPos, p_.smpTap, p_.lineLen, out);
     }
 
     const HdPlan  &p_;
@@ -572,7 +722,7 @@ static inline void fillHdBars(const HdPlan &p, uint8_t *dstY, uint32_t strideY, 
 }
 
 // Colour sums for updateIspAwb(): one quad out of 8x8 of what is shown. Something coloured outside the
-// picture must not tint it, and a change of the format must not change the tint.
+// picture must not tint it, and a change of the format must not change the tint. With the gains of the lens shading, as the picture.
 static inline void sampleHdAwb(const HdPlan &p, const HdFrame &f, uint32_t slice, uint32_t slices, AwbAccum *out) {
     AwbAccum acc = {};
     const uint32_t rows = p.cropH / 16u;
@@ -585,9 +735,18 @@ static inline void sampleHdAwb(const HdPlan &p, const HdFrame &f, uint32_t slice
             const uint32_t gr    = (static_cast<uint32_t>(b[0]) << 2) | (b[4] & 3u);
             const uint32_t red   = (static_cast<uint32_t>(b[1]) << 2) | ((b[4] >> 2) & 3u);
             const uint32_t green = (gb + gr) >> 1;
-            acc.sumR += (red   > p.blackLevel) ? red   - p.blackLevel : 0u;
-            acc.sumG += (green > p.blackLevel) ? green - p.blackLevel : 0u;
-            acc.sumB += (blue  > p.blackLevel) ? blue  - p.blackLevel : 0u;
+            uint32_t v[3] = { (red   > p.blackLevel) ? red   - p.blackLevel : 0u,
+                              (green > p.blackLevel) ? green - p.blackLevel : 0u,
+                              (blue  > p.blackLevel) ? blue  - p.blackLevel : 0u };
+            if (f.shading) { // the nearest node is good enough for a mean
+                const uint32_t i = (x * (kMeshW - 1u) + p.rawW / 2u) / p.rawW, k = ((p.cropY + j * 16u) * (kMeshH - 1u) + p.rawH / 2u) / p.rawH;
+                v[0] = (v[0] * f.shading->gainQ12[3][k][i]) >> 12;
+                v[1] = (v[1] * f.shading->gainQ12[1][k][i]) >> 12;
+                v[2] = (v[2] * f.shading->gainQ12[0][k][i]) >> 12;
+            }
+            acc.sumR += v[0];
+            acc.sumG += v[1];
+            acc.sumB += v[2];
             acc.samples++;
         }
     }
@@ -605,7 +764,7 @@ static inline void renderHdSlice(const HdPlan &p, const HdFrame &f, uint32_t sli
     sampleHdAwb(p, f, slice, slices, awb);
 }
 
-// Everything one stream needs, 571 KiB: keep one on the heap for the life of the stream.
+// Everything one stream needs, 789 KiB: keep one on the heap for the life of the stream.
 constexpr uint32_t kHdSlices = 4u; // threads per frame
 
 struct HdPipeline {
@@ -636,7 +795,7 @@ struct HdPipeline {
         return planOk;
     }
 
-    HdFrame frame(const uint8_t *raw, const IspState &wb) const { return { raw, wb.gainRQ10, wb.gainBQ10, curve }; }
+    HdFrame frame(const uint8_t *raw, const IspState &wb) const { return { raw, wb.gainRQ10, wb.gainBQ10, curve, 0, nullptr }; }
 };
 
 } // namespace opd2515_hd

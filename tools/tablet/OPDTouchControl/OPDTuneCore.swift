@@ -20,11 +20,13 @@ enum OPDTuneKey: String, CaseIterable {
     case clock12 = "clock.h12", clockChinese = "clock.zh"
     case thermalSystem = "thermal.macos"
     case torchDark = "torch.dark"
+    case cameraPicture = "camera.picture"
 
     var stock: Int {
         switch self {
         case .memoryAuto, .cpuAhead, .cpuDark, .sensorsSystem, .touchWake: return 1
         case .dispPromotion: return 4 // 4 = restore kernel boot default (respects opd-dispidle=0/1)
+        case .cameraPicture: return 39
         default: return 0
         }
     }
@@ -49,6 +51,7 @@ enum OPDTuneKey: String, CaseIterable {
         case .gpuMemory, .touchWake, .screenAodStyle: return 0...2
         case .screenAod: return 0...3
         case .screenAodFrom, .screenAodTo: return 0...1439
+        case .cameraPicture: return 0...103
         }
     }
 }

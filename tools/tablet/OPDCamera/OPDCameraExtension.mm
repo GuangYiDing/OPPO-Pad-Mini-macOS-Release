@@ -32,6 +32,8 @@
 #include "../OPDUnlock/OPDCurtainPolicy.h"
 #include "../OPDUnlock/OPDIdleDisplayStatus.h"
 #include "OPDRawHdIsp.h"
+#include "OPDLensShading.h"
+#include "OPDPicture.h"
 
 #include <atomic>
 #include <cstdio>
@@ -167,6 +169,10 @@ public:
 
     const Opd2515CamShmHeader *header() {
         return client_.header();
+    }
+
+    const uint8_t *lensShading(CamId cam) {
+        return client_.lensShading(cam);
     }
 
     bool isOwner(OPDCameraStreamSource *owner) {
@@ -386,6 +392,9 @@ private:
     uint64_t lastSeq = 0ULL;
     opd2515_isp::hd::initHdIspState(&_isp);
     std::unique_ptr<HdPipeline> rows; // OPDRawHdIsp.h, made when the first picture of 1920x1080 or 1280x720 is wanted
+    std::unique_ptr<Shading> shading; // the same
+    std::unique_ptr<opd2515_picture::Picture> fine; // the setting camera.picture, made when it is first on
+    uint32_t partsBefore = ~0u;
 
     while (_running.load(std::memory_order_relaxed)) {
         if (!HardwareCoordinator::shared().isOwner(self)) {
@@ -458,20 +467,44 @@ private:
             const IspState *ispSnapPtr = &ispSnap;
 
             HdPipeline *pipe = nullptr;
+            bool sharp = false; // the picture has been sharpened already, with its noise left out
             if (isHdFormat(outW, outH)) {
                 if (!rows) rows.reset(new (std::nothrow) HdPipeline());
+                if (!shading) {
+                    shading.reset(new (std::nothrow) Shading());
+                    if (shading) {
+                        os_log(gLog, "cam=%u lens shading: table of the module %{public}s", static_cast<unsigned>(_camId),
+                               shadingResultName(shading->load(HardwareCoordinator::shared().lensShading(_camId))));
+                    }
+                }
                 if (rows && rows->prepare(hwW, hwH, hwStride, blackLevel, rotCw, mirrorX, outW, outH)) pipe = rows.get();
             }
             if (pipe) {
                 // 1920x1080 and 1280x720: row by row, and only the part of the frame that is shown
                 static_assert(kHdSlices <= kSlices, "each slice has its colour sums");
-                const HdFrame frame = pipe->frame(raw, ispSnap);
+                HdFrame frame = pipe->frame(raw, ispSnap);
+                const Opd2515CamShmHeader *info = HardwareCoordinator::shared().header();
+                const uint32_t parts = info ? info->picture & kCamPictureAll : 0u;
+                if (parts != partsBefore) {
+                    partsBefore = parts;
+                    os_log(gLog, "cam=%u picture: parts %u", static_cast<unsigned>(_camId), parts);
+                }
+                const uint32_t gainQ10 = info ? info->gainQ10 : 1024u;
+                if (shading && (parts & kCamPictureShading) != 0u) frame.shading = shading->follow(gainQ10);
+                if (parts != 0u && !fine) fine.reset(new (std::nothrow) opd2515_picture::Picture());
+                opd2515_picture::Picture *finer = (fine && fine->begin(pipe->plan, parts, gainQ10, &frame)) ? fine.get() : nullptr;
+                sharp = finer && (parts & kCamPictureSharp) != 0u;
                 const HdFrame *framePtr = &frame;
                 fillHdBars(pipe->plan, dstY, yStride, dstUV, uvStride);
                 dispatch_apply(kHdSlices, ispQueue, ^(size_t s) {
-                    renderHdSlice(pipe->plan, *framePtr, static_cast<uint32_t>(s), kHdSlices, &pipe->scratch[s],
-                                  dstY, yStride, dstUV, uvStride, &sliceAwbPtr[s]);
+                    const uint32_t slice = static_cast<uint32_t>(s);
+                    if (finer) {
+                        finer->render(pipe->plan, *framePtr, slice, &pipe->scratch[s], dstY, yStride, dstUV, uvStride, &sliceAwbPtr[s]);
+                    } else {
+                        renderHdSlice(pipe->plan, *framePtr, slice, kHdSlices, &pipe->scratch[s], dstY, yStride, dstUV, uvStride, &sliceAwbPtr[s]);
+                    }
                 });
+                if (finer) finer->end();
             } else {
                 if (_unpacked.size() < static_cast<size_t>(hwW) * hwH) {
                     _unpacked.resize(static_cast<size_t>(hwW) * hwH);
@@ -514,26 +547,28 @@ private:
                 }
             }
 
-            const opd2515_isp::hd::ActiveRect ar =
-                opd2515_isp::hd::computeActiveRect(hwW, hwH, rotCw, outW, outH);
-            const size_t yBytes = static_cast<size_t>(yStride) * outH;
-            if (_yScratch.size() < yBytes) _yScratch.resize(yBytes);
-            uint8_t *yCopyPtr = _yScratch.data();
-            dispatch_apply(kSlices, ispQueue, ^(size_t s) {
-                const uint32_t y0 = static_cast<uint32_t>((s * outH) / kSlices);
-                const uint32_t y1 = (s + 1 == kSlices) ? outH : static_cast<uint32_t>(((s + 1) * outH) / kSlices);
-                if (y1 > y0) {
-                    std::memcpy(yCopyPtr + static_cast<size_t>(y0) * yStride,
-                                dstY + static_cast<size_t>(y0) * yStride,
-                                static_cast<size_t>(y1 - y0) * yStride);
-                }
-            });
-            dispatch_apply(kSlices, ispQueue, ^(size_t s) {
-                const uint32_t y0 = ar.offY + static_cast<uint32_t>((s * ar.fitH) / kSlices);
-                const uint32_t y1 = (s + 1 == kSlices)
-                    ? (ar.offY + ar.fitH) : (ar.offY + static_cast<uint32_t>(((s + 1) * ar.fitH) / kSlices));
-                opd2515_isp::hd::sharpenYPlaneSlice(yCopyPtr, yStride, dstY, yStride, ar, y0, y1);
-            });
+            if (!sharp) {
+                const opd2515_isp::hd::ActiveRect ar =
+                    opd2515_isp::hd::computeActiveRect(hwW, hwH, rotCw, outW, outH);
+                const size_t yBytes = static_cast<size_t>(yStride) * outH;
+                if (_yScratch.size() < yBytes) _yScratch.resize(yBytes);
+                uint8_t *yCopyPtr = _yScratch.data();
+                dispatch_apply(kSlices, ispQueue, ^(size_t s) {
+                    const uint32_t y0 = static_cast<uint32_t>((s * outH) / kSlices);
+                    const uint32_t y1 = (s + 1 == kSlices) ? outH : static_cast<uint32_t>(((s + 1) * outH) / kSlices);
+                    if (y1 > y0) {
+                        std::memcpy(yCopyPtr + static_cast<size_t>(y0) * yStride,
+                                    dstY + static_cast<size_t>(y0) * yStride,
+                                    static_cast<size_t>(y1 - y0) * yStride);
+                    }
+                });
+                dispatch_apply(kSlices, ispQueue, ^(size_t s) {
+                    const uint32_t y0 = ar.offY + static_cast<uint32_t>((s * ar.fitH) / kSlices);
+                    const uint32_t y1 = (s + 1 == kSlices)
+                        ? (ar.offY + ar.fitH) : (ar.offY + static_cast<uint32_t>(((s + 1) * ar.fitH) / kSlices));
+                    opd2515_isp::hd::sharpenYPlaneSlice(yCopyPtr, yStride, dstY, yStride, ar, y0, y1);
+                });
+            }
 
             AwbAccum totalAwb = {};
             for (size_t s = 0; s < kSlices; ++s) {

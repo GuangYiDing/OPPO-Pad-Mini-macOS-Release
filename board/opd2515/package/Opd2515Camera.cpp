@@ -18,6 +18,7 @@
 #include "Opd2515CameraSensorTables.h"
 #include "Opd2515CameraStop.h"
 #include "Opd2515CameraAf.h"
+#include "Opd2515CameraOtp.h"
 #include "Opd2515CameraExposure.h"
 #include "Opd2515HwMon.h"
 #include "Opd2515IrqSleep.h"
@@ -51,6 +52,7 @@ namespace {
 
 namespace ae = opd2515_cam_ae;
 namespace af = opd2515_cam_af;
+namespace otp = opd2515_cam_otp;
 namespace irqs = opd2515_irq_sleep;
 namespace slots = opd2515_cam_ring;
 namespace stops = opd2515_cam_stop;
@@ -475,6 +477,8 @@ struct CamState {
     uint32_t  irqWant;         // the setting camera.irq, for the next start
     volatile uint32_t autoWant; // the setting camera.auto, at once
     volatile uint32_t mains;   // the setting camera.hz: 50, 60, 0 = find out
+    volatile uint32_t picture; // the setting camera.picture (CamPicture), for the camera extension
+    uint32_t  shadingTries[kCamCount]; // to read the lens shading of each module, see shareShadingLocked()
     uint8_t   foundHz;         // lamps of the last stream
     AutoExposure *autoEx;      // there once camera.auto was on
 
@@ -796,6 +800,27 @@ bool powerUpSensorLocked(CamId cam, uint16_t *outChipId) {
     return false;
 }
 
+// ---- Lens shading of the module, for the camera extension: read once, from the EEPROM on the bus of the sensor ----
+static otp::ShareBlock *shadingShare(CamId cam) {
+    return reinterpret_cast<otp::ShareBlock *>(gC.shmBase + otp::kShareOffset + static_cast<uint32_t>(cam) * otp::kShareStride);
+}
+static_assert(sizeof(Opd2515CamShmHeader) <= otp::kShareOffset, "the tables lie behind the header");
+static_assert(otp::kRearAddr7 == af::kEepromAddr7, "the rear module has one EEPROM");
+
+// 1.8 KB, about 0.13 s on this bus, at the first start of each camera. A module that has no right table is asked three times.
+__attribute__((noinline))
+void shareShadingLocked(CamId cam) {
+    otp::ShareBlock *share = shadingShare(cam);
+    if (share->magic == otp::kShareMagic || gC.shadingTries[cam] >= 3u) return;
+    gC.shadingTries[cam]++;
+    const bool rear = (cam == kCamRear);
+    BitBangI2c i2c = { rear ? &gC.rSda : &gC.fSda, rear ? &gC.rScl : &gC.fScl };
+    if (!i2c.readReg16(rear ? otp::kRearAddr7 : otp::kFrontAddr7, otp::kShadingReg, share->block, otp::kBlockBytes)) return;
+    if (!otp::blockValid(share->block)) return;
+    __asm__ volatile("dmb ishst" ::: "memory");
+    share->magic = otp::kShareMagic;
+}
+
 // ---- Focus motor: same bus as the rear sensor; its supply L14B comes and goes with the sensor ----
 struct MotorBus {
     BitBangI2c i2c = { &gC.rSda, &gC.rScl };
@@ -897,6 +922,7 @@ void updateShmHeaderLocked() {
     h->smmuFsr        = gC.st.smmuLastFsr;
     h->expLines       = gC.st.expLines;
     h->gainQ10        = gC.st.gainQ10;
+    h->picture        = gC.picture;
     __atomic_store_n(&h->magic, kCamShmMagic, __ATOMIC_RELEASE);
     __asm__ volatile("dmb ishst" ::: "memory");
 }
@@ -2020,6 +2046,7 @@ bool startStreamLocked(CamId cam, bool fullRes = false) {
             return false;
         }
         if (!isFront) afBeginLocked(gC.af.off ? af::kAfOff : af::kAfOn);
+        shareShadingLocked(cam);
 
         // 7. Arm TFE0 WM[23] + CSID0 + CSIPHY2/0, then trigger sensor STREAM ON (0x0100 = 1)
         if (!camCsidAndWmOnLocked(cam) || !camPhyOnLocked(cam)) {
@@ -2378,6 +2405,10 @@ int cmdCam(const char *line) {
                              gC.st.unreportedCnt, gC.st.waitCnt, gC.st.silentCnt, kCsid0IntId, gC.st.irq ? 1u : 0u,
                              static_cast<unsigned long long>(__atomic_load_n(&gLine.taken, __ATOMIC_ACQUIRE)), gLine.watch.lost,
                              gLine.watch.inARow, gC.st.book.queued, fifo);
+        const bool there = gC.shmBase != nullptr;
+        sm8845_usbcon_printf("[cam] picture=%u lens shading: front=%u (tries %u) rear=%u (tries %u)\r\n", gC.picture,
+                             there && shadingShare(kCamFront)->magic == otp::kShareMagic ? 1u : 0u, gC.shadingTries[kCamFront],
+                             there && shadingShare(kCamRear)->magic == otp::kShareMagic ? 1u : 0u, gC.shadingTries[kCamRear]);
     } else if (strcmp(arg, "auto") == 0) {
         printAutoLocked();
     } else if (strcmp(arg, "cc") == 0) {
@@ -2569,6 +2600,7 @@ extern "C" void opd2515_camera_init(void) {
     gC.phySelOverride  = -1;
     gC.vtsOverride     = -1;
     gC.irqWant         = 1u;
+    gC.picture         = 39u;   // all but the even corners (64)
     gC.af.motor.range  = af::kDefaultRange;
     gC.lock = IOLockAlloc();
     if (!gC.lock) return;
@@ -2616,6 +2648,7 @@ extern "C" uint32_t opd2515_camera_get_af_roi(void) {
 
 extern "C" void opd2515_camera_set_irq(uint32_t on) { gC.irqWant = on; }
 extern "C" void opd2515_camera_set_hz(uint32_t hz) { gC.mains = (hz == 50u || hz == 60u) ? hz : 0u; }
+extern "C" void opd2515_camera_set_picture(uint32_t parts) { gC.picture = parts & kCamPictureAll; }
 
 extern "C" void opd2515_camera_set_screen_off(int off) {
     if (!gC.lock || off == 0) return;
