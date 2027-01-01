@@ -10,6 +10,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -46,7 +47,8 @@ def _require_usable_jdk_tools(*tool_names: str) -> dict[str, str]:
         probe = subprocess.run(
             [path, probe_flag],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         if probe.returncode:
@@ -499,6 +501,19 @@ class AndroidOsSwitchTests(unittest.TestCase):
             _which.return_value = path
             with self.subTest(path=path), self.assertRaises(unittest.SkipTest):
                 _require_usable_jdk_tools("javac")
+
+    @mock.patch.object(shutil, "which", return_value="/usr/bin/java")
+    def test_jdk_probe_decodes_utf8_launcher_message_in_c_locale(self, _which) -> None:
+        probe = subprocess.run
+
+        def launch(args, **kwargs):
+            return probe([sys.executable, "-c",
+                          r"import sys; sys.stderr.buffer.write(b'The operation couldn\xe2\x80\x99t be completed. Unable to locate a Java Runtime.'); sys.exit(1)"],
+                         **kwargs)
+
+        with mock.patch.object(subprocess, "run", side_effect=launch):
+            with self.assertRaises(unittest.SkipTest):
+                _require_usable_jdk_tools("java")
 
     @mock.patch.object(shutil, "which", return_value="/usr/bin/javac")
     @mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["javac", "-version"], 5))
