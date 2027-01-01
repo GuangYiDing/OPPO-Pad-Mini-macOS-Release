@@ -923,11 +923,13 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
 struct DualCpState {
     bool    slaveEnabled;
     uint8_t lowStreak; // requires 3 consecutive hits < closeThrMa to turn off (VOOCPHY)
+    bool    barred;    // the slave has reported a fault: not again in this session
 };
 
 static inline bool evalSlaveCpHyst(DualCpState &st, uint32_t totalIbusMa,
                                    uint32_t openThrMa, uint32_t closeThrMa,
                                    uint8_t closeDebounce = 1u) {
+    if (st.barred) return false;
     if (!st.slaveEnabled) {
         st.lowStreak = 0u;
         if (totalIbusMa >= openThrMa) st.slaveEnabled = true;
@@ -944,6 +946,18 @@ static inline bool evalSlaveCpHyst(DualCpState &st, uint32_t totalIbusMa,
     }
     return st.slaveEnabled;
 }
+
+// Whoever only switched it off had it started again at the next look, fault or not: what is wanted knew nothing about the fault. The 3 A are borrowed
+// from the rule next to it in OPPO's driver, for a second pump that does not carry its share after it was started: that one is tried once more, with
+// 3 A at most from then on (slave_trouble_count, oplus_ap_voocphy.c:5454-5501, 4442, 7755). Here a pump with a fault is not tried again in this session.
+static inline void barSlaveCp(DualCpState &st) {
+    st.slaveEnabled = false;
+    st.lowStreak = 0u;
+    st.barred = true;
+}
+// The level (100 mA) for one pump alone after that: CURRENT_TROUBLE_LIMIT.
+static inline uint8_t slaveBarredLevel(const DualCpState &st, uint8_t level) { return st.barred && level > kPumpOverLevel ? kPumpOverLevel : level; }
+static inline uint32_t slaveBarredMa(const DualCpState &st, uint32_t ma) { return st.barred && ma > kPumpOverLevel * 100u ? kPumpOverLevel * 100u : ma; }
 
 // Conservative hard safety envelope for high-power fast charging on OPD2515 (1S cell).
 constexpr int32_t  kSafeMinTempCentiC        = 500;   //  5.00 C
@@ -1170,7 +1184,7 @@ struct SvoocCurveBand {
     uint8_t  first, last;      // rows of kSvoocRows
     uint8_t  start[6];         // first row (from "first") by state of charge: <=20, <=35, <=55, <=75, <=85, <=90 %
     uint16_t fullOnceMv;       // "oplus_spec,full_voltage": one reading above ends the session ...
-    uint16_t fullMv;           // ... or six above this one
+    uint16_t fullMv;           // ... or six above this one (three: curveFullReadings)
 };
 
 // In the normal_high band the device tree ends one row earlier, at 1.5 A.
@@ -1186,8 +1200,9 @@ static constexpr SvoocCurveBand kSvoocCurves[kSvoocBands] = {
 // ---- Adapters of other makers over UFCS and PPS ----
 // The same rules with "ufcs_charge_third_strategy" (live.dts:38515-38580) and "pps_charge_third_strategy" (38750-38815): never more than 4 A
 // over UFCS, and the voltages end 60 mV lower. When the last row's voltage is passed, too, the curve is over
-// (oplus_strategy_pps_ufcs_curve_v2.c:781-812). Below 12 C UFCS ends at 4080 mV ("oplus,ufcs_full_cool_sw_vbat_third"), otherwise at 4500
-// ("..._normal_hw_vbat_third"). An OPPO adapter would have to prove itself for more; this driver does not ask it to.
+// (oplus_strategy_pps_ufcs_curve_v2.c:781-812). Below 12 C UFCS ends at 4080 mV ("oplus,ufcs_full_cool_sw_vbat_third") and PPS at 4490
+// ("oplus,pps_full_cool_sw_vbat_third"), otherwise both at 4500 ("..._normal_hw_vbat_third"). An OPPO adapter would have to prove itself for more;
+// this driver does not ask it to.
 static constexpr SvoocCurveRow kThirdRows[] = {
     { 4150u, 29u, 0u }, { 4150u, 25u, 0u }, { 4150u, 20u, 0u }, { 4480u, 17u, 0u }, { 4480u, 15u, 0u }, { 4490u, 10u, 0u },   // cool
     { 4150u, 37u, 0u }, { 4150u, 35u, 0u }, { 4150u, 30u, 0u }, { 4230u, 29u, 0u }, { 4230u, 25u, 0u }, { 4230u, 20u, 0u },   // little cool
@@ -1207,7 +1222,7 @@ static constexpr SvoocCurveBand kUfcsCurves[kSvoocBands] = {
     { 4400, 35u, 37u, { 0u, 0u, 0u, 2u, 2u, 2u }, 4140u, 4130u },
 };
 static constexpr SvoocCurveBand kPpsCurves[kSvoocBands] = {
-    {  500,  0u,  5u, { 0u, 0u, 1u, 4u, 4u, 5u }, 4520u, 4500u },
+    {  500,  0u,  5u, { 0u, 0u, 1u, 4u, 4u, 5u }, 4520u, 4490u },
     { 1200,  6u, 14u, { 0u, 0u, 0u, 4u, 5u, 7u }, 4520u, 4500u },
     { 1600, 15u, 24u, { 0u, 0u, 2u, 4u, 6u, 7u }, 4520u, 4500u },
     { 2100, 15u, 24u, { 0u, 0u, 0u, 4u, 4u, 7u }, 4520u, 4500u },
@@ -1240,6 +1255,12 @@ static inline const SvoocCurveBand &curveEnd(const SvoocCurveState &st) {
 }
 static inline const SvoocCurveBand &curveBand(const SvoocCurveState &st) { return curveOwnRows(st) ? kSvoocCurves[st.band] : curveEnd(st); }
 static inline const SvoocCurveRow &curveRow(const SvoocCurveState &st) { return (curveOwnRows(st) ? kSvoocRows : kThirdRows)[st.row]; }
+
+// So many readings above fullMv end the session. From another maker's adapter three are enough between 12 and 44 C (UFCS_FULL_COUNTS_HW and
+// PPS_FULL_COUNTS_HW, oplus_chg_ufcs.c:4232 and 4306, oplus_chg_pps.c:2980 and 3047; looked at every 500 ms, too).
+static inline uint8_t curveFullReadings(const SvoocCurveState &st) {
+    return !curveOwnRows(st) && st.band != kBandCool && st.band != kBandWarm ? 3u : 6u;
+}
 
 static inline uint8_t svoocTempBand(int32_t batCentiC) {
     uint8_t b = 0u;
@@ -1287,7 +1308,7 @@ static inline uint8_t svoocCurveStep(SvoocCurveState &st, uint32_t vbatMv, uint3
     st.restMs = (st.restMs < 2u * kSvoocCurveTickMs) ? st.restMs - kSvoocCurveTickMs : 0u;
     if (vbatMv > curveEnd(st).fullOnceMv) return 0u;
     if (vbatMv > curveEnd(st).fullMv) {
-        if (++st.fullStreak > 5u) return 0u;
+        if (++st.fullStreak >= curveFullReadings(st)) return 0u;
     } else {
         st.fullStreak = 0u;
     }

@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <functional>
 #include <vector>
@@ -29,6 +31,7 @@
 using namespace opd2515_fastchg;
 
 static bool gSay = false;
+static bool gRules = false;   // kern.opd2515.charge_rules, off as the tablet comes
 
 // ---- The clock ----
 static uint64_t gUs = 5000000ULL;
@@ -482,7 +485,8 @@ static void askAnew(uint32_t &what, uint32_t on) {
 }
 extern "C" void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t, uint32_t) { askAnew(D.fcActive, active); }
 extern "C" uint32_t opd2515_battery_charging_paused(void) {
-    return (W.paused ? kOpdChargingSuspended : 0u) | (D.guard.noTemp ? kOpdChargingNoTemp : 0u) | (D.guard.back.due ? kOpdChargingGiveBack : 0u);
+    return (W.paused ? kOpdChargingSuspended : 0u) | (D.guard.noTemp ? kOpdChargingNoTemp : 0u) | (D.guard.back.due ? kOpdChargingGiveBack : 0u) |
+           (opd2515_guard::fullHolds(D.guard.full) ? kOpdChargingFull : 0u);
 }
 extern "C" uint32_t opd2515_battery_supply(void) { return D.supply.count; }
 extern "C" void opd2515_battery_trying(void) { D.fcWatch |= kOpdWatchTrying; }
@@ -583,7 +587,8 @@ static void guardCharger() {
         l.session = false;
     }
     if (!l.plug && D.guard.plug) D.fcWatch = 0u;
-    l.newTemp = l.newCurr = D.readAt != D.sawAt;
+    l.newTemp = l.newCurr = l.newVolt = D.readAt != D.sawAt;
+    l.rules = gRules;
     D.sawAt = D.readAt;
     l.iclUa = D.supply.iclUa;
     l.vbusMv = D.vbusMv;
@@ -1443,6 +1448,45 @@ static void testSlaveFault() {
         same(kindName(kind), on, 1u);
         same(kindName(kind), W.sessions, 1u);
     }
+    // It stays off for the rest of this session, whether the fault is over at once or goes on, and the other one has 3 A to do at most
+    // (CURRENT_TROUBLE_LIMIT, oplus_ap_voocphy.c:111).
+    for (const Adapter kind : { kVooc, kPdPps, kUfcs }) for (const bool lasting : { false, true }) {
+        beginKind(kind);
+        W.voocMa = 4000u;
+        uint32_t starts = 0u, master = 0u, before = 0u, most = 0u;
+        at(19900u, [&, kind] { before = kind == kVooc ? gFc.fsm.targetCurrLevel * 100u : pumpedMa(); });
+        for (uint32_t ms = 25000u; ms <= 40000u; ms += 100u) at(ms, [&, kind] {
+            const uint32_t ma = kind == kVooc ? gFc.fsm.targetCurrLevel * 100u : pumpedMa();
+            if (ma > most) most = ma;
+        });
+        bool was = true;
+        at(20000u, [] { W.fault[kSlave] = 0x08u; });
+        for (uint32_t ms = 20001u; ms <= 40000u; ++ms) at(ms, [&, lasting] {
+            const bool on = pumpOn(kSlave);
+            starts += on && !was ? 1u : 0u;
+            master = pumpOn(kMaster) ? 1u : 0u;
+            was = on;
+            if (lasting) W.fault[kSlave] = 0x08u;
+        });
+        run(41);
+        same(kindName(kind), starts, 0u);
+        same(kindName(kind), was ? 1u : 0u, 0u);
+        same(kindName(kind), W.sessions, 1u);
+        same(kindName(kind), master, 1u);
+        same(kindName(kind), before > 3500u && most > 2500u && most <= 3150u ? 1u : 0u, 1u);
+    }
+    // And it does not take "stop": the session ends, nobody feeds its watchdog any more.
+    for (const Adapter kind : { kVooc, kPdPps, kUfcs }) {
+        beginKind(kind);
+        W.voocMa = 4000u;
+        uint32_t still = 7u;
+        at(20000u, [] { W.fault[kSlave] = 0x08u; W.deafChip = kSlave; W.deafTimes = 1000u; });
+        at(23000u, [&] { still = pumpOn(kSlave) ? 1u : 0u; W.deafTimes = 0u; });
+        run(24);
+        same(kindName(kind), still, 0u);
+        same(kindName(kind), logHas(kind == kVooc ? "teardown: slave-fault" : "slave-fault") ? 1u : 0u, 1u);
+        same(kindName(kind), W.bothMs, 0u);
+    }
     begin(kVooc);                                                      // and one pump is enough when there is little to do
     W.voocMa = 4000u;
     uint32_t both = 0u, slave = 7u, master = 7u;
@@ -1543,9 +1587,7 @@ static void testLongAndLopsided() {
     assert(before > 30u && after == 30u && W.sessions == 1u);
 }
 
-int main(int argc, char **) {
-    gSay = argc > 1;
-    setvbuf(stdout, nullptr, _IONBF, 0u);
+static int allTests() {
     testCharges();
     testOrderedEndsAreNotCounted();
     testReturnIsNoPlug();
@@ -1570,7 +1612,24 @@ int main(int argc, char **) {
     testLongAndLopsided();
     testHangs();
     testDriverHangs();
-    if (gWrong != 0u) return 1;
+    return gWrong != 0u ? 1 : 0;
+}
+
+int main(int argc, char **) {
+    gSay = argc > 1;
+    setvbuf(stdout, nullptr, _IONBF, 0u);
+    pid_t child[2] = {};
+    for (int rules = 0; rules < 2; ++rules) {   // with the switch off and on, each in a process of its own: the thread's state is static
+        gRules = rules != 0;
+        child[rules] = fork();
+        if (child[rules] == 0) _exit(allTests());
+    }
+    bool good = true;
+    for (const pid_t c : child) {
+        int status = 1;
+        good = c > 0 && waitpid(c, &status, 0) == c && status == 0 && good;
+    }
+    if (!good) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;
 }

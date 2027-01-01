@@ -109,6 +109,7 @@ struct PollSnapshot {
 };
 static PollSnapshot gPollSnapshot = {};
 static volatile uint32_t gMacLimit = 0;   // the charge limit of System Settings as macOS wrote it last: percent, flags << 8
+static volatile uint32_t gChargeRules = 0;   // kern.opd2515.charge_rules: 1 = the stock rules for an old battery and the end; 0 = as a new one, and the end is the firmware's alone
 static uint32_t timerAddErr = 0, rxDrop = 0;
 
 struct PmicGlinkOwnerSlot {
@@ -195,7 +196,7 @@ constexpr QuerySpec kPollList[] = {
     { kOpSoccpGet, kPropOemTemp },     // [16]
 };
 constexpr unsigned kPollCount = sizeof(kPollList) / sizeof(kPollList[0]);
-constexpr unsigned kIdxStatus = 0u, kIdxSoc = 2u, kIdxVolt = 3u, kIdxCurr = 4u, kIdxTemp = 5u, kIdxOnline = 10u, kIdxContact = 14u, kIdxUsbIn = 15u,
+constexpr unsigned kIdxStatus = 0u, kIdxSoc = 2u, kIdxVolt = 3u, kIdxCurr = 4u, kIdxTemp = 5u, kIdxCycles = 7u, kIdxOnline = 10u, kIdxContact = 14u, kIdxUsbIn = 15u,
                    kIdxOemTemp = 16u;
 constexpr uint32_t kPollAll = (1u << kPollCount) - 1u;
 // What fast charging decides by (Opd2515BatteryWatch.h) and VBUS.
@@ -274,7 +275,7 @@ class Opd2515Battery : public IOPMPowerSource {
     opd2515_aux::ChargeLimitState chgLimit = {};
     opd2515_guard::Guard guard = {};               // work loop only
     volatile uint32_t inputHeld = 0, guardReq = 0, byHand = 0;
-    uint64_t guardSaw[2] = {};                     // the newest temperature and current it has seen
+    uint64_t guardSaw[3] = {};                     // the newest temperature, current and voltage it has seen
     uint32_t oddSets = 0;
     opd2515_lowbatt::Low low = {};                 // work loop only, down to lowRefuted
     opd2515_lowbatt::Reading lowSeen = {};
@@ -660,6 +661,10 @@ struct Opd2515Battery : BatteryPollFixture {
         l.newCurr = goodAt[kIdxCurr] != guardSaw[1];
         guardSaw[0] = goodAt[kIdxTemp];
         guardSaw[1] = goodAt[kIdxCurr];
+        l.newVolt = goodAt[kIdxVolt] != guardSaw[2] && goodAt[kIdxVolt] != 0u;
+        guardSaw[2] = goodAt[kIdxVolt];
+        l.cycles = goodAt[kIdxCycles] != 0u ? vals[kIdxCycles] : -1;
+        l.rules = __atomic_load_n(&gChargeRules, __ATOMIC_ACQUIRE) != 0u;
         l.iclUa = __atomic_load_n(&supply.iclUa, __ATOMIC_ACQUIRE);
         l.vbusMv = t.vbusMv;
         l.vbusAt = t.vbusAtMs;
@@ -681,6 +686,13 @@ struct Opd2515Battery : BatteryPollFixture {
             sm8845_usbcon_printf("\r\n[bat] charged with %d mA against the settings: sent again (#%u)\r\n", l.s.ibatMa, oddSets);
         }
         lookAtVoltage();
+        if (ev & kEvFull) {
+            const Full &f = guard.full;
+            sm8845_usbcon_printf("\r\n[bat] %d mV, %d mA, %u%%: %s, end voltage %u mV lower\r\n", l.s.vbatMv, l.s.ibatMa, l.s.socPct,
+                                 f.over ? "TOO MUCH, not charged below" : f.blind ? "NO VOLTAGE READING, not charged" : f.full ? "full, not charged for now" : "charging", f.lessMv);
+            if (f.over) IOLog("opd2515 battery: %d mV, charging stopped\n", l.s.vbatMv);
+            if (f.blind) IOLog("opd2515 battery: no voltage reading, charging stopped\n");
+        }
     }
 
     // The charging thread hangs with the charger's input off. Its pumps have stopped by themselves, a second after nobody looked at them any
@@ -1527,7 +1539,7 @@ public:
             refreshTimer->setTimeoutMS(refreshPeriod());
         }
         const bool ext      = !ownBus && (wasOnline || keptNow);
-        const bool full     = has(0) && vals[0] == 4;
+        const bool full     = (has(0) && vals[0] == 4) || (guard.full.full && pct >= static_cast<int>(opd2515_guard::kFullSocPct));
         const int mv        = has(3) ? (vals[3] / 1000) : 0;
         const int ma        = has(4) ? opd2515_power::batteryRawUaToSignedMa(vals[4]) : 0; // macOS: positive = charging
         const int temp      = has(5) ? vals[5] : 0;           // 0.01 C (e.g. 3300 = 33.00 C)
@@ -1782,12 +1794,13 @@ public:
         if (guard.k[opd2515_guard::kOutput].want == 0 && guard.k[opd2515_guard::kOutput].used) sendSetting(opd2515_aux::kSoccpPropOutputSuspend, 1);
     }
 
-    /// kOpdCharging...: at the charge limit; running from the battery on request; nobody knows the battery's temperature; not yet back at 5 V.
+    /// kOpdCharging...: at the charge limit; running from the battery on request; nobody knows the battery's temperature; not yet back at 5 V; full.
     /// The pumps go past both switches of the charger, so their sessions must end by themselves.
     uint32_t chargingPaused() const {
         return (__atomic_load_n(&chgLimitPaused, __ATOMIC_ACQUIRE) != 0u ? kOpdChargingAtLimit : 0u) |
                (__atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u ? kOpdChargingSuspended : 0u) |
-               (guard.noTemp ? kOpdChargingNoTemp : 0u) | (guard.back.due ? kOpdChargingGiveBack : 0u);
+               (guard.noTemp ? kOpdChargingNoTemp : 0u) | (guard.back.due ? kOpdChargingGiveBack : 0u) |
+               (opd2515_guard::fullHolds(guard.full) ? kOpdChargingFull : 0u);
     }
 
     void requestGuard() {
@@ -1831,11 +1844,13 @@ public:
     int guardLine(char *out, uint32_t size) const {
         using namespace opd2515_guard;
         const Keep *k = guard.k;
-        return snprintf(out, size, "fv=%d%s fcc=%d%s out=%d%s in=%d%s capped=%u notemp=%u held=%u odd=%u plain=%u/%u",
+        const bool on = __atomic_load_n(&gChargeRules, __ATOMIC_ACQUIRE) != 0u;
+        return snprintf(out, size, "fv=%d%s fcc=%d%s out=%d%s in=%d%s capped=%u notemp=%u held=%u odd=%u plain=%u/%u over=%u full=%u less=%u aged=%d cycles=%d rules=%u",
                         k[kVolt].used ? k[kVolt].want : -1, keepDone(k[kVolt]) ? "" : "?", k[kCurr].used ? k[kCurr].want : -1, keepDone(k[kCurr]) ? "" : "?",
                         k[kOutput].used ? k[kOutput].want : 1, keepDone(k[kOutput]) ? "" : "?", k[kInput].used ? k[kInput].want : -1,
                         keepDone(k[kInput]) ? "" : "?", guard.capped ? 1u : 0u, guard.noTemp ? 1u : 0u, inputHeld, oddSets,
-                        guard.plain.on ? opd2515_guard::kPlainMa[guard.plain.step] : 0u, guard.plain.less);
+                        guard.plain.on ? opd2515_guard::kPlainMa[guard.plain.step] : 0u, guard.plain.less, guard.full.over ? 1u : guard.full.blind ? 2u : 0u,
+                        guard.full.full ? 1u : 0u, guard.full.warm ? 0u : guard.full.lessMv, on ? ageMv(guard.age) : 0, guard.age.known ? guard.age.cycles : -1, on ? 1u : 0u);
     }
 
     // Not older than two rounds.
@@ -2250,6 +2265,12 @@ extern "C" void opd2515_battery_set_icl(int32_t ua, uint32_t when) {
     if (gBattery) gBattery->setIcl(ua, when);
 }
 extern "C" int opd2515_battery_guard_line(char *out, uint32_t size) { return gBattery ? gBattery->guardLine(out, size) : 0; }
+
+extern "C" uint32_t opd2515_battery_get_charge_rules(void) { return __atomic_load_n(&gChargeRules, __ATOMIC_ACQUIRE); }
+extern "C" void opd2515_battery_set_charge_rules(uint32_t on) {
+    __atomic_store_n(&gChargeRules, on != 0u ? 1u : 0u, __ATOMIC_RELEASE);
+    if (gBattery) gBattery->requestGuard();
+}
 
 extern "C" uint32_t opd2515_battery_charging_paused(void) {
     return gBattery ? gBattery->chargingPaused() : 0u;

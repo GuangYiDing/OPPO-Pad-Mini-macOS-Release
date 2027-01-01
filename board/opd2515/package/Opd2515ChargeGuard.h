@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // What has to hold for the battery whether fast charging is on or not, whoever is awake: how much and how far the charger may charge at this
-// temperature, no charging while nobody knows the temperature, the charge limit, and the power-off of a battery that is too hot. It runs in
-// the battery driver's own loop (Opd2515Battery.cpp), by the clock. Kernel-free: tests/charge_guard_host_test.cpp compiles the same code.
+// temperature, no charging while nobody knows the temperature, the charge limit, when an old battery or too high a voltage means less, when it is
+// full, and the power-off of a battery that is too hot. It runs in the battery driver's own loop (Opd2515Battery.cpp), by the clock. Kernel-free: tests/charge_guard_host_test.cpp compiles the same code.
 #ifndef OPD2515_CHARGE_GUARD_H
 #define OPD2515_CHARGE_GUARD_H
 
@@ -131,6 +131,56 @@ constexpr int32_t  kOddMa = 100;           // more than this into a battery that
 constexpr uint32_t kOddAfterMs = 5000u;
 constexpr uint8_t  kOddReads = 3u;
 
+// ---- An older battery is charged less far ----
+// "oplus_spec,dec-vol-cc-full-thr" and "oplus_spec,dec-vol-fv-full-mv" (live.dts:38284-38285; oplus_chg_comm.c:2262-2379, 2479-2501): from 400 charge
+// cycles on 20 mV less, from 800 on 40. The firmware counts them (property 15). Only for the charger's own converter: the stock curves of fast
+// charging do not know it either. Until the count has been read the battery passes for an old one. A number outside 0..5000 means nothing, there
+// as well; and a count does not go down, so a smaller one is a misreading.
+constexpr int32_t kCyclesMost = 5000, kAgedMostMv = 40;
+constexpr int32_t agedMv(int32_t cycles) { return cycles < 400 ? 0 : cycles < 800 ? 20 : kAgedMostMv; }
+struct Age {
+    int32_t cycles;
+    bool    known;
+};
+static inline void ageLook(Age &a, int32_t cycles) {
+    if (cycles < 0 || cycles > kCyclesMost) return;
+    if (!a.known || cycles > a.cycles) a.cycles = cycles;
+    a.known = true;
+}
+static inline int32_t ageMv(const Age &a) { return a.known ? agedMv(a.cycles) : kAgedMostMv; }
+
+// ---- Too much, and full ----
+// The firmware keeps to the end voltage and says by itself when the battery is full. OPPO's kernel driver does not leave it at that while the
+// charger's own converter charges (not under the pumps, which have limits of their own). Millivolts from the end voltage of this temperature, the
+// same in every column of the device tree (live.dts:38288-38302); a look every four seconds (oplus_chg_comm.c:90):
+//   4600 mV once: no charging until it is below 4400                      ("vbatt-ov-thr-mv", oplus_chg_comm.c:2757)
+//   three looks above +10: the end voltage 8 mV lower, and again          ("sw-over-fv-mv", "sw-over-fv-dec-mv", 1932)
+//   five above +18: full, charging ends                                   ("fv-mv" and "hw-fv-inc-mv", 1614)
+//   six above -50 with 401 mA or less, eleven with none: full as well     ("sw-fv-mv", "iterm-ma", 1481)
+//   six at or below -100, or -200 below 5 C: it charges again             ("wired-vbatdet-mv", 2660)
+// The fourth counts from 95 % on only: behind a computer's port that has hardly anything left for the battery it would end at 90 %, and macOS
+// shows the firmware's percentage, where the stock system lets its own run up to 100. So it can end at 95 to 99 % where the firmware alone would go on;
+// the stock driver does that at any level.
+// What was not read ends in less charging: a charge level or a current that is not known does not keep the fourth from counting; a voltage that
+// has not come for 45 s (it counts for kTempAgeMs, and kTempLostMs more) stops the charging until it is read again; nothing gives charging back but a voltage that was read.
+constexpr int32_t  kCellOverMv = 4600, kCellAgainMv = 4400;
+constexpr int32_t  kCellLeastMv = 2500;                 // below it that is no reading: kOddVolt in Opd2515BatteryWatch.h
+constexpr int32_t  kOverEndMv = 10, kFullEndMv = 18, kNearEndMv = -50, kItermMa = 401;
+constexpr uint8_t  kOverEndLooks = 3u, kFullLooks = 5u, kNearEndLooks = 6u, kNoCurrLooks = 11u, kAgainLooks = 6u;
+constexpr uint8_t  kLowerMv = 8u, kLowerMostMv = 80u;   // the stock driver knows no end to it; a gauge that reads wrong must not take everything
+constexpr uint32_t kFullLookMs = 4000u, kFullSocPct = 95u;
+struct Full {
+    uint64_t at;                       // the last look, 0 = none
+    uint64_t lostAt;                   // no voltage since then, 0 = it is known
+    uint8_t  overEnd, fullEnd, nearEnd, low;   // so many in a row
+    uint8_t  lessMv;                   // off the end voltage
+    bool     over, full;
+    bool     blind;                    // nobody knows the voltage
+    bool     warm;                     // the last look was at 45 C or more
+};
+static inline void fullLooksAnew(Full &f) { f.overEnd = f.fullEnd = f.nearEnd = 0u; }
+static inline bool fullHolds(const Full &f) { return f.over || f.full || f.blind; }   // the battery is not to be charged
+
 // ---- A plain wall charger ----
 // The firmware takes 0.5 A from it until somebody says more, less than the tablet needs with its screen on. The stock driver: 10 W at 5 V, so 2 A
 // ("oplus_spec,input-power-mw", oplus_chg_wired.c:655), in steps, and one step back when VBUS gives way (oplus_hal_adsp.c:7990, 8114-8449).
@@ -153,9 +203,12 @@ struct Plain {
 struct Guard {
     Keep     k[kSettings];
     Plain    plain;
+    Age      age;          // stays when the plug or the channel changes
+    Full     full;
     bool     plug;
     bool     capped;       // the warm limits' hysteresis
     bool     fvLow;        // the lower end voltage's
+    int32_t  endMv, lessMv; // the end voltage of the temperature as it was last set, and what the rules took off it
     bool     noTemp;       // charging stopped because nobody knows the temperature
     bool     noCurr;       // the firmware still has a 0 for the battery's current, from then or from a battery too hot or too cold, whatever is plugged in now
     bool     fresh;        // the channel has just come up: what the firmware was told before, perhaps by a kernel that has died, is not known
@@ -193,14 +246,16 @@ struct Look {
     bool     userOff;      // running from the battery on request
     bool     plugOff;      // the USB socket was too hot
     bool     atLimit;      // the charge limit
-    bool     newTemp, newCurr;   // read since the last look
+    bool     rules;        // Age and Full count (kern.opd2515.charge_rules)
+    bool     newTemp, newCurr, newVolt;   // read since the last look
     int32_t  iclUa;        // the input current that was agreed with the charger, -1 = its own
     int32_t  vbusMv;
     uint64_t vbusAt;       // when that was read, 0 = never
+    int32_t  cycles;       // the battery's, -1 = not read
     opd2515_watch::BatterySample s;
 };
 
-enum Event : uint32_t { kEvNoTemp = 1u, kEvTempBack = 2u, kEvPowerOff = 4u, kEvOdd = 8u };
+enum Event : uint32_t { kEvNoTemp = 1u, kEvTempBack = 2u, kEvPowerOff = 4u, kEvOdd = 8u, kEvFull = 16u };
 
 static inline bool tempKnown(const opd2515_watch::BatterySample &s) {
     return s.up && s.tempOk && s.ageMs[opd2515_watch::kTemp] <= kTempAgeMs;
@@ -215,7 +270,69 @@ static inline bool hotKnown(const opd2515_watch::BatterySample &s, int32_t *outC
     return s.up && s.hotOk && s.ageMs[kTemp] <= kTempAgeMs && (s.ageMs[kOemTemp] == kNever || s.ageMs[kOemTemp] <= kTempAgeMs);
 }
 
+// True: something is different now.
+static inline bool fullStep(Guard &g, const Look &l, bool known) {
+    Full &f = g.full;
+    const int32_t mv = l.s.vbatMv;
+    const bool sense = mv >= kCellLeastMv, seen = l.s.up && sense && l.s.ageMs[opd2515_watch::kVolt] <= kTempAgeMs;
+    const bool was = f.blind;
+    if (seen) {
+        f.lostAt = 0u;
+        f.blind = false;
+    } else {
+        if (f.lostAt == 0u) f.lostAt = stamp(l.now);
+        if (l.now - f.lostAt >= kTempLostMs) f.blind = true;
+        f.low = 0u;
+    }
+    bool news = f.blind != was;
+    if (!seen || !l.newVolt || l.session) {
+        if (l.session) fullLooksAnew(f);
+        return news;
+    }
+    const bool over = f.over ? mv >= kCellAgainMv : mv >= kCellOverMv;
+    news = news || over != f.over;
+    f.over = over;
+    if (f.at != 0u && l.now - f.at < kFullLookMs) return news;
+    f.at = stamp(l.now);
+    if (!known) return news;
+    const opd2515_fastchg::BuckThermalLimit lim = opd2515_fastchg::computeBuckThermalLimit(l.s.centiC, l.screenOn, g.capped, g.fvLow);
+    const int32_t end = lim.fvMv - ageMv(g.age);
+    const bool warm = l.s.centiC >= 4500;
+    if (f.warm && !warm && f.full) { f.full = false; news = true; }   // full for a warm battery is not full (oplus_chg_comm.c:1115)
+    f.warm = warm;
+    if (f.full) {
+        f.low = mv <= end - (l.s.centiC < 500 ? 200 : 100) ? static_cast<uint8_t>(f.low + 1u) : static_cast<uint8_t>(0u);
+        if (f.low < kAgainLooks) return news;
+        f.full = false;
+        f.low = 0u;
+        return true;
+    }
+    // Nobody charges here, or direct charging is about to begin: what the voltage does says nothing about the charger.
+    if (g.noTemp || over || l.atLimit || l.userOff || l.plugOff || l.trying || lim.fccUa == 0) { fullLooksAnew(f); return news; }
+    f.overEnd = mv > end + kOverEndMv ? static_cast<uint8_t>(f.overEnd + 1u) : static_cast<uint8_t>(0u);
+    f.fullEnd = mv > end + kFullEndMv ? static_cast<uint8_t>(f.fullEnd + 1u) : static_cast<uint8_t>(0u);
+    const bool socKnown = l.s.ageMs[opd2515_watch::kSoc] <= kTempAgeMs && l.s.socPct <= 100u, currKnown = l.s.ageMs[opd2515_watch::kCurr] <= kTempAgeMs;
+    const bool late = !socKnown || l.s.socPct >= kFullSocPct, little = !currKnown || l.s.ibatMa <= kItermMa;
+    f.nearEnd = mv > end + kNearEndMv && late && little ? static_cast<uint8_t>(f.nearEnd + 1u) : static_cast<uint8_t>(0u);
+    if (f.fullEnd >= kFullLooks || f.nearEnd >= (currKnown && l.s.ibatMa > 0 ? kNearEndLooks : kNoCurrLooks)) {
+        fullLooksAnew(f);
+        f.low = f.lessMv = 0u;
+        f.full = true;
+        return true;
+    }
+    if (f.overEnd < kOverEndLooks) return news;
+    f.overEnd = 0u;
+    // Not a warm battery: above its end voltage the charger would not even run the tablet (oplus_comm_check_allow_set_fv, :1079).
+    if (warm || f.lessMv >= kLowerMostMv) return news;
+    f.lessMv = static_cast<uint8_t>(f.lessMv + kLowerMv);
+    return true;
+}
+
 static inline void guardLimits(Guard &g, const Look &l, bool known) {
+    // What the rules take off is changed wherever it was told already, also where the temperature gives no new end voltage: with the switch off it comes back at once.
+    const int32_t less = l.rules ? ageMv(g.age) + (g.full.warm ? 0 : g.full.lessMv) : 0;
+    if (g.k[kVolt].used && less != g.lessMv) keepWant(g.k[kVolt], g.endMv - less);
+    g.lessMv = less;
     if (g.noTemp) {
         keepWant(g.k[kCurr], 0);
         g.noCurr = true;
@@ -224,14 +341,18 @@ static inline void guardLimits(Guard &g, const Look &l, bool known) {
     if (!known) return;                    // what was set for the last temperature stays until it is known again or charging stops
     const opd2515_fastchg::BuckThermalLimit lim = opd2515_fastchg::computeBuckThermalLimit(l.s.centiC, l.screenOn, g.capped, g.fvLow);
     const int32_t fccUa = !l.pd && lim.fccUa > opd2515_fastchg::kPlainFccUa ? opd2515_fastchg::kPlainFccUa : lim.fccUa;
-    const bool volt = lim.fvLow != g.fvLow;
+    const bool volt = lim.fvLow != g.fvLow || less != 0 || g.k[kVolt].used;
     g.capped = lim.capped;
     g.fvLow = lim.fvLow;
     if (lim.apply || ((l.wall || g.fresh) && !lim.capped)) {
-        keepWant(g.k[kVolt], lim.fvMv);
+        g.endMv = lim.fvMv;
+        keepWant(g.k[kVolt], g.endMv - less);
         keepWant(g.k[kCurr], fccUa);
     } else {
-        if (volt && !lim.capped) keepWant(g.k[kVolt], lim.fvMv);    // on a computer's port, too
+        if (volt && !lim.capped) {                 // on a computer's port, too
+            g.endMv = lim.fvMv;
+            keepWant(g.k[kVolt], g.endMv - less);
+        }
         // Nothing above gives back a current that was set to 0 without a temperature, or at 53 C before the plug was changed: the one for now. Between 41 and 39 C on the way down the
         // limit of 41 C is still in force.
         if (g.noCurr) {
@@ -281,6 +402,7 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
         g.plug = l.plug;
         g.capped = g.fvLow = false;
         g.lostAt = 0u;
+        g.full = {};
         for (unsigned i = 0u; i < kSettings; ++i) keepAgain(g.k[i]);
         g.k[kVolt].used = g.k[kCurr].used = false;   // the next plug begins with the firmware's own
     }
@@ -299,8 +421,11 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
     }
 
     ev |= guardOdd(g, l);
+    ageLook(g.age, l.cycles);
+    if (!l.rules) g.full = {};
+    else if (l.plug && fullStep(g, l, known)) ev |= kEvFull;
     if (l.plug) guardLimits(g, l, known);
-    const bool stop = g.noTemp || l.atLimit;
+    const bool stop = g.noTemp || l.atLimit || fullHolds(g.full);
     if (l.plug || g.k[kOutput].used) keepWant(g.k[kOutput], stop ? 0 : 1);
     const bool runOn = l.s.ageMs[opd2515_watch::kSoc] <= kTempAgeMs && l.s.socPct < kKeepRunningPct;
     const bool inputOff = l.session || l.userOff || l.plugOff || (g.noTemp && !runOn);

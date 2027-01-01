@@ -308,7 +308,7 @@ static void testSuperVoocCodecAndIdent(void) {
 }
 
 static void testDualCpAndSafety(void) {
-    DualCpState cp = { false, 0u };
+    DualCpState cp = {};
     assert(!evalSlaveCpHyst(cp, 1300u, 1400u, 1100u, 3u));
     assert(evalSlaveCpHyst(cp, 1400u, 1400u, 1100u, 3u));  // turn on slave immediately
     assert(evalSlaveCpHyst(cp, 1000u, 1400u, 1100u, 3u));  // debounce 1/3
@@ -789,7 +789,17 @@ static void testThirdPartyCurves(void) {
     for (uint32_t soc = 0u; soc <= 90u; ++soc)
         for (int32_t t = 500; t <= 4500; t += 50)
             for (uint32_t mv = 3400u; mv <= 4500u; mv += 20u) assert(svoocCurveSelect(c, soc, t, mv, false, kCurveUfcs) <= 40u);
-    // The last row's voltage passed for more than 2.5 s ends it; six above 4500 mV and one above 4520 mV do so in any row
+    // Colder than 12 C and from 44 C on six, as for an adapter of its own (UFCS_FULL_COUNTS_COOL, oplus_chg_ufcs.c:4268 and 4329).
+    // Above these voltages (live.dts, ufcs and pps: 4080 and 4490 mV below 12 C, 4130 mV from 44 C on), and not at them.
+    const struct { CurveKind kind; int32_t t; uint32_t mv; } kSix[] = { { kCurveUfcs, 1000, 4080u }, { kCurvePps, 1000, 4490u }, { kCurveUfcs, 4420, 4130u }, { kCurvePps, 4420, 4130u } };
+    for (const auto &k : kSix) {
+        assert(svoocCurveSelect(c, 20u, k.t, 3900u, false, k.kind) != 0u);
+        assert(svoocCurveStep(c, k.mv, 1000u, 500u) != 0u);      // once only: in its last row the curve ends by a rule of its own
+        int steps = 0;
+        while (svoocCurveStep(c, k.mv + 1u, 1000u, 500u) != 0u) steps++;
+        assert(steps == 5);
+    }
+    // The last row's voltage passed for more than 2.5 s ends it; three above 4500 mV (UFCS_FULL_COUNTS_HW) and one above 4520 mV do so in any row
     assert(svoocCurveSelect(c, 80u, 4000, 4465u, false, kCurveUfcs) == 10u);
     for (int i = 0; i < 50; ++i) assert(svoocCurveStep(c, 4470u, 1000u, 500u) == 10u);
     int n = 0;
@@ -798,18 +808,35 @@ static void testThirdPartyCurves(void) {
     assert(svoocCurveSelect(c, 30u, 3000, 4000u, false, kCurveUfcs) == 40u);
     n = 0;
     while (svoocCurveStep(c, 4501u, 5500u, 500u) != 0u) n++;
-    assert(n == 5);
+    assert(n == 2);
     assert(svoocCurveSelect(c, 30u, 3000, 4000u, false, kCurvePps) == 50u && svoocCurveStep(c, 4521u, 5500u, 500u) == 0u);
+    for (const int32_t t : { 1400, 1800, 3000, 4000 }) {
+        assert(svoocCurveSelect(c, 30u, t, 4000u, false, kCurvePps) != 0u);
+        for (int i = 0; i < 20; ++i) assert(svoocCurveStep(c, 4501u, 5500u, 500u) != 0u && svoocCurveStep(c, 4501u, 5500u, 500u) != 0u && svoocCurveStep(c, 4500u, 5500u, 500u) != 0u);
+        n = 0;
+        while (svoocCurveStep(c, 4501u, 5500u, 500u) != 0u) n++;
+        assert(n == 2);
+    }
+    // OPPO's own charger over SVOOC keeps its six ("oplus_spec,vooc_ntime_full_voltage" and "..full_voltage", live.dts:24390-24391)
+    assert(svoocCurveSelect(c, 30u, 3000, 4000u) != 0u);
+    n = 0;
+    while (svoocCurveStep(c, 4551u, 9000u, 500u) != 0u) n++;
+    assert(n == 5);
     // A cool battery over UFCS: six times above 4080 mV (oplus_chg_ufcs.c:4266)
     assert(svoocCurveSelect(c, 20u, 800, 4000u, false, kCurveUfcs) == 29u);
     n = 0;
     while (svoocCurveStep(c, 4090u, 2900u, 500u) != 0u) n++;
     assert(n == 5);
+    // Over PPS six times above 4490 mV ("oplus,pps_full_cool_sw_vbat_third", live.dts:38704; oplus_chg_pps.c:3011), whatever the row
+    assert(svoocCurveSelect(c, 20u, 800, 4491u, false, kCurvePps) == 0u && svoocCurveSelect(c, 20u, 800, 4000u, false, kCurvePps) == 29u);
+    n = 0;
+    while (svoocCurveStep(c, 4491u, 5500u, 500u) != 0u) n++;
+    assert(n == 5);
     // "Fast" begins with the row of an empty battery, of the same table
     assert(svoocCurveSelect(c, 60u, 2500, 4000u, false, kCurveUfcs) == 30u && svoocCurveSelect(c, 60u, 2500, 4000u, true, kCurveUfcs) == 40u);
     n = 0;
     while (svoocCurveStep(c, 4501u, 5500u, 500u, true) != 0u) n++;
-    assert(n == 5 && svoocCurveSelect(c, 60u, 800, 4081u, true, kCurveUfcs) == 0u);
+    assert(n == 2 && svoocCurveSelect(c, 60u, 800, 4081u, true, kCurveUfcs) == 0u);
     // The start: "oplus_spec,ufcs_high_soc_third" = 85
     assert(directMayStart(85u, false) && !directMayStart(86u, false) && directMayStart(97u, true) && !directMayStart(98u, true));
 }
