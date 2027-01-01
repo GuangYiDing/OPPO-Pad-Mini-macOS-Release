@@ -1720,7 +1720,8 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
                 if (sid < 0 || sid >= 32) continue;
                 if (opd2515_kbd::directRectContains(rect1, xs[i], ys[i]) ||
                     opd2515_kbd::directRectContains(rect2, xs[i], ys[i])) {
-                    edgeExemptMask |= (1u << static_cast<uint32_t>(sid));
+                    const uint32_t slot = static_cast<uint32_t>(sid % static_cast<int32_t>(opd2515_touch::kMaxContacts));
+                    edgeExemptMask |= (1u << slot);
                 }
             }
         }

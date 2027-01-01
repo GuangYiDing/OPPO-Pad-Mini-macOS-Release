@@ -1816,14 +1816,14 @@ final class OPDMultiTouchKeyView: NSView {
                 // - Drag (> 6 pt): 1:1 free move (drop on dock edge expands full bar).
                 // - Single tap: toggle hands-free voice/modifier lock (0 ms instant stop when locked).
                 // - Double tap: expand back to full shortcut bar.
+                miniOrbSingleTapWork?.cancel()
+                miniOrbSingleTapWork = nil
                 let sp = screenPoint(forLocal: pt)
                 miniOrbDownScreenPt = sp
                 miniOrbLastScreenPt = sp
                 miniOrbDownTime = now
                 didDragMiniOrb = false
                 if isSpecialKeyLocked {
-                    miniOrbSingleTapWork?.cancel()
-                    miniOrbSingleTapWork = nil
                     lockedSpecialModBit = 0
                     lockedSpecialHidUsage = 0
                     isSpecialKeyActive = false
@@ -2018,7 +2018,7 @@ final class OPDMultiTouchKeyView: NSView {
         }
 
         // 2. Modifier Chord Slide (hold Cmd/Opt/Ctrl -> slide onto target letter key!)
-        if c.heldModBit != 0 && !c.usedModifierAsChord {
+        if case .modifier = c.spec.role, c.heldModBit != 0 && !c.usedModifierAsChord {
             let prevTarget = c.chordSlideTargetID
             if let hovered = cellAt(pt), hovered.spec.id != c.keyID,
                case .character = hovered.spec.role {
@@ -2237,8 +2237,9 @@ final class OPDMultiTouchKeyView: NSView {
             return
         }
 
-        // Schedule callout dismissal
-        if activeCalloutKeyID == c.keyID {
+        // Schedule callout dismissal (preserve the 0.85s "🔒 Locked" feedback on .fnKey lift)
+        let keepLockedFnCallout = (c.spec.role == .fnKey && isSpecialKeyLocked && !cancelled)
+        if activeCalloutKeyID == c.keyID && !keepLockedFnCallout {
             let holdUntil = visualHoldUntil[c.keyID] ?? now
             let remaining = max(holdUntil - now, c.didFlick ? 0.08 : 0.0)
             if remaining > 0.004 {
@@ -2260,10 +2261,16 @@ final class OPDMultiTouchKeyView: NSView {
         if cancelled {
             let actions = stateMachine.handleTouchCancel(touchID: c.numericID)
             dispatchEngineActions(actions, now: now)
-            if case .fnKey = c.spec.role, isSpecialKeyActive {
-                isSpecialKeyActive = false
-                hideCalloutImmediately()
-                needFullRedraw = true
+            if case .fnKey = c.spec.role {
+                if isBarMiniOrb && didDragMiniOrb {
+                    didDragMiniOrb = false
+                    delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true, cancelled: true)
+                }
+                if isSpecialKeyActive && !isSpecialKeyLocked {
+                    isSpecialKeyActive = false
+                    hideCalloutImmediately()
+                    needFullRedraw = true
+                }
             }
             if c.heldModBit != 0 {
                 syncHeldHidState()
@@ -2343,7 +2350,7 @@ final class OPDMultiTouchKeyView: NSView {
                         let cellFrame = c.cellFrame
                         let keyID = c.keyID
                         let work = DispatchWorkItem { [weak self] in
-                            guard let self, self.isBarMiniOrb else { return }
+                            guard let self, self.isBarMiniOrb, self.contacts.isEmpty else { return }
                             self.miniOrbSingleTapWork = nil
                             if self.barSpecialKey == .globe {
                                 self.delegate?.keyboardViewDidRequestGlobeTap()
@@ -2370,7 +2377,7 @@ final class OPDMultiTouchKeyView: NSView {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: hideWork)
                         }
                         miniOrbSingleTapWork = work
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20, execute: work)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
                     }
                     break
                 }
