@@ -199,7 +199,124 @@ private func testDifferentialPlanner() {
     expect(offered(upToDate), "missing ESP component")
 }
 
+private func testDuoBarBootEntry() {
+    // Boot Guard records the entry UniXNU launched, even after a manual selection or fallback.
+    let next = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "next")
+    let stable = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "stable", tripped: true)
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: next) == .next, "booted Next")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: stable) == .stable, "fallback booted Stable")
+    expect(OPDDuoBarSlot(boot: "ramdisk", guardInfo: next) == nil, "ignore stale slots on RAM boot")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: OPDBootGuardInfo()) == nil, "no guessing a slot")
+    let cleared = OPDBootGuardInfo(sdamOk: true, state: "empty", slot: "none")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: cleared, defaultEntry: "macos-stable") == .stable,
+           "online promotion selects Stable immediately after clearing Boot Guard")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: next, defaultEntry: "macos-stable") == .next,
+           "a manual Next boot still takes precedence over the default")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: stable, defaultEntry: "macos-next") == .stable,
+           "a newly staged Next kernel must not override the active Stable entry")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: cleared, defaultEntry: "macos-next") == nil,
+           "staging does not prove Next is running")
+    expect(OPDDuoBarSlot(boot: "ramdisk", guardInfo: cleared, defaultEntry: "macos-stable") == nil,
+           "a default cannot select an entry on RAM boot")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: OPDBootGuardInfo(), defaultEntry: "macos-stable") == nil,
+           "missing hardware data cannot authorize a write")
+
+    let original = """
+    [boot]
+    default = "macos-stable"
+    max_failures = 5
+    [[entry]]
+    id = "macos-stable"
+    args = "-v cpus=8"
+    [[entry]]
+    id = "macos-next"
+      args = "debug=0 duo-bar-px=120 other-duo-bar-px=1" # keep
+    """.replacingOccurrences(of: "\n", with: "\r\n")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: .parse("sdam=1"), defaultEntry: "macos-stable") == nil,
+           "incomplete guard cannot authorize Stable")
+    expect(OPDUnixnuToml.duoBarPixels(in: "duo-bar-px=120 duo-bar-px=0") == nil, "last width wins")
+    for value in ["0x78", "0170", "120"] {
+        expect(OPDUnixnuToml.duoBarPixels(in: "duo-bar-px=\(value)") == 120, "boot argument radix")
+    }
+    let escaped = original.replacingOccurrences(of: "debug=0 duo-bar", with: "debug=0\\tduo-bar")
+    expect((try? OPDUnixnuToml.duoBar(escaped, slot: .next, liveArgs: "")) == nil, "reject escaped Next before interpreting width")
+    expect((try? OPDUnixnuToml.patchForStageNext(escaped, nextArgs: "-v")) == nil, "never drop an escaped Next width")
+    let escapedStable = original.replacingOccurrences(of: "-v cpus=8", with: "-v\\tduo-bar-px=96")
+    expect((try? OPDUnixnuToml.patchForPromoteStable(escapedStable, stableArgs: "-v")) == nil, "reject ambiguous Stable width")
+    let only = original.replacingOccurrences(of: "debug=0 duo-bar-px=120 other-duo-bar-px=1", with: "duo-bar-px=120")
+    let singleOff = try! OPDUnixnuToml.duoBar(only, slot: .next, liveArgs: "", enabled: false)
+    expect((try? OPDUnixnuToml.entryArgs(in: singleOff.toml, id: "macos-next")) == "duo-bar-px=0", "Next remains promotable")
+    let large = original.replacingOccurrences(of: "-v cpus=8", with: String(repeating: "x", count: 1005))
+    expect((try? OPDUnixnuToml.duoBar(large, slot: .stable, liveArgs: "", enabled: true)) == nil, "1020 byte budget")
+    let rescue = #"""
+    [[entry]]
+    args = "label=\"rescue\""
+    id = "rescue"
+    """#
+    let extra = original + "\r\n" + rescue.replacingOccurrences(of: "\n", with: "\r\n")
+    let suffix = String(extra.dropFirst(original.count))
+    expect((try? OPDUnixnuToml.duoBar(extra, slot: .next, liveArgs: "", enabled: false))?.toml.hasSuffix(suffix) == true,
+           "rescue args must not block a Next write")
+    expect((try? OPDUnixnuToml.patchForStageNext(extra, nextArgs: "-v"))?.hasSuffix(suffix) == true,
+           "staging preserves an unrelated escaped argument")
+    expect((try? OPDUnixnuToml.patchForPromoteStable(extra, stableArgs: "-v"))?.hasSuffix(suffix) == true,
+           "promotion preserves an unrelated escaped argument")
+    let literal = extra.replacingOccurrences(of: "id = \"rescue\"", with: "id = 'rescue'")
+    let literalSuffix = String(literal.dropFirst(original.count))
+    expect((try? OPDUnixnuToml.duoBar(literal, slot: .next, liveArgs: "", enabled: false))?.toml.hasSuffix(literalSuffix) == true,
+           "literal rescue ID survives a toggle")
+    expect((try? OPDUnixnuToml.patchForStageNext(literal, nextArgs: "-v"))?.hasSuffix(literalSuffix) == true,
+           "literal rescue ID survives staging")
+    expect((try? OPDUnixnuToml.patchForPromoteStable(literal, stableArgs: "-v"))?.hasSuffix(literalSuffix) == true,
+           "literal rescue ID survives promotion")
+    let duplicateID = literal.replacingOccurrences(of: "'rescue'", with: "'macos-next'")
+    expect((try? OPDUnixnuToml.duoBar(duplicateID, slot: .next, liveArgs: "", enabled: true)) == nil,
+           "a literal ID cannot hide a duplicate target")
+    let dev = "/dev/disk3s17"
+    var leases = 0
+    for listing in [nil, "", "invalid", "/dev/disk1 on / (apfs)\n/dev/disk3s17 on /bad",
+                    "/dev/disk3s17 on /Volumes/EFI (external) (msdos)"] as [String?] {
+        do {
+            let mounted = try OPDESPMountLookup.path(for: dev, required: true) {
+                guard let listing else { throw OPDESPMountLookup.Failure.invalidListing }
+                return listing
+            }
+            if mounted == nil { leases += 1 }
+        } catch {}
+    }
+    expect(leases == 0, "a failed or ambiguous mount query must not grant an ESP write lease")
+    let free = try! OPDESPMountLookup.path(for: dev, required: true) { "/dev/disk1 on / (apfs)" }
+    expect(free == nil, "valid mount table with no ESP mount")
+    let change = OPDDuoBarChange(enabled: true, slot: .next, deadline: 30)
+    expect(change.permits(.next, now: 5), "fresh Next request")
+    expect(!change.permits(.stable, now: 5), "slot changed during authorization")
+    expect(!change.permits(.next, now: 30), "expired request cannot write")
+    let live = "debug=0 duo-bar-px=120"
+    let off = try! OPDUnixnuToml.duoBar(original, slot: .next, liveArgs: live, enabled: false)
+    expect(off.toml == original.replacingOccurrences(of: " duo-bar-px=120", with: ""),
+           "only remove the Next token, preserving boot keys, Stable, comments and CRLF")
+    expect(!off.status.enabled && off.status.needsRestart, "pending full panel")
+    let read = try! OPDUnixnuToml.duoBar(off.toml, slot: .next, liveArgs: live)
+    expect(read.status == off.status && read.toml == off.toml, "reopening shows the saved setting")
+    let on = try! OPDUnixnuToml.duoBar(off.toml, slot: .next, liveArgs: live, enabled: true)
+    expect(on.status.enabled && !on.status.needsRestart, "cancel before reboot")
+    let again = try! OPDUnixnuToml.duoBar(on.toml, slot: .next, liveArgs: live, enabled: true)
+    expect(again.toml == on.toml, "retry does not duplicate the token")
+    let other = original.replacingOccurrences(of: "default = \"macos-stable\"", with: "default = \"macos-next\"")
+    let enable = try! OPDUnixnuToml.duoBar(other, slot: .stable, liveArgs: "-v", enabled: true)
+    expect(enable.toml == other.replacingOccurrences(of: "cpus=8", with: "cpus=8 duo-bar-px=120"),
+           "enable Stable without changing default or Next")
+    expect(enable.status.needsRestart && !enable.status.active, "pending strip on Stable")
+    for invalid in [original + "\r\n" + original, original.replacingOccurrences(of: "cpus=8", with: "data-reset=1"),
+                    original.replacingOccurrences(of: "macos-stable", with: "unknown"),
+                    original.replacingOccurrences(of: "cpus=8", with: String(repeating: "x", count: 1010))] {
+        expect((try? OPDUnixnuToml.duoBar(invalid, slot: .stable, liveArgs: "", enabled: true)) == nil,
+               "reject ambiguous, unsafe, missing and oversized entries")
+    }
+}
+
 private func testDualSlotUnixnuTomlPatcher() {
+    testDuoBarBootEntry()
     let orig = """
     version = 1
 
@@ -266,6 +383,38 @@ private func testDualSlotUnixnuTomlPatcher() {
     expect(pr.defaultEntry == "macos-stable", "rollback restores default=macos-stable")
     expect(pr.bootGuardPlatform == "qcom-sm8845", "rollback preserves boot_guard_platform=qcom-sm8845")
     expect(pr.entryArgs["macos-stable"] == "cpus=8 stable-old=1", "rollback preserves stable args")
+
+    // Stable has the full panel, Next has the 120 px strip on the dual-boot device.
+    let split = orig.replacingOccurrences(of: "next-old=1", with: "next-old=1 duo-bar-px=120")
+    let mixed = split.replacingOccurrences(of: "version = 1\n\n[boot]\ntimeout = 3\n", with: "[boot]\r\n")
+    let mixedNext = try! OPDUnixnuToml.patchForStageNext(mixed, nextArgs: "-v build=2")
+    let mixedStable = try! OPDUnixnuToml.patchForPromoteStable(mixed, stableArgs: "-v build=2")
+    let mixedRollback = try! OPDUnixnuToml.patchForRollback(mixed)
+    for (text, boot) in [(mixedNext, "macos-next"), (mixedStable, "macos-stable"), (mixedRollback, "macos-stable")] {
+        let config = OPDUnixnuToml.parse(text)
+        expect(config.defaultEntry == boot && config.entryPaths == ps.entryPaths && config.entryArgs.count == 2,
+               "mixed CRLF and LF must preserve both boot entries when changing the default")
+    }
+    expect(OPDUnixnuToml.parse(mixedNext).entryArgs == [
+        "macos-stable": "cpus=8 stable-old=1", "macos-next": "-v build=2 duo-bar-px=120"
+    ], "staging preserves both slot preferences across mixed line endings")
+    expect(OPDUnixnuToml.parse(mixedStable).entryArgs["macos-stable"] == "-v build=2",
+           "promotion updates the destination entry across mixed line endings")
+    let update = try! OPDUnixnuToml.patchForStageNext(split, nextArgs: "-v build=2")
+    expect(OPDUnixnuToml.parse(update).entryArgs["macos-next"] == "-v build=2 duo-bar-px=120",
+           "staging a new kernel preserves the Next strip")
+    let promote = try! OPDUnixnuToml.patchForPromoteStable(split, stableArgs: "-v build=2 duo-bar-px=120")
+    expect(OPDUnixnuToml.parse(promote).entryArgs["macos-stable"] == "-v build=2",
+           "promotion preserves the full Stable panel even when Next has a strip")
+    let full = try! OPDUnixnuToml.patchForStageNext(orig, nextArgs: "-v duo-bar-px=120")
+    expect(OPDUnixnuToml.parse(full).entryArgs["macos-next"] == "-v",
+           "an incoming kernel cannot re-enable a disabled strip")
+    let custom = orig.replacingOccurrences(of: "stable-old=1", with: "duo-bar-px=96")
+    let preserved = try! OPDUnixnuToml.patchForPromoteStable(custom, stableArgs: "-v duo-bar-px=120")
+    expect(OPDUnixnuToml.parse(preserved).entryArgs["macos-stable"] == "-v duo-bar-px=96",
+           "preserve the destination's custom strip width")
+    expect((try? OPDUnixnuToml.patchForStageNext(split, nextArgs: String(repeating: "x", count: 1010))) == nil,
+           "the merged arguments must fit DarwinBoot")
 }
 
 private func testDeferredCommitAndRollbackStateMachine() {

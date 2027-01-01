@@ -1627,15 +1627,87 @@ public enum OPDDiffPlanner {
 
 // MARK: - Dual-Slot unixnu.toml Safe Surgical Patcher
 
+enum OPDDuoBarSlot: String, Codable, Sendable {
+    case stable, next
+
+    init?(boot: String, guardInfo: OPDBootGuardInfo, defaultEntry: String = "") {
+        guard boot == "esp", guardInfo.sdamOk else { return nil }
+        if !guardInfo.raw.isEmpty {
+            let tokens = guardInfo.raw.split(whereSeparator: \.isWhitespace)
+            for field in ["sdam", "state", "slot"] {
+                let values = tokens.filter { $0.hasPrefix(field + "=") }
+                guard values.count == 1, let value = values.first, value.count > field.count + 1 else { return nil }
+            }
+        }
+        // A manual choice or fallback takes precedence over the configured default.
+        if guardInfo.state == "valid" {
+            self.init(rawValue: guardInfo.slot)
+            return
+        }
+        // Promotion and rollback both select Stable and clear Boot Guard before returning.
+        guard guardInfo.state == "empty", guardInfo.slot == "none",
+              defaultEntry == "macos-stable" else { return nil }
+        self = .stable
+    }
+}
+
+enum OPDESPMountLookup {
+    enum Failure: Error { case invalidListing }
+
+    static func path(for dev: String, required: Bool, listing: () throws -> String) throws -> String? {
+        let output: String
+        do { output = try listing() }
+        catch {
+            if required { throw error }
+            return nil
+        }
+        if required && !output.contains(" on /") { throw Failure.invalidListing }
+        for line in output.split(whereSeparator: \.isNewline) where line.hasPrefix(dev + " ") {
+            let prefix = dev + " on "
+            guard line.hasPrefix(prefix), let end = line.range(of: " (", options: .backwards),
+                  line.distance(from: line.startIndex, to: end.lowerBound) > prefix.count else {
+                if required { throw Failure.invalidListing }
+                continue
+            }
+            return String(line[..<end.lowerBound].dropFirst(prefix.count))
+        }
+        return nil
+    }
+}
+
+struct OPDDuoBarChange: Sendable {
+    let enabled: Bool
+    let slot: OPDDuoBarSlot
+    let deadline: TimeInterval
+
+    func permits(_ current: OPDDuoBarSlot, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        slot == current && deadline > now && deadline - now <= 30
+    }
+}
+
+struct OPDDuoBarStatus: Codable, Equatable, Sendable {
+    let slot: OPDDuoBarSlot
+    let enabled: Bool
+    let active: Bool
+
+    // A missing field identifies a daemon that cannot enforce slot-bound writes.
+    var checkedWrites: Bool? = true
+    var needsRestart: Bool { enabled != active }
+}
+
 public enum OPDUnixnuTomlError: Error, LocalizedError, Equatable {
     case missingBootSection
     case missingEntry(String)
     case missingArgsLine(String)
+    case ambiguousEntry(String)
+    case argsTooLong
     case nonPlainBootArgs
     case dataReset
 
     public var errorDescription: String? {
         switch self {
+        case .argsTooLong: return "Boot arguments exceed the DarwinBoot command line limit"
+        case .ambiguousEntry(let id): return "Ambiguous unixnu.toml entry: \(id)"
         case .nonPlainBootArgs: return "Expected plain, unescaped XNU boot arguments for upgrade"
         case .dataReset: return "Refusing data-reset during upgrade: it can erase SHNGDATA. Use a non-install image."
         case .missingBootSection: return "unixnu.toml missing [boot] section"
@@ -1669,7 +1741,7 @@ public enum OPDUnixnuToml {
 
     private static func unquote(_ raw: String) -> String {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.count >= 2 && s.hasPrefix("\"") && s.hasSuffix("\"") {
+        if s.count >= 2 && (s.first == "\"" || s.first == "'") && s.last == s.first {
             return String(s.dropFirst().dropLast())
         }
         return s
@@ -1730,6 +1802,122 @@ public enum OPDUnixnuToml {
         return res
     }
 
+    private static func isDuoBarToken(_ token: Substring) -> Bool {
+        token == "duo-bar-px" || token.hasPrefix("duo-bar-px=")
+    }
+
+    static func duoBarPixels(in args: String) -> Int? {
+        // Mirror sanitizeDuoBarPx in Opd2515DuoBarProto.h, including the 1 MiB buffer limit.
+        guard let token = args.split(whereSeparator: \.isWhitespace).last(where: isDuoBarToken) else { return nil }
+        let value = token.dropFirst("duo-bar-px=".count).lowercased()
+        let px: Int?
+        if value.hasPrefix("0x") { px = Int(value.dropFirst(2), radix: 16) }
+        else if value.hasPrefix("0b") { px = Int(value.dropFirst(2), radix: 2) }
+        else { px = Int(value, radix: value.hasPrefix("0") ? 8 : 10) }
+        guard let px, (64...152).contains(px), px.isMultiple(of: 8) else { return nil }
+        return px
+    }
+
+    private static func withDuoBarPixels(_ pixels: Int?, in args: String) throws -> String {
+        try validateUpgradeArgs(args)
+        var result = ""
+        var start = args.startIndex
+        for token in args.split(whereSeparator: \.isWhitespace) where isDuoBarToken(token) {
+            var end = token.startIndex
+            if end > start { end = args.index(before: end) }
+            result += args[start..<end]
+            start = token.endIndex
+        }
+        result += args[start...]
+        if start != args.startIndex { result = result.trimmingCharacters(in: .whitespaces) }
+        if let pixels {
+            if !result.isEmpty { result += " " }
+            result += "duo-bar-px=\(pixels)"
+        }
+        // An explicit zero keeps a previously non-empty Next entry promotable.
+        if result.isEmpty && start != args.startIndex { result = "duo-bar-px=0" }
+        // Leave room for the board's boot-time suffix and terminator.
+        guard result.utf8.count < 1020 else { throw OPDUnixnuTomlError.argsTooLong }
+        return result
+    }
+
+    // Keep the original String indices so a toggle can replace only the quoted value,
+    // without rewriting [boot], comments, line endings, or the other slot.
+    static func entryArgs(in text: String, id: String) throws -> Substring {
+        var inEntry = false
+        var entryID: Substring?
+        var argsLines: [Substring] = []
+        var match: Substring?
+
+        func plainValue(_ line: Substring, key: String) throws -> Substring {
+            let delimiter: Character = line.first(where: { $0 == "\"" || $0 == "'" }) ?? "\""
+            let fields = line.split(separator: delimiter, maxSplits: 2, omittingEmptySubsequences: false)
+            guard fields.count == 3, fields[0].filter({ !$0.isWhitespace }) == key + "=" else {
+                throw OPDUnixnuTomlError.nonPlainBootArgs
+            }
+            let suffix = fields[2].drop(while: \.isWhitespace)
+            guard (suffix.isEmpty || suffix.hasPrefix("#")), !fields[1].contains("\\") else {
+                throw OPDUnixnuTomlError.nonPlainBootArgs
+            }
+            return fields[1]
+        }
+
+        func finishEntry() throws {
+            if let entryID, entryID == id {
+                guard match == nil else { throw OPDUnixnuTomlError.ambiguousEntry(id) }
+                guard let line = argsLines.first else { throw OPDUnixnuTomlError.missingArgsLine(id) }
+                guard argsLines.count == 1 else { throw OPDUnixnuTomlError.ambiguousEntry(id) }
+                match = try plainValue(line, key: "args")
+            }
+            entryID = nil
+            argsLines.removeAll(keepingCapacity: true)
+        }
+
+        for line in text.split(whereSeparator: \.isNewline) {
+            let s = line.trimmingCharacters(in: .whitespaces)
+            if s.hasPrefix("[") {
+                try finishEntry()
+                inEntry = s.prefix(while: { $0 != "#" }).trimmingCharacters(in: .whitespaces) == "[[entry]]"
+                continue
+            }
+            guard inEntry, let (key, _) = splitKeyVal(s), key == "id" || key == "args" else { continue }
+            if key == "id" {
+                guard entryID == nil else { throw OPDUnixnuTomlError.ambiguousEntry(id) }
+                entryID = try plainValue(line, key: key)
+            } else {
+                argsLines.append(line)
+            }
+        }
+        try finishEntry()
+        guard let match else { throw OPDUnixnuTomlError.missingEntry(id) }
+        return match
+    }
+
+    static func duoBar(_ existing: String, slot: OPDDuoBarSlot, liveArgs: String,
+                       enabled: Bool? = nil) throws -> (toml: String, status: OPDDuoBarStatus) {
+        let args = try entryArgs(in: existing, id: "macos-\(slot.rawValue)")
+        let saved = duoBarPixels(in: String(args))
+        let live = duoBarPixels(in: liveArgs)
+        let desired = enabled ?? (saved != nil)
+        let status = OPDDuoBarStatus(slot: slot, enabled: desired, active: live != nil)
+        guard enabled != nil else { return (existing, status) }
+        let width = desired ? (saved ?? live ?? 120) : nil
+        let updated = try withDuoBarPixels(width, in: String(args))
+        return (existing.replacingCharacters(in: args.startIndex..<args.endIndex, with: updated), status)
+    }
+
+    // The panel split belongs to the destination slot, even when promoting Next into Stable.
+    private static func patchKernel(_ existing: String, entryId: String, args: String) throws -> String {
+        let current = try entryArgs(in: existing, id: entryId)
+        let merged = try withDuoBarPixels(duoBarPixels(in: String(current)), in: args)
+        let updated = existing.replacingCharacters(in: current.startIndex..<current.endIndex, with: merged)
+        let patched = try patch(updated, defaultEntry: entryId)
+        guard try entryArgs(in: patched, id: entryId) == merged else {
+            throw OPDUnixnuTomlError.ambiguousEntry(entryId)
+        }
+        return patched
+    }
+
     /// Updates `[boot]` (`default`, enforcing `fallback = "macos-stable"` & `max_failures = 2`)
     /// and optionally updates ONLY `args = "..."` for `targetEntryId`.
     /// Leaves every other `[[entry]]` (including `macos-stable` during stage-next) untouched.
@@ -1744,7 +1932,9 @@ public enum OPDUnixnuToml {
     ) throws -> String {
         if let newArgs { try validateUpgradeArgs(newArgs) }
         let eol = existing.contains("\r\n") ? "\r\n" : "\n"
-        let rawLines = existing.components(separatedBy: eol)
+        // The boot header and entries can have different line endings after an ESP edit.
+        // Match parse() and entryArgs() so a key never consumes the following sections.
+        let rawLines = existing.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         var out: [String] = []
         out.reserveCapacity(rawLines.count + 5)
 
@@ -1779,7 +1969,8 @@ public enum OPDUnixnuToml {
             }
         }
 
-        for line in rawLines {
+        for rawLine in rawLines {
+            let line = String(rawLine)
             let s = line.trimmingCharacters(in: .whitespaces)
             if s.hasPrefix("[") {
                 if inBoot { flushBootKeys() }
@@ -1843,11 +2034,11 @@ public enum OPDUnixnuToml {
     }
 
     public static func patchForStageNext(_ existing: String, nextArgs: String) throws -> String {
-        try patch(existing, defaultEntry: "macos-next", targetEntryId: "macos-next", newArgs: nextArgs)
+        try patchKernel(existing, entryId: "macos-next", args: nextArgs)
     }
 
     public static func patchForPromoteStable(_ existing: String, stableArgs: String) throws -> String {
-        try patch(existing, defaultEntry: "macos-stable", targetEntryId: "macos-stable", newArgs: stableArgs)
+        try patchKernel(existing, entryId: "macos-stable", args: stableArgs)
     }
 
     public static func patchForRollback(_ existing: String) throws -> String {
