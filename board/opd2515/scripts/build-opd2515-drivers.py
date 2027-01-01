@@ -2936,7 +2936,8 @@ board_tasks += [
     (compile_cpp, sensors_src, BOARD_OUT / 'Opd2515Sensors.o',
      ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
     (compile_cpp, iris_media_src, BOARD_OUT / 'iris_IrisMedia.o', iris_cpp_incs, False),
-    (compile_cpp, vt_host_src, BOARD_OUT / 'iris_VtHost.o', iris_cpp_incs, False),
+    # Apple Clang 16 emits a 528-byte local frame at -Os. Keep the 512-byte audit limit.
+    (compile_cpp, vt_host_src, BOARD_OUT / 'iris_VtHost.o', iris_cpp_incs + ('-O2',), False),
     (compile_cpp, vt_paravirt_src, BOARD_OUT / 'iris_VtParavirt.o', iris_cpp_incs, False),
     (compile_cpp, audio_dev_src, BOARD_OUT / 'Opd2515AudioDevice.o',
      ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), True),
