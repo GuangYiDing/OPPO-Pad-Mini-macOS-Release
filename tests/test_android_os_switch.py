@@ -41,12 +41,15 @@ def _jdk_probe(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _matches_java_home_diagnostic(launcher: str, finder: str, tool: str, *, runtime_found: bool) -> bool:
+    # Reject additional diagnostics before normalizing localized line wrapping.
+    for output, prefix in ((launcher, tool + ":"), (finder, "java_home:")):
+        for line in output.splitlines():
+            detail = line.strip().removeprefix(prefix).lstrip()
+            if detail.startswith(("Picked up ", "NOTE: Picked up ", "Unrecognized ", "Invalid ",
+                                  "Error:", "Error occurred ", "Warning:", "WARNING:", "-")):
+                return False
     launcher = " ".join(launcher.strip().removeprefix(tool + ":").split())
     finder = " ".join(finder.strip().removeprefix("java_home:").split())
-    # JVM diagnostics can echo both the tool name and the installation URL.
-    if launcher.startswith(("Picked up ", "NOTE: Picked up ", "Unrecognized ", "Invalid ",
-                            "Error:", "Error occurred ", "Warning:", "WARNING:", "-")):
-        return False
     link = re.search(r"(?<![=\w])https?://www\.java\.com(?=$|[^.\w-]|\.(?:\s|$))", finder, re.ASCII)
     if not link or "Java" not in finder[:link.start()]:
         return False
@@ -60,7 +63,7 @@ def _matches_java_home_diagnostic(launcher: str, finder: str, tool: str, *, runt
     phrase = launcher[start:end]
     return (start < link.start() and end > start
             and launcher[end:] == finder[start:]
-            and not re.search(r"://|=|(?:^|\s)-\S", phrase)
+            and not re.search(r"[:：=]|(?:^|\s)-\S", phrase)
             and re.search(rf"\b{re.escape(tool)}\b", phrase, re.ASCII) is not None)
 
 
@@ -665,8 +668,12 @@ class AndroidOsSwitchTests(unittest.TestCase):
         echo = "Picked up JAVA_TOOL_OPTIONS: -DJava.url=http://www.java.com\nUnrecognized VM option"
         bad_host = finder.replace("java.com", "java.com.foo")
         options = "Picked up JAVA_TOOL_OPTIONS: -Djavac=http://www.java.com\n" + finder
+        embedded = finder.replace("\n", "\nError: javac failed to load\n")
         path = "/usr/bin/javac"
         for platform, binary, error, status, diagnostic in (
+            ("darwin", path, embedded, 1, finder),
+            ("darwin", path, embedded, 1, embedded),
+            ("darwin", path, finder.replace("\n", "\nPicked up JAVA_TOOL_OPTIONS: javac\n"), 1, finder),
             ("darwin", path, echo, 1, finder),
             ("darwin", path, echo, 1, echo),
             ("darwin", path, bad_host, 1, bad_host),
