@@ -80,9 +80,26 @@ final class OPDTapOffWatcher {
 
 struct OPDTapOffRow: View {
     @Binding var isOn: Bool
+    @State private var allowed = AXIsProcessTrusted()
 
     var body: some View {
         Toggle(OPDL10n.s(en: "Double-tap the menu bar to turn the screen off", zh: "双击菜单栏空白处熄屏"), isOn: $isOn)
+            .onAppear { allowed = AXIsProcessTrusted() }
+            .onChange(of: isOn) { allowed = AXIsProcessTrusted() }
+        if isOn && !allowed {
+            Text(OPDL10n.s(
+                en: "Does nothing yet: this app lacks the Accessibility permission. If it is listed there already, remove it with the minus button and add it again.",
+                zh: "现在还不起作用：控制中心没有「辅助功能」权限。如果列表里已经有它，先用减号删掉，再重新加上。"
+            ))
+            .foregroundStyle(.red)
+            Button(OPDL10n.s(en: "Allow Accessibility Access…", zh: "开启辅助功能权限…")) { OPDTouchSession.requestAccessibility() }
+                .task {   // only while this is on the page
+                    while !Task.isCancelled && !allowed {
+                        try? await Task.sleep(for: .seconds(1))
+                        allowed = AXIsProcessTrusted()
+                    }
+                }
+        }
         Text(OPDL10n.s(
             en: "Double-tap an empty part of the menu bar with a finger, in touch mode. It does the same as the power key. Needs the Accessibility permission that the on-screen keyboard uses. Does nothing while an external display is connected, and in the first 15 seconds after the screen was lit. While this is on, any program can turn the screen off within a second of a touch.",
             zh: "触控模式下，用手指双击菜单栏的空白处，效果和按电源键一样。需要屏幕键盘所用的「辅助功能」权限。接着外接屏时、屏幕点亮后的 15 秒内不起作用。打开以后，在你碰过屏幕后的一秒内，别的程序也能让屏幕熄灭。"
