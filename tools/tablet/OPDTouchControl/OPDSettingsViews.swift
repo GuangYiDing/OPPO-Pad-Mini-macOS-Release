@@ -173,11 +173,43 @@ struct OPDKeyboardSettingsView: View {
                     get: { kbd.defaultMode },
                     set: { kbd.setDefaultMode($0) }
                 )) {
-                    ForEach(OPDKeyboardPresentationMode.allCases, id: \.rawValue) { pm in
+                    ForEach(OPDKeyboardPresentationMode.allCases.filter { kbd.enabledKeyboardModes.contains($0) }, id: \.rawValue) { pm in
                         Label(pm.label, systemImage: pm.symbol).tag(pm)
                     }
                 }
                 .pickerStyle(.segmented)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(OPDL10n.s(en: "Enabled Keyboard Modes", zh: "启用的键盘形态"))
+                        .font(.system(size: 13))
+                    HStack(spacing: 6) {
+                        ForEach(OPDKeyboardPresentationMode.allCases, id: \.rawValue) { pm in
+                            let isOn = kbd.enabledKeyboardModes.contains(pm)
+                            let isLast = isOn && kbd.enabledKeyboardModes.count <= 1
+                            Button {
+                                kbd.setKeyboardModeEnabled(pm, enabled: !isOn)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 12))
+                                    Text(pm.label)
+                                        .font(.system(size: 12.5, weight: isOn ? .semibold : .regular))
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule().fill(isOn ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.10))
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(isOn ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isLast)
+                            .opacity(isLast ? 0.65 : 1.0)
+                        }
+                    }
+                }
 
                 Picker(OPDL10n.s(en: "Landscape layout", zh: "横屏布局"), selection: $kbd.landscapeLayoutStyle) {
                     ForEach(OPDLandscapeLayoutStyle.allCases, id: \.rawValue) { ls in

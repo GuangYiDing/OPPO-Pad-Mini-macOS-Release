@@ -532,6 +532,7 @@ final class OPDGlassPanelController {
     private let hosting: NSHostingView<OPDPopoverView>
     private var globalMonitor: Any?
     private var localMonitor: Any?
+    private var resignObservers: [NSObjectProtocol] = []
     private weak var anchorButton: NSStatusBarButton?
     private var measuredHeight: CGFloat = 282
     private let onVisibilityChanged: (Bool) -> Void
@@ -633,11 +634,33 @@ final class OPDGlassPanelController {
 
     private func installDismissMonitors() {
         removeDismissMonitors()
+        // Zero-TCC native dismissal: fires immediately whenever the user clicks another app,
+        // the desktop, or switches focus away from the menu bar panel.
+        let nc = NotificationCenter.default
+        let appResign = nc.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.hide() }
+        }
+        let winResign = nc.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.hide() }
+        }
+        resignObservers = [appResign, winResign]
+
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in self?.hide() }
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] ev in
-            if ev.keyCode == 53 { self?.hide(); return nil }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] ev in
+            guard let self else { return ev }
+            if ev.type == .keyDown {
+                if ev.keyCode == 53 { self.hide(); return nil }
+                return ev
+            }
+            let mouseLoc = NSEvent.mouseLocation
+            if !self.panel.frame.contains(mouseLoc) {
+                if let btnWin = self.anchorButton?.window, btnWin.frame.contains(mouseLoc) {
+                    return ev
+                }
+                self.hide()
+            }
             return ev
         }
     }
@@ -645,6 +668,11 @@ final class OPDGlassPanelController {
     private func removeDismissMonitors() {
         if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
         if let m = localMonitor  { NSEvent.removeMonitor(m); localMonitor = nil }
+        if !resignObservers.isEmpty {
+            let nc = NotificationCenter.default
+            for obs in resignObservers { nc.removeObserver(obs) }
+            resignObservers.removeAll()
+        }
     }
 }
 

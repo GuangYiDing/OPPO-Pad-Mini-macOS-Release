@@ -519,6 +519,40 @@ func testPresentationModeAndCLISemantics() {
           "Lock-screen mode switch must remain temporary and preserve desktop defaultMode")
     check(!lockState.shouldCollapseToBarOnDismiss(collapseToBar: true, isLockScreen: true),
           "Lock-screen dismiss must never collapse to .bar")
+
+    // 6. Floating keyboard single-tap switches to previously used keyboard (bar / docked / split)
+    var barPingPong = OPDKeyboardModeState(defaultMode: .bar, presentationMode: .bar, lastFullKeyboardMode: .floating)
+    check(barPingPong.expandFromBar(isLockScreen: false) == .floating && barPingPong.previousMode == .bar,
+          "Expanding bar -> floating must remember previousMode=.bar")
+    check(barPingPong.switchToPreviousMode(isLockScreen: false) == .bar
+          && barPingPong.presentationMode == .bar
+          && !barPingPong.temporarilyExpandedFromBar
+          && barPingPong.lastFullKeyboardMode == .floating,
+          "Floating tap after bar expansion must return to .bar and keep lastFullKeyboardMode=.floating")
+    check(barPingPong.expandFromBar(isLockScreen: false) == .floating,
+          "Subsequent bar tap must toggle right back to .floating")
+
+    var dockedToFloat = OPDKeyboardModeState(defaultMode: .docked, presentationMode: .docked)
+    dockedToFloat.selectDefault(.floating, isLockScreen: false)
+    check(dockedToFloat.previousMode == .docked, "Switching docked -> floating must record previousMode=.docked")
+    check(dockedToFloat.switchToPreviousMode(isLockScreen: false) == .docked
+          && dockedToFloat.previousMode == .floating,
+          "Floating tap after docked must switch back to .docked")
+
+    var splitToFloat = OPDKeyboardModeState(defaultMode: .split, presentationMode: .split)
+    splitToFloat.selectTransient(.floating, isLockScreen: false)
+    check(splitToFloat.switchToPreviousMode(isLockScreen: false) == .split,
+          "Floating tap after split must switch back to .split")
+
+    var coldFloat = OPDKeyboardModeState(defaultMode: .floating, presentationMode: .floating)
+    check(coldFloat.switchToPreviousMode(isLockScreen: false) == .docked,
+          "Cold-started floating with no prior mode must fall back to .docked")
+
+    var lockFloat = OPDKeyboardModeState(defaultMode: .bar, presentationMode: .floating, previousMode: .bar)
+    check(lockFloat.switchToPreviousMode(isLockScreen: true) == .split
+          && lockFloat.defaultMode == .bar
+          && lockFloat.previousMode == .bar,
+          "Lock-screen floating tap must switch to .split without overwriting desktop defaultMode/previousMode")
 }
 
 // MARK: - Test 12: Post-Dismiss Focus Suppression, Viewport Hit-Rect & Caret Re-Tap Policy

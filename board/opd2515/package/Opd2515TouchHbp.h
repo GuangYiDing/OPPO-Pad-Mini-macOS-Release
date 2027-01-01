@@ -39,6 +39,13 @@ enum ContactRole : uint8_t {
     kRoleCancelled     = 5, // previously reported finger demoted to palm/edge/satellite
 };
 
+struct HbpExemptRect {
+    uint16_t x0;
+    uint16_t y0;
+    uint16_t x1;
+    uint16_t y1;
+};
+
 struct HbpConfig {
     int32_t  thresh;            // primary peak detection threshold (default 120)
     int32_t  hystNum;           // local hysteresis numerator (default 70 -> 0.70 * thresh)
@@ -67,7 +74,20 @@ struct HbpConfig {
     bool     flipX;
     bool     flipY;
     bool     zInstabilityGuard; // damp 1-Euro alpha on rapid Z rise/drop to stop tip-roll drift
+    HbpExemptRect edgeExemptRects[2]; // physical sensor rects (virtual kbd / shortcut bar) exempt from L/R bezel guard
 };
+
+inline bool hbpPointInExemptRects(const HbpConfig &cfg, int32_t px, int32_t py) {
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        const HbpExemptRect &r = cfg.edgeExemptRects[i];
+        if (r.x1 > r.x0 && r.y1 > r.y0 &&
+            px >= static_cast<int32_t>(r.x0) && px <= static_cast<int32_t>(r.x1) &&
+            py >= static_cast<int32_t>(r.y0) && py <= static_cast<int32_t>(r.y1)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 inline HbpConfig defaultHbpConfig() {
     HbpConfig c = {};
@@ -1042,11 +1062,12 @@ inline void processHbpFrame(
             const bool inRightEdge = (sl.downLogX > (logMaxX - st.cfg.edgeMarginPx));
             const bool inCornerUi  = (sl.downLogY < st.cfg.edgeCornerTopPx) ||
                                      (sl.downLogY > (logMaxY - st.cfg.edgeCornerBotPx));
+            const bool inDirectUi  = hbpPointInExemptRects(st.cfg, bl.px, bl.py);
             const bool isCompactTip = (bl.areaTaxels <= 12u) && (bl.aspectQ8 < 420);
             if (isNew && (inLeftEdge || inRightEdge)) {
-                if (inCornerUi && isCompactTip) {
-                    // Exempt compact fingertip taps in the 4 UI corners (Apple logo, menu bar
-                    // clock/CC, virtual keyboard dismiss, Dock) while still blocking palms!
+                if ((inCornerUi || inDirectUi) && isCompactTip) {
+                    // Exempt compact fingertip taps in the 4 UI corners or active direct-touch UI
+                    // (virtual keyboard / shortcut bar / floating orb) while still blocking palms!
                     sl.role = kRoleFinger;
                     st.stats.edgeCornerPasses++;
                 } else {

@@ -37,6 +37,15 @@ final class OPDInputSourceManager: ObservableObject {
 
     var usesSystemCandidates: Bool { Self.isSystemIME(currentSourceID) && inlineMode == nil }
     var usesComposition: Bool { isChineseActive || Self.isSystemIME(currentSourceID) }
+    /// True when an active Chinese IME manages its own floating candidate popup
+    /// (e.g. Doubao, WeType, Sogou, or system Pinyin without AX mirroring), so the
+    /// virtual keyboard top bar should surface quick 1-5 + page-flip keys.
+    var usesExternalChineseCandidates: Bool {
+        isChineseActive &&
+        inlineMode == nil &&
+        !usesSystemCandidates &&
+        !currentSourceID.lowercased().contains("opdrime")
+    }
 
     private var flagsMonitor: Any?
     private var dncObservers: [NSObjectProtocol] = []

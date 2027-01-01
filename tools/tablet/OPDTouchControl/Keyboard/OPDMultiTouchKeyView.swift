@@ -190,7 +190,9 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidRequestDPadToggle()
     func keyboardViewDidRequestCycleBarEdge()
     func keyboardViewDidRequestExpandKeyboard()
+    func keyboardViewDidRequestSwitchPreviousKeyboard()
     func keyboardViewDidToggleBarPin()
+    func keyboardViewDidSetBarPinned(_ pinned: Bool)
     func keyboardViewDidSetBarMiniOrb(_ mini: Bool)
     func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect)
 }
@@ -201,7 +203,9 @@ extension OPDKeyboardViewDelegate {
     func keyboardViewDidRequestDPadToggle() {}
     func keyboardViewDidRequestCycleBarEdge() {}
     func keyboardViewDidRequestExpandKeyboard() {}
+    func keyboardViewDidRequestSwitchPreviousKeyboard() {}
     func keyboardViewDidToggleBarPin() {}
+    func keyboardViewDidSetBarPinned(_ pinned: Bool) {}
     func keyboardViewDidSetBarMiniOrb(_ mini: Bool) {}
     func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect) {}
 }
@@ -326,14 +330,33 @@ final class OPDMultiTouchKeyView: NSView {
         cursorHudImageCache.removeAll(keepingCapacity: true)
     }
 
+    private let specialRingLayer: CAShapeLayer = {
+        let l = CAShapeLayer()
+        l.fillColor = nil
+        l.isHidden = true
+        l.zPosition = 20
+        return l
+    }()
+    private let specialHaloLayer: CAShapeLayer = {
+        let l = CAShapeLayer()
+        l.fillColor = nil
+        l.isHidden = true
+        l.zPosition = 19
+        return l
+    }()
+
     private func ensureSublayersAttached() {
         guard let root = layer else { return }
         if grabberLayer.superlayer !== root {
             grabberLayer.actions = Self.noImplicitActions
+            specialRingLayer.actions = Self.noImplicitActions
+            specialHaloLayer.actions = Self.noImplicitActions
             root.addSublayer(grabberLayer)
             root.addSublayer(barSeparatorLayer)
             root.addSublayer(cursorHudLayer)
             root.addSublayer(quickPathLayer)
+            root.addSublayer(specialHaloLayer)
+            root.addSublayer(specialRingLayer)
         }
     }
 
@@ -341,7 +364,7 @@ final class OPDMultiTouchKeyView: NSView {
         let scale = window?.backingScaleFactor ?? endpointScale ?? 2.0
         var modSig = 0
         for (bit, st) in modifierTracker.states { modSig ^= (Int(bit) &* 17 &+ st.rawValue) }
-        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isShortcutBar ? 1 : 0)|\(isBarMiniOrb ? 1 : 0)|\(barEdge.rawValue)|\(barSpecialKey.rawValue)|\(barSwapOrbs ? 1 : 0)|\(barSingleKeyIDs.joined(separator: ","))|\(barComboKeyIDs.joined(separator: ","))|\(isDPadExpanded ? 1 : 0)|\(isBarPinned ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
+        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(usesExternalChineseCandidates ? 1 : 0)|\(externalImeEnglishMode ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isShortcutBar ? 1 : 0)|\(isBarMiniOrb ? 1 : 0)|\(barEdge.rawValue)|\(barSpecialKey.rawValue)|\(barSwapOrbs ? 1 : 0)|\(barSingleKeyIDs.joined(separator: ","))|\(barComboKeyIDs.joined(separator: ","))|\(isDPadExpanded ? 1 : 0)|\(isBarPinned ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
     }
 
     private func ensureStaticKeyplaneCache(shiftEngaged: Bool, cmdEngaged: Bool) -> CGImage? {
@@ -401,12 +424,9 @@ final class OPDMultiTouchKeyView: NSView {
     private func drawGrabberIfNeeded() {
         guard isCompactFloating && !grabberRect.isEmpty else { return }
         let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: true)
-        let pill = NSRect(x: grabberRect.midX - 23, y: grabberRect.midY - 11.5, width: 46, height: 23)
-        nsColor(pal.primaryFg).withAlphaComponent(isDarkAppearance ? 0.10 : 0.06).setFill()
-        NSBezierPath(roundedRect: pill, xRadius: 11.5, yRadius: 11.5).fill()
-        nsColor(pal.grabberFill).setFill()
-        for offset in [-11.5, 0, 11.5] {
-            NSBezierPath(ovalIn: NSRect(x: pill.midX + offset - 3.5, y: pill.midY - 3.5, width: 7, height: 7)).fill()
+        let fg = nsColor(pal.primaryFg).withAlphaComponent(isDarkAppearance ? 0.80 : 0.75)
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            drawSFSymbol("keyboard", pointSize: 16.5, weight: .regular, in: grabberRect, color: fg, ctx: ctx)
         }
     }
 
@@ -424,14 +444,42 @@ final class OPDMultiTouchKeyView: NSView {
     var isCompactFloating: Bool = false { didSet { if oldValue != isCompactFloating { rebuildLayout() } } }
     var isSplitLayout: Bool = false { didSet { if oldValue != isSplitLayout { rebuildLayout() } } }
     /// Shortcut bar keyplane: one row of keycaps, plus the D-pad rows above it when expanded.
-    var isShortcutBar: Bool = false { didSet { if oldValue != isShortcutBar { rebuildLayout() } } }
-    var isBarMiniOrb: Bool = false { didSet { if oldValue != isBarMiniOrb { rebuildLayout() } } }
+    var isShortcutBar: Bool = false {
+        didSet {
+            if oldValue != isShortcutBar {
+                if !isShortcutBar && isSpecialKeyLocked {
+                    lockedSpecialModBit = 0
+                    lockedSpecialHidUsage = 0
+                    isSpecialKeyActive = false
+                    syncHeldHidState()
+                    syncSpecialRingLayer()
+                }
+                rebuildLayout()
+            }
+        }
+    }
+    var isBarMiniOrb: Bool = false {
+        didSet {
+            if oldValue != isBarMiniOrb {
+                miniOrbSingleTapWork?.cancel()
+                miniOrbSingleTapWork = nil
+                rebuildLayout()
+                syncSpecialRingLayer()
+            }
+        }
+    }
     var barEdge: OPDBarEdge = .bottom { didSet { if oldValue != barEdge { rebuildLayout() } } }
     var barSingleKeyIDs: [String] = OPDBarKeyPreset.defaultSingleIDs { didSet { if oldValue != barSingleKeyIDs { rebuildLayout() } } }
     var barComboKeyIDs: [String] = OPDBarKeyPreset.defaultComboIDs { didSet { if oldValue != barComboKeyIDs { rebuildLayout() } } }
     var barSpecialKey: OPDBarSpecialKey = .rightCmd {
         didSet {
             if oldValue != barSpecialKey {
+                if isSpecialKeyLocked {
+                    lockedSpecialModBit = 0
+                    lockedSpecialHidUsage = 0
+                    isSpecialKeyActive = false
+                    syncHeldHidState()
+                }
                 fnHoldUsage = UInt8(truncatingIfNeeded: barSpecialKey.rawValue)
                 rebuildLayout()
             }
@@ -439,6 +487,77 @@ final class OPDMultiTouchKeyView: NSView {
     }
     var barSwapOrbs: Bool = false { didSet { if oldValue != barSwapOrbs { rebuildLayout() } } }
     var isDPadExpanded: Bool = false { didSet { if oldValue != isDPadExpanded { rebuildLayout() } } }
+
+    func animateDPadKeys(expanding: Bool, edge: OPDBarEdge) {
+        // Flipped coordinates (+y is downward)
+        let offset: CGPoint
+        switch edge {
+        case .bottom: offset = CGPoint(x: 0, y: 10)
+        case .top:    offset = CGPoint(x: 0, y: -10)
+        case .left:   offset = CGPoint(x: -10, y: 0)
+        case .right:  offset = CGPoint(x: 10, y: 0)
+        }
+        let dpadCells = cells.filter { $0.spec.id.hasPrefix("dp_") }
+        guard !dpadCells.isEmpty else { return }
+        let union = dpadCells.reduce(dpadCells[0].frame) { $0.union($1.frame) }
+        let s: CGFloat = expanding ? 0.76 : 0.80
+        for cell in dpadCells {
+            guard let layer = highlightLayers[cell.spec.id] else { continue }
+            layer.removeAnimation(forKey: "dpadScale")
+            layer.removeAnimation(forKey: "dpadOpacity")
+            // Scale around the D-Pad island center so all 5 buttons morph as one cohesive unit.
+            let dx = union.midX - cell.frame.midX
+            let dy = union.midY - cell.frame.midY
+            var compact = CATransform3DIdentity
+            compact = CATransform3DTranslate(compact, dx + offset.x, dy + offset.y, 0)
+            compact = CATransform3DScale(compact, s, s, 1)
+            compact = CATransform3DTranslate(compact, -dx, -dy, 0)
+            if expanding {
+                layer.opacity = 1
+                layer.transform = CATransform3DIdentity
+                let spring = CASpringAnimation(keyPath: "transform")
+                spring.mass = 1.0
+                spring.stiffness = 380.0
+                spring.damping = 28.0
+                spring.fromValue = NSValue(caTransform3D: compact)
+                spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+                spring.duration = spring.settlingDuration
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = Float(0.0)
+                fade.toValue = Float(1.0)
+                fade.duration = 0.14
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                layer.add(spring, forKey: "dpadScale")
+                layer.add(fade, forKey: "dpadOpacity")
+            } else {
+                let move = CABasicAnimation(keyPath: "transform")
+                move.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+                move.toValue = NSValue(caTransform3D: compact)
+                move.duration = 0.15
+                move.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                move.fillMode = .forwards
+                move.isRemovedOnCompletion = false
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = Float(1.0)
+                fade.toValue = Float(0.0)
+                fade.duration = 0.14
+                fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                fade.fillMode = .forwards
+                fade.isRemovedOnCompletion = false
+                layer.add(move, forKey: "dpadScale")
+                layer.add(fade, forKey: "dpadOpacity")
+            }
+        }
+    }
+
+    func resetDPadKeysAnimation() {
+        for (id, layer) in highlightLayers where id.hasPrefix("dp_") {
+            layer.removeAnimation(forKey: "dpadScale")
+            layer.removeAnimation(forKey: "dpadOpacity")
+            layer.opacity = 1
+            layer.transform = CATransform3DIdentity
+        }
+    }
     var isBarPinned: Bool = false {
         didSet {
             if oldValue != isBarPinned {
@@ -513,6 +632,7 @@ final class OPDMultiTouchKeyView: NSView {
     var currentSourceName: String = "English" {
         didSet {
             if oldValue != currentSourceName {
+                externalImeEnglishMode = false
                 invalidateKeyplaneCache()
                 needsDisplay = true
             }
@@ -566,6 +686,26 @@ final class OPDMultiTouchKeyView: NSView {
             stateMachine.clearContext()
         }
     }
+    /// True when a third-party Chinese IME (e.g. Doubao, WeType, Sogou, Squirrel) is active.
+    /// Shows a dedicated symmetrical 中/英 toggle key on Docked / Split / Floating keyboards.
+    var usesExternalChineseCandidates = false {
+        didSet {
+            if oldValue != usesExternalChineseCandidates {
+                externalImeEnglishMode = false
+                rebuildLayout()
+            }
+        }
+    }
+    /// Visual CN/EN state for the dedicated 中/英 key when a third-party Chinese IME is active.
+    private(set) var externalImeEnglishMode: Bool = false {
+        didSet {
+            if oldValue != externalImeEnglishMode {
+                invalidateKeyplaneCache()
+                needsDisplay = true
+                syncAllLayersNow()
+            }
+        }
+    }
     var debugTouchLogging: Bool = false
 
     private func syncEngineFlags() {
@@ -612,15 +752,29 @@ final class OPDMultiTouchKeyView: NSView {
     var lastCursorStepsEmitted: Int { cursorStepsEmitted }
 
     func injectSyntheticTouchDown(id: Int, point: NSPoint, source: String = "synth") {
-        handleContactDown(id: TouchContactID(syntheticID: id), at: point, source: source)
+        let tid = TouchContactID(syntheticID: id)
+        if isCompactFloating && grabberRect.contains(point) && contacts.isEmpty && !isDraggingGrabber {
+            beginGrabber(tid, point: screenPoint(forLocal: point))
+            return
+        }
+        handleContactDown(id: tid, at: point, source: source)
     }
 
     func injectSyntheticTouchMove(id: Int, point: NSPoint) {
-        handleContactMove(id: TouchContactID(syntheticID: id), to: point)
+        let tid = TouchContactID(syntheticID: id)
+        if grabberTouch == tid {
+            moveGrabber(tid, point: screenPoint(forLocal: point))
+            return
+        }
+        handleContactMove(id: tid, to: point)
     }
 
     func injectSyntheticTouchUp(id: Int, cancelled: Bool = false, point: NSPoint? = nil) {
         let tid = TouchContactID(syntheticID: id)
+        if grabberTouch == tid {
+            endGrabber(tid, cancelled: cancelled)
+            return
+        }
         routeContactEnd(id: tid, at: point ?? contacts[tid]?.currentPoint, cancelled: cancelled)
     }
 
@@ -705,8 +859,14 @@ final class OPDMultiTouchKeyView: NSView {
     private var miniOrbDownScreenPt = CGPoint.zero
     private var miniOrbLastScreenPt = CGPoint.zero
     private var miniOrbDownTime: CFTimeInterval = 0
+    private var miniOrbLastTapTime: CFTimeInterval = 0
+    private var miniOrbSingleTapWork: DispatchWorkItem?
     private var didDragMiniOrb = false
     private var isSpecialKeyActive = false
+    private var lockedSpecialModBit: UInt8 = 0
+    private var lockedSpecialHidUsage: UInt8 = 0
+    private var didUnlockSpecialOnDown = false
+    private var isSpecialKeyLocked: Bool { lockedSpecialModBit != 0 || lockedSpecialHidUsage != 0 }
     private var recentlyEndedDirectIDs: [TouchContactID: CFTimeInterval] = [:]
 
     /// True shortly after the user committed a key on this virtual keyboard (guards against
@@ -855,8 +1015,9 @@ final class OPDMultiTouchKeyView: NSView {
         if didDragGrabber {
             delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true, cancelled: cancelled)
         } else if !cancelled && !didOpenGrabberMenu {
-            // Single tap on the floating mini keyboard's bottom grabber bar opens the layout switcher menu.
-            delegate?.keyboardViewDidRequestModeMenu(anchorRectInScreen: screenRect(forLocal: grabberRect))
+            // Match shortcut bar keyboard button: single tap switches to the previously used keyboard,
+            // long-press opens the mode switcher menu, and drag repositions the floating keyboard.
+            delegate?.keyboardViewDidRequestSwitchPreviousKeyboard()
         }
     }
 
@@ -871,7 +1032,7 @@ final class OPDMultiTouchKeyView: NSView {
             "return", "arrow.right", "magnifyingglass", "paperplane.fill", "checkmark",
             "shift", "shift.fill", "globe", "face.smiling", "control", "option", "command",
             "arrow.left", "arrow.up", "arrow.down", "arrow.right",
-            "keyboard.chevron.compact.down", "hand.draw", "arrow.right.to.line",
+            "keyboard", "keyboard.chevron.compact.down", "hand.draw", "arrow.right.to.line",
         ]
         for s in commonSymbols {
             _ = cachedTintedSymbol(name: s, pointSize: isCompactFloating ? 18 : 21, weight: .regular, color: fg)
@@ -931,6 +1092,12 @@ final class OPDMultiTouchKeyView: NSView {
         }
         contacts.removeAll()
         isSpecialKeyActive = false
+        lockedSpecialModBit = 0
+        lockedSpecialHidUsage = 0
+        didUnlockSpecialOnDown = false
+        miniOrbSingleTapWork?.cancel()
+        miniOrbSingleTapWork = nil
+        syncSpecialRingLayer()
         didDragMiniOrb = false
         lastKana = nil
         smallKana = false
@@ -1009,7 +1176,8 @@ final class OPDMultiTouchKeyView: NSView {
                 isPortrait: isPortrait,
                 landscapeStyle: landscapeStyle,
                 contextKind: inputContextKind,
-                keymap: kanaPlane ? nil : systemKeymap
+                keymap: kanaPlane ? nil : systemKeymap,
+                showCnEnToggle: usesExternalChineseCandidates && inputContextKind != .password
             )
 
             let usableH = max(b.height - padTop - padBottom - grabberH, 80)
@@ -1672,6 +1840,14 @@ final class OPDMultiTouchKeyView: NSView {
             contacts[id]?.longPressWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
 
+        case .cnEnToggle:
+            // Send a clean standalone Left Shift down on touch-down; releasing on touch-up
+            // triggers native in-IME CN/EN switching (Doubao / WeType / Sogou / Squirrel)
+            // while keeping Shift free for uppercase and Caps Lock.
+            contact.heldModBit = OPDHidMod.shift
+            contacts[id] = contact
+            syncHeldHidState()
+
         case .dismiss:
             contacts[id] = contact
             let work = DispatchWorkItem { [weak self] in
@@ -1709,36 +1885,63 @@ final class OPDMultiTouchKeyView: NSView {
 
         case .fnKey:
             if isBarMiniOrb {
+                // Standalone mini orb:
+                // - Drag (> 6 pt): 1:1 free move (drop on dock edge expands full bar).
+                // - Single tap: toggle hands-free voice/modifier lock (0 ms instant stop when locked).
+                // - Double tap: expand back to full shortcut bar.
+                miniOrbSingleTapWork?.cancel()
+                miniOrbSingleTapWork = nil
                 let sp = screenPoint(forLocal: pt)
                 miniOrbDownScreenPt = sp
                 miniOrbLastScreenPt = sp
                 miniOrbDownTime = now
                 didDragMiniOrb = false
+                if isSpecialKeyLocked {
+                    lockedSpecialModBit = 0
+                    lockedSpecialHidUsage = 0
+                    isSpecialKeyActive = false
+                    didUnlockSpecialOnDown = true
+                    contacts[id] = contact
+                    hideCalloutImmediately()
+                    syncHeldHidState()
+                    syncHighlightLayers()
+                    break
+                }
+                didUnlockSpecialOnDown = false
+                contacts[id] = contact
+                break
             }
+            if isSpecialKeyLocked {
+                // Single tap on a locked hold key immediately unlocks & releases it cleanly.
+                lockedSpecialModBit = 0
+                lockedSpecialHidUsage = 0
+                isSpecialKeyActive = false
+                didUnlockSpecialOnDown = true
+                contacts[id] = contact
+                hideCalloutImmediately()
+                syncHeldHidState()
+                syncHighlightLayers()
+                break
+            }
+            didUnlockSpecialOnDown = false
             if barSpecialKey == .globe {
                 contacts[id] = contact
             } else {
-                // 85 ms gesture-disambiguation window: if the finger swipes to collapse/expand the mini orb,
-                // cancel before any HID press is emitted; if held stationary, engage Right Cmd / F19 smoothly
-                // with active blue highlight + native callout feedback.
-                contacts[id] = contact
+                // Dedicated voice/modifier hold button: engage immediately (0 ms latency) with
+                // native breathing accent ring + inward slide-to-lock cue.
                 let usage = fnHoldUsage
-                let glyph = barSpecialKey.calloutGlyph
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self, var c = self.contacts[id], !c.didFlick else { return }
-                    if usage == 0x80 || usage == 0x40 || usage == 0x10 {
-                        c.heldModBit = usage
-                    } else {
-                        c.heldHidUsage = usage
-                    }
-                    self.contacts[id] = c
-                    self.isSpecialKeyActive = true
-                    self.syncHeldHidState()
-                    self.syncHighlightLayers()
-                    self.showCallout(keyID: c.keyID, text: glyph, isFlick: false, cellFrame: c.cellFrame)
+                if usage == 0x80 || usage == 0x40 || usage == 0x10 {
+                    contact.heldModBit = usage
+                } else {
+                    contact.heldHidUsage = usage
                 }
-                contacts[id]?.longPressWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.085, execute: work)
+                contacts[id] = contact
+                isSpecialKeyActive = true
+                syncHeldHidState()
+                syncHighlightLayers()
+                let glyph = barSpecialKey.calloutGlyph
+                let hint = isShortcutBar ? "\(glyph) \(barEdgeInwardArrow())" : glyph
+                showCallout(keyID: contact.keyID, text: hint, isFlick: false, cellFrame: contact.cellFrame)
             }
 
         case .cursorPad:
@@ -1776,43 +1979,40 @@ final class OPDMultiTouchKeyView: NSView {
                 let sp = screenPoint(forLocal: pt)
                 let totalDx = sp.x - miniOrbDownScreenPt.x
                 let totalDy = sp.y - miniOrbDownScreenPt.y
-                if didDragMiniOrb || hypot(totalDx, totalDy) > 10 {
-                    c.longPressWork?.cancel()
-                    c.longPressWork = nil
+                if didDragMiniOrb || hypot(totalDx, totalDy) > 6 {
+                    miniOrbSingleTapWork?.cancel()
+                    miniOrbSingleTapWork = nil
                     c.didFlick = true
                     didDragMiniOrb = true
-                    if c.heldModBit != 0 || c.heldHidUsage != 0 {
-                        c.heldModBit = 0
-                        c.heldHidUsage = 0
-                        contacts[id] = c
-                        isSpecialKeyActive = false
-                        hideCalloutImmediately()
-                        syncHeldHidState()
-                        syncHighlightLayers()
-                    } else {
-                        contacts[id] = c
-                    }
+                    contacts[id] = c
                     let delta = CGPoint(x: sp.x - miniOrbLastScreenPt.x, y: sp.y - miniOrbLastScreenPt.y)
                     miniOrbLastScreenPt = sp
                     delegate?.keyboardViewDidDragFloating(deltaScreen: delta, ended: false, cancelled: false)
                 }
                 return
             }
-            let dx = pt.x - c.startPoint.x
-            let dy = pt.y - c.startPoint.y
-            let moved = hypot(dx, dy)
-            if moved > 10 {
-                c.longPressWork?.cancel()
-                c.longPressWork = nil
-                c.didFlick = true
-                if c.heldModBit != 0 || c.heldHidUsage != 0 {
-                    c.heldModBit = 0
-                    c.heldHidUsage = 0
-                    contacts[id] = c
+            if didUnlockSpecialOnDown {
+                contacts[id] = c
+                return
+            }
+            let isHeld = (c.heldModBit != 0 || c.heldHidUsage != 0)
+            // Dedicated voice/modifier hold: normal thumb micro-drift never drops it.
+            // Sliding intentionally inward (> 28 pt toward screen center) locks hands-free hold;
+            // tap the button once again to unlock & release.
+            if isHeld {
+                let dx = pt.x - c.startPoint.x
+                let dy = pt.y - c.startPoint.y
+                if !isSpecialKeyLocked && barEdgeSwipedInward(dx: dx, dy: dy, threshold: 28) {
+                    lockedSpecialModBit = c.heldModBit
+                    lockedSpecialHidUsage = c.heldHidUsage
+                    isSpecialKeyActive = true
                     syncHeldHidState()
-                } else {
-                    contacts[id] = c
+                    syncHighlightLayers()
+                    syncSpecialRingLayer(justLocked: true)
+                    let lockText = "🔒 \(OPDL10n.s(en: "Locked", zh: "已锁定"))"
+                    showCallout(keyID: c.keyID, text: lockText, isFlick: false, cellFrame: c.cellFrame)
                 }
+                contacts[id] = c
             }
             return
         }
@@ -1830,6 +2030,22 @@ final class OPDMultiTouchKeyView: NSView {
             if hypot(dx, dy) > 10 {
                 c.longPressWork?.cancel()
                 c.longPressWork = nil
+            }
+            if !c.didFlick {
+                // Unified across all 4 edges: swipe UP (dy < -28) = Pin, swipe DOWN (dy > 28) = Unpin (if pinned) or Hide (if unpinned).
+                if dy < -28 {
+                    let preview = isBarPinned
+                        ? "📌 \(OPDL10n.s(en: "Pinned", zh: "已固定"))"
+                        : "📌 \(OPDL10n.s(en: "Pin", zh: "固定"))"
+                    showCallout(keyID: c.keyID, text: preview, isFlick: false, cellFrame: c.cellFrame)
+                } else if dy > 28 {
+                    let preview = isBarPinned
+                        ? OPDL10n.s(en: "Unpin", zh: "取消固定")
+                        : OPDL10n.s(en: "Hide", zh: "收回")
+                    showCallout(keyID: c.keyID, text: preview, isFlick: false, cellFrame: c.cellFrame)
+                } else if activeCalloutKeyID == c.keyID {
+                    hideCalloutImmediately()
+                }
             }
             contacts[id] = c
             return
@@ -1891,7 +2107,7 @@ final class OPDMultiTouchKeyView: NSView {
         }
 
         // 2. Modifier Chord Slide (hold Cmd/Opt/Ctrl -> slide onto target letter key!)
-        if c.heldModBit != 0 && !c.usedModifierAsChord {
+        if case .modifier = c.spec.role, c.heldModBit != 0 && !c.usedModifierAsChord {
             let prevTarget = c.chordSlideTargetID
             if let hovered = cellAt(pt), hovered.spec.id != c.keyID,
                case .character = hovered.spec.role {
@@ -2110,8 +2326,9 @@ final class OPDMultiTouchKeyView: NSView {
             return
         }
 
-        // Schedule callout dismissal
-        if activeCalloutKeyID == c.keyID {
+        // Schedule callout dismissal (preserve the 0.85s "🔒 Locked" feedback on .fnKey lift)
+        let keepLockedFnCallout = (c.spec.role == .fnKey && isSpecialKeyLocked && !cancelled)
+        if activeCalloutKeyID == c.keyID && !keepLockedFnCallout {
             let holdUntil = visualHoldUntil[c.keyID] ?? now
             let remaining = max(holdUntil - now, c.didFlick ? 0.08 : 0.0)
             if remaining > 0.004 {
@@ -2133,6 +2350,17 @@ final class OPDMultiTouchKeyView: NSView {
         if cancelled {
             let actions = stateMachine.handleTouchCancel(touchID: c.numericID)
             dispatchEngineActions(actions, now: now)
+            if case .fnKey = c.spec.role {
+                if isBarMiniOrb && didDragMiniOrb {
+                    didDragMiniOrb = false
+                    delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true, cancelled: true)
+                }
+                if isSpecialKeyActive && !isSpecialKeyLocked {
+                    isSpecialKeyActive = false
+                    hideCalloutImmediately()
+                    needFullRedraw = true
+                }
+            }
             if c.heldModBit != 0 {
                 syncHeldHidState()
                 invalidateKeyplaneCache()
@@ -2176,46 +2404,102 @@ final class OPDMultiTouchKeyView: NSView {
             case .globe:
                 if !c.didFlick { delegate?.keyboardViewDidRequestGlobeTap() }
 
+            case .cnEnToggle:
+                syncHeldHidState()
+                if !c.didFlick {
+                    externalImeEnglishMode.toggle()
+                }
+                needFullRedraw = true
+
             case .dismiss:
                 if !c.didFlick { delegate?.keyboardViewDidRequestDismiss() }
 
             case .fnKey:
+                if isBarMiniOrb {
+                    if didDragMiniOrb {
+                        didDragMiniOrb = false
+                        delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true, cancelled: cancelled)
+                        break
+                    }
+                    if didUnlockSpecialOnDown {
+                        didUnlockSpecialOnDown = false
+                        break
+                    }
+                    // Double-tap within 220 ms expands the full shortcut bar;
+                    // single tap toggles hands-free voice/modifier lock (zero drag conflict).
+                    if now - miniOrbLastTapTime < 0.22 {
+                        miniOrbSingleTapWork?.cancel()
+                        miniOrbSingleTapWork = nil
+                        miniOrbLastTapTime = 0
+                        delegate?.keyboardViewDidSetBarMiniOrb(false)
+                    } else {
+                        miniOrbLastTapTime = now
+                        miniOrbSingleTapWork?.cancel()
+                        let usage = fnHoldUsage
+                        let cellFrame = c.cellFrame
+                        let keyID = c.keyID
+                        let work = DispatchWorkItem { [weak self] in
+                            guard let self, self.isBarMiniOrb, self.contacts.isEmpty else { return }
+                            self.miniOrbSingleTapWork = nil
+                            if self.barSpecialKey == .globe {
+                                self.delegate?.keyboardViewDidRequestGlobeTap()
+                                return
+                            }
+                            if usage == 0x80 || usage == 0x40 || usage == 0x10 {
+                                self.lockedSpecialModBit = usage
+                                self.lockedSpecialHidUsage = 0
+                            } else {
+                                self.lockedSpecialModBit = 0
+                                self.lockedSpecialHidUsage = usage
+                            }
+                            self.isSpecialKeyActive = true
+                            self.syncHeldHidState()
+                            self.syncHighlightLayers()
+                            self.syncSpecialRingLayer(justLocked: true)
+                            let lockText = "🔒 \(OPDL10n.s(en: "Locked", zh: "已锁定"))"
+                            self.showCallout(keyID: keyID, text: lockText, isFlick: false, cellFrame: cellFrame)
+                            self.calloutHideWork?.cancel()
+                            let hideWork = DispatchWorkItem { [weak self] in
+                                self?.hideCalloutImmediately()
+                            }
+                            self.calloutHideWork = hideWork
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: hideWork)
+                        }
+                        miniOrbSingleTapWork = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+                    }
+                    break
+                }
+                if didUnlockSpecialOnDown {
+                    didUnlockSpecialOnDown = false
+                    break
+                }
                 let wasHeld = (c.heldModBit != 0 || c.heldHidUsage != 0)
+                if isSpecialKeyLocked {
+                    // Stay engaged hands-free after lifting; keep the breathing lock ring visible
+                    // and gently dismiss the transient callout bubble after 0.85s.
+                    isSpecialKeyActive = true
+                    syncHeldHidState()
+                    syncHighlightLayers()
+                    calloutHideWork?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
+                        self?.hideCalloutImmediately()
+                    }
+                    calloutHideWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: work)
+                    break
+                }
                 if isSpecialKeyActive {
                     isSpecialKeyActive = false
                     hideCalloutImmediately()
                 }
-                if wasHeld { syncHeldHidState() }
-                if isBarMiniOrb, didDragMiniOrb {
-                    didDragMiniOrb = false
-                    // Dragging the mini orb ALWAYS moves it freely (zero conflict with upward drag);
-                    // dropping it back on the active dock edge automatically springs open the full bar.
-                    delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true, cancelled: cancelled)
+                if wasHeld {
+                    syncHeldHidState()
+                    syncHighlightLayers()
                     break
                 }
-                let dx = c.currentPoint.x - c.startPoint.x
-                let dy = c.currentPoint.y - c.startPoint.y
-                let swipedCollapse = dy > 16 || (barEdge == .left && dx < -16) || (barEdge == .right && dx > 16)
-                let swipedExpand = dy < -16 || (barEdge == .left && dx > 16) || (barEdge == .right && dx < -16)
-                if !isBarMiniOrb && swipedCollapse {
-                    delegate?.keyboardViewDidSetBarMiniOrb(true)
-                } else if isBarMiniOrb && swipedExpand {
-                    delegate?.keyboardViewDidSetBarMiniOrb(false)
-                } else if !c.didFlick, c.cellFrame.contains(c.currentPoint) {
-                    if barSpecialKey == .globe {
-                        delegate?.keyboardViewDidRequestGlobeTap()
-                    } else if !wasHeld {
-                        // Clean stationary short tap (< 85 ms): emit a crisp HID pulse (supports double-tap too).
-                        let usage = fnHoldUsage
-                        if usage == 0x80 || usage == 0x40 || usage == 0x10 {
-                            _ = bridge?.sendKeyStateMods(usage, keys: nil, count: 0)
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
-                                self?.syncHeldHidState()
-                            }
-                        } else {
-                            enqueueQuickTap(mods: 0, usage: usage)
-                        }
-                    }
+                if barSpecialKey == .globe && c.cellFrame.contains(c.currentPoint) {
+                    delegate?.keyboardViewDidRequestGlobeTap()
                 }
 
             case .dpad:
@@ -2238,13 +2522,52 @@ final class OPDMultiTouchKeyView: NSView {
 
             case .expandKeyboard:
                 if !c.didFlick {
-                    let dx = c.currentPoint.x - c.startPoint.x
                     let dy = c.currentPoint.y - c.startPoint.y
-                    let swipedOut = dy > 16 || (barEdge == .left && dx < -16) || (barEdge == .right && dx > 16)
-                    if swipedOut {
-                        delegate?.keyboardViewDidRequestDismiss()
-                    } else if dy < -16 {
-                        delegate?.keyboardViewDidToggleBarPin()
+                    if dy < -28 {
+                        // Unified swipe UP on all 4 edges: pin shortcut bar.
+                        if !isBarPinned {
+                            delegate?.keyboardViewDidSetBarPinned(true)
+                        }
+                        if let face = highlightLayers[c.keyID] {
+                            let pulse = CAKeyframeAnimation(keyPath: "transform.scale")
+                            pulse.values = [1.0, 1.16, 0.96, 1.0]
+                            pulse.keyTimes = [0, 0.35, 0.72, 1.0]
+                            pulse.duration = 0.28
+                            face.add(pulse, forKey: "pinPulse")
+                        }
+                        let confirm = "📌 \(OPDL10n.s(en: "Pinned", zh: "已固定"))"
+                        showCallout(keyID: c.keyID, text: confirm, isFlick: false, cellFrame: c.cellFrame)
+                        calloutHideWork?.cancel()
+                        let hideWork = DispatchWorkItem { [weak self] in
+                            self?.hideCalloutImmediately()
+                        }
+                        calloutHideWork = hideWork
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.90, execute: hideWork)
+                    } else if dy > 28 {
+                        // Unified 2-stage swipe DOWN on all 4 edges:
+                        // 1st swipe down while pinned -> unpin (stay visible);
+                        // swipe down while unpinned -> dismiss/hide bar.
+                        if isBarPinned {
+                            delegate?.keyboardViewDidSetBarPinned(false)
+                            if let face = highlightLayers[c.keyID] {
+                                let pulse = CAKeyframeAnimation(keyPath: "transform.scale")
+                                pulse.values = [1.0, 0.88, 1.04, 1.0]
+                                pulse.keyTimes = [0, 0.35, 0.72, 1.0]
+                                pulse.duration = 0.26
+                                face.add(pulse, forKey: "pinPulse")
+                            }
+                            let confirm = OPDL10n.s(en: "Unpinned", zh: "已取消固定")
+                            showCallout(keyID: c.keyID, text: confirm, isFlick: false, cellFrame: c.cellFrame)
+                            calloutHideWork?.cancel()
+                            let hideWork = DispatchWorkItem { [weak self] in
+                                self?.hideCalloutImmediately()
+                            }
+                            calloutHideWork = hideWork
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.90, execute: hideWork)
+                        } else {
+                            hideCalloutImmediately()
+                            delegate?.keyboardViewDidRequestDismiss()
+                        }
                     } else if c.cellFrame.insetBy(dx: -6, dy: -6).contains(c.currentPoint) {
                         delegate?.keyboardViewDidRequestExpandKeyboard()
                     }
@@ -2515,9 +2838,134 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
+    // Unified 4-edge swipe direction helpers (view coordinates are flipped: +y is downward).
+    // Outward = toward the docked screen edge (dismiss bar / collapse to mini orb).
+    // Inward  = toward screen center (toggle Pin / expand from mini orb).
+    private func barEdgeSwipedOutward(dx: CGFloat, dy: CGFloat, threshold: CGFloat = 16) -> Bool {
+        switch barEdge {
+        case .bottom: return dy > threshold
+        case .top:    return dy < -threshold
+        case .left:   return dx < -threshold
+        case .right:  return dx > threshold
+        }
+    }
+
+    private func barEdgeSwipedInward(dx: CGFloat, dy: CGFloat, threshold: CGFloat = 16) -> Bool {
+        switch barEdge {
+        case .bottom: return dy < -threshold
+        case .top:    return dy > threshold
+        case .left:   return dx > threshold
+        case .right:  return dx < -threshold
+        }
+    }
+
+    private func barEdgeInwardArrow() -> String {
+        switch barEdge {
+        case .bottom: return "↑"
+        case .top:    return "↓"
+        case .left:   return "→"
+        case .right:  return "←"
+        }
+    }
+
+    private func syncSpecialRingLayer(justLocked: Bool = false) {
+        ensureSublayersAttached()
+        guard isShortcutBar, (isSpecialKeyActive || isSpecialKeyLocked), let cell = cellByID["fn"] else {
+            if !specialRingLayer.isHidden {
+                specialRingLayer.removeAllAnimations()
+                specialRingLayer.isHidden = true
+            }
+            if !specialHaloLayer.isHidden {
+                specialHaloLayer.removeAllAnimations()
+                specialHaloLayer.isHidden = true
+            }
+            return
+        }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        // Option D — Frosted Lunar Diffused Halo: 100% neutral achromatic white/slate
+        // (zero blue or color tint), inner rim lift + soft outer breathing halo.
+        let innerRect = cell.frame.insetBy(dx: 0.75, dy: 0.75)
+        let innerPath = CGPath(ellipseIn: CGRect(origin: .zero, size: innerRect.size), transform: nil)
+        specialRingLayer.frame = innerRect
+        specialRingLayer.path = innerPath
+        specialRingLayer.lineWidth = isSpecialKeyLocked ? 1.5 : 1.2
+        specialRingLayer.strokeColor = isDarkAppearance
+            ? CGColor(gray: 1.0, alpha: isSpecialKeyLocked ? 0.62 : 0.44)
+            : CGColor(gray: 0.12, alpha: isSpecialKeyLocked ? 0.22 : 0.15)
+        specialRingLayer.shadowOpacity = 0
+        specialRingLayer.opacity = 1.0
+
+        let haloExpand: CGFloat = isSpecialKeyLocked ? -4.5 : -3.5
+        let haloRect = cell.frame.insetBy(dx: haloExpand, dy: haloExpand)
+        let haloPath = CGPath(ellipseIn: CGRect(origin: .zero, size: haloRect.size), transform: nil)
+        specialHaloLayer.frame = haloRect
+        specialHaloLayer.path = haloPath
+        specialHaloLayer.lineWidth = isSpecialKeyLocked ? 1.5 : 1.25
+        specialHaloLayer.strokeColor = isDarkAppearance
+            ? CGColor(gray: 1.0, alpha: isSpecialKeyLocked ? 0.46 : 0.30)
+            : CGColor(gray: 0.10, alpha: isSpecialKeyLocked ? 0.24 : 0.16)
+        specialHaloLayer.shadowColor = isDarkAppearance
+            ? CGColor(gray: 1.0, alpha: 1.0)
+            : CGColor(gray: 1.0, alpha: 1.0)
+        specialHaloLayer.shadowOffset = .zero
+        specialHaloLayer.shadowRadius = isSpecialKeyLocked ? 7.0 : 5.0
+        specialHaloLayer.shadowOpacity = isDarkAppearance
+            ? (isSpecialKeyLocked ? 0.55 : 0.36)
+            : (isSpecialKeyLocked ? 0.85 : 0.65)
+        specialHaloLayer.shadowPath = haloPath
+        specialHaloLayer.opacity = 1.0
+
+        if specialRingLayer.isHidden {
+            specialRingLayer.isHidden = false
+            specialHaloLayer.isHidden = false
+            if !reduceMotion {
+                let pop = CASpringAnimation(keyPath: "transform.scale")
+                pop.fromValue = 0.92
+                pop.toValue = 1.0
+                pop.stiffness = 340
+                pop.damping = 22
+                pop.duration = pop.settlingDuration
+                specialRingLayer.add(pop, forKey: "appear")
+                specialHaloLayer.add(pop, forKey: "appear")
+            }
+        }
+        if justLocked && !reduceMotion {
+            let snap = CASpringAnimation(keyPath: "transform.scale")
+            snap.fromValue = 1.12
+            snap.toValue = 1.0
+            snap.stiffness = 380
+            snap.damping = 20
+            snap.duration = snap.settlingDuration
+            specialHaloLayer.add(snap, forKey: "lockSnap")
+        }
+        if !reduceMotion {
+            if specialHaloLayer.animation(forKey: "lunarPulse") == nil {
+                let scale = CABasicAnimation(keyPath: "transform.scale")
+                scale.fromValue = 0.97
+                scale.toValue = 1.05
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0.55
+                fade.toValue = 1.0
+                let group = CAAnimationGroup()
+                group.animations = [scale, fade]
+                group.duration = 1.8
+                group.autoreverses = true
+                group.repeatCount = .infinity
+                group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                specialHaloLayer.add(group, forKey: "lunarPulse")
+            }
+        } else {
+            specialHaloLayer.removeAnimation(forKey: "lunarPulse")
+        }
+    }
+
     private func syncHeldHidState() {
-        var heldMods: UInt8 = 0
+        var heldMods: UInt8 = lockedSpecialModBit
         var heldKeys: [UInt8] = []
+        if lockedSpecialHidUsage != 0 {
+            heldKeys.append(lockedSpecialHidUsage)
+        }
         for (_, c) in contacts {
             heldMods |= c.heldModBit
             if c.heldHidUsage != 0 && !heldKeys.contains(c.heldHidUsage) {
@@ -2586,7 +3034,9 @@ final class OPDMultiTouchKeyView: NSView {
 
     private func ensureHeartbeatRunning() {
         guard watchdogHeartbeatTimer == nil else { return }
-        watchdogHeartbeatTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        // Schedule on .common so AppKit .eventTracking (active touch/mouse hold) never starves
+        // the heartbeat past the 3000 ms kernel kKbdWatchdogTimeoutMs.
+        let timer = Timer(timeInterval: 0.8, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let rep = self.hidComposer.effectiveReport()
@@ -2599,6 +3049,8 @@ final class OPDMultiTouchKeyView: NSView {
                 }
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        watchdogHeartbeatTimer = timer
     }
 
     private func stopHeartbeat() {
@@ -2741,6 +3193,8 @@ final class OPDMultiTouchKeyView: NSView {
         other.landscapeStyle = landscapeStyle
         other.inputContextKind = inputContextKind
         other.isChineseActive = isChineseActive
+        other.usesExternalChineseCandidates = usesExternalChineseCandidates
+        other.externalImeEnglishMode = externalImeEnglishMode
         other.currentSourceName = currentSourceName
         other.systemKeymap = systemKeymap
         other.japaneseMode = japaneseMode
@@ -2830,8 +3284,10 @@ final class OPDMultiTouchKeyView: NSView {
     private func capColor(_ cell: OPDKeyCell, palette: OPDKeyboardPalette, pressed: Bool) -> CGColor? {
         if isShortcutBar {
             // Unified Silver Frost neutral highlights (no saturated blue clash).
-            if cell.spec.role == .fnKey && isSpecialKeyActive {
-                return CGColor(gray: isDarkAppearance ? 1 : 0, alpha: isDarkAppearance ? 0.24 : 0.14)
+            if cell.spec.role == .fnKey && (isSpecialKeyActive || isSpecialKeyLocked) {
+                let darkA: CGFloat = isSpecialKeyLocked ? 0.34 : 0.24
+                let lightA: CGFloat = isSpecialKeyLocked ? 0.22 : 0.14
+                return CGColor(gray: isDarkAppearance ? 1 : 0, alpha: isDarkAppearance ? darkA : lightA)
             }
             if cell.spec.role == .expandKeyboard && isBarPinned {
                 return CGColor(gray: isDarkAppearance ? 1 : 0,
@@ -2858,6 +3314,14 @@ final class OPDMultiTouchKeyView: NSView {
         if usesAccent(cell) {
             return nsColor(pressed ? palette.accentKeyPressedBg : palette.accentKeyBg).cgColor
         }
+        if case .cnEnToggle = cell.spec.role, externalImeEnglishMode {
+            // Style B: subtle elevated keycap lift when English mode is active inside a Chinese IME.
+            if isDarkAppearance {
+                return CGColor(gray: 1, alpha: pressed ? 0.36 : 0.27)
+            } else {
+                return CGColor(gray: 1, alpha: pressed ? 0.92 : 0.98)
+            }
+        }
         return nsColor(pressed ? palette.standardKeyPressedBg : palette.standardKeyBg).cgColor
     }
 
@@ -2876,8 +3340,12 @@ final class OPDMultiTouchKeyView: NSView {
             for (kid, exp) in visualHoldUntil where exp > now {
                 pressedIDs.insert(kid)
             }
+            if isSpecialKeyLocked {
+                pressedIDs.insert("fn")
+            }
         }
         let unionIDs = pressedIDs.union(flickedIDs).union(chordTargets)
+        syncSpecialRingLayer()
         guard !unionIDs.isEmpty || !activeHighlights.isEmpty else { return }
         let palette = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isCompactFloating)
         for id in activeHighlights.subtracting(unionIDs) {
@@ -2964,7 +3432,7 @@ final class OPDMultiTouchKeyView: NSView {
         cmdEngaged: Bool,
         scale: CGFloat
     ) -> CGImage? {
-        let key = "\(cell.frame.size)|\(currentLayer.rawValue)|\(inputContextKind.rawValue)|\(isChineseActive)|\(cell.spec.id)|\(isPressed ? 1 : 0)|\(isFlicking ? 1 : 0)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(Int((scale * 10).rounded()))"
+        let key = "\(cell.frame.size)|\(currentLayer.rawValue)|\(inputContextKind.rawValue)|\(isChineseActive)|\(usesExternalChineseCandidates ? 1 : 0)|\(externalImeEnglishMode ? 1 : 0)|\(cell.spec.id)|\(isPressed ? 1 : 0)|\(isFlicking ? 1 : 0)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(Int((scale * 10).rounded()))"
         if let hit = pressedKeyImageCache[key] { return hit }
         let w = cell.frame.width
         let h = cell.frame.height
@@ -3113,7 +3581,7 @@ final class OPDMultiTouchKeyView: NSView {
         let secColor = nsColor(pal.secondaryFg)
         let symbolSize: CGFloat = isShortcutBar
             ? ((cell.spec.role == .expandKeyboard || cell.spec.role == .fnKey) ? 15.5 : 14.5)
-            : min(isCompactFloating ? 18 : 21, min(gr.width * 0.50, gr.height * 0.50))
+            : min(isCompactFloating ? 15.5 : 21, min(gr.width * (isCompactFloating ? 0.44 : 0.50), gr.height * (isCompactFloating ? 0.44 : 0.50)))
         let symbolWeight: NSFont.Weight = isShortcutBar ? .semibold : .regular
 
         func drawControl(_ symbol: String) {
@@ -3149,7 +3617,7 @@ final class OPDMultiTouchKeyView: NSView {
             }
             let guide = isCompactFloating ? nil : flickLabel
             let punctuation = (cell.spec.id == "comma" || cell.spec.id == "dot") && label.first?.isPunctuation == true && guide != nil
-            let mainSize = min(isCompactFloating ? 23 : 21, gr.height * (isCompactFloating ? 0.65 : 0.48))
+            let mainSize = min(isCompactFloating ? 17.5 : 21, gr.height * 0.48)
             let mainFont = NSFont.systemFont(ofSize: mainSize)
             let guideFont = NSFont.systemFont(ofSize: min(12, gr.height * 0.26))
             let guideColor = fgColor.withAlphaComponent(isDarkAppearance ? 0.40 : 0.29)
@@ -3178,7 +3646,12 @@ final class OPDMultiTouchKeyView: NSView {
                 drawCenteredText("空白", in: gr, font: .systemFont(ofSize: 16), color: fgColor)
                 return
             }
-            let source = japaneseMode == .romaji || japaneseMode == .latin ? "あ" : currentSourceName.contains("拼音") ? "拼" : (currentSourceName == "ABC" ? "A" : currentSourceName)
+            let source: String
+            if usesExternalChineseCandidates {
+                source = externalImeEnglishMode ? "En" : "拼"
+            } else {
+                source = japaneseMode == .romaji || japaneseMode == .latin ? "あ" : currentSourceName.contains("拼音") ? "拼" : (currentSourceName == "ABC" ? "A" : currentSourceName)
+            }
             let font = NSFont.systemFont(ofSize: isCompactFloating ? 12 : 14)
             let attr: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fgColor.withAlphaComponent(0.26)]
             let size = (source as NSString).size(withAttributes: attr)
@@ -3186,16 +3659,39 @@ final class OPDMultiTouchKeyView: NSView {
                 (source as NSString).draw(at: NSPoint(x: gr.maxX - size.width - 6, y: gr.maxY - size.height - 3), withAttributes: attr)
             }
 
+        case .cnEnToggle:
+            // WeType-style dual-weight 中/英 glyph: active language large+semibold, inactive small+muted.
+            let mainSize = min(isCompactFloating ? 13.5 : 15.5, gr.height * 0.38, gr.width * 0.34)
+            let subSize = max(9.5, mainSize * 0.72)
+            let mainFont = NSFont.systemFont(ofSize: mainSize, weight: .semibold)
+            let subFont = NSFont.systemFont(ofSize: subSize, weight: .regular)
+            let slashFont = NSFont.systemFont(ofSize: subSize * 0.92, weight: .regular)
+            let mutedColor = fgColor.withAlphaComponent(isDarkAppearance ? 0.44 : 0.42)
+            let str = NSMutableAttributedString()
+            if externalImeEnglishMode {
+                str.append(NSAttributedString(string: "中", attributes: [.font: subFont, .foregroundColor: mutedColor]))
+                str.append(NSAttributedString(string: "/", attributes: [.font: slashFont, .foregroundColor: mutedColor.withAlphaComponent(0.55)]))
+                str.append(NSAttributedString(string: "英", attributes: [.font: mainFont, .foregroundColor: fgColor]))
+            } else {
+                str.append(NSAttributedString(string: "中", attributes: [.font: mainFont, .foregroundColor: fgColor]))
+                str.append(NSAttributedString(string: "/", attributes: [.font: slashFont, .foregroundColor: mutedColor.withAlphaComponent(0.55)]))
+                str.append(NSAttributedString(string: "英", attributes: [.font: subFont, .foregroundColor: mutedColor]))
+            }
+            let sz = str.size()
+            let drawPt = NSPoint(x: gr.midX - sz.width / 2, y: gr.midY - sz.height / 2)
+            str.draw(at: drawPt)
+
         case .enter:
             if let lbl = cell.spec.secondaryHint, !lbl.isEmpty, gr.width >= 58 {
-                let size = min(isPortrait ? 15 : 20, gr.height * 0.46, (gr.width - 12) / CGFloat(lbl.count))
+                let maxEnterSize: CGFloat = isCompactFloating ? 13.5 : (isPortrait ? 15 : 20)
+                let size = min(maxEnterSize, gr.height * 0.44, (gr.width - 12) / CGFloat(lbl.count))
                 drawLabel(lbl, size: size)
             } else if let sym = cell.spec.sfSymbol {
                 drawControl(sym)
             }
 
         case .layerSwitch(_, let label):
-            drawLabel(label, size: min(18, gr.width * 0.34))
+            drawLabel(label, size: min(isCompactFloating ? 14.5 : 18, gr.width * (isCompactFloating ? 0.32 : 0.34)))
 
         case .literalText(let text):
             drawLabel(text, size: min(21, gr.height * 0.48, gr.width * 0.72))

@@ -2149,6 +2149,8 @@ bool parseIcInfo(const uint8_t *buf, size_t maxLen, uint32_t *outTouchAddr, uint
     return misc.touch_data_addr != 0;
 }
 
+extern "C" void opd2515_touch_get_direct_rects(uint64_t *r1, uint64_t *r2);
+
 __attribute__((noinline))
 static void syncAndRunHbpCmr(GoodixSession *s, uint32_t rows, uint32_t cols) {
     s->hbp.cfg.thresh = gThresh;
@@ -2162,6 +2164,18 @@ static void syncAndRunHbpCmr(GoodixSession *s, uint32_t rows, uint32_t cols) {
     s->hbp.cfg.swapXY = (gSwapXY != 0u);
     s->hbp.cfg.flipX = (gFlipX != 0u);
     s->hbp.cfg.flipY = (gFlipY != 0u);
+    uint64_t packed1 = 0ULL, packed2 = 0ULL;
+    opd2515_touch_get_direct_rects(&packed1, &packed2);
+    auto unpackRect = [](uint64_t p) -> opd2515_touch::HbpExemptRect {
+        opd2515_touch::HbpExemptRect r = {};
+        r.x0 = static_cast<uint16_t>(p & 0xFFFFu);
+        r.y0 = static_cast<uint16_t>((p >> 16) & 0xFFFFu);
+        r.x1 = static_cast<uint16_t>((p >> 32) & 0xFFFFu);
+        r.y1 = static_cast<uint16_t>((p >> 48) & 0xFFFFu);
+        return r;
+    };
+    s->hbp.cfg.edgeExemptRects[0] = unpackRect(packed1);
+    s->hbp.cfg.edgeExemptRects[1] = unpackRect(packed2);
     opd2515_touch::hbpApplyMaskedCmr(s->hbp, s->delta, rows, cols);
 }
 

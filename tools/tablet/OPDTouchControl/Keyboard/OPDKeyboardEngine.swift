@@ -1070,8 +1070,8 @@ public enum OPDQuickPathDecoder {
 
 public enum OPDKeyboardPresentationMode: Int, CaseIterable, Equatable, Sendable {
     case docked = 0
-    case floating = 1
     case split = 2
+    case floating = 1
     /// Floating Liquid Glass three-island shortcut bar (plus floating D-pad when expanded).
     case bar = 3
 
@@ -1110,17 +1110,20 @@ public struct OPDKeyboardModeState: Equatable, Sendable {
     public var defaultMode: OPDKeyboardPresentationMode
     public var presentationMode: OPDKeyboardPresentationMode
     public var lastFullKeyboardMode: OPDKeyboardPresentationMode
+    public var previousMode: OPDKeyboardPresentationMode?
     public var temporarilyExpandedFromBar: Bool
 
     public init(
         defaultMode: OPDKeyboardPresentationMode = .docked,
         presentationMode: OPDKeyboardPresentationMode = .docked,
         lastFullKeyboardMode: OPDKeyboardPresentationMode = .docked,
+        previousMode: OPDKeyboardPresentationMode? = nil,
         temporarilyExpandedFromBar: Bool = false
     ) {
         self.defaultMode = defaultMode
         self.presentationMode = presentationMode
         self.lastFullKeyboardMode = lastFullKeyboardMode
+        self.previousMode = previousMode
         self.temporarilyExpandedFromBar = temporarilyExpandedFromBar
     }
 
@@ -1132,8 +1135,10 @@ public struct OPDKeyboardModeState: Equatable, Sendable {
     /// Explicit choice from Settings or the layout-switcher menu.
     public mutating func selectDefault(_ mode: OPDKeyboardPresentationMode, isLockScreen: Bool) {
         let effective = Self.sanitized(mode, isLockScreen: isLockScreen)
+        let prior = presentationMode
         if !isLockScreen {
             defaultMode = effective
+            if prior != effective { previousMode = prior }
         }
         presentationMode = effective
         if effective != .bar { lastFullKeyboardMode = effective }
@@ -1144,6 +1149,8 @@ public struct OPDKeyboardModeState: Equatable, Sendable {
     /// `"docked"` / `"floating"` / `"split"` / `"bar"` or Onboarding silhouette cards).
     public mutating func selectTransient(_ mode: OPDKeyboardPresentationMode, isLockScreen: Bool) {
         let effective = Self.sanitized(mode, isLockScreen: isLockScreen)
+        let prior = presentationMode
+        if !isLockScreen && prior != effective { previousMode = prior }
         presentationMode = effective
         if effective != .bar { lastFullKeyboardMode = effective }
         temporarilyExpandedFromBar = false
@@ -1153,6 +1160,8 @@ public struct OPDKeyboardModeState: Equatable, Sendable {
     /// discarding a pending bar-return if the user had expanded from `.bar`.
     public mutating func applyPinchMorph(_ mode: OPDKeyboardPresentationMode, isLockScreen: Bool) {
         let effective = Self.sanitized(mode, isLockScreen: isLockScreen)
+        let prior = presentationMode
+        if !isLockScreen && prior != effective { previousMode = prior }
         presentationMode = effective
         if effective != .bar { lastFullKeyboardMode = effective }
     }
@@ -1162,10 +1171,41 @@ public struct OPDKeyboardModeState: Equatable, Sendable {
     public mutating func expandFromBar(isLockScreen: Bool = false) -> OPDKeyboardPresentationMode {
         let target: OPDKeyboardPresentationMode = (lastFullKeyboardMode == .bar) ? .docked : lastFullKeyboardMode
         let effective = Self.sanitized(target, isLockScreen: isLockScreen)
+        let prior = presentationMode
+        if !isLockScreen && prior != effective { previousMode = prior }
         presentationMode = effective
         if effective != .bar { lastFullKeyboardMode = effective }
         temporarilyExpandedFromBar = (!isLockScreen && defaultMode == .bar)
         return effective
+    }
+
+    /// Tapping the `⌨` icon on the floating keyboard switches directly back to the previously
+    /// active keyboard mode (e.g. `.bar`, `.docked`, or `.split`), mirroring the shortcut bar.
+    @discardableResult
+    public mutating func switchToPreviousMode(isLockScreen: Bool = false) -> OPDKeyboardPresentationMode {
+        if isLockScreen {
+            let current = Self.sanitized(presentationMode, isLockScreen: true)
+            let target: OPDKeyboardPresentationMode = (current == .floating) ? .split : .floating
+            presentationMode = target
+            return target
+        }
+        let current = presentationMode
+        let fallback: OPDKeyboardPresentationMode = (defaultMode != current)
+            ? defaultMode
+            : (current == .docked ? .floating : .docked)
+        let target: OPDKeyboardPresentationMode
+        if let prev = previousMode, prev != current {
+            target = prev
+        } else {
+            target = fallback
+        }
+        previousMode = current
+        presentationMode = target
+        if target != .bar { lastFullKeyboardMode = target }
+        if target == .bar {
+            temporarilyExpandedFromBar = false
+        }
+        return target
     }
 
     /// Mode to display on a fresh popup (`show()` while hidden).
@@ -1175,6 +1215,7 @@ public struct OPDKeyboardModeState: Equatable, Sendable {
         // Only a desktop popup can consume a pending return to the shortcut bar.
         if isLockScreen { return .floating }
         if temporarilyExpandedFromBar, defaultMode == .bar {
+            if presentationMode != .bar { previousMode = presentationMode }
             presentationMode = .bar
             temporarilyExpandedFromBar = false
         }
@@ -1186,6 +1227,7 @@ public struct OPDKeyboardModeState: Equatable, Sendable {
         guard !isLockScreen, collapseToBar, defaultMode == .bar, presentationMode != .bar else {
             return false
         }
+        previousMode = presentationMode
         presentationMode = .bar
         temporarilyExpandedFromBar = false
         return true
