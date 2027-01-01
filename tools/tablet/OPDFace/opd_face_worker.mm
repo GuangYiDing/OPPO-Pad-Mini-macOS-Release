@@ -15,10 +15,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
+#include <limits.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/ucred.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -111,7 +113,7 @@ std::string floatsToHex(const float *vals, size_t count) {
     return out;
 }
 
-bool verifyBridgeServerPeer(int fd, const std::string &expectedUser, uint32_t expectedUid) {
+bool verifyBridgeServerPeer(int fd, const std::string &expectedHomeDir, uint32_t expectedUid) {
     pid_t pid = -1;
     socklen_t plen = sizeof(pid);
     if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &plen) != 0 || pid <= 1) return false;
@@ -130,10 +132,10 @@ bool verifyBridgeServerPeer(int fd, const std::string &expectedUser, uint32_t ex
     char pathBuf[PROC_PIDPATHINFO_MAXSIZE] = {};
     if (proc_pidpath_audittoken(&tok, pathBuf, sizeof(pathBuf)) <= 0) return false;
 
-    return peerIsTrustedCameraExtension(static_cast<uint32_t>(cred.cr_uid),
-                                        expectedUid,
-                                        std::string(pathBuf),
-                                        expectedUser);
+    return peerIsTrustedCameraExtensionForHome(static_cast<uint32_t>(cred.cr_uid),
+                                               expectedUid,
+                                               std::string(pathBuf),
+                                               expectedHomeDir);
 }
 
 int runAuthMode(const FaceEngineConfig &cfg,
@@ -158,13 +160,17 @@ int runAuthMode(const FaceEngineConfig &cfg,
         ipcPrintf("{\"ok\":false,\"verdict\":\"invalid_user\",\"elapsedMs\":%.1f}\n", elapsedMs(tStart));
         return 1;
     }
-    struct passwd *pw = getpwnam(targetUser.c_str());
-    if (!pw || pw->pw_uid < 500u) {
+    struct passwd pwBuf = {};
+    struct passwd *pw = nullptr;
+    char pwStrBuf[4096] = {};
+    if (getpwnam_r(targetUser.c_str(), &pwBuf, pwStrBuf, sizeof(pwStrBuf), &pw) != 0 ||
+        !pw || pw->pw_uid < 500u || !pw->pw_dir || !*pw->pw_dir) {
         ipcPrintf("{\"ok\":false,\"verdict\":\"invalid_user\",\"elapsedMs\":%.1f}\n", elapsedMs(tStart));
         return 1;
     }
     const uint32_t expectedUid = static_cast<uint32_t>(pw->pw_uid);
-    const std::string sockPath = bridgeSockPathForUser(targetUser);
+    const std::string targetHomeDir = resolveUserHomeDirPosix(std::string(pw->pw_dir), true);
+    const std::string sockPath = bridgeSockPathForHomeDir(targetHomeDir);
     if (sockPath.empty() || sockPath.size() >= sizeof(sockaddr_un::sun_path)) {
         ipcPrintf("{\"ok\":false,\"verdict\":\"invalid_socket_path\",\"elapsedMs\":%.1f}\n", elapsedMs(tStart));
         return 1;
@@ -221,7 +227,7 @@ int runAuthMode(const FaceEngineConfig &cfg,
     } fdGuard{fd};
 
     // Mutual authentication: verify the server is genuinely OPDCamera.systemextension!
-    if (!verifyBridgeServerPeer(fd, targetUser, expectedUid)) {
+    if (!verifyBridgeServerPeer(fd, targetHomeDir, expectedUid)) {
         ipcPrintf("{\"ok\":false,\"verdict\":\"bridge_untrusted_server\",\"elapsedMs\":%.1f}\n", elapsedMs(tStart));
         return 2;
     }

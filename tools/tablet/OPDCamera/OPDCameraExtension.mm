@@ -13,9 +13,12 @@
 #import <os/log.h>
 #include <bsm/libbsm.h>
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
+#include <limits.h>
 #include <pthread/qos.h>
+#include <pwd.h>
 #include <signal.h>
 #include <sys/proc.h>
 #include <sys/socket.h>
@@ -35,6 +38,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -1138,20 +1142,38 @@ void startFaceBridgeServer() {
     std::thread([]() {
         pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
         signal(SIGPIPE, SIG_IGN);
-        const char *home = getenv("HOME");
-        if (!home || !*home) return;
-        std::string dirPath = std::string(home) + "/Library/OPDCamera";
+        std::string rawHome;
+        struct passwd pwBuf = {};
+        struct passwd *pw = nullptr;
+        char pwStrBuf[4096] = {};
+        if (getpwuid_r(geteuid(), &pwBuf, pwStrBuf, sizeof(pwStrBuf), &pw) == 0 &&
+            pw && pw->pw_dir && *pw->pw_dir) {
+            rawHome = pw->pw_dir;
+        } else {
+            const char *envHome = getenv("HOME");
+            if (envHome && *envHome) rawHome = envHome;
+        }
+        const std::string homeDir = opd_cam_face_bridge::resolveUserHomeDirPosix(rawHome, false);
+        const std::string sockPath = opd_cam_face_bridge::bridgeSockPathForHomeDir(homeDir);
+        if (sockPath.empty() || sockPath.size() >= sizeof(sockaddr_un::sun_path)) {
+            os_log_error(gLog, "[face-bridge] refusing to start: invalid or overlong bridge socket path (homeLen=%zu sockLen=%zu)",
+                         homeDir.size(), sockPath.size());
+            return;
+        }
+        std::string dirPath = homeDir + "/Library/OPDCamera";
         mkdir(dirPath.c_str(), 0755);
-        std::string sockPath = dirPath + "/face-bridge.sock";
-        if (sockPath.size() >= sizeof(sockaddr_un::sun_path)) return;
 
         unlink(sockPath.c_str());
         int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (sfd < 0) return;
+        if (sfd < 0) {
+            os_log_error(gLog, "[face-bridge] socket() failed errno=%d", errno);
+            return;
+        }
         struct sockaddr_un addr = {};
         addr.sun_family = AF_UNIX;
         strlcpy(addr.sun_path, sockPath.c_str(), sizeof(addr.sun_path));
         if (bind(sfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+            os_log_error(gLog, "[face-bridge] bind(%{public}s) failed errno=%d", sockPath.c_str(), errno);
             close(sfd);
             return;
         }
@@ -1159,7 +1181,9 @@ void startFaceBridgeServer() {
         // other local users cannot connect, unlink, or spoof the socket.
         chmod(sockPath.c_str(), 0600);
         if (listen(sfd, 4) != 0) {
+            os_log_error(gLog, "[face-bridge] listen(%{public}s) failed errno=%d", sockPath.c_str(), errno);
             close(sfd);
+            unlink(sockPath.c_str());
             return;
         }
         os_log(gLog, "[face-bridge] listening on %{public}s (idle 0%% CPU)", sockPath.c_str());

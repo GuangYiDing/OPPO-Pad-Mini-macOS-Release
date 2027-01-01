@@ -230,6 +230,10 @@ if [[ -n "$SSH_USER_TARGET" ]]; then
             rm -rf /tmp/opd_cam_stage ~/Library/OPDCamera/OPDCamera.systemextension
             mkdir -p /tmp/opd_cam_stage ~/Library/OPDCamera ~/Library/LaunchAgents
             tar -C /tmp/opd_cam_stage -xf -
+            CLEAN_HOME="${HOME%/}"
+            while [[ "$CLEAN_HOME" == */ && "$CLEAN_HOME" != "/" ]]; do CLEAN_HOME="${CLEAN_HOME%/}"; done
+            /usr/bin/plutil -replace ProgramArguments -array /tmp/opd_cam_stage/org.unixnu.opd-camera.user.plist
+            /usr/bin/plutil -insert ProgramArguments.0 -string "${CLEAN_HOME}/Library/OPDCamera/OPDCamera.systemextension/Contents/MacOS/OPDCamera" /tmp/opd_cam_stage/org.unixnu.opd-camera.user.plist
             mv /tmp/opd_cam_stage/OPDCamera.systemextension ~/Library/OPDCamera/OPDCamera.systemextension
             mv /tmp/opd_cam_stage/org.unixnu.opd-camera.user.plist ~/Library/LaunchAgents/org.unixnu.opd-camera.plist
             rm -rf /tmp/opd_cam_stage
