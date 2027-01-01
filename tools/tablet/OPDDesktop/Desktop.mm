@@ -787,8 +787,35 @@ static void restorePrimary(NSDictionary *st) {
         makeMain(ident(s));
 }
 static NSString *saved() { return file(@"before.plist"); }
+static bool beginSnapshot(NSDictionary *st, NSString *path) {
+    // Publish a complete file only if there is no prior journal. An
+    // unreadable file (including a broken link) may still contain user state.
+    NSString *tmp = [path stringByAppendingPathExtension:NSUUID.UUID.UUIDString];
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:st format:NSPropertyListBinaryFormat_v1_0
+                                                            options:0 error:nil];
+    if (![data writeToFile:tmp options:NSDataWritingWithoutOverwriting error:nil])
+        return false;
+    bool created = link(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0;
+    unlink(tmp.fileSystemRepresentation);
+    return created;
+}
 static NSDictionary *loadSnapshot() {
-    NSDictionary *st = [NSDictionary dictionaryWithContentsOfFile:saved()];
+    int fd = open(saved().fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0)
+        return nil;
+    struct stat info{};
+    char bytes[4096];
+    ssize_t count = -1;
+    if (!fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_uid == getuid() &&
+        info.st_size > 0 && info.st_size <= (off_t)sizeof(bytes))
+        count = read(fd, bytes, sizeof(bytes));
+    close(fd);
+    if (count <= 0 || count != info.st_size)
+        return nil;
+    NSDictionary *st = [NSPropertyListSerialization propertyListWithData:[NSData dataWithBytes:bytes length:count]
+                                                                options:NSPropertyListImmutable format:nil error:nil];
+    if (![st isKindOfClass:NSDictionary.class])
+        return nil;
     for (NSString *key in @[ @"mode", @"angle", @"lock", @"auto", @"double", @"edge", @"shown", @"main" ])
         if (![st[key] isKindOfClass:NSNumber.class])
             return nil;
@@ -957,9 +984,10 @@ static bool adjustPreMove(bool tablet) {
         return;
     NSDictionary *st = snapshot(s, reopening ? 1 : m);
     reopening = NO;
-    if (![st writeToFile:saved() atomically:YES]) {
+    if (!beginSnapshot(st, saved())) {
+        pauseReason = Pause::SwitchTimeout;
         disconnect();
-        mark(@"Cannot save preferences");
+        mark(@"Cannot create preferences journal; check before.plist");
         return;
     }
     before = st;
@@ -1094,13 +1122,16 @@ static bool adjustPreMove(bool tablet) {
     BOOL awake = !locked && active;
     if (autoPower && (awake || powered))
         [self checkPower:live];
-    if (![self flushRelease])
-        return;
+    bool released = [self flushRelease];
     if (!awake) {
         [recall orderOut:nil];
         if (shown)
             [self closeDeck];
         return;
+    }
+    if (!released && before && !recovery.pending()) {
+        pauseReason = Pause::HidFailure;
+        [self stop];
     }
     if (recovery.pending()) {
         if (!running()) {
@@ -1140,7 +1171,7 @@ static bool adjustPreMove(bool tablet) {
                           savedLock == [prefs[@"lock"] boolValue] &&
                           Recovery::aligned([before[@"mode"] intValue], savedLock ? expected : display,
                                             current, display, sensor, primary);
-        switch (recovery.poll(matched, prefsMatch, finalMatch)) {
+        switch (recovery.poll(matched, prefsMatch, finalMatch, released)) {
         case Recovery::Request:
             if (!primary)
                 makeMain(ident(screen));
@@ -1189,6 +1220,8 @@ static bool adjustPreMove(bool tablet) {
         }
         return;
     }
+    if (!released)
+        return;
     gone = 0;
     if (pauseReason != Pause::None) {
         [self showReturn:s];

@@ -37,6 +37,28 @@ static CGPoint destination(CGRect r, const Screens &s) {
                   s.usable.origin.y + s.usable.size.height * fy - r.size.height * .5},
                  r.size, s.usable);
 }
+static bool sameFrame(CGRect a, CGRect b) {
+    return fabs(a.origin.x - b.origin.x) <= 2 && fabs(a.origin.y - b.origin.y) <= 2 &&
+           fabs(a.size.width - b.size.width) <= 2 && fabs(a.size.height - b.size.height) <= 2;
+}
+static bool uniqueMatch(CGRect r, NSArray<NSValue *> *visible, NSArray<NSValue *> *candidates) {
+    // A single on-screen frame cannot identify two windows on different Spaces.
+    NSValue *matched = nil;
+    for (NSValue *item in visible) {
+        if (!sameFrame(item.rectValue, r))
+            continue;
+        if (matched)
+            return false;
+        matched = item;
+    }
+    if (!matched)
+        return false;
+    int count = 0;
+    for (NSValue *item in candidates)
+        if (sameFrame(item.rectValue, matched.rectValue) && ++count > 1)
+            return false;
+    return count == 1;
+}
 static bool titleHit(CGRect r, CGPoint p, NSString *role) {
     if (![role isEqual:@"AXWindow"] && ![role isEqual:@"AXGroup"] && ![role isEqual:@"AXStaticText"] &&
         ![role isEqual:@"AXToolbar"])
@@ -441,24 +463,29 @@ using namespace desktop_windows;
         CFRelease(app);
         if (![list isKindOfClass:NSArray.class])
             continue;
+        // Snapshot all AX frames before moving any window. Minimized and
+        // immovable peers can also make a geometry match ambiguous.
+        NSMutableArray<NSValue *> *frames = [NSMutableArray array];
         for (id window in list) {
             if (generation != epoch || pressed())
                 return;
             CGRect r;
-            if (!movable(window) || !frame(window, r) || !covered(r, pair.inside))
-                continue;
-            // AXWindows can include windows on other Spaces. Require a live
-            // match on the current Space as well as the owning process.
-            bool visible = false;
-            for (NSValue *entry in owners[pid]) {
-                CGRect b = entry.rectValue;
-                if (fabs(b.origin.x - r.origin.x) <= 2 && fabs(b.origin.y - r.origin.y) <= 2 &&
-                    fabs(b.size.width - r.size.width) <= 2 && fabs(b.size.height - r.size.height) <= 2) {
-                    visible = true;
-                    break;
-                }
-            }
-            if (!visible)
+            if (CFGetTypeID((__bridge CFTypeRef)window) != AXUIElementGetTypeID())
+                break;
+            AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)window, .045f);
+            if (!frame(window, r))
+                break;
+            [frames addObject:[NSValue valueWithRect:r]];
+        }
+        if (frames.count != list.count)
+            continue;
+        for (NSUInteger i = 0; i < list.count; ++i) {
+            if (generation != epoch || pressed())
+                return;
+            id window = list[i];
+            CGRect r = frames[i].rectValue, current;
+            if (!covered(r, pair.inside) || !uniqueMatch(r, owners[pid], frames) ||
+                !movable(window) || !frame(window, current) || !CGRectEqualToRect(current, r))
                 continue;
             CGPoint target = destination(r, pair);
             if (CGPointEqualToPoint(r.origin, target))

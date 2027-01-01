@@ -221,5 +221,16 @@ int main() {
     assert(!clear.flush(ok, fail) && clear.pending && calls == 4);
     assert(clear.flush(ok, ok) && !clear.pending && calls == 6);
     assert(clear.flush(fail, fail) && calls == 6);
+    // A stuck HID clear cannot hold the user's other preferences hostage.
+    Recovery pending;
+    pending.begin();
+    clear.pending = true;
+    auto poll = [&] { return pending.poll(true, true, true, clear.flush(ok, fail)); };
+    assert(poll() == Recovery::Request);
+    assert(poll() == Recovery::Wait);
+    assert(poll() == Recovery::RestoreLock);
+    for (int i = 0; i < 32; ++i)
+        assert(poll() == Recovery::Wait && pending.pending());
+    assert(pending.poll(true, true, true, clear.flush(ok, ok)) == Recovery::Done);
     puts("PASS: desktop recall, OTG limits, disconnect and idle shutdown");
 }

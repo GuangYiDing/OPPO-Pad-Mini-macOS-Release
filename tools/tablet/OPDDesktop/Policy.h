@@ -208,7 +208,7 @@ struct Recovery {
         polls = 1;
         waitingForLock = false;
     }
-    Action poll(bool alignedNow, bool prefsMatch, bool finalMatch) {
+    Action poll(bool alignedNow, bool prefsMatch, bool finalMatch, bool released = true) {
         if (!pending())
             return Wait;
         if (polls == 1) {
@@ -216,6 +216,10 @@ struct Recovery {
             return Request;
         }
         if (waitingForLock && prefsMatch && finalMatch) {
+            // HID cleanup is independent. Do not relock a restored display
+            // while waiting for the final key or rectangle release.
+            if (!released)
+                return Wait;
             polls = 0;
             return Done;
         }

@@ -35,6 +35,21 @@ static int selftest() {
     assert(CGRectEqualToRect(workspace(outside,CGRectMake(100,150,1920,1080),CGRectMake(105,200,1915,1005)),
                              CGRectMake(5,25,1915,1005)));
     CGRect win=CGRectMake(110,110,600,400);
+    NSArray *one = @[ [NSValue valueWithRect:win] ];
+    NSArray *two = @[ one.firstObject, [NSValue valueWithRect:CGRectOffset(win, 1, 0)] ];
+    bool unambiguous = uniqueMatch(win, one, one) && !uniqueMatch(win, one, two) &&
+                       !uniqueMatch(win, two, one) && !uniqueMatch(win, @[], one);
+    NSString *journal = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSData *damaged = [@"invalid" dataUsingEncoding:NSUTF8StringEncoding];
+    assert([damaged writeToFile:journal options:NSDataWritingWithoutOverwriting error:nil]);
+    bool preserved = !beginSnapshot(@{@"mode": @4}, journal) &&
+                     [damaged isEqual:[NSData dataWithContentsOfFile:journal]];
+    assert([NSFileManager.defaultManager removeItemAtPath:journal error:nil]);
+    assert(beginSnapshot(@{@"mode": @1}, journal));
+    assert([[[NSDictionary dictionaryWithContentsOfFile:journal] objectForKey:@"mode"] isEqual:@1]);
+    assert([NSFileManager.defaultManager removeItemAtPath:journal error:nil]);
+    fprintf(stderr,"unique AX match=%d preserved invalid journal=%d\n",unambiguous,preserved);
+    assert(unambiguous && preserved);
     assert(titleHit(win,{300,122},@"AXWindow"));
     assert(!titleHit(win,{130,122},@"AXWindow"));
     assert(!titleHit(win,{300,122},@"AXButton"));
