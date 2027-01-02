@@ -4,6 +4,31 @@ import Foundation
 import AppKit
 #endif
 
+extension OPDSideDockDefaults {
+    // Import only active hardware-bar preferences, once per Aqua user.
+    static func prepare(
+        _ defaults: UserDefaults,
+        readDomain: (String) -> [String: Any]? = UserDefaults.standard.persistentDomain(forName:)
+    ) {
+        let migrated = "Dock.ImportedStandaloneSettings"
+        if !defaults.bool(forKey: migrated) {
+            let current = readDomain(OPDLegacyDock.standalone.identifier) ?? [:]
+            let dock = readDomain(OPDLegacyDock.original.identifier) ?? [:]
+            let values: [String: Any?] = [
+                desktopEnabled: nil,
+                hideDuplicateIcons: nil,
+                dockEnabled: dock["OPDDuoDock.Enabled"],
+                autoDim: dock["OPDDuoDock.AutoDimV3"]
+            ]
+            for (key, value) in values where defaults.object(forKey: key) == nil {
+                if let imported = current[key] ?? value { defaults.set(imported, forKey: key) }
+            }
+            defaults.set(true, forKey: migrated)
+        }
+        register(in: defaults)
+    }
+}
+
 /// Previous sidebar installers used these exact bundle identifiers and paths.
 enum OPDLegacyDock: String, CaseIterable {
     case standalone = "OPDTouchKit"
@@ -37,10 +62,7 @@ enum OPDLegacyDock: String, CaseIterable {
         return try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
     }
 
-    struct RetirementIssue: Hashable {
-        let name: String
-        let reason: String
-    }
+    typealias RetirementIssue = DuoRetirementIssue
 
     func loginItem(in home: URL) -> URL {
         home.appendingPathComponent("Library/LaunchAgents/\(identifier).plist")

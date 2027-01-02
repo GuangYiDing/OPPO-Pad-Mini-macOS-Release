@@ -216,7 +216,26 @@ enum DuoDesktopButton: String, CaseIterable, Hashable, Sendable {
     }
 }
 
-/// A frame binds each symbol to a slot and a single focus revision. The controller
+/// Workspace/AX notifications invalidate a press immediately, even if both
+/// destinations are unknown. A fallback poll only invalidates on a change.
+struct DuoFocusState<Snapshot: Equatable> {
+    private(set) var revision: UInt64 = 0
+    private(set) var snapshot: Snapshot?
+
+    mutating func invalidate() {
+        revision &+= 1
+        snapshot = nil
+    }
+
+    mutating func update(_ next: Snapshot?) -> Bool {
+        guard snapshot != next else { return false }
+        revision &+= 1
+        snapshot = next
+        return true
+    }
+}
+
+/// A frame binds each symbol to a slot and a single scene revision. The controller
 /// alone owns the actual commands and revalidates the revision at dispatch.
 struct DuoBarScene: Equatable, Sendable {
     static let maxActions = 3
@@ -426,6 +445,52 @@ enum DuoSideDockLifecyclePolicy {
                 mode: .desktop, isLoginWindowSession: input.isLoginWindowSession),
             allowDesktopIntegrations: presentedCleanly
         )
+    }
+}
+
+/// Menu-bar ownership waits for the hardware latch. Legacy app retirement
+/// additionally requires explicit confirmation from a switch-aware daemon.
+struct DuoDesktopPresentation {
+    let visible: Bool
+    let canRetireLegacyApps: Bool
+
+    init(plan: DuoSideDockLifecyclePlan, layoutReady: Bool, serviceEnabled: Bool, serviceActive: Bool) {
+        visible = layoutReady && plan.allowDesktopIntegrations
+        canRetireLegacyApps = visible && serviceEnabled && serviceActive
+    }
+}
+
+struct DuoRetirementIssue: Hashable {
+    let name: String
+    let reason: String
+}
+
+@MainActor
+final class DuoLegacyRetirement {
+    private enum State { case waiting, running, attempted }
+    private var state = State.waiting
+
+    @discardableResult
+    func schedule(
+        retry: Bool,
+        presentation: @escaping @MainActor () -> DuoDesktopPresentation,
+        canUseDesktopActions: @escaping @MainActor () -> Bool,
+        retire: @escaping @MainActor () async -> [DuoRetirementIssue],
+        report: @escaping @MainActor ([DuoRetirementIssue]) -> Void
+    ) -> Task<Void, Never>? {
+        guard state != .running, retry || state == .waiting,
+              presentation().canRetireLegacyApps else { return nil }
+        // Reserve the attempt before another retry can queue a second task.
+        state = .running
+        return Task { @MainActor in
+            // A lock, session change or replacement layout can intervene before this task starts.
+            guard canUseDesktopActions(), presentation().canRetireLegacyApps else {
+                state = .waiting
+                return
+            }
+            report(await retire())
+            state = .attempted
+        }
     }
 }
 
@@ -1191,26 +1256,7 @@ enum OPDSideDockDefaults {
                               menu: menu.compactMap(DuoDesktopButton.init(rawValue:)))
     }
 
-    // Import only active hardware-bar preferences, once per Aqua user.
-    static func prepare(
-        _ defaults: UserDefaults,
-        readDomain: (String) -> [String: Any]? = UserDefaults.standard.persistentDomain(forName:)
-    ) {
-        let migrated = "Dock.ImportedStandaloneSettings"
-        if !defaults.bool(forKey: migrated) {
-            let current = readDomain(OPDLegacyDock.standalone.identifier) ?? [:]
-            let dock = readDomain(OPDLegacyDock.original.identifier) ?? [:]
-            let values: [String: Any?] = [
-                desktopEnabled: nil,
-                hideDuplicateIcons: nil,
-                dockEnabled: dock["OPDDuoDock.Enabled"],
-                autoDim: dock["OPDDuoDock.AutoDimV3"]
-            ]
-            for (key, value) in values where defaults.object(forKey: key) == nil {
-                if let imported = current[key] ?? value { defaults.set(imported, forKey: key) }
-            }
-            defaults.set(true, forKey: migrated)
-        }
+    static func register(in defaults: UserDefaults) {
         defaults.register(defaults: [
             dockEnabled: true,
             desktopEnabled: true,

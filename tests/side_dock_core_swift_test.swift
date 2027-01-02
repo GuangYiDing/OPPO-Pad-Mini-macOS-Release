@@ -36,6 +36,7 @@ struct SideDockCoreTest {
         testHardwareBarRotation()
         testHardwareBarSplitStatusLayout()
         testScenePress()
+        testFocusWithoutScenes()
         testCurtainLockHostPolicy()
         testLockScreenModeAndLifecyclePolicy()
         testBurnInPixelShift()
@@ -46,6 +47,8 @@ struct SideDockCoreTest {
         await testSerialLatestTaskGate()
         testDisplayTopology()
         testCoveragePolicy()
+        testDesktopPresentation()
+        await testLegacyRetirementScheduling()
         testSystemMenus()
         testFreshBuiltInPins()
         testShortcutOrderAndIndicators()
@@ -199,6 +202,36 @@ struct SideDockCoreTest {
         check(press.update(id: 7, hit: .statusWifi, revision: 7) && press.lift(revision: 7) == .statusWifi,
               "a new status tap remains available at the same focus revision")
         testHoldElapsed()
+    }
+
+    private static func testFocusWithoutScenes() {
+        var focus = DuoFocusState<Int>()
+        var press = DuoBarTouchPress()
+        let opened = focus.revision
+        _ = press.update(id: 1, hit: .shortcut(.escape), revision: opened, now: 0)
+        focus.invalidate()
+        check(opened != focus.revision, "a focus notification invalidates More even between two empty AX reads")
+        check(press.holdElapsed(allowHold: true, revision: focus.revision, now: 1) == nil &&
+              press.lift(revision: focus.revision, allowHold: true, now: 1) == nil,
+              "Esc cannot show the desktop or type after focus changes")
+
+        check(focus.update(41), "first available AX target establishes a new destination")
+        _ = press.update(id: 2, hit: .shortcut(.paste), revision: focus.revision)
+        check(focus.update(42) && press.lift(revision: focus.revision) == nil,
+              "a changed fallback AX read cancels a fixed press without a scene")
+        _ = press.update(id: 3, hit: .shortcut(.paste), revision: focus.revision)
+        check(!focus.update(42) && press.lift(revision: focus.revision) == .shortcut(.paste),
+              "polling the same focus preserves a fresh press")
+        _ = press.update(id: 4, hit: .statusWifi, revision: focus.revision)
+        check(focus.update(nil) && press.lift(revision: focus.revision) == nil,
+              "losing the AX destination invalidates an in-flight status press")
+
+        _ = press.update(id: 5, hit: .shortcut(.escape), revision: focus.revision, now: 2)
+        _ = press.update(id: 5, hit: .shortcut(.keyboard), revision: focus.revision, now: 2.4)
+        check(press.holdElapsed(allowHold: true, revision: focus.revision, now: 2.6) == nil &&
+              press.holdElapsed(allowHold: true, revision: focus.revision, now: 3) == .shortcut(.modifiers) &&
+              press.lift(revision: focus.revision, allowHold: true, now: 3) == nil,
+              "without scenes, sliding restarts the hold timer and fires the new key exactly once")
     }
 
     private static func testCurtainLockHostPolicy() {
@@ -899,6 +932,79 @@ struct SideDockCoreTest {
         check(duoWifiSignalBars(connected: true, rssiDbm: -62) == 3, "-62 dBm -> level 3")
         check(duoWifiSignalBars(connected: true, rssiDbm: -74) == 2, "-74 dBm -> level 2")
         check(duoWifiSignalBars(connected: true, rssiDbm: -86) == 1, "-86 dBm -> level 1")
+    }
+
+    private static func testDesktopPresentation() {
+        var input = DuoSideDockLifecycleInput(desktopRunning: true, hardwareConnected: true)
+        func presentation(ready: Bool = true, enabled: Bool = true, active: Bool = true) -> DuoDesktopPresentation {
+            DuoDesktopPresentation(plan: DuoSideDockLifecyclePolicy.evaluate(input), layoutReady: ready,
+                                   serviceEnabled: enabled, serviceActive: active)
+        }
+        let pending = presentation(ready: false)
+        check(!pending.visible && !pending.canRetireLegacyApps, "no desktop takeover before the layout is latched")
+        check(presentation().visible && presentation().canRetireLegacyApps, "confirmed desktop allows migration")
+        let legacy = presentation(enabled: false, active: false)
+        check(legacy.visible && !legacy.canRetireLegacyApps, "hardware discovery alone never retires legacy apps")
+        check(!presentation(active: false).canRetireLegacyApps && !presentation(enabled: false).canRetireLegacyApps,
+              "both service confirmations are required for migration")
+        input.secureInputProtected = true
+        check(!presentation().visible && !presentation().canRetireLegacyApps, "secure input releases desktop ownership")
+        input.secureInputProtected = false
+        input.lockScreenHosted = true
+        check(!presentation().visible && !presentation().canRetireLegacyApps, "a ready lock bar cannot own desktop state")
+        input.lockScreenHosted = false
+        input.onConsoleSession = false
+        check(!presentation().visible && !presentation().canRetireLegacyApps, "another user owns the display")
+    }
+
+    @MainActor
+    private static func testLegacyRetirementScheduling() async {
+        let retirement = DuoLegacyRetirement()
+        let plan = DuoSideDockLifecyclePolicy.evaluate(.init(desktopRunning: true, hardwareConnected: true))
+        var active = false
+        var unlocked = true
+        var starts = 0
+        let failure = DuoRetirementIssue(name: "OPDTouchKit", reason: "unload failed")
+        var reports: [[DuoRetirementIssue]] = []
+
+        func schedule(retry: Bool = false) -> Task<Void, Never>? {
+            retirement.schedule(retry: retry, presentation: {
+                DuoDesktopPresentation(plan: plan, layoutReady: true, serviceEnabled: true, serviceActive: active)
+            }, canUseDesktopActions: { unlocked }, retire: {
+                starts += 1
+                if starts == 2 {
+                    check(schedule(retry: true) == nil, "manual retry is blocked inside the running migration")
+                }
+                return starts == 1 ? [failure] : []
+            }, report: { reports.append($0) })
+        }
+
+        check(schedule() == nil, "inactive service cannot queue a migration")
+        active = true
+        // The queued task cannot run on the main actor until this test suspends.
+        let beforeLock = schedule()
+        unlocked = false
+        await beforeLock?.value
+        check(beforeLock != nil && starts == 0, "a lock before execution blocks the queued migration")
+
+        unlocked = true
+        let beforeDisconnect = schedule()
+        active = false
+        await beforeDisconnect?.value
+        check(beforeDisconnect != nil && starts == 0, "unlock permits another attempt that rechecks the service")
+
+        active = true
+        await schedule()?.value
+        check(starts == 1 && reports == [[failure]], "restored eligibility allows one automatic attempt")
+        check(schedule() == nil, "a failed migration waits for manual retry")
+
+        let retry = schedule(retry: true)
+        let duplicate = schedule(retry: true)
+        await retry?.value
+        await duplicate?.value
+        check(retry != nil && duplicate == nil && starts == 2, "two manual retries start only one migration")
+        check(reports == [[failure], []], "successful retry clears the reported failure")
+        check(schedule() == nil, "a successful migration cannot run again automatically")
     }
 
     private static func testCoveragePolicy() {
