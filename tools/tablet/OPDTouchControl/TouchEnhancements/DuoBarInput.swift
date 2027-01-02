@@ -27,6 +27,7 @@ final class DuoBarInput {
     private var virtualPointer: CGPoint = .zero
     private var hoverAction: DuoHardwareBarAction?
     private var mousePress = DuoBarTouchPress()
+    private var mouseCapture = DuoMouseCapture()
     private var edgePushAccum: CGFloat = 0
     private var edgePushTime: TimeInterval = 0
     private var lastMouseRenderTime: TimeInterval = 0
@@ -237,7 +238,10 @@ final class DuoBarInput {
 
     private func installMouseEdgeBridge() {
         guard eventTap == nil else { return }
-        let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged, .rightMouseDown, .keyDown]
+        let types: [CGEventType] = [
+            .mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+            .rightMouseDown, .rightMouseUp, .rightMouseDragged, .keyDown,
+        ]
         var mask: CGEventMask = 0
         for t in types { mask |= (1 << t.rawValue) }
 
@@ -276,6 +280,7 @@ final class DuoBarInput {
     }
 
     private func removeMouseEdgeBridge() {
+        mouseCapture = DuoMouseCapture()
         exitMousePointerMode(warpToDesktop: false, rerender: false)
         if let obs = terminateObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -303,6 +308,18 @@ final class DuoBarInput {
         return false
     }
 
+    private func routeMouseButton(_ type: CGEventType) -> DuoMouseCapture.Route? {
+        switch type {
+        case .leftMouseDown: return mouseCapture.route(.left, .down, inBar: mouseInBar)
+        case .leftMouseDragged: return mouseCapture.route(.left, .drag, inBar: mouseInBar)
+        case .leftMouseUp: return mouseCapture.route(.left, .up, inBar: mouseInBar)
+        case .rightMouseDown: return mouseCapture.route(.right, .down, inBar: mouseInBar)
+        case .rightMouseDragged: return mouseCapture.route(.right, .drag, inBar: mouseInBar)
+        case .rightMouseUp: return mouseCapture.route(.right, .up, inBar: mouseInBar)
+        default: return nil
+        }
+    }
+
     private func handleMouseTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         guard let client else { return Unmanaged.passUnretained(event) }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
@@ -314,20 +331,23 @@ final class DuoBarInput {
         if event.getIntegerValueField(.eventSourceUserData) == OPDTouchConstants.syntheticEventTag {
             return Unmanaged.passUnretained(event)
         }
-        guard client.hasPresentedLayout, hardware.isConnected, allowMouseEdgeBridge, !IsSecureEventInputEnabled() else {
+        let enabled = client.hasPresentedLayout && hardware.isConnected && allowMouseEdgeBridge && !IsSecureEventInputEnabled()
+        if !enabled {
             client.modifiers?.hide()
             if mouseInBar { exitMousePointerMode(warpToDesktop: false, rerender: false) }
-            return Unmanaged.passUnretained(event)
-        }
-
-        if !mouseInBar, type == .keyDown || type == .leftMouseDown || type == .rightMouseDown {
+        } else if !mouseInBar, type == .keyDown || type == .leftMouseDown || type == .rightMouseDown {
             client.modifiers?.apply(to: event, type: type)
         }
+        // A hold, rotation, drag or tap timeout can end the visual press before its physical up.
+        let route = routeMouseButton(type)
+        if route == .swallow { return nil }
+        guard enabled, route != .desktop else { return Unmanaged.passUnretained(event) }
         let rot = ((client.lastRotationDeg % 360) + 360) % 360
         let builtinID = opdResolveBuiltinDisplayID()
         let bounds = CGDisplayBounds(builtinID)
         guard bounds.width > 100, bounds.height > 100 else {
-            return Unmanaged.passUnretained(event)
+            exitMousePointerMode(warpToDesktop: false, rerender: false)
+            return route == .bar ? nil : Unmanaged.passUnretained(event)
         }
 
         if !mouseInBar {

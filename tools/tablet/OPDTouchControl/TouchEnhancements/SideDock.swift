@@ -704,7 +704,9 @@ final class OPDSideDockController: ObservableObject {
     private func syncPresentedLayout(notify: Bool) {
         let finalPlan = DuoSideDockLifecyclePolicy.evaluate(makeLifecycleInput())
         let ready = hardwareDuo.hasPresentedLayout
-        hardwareDuo.setMouseEdgeBridgeEnabled(ready && finalPlan.allowMouseEdgeBridge)
+        // The tap drains captured releases while the next layout latches. Input
+        // checks hasPresentedLayout before accepting any new desktop gesture.
+        hardwareDuo.setMouseEdgeBridgeEnabled(finalPlan.allowMouseEdgeBridge)
         syncDesktopIntegrations(visible: desktopPresentation(plan: finalPlan).visible)
         let hidesToggle = finalPlan.hidesLockToggle(layoutReady: ready, targets: hardwareDuo.presentedTargets)
         notifyLockBarSuppression(hidesToggle, emitCallback: notify)

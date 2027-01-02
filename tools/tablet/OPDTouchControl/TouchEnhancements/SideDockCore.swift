@@ -769,6 +769,29 @@ struct DuoBarTouchPress {
     }
 }
 
+/// Routing for a single physical mouse gesture, independent of the visual press.
+struct DuoMouseCapture {
+    enum Button { case left, right }
+    enum Phase { case down, drag, up }
+    enum Route { case desktop, bar, swallow }
+
+    private var held: Set<Button> = []
+
+    mutating func route(_ button: Button, _ phase: Phase, inBar: Bool) -> Route {
+        switch phase {
+        case .down:
+            // A disabled tap may have missed the previous release.
+            if inBar { held.insert(button) } else { held.remove(button) }
+            return inBar ? .bar : .desktop
+        case .drag:
+            guard held.contains(button) else { return .desktop }
+        case .up:
+            guard held.remove(button) != nil else { return .desktop }
+        }
+        return inBar && button == .left ? .bar : .swallow
+    }
+}
+
 /// Pure orientation math shared by renderer and touch hit-testing.
 enum DuoHardwareOrientation {
     /// Physical (1680 x barPx) -> logical bar canvas size in pixels.

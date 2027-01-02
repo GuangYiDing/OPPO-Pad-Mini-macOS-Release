@@ -46,6 +46,7 @@ struct SideDockCoreTest {
         testRetiredFloatingPreferences()
         testLandscapeAndWifiHelpers()
         testMenuBarAutoHideStateMachine()
+        testMouseCapture()
         testPointerRelease()
         await testSerialLatestTaskGate()
         testDisplayTopology()
@@ -1384,6 +1385,31 @@ struct SideDockCoreTest {
         _ = sm.reconcile(shouldAutoHide: true, currentSystemAutoHide: false)
         check(sm.restoreOnShutdown(currentSystemAutoHide: true) == false && !sm.isManaging,
               "shutdown restores the original menu bar preference")
+    }
+
+    private static func testMouseCapture() {
+        var capture = DuoMouseCapture()
+        check(capture.route(.right, .down, inBar: true) == .bar, "right down dismisses the pointer")
+        check(capture.route(.right, .drag, inBar: false) == .swallow, "right drag stays with the bar")
+        check(capture.route(.right, .up, inBar: false) == .swallow, "consume the matching right release")
+        check(capture.route(.right, .up, inBar: false) == .desktop, "release ownership exactly once")
+        check(capture.route(.left, .down, inBar: true) == .bar, "left down starts in the bar")
+        check(capture.route(.left, .drag, inBar: true) == .bar, "drag still moves the pointer")
+        check(capture.route(.left, .drag, inBar: false) == .swallow, "drag after leaving stays captured")
+        check(capture.route(.left, .up, inBar: false) == .swallow, "release after leaving stays captured")
+        _ = capture.route(.left, .down, inBar: true)
+        _ = capture.route(.right, .down, inBar: true)
+        check(capture.route(.right, .up, inBar: false) == .swallow
+              && capture.route(.left, .up, inBar: false) == .swallow, "button ownership is independent")
+        _ = capture.route(.left, .down, inBar: true)
+        check(capture.route(.left, .up, inBar: false) == .swallow,
+              "rotation, hold, Escape or tap cancellation can retire the pointer before release")
+        _ = capture.route(.left, .down, inBar: true)
+        check(capture.route(.left, .down, inBar: false) == .desktop
+              && capture.route(.left, .up, inBar: true) == .desktop,
+              "a new desktop down replaces stale capture after a release missed during tap outage")
+        _ = capture.route(.left, .down, inBar: true)
+        check(capture.route(.left, .up, inBar: true) == .bar, "normal left click still fires")
     }
 
     private static func testPointerRelease() {
