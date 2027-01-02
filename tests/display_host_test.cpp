@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include "../board/opd2515/package/Opd2515DisplayProto.h"
 
 #include "../board/opd2515/package/Opd2515Backlight.h"
@@ -133,6 +134,145 @@ static void testNativeBrightness() {
         assert(pctFromFixedNits((6 * p) << 16) == static_cast<unsigned>(p));
         assert(dbv(p) > 0 && dbv(p) <= kDsiBlNormalMax);
         if (p > 5) assert(dbv(p) > dbv(p-1));
+    }
+}
+
+struct BacklightFramebuffer {
+    bool inactive = false;
+    bool stopped = false;
+    bool isInactive() const { assert(!stopped); return inactive; }
+};
+
+template <typename ScreenOff, typename Inactive, typename Sleep>
+static void runBacklightStartup(ScreenOff screenOff, Inactive inactive, Sleep sleep) {
+    using namespace opd2515_bl;
+    BacklightFramebuffer fb;
+    Registration<BacklightFramebuffer> registration{};
+    registration.attach(&fb, [] {}, [] { return true; });
+    assert(waitForScanout([] { return true; }, sleep));
+    fb.inactive = inactive();
+    registration.handle(Event::StartupReady, screenOff, [](auto *) { assert(false); });
+    unsigned published = 0;
+    registration.handle(Event::Wake, [] { return false; }, [&](auto *owner) {
+        assert(owner == &fb);
+        ++published;
+    });
+    assert(published == 1);
+}
+
+static void testBacklightRegistrationWaitsForWake() {
+    // #439: the startup worker must finish at the end of the 45 s guard
+    // even when the first wake won't arrive for another 75 s.
+    uint32_t nowMs = 0;
+    unsigned sleeps = 0;
+    runBacklightStartup(
+        [&] { return nowMs < 120000u; }, [] { return false; },
+        [&](uint32_t ms) { ++sleeps; nowMs += ms; });
+    if (nowMs != 45000u || sleeps != 1u)
+        fprintf(stderr, "dark startup: worker returned at %u ms after %u sleeps, expected 45000 ms and 1 sleep\n",
+                nowMs, sleeps);
+    assert(nowMs == 45000u && sleeps == 1u);
+
+    using namespace opd2515_bl;
+    nowMs = 0;
+    assert(!waitForScanout([] { return false; }, [&](uint32_t ms) { nowMs += ms; }));
+    assert(nowMs == 120000u);  // no scanout: bounded as before, no startup guard
+
+    // Times relative to guard expiry. A wake may precede, coincide with or
+    // follow cancellation. Only the first eligible wake may publish.
+    struct Scenario { uint32_t wakeMs, inactiveMs; bool publish; };
+    const Scenario scenarios[] = {
+        {75000u, UINT32_MAX, true}, {60000u, UINT32_MAX, true}, {0u, UINT32_MAX, true},
+        {75000u, 1500u, false}, {1500u, 1500u, false}, {0u, 0u, false},
+        {86400000u, UINT32_MAX, true},
+    };
+    for (const auto &scenario : scenarios) {
+        BacklightFramebuffer fb;
+        Registration<BacklightFramebuffer> registration{};
+        registration.attach(&fb, [] {}, [] { return true; });
+        unsigned published = 0;
+        uint32_t elapsedMs = 0;
+        auto send = [&](Event event) {
+            // Inactivity can first become visible while processing the wake.
+            registration.handle(event, [&] {
+                    fb.inactive = elapsedMs >= scenario.inactiveMs;
+                    return elapsedMs < scenario.wakeMs;
+                },
+                [&](BacklightFramebuffer *owner) {
+                    assert(owner == &fb && !fb.inactive && !fb.stopped);
+                    assert(elapsedMs == scenario.wakeMs);
+                    ++published;
+                    // registerService can synchronously re-enter after commitment.
+                    auto unexpected = [](auto *) { assert(false); };
+                    registration.wake([] { assert(false); return false; }, [] { return false; }, unexpected);
+                    registration.handle(Event::Cancel, [] { return false; }, unexpected);
+                });
+        };
+        send(Event::Wake);  // before guard expiry
+        assert(!published);
+        send(Event::StartupReady);
+        assert(published == (scenario.publish && scenario.wakeMs == 0u));
+        elapsedMs = scenario.wakeMs;  // no timer activity during sleep
+        send(Event::Wake);
+        send(Event::Wake);
+        send(Event::Cancel);
+        fb.stopped = true;
+        send(Event::Wake);
+        assert(published == scenario.publish);
+    }
+
+    for (bool duringGuard : {true, false}) {
+        BacklightFramebuffer fb;
+        Registration<BacklightFramebuffer> registration{};
+        registration.attach(&fb, [] {}, [] { return true; });
+        auto send = [&](Event event, bool off) {
+            registration.handle(event, [=] { return off; }, [](auto *) { assert(false); });
+        };
+        if (!duringGuard) send(Event::StartupReady, true);
+        send(Event::Cancel, true);
+        fb.stopped = true;
+        send(Event::StartupReady, false);
+        send(Event::Wake, false);
+    }
+    // Cancellation while sampling eligibility must beat the publication claim.
+    BacklightFramebuffer fb;
+    Registration<BacklightFramebuffer> registration{};
+    registration.attach(&fb, [] {}, [] { return true; });
+    auto unexpected = [](auto *) { assert(false); };
+    registration.handle(Event::StartupReady, [&] {
+        registration.handle(Event::Cancel, [] { return false; }, unexpected);
+        return false;
+    }, unexpected);
+    registration.handle(Event::Wake, [] { return false; }, unexpected);
+    puts("backlight registration: bounded startup, late wake and teardown ordering passed");
+}
+
+static void testBacklightStartRetry() {
+    using namespace opd2515_bl;
+    for (bool retryOnWake : {true, false}) {
+        BacklightFramebuffer fb;
+        Registration<BacklightFramebuffer> registration{};
+        unsigned commands = 0, attempts = 0, published = 0;
+        auto command = [&] { ++commands; };
+        auto start = [&] { return ++attempts == 2; };
+        auto wake = [&] {
+            registration.wake(start, [] { return false; }, [&](auto *) { ++published; });
+        };
+        wake(); // no display yet
+        assert(!attempts);
+        registration.attach(&fb, command, start);
+        assert(attempts == 1 && commands == 1);
+        if (retryOnWake) wake();
+        else registration.attach(&fb, command, start);
+        wake();
+        assert(attempts == 2 && commands == 1 && !published);
+        registration.handle(Event::StartupReady, [] { return false; }, [&](auto *owner) {
+            assert(owner == &fb);
+            ++published;
+        });
+        registration.attach(&fb, command, start);
+        wake();
+        assert(attempts == 2 && commands == 1 && published == 1);
     }
 }
 
@@ -802,6 +942,10 @@ static void test_subrect_letterbox_swaps() {
 
 int main() {
     testNativeBrightness();
+    alarm(5); // Fail a deadlocked callback instead of hanging the host suite.
+    testBacklightRegistrationWaitsForWake();
+    testBacklightStartRetry();
+    alarm(0);
     testHdrKeepsWhite();
     testFpsSwitchBacklightGuard();
     test_fps_modes_and_batches();
