@@ -2072,14 +2072,19 @@ public enum OPDCommitDecision: Equatable, Sendable {
         bootGuard: OPDBootGuardInfo,
         rollbackSnapshot: OPDCompanionRollbackSnapshot? = nil
     ) -> OPDCommitDecision {
+        // Only the slot actually booted from the ESP can select a companion suite.
+        // A configured default or a Boot Guard record left over on RAMDisk cannot.
+        guard let slot = OPDDuoBarSlot(boot: buildInfo.boot, guardInfo: bootGuard) else {
+            return pending == nil ? .noPending : .deferUntilTargetBoot
+        }
         guard let p = pending else {
-            if let snap = rollbackSnapshot, buildInfo.boot == "esp" {
+            if let snap = rollbackSnapshot, slot == .stable {
                 if bootGuard.tripped {
                     return .restoreSnapshotOnStableRollback(
                         reason: OPDL10n.s(en: "Canary kernel \(snap.targetRelease) failed health confirmation (\(bootGuard.fails) failures); Boot Guard automatically rolled back to the stable slot and restored the previous companion suite.", zh: "试飞内核 \(snap.targetRelease) 未通过健康确认（失败 \(bootGuard.fails) 次），Boot Guard 已自动回退至稳定槽位并还原旧版随行套件。")
                     )
                 }
-                if bootGuard.slot == "stable" && !bootGuard.pending {
+                if !bootGuard.pending {
                     return .restoreSnapshotOnStableRollback(
                         reason: OPDL10n.s(en: "Booted back into the stable slot (\(buildInfo.release)) before promoting \(snap.targetRelease); previous stable companion suite has been restored.", zh: "在升格 \(snap.targetRelease) 前已回退启动至稳定槽位（\(buildInfo.release)），已自动还原稳定槽位随行套件。")
                     )
@@ -2087,18 +2092,17 @@ public enum OPDCommitDecision: Equatable, Sendable {
             }
             return .noPending
         }
-        let releaseMatch = !p.release.isEmpty && buildInfo.release == p.release
-        let gitMatch = p.gitSha.isEmpty || buildInfo.git.hasPrefix(p.gitSha) || p.gitSha.hasPrefix(buildInfo.git)
-        // A failed canary may share the Stable kernel revision but carry a different kit.
-        if releaseMatch && gitMatch && !bootGuard.tripped {
-            return .commitNow
+        if slot == .next {
+            let releaseMatch = !p.release.isEmpty && buildInfo.release == p.release
+            let gitMatch = p.gitSha.isEmpty || buildInfo.git.hasPrefix(p.gitSha) || p.gitSha.hasPrefix(buildInfo.git)
+            return releaseMatch && gitMatch && !bootGuard.tripped ? .commitNow : .deferUntilTargetBoot
         }
         if bootGuard.tripped {
             return .recordRollbackAndKeepOld(
                 reason: OPDL10n.s(en: "New kernel \(p.release) failed to boot \(bootGuard.fails) consecutive times; Boot Guard automatically rolled back to the stable slot and kept the previous companion suite.", zh: "新内核 \(p.release) 连续启动失败 \(bootGuard.fails) 次，Boot Guard 已自动回退至稳定槽位，旧版随行套件已保留。")
             )
         }
-        if bootGuard.slot == "stable" && !bootGuard.pending {
+        if !bootGuard.pending {
             return .recordRollbackAndKeepOld(
                 reason: OPDL10n.s(en: "Currently rolled back to the stable slot (\(buildInfo.release)); the target kernel \(p.release) was not selected, and the previous companion kit was kept.", zh: "当前已回退至稳定槽位（\(buildInfo.release)），未切换到目标内核 \(p.release)，旧版随行套件已保留。")
             )

@@ -455,6 +455,24 @@ private func testDeferredCommitAndRollbackStateMachine() {
     let nextConfirmed = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "next", pending: false, fails: 0, tripped: false, confirmed: true)
     expect(OPDCommitDecision.evaluate(pending: pending, buildInfo: matchBuild, bootGuard: nextConfirmed) == .commitNow,
            "matching build_info must commit pending companions")
+    let manualStable = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "stable")
+    if case .recordRollbackAndKeepOld = OPDCommitDecision.evaluate(
+        pending: pending, buildInfo: matchBuild, bootGuard: manualStable
+    ) {
+        // Same kernel revision, different kit.
+    } else {
+        expect(false, "a manual Stable boot with the same revision must keep Stable companions")
+    }
+    var ramdisk = matchBuild
+    ramdisk.boot = "ramdisk"
+    for stale in [nextConfirmed, manualStable] {
+        expect(OPDCommitDecision.evaluate(pending: pending, buildInfo: ramdisk, bootGuard: stale) == .deferUntilTargetBoot,
+               "RAMDisk must ignore a stale ESP slot")
+    }
+    for unknown in [OPDBootGuardInfo(), OPDBootGuardInfo(sdamOk: false, state: "valid", slot: "next")] {
+        expect(OPDCommitDecision.evaluate(pending: pending, buildInfo: matchBuild, bootGuard: unknown) == .deferUntilTargetBoot,
+               "a matching release without a valid Next boot is insufficient")
+    }
 
     // 2. Boot Guard tripped back to stable -> recordRollbackAndKeepOld
     let oldBuild = OPDBuildInfo(release: "v0.3.2", git: "99998888", abi: "v1", boot: "esp", espFound: true)
@@ -472,6 +490,8 @@ private func testDeferredCommitAndRollbackStateMachine() {
 
     // 3. Before reboot (still on old kernel with pending=true) -> deferUntilTargetBoot
     let preRebootBg = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "next", pending: true, fails: 0, tripped: false, confirmed: false)
+    expect(OPDCommitDecision.evaluate(pending: pending, buildInfo: matchBuild, bootGuard: preRebootBg) == .commitNow,
+           "a matching Next boot installs companions before desktop confirmation")
     expect(OPDCommitDecision.evaluate(pending: pending, buildInfo: oldBuild, bootGuard: preRebootBg) == .deferUntilTargetBoot,
            "before reboot must defer commit")
 
