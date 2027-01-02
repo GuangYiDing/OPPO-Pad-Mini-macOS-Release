@@ -3366,8 +3366,16 @@ static DpoState gDpo = {};
 
 __attribute__((noinline))
 uint32_t dpoMapHalf(uint32_t half, const uint64_t *pages, uint32_t count) {
-    if (!gDir.live || half > 1u || count > kDpoPagesMax) return 0u;
+    const bool mapping = (pages != nullptr && count > 0u);
+    if (!gDir.live || half > 1u || count > kDpoPagesMax ||
+        (mapping && __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE))) {
+        return 0u;
+    }
     if (gCb3Lock) IOLockLock(gCb3Lock);
+    if (!gDir.live || (mapping && __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE))) {
+        if (gCb3Lock) IOLockUnlock(gCb3Lock);
+        return 0u;
+    }
     uint64_t *l3 = ptPage(3u + kSlotL3Count + kDpoDirL3Count) + static_cast<size_t>(half) * kDpoPagesMax;
     for (uint32_t i = 0u; i < kDpoPagesMax; ++i) {
         l3[i] = (pages && i < count) ? pteLeafRo(pages[i]) : 0ULL;
@@ -3635,6 +3643,23 @@ static void dpoSwitchToBarsLocked(uint32_t n) {
     }
 }
 
+// Caller holds gDpo.lock and MUST NOT hold gDpo.flipLock (avoids flipLock
+// re-entry inside dpoOffLocked(false) and workLoop/flipLock inversion in dispPlug).
+// Executes the strict normal shutdown order:
+//   revoke submissions -> stop DP stream & INTF_0 -> clear CB3 PTEs -> release IOSurface & test buffer.
+static void dpoTeardownLocked(void) {
+    const bool wasPlugged = gDpo.plugged;
+    if (wasPlugged && gDpo.dispPlug) {
+        gDpo.dispPlug(gDpo.dispCtx, 0);
+        gDpo.plugged = false;
+    }
+    dpoOffLocked(false);
+    if (wasPlugged && gDpo.dispPlug) {
+        gDpo.dispPlug(gDpo.dispCtx, -1);
+    }
+    dpoFreeTestBuf();
+}
+
 void dpoWatchThread(void *, wait_result_t) {
     for (;;) {
         const uint32_t quietMs = opd2515_quiet_delay_ms(16u);
@@ -3654,11 +3679,7 @@ void dpoWatchThread(void *, wait_result_t) {
 
         IOLockLock(gDpo.lock);
         if (__atomic_load_n(&gDpo.killed, __ATOMIC_ACQUIRE) != 0u) {
-            const bool wasPlugged = gDpo.plugged;
-            if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, 0); gDpo.plugged = false; }
-            dpoOffLocked(false);
-            if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, -1); }
-            dpoFreeTestBuf();
+            dpoTeardownLocked();
             IOLockUnlock(gDpo.lock);
             __atomic_store_n(&gPanelWatchOver, 1u, __ATOMIC_RELEASE);
             sm8845_usbcon_printf("\r\n[dpu] direct scan-out has ended: the panel is not watched any more until the next start\r\n");
@@ -3668,11 +3689,7 @@ void dpoWatchThread(void *, wait_result_t) {
 
         const bool hw = (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) != 0u);
         if (hw && (want == 0u || !linkValid || gDpo.newLink.seq != gDpo.seq || !gDir.live)) {
-            const bool wasPlugged = gDpo.plugged;
-            if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, 0); gDpo.plugged = false; }
-            dpoOffLocked(false);
-            if (wasPlugged && gDpo.dispPlug) { gDpo.dispPlug(gDpo.dispCtx, -1); }
-            dpoFreeTestBuf();
+            dpoTeardownLocked();
         }
 
         if (__atomic_exchange_n(&gDpo.retryRequested, 0u, __ATOMIC_ACQ_REL)) {
@@ -3739,12 +3756,13 @@ bool dpoEmergencyKill(bool emergency) {
             IOLockUnlock(gDpo.lock);
             return false;
         }
-    } else {
-        IOLockLock(gDpo.lock);
-        IOLockLock(gDpo.flipLock);
+        dpoOffLocked(true);
+        IOLockUnlock(gDpo.flipLock);
+        IOLockUnlock(gDpo.lock);
+        return true;
     }
-    dpoOffLocked(true);
-    IOLockUnlock(gDpo.flipLock);
+    IOLockLock(gDpo.lock);
+    dpoTeardownLocked();
     IOLockUnlock(gDpo.lock);
     return true;
 }

@@ -42,7 +42,7 @@ class DpuRollbackTests(unittest.TestCase):
             + cut(probe, "static void retryPanelRollback(void) {", "\nbool dpoEmergencyKill")
             + cut(probe, "bool opd2515_dpu_duo_map_buffer(", "\nvoid opd2515_dpu_duo_get_stats("),
             "DPU_ROLLBACK_PIPES\n": cut(probe, "static void restoreFullGeometry() {", "\nstatic volatile uint32_t gProbeBusy"),
-            "DPO_SWITCH\n": cut(probe, "bool dpoFlipHalfLocked(", "\n__attribute__")
+            "DPO_SWITCH\n": cut(probe, "bool dpoFlipHalfLocked(", "\n__attribute__((noinline))\nbool dpoActivateDesktopLocked(")
             + cut(probe, "static void dpoSwitchToBarsLocked(", "\nvoid dpoWatchThread("),
             "DPO_STOP\n": cut(probe, "bool dpoEmergencyKill(bool emergency) {", "\nvoid dpoPrintStatus"),
             "DPU_ROLLBACK_UNDO\n": cut(probe, "static bool undoScanout(bool emergency) {", "\nint opd2515_dpu_vblank_register("),

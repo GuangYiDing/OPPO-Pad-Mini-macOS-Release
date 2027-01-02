@@ -85,7 +85,11 @@ static void mmioWr32(Mmio *m, uint32_t off, uint32_t v) {
     if (m == &gSmmuRegs && off == kSctlr && (v & 1u) == 0u) gPanel.flushAtRestore = gMdssRegs.reg[kCtl0FlushOff];
     gPanel.read();           // the pipes read all along
 }
-static void IODelay(unsigned) { gPanel.frame(); }
+constexpr uint32_t kDpoIntf0Off = 0x18e000u;
+static void IODelay(unsigned) {
+    if (gPanel.frames) ++gMdssRegs.reg[kDpoIntf0Off + 0xacu];
+    gPanel.frame();
+}
 
 static struct {
     Mmio *mdss, *smmu;
@@ -149,34 +153,100 @@ static void attachVblank(unsigned pauseLimit = 1000u) {
     gVblank.io.maskGic = [](void *, bool disable) { masked = disable; };
     gVblank.io.pause = [](void *) { CHECK(!spinHeld && ++pauses <= maxPauseLimit); };
 }
-static bool externalOn = false, dpLocked = false, flipLockedByDP = false, gStopRequested = false;
+static bool dpLocked = false, flipLockedByDP = false, gStopRequested = false;
 static uint8_t gUndoState = static_cast<uint8_t>(opd2515_disp::DirectUndoState::Idle);
-static bool latchBars, barsFreed;
-static uint32_t unmapped;
+static bool latchBars, barsFreed, dpStreamOn = false, dpStreamStopped = false;
+static bool dpoSurfacesPinned = false, dpoSurfacesReleased = false;
+static uint32_t unmapped, unmappedHalves, dpJournalUndone;
+static uint32_t dpoOrderCount = 0u;
+static char dpoOrder[16] = {}; // 'R'=revoke(0), 'S'=stream(false), 'I'=intf0Off, 'P'=clearPte, 'F'=release(-1)
+static void dpoRecord(char tag) {
+    if (dpoOrderCount < sizeof(dpoOrder) - 1u) dpoOrder[dpoOrderCount++] = tag;
+}
 constexpr uint32_t kDpoCtl1Off = opd2515_dpwide::kCtlOff, kDpoDirSlots = 4;
 static struct {
     bool inited = true;
     bool *lock = &dpLocked, *flipLock = &flipLockedByDP;
-    uint32_t killed = 0, activeHalf = 1, mixers = 1;
+    uint32_t killed = 0, hwOn = 0, activeHalf = 1, mixers = 1;
+    bool plugged = false;
     Opd2515DpLink curLink = {};
     uint64_t page = 0;
     uint64_t *pages = &page;
+    void *dispCtx = nullptr;
+    void (*dispPlug)(void *, int) = nullptr;
 } gDpo;
-static void dpoOffLocked(bool quiet) {
-    CHECK(dpLocked && (!quiet || (flipLockedByDP && gStopRequested)));
-    externalOn = false;
+extern "C" void opd2515_dp_stream(bool on) {
+    CHECK(dpLocked && !flipLockedByDP);
+    if (!on) {
+        dpStreamOn = false;
+        dpStreamStopped = true;
+        dpoRecord('S');
+    } else {
+        dpStreamOn = true;
+    }
 }
-static void dpoFreeTestBuf() { CHECK(!externalOn); barsFreed = true; }
+static void dpoUndoJournal(bool quiet) {
+    (void)quiet;
+    CHECK(dpLocked && gDpo.hwOn == 0u);
+    if (gMdssRegs.reg[kDpoIntf0Off] == 0u) dpoRecord('I');
+    ++dpJournalUndone;
+}
+static void dpoFreeTestBuf() { CHECK(gDpo.hwOn == 0u); barsFreed = true; }
 static void IOSleep(unsigned) {
     if (latchBars) gMdssRegs.reg[kDpoCtl1Off + 0x018u] = 0;
 }
 struct DpoIo { void raw(uint32_t off, uint32_t v) { mmioWr32(gDir.mdss, off, v); } };
-static uint32_t dpoMapHalf(uint32_t, const uint64_t *, uint32_t) { return 0x90000000u; }
+static uint32_t dpoMapHalf(uint32_t half, const uint64_t *pages, uint32_t count) {
+    CHECK(!flipLockedByDP);
+    if (!pages || count == 0u) {
+        CHECK(gDpo.hwOn == 0u && !dpStreamOn);
+        ++unmappedHalves;
+        if (unmapped == kDpoDirSlots && unmappedHalves == 2u) dpoRecord('P');
+        return 0u;
+    }
+    return 0x90000000u + half * 0x01000000u;
+}
 static void sm8845_usbcon_printf(const char *, ...) {}
 uint32_t opd2515_dpout_map_slot(uint32_t, const uint64_t *, uint32_t) {
-    CHECK(!externalOn || (gDpo.activeHalf == 0 && gMdssRegs.reg[kDpoCtl1Off + 0x018u] == 0));
+    CHECK(!flipLockedByDP);
+    CHECK(gDpo.hwOn == 0u || (gDpo.activeHalf == 0 && gMdssRegs.reg[kDpoCtl1Off + 0x018u] == 0));
     ++unmapped;
     return 0;
+}
+static void dpoPlugModel(void *, int mode) {
+    CHECK(dpLocked && !flipLockedByDP);
+    if (mode == 0) {
+        dpoRecord('R');
+    } else if (mode < 0) {
+        // Release of pinned IOSurface pages MUST happen only after stream stop + PTE clear.
+        CHECK(gDpo.hwOn == 0u && !dpStreamOn && dpStreamStopped);
+        CHECK(unmapped >= kDpoDirSlots && unmappedHalves >= 2u);
+        dpoSurfacesPinned = false;
+        dpoSurfacesReleased = true;
+        dpoRecord('F');
+    }
+}
+static void resetDpoModel(bool activeDesktop) {
+    gDpo.killed = 0u;
+    gDpo.hwOn = activeDesktop ? 1u : 0u;
+    gDpo.activeHalf = 1u;
+    gDpo.mixers = 1u;
+    gDpo.plugged = activeDesktop;
+    gDpo.dispCtx = nullptr;
+    gDpo.dispPlug = activeDesktop ? dpoPlugModel : nullptr;
+    dpStreamOn = activeDesktop;
+    dpStreamStopped = false;
+    dpoSurfacesPinned = activeDesktop;
+    dpoSurfacesReleased = false;
+    unmapped = 0u;
+    unmappedHalves = 0u;
+    dpJournalUndone = 0u;
+    dpoOrderCount = 0u;
+    dpoOrder[0] = '\0';
+    if (activeDesktop) {
+        gMdssRegs.reg[kDpoIntf0Off] = 1u;
+        gMdssRegs.reg[kDpoIntf0Off + 0xacu] = 50u;
+    }
 }
 DPO_SWITCH
 DPO_STOP
@@ -207,7 +277,7 @@ static void start(uint32_t fsr) {
     gVblank = {};
     tries = pauses = 0;
     gRollbackPending = false;
-    gDpo.killed = 0;
+    resetDpoModel(false);
     gDuo = {};
     gFlipHold = 0;
     gRcOwned = false;
@@ -386,16 +456,19 @@ int main() {
     gDpo.curLink.modes[0].vdisplay = 1080;
     for (unsigned scenario = 0; scenario < 4; ++scenario) {
         start(0u);
-        gDpo.activeHalf = 1;
-        externalOn = dpLocked = true;
+        gDpo.curLink.modes[0].hdisplay = 1920;
+        gDpo.curLink.modes[0].vdisplay = 1080;
+        resetDpoModel(true);
+        dpLocked = true;
         gStopRequested = scenario == 1;
         latchBars = scenario != 2;
         barsFreed = false;
-        unmapped = 0;
         dpoSwitchToBarsLocked(scenario == 3 ? 0 : 1);
-        CHECK(externalOn == (scenario == 0) && barsFreed == !externalOn);
-        CHECK(!externalOn || (unmapped == kDpoDirSlots && gDpo.activeHalf == 0));
-        dpLocked = externalOn = false;
+        CHECK((gDpo.hwOn != 0u) == (scenario == 0) && barsFreed == (gDpo.hwOn == 0u));
+        CHECK(gDpo.hwOn != 0u || (!dpStreamOn && dpStreamStopped && unmapped == kDpoDirSlots && unmappedHalves == 2u));
+        CHECK(gDpo.hwOn == 0u || (unmapped == kDpoDirSlots && gDpo.activeHalf == 0));
+        dpLocked = false;
+        resetDpoModel(false);
     }
     start(0u);
     showingAod = true;
@@ -430,12 +503,31 @@ int main() {
     CHECK(gStopRequested && gDpo.killed && bankTranslates() && dpLocked);
     dpLocked = false;
     start(0u);
-    externalOn = true;
+    resetDpoModel(true);
     locked = true;
     undoScanoutForReset();
-    CHECK(!externalOn);
+    // Emergency reset must stay non-blocking: skips dp_stream/PTE/dispPlug, stops INTF_0 and clears hwOn.
+    CHECK(gDpo.hwOn == 0u && !dpStreamStopped && unmapped == 0u && unmappedHalves == 0u && !dpoSurfacesReleased);
     CHECK(locked && bankTranslates() && !gPanel.firmwareRead);
     locked = false;
+
+    // Normal rollback while external DP direct scan-out is live:
+    // Must execute in strict order: revoke(0) -> opd2515_dp_stream(false) -> INTF_0 off -> clear PTEs -> release(-1)
+    // without re-entering flipLock, and leave dpoWatchThread teardown idempotent.
+    start(0u);
+    resetDpoModel(true);
+    CHECK(opd2515_dpu_direct_undo());
+    CHECK(!dpLocked && !flipLockedByDP && !locked && !gDir.live && !bankTranslates());
+    CHECK(gDpo.killed == 1u && gDpo.hwOn == 0u && !gDpo.plugged);
+    CHECK(!dpStreamOn && dpStreamStopped && dpJournalUndone == 1u);
+    CHECK(unmapped == kDpoDirSlots && unmappedHalves == 2u && dpoSurfacesReleased && !dpoSurfacesPinned);
+    CHECK(dpoOrderCount == 5u && dpoOrder[0] == 'R' && dpoOrder[1] == 'S' &&
+          dpoOrder[2] == 'I' && dpoOrder[3] == 'P' && dpoOrder[4] == 'F');
+    // Subsequent background worker kill path must be completely idempotent (no duplicate release).
+    dpLocked = true;
+    dpoTeardownLocked();
+    dpLocked = false;
+    CHECK(dpoOrderCount == 5u);
     // The pipes take the boot loader's framebuffer with the next frame, and the bank is put back as the boot loader left it.
     start(0u);
     opd2515_dpu_direct_undo();
