@@ -8,8 +8,10 @@
 //
 // Ours goes off after the same time, but looks harder, since a wrong power-off is worse than a late one: a reading counts once, one that no battery
 // has or that is old does not count at all, a pause between two begins anew, and the same gauge read past the charger's processor must agree: while
-// that cannot be read, the tablet only sleeps. And the system is sent to sleep first, when the 20 s are over: that loses nothing, and without the
-// load most batteries last a while longer.
+// that cannot be read, the tablet only sleeps. And the system is sent to sleep first: that loses nothing, and without the load most batteries last a
+// while longer. At 10 % or less that is when the 20 s are over. A heavy load pulls a battery with more in it below the limit, too, above all a cold
+// one: then it is when the level would have come down to 10 % the stock way. The first 90 s after the start do not count: a start that ends before the
+// desktop is there is a failed one for the boot guard.
 #ifndef OPD2515_LOW_BATTERY_H
 #define OPD2515_LOW_BATTERY_H
 
@@ -23,6 +25,8 @@ constexpr int32_t  kEmptyMv = 3300, kEmptyChargingMv = 3200;
 constexpr int32_t  kNearMv = 100;                               // so close to it the battery is read every five seconds
 constexpr uint32_t kHoldMs = 20000u, kHoldChargingMs = 60000u;
 constexpr uint32_t kPerPercentMs = 15000u;                      // UI_SOC_DEC_SPEED_OF_UV_BATT
+constexpr uint32_t kSleepPct = 10u;
+constexpr uint64_t kStartMs = 90000u;
 constexpr uint8_t  kReads = 5u;
 constexpr uint32_t kGapMs = 15000u;                             // so long without a reading: a sleep, or a channel that was gone
 constexpr int32_t  kOddLowMv = 2500, kOddHighMv = 4800;         // as opd2515_watch::judge
@@ -67,6 +71,9 @@ static inline uint32_t levelOf(bool known, int32_t centi) {
     return opd2515_power::batteryDecodeSocPct(known, centi, pct) ? static_cast<uint32_t>(pct) : 101u;
 }
 
+// In a trial the battery counts as nearly empty, or nothing would happen for a long time.
+constexpr uint32_t ruleLevel(int32_t testMv, uint32_t pct) { return testMv != 0 && pct > kSleepPct ? kSleepPct : pct; }
+
 struct Low {
     uint64_t since, last;
     uint8_t  reads, both;  // both: how many of them the direct reading has confirmed
@@ -78,11 +85,19 @@ constexpr bool odd(int32_t mv) { return mv < kOddLowMv || mv > kOddHighMv; }
 // The higher of two that contradict each other. The direct one alone never makes a reading.
 constexpr int32_t higherMv(const Reading &r) { return !odd(r.otherMv) && r.otherMv > r.mv ? r.otherMv : r.mv; }
 constexpr int32_t emptyMv(bool charger, int32_t testMv) { return testMv != 0 ? testMv : charger ? kEmptyChargingMv : kEmptyMv; }
-constexpr uint64_t offAfterMs(bool charger, uint32_t pct) {
-    return (charger ? kHoldChargingMs : kHoldMs) + static_cast<uint64_t>(kPerPercentMs) * (pct > 100u ? 100u : pct);
+// The level falls from pct to downTo. One that is not known counts as full.
+constexpr uint64_t fallenMs(bool charger, uint32_t pct, uint32_t downTo) {
+    return (charger ? kHoldChargingMs : kHoldMs) + static_cast<uint64_t>(kPerPercentMs) * ((pct > 100u ? 100u : pct < downTo ? downTo : pct) - downTo);
 }
+constexpr uint64_t offAfterMs(bool charger, uint32_t pct) { return fallenMs(charger, pct, 0u); }
+constexpr uint64_t sleepAfterMs(bool charger, uint32_t pct) { return fallenMs(charger, pct, kSleepPct); }
 
 static inline Step lowJudge(Low &w, const Reading &r, int32_t limitMv) {
+    if (r.at < kStartMs) {
+        w = {};
+        w.last = r.at;
+        return kFine;
+    }
     if (w.reads != 0u && (r.at - w.last > kGapMs || r.charger != w.charger)) w = {};
     if (odd(r.mv)) return w.reads != 0u ? kLow : kFine;
     const int32_t mv = higherMv(r);
@@ -98,7 +113,7 @@ static inline Step lowJudge(Low &w, const Reading &r, int32_t limitMv) {
     if (odd(r.otherMv)) w.both = 0u;
     else if (w.both < 255u) w.both++;
     const uint64_t held = r.at - w.since;
-    if (w.reads < kReads || held < (r.charger ? kHoldChargingMs : kHoldMs)) return kLow;
+    if (w.reads < kReads || held < sleepAfterMs(r.charger, r.pct)) return kLow;
     return w.both >= kReads && held >= offAfterMs(r.charger, r.pct) ? kOffNow : kSleepNow;
 }
 // One look. limitMv: emptyMv(). The same reading again, or a clock that went back, changes nothing.

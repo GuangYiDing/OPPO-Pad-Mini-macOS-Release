@@ -545,8 +545,9 @@ struct Opd2515Battery : BatteryPollFixture {
         if (seen && __atomic_load_n(&lowWokeAt, __ATOMIC_ACQUIRE) == 0u) return;
         const bool charger = feeds();
         const int32_t limit = emptyMv(charger, rule.testMv);
-        const Reading r = voltageNow(charger, limit);
+        Reading r = voltageNow(charger, limit);
         lowSeen = r;
+        r.pct = ruleLevel(rule.testMv, r.pct);
         confirmLook(r, limit, rule.mode);
         if (seen) return;
         const Step was = low.said, step = lowStep(low, r, limit);
@@ -554,7 +555,7 @@ struct Opd2515Battery : BatteryPollFixture {
         if (near > lowNear && refreshTimer) refreshTimer->setTimeoutMS(kRefreshMs);
         lowNear = near;
         if (step != was && (step >= kLow || was >= kLow))
-            sm8845_usbcon_printf("\r\n[bat] %d mV (%d), limit %d, %d mA, %u%%: %s%s\r\n", r.mv, r.otherMv, limit, r.ibatMa, r.pct, rule.mode == kModeDry ? "(rehearsal) " : "",
+            sm8845_usbcon_printf("\r\n[bat] %d mV (%d), limit %d, %d mA, %u%%: %s%s\r\n", r.mv, r.otherMv, limit, r.ibatMa, lowSeen.pct, rule.mode == kModeDry ? "(rehearsal) " : "",
                                  step == kOffNow ? "EMPTY, off" : step == kSleepNow ? "empty, asleep" : step == kLow ? "low" : "not low any more");
         if (step == kSleepNow) {
             if (step != was) lowSleeps++;
