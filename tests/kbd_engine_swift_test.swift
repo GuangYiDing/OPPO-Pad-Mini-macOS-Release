@@ -406,6 +406,220 @@ func testFloatingKeyboardQuadrantAvoidance() {
     // 2. Empty focused rect defaults to bottom-right quadrant
     let emptyOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(focusedFrame: .zero, floatingSize: floatSize, visibleScreenFrame: screen)
     check(emptyOrigin.x > screen.midX - 50 && emptyOrigin.y <= 20, "Empty focus should prefer bottom-right, got \(emptyOrigin)")
+
+    // 3. Docked window occlusion planner (Top-Left AX coords):
+    //    screen visible = y 28..672 (landscape 1008x672), keyboard = y 390..672
+    let visTL = CGRect(x: 0, y: 28, width: 1008, height: 644)
+    let kbdTL = CGRect(x: 0, y: 390, width: 1008, height: 282)
+
+    // 3a. Caret already above keyboard -> nil (no window movement)
+    let topWin = CGRect(x: 50, y: 40, width: 700, height: 600)
+    let topCaret = CGRect(x: 100, y: 120, width: 10, height: 20)
+    check(OPDWindowOcclusionPlanner.planWindowFrame(
+        windowFrame: topWin, targetRect: topCaret, keyboardFrame: kbdTL, visibleScreenFrame: visTL
+    ) == nil, "Unoccluded caret must not move window")
+
+    // 3b. Floating/mid window with headroom -> pure shift up, preserves original height
+    let midWin = CGRect(x: 100, y: 240, width: 700, height: 320)
+    let midCaret = CGRect(x: 140, y: 430, width: 10, height: 20) // maxY=450, safeBottom=378, need=72
+    let shifted = OPDWindowOcclusionPlanner.planWindowFrame(
+        windowFrame: midWin, targetRect: midCaret, keyboardFrame: kbdTL, visibleScreenFrame: visTL
+    )
+    check(shifted != nil, "Occluded mid window should shift up")
+    if let s = shifted {
+        check(abs(s.height - midWin.height) < 1.0, "Pure shift must preserve height, got \(s)")
+        check(s.minY <= midWin.minY - 70.0, "Window should shift up by ~72pt, got \(s)")
+    }
+
+    // 3c. Maximized Terminal window (caret at bottom) -> shrinks height so bottom sits flush above keyboard
+    let maxWin = CGRect(x: 0, y: 28, width: 1008, height: 644)
+    let termCaret = CGRect(x: 20, y: 630, width: 10, height: 20)
+    let shrunk = OPDWindowOcclusionPlanner.planWindowFrame(
+        windowFrame: maxWin, targetRect: termCaret, keyboardFrame: kbdTL, visibleScreenFrame: visTL
+    )
+    check(shrunk != nil, "Maximized terminal with bottom caret must shrink")
+    if let s = shrunk {
+        check(s.minY == 28, "Maximized window stays at menu bar, got \(s)")
+        check(s.maxY <= kbdTL.minY - 12.0 + 1.0, "Shrunk window bottom must sit above keyboard, got \(s)")
+        check(s.height >= 220.0, "Shrunk height respects minWindowHeight, got \(s)")
+    }
+
+    // 3d. Restore guard: unchanged -> true; manually dragged or resized -> false; empty -> false
+    if let s = shrunk {
+        check(OPDWindowOcclusionPlanner.shouldRestoreWindow(currentFrame: s, appliedFrame: s),
+              "Unchanged window should restore")
+        let dragged = CGRect(x: s.minX + 60, y: s.minY, width: s.width, height: s.height)
+        check(!OPDWindowOcclusionPlanner.shouldRestoreWindow(currentFrame: dragged, appliedFrame: s),
+              "Manually dragged window must NOT be overwritten on restore")
+        let resized = CGRect(x: s.minX, y: s.minY, width: s.width, height: s.height + 30)
+        check(!OPDWindowOcclusionPlanner.shouldRestoreWindow(currentFrame: resized, appliedFrame: s),
+              "Manually resized window must NOT be overwritten on restore")
+        check(!OPDWindowOcclusionPlanner.shouldRestoreWindow(currentFrame: .zero, appliedFrame: s),
+              "Empty frame must not restore")
+    }
+
+    // 3e. Production targetRect == .zero path (full window-bottom clearance for Electron/xterm.js)
+    let zeroTargetShrunk = OPDWindowOcclusionPlanner.planWindowFrame(
+        windowFrame: maxWin, targetRect: .zero, keyboardFrame: kbdTL, visibleScreenFrame: visTL
+    )
+    check(zeroTargetShrunk != nil && zeroTargetShrunk!.maxY <= kbdTL.minY - 12.0 + 1.0,
+          "targetRect=.zero must shrink maximized window above keyboard, got \(String(describing: zeroTargetShrunk))")
+
+    // 3f. Multi-monitor isolation: non-overlapping horizontal or vertically stacked monitor below -> nil
+    let rightMonitorWin = CGRect(x: 1020, y: 100, width: 700, height: 500)
+    check(OPDWindowOcclusionPlanner.planWindowFrame(
+        windowFrame: rightMonitorWin, targetRect: .zero, keyboardFrame: kbdTL, visibleScreenFrame: visTL
+    ) == nil, "Window on adjacent horizontal monitor must not be moved")
+    let lowerMonitorWin = CGRect(x: 50, y: 700, width: 700, height: 500)
+    check(OPDWindowOcclusionPlanner.planWindowFrame(
+        windowFrame: lowerMonitorWin, targetRect: .zero, keyboardFrame: kbdTL, visibleScreenFrame: visTL
+    ) == nil, "Window on vertically stacked lower monitor must not be dragged across displays")
+
+    // 3g. minWindowHeight floor when no upward shift is possible -> nil; when shiftUp >= 2 -> best-effort shift
+    let tightKbd = CGRect(x: 0, y: 200, width: 1008, height: 472) // safeBottom=188, maxAllowed=160 < 220
+    check(OPDWindowOcclusionPlanner.planWindowFrame(
+        windowFrame: maxWin, targetRect: .zero, keyboardFrame: tightKbd, visibleScreenFrame: visTL
+    ) == nil, "Must return nil rather than crushing window below minWindowHeight")
+    let lowerWin = CGRect(x: 100, y: 120, width: 600, height: 400) // headroom=92 >= 2, maxAllowed=160 < 220
+    let bestEffort = OPDWindowOcclusionPlanner.planWindowFrame(
+        windowFrame: lowerWin, targetRect: .zero, keyboardFrame: tightKbd, visibleScreenFrame: visTL
+    )
+    check(bestEffort != nil && bestEffort!.minY == 28 && bestEffort!.height == 400,
+          "When shiftUp >= 2 and cannot shrink below minWindowHeight, should still shift up preserving height")
+
+    // 3h. Activation-filter policy: self-PID, adjusted-PID, and 0-PID must NOT restore; other app DOES restore
+    check(!OPDWindowOcclusionPlanner.shouldRestoreOnAppActivation(activatedPID: 100, selfPID: 100, adjustedPID: 200),
+          "Activating self (Compose Bar) must not restore adjusted window")
+    check(!OPDWindowOcclusionPlanner.shouldRestoreOnAppActivation(activatedPID: 200, selfPID: 100, adjustedPID: 200),
+          "Returning to adjusted app must not restore window behind visible keyboard")
+    check(!OPDWindowOcclusionPlanner.shouldRestoreOnAppActivation(activatedPID: 0, selfPID: 100, adjustedPID: 200),
+          "Zero activatedPID must not trigger restore")
+    check(!OPDWindowOcclusionPlanner.shouldRestoreOnAppActivation(activatedPID: 300, selfPID: 100, adjustedPID: 0),
+          "Zero adjustedPID must not trigger restore")
+    check(OPDWindowOcclusionPlanner.shouldRestoreOnAppActivation(activatedPID: 300, selfPID: 100, adjustedPID: 200),
+          "Switching to a different external app must restore adjusted window")
+
+    // 4. Compose Bar layout: sits above docked keyboard; flips cleanly below top-quadrant floating keyboard; portrait & narrow
+    let sfCocoa = CGRect(x: 0, y: 0, width: 1008, height: 672)
+    let vfCocoa = CGRect(x: 0, y: 71, width: 1008, height: 569) // maxY = 640
+    let dockedKbd = CGRect(x: 0, y: 0, width: 1008, height: 336)
+    let aboveFrame = OPDComposeBarLayout.windowFrame(
+        keyboardFrame: dockedKbd, cardHeight: 52, bleed: 8, screenFrame: sfCocoa, visibleFrame: vfCocoa
+    )
+    check(aboveFrame.minY + 8 >= dockedKbd.maxY,
+          "Docked Compose Bar must sit cleanly above keyboard, got \(aboveFrame)")
+
+    let topFloatKbd = CGRect(x: 640, y: 360, width: 334, height: 260) // maxY=620, headroom=20 < 52
+    let flippedFrame = OPDComposeBarLayout.windowFrame(
+        keyboardFrame: topFloatKbd, cardHeight: 52, bleed: 8, screenFrame: sfCocoa, visibleFrame: vfCocoa
+    )
+    check(flippedFrame.maxY - 8 <= topFloatKbd.minY,
+          "Top-quadrant floating Compose Bar must flip below keyboard without overlap, got \(flippedFrame)")
+
+    let portraitSF = CGRect(x: 0, y: 0, width: 672, height: 1008)
+    let portraitVF = CGRect(x: 0, y: 71, width: 672, height: 905)
+    let portraitKbd = CGRect(x: 0, y: 0, width: 672, height: 344)
+    let portraitBar = OPDComposeBarLayout.windowFrame(
+        keyboardFrame: portraitKbd, cardHeight: 104, bleed: 8, screenFrame: portraitSF, visibleFrame: portraitVF
+    )
+    check(portraitBar.minY + 8 >= portraitKbd.maxY && portraitBar.maxY <= portraitVF.maxY,
+          "Portrait 3-line Compose Bar must fit above keyboard within visibleFrame, got \(portraitBar)")
+
+    // Degenerate narrow screen & non-finite rect safety
+    let narrowBar = OPDComposeBarLayout.windowFrame(
+        keyboardFrame: CGRect(x: 0, y: 0, width: 100, height: 100),
+        cardHeight: 52, bleed: 8,
+        screenFrame: CGRect(x: 0, y: 0, width: 20, height: 200),
+        visibleFrame: CGRect(x: 0, y: 0, width: 20, height: 200)
+    )
+    check(narrowBar.width > 0 && narrowBar.height > 0, "Narrow screen must never yield negative Compose Bar width")
+    check(OPDWindowOcclusionPlanner.planWindowFrame(
+        windowFrame: CGRect(x: CGFloat.nan, y: 40, width: 500, height: 500),
+        targetRect: .zero, keyboardFrame: kbdTL, visibleScreenFrame: visTL
+    ) == nil, "Non-finite windowFrame must return nil")
+
+    // Exact-mirror direct-touch rect helper
+    let dtDocked = OPDComposeBarLayout.directTouchRects(
+        basePrimary: dockedKbd, baseSecondary: .zero, composeFrame: aboveFrame, isSplit: false
+    )
+    check(dtDocked.primary.contains(CGPoint(x: aboveFrame.midX, y: aboveFrame.midY)) &&
+          dtDocked.primary.contains(CGPoint(x: dockedKbd.midX, y: dockedKbd.midY)) &&
+          dtDocked.secondary == .zero,
+          "Docked direct-touch helper must union compose bar cleanly")
+
+    // 4b. Portrait Split Workspace policy & geometry
+    check(OPDPortraitSplitPolicy.isActive(enabled: true, isLoginWindow: false, isLockScreen: false, screenSize: CGSize(width: 672, height: 1008), isDockedMode: true),
+          "Portrait docked desktop must activate split workspace")
+    check(!OPDPortraitSplitPolicy.isActive(enabled: true, isLoginWindow: true, isLockScreen: false, screenSize: CGSize(width: 672, height: 1008), isDockedMode: true),
+          "Login-window session must never activate portrait split")
+    check(!OPDPortraitSplitPolicy.isActive(enabled: true, isLoginWindow: false, isLockScreen: true, screenSize: CGSize(width: 672, height: 1008), isDockedMode: true),
+          "Lock screen must never activate portrait split")
+    check(!OPDPortraitSplitPolicy.isActive(enabled: true, isLoginWindow: false, isLockScreen: false, screenSize: CGSize(width: 1008, height: 672), isDockedMode: true),
+          "Landscape must not activate portrait split")
+    check(!OPDPortraitSplitPolicy.isActive(enabled: true, isLoginWindow: false, isLockScreen: false, screenSize: CGSize(width: 672, height: 1008), isDockedMode: false),
+          "Non-docked mode must not activate portrait split")
+    let pSplitH = OPDPortraitSplitPolicy.dockedHeight(in: portraitSF)
+    check(pSplitH == 316.0, "OPD2515 portrait split docked height should be 316 pt, got \(pSplitH)")
+    let drawerF = OPDPortraitSplitPolicy.drawerWindowFrame(above: CGRect(x: 0, y: 0, width: 672, height: 316), screenFrame: portraitSF)
+    check(drawerF.minY + 6 >= 316 && drawerF.maxY <= portraitSF.maxY, "Drawer must sit cleanly above portrait keyboard, got \(drawerF)")
+    check(OPDPortraitSplitPolicy.shouldSuppressHide(manual: false, force: false, composeVisible: false, composePendingCommit: false, portraitSplitActive: true),
+          "Auto-hide must be suppressed in portrait split")
+    check(!OPDPortraitSplitPolicy.shouldSuppressHide(manual: true, force: false, composeVisible: false, composePendingCommit: false, portraitSplitActive: true),
+          "Manual dismiss must hide temporarily in portrait split")
+    check(!OPDPortraitSplitPolicy.shouldSuppressHide(manual: false, force: true, composeVisible: true, composePendingCommit: true, portraitSplitActive: true),
+          "Force hide (stop / lock screen) must NEVER be suppressed")
+
+    // 5. Compose commit safety & cancellation gate
+    var gate = OPDComposeCommitGate()
+    let zeroTok = gate.beginCommit(targetPID: 0)
+    check(!gate.canEmitPaste(
+        token: zeroTok, appResigned: true, frontmostPID: 2352, targetTerminated: false,
+        isLockScreen: false, isSecureInput: false, isPasswordField: false, isComposeBarOpen: false
+    ), "targetPID == 0 must NEVER permit blind paste into arbitrary app")
+
+    let tok1 = gate.beginCommit(targetPID: 2352)
+    check(gate.canEmitPaste(
+        token: tok1, appResigned: true, frontmostPID: 2352, targetTerminated: false,
+        isLockScreen: false, isSecureInput: false, isPasswordField: false, isComposeBarOpen: false
+    ), "Valid commit with matching resigned target must pass")
+    check(!gate.canEmitPaste(
+        token: tok1, appResigned: false, frontmostPID: 2352, targetTerminated: false,
+        isLockScreen: false, isSecureInput: false, isPasswordField: false, isComposeBarOpen: false
+    ), "Active self app must block paste")
+    check(!gate.canEmitPaste(
+        token: tok1, appResigned: true, frontmostPID: 9999, targetTerminated: false,
+        isLockScreen: false, isSecureInput: false, isPasswordField: false, isComposeBarOpen: false
+    ), "Wrong frontmost PID must block paste")
+    check(!gate.canEmitPaste(
+        token: tok1, appResigned: true, frontmostPID: 2352, targetTerminated: true,
+        isLockScreen: false, isSecureInput: false, isPasswordField: false, isComposeBarOpen: false
+    ), "Terminated target app must block paste")
+    check(!gate.canEmitPaste(
+        token: tok1, appResigned: true, frontmostPID: 2352, targetTerminated: false,
+        isLockScreen: true, isSecureInput: false, isPasswordField: false, isComposeBarOpen: false
+    ), "Lock screen must block paste")
+    check(!gate.canEmitPaste(
+        token: tok1, appResigned: true, frontmostPID: 2352, targetTerminated: false,
+        isLockScreen: false, isSecureInput: true, isPasswordField: false, isComposeBarOpen: false
+    ), "SecureEventInput must block paste")
+    check(!gate.canEmitPaste(
+        token: tok1, appResigned: true, frontmostPID: 2352, targetTerminated: false,
+        isLockScreen: false, isSecureInput: false, isPasswordField: true, isComposeBarOpen: false
+    ), "Password field must block paste")
+    check(!gate.canEmitPaste(
+        token: tok1, appResigned: true, frontmostPID: 2352, targetTerminated: false,
+        isLockScreen: false, isSecureInput: false, isPasswordField: false, isComposeBarOpen: true
+    ), "Reopened Compose Bar must block stale paste")
+    let tok2 = gate.beginCommit(targetPID: 2352)
+    check(tok2 != tok1 && !gate.canEmitPaste(
+        token: tok1, appResigned: true, frontmostPID: 2352, targetTerminated: false,
+        isLockScreen: false, isSecureInput: false, isPasswordField: false, isComposeBarOpen: false
+    ), "Superseded token after second beginCommit must block stale paste")
+    gate.cancel()
+    check(!gate.canEmitPaste(
+        token: tok2, appResigned: true, frontmostPID: 2352, targetTerminated: false,
+        isLockScreen: false, isSecureInput: false, isPasswordField: false, isComposeBarOpen: false
+    ), "Cancelled token must block paste")
 }
 
 func testWCAGContrastAndThreeTiers() {

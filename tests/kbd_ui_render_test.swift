@@ -273,14 +273,54 @@ func runAll() {
     // D5: Context pruning across all contexts
     let pwItems = OPDKeyboardLayoutBuilder.topBarItems(context: .password, isChinese: false, quickTypeCandidates: ["secret"], compact: false)
     check(pwItems.allSatisfy { if case .quickType = $0.action { return false }; return true }, "Password field must hide QuickType")
+    check(!pwItems.contains(where: { $0.action == .toggleComposeBar }), "Password field must NEVER expose Compose Bar")
     let urlItems = OPDKeyboardLayoutBuilder.topBarItems(context: .url, isChinese: true, quickTypeCandidates: ["abc"], compact: false)
     check(urlItems.contains(where: { $0.action == .pasteAndGo }) && urlItems.contains(where: { $0.label == ".com" }), "URL bar missing .com / pasteAndGo")
+    check(urlItems.contains(where: { $0.action == .toggleComposeBar }), "URL bar should expose Compose Bar")
     check(urlItems.allSatisfy { if case .quickType = $0.action { return false }; return true }, "URL bar must suppress predictions")
     let termItems = OPDKeyboardLayoutBuilder.topBarItems(context: .terminal, isChinese: false, quickTypeCandidates: ["ls"], compact: false)
     check(termItems.contains(where: { $0.label == "Esc" }) && termItems.contains(where: { $0.label == "⌃C" }) && termItems.contains(where: { $0.label == "~" }), "Terminal bar missing keys")
+    check(termItems.contains(where: { $0.action == .toggleComposeBar }), "Terminal bar should expose Compose Bar")
     let normItems = OPDKeyboardLayoutBuilder.topBarItems(context: .normal, isChinese: false, quickTypeCandidates: [], compact: false).filter { $0.action != .spacer }
     check(normItems.count >= 3 && normItems.count <= 6, "Normal idle top bar count \(normItems.count) outside 3..6")
+    check(normItems.contains(where: { $0.action == .toggleComposeBar }), "Normal bar should expose Compose Bar")
+    let normActive = OPDKeyboardLayoutBuilder.topBarItems(context: .normal, isChinese: false, quickTypeCandidates: [], compact: false, composeBarActive: true)
+    check(normActive.first(where: { $0.action == .toggleComposeBar })?.isEmphasized == true, "Compose Bar button should emphasize when active")
+    let emailItems = OPDKeyboardLayoutBuilder.topBarItems(context: .email, isChinese: false, quickTypeCandidates: [], compact: false)
+    check(emailItems.contains(where: { $0.action == .toggleComposeBar }), "Email bar should expose Compose Bar")
+    let msgItems = OPDKeyboardLayoutBuilder.topBarItems(context: .messaging, isChinese: false, quickTypeCandidates: [], compact: false)
+    check(msgItems.contains(where: { $0.action == .toggleComposeBar }), "Messaging bar should expose Compose Bar")
+    let pwCompact = OPDKeyboardLayoutBuilder.topBarItems(context: .password, isChinese: false, quickTypeCandidates: [], compact: true)
+    check(!pwCompact.contains(where: { $0.action == .toggleComposeBar }), "Compact password bar must hide Compose Bar")
+    let termCompact = OPDKeyboardLayoutBuilder.topBarItems(context: .terminal, isChinese: false, quickTypeCandidates: [], compact: true)
+    check(termCompact.contains(where: { $0.action == .toggleComposeBar }), "Compact terminal bar should expose Compose Bar")
     check(!normItems.contains(where: { $0.label == "⌃C" }), "Normal bar must NOT show Terminal ⌃C")
+
+    // D5b: Portrait Full Keyboard (Ctrl / Cmd / Arrows across Letters, Numbers, Symbols)
+    for layer in [OPDKeyboardLayer.letters, .numbers, .symbols] {
+        let pFull = OPDKeyboardLayoutBuilder.mainRows(
+            layer: layer, isChinese: false, compact: false, isSplit: false,
+            isPortrait: true, landscapeStyle: .comfort, portraitFullKeyboard: true, contextKind: .normal
+        ).flatMap { $0 }
+        let pFullIDs = Set(pFull.map { $0.id })
+        for req in ["ctrl_l", "cmd_l", "arr_l", "arr_u", "arr_d", "arr_r", "space", "dismiss"] {
+            check(pFullIDs.contains(req), "Portrait full keyboard (\(layer)) missing \(req)")
+        }
+        if layer == .letters {
+            check(pFullIDs.contains("tab"), "Portrait full keyboard (letters) missing tab")
+        }
+    }
+    let pDefaultIDs = Set(OPDKeyboardLayoutBuilder.mainRows(
+        layer: .letters, isChinese: false, compact: false, isSplit: false,
+        isPortrait: true, landscapeStyle: .comfort, portraitFullKeyboard: false, contextKind: .normal
+    ).flatMap { $0 }.map { $0.id })
+    check(!pDefaultIDs.contains("arr_l") && !pDefaultIDs.contains("ctrl_l") && !pDefaultIDs.contains("tab"), "Default portrait layout must stay unchanged")
+    // Portrait split / Lock Screen split wings MUST ignore portraitFullKeyboard so arrow keys never crush wings.
+    let pSplitIDs = Set(OPDKeyboardLayoutBuilder.mainRows(
+        layer: .letters, isChinese: false, compact: false, isSplit: true,
+        isPortrait: true, landscapeStyle: .comfort, portraitFullKeyboard: true, contextKind: .normal
+    ).flatMap { $0 }.map { $0.id })
+    check(!pSplitIDs.contains("arr_l") && !pSplitIDs.contains("ctrl_l") && !pSplitIDs.contains("tab"), "Portrait split wings must NOT inject full keyboard keys")
 
     // D6: Landscape Comfort vs Pro (Light appearance)
     topBar.candidateState = .empty

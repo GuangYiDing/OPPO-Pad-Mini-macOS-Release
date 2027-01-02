@@ -185,6 +185,9 @@ struct OPDKeyboardSettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+
+                Toggle(OPDL10n.s(en: "Portrait split keyboard zone (with app drawer)", zh: "竖屏固定键盘分屏区（含应用抽屉）"), isOn: $kbd.portraitSplitWorkspaceEnabled)
+                Toggle(OPDL10n.s(en: "Portrait full keyboard (Ctrl / Cmd / Arrows)", zh: "竖屏全键盘（含 ⌃ / ⌘ 与方向键）"), isOn: $kbd.portraitFullKeyboardEnabled)
             }
 
             Section(OPDL10n.s(en: "Input & Auto-Popup", zh: "输入与弹出行为")) {

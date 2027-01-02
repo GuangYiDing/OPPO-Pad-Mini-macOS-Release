@@ -806,6 +806,265 @@ public enum OPDViewportAvoidancePlanner {
     }
 }
 
+// MARK: - 5b. Docked/Split Window Occlusion Avoidance Planner (Top-Left AX screen coords)
+
+public enum OPDWindowOcclusionPlanner {
+    /// Plans a minimal non-destructive adjustment (shift up first, then shrink height if needed)
+    /// for the frontmost application window in Top-Left AX coordinates so `targetRect` (preferring
+    /// exact caret bounds, falling back to focused element frame or window bottom) sits above
+    /// `keyboardFrame.minY - margin`. Returns `nil` if no occlusion exists or adjustment is unsafe.
+    public static func planWindowFrame(
+        windowFrame: CGRect,
+        targetRect: CGRect,
+        keyboardFrame: CGRect,
+        visibleScreenFrame: CGRect,
+        margin: CGFloat = 12.0,
+        minWindowHeight: CGFloat = 220.0
+    ) -> CGRect? {
+        guard !windowFrame.isNull, !keyboardFrame.isNull, !visibleScreenFrame.isNull,
+              !windowFrame.isEmpty, !keyboardFrame.isEmpty, !visibleScreenFrame.isEmpty,
+              windowFrame.origin.x.isFinite, windowFrame.origin.y.isFinite,
+              windowFrame.size.width.isFinite, windowFrame.size.height.isFinite,
+              keyboardFrame.origin.x.isFinite, keyboardFrame.origin.y.isFinite,
+              keyboardFrame.size.width.isFinite, keyboardFrame.size.height.isFinite,
+              visibleScreenFrame.origin.x.isFinite, visibleScreenFrame.origin.y.isFinite,
+              visibleScreenFrame.size.width.isFinite, visibleScreenFrame.size.height.isFinite else {
+            return nil
+        }
+        // Only adjust windows that actually intersect this display's vertical band and
+        // overlap the keyboard horizontally (prevents dragging windows across stacked monitors).
+        guard windowFrame.minY < visibleScreenFrame.maxY &&
+              windowFrame.maxY > visibleScreenFrame.minY else {
+            return nil
+        }
+        let hOverlap = min(windowFrame.maxX, keyboardFrame.maxX) - max(windowFrame.minX, keyboardFrame.minX)
+        guard hOverlap > 24.0 else { return nil }
+
+        let safeBottom = keyboardFrame.minY - margin
+        guard safeBottom > visibleScreenFrame.minY + minWindowHeight * 0.5 else { return nil }
+
+        // Determine the lowest Y that must stay visible above the keyboard.
+        let effectiveTargetMaxY: CGFloat
+        if !targetRect.isEmpty {
+            // If the caret / focused field is already completely above the keyboard, do nothing.
+            if targetRect.maxY <= safeBottom { return nil }
+            effectiveTargetMaxY = min(targetRect.maxY, windowFrame.maxY)
+        } else {
+            if windowFrame.maxY <= safeBottom { return nil }
+            effectiveTargetMaxY = windowFrame.maxY
+        }
+
+        let neededShift = effectiveTargetMaxY - safeBottom
+        guard neededShift > 1.0 else { return nil }
+
+        // Step 1: Prefer pure upward shift (preserves window dimensions completely).
+        let headroom = max(0.0, windowFrame.minY - visibleScreenFrame.minY)
+        let shiftUp = min(neededShift, headroom)
+        let newY = windowFrame.minY - shiftUp
+        let shiftedTargetBottom = effectiveTargetMaxY - shiftUp
+
+        var newHeight = windowFrame.height
+        // Step 2: If shifting up to the menu bar still leaves the target occluded,
+        // temporarily shrink window height so its bottom sits flush with safeBottom
+        // (pushes terminal prompt / chat composer / bottom input bar directly above keyboard).
+        if shiftedTargetBottom > safeBottom + 1.0 {
+            let maxAllowedHeight = safeBottom - newY
+            if maxAllowedHeight >= minWindowHeight {
+                newHeight = min(windowFrame.height, maxAllowedHeight)
+            } else if shiftUp < 2.0 {
+                // Cannot shift up and cannot safely shrink without crushing the window.
+                return nil
+            }
+            // Note: when shiftUp >= 2.0 and maxAllowedHeight < minWindowHeight, we still
+            // return the best-effort upward shift without crushing the window.
+        }
+
+        let planned = CGRect(
+            x: round(windowFrame.minX),
+            y: round(newY),
+            width: round(windowFrame.width),
+            height: round(newHeight)
+        )
+        let unchanged = abs(planned.minY - windowFrame.minY) < 2.0 &&
+                        abs(planned.height - windowFrame.height) < 2.0
+        return unchanged ? nil : planned
+    }
+
+    /// Returns true only if the window still matches `appliedFrame` within `tolerance`,
+    /// ensuring we never overwrite a window that the user manually moved or resized.
+    public static func shouldRestoreWindow(
+        currentFrame: CGRect,
+        appliedFrame: CGRect,
+        tolerance: CGFloat = 12.0
+    ) -> Bool {
+        guard !currentFrame.isEmpty, !appliedFrame.isEmpty else { return false }
+        return abs(currentFrame.minX - appliedFrame.minX) <= tolerance &&
+               abs(currentFrame.minY - appliedFrame.minY) <= tolerance &&
+               abs(currentFrame.width - appliedFrame.width) <= tolerance &&
+               abs(currentFrame.height - appliedFrame.height) <= tolerance
+    }
+
+    /// Returns true when an application activation should restore an adjusted window.
+    /// Activating `selfPID` (e.g. opening Compose Bar) or returning to `adjustedPID`
+    /// keeps the window lifted above the still-visible keyboard.
+    public static func shouldRestoreOnAppActivation(
+        activatedPID: Int32,
+        selfPID: Int32,
+        adjustedPID: Int32
+    ) -> Bool {
+        guard activatedPID > 0, adjustedPID > 0 else { return false }
+        if activatedPID == selfPID || activatedPID == adjustedPID { return false }
+        return true
+    }
+}
+
+public enum OPDComposeBarLayout {
+    /// Computes the Compose Bar window frame in Cocoa bottom-left screen coordinates.
+    /// Places the bar above `keyboardFrame` when headroom permits, and flips cleanly
+    /// below `keyboardFrame` for top-quadrant floating keyboards so it never overlaps keys.
+    public static func windowFrame(
+        keyboardFrame: CGRect,
+        cardHeight: CGFloat,
+        bleed: CGFloat,
+        screenFrame: CGRect,
+        visibleFrame: CGRect,
+        gap: CGFloat = 6.0
+    ) -> CGRect {
+        let maxW = max(120.0, min(760.0, screenFrame.width - 28.0))
+        let minW = min(340.0, maxW)
+        let cardW = round(min(max(minW, keyboardFrame.width - 28.0), maxW))
+        let winW = cardW + bleed * 2.0
+        let winH = cardHeight + bleed * 2.0
+        let x = round(min(max(screenFrame.minX + 6.0, keyboardFrame.midX - winW * 0.5), max(screenFrame.minX + 6.0, screenFrame.maxX - winW - 6.0)))
+        let aboveCardTop = keyboardFrame.maxY + gap + cardHeight
+        let y: CGFloat
+        if aboveCardTop <= visibleFrame.maxY - 2.0 {
+            y = round(max(visibleFrame.minY - bleed + 2.0, keyboardFrame.maxY + gap - bleed))
+        } else {
+            let belowY = keyboardFrame.minY - gap - cardHeight - bleed
+            if belowY >= visibleFrame.minY - bleed + 2.0 {
+                y = round(belowY)
+            } else {
+                let low = visibleFrame.minY - bleed + 2.0
+                let high = max(low, visibleFrame.maxY - winH - 2.0)
+                y = round(min(max(low, keyboardFrame.maxY + gap - bleed), high))
+            }
+        }
+        return CGRect(x: x, y: y, width: winW, height: winH)
+    }
+
+    /// Single source of truth for kernel direct-touch rects and `containsScreenPoint`
+    /// so hit-testing and kernel routing never diverge.
+    public static func directTouchRects(
+        basePrimary: CGRect,
+        baseSecondary: CGRect,
+        composeFrame: CGRect?,
+        isSplit: Bool
+    ) -> (primary: CGRect, secondary: CGRect) {
+        guard let cf = composeFrame, !cf.isEmpty else {
+            return (basePrimary, baseSecondary)
+        }
+        if isSplit {
+            let mid = cf.midX
+            let leftHalf = CGRect(x: cf.minX, y: cf.minY, width: max(1, mid - cf.minX), height: cf.height)
+            let rightHalf = CGRect(x: mid, y: cf.minY, width: max(1, cf.maxX - mid), height: cf.height)
+            return (basePrimary.union(leftHalf), baseSecondary.union(rightHalf))
+        }
+        return (basePrimary.union(cf), baseSecondary)
+    }
+}
+
+/// Pure, testable geometry & lifecycle policy for the Portrait Split Keyboard Workspace.
+public enum OPDPortraitSplitPolicy {
+    public static func isActive(
+        enabled: Bool,
+        isLoginWindow: Bool,
+        isLockScreen: Bool,
+        screenSize: CGSize,
+        isDockedMode: Bool
+    ) -> Bool {
+        guard enabled, !isLoginWindow, !isLockScreen, isDockedMode else { return false }
+        return screenSize.height >= screenSize.width && screenSize.height > 0
+    }
+
+    public static func dockedHeight(in screenFrame: CGRect) -> CGFloat {
+        guard screenFrame.height > 0 else { return 316.0 }
+        return min(316.0, max(240.0, screenFrame.height * 0.34)).rounded()
+    }
+
+    public static func drawerWindowFrame(
+        above keyboardFrame: CGRect,
+        screenFrame: CGRect,
+        cardHeight: CGFloat = 42.0,
+        bleed: CGFloat = 6.0,
+        gap: CGFloat = 4.0
+    ) -> CGRect {
+        let maxW = max(120.0, screenFrame.width - 16.0)
+        let minW = min(300.0, maxW)
+        let cardW = round(min(max(minW, keyboardFrame.width - 16.0), maxW))
+        let winW = cardW + bleed * 2.0
+        let winH = cardHeight + bleed * 2.0
+        let x = round(min(max(screenFrame.minX + 2.0, keyboardFrame.midX - winW * 0.5),
+                          max(screenFrame.minX + 2.0, screenFrame.maxX - winW - 2.0)))
+        let rawY = keyboardFrame.maxY + gap - bleed
+        let maxY = max(screenFrame.minY, screenFrame.maxY - winH - 2.0)
+        let y = round(min(max(screenFrame.minY, rawY), maxY))
+        return CGRect(x: x, y: y, width: winW, height: winH)
+    }
+
+    /// Auto-hide (`!manual && !force`) is suppressed while Compose Bar is open/committing
+    /// or Portrait Split Workspace is active; `force: true` (stop / lock screen) ALWAYS hides.
+    public static func shouldSuppressHide(
+        manual: Bool,
+        force: Bool,
+        composeVisible: Bool,
+        composePendingCommit: Bool,
+        portraitSplitActive: Bool
+    ) -> Bool {
+        if force || manual { return false }
+        return composeVisible || composePendingCommit || portraitSplitActive
+    }
+}
+
+/// Pure, testable cancellation & safety gate for Compose Bar asynchronous paste/return commits.
+public struct OPDComposeCommitGate: Equatable, Sendable {
+    public private(set) var activeToken: UInt64 = 0
+    public private(set) var pendingTargetPID: Int32 = 0
+
+    public init() {}
+
+    @discardableResult
+    public mutating func beginCommit(targetPID: Int32) -> UInt64 {
+        activeToken &+= 1
+        pendingTargetPID = targetPID
+        return activeToken
+    }
+
+    public mutating func cancel() {
+        activeToken &+= 1
+        pendingTargetPID = 0
+    }
+
+    /// Returns true ONLY when the commit token is still current, the target app actually
+    /// regained foreground focus, and no security boundary (lock/password/secure-input/reopened bar) tripped.
+    public func canEmitPaste(
+        token: UInt64,
+        appResigned: Bool,
+        frontmostPID: Int32,
+        targetTerminated: Bool,
+        isLockScreen: Bool,
+        isSecureInput: Bool,
+        isPasswordField: Bool,
+        isComposeBarOpen: Bool
+    ) -> Bool {
+        guard token != 0, token == activeToken else { return false }
+        guard appResigned, !targetTerminated else { return false }
+        guard !isLockScreen, !isSecureInput, !isPasswordField, !isComposeBarOpen else { return false }
+        guard pendingTargetPID > 0, frontmostPID == pendingTargetPID else { return false }
+        return true
+    }
+}
+
 // MARK: - 6. WCAG 2.1 Contrast Math & Shared Liquid Glass Palette Tokens
 
 public struct OPDRGBA: Equatable, Sendable {
