@@ -279,7 +279,7 @@ final class DuoBarInput {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.removeMouseEdgeBridge()
             }
         }
