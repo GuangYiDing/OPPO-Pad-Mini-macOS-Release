@@ -9,6 +9,7 @@
 #import <IOKit/IOKitLib.h>
 #import <IOKit/IOMessage.h>
 #import <IOKit/hid/IOHIDManager.h>
+#import <IOKit/hidsystem/IOHIDParameter.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <objc/message.h>
 
@@ -480,33 +481,39 @@ static void onHidDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDevic
     }
 }
 
-static BOOL isSelfVirtualKeyboard(IOHIDDeviceRef dev) {
+// IOHIDUserDevice also backs physical Bluetooth devices. Classify each keyboard
+// by its properties, without requiring a particular driver, vendor or transport.
+static BOOL shouldIgnoreKeyboard(IOHIDDeviceRef dev) {
     if (!dev) return YES;
-    CFTypeRef vidRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDVendorIDKey));
-    CFTypeRef pidRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductIDKey));
-    int vid = 0, pid = 0;
-    if (vidRef && CFGetTypeID(vidRef) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)vidRef, kCFNumberIntType, &vid);
-    if (pidRef && CFGetTypeID(pidRef) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)pidRef, kCFNumberIntType, &pid);
-    if (vid == 0x0627 && pid == 0x0001) return YES;
-    // Exclude OPPO Pencil 3 BLE HOGP descriptor (F21 double-tap button, not a typing keyboard).
-    if (vid == 0x00d2 && pid == 0x0580) return YES;
-    CFTypeRef prodRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
-    if (prodRef && CFGetTypeID(prodRef) == CFStringGetTypeID()) {
-        if (CFStringCompare((CFStringRef)prodRef, CFSTR("OPD2515 Virtual Keyboard"), 0) == kCFCompareEqualTo) {
-            return YES;
-        }
-        CFRange penRange = CFStringFind((CFStringRef)prodRef, CFSTR("OPPO Pencil"), kCFCompareCaseInsensitive);
-        if (penRange.location != kCFNotFound) {
-            return YES;
-        }
-    }
-    return NO;
+    auto number = [dev](CFStringRef key) -> NSNumber * {
+        id value = (__bridge id)IOHIDDeviceGetProperty(dev, key);
+        return [value isKindOfClass:NSNumber.class] ? value : nil;
+    };
+    if (number(CFSTR(kIOHIDBuiltInKey)).boolValue ||
+        number(CFSTR(kIOHIDVirtualHIDevice)).boolValue) return YES;
+
+    id transport = (__bridge id)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDTransportKey));
+    if ([transport isKindOfClass:NSString.class] &&
+        [transport caseInsensitiveCompare:@(kIOHIDTransportVirtualValue)] == NSOrderedSame) return YES;
+
+    // OPD's virtual keyboard advertises USB. The Pencil's F21 button advertises a keyboard.
+    NSInteger vid = number(CFSTR(kIOHIDVendorIDKey)).integerValue;
+    NSInteger pid = number(CFSTR(kIOHIDProductIDKey)).integerValue;
+    if ((vid == 0x0627 && pid == 0x0001) || (vid == 0x00d2 && pid == 0x0580)) return YES;
+
+    // Some remappers expose USB without a virtual flag. Match explicit keyboard
+    // names only, leaving unknown devices and unrelated product names alone.
+    NSString *product = (__bridge NSString *)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
+    if (![product isKindOfClass:NSString.class]) return NO;
+    return [product rangeOfString:@"OPPO Pencil" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+           [product rangeOfString:@"(?i)\\bvirtual[ _-]*(?:hid[ _-]*)?keyboard\\b"
+                          options:NSRegularExpressionSearch].location != NSNotFound;
 }
 
 static void onExtKbdMatched(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
     (void)res; (void)sender;
     OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
-    if (!self || isSelfVirtualKeyboard(dev)) return;
+    if (!self || shouldIgnoreKeyboard(dev)) return;
     [self handleExternalKeyboardDevice:dev added:YES];
 }
 
@@ -2076,7 +2083,7 @@ static void onTouchScreenRemoved(void *ctx, IOReturn res, void *sender, IOHIDDev
 }
 
 // -----------------------------------------------------------------------------
-// External Physical Keyboard Monitor (excludes self 0x0627:0x0001, zero polling)
+// External Physical Keyboard Monitor (zero polling)
 // -----------------------------------------------------------------------------
 - (void)setupExternalKeyboardMonitor {
     _extKbdMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
@@ -2098,7 +2105,7 @@ static void onTouchScreenRemoved(void *ctx, IOReturn res, void *sender, IOHIDDev
             std::vector<IOHIDDeviceRef> arr((size_t)cnt, NULL);
             CFSetGetValues(devs, (const void **)arr.data());
             for (IOHIDDeviceRef d : arr) {
-                if (d && !isSelfVirtualKeyboard(d)) {
+                if (!shouldIgnoreKeyboard(d)) {
                     [_extKbdSet addObject:[NSValue valueWithPointer:d]];
                 }
             }
