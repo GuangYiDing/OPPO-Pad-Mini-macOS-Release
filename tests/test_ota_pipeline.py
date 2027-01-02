@@ -438,8 +438,16 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
                         self.assertIsNone(daemon.poll())
                         try:
                             with socket.socket(socket.AF_UNIX) as client:
-                                client.settimeout(5)
+                                client.settimeout(20)
                                 client.connect(str(socket_path))
+                                # The configured default is Next, but this boot is still on Stable.
+                                client.sendall(b'{"cmd":"duo-bar-get"}\n')
+                                with client.makefile("rb") as response:
+                                    reply = json.loads(response.readline())
+                                self.assertTrue(reply["ok"], reply)
+                                self.assertEqual(reply["command"], "duo-bar-get")
+                                self.assertEqual(reply["data"]["slot"], "stable")
+                                self.assertTrue(reply["data"]["checkedWrites"])
                             break
                         except (FileNotFoundError, ConnectionRefusedError):
                             if time.monotonic() >= deadline:
