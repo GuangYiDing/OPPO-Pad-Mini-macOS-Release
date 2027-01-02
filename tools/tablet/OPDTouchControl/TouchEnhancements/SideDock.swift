@@ -368,6 +368,9 @@ final class OPDSideDockController: ObservableObject {
     func setHardwareScreenOff(_ off: Bool) {
         guard hardwareScreenOff != off else { return }
         hardwareScreenOff = off
+        if off {
+            desktopServices?.cancelMenu()
+        }
         if !lockScreenHosted { reconcile() }
     }
 
@@ -747,6 +750,7 @@ final class OPDSideDockController: ObservableObject {
     private var canUseDesktopActions: Bool {
         guard hardwareDuoOverlayVisible, activeMode == .desktop, desktopRunning,
               !isLoginWindowSession, onConsoleSession, !lockScreenHosted,
+              !hardwareScreenOff, !screensAsleep,
               !IsSecureEventInputEnabled(), !OPDCurtainLockController.shared.isLocked else { return false }
         return OPDSessionLockSnapshot.fromCGSessionDictionary(
             CGSessionCopyCurrentDictionary() as? [String: Any]

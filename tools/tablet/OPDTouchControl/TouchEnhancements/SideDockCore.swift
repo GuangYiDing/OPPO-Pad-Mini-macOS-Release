@@ -113,6 +113,14 @@ final class OPDSerialLatestTaskGate: @unchecked Sendable {
         replacePending(with: nil)
     }
 
+    /// Synchronously cancel reserved and in-flight operations when the hardware
+    /// panel turns off, even if Aqua remains unlocked without workspace sleep.
+    func handleHardwareScreenEdge(screenOff: Bool) {
+        if screenOff {
+            cancelAll()
+        }
+    }
+
     private func replacePending(with ticket: Ticket?) {
         let previous = lock.withLock {
             pending = ticket
@@ -194,6 +202,18 @@ enum DuoSystemMenu: String, Sendable {
     case clock = "com.apple.menuextra.clock"
     case wifi = "com.apple.menuextra.wifi"
     case battery = "com.apple.menuextra.battery"
+}
+
+/// Pre-dispatch guard for desktop system-menu AX operations.
+struct DuoSystemMenuDispatchGuard: Equatable, Sendable {
+    var secureInputEnabled: Bool = false
+    var curtainLocked: Bool = false
+    var hardwareScreenOff: Bool = false
+    var onConsoleUnlocked: Bool = true
+
+    var allowsDispatch: Bool {
+        !secureInputEnabled && !curtainLocked && !hardwareScreenOff && onConsoleUnlocked
+    }
 }
 
 enum DuoDesktopButton: String, CaseIterable, Hashable, Sendable {

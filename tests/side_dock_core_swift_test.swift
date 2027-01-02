@@ -1723,6 +1723,92 @@ struct SideDockCoreTest {
         let healthyResult = await healthy.result
         check(result.isCancelled && healthyResult.succeeded,
               "a pre-cancelled caller must not supersede an active tap")
+
+        // Hardware true screen-off while Aqua stays unlocked (no workspace sleep notification):
+        actor MenuDispatchState {
+            var guardState = DuoSystemMenuDispatchGuard(
+                secureInputEnabled: false,
+                curtainLocked: false,
+                hardwareScreenOff: false,
+                onConsoleUnlocked: true
+            )
+            var performedActions = 0
+
+            func setHardwareScreenOff(_ off: Bool) { guardState.hardwareScreenOff = off }
+            func allowsDispatch() -> Bool { guardState.allowsDispatch }
+            func performIfAllowed() throws {
+                guard guardState.allowsDispatch else { throw CancellationError() }
+                performedActions += 1
+            }
+        }
+        let menuState = MenuDispatchState()
+        check(await menuState.allowsDispatch(), "awake unlocked desktop permits system menu dispatch")
+
+        // 1) A reserved menu press that has not started running must be cancelled immediately.
+        let reservedBeforeDark = gate.reserve()
+        gate.handleHardwareScreenEdge(screenOff: true)
+        let reservedDarkResult = await Task {
+            try await gate.run(ticket: reservedBeforeDark) {
+                try await menuState.performIfAllowed()
+            }
+        }.result
+        let reservedDarkCount = await menuState.performedActions
+        check(reservedDarkResult.isCancelled && reservedDarkCount == 0,
+              "hardware screen-off cancels a reserved menu action before it starts")
+
+        // 2) An in-flight AX menu lookup must be cancelled on the hardware screen-off edge
+        //    AND blocked by the final pre-dispatch guard so AXUIElementPerformAction never runs.
+        let axStarted = Latch()
+        let axDone = Latch()
+        let inFlightTicket = gate.reserve()
+        let inFlight = Task {
+            try await gate.run(ticket: inFlightTicket) {
+                await axStarted.release()
+                await axDone.wait()
+                try Task.checkCancellation()
+                try await menuState.performIfAllowed()
+            }
+        }
+        await axStarted.wait()
+        await menuState.setHardwareScreenOff(true)
+        gate.handleHardwareScreenEdge(screenOff: true)
+        await axDone.release()
+        let inFlightResult = await inFlight.result
+        let inFlightCount = await menuState.performedActions
+        check(inFlightResult.isCancelled && inFlightCount == 0,
+              "hardware screen-off cancels in-flight menu lookup before AX action performs")
+        check(!(await menuState.allowsDispatch()),
+              "final pre-dispatch guard rejects system menu action while hardware screen is off")
+
+        // 3) Even without edge cancellation arriving first, the final pre-dispatch guard blocks dark dispatch.
+        let darkGuardResult = await Task {
+            try await gate.run {
+                try await menuState.performIfAllowed()
+            }
+        }.result
+        let darkGuardCount = await menuState.performedActions
+        check(darkGuardResult.isCancelled && darkGuardCount == 0,
+              "final pre-dispatch guard alone blocks AX action when hardware panel is already off")
+
+        // 4) Hardware wake edge does not cancel an active menu lookup and restores dispatch.
+        await menuState.setHardwareScreenOff(false)
+        let wakeStarted = Latch()
+        let wakeDone = Latch()
+        let awakeTask = Task {
+            try await gate.run {
+                await wakeStarted.release()
+                await wakeDone.wait()
+                try Task.checkCancellation()
+                try await menuState.performIfAllowed()
+            }
+        }
+        await wakeStarted.wait()
+        gate.handleHardwareScreenEdge(screenOff: false)
+        await wakeDone.release()
+        let awakeResult = await awakeTask.result
+        let awakeCount = await menuState.performedActions
+        check(awakeResult.succeeded && awakeCount == 1,
+              "hardware wake edge preserves active menu lookup and permits dispatch")
     }
 
     private static func testDisplayTopology() {

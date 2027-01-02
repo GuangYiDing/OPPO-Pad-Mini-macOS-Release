@@ -42,10 +42,13 @@ actor OPDSideDockMenuBar {
         try Task.checkCancellation()
         guard AXIsProcessTrusted() else { throw Failure.permission }
         let session = OPDSessionLockSnapshot.fromCGSessionDictionary(CGSessionCopyCurrentDictionary() as? [String: Any])
-        guard !IsSecureEventInputEnabled(),
-              !OPDCurtainLockController.shared.isLocked,
-              session == .valid(onConsole: true, screenIsLocked: false)
-        else { throw Failure.protected }
+        let dispatchGuard = DuoSystemMenuDispatchGuard(
+            secureInputEnabled: IsSecureEventInputEnabled(),
+            curtainLocked: OPDCurtainLockController.shared.isLocked,
+            hardwareScreenOff: OPDCurtainLockController.shared.isHardwareScreenOff,
+            onConsoleUnlocked: session == .valid(onConsole: true, screenIsLocked: false)
+        )
+        guard dispatchGuard.allowsDispatch else { throw Failure.protected }
         let agents = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent")
             .filter { !$0.isTerminated && $0.processIdentifier > 0 }
         guard agents.count == 1 else { throw Failure.unavailable }
@@ -59,6 +62,11 @@ actor OPDSideDockMenuBar {
     /// Synchronously cancels any in-flight menu-bar press.
     nonisolated func cancelAll() {
         pressGate.cancelAll()
+    }
+
+    /// Synchronously cancels reserved and in-flight menu-bar presses on hardware screen-off.
+    nonisolated func handleHardwareScreenEdge(screenOff: Bool) {
+        pressGate.handleHardwareScreenEdge(screenOff: screenOff)
     }
 
     nonisolated func press(_ item: DuoSystemMenu, ticket: OPDSerialLatestTaskGate.Ticket) async throws {

@@ -713,6 +713,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         let screen = OPDCurtainLockController.shared
         screen.onHardwareScreenChanged = { [weak self] screenOff in
             guard let self else { return }
+            OPDSideDockMenuBar.opener.handleHardwareScreenEdge(screenOff: screenOff)
             self.kbdController?.handleHardwareScreenEdge(screenOff: screenOff)
             if !Self.isLoginWindowSession {
                 self.store.windowLayout.sideDock.setHardwareScreenOff(screenOff)
@@ -1016,12 +1017,15 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         dock.onSystemMenu = { [weak self] item in
-            guard let self, !OPDCurtainLockController.shared.isLocked else { return }
+            guard let self,
+                  !OPDCurtainLockController.shared.isLocked,
+                  !OPDCurtainLockController.shared.isHardwareScreenOff else { return }
             let opener = OPDSideDockMenuBar.opener
             let ticket = opener.reservePress()
             self.panelController?.hide()
             Task { @MainActor [weak self] in
-                guard !OPDCurtainLockController.shared.isLocked else { return }
+                guard !OPDCurtainLockController.shared.isLocked,
+                      !OPDCurtainLockController.shared.isHardwareScreenOff else { return }
                 do {
                     try await opener.press(item, ticket: ticket)
                 } catch is CancellationError {
@@ -1030,6 +1034,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                     return
                 } catch {
                     guard !OPDCurtainLockController.shared.isLocked,
+                          !OPDCurtainLockController.shared.isHardwareScreenOff,
                           self?.sessionLockSnapshot() == .valid(onConsole: true, screenIsLocked: false) else { return }
                     self?.hudController?.show(content: OPDHUDContent(
                         icon: "menubar.rectangle", title: item.title, subtitle: error.localizedDescription
