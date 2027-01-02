@@ -75,6 +75,8 @@ static opd2515_disp::FaultRun gFaultRun;
 constexpr uint32_t kFsrFault = 0x1feu, kPanelStride = 6720u, kFlushMask = 3u, kCtl0FlushOff = 0x20018u, kRecAddr = 0x4cu, kRecStride = 0x5cu, kVigRec0[2] = {0x2d000u, 0x36000u};
 struct Direct { volatile uint8_t *mdss, *smmu; bool live; uint32_t flipCount, lastIova, lastStride, cbOff, bank, faultCount; uint32_t duoBarPx = 0, origOutXy[2] = {}; bool duoGeomApplied = false; };
 static Direct gDir;
+static bool gStopRequested = false;
+static uint8_t gUndoState = static_cast<uint8_t>(opd2515_disp::DirectUndoState::Idle);
 static volatile uint32_t gFlipHold, gColourKelvin;
 static opd2515_dispgate::Gate gMdss;
 struct MdssUse : opd2515_dispgate::Use { MdssUse() : Use(gMdss) {} };
@@ -95,7 +97,7 @@ static void mmioWr32(volatile uint8_t *base, uint32_t off, uint32_t v) {
 static void arefSet(bool) { point(); }
 [[maybe_unused]] static void noteFlip() {}   // a driver that counts the pictures for the refresh rate calls it here
 static int sm8845_usbcon_printf(const char *, ...) { return 0; }
-static void opd2515_dpu_direct_undo(void) { CHECK(!gLockMemory.held); gDir.live = false; }
+static bool opd2515_dpu_direct_undo(void) { CHECK(!gLockMemory.held); gStopRequested = true; gDir.live = false; gUndoState = static_cast<uint8_t>(opd2515_disp::DirectUndoState::Complete); return true; }
 static bool bankTranslates(void) { return false; }
 static bool colourWrite(uint32_t) { point(); return true; }
 static void panelMaskBack(void) { point(); }
@@ -186,6 +188,8 @@ constexpr uint32_t kOld = 0x80000000u, kNew = 0x82000000u, kNewest = 0x84000000u
 static void begin() {
     static uint8_t mdss, smmu;
     gDir = {&mdss, &smmu, true, 1u, kOld, kPanelStride, 0u, 0u, 0u};
+    gStopRequested = false;
+    gUndoState = static_cast<uint8_t>(opd2515_disp::DirectUndoState::Idle);
     screen = {};
     gDuo = {};
     gFlipHold = 0u;

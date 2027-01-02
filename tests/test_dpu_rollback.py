@@ -38,15 +38,14 @@ class DpuRollbackTests(unittest.TestCase):
                 for name in ("kPanelWidth", "kPanelHeight", "kRecSize", "kRecXy", "kRecOutSize", "kRecOutXy", "kDuoIova")
             ) + cut(probe, "constexpr uint32_t kDuoPipeOff", "\n\n"),
             "DPU_OVERLAY\n": cut(probe, "struct DuoOverlayState {", "\nstatic volatile uint32_t gFlipHold")
-            + cut(probe, "static bool flipsHeld(void) {", "\n// Before a flip of either display")
-            + cut(probe, "static void flipsBack(", "\nbool opd2515_dpu_flushed(")
+            + cut(probe, "static bool flipsHeld(void) {", "\nbool opd2515_dpu_flushed(")
             + cut(probe, "static void retryPanelRollback(void) {", "\nbool dpoEmergencyKill")
-            + cut(probe, "bool opd2515_dpu_duo_buffer_ready(void) {", "\nvoid opd2515_dpu_duo_get_stats("),
+            + cut(probe, "bool opd2515_dpu_duo_map_buffer(", "\nvoid opd2515_dpu_duo_get_stats("),
             "DPU_ROLLBACK_PIPES\n": cut(probe, "static void restoreFullGeometry() {", "\nstatic volatile uint32_t gProbeBusy"),
             "DPO_SWITCH\n": cut(probe, "bool dpoFlipHalfLocked(", "\n__attribute__")
             + cut(probe, "static void dpoSwitchToBarsLocked(", "\nvoid dpoWatchThread("),
             "DPO_STOP\n": cut(probe, "bool dpoEmergencyKill(bool emergency) {", "\nvoid dpoPrintStatus"),
-            "DPU_ROLLBACK_UNDO\n": cut(probe, "static void undoScanout(bool emergency) {", "\nint opd2515_dpu_vblank_register("),
+            "DPU_ROLLBACK_UNDO\n": cut(probe, "static bool undoScanout(bool emergency) {", "\nint opd2515_dpu_vblank_register("),
         }.items():
             self.assertEqual(test.count("\n" + name), 1, name)
             test = test.replace("\n" + name, "\n" + text)

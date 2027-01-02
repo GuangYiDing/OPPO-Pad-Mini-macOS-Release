@@ -484,6 +484,7 @@ nld_patches = [
         'extern bool opd2515_gpu_agx_up(void);\n'
         'extern bool opd2515_dpu_direct_start(void);\n'
         'extern bool opd2515_dpu_flip(uint32_t iova, uint32_t stride);\n'
+        'extern bool opd2515_dpu_direct_undo_pending(void);\n'
         'extern bool opd2515_dpu_flushed(void);\n'
         'extern bool opd2515_dpu_set_fps(uint32_t hz);\n'
         'extern uint32_t opd2515_dpu_get_fps(void);\n'
@@ -873,8 +874,9 @@ nld_patches = [
         '    }',
         '    void flip(uint32_t iova,uint32_t stride) {\n'
         '        shownStride=stride;\n'
-        '        if(!opd2515_dpu_flip(iova,stride)){directOn=false;}\n'
-        '        else if(!dpout && gopHwVblank){opd2515_dpu_vblank_arm(true);}\n'
+        '        const bool accepted=opd2515_dpu_flip(iova,stride);\n'
+        '        if(opd2515_disp::directFlipFallsBackToCpu(accepted,opd2515_dpu_direct_undo_pending())){directOn=false;}\n'
+        '        else if(accepted && !dpout && gopHwVblank){opd2515_dpu_vblank_arm(true);}\n'
         '    }',
     ),
     (

@@ -73,7 +73,8 @@ bool     opd2515_dpu_direct_start(void);
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
 bool     opd2515_dpu_flip(uint32_t iova, uint32_t stride);
 bool     opd2515_dpu_flushed(void);
-void     opd2515_dpu_direct_undo(void);
+bool     opd2515_dpu_direct_undo(void);
+bool     opd2515_dpu_direct_undo_pending(void);
 bool     opd2515_dpu_set_fps(uint32_t hz);
 bool     opd2515_dpu_in_fps_switch_guard(void);
 uint32_t opd2515_dpu_get_fps(void);
@@ -287,6 +288,7 @@ struct DirectState {
 };
 static DirectState gDir;
 static bool gStopRequested = false;
+static uint8_t gUndoState = static_cast<uint8_t>(opd2515_disp::DirectUndoState::Idle);
 static opd2515_disp::FaultRun gFaultRun = {};   // under gCb3Lock
 static_assert(opd2515_disp::kFaultClean >= kSlots, "a bad slot has to come back before its faults are forgotten");
 
@@ -1716,9 +1718,10 @@ int opd2515DpuUsbconCmd(const char *line) {
         return 1;
     }
     if (strcmp(arg, "direct off") == 0) {
-        opd2515_dpu_direct_undo();
-        sm8845_usbcon_printf("\r\n[dpu] direct scanout rolled back to the boot framebuffer, CB%u %s\r\n", gDir.bank,
-                             bankTranslates() ? "translation left on" : "SCTLR as found");
+        const bool done = opd2515_dpu_direct_undo();
+        sm8845_usbcon_printf("\r\n[dpu] direct scanout %s, CB%u %s\r\n",
+                             done ? "rolled back to the boot framebuffer" : "rollback pending (waiting for VBlank exit)",
+                             gDir.bank, bankTranslates() ? "translation left on" : "SCTLR as found");
         return 1;
     }
     if (strcmp(arg, "colour") == 0 || strncmp(arg, "colour ", 7) == 0) {
@@ -2046,11 +2049,14 @@ bool opd2515_dpu_direct_start(void) {
 }
 
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
-    if (!gDir.live || slot >= kSlots || count == 0u || count > (kSlotBytes / 4096u)) {
+    if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) ||
+        slot >= kSlots || count == 0u || count > (kSlotBytes / 4096u)) {
         return 0u;
     }
     if (gCb3Lock) IOLockLock(gCb3Lock);
-    if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {
         if (gCb3Lock) IOLockUnlock(gCb3Lock);
         return 0u;
     }
@@ -2066,6 +2072,11 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
 }
 
 static bool flipsHeld(void) { return __atomic_load_n(&gFlipHold, __ATOMIC_SEQ_CST) != 0u; }
+
+static bool directSubmissionsOpen(void) {
+    return __atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE);
+}
 
 static bool isDuoFault(uint32_t low, uint32_t high) {
     return !high && low >= kDuoIova && low - kDuoIova < opd2515_duo::kDuoPixelTotalBytes;
@@ -2266,17 +2277,27 @@ static bool faultsRun(uint32_t *found = nullptr) {
 
 bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
     const MdssUse use;
-    if (!gDir.live) return false;
+    if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) return false;
+    if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&gUndoState, __ATOMIC_ACQUIRE) ==
+            static_cast<uint8_t>(opd2515_disp::DirectUndoState::Pending)) {
+            (void)opd2515_dpu_direct_undo();
+        }
+        return false;
+    }
     if (use.ok && !flipsHeld() && faultsRun()) {   // held: nothing goes to the pipes, the next one that does looks
         sm8845_usbcon_printf("\r\n[dpu] DIRECT FAULT on flip #%u: too many faults, %u since the start -> rolling back to CPU copy\r\n",
                              gDir.flipCount, gDir.faultCount);
-        opd2515_dpu_direct_undo();
-        if (bankTranslates())
+        const bool done = opd2515_dpu_direct_undo();
+        if (!done) {
+            sm8845_usbcon_printf("\r\n[dpu] rollback pending: waiting for VBlank callback to exit before CPU fallback\r\n");
+        } else if (bankTranslates()) {
             sm8845_usbcon_printf("\r\n[dpu] CB%u translation left on: the pipes did not take the boot framebuffer\r\n", gDir.bank);
+        }
         return false;
     }
     if (gCb3Lock) IOLockLock(gCb3Lock);
-    const bool live = gDir.live;   // opd2515_dpu_direct_undo() may have come while this waited: the pipes are the boot picture's then
+    const bool live = directSubmissionsOpen();   // opd2515_dpu_direct_undo() may have come while this waited
     if (live) flipLocked(iova, stride);
     if (gCb3Lock) IOLockUnlock(gCb3Lock);
     return live;
@@ -2295,20 +2316,25 @@ static void flipsBack(const uint32_t *seen = nullptr) {
             gRollbackPending = false;
         }
     }
-    if (gDir.live && gDir.lastIova && (!seen || gDir.flipCount != *seen)) flipLocked(gDir.lastIova, gDir.lastStride);
-    if (gDir.live && gDuo.wantEnabled && gDuo.mapped) {
+    if (directSubmissionsOpen() && gDir.lastIova && (!seen || gDir.flipCount != *seen)) flipLocked(gDir.lastIova, gDir.lastStride);
+    if (directSubmissionsOpen() && gDuo.wantEnabled && gDuo.mapped) {
         if (gDuo.hwActive) gDuo.restorePending = true;
         __atomic_store_n(&gDuo.hwActive, false, __ATOMIC_RELAXED);
         (void)duoApplyOverlayLocked(gDuo.curBufIdx);
-    } else if (gDir.live && gDuo.restorePending) {
+    } else if (directSubmissionsOpen() && gDuo.restorePending) {
         duoDisableOverlayLocked();
     }
     if (gCb3Lock) IOLockUnlock(gCb3Lock);
 }
 
 bool opd2515_dpu_flushed(void) {
+    if (__atomic_load_n(&gUndoState, __ATOMIC_ACQUIRE) ==
+            static_cast<uint8_t>(opd2515_disp::DirectUndoState::Pending) &&
+        __atomic_load_n(&gVblank.inFlightIsr, __ATOMIC_ACQUIRE) == 0u) {
+        (void)opd2515_dpu_direct_undo();
+    }
     const MdssUse use;
-    if (!gDir.live || !gDir.mdss || !use.ok) return true;
+    if (!directSubmissionsOpen() || !gDir.mdss || !use.ok) return true;
     // While panel is in DSI ULPS during the initial 3 s lock-transition grace window,
     // DPU scanout is halted (no TE to clear CTL_FLUSH), so retire immediately to let
     // SACSwitchToLoginWindow() + OPDUnlockPlugin render the lock UI before wake.
@@ -2327,8 +2353,15 @@ bool dpoEmergencyKill(bool emergency);
 
 // Drain all submitters before restoring the bank. The reboot hook must not
 // wait for a lock owned by a CPU already stopped by the kernel.
-static void undoScanout(bool emergency) {
+static bool undoScanout(bool emergency) {
     __atomic_store_n(&gStopRequested, true, __ATOMIC_RELEASE);
+    if (!emergency) {
+        uint8_t idle = static_cast<uint8_t>(opd2515_disp::DirectUndoState::Idle);
+        (void)__atomic_compare_exchange_n(
+            &gUndoState, &idle,
+            static_cast<uint8_t>(opd2515_disp::DirectUndoState::Pending),
+            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
     if (emergency) {
         // A stopped core may own the IRQ lock or be inside the callback.
         // Keep the bank translating if either half of the barrier fails.
@@ -2336,7 +2369,7 @@ static void undoScanout(bool emergency) {
         auto *spin = gVblankSpinLock;
         if (spin && !IOSimpleLockTryLock(spin)) {
             (void)ml_set_interrupts_enabled(irq);
-            return;
+            return false;
         }
         __atomic_store_n(&gVblank.suspended, 1u, __ATOMIC_RELEASE);
         if (__atomic_load_n(&gVblank.attached, __ATOMIC_ACQUIRE)) {
@@ -2344,19 +2377,19 @@ static void undoScanout(bool emergency) {
         }
         if (spin) IOSimpleLockUnlock(spin);
         (void)ml_set_interrupts_enabled(irq);
-        if (!opd2515_disp::vblankDrainInFlight(&gVblank, 1000u)) return;
+        if (!opd2515_disp::vblankDrainInFlight(&gVblank, 1000u)) return false;
     } else if (!opd2515_disp::vblankSuspendAndDrain(&gVblank)) {
-        return;
+        return false;
     }
     // Stop the external submitters in the same lock order as their worker:
     // DPO -> flip -> CB3. Lost locks on a stopped CPU leave translation intact.
-    if (!dpoEmergencyKill(emergency) || !gCb3Lock) return;
+    if (!dpoEmergencyKill(emergency) || !gCb3Lock) return false;
     // AOD owns the pipes between aodTake and aodGive even when it drops CB3.
     // Its panel lock also serializes power save/restore with this rollback.
     auto *panelLock = gDsiLock;
     if (panelLock) {
         if (emergency) {
-            if (!IOLockTryLock(panelLock)) return;
+            if (!IOLockTryLock(panelLock)) return false;
         } else {
             IOLockLock(panelLock);
         }
@@ -2366,13 +2399,14 @@ static void undoScanout(bool emergency) {
         ~ReleasePanel() { if (lock) IOLockUnlock(lock); }
     } panel{panelLock};
     if (emergency) {
-        if (!IOLockTryLock(gCb3Lock)) return;
+        if (!IOLockTryLock(gCb3Lock)) return false;
     } else {
         IOLockLock(gCb3Lock);
     }
     if (!__atomic_exchange_n(&gDir.live, false, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&gUndoState, static_cast<uint8_t>(opd2515_disp::DirectUndoState::Complete), __ATOMIC_RELEASE);
         IOLockUnlock(gCb3Lock);
-        return;
+        return true;
     }
     gDuo.wantEnabled = false;
     struct UnlockOnExit {
@@ -2385,12 +2419,16 @@ static void undoScanout(bool emergency) {
     if (!use.ok) {
         gRollbackPending = true;
         duoDisableOverlayLocked();
-        return;
+        __atomic_store_n(&gUndoState, static_cast<uint8_t>(opd2515_disp::DirectUndoState::Complete), __ATOMIC_RELEASE);
+        return true;
     }
     arefEnd(); // first: the flush below is only taken over with the next transfer, and the wait for it ends after 30 ms
     const uint32_t frame = gDir.mdss ? mmioRd32(gDir.mdss, kIntf1Frame) : 0u;
     const bool left = gDir.mdss && pipesToPanel(true);
-    if (!gDir.smmu || !gDir.cbOff) return;
+    if (!gDir.smmu || !gDir.cbOff) {
+        __atomic_store_n(&gUndoState, static_cast<uint8_t>(opd2515_disp::DirectUndoState::Complete), __ATOMIC_RELEASE);
+        return true;
+    }
     // Without translation the scan-out addresses are the firmware's memory, so it goes off only once nothing reads them: the pipes took the
     // boot loader's framebuffer, or the panel sleeps (asleep or in ULPS), no frame went out during the wait, and the next one takes it at its
     // start. While FSR holds a fault the fetches after it are terminated (SCTLR.HUPCF is clear) and a frame can stop part-way, so a counter
@@ -2404,10 +2442,19 @@ static void undoScanout(bool emergency) {
         // the fetches after it, and the panel may stay dark until the restart.
         mmioWr32(gDir.smmu, gDir.cbOff + 0x58u, mmioRd32(gDir.smmu, gDir.cbOff + 0x58u));
     }
+    __atomic_store_n(&gUndoState, static_cast<uint8_t>(opd2515_disp::DirectUndoState::Complete), __ATOMIC_RELEASE);
+    return true;
 }
 
-void opd2515_dpu_direct_undo(void) { undoScanout(false); }
-static void undoScanoutForReset() { undoScanout(true); }
+bool opd2515_dpu_direct_undo(void) { return undoScanout(false); }
+static void undoScanoutForReset() { (void)undoScanout(true); }
+
+bool opd2515_dpu_direct_undo_pending(void) {
+    return __atomic_load_n(&gUndoState, __ATOMIC_ACQUIRE) ==
+               static_cast<uint8_t>(opd2515_disp::DirectUndoState::Pending) ||
+           (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE));
+}
 
 int opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx) {
     return opd2515_disp::vblankRegister(&gVblank, cb, ctx);
@@ -2658,7 +2705,7 @@ static bool aodTake(opd2515_aod::Picture *theirs) {
     __atomic_store_n(&gFlipHold, 1u, __ATOMIC_SEQ_CST);
     const bool drained = flipsOut();
     if (gCb3Lock) IOLockLock(gCb3Lock);
-    const bool ours = drained && gDir.live;
+    const bool ours = drained && directSubmissionsOpen();
     *theirs = {gDir.lastIova, gDir.lastStride};
     if (ours && gDir.duoBarPx) {
         duoDisableOverlayLocked();
@@ -3139,7 +3186,7 @@ bool opd2515_dpu_duo_map_buffer(const uint64_t *pages, uint32_t count) {
     if (!gCb3Lock || !pages || count != 512u) return false;
     IOLockLock(gCb3Lock);
     const MdssUse use;
-    if (!use.ok || !__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) {
+    if (!use.ok || !directSubmissionsOpen()) {
         IOLockUnlock(gCb3Lock);
         return false;
     }
@@ -3161,7 +3208,7 @@ bool opd2515_dpu_duo_buffer_ready(void) {
     if (!gCb3Lock) return false;
     IOLockLock(gCb3Lock);
     const MdssUse use;
-    const bool ready = use.ok && __atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE) &&
+    const bool ready = use.ok && directSubmissionsOpen() &&
         !flipsHeld() && gDir.mdss && !(mmioRd32(gDir.mdss, kCtl0FlushOff) & kDuoFlushPipes);
     IOLockUnlock(gCb3Lock);
     return ready;
@@ -3170,7 +3217,7 @@ bool opd2515_dpu_duo_buffer_ready(void) {
 bool opd2515_dpu_duo_present(uint32_t bufIdx, bool enable) {
     if (!gCb3Lock) return false;
     IOLockLock(gCb3Lock);
-    if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE) || gDir.duoBarPx == 0u) {
+    if (!directSubmissionsOpen() || gDir.duoBarPx == 0u) {
         IOLockUnlock(gCb3Lock);
         return false;
     }
@@ -3578,6 +3625,11 @@ void dpoWatchThread(void *, wait_result_t) {
     for (;;) {
         const uint32_t quietMs = opd2515_quiet_delay_ms(16u);
         IOSleep(quietMs != 0u ? quietMs : 100u);
+        if (__atomic_load_n(&gUndoState, __ATOMIC_ACQUIRE) ==
+                static_cast<uint8_t>(opd2515_disp::DirectUndoState::Pending) &&
+            __atomic_load_n(&gVblank.inFlightIsr, __ATOMIC_ACQUIRE) == 0u) {
+            (void)opd2515_dpu_direct_undo();
+        }
         idleGuard();
         panelWatch();
         const bool haveLink = opd2515_dp_get_link(&gDpo.newLink);
@@ -3723,11 +3775,14 @@ void opd2515_dpout_start(void) {
 }
 
 uint32_t opd2515_dpout_map_slot(unsigned slot, const uint64_t *pages, unsigned count) {
-    if (!gDir.live || slot >= kDpoDirSlots || count > kDpoPagesMax) {
+    const bool mapping = (pages != nullptr && count > 0u);
+    if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE) || slot >= kDpoDirSlots || count > kDpoPagesMax ||
+        (mapping && __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE))) {
         return 0u;
     }
     if (gCb3Lock) IOLockLock(gCb3Lock);
-    if (!gDir.live) {
+    if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE) ||
+        (mapping && __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE))) {
         if (gCb3Lock) IOLockUnlock(gCb3Lock);
         return 0u;
     }
@@ -3744,10 +3799,10 @@ uint32_t opd2515_dpout_map_slot(unsigned slot, const uint64_t *pages, unsigned c
 bool opd2515_dpout_flip(uint32_t iova, uint32_t stride,
                         uint32_t srcX, uint32_t srcY, uint32_t srcW, uint32_t srcH,
                         uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH) {
-    if (!gDpo.inited || !gDir.live || !gDir.mdss) return false;
+    if (!gDpo.inited || !directSubmissionsOpen() || !gDir.mdss) return false;
     if (stride == 0u || stride > 0xffffu || srcW == 0u || srcH == 0u || dstW == 0u || dstH == 0u) return false;
     if (gDpo.flipLock) IOLockLock(gDpo.flipLock);
-    if (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) == 0u) {
+    if (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) == 0u || !directSubmissionsOpen()) {
         if (gDpo.flipLock) IOLockUnlock(gDpo.flipLock);
         return false;
     }

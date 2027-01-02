@@ -92,10 +92,21 @@ static struct {
     uint32_t cbOff;
     bool va64, live;
     uint32_t found[7];   // TCR2, TTBR0_L, TTBR0_H, TCR, MAIR0, MAIR1, SCTLR
-    uint32_t duoBarPx = 0, lastIova = 0, lastStride = 0, flipCount = 0;
+    uint32_t bank = 3u;
+    uint32_t duoBarPx = 0, lastIova = 0, lastStride = 0, flipCount = 0, faultCount = 0;
     bool duoGeomApplied = false;
     uint32_t origOutXy[2] = {};
 } gDir;
+static opd2515_disp::FaultRun gFaultRun = {};
+constexpr uint64_t NSEC_PER_MSEC = 1000000ULL;
+static uint64_t gNowMs = 5000ULL;
+static uint64_t mach_absolute_time(void) { return gNowMs; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t * NSEC_PER_MSEC; }
+constexpr uint32_t kSlotL3Count = 1u, kDpoDirL3Count = 1u, kDpoL3Count = 1u;
+static uint64_t gDuoL3Page[512] = {};
+static uint64_t *ptPage(uint32_t) { return gDuoL3Page; }
+static uint64_t pteLeafRo(uint64_t pa) { return pa | 1ULL; }
+static void cleanDcacheRange(const void *, size_t) {}
 static opd2515_dispgate::Gate gMdss = {};
 struct MdssUse : opd2515_dispgate::Use { MdssUse() : Use(gMdss) {} };
 static volatile uint32_t native_ufs_dpu_state = 0u;
@@ -106,7 +117,7 @@ static opd2515_disp::DpuVblankState gVblank;
 using boolean_t = bool;
 constexpr bool FALSE = false;
 static bool interrupts, spinHeld, *gVblankSpinLock = &spinHeld, masked;
-static unsigned tries, pauses;
+static unsigned tries, pauses, maxPauseLimit = 1000u;
 static bool ml_set_interrupts_enabled(bool enabled) {
     const bool old = interrupts;
     interrupts = enabled;
@@ -117,10 +128,11 @@ static bool IOSimpleLockTryLock(bool *spin) {
     return IOLockTryLock(spin);
 }
 static void IOSimpleLockUnlock(bool *spin) { CHECK(!interrupts); IOLockUnlock(spin); }
-static void attachVblank() {
+static void attachVblank(unsigned pauseLimit = 1000u) {
     interrupts = true;
     spinHeld = masked = false;
     tries = pauses = 0;
+    maxPauseLimit = pauseLimit;
     gVblank.attached = 1;
     gVblank.io.lockIrqSave = [](void *) -> uintptr_t {
         CHECK(!spinHeld);   // a blocking lock here would never return
@@ -135,9 +147,10 @@ static void attachVblank() {
     gVblank.io.rdMdss = [](void *, uint32_t) { return 0u; };
     gVblank.io.wrMdss = [](void *, uint32_t, uint32_t) { CHECK(spinHeld && !interrupts); };
     gVblank.io.maskGic = [](void *, bool disable) { masked = disable; };
-    gVblank.io.pause = [](void *) { CHECK(!spinHeld && ++pauses <= 1000u); };
+    gVblank.io.pause = [](void *) { CHECK(!spinHeld && ++pauses <= maxPauseLimit); };
 }
 static bool externalOn = false, dpLocked = false, flipLockedByDP = false, gStopRequested = false;
+static uint8_t gUndoState = static_cast<uint8_t>(opd2515_disp::DirectUndoState::Idle);
 static bool latchBars, barsFreed;
 static uint32_t unmapped;
 constexpr uint32_t kDpoCtl1Off = opd2515_dpwide::kCtlOff, kDpoDirSlots = 4;
@@ -176,6 +189,9 @@ static void arefSet(bool) {}
 static bool opd2515_dpu_duo_active(void);
 bool pipesToPanel(bool);
 void restoreBank();
+bool bankTranslates();
+bool opd2515_dpu_direct_undo(void);
+bool opd2515_dpu_direct_undo_pending(void);
 DPU_OVERLAY
 DPU_ROLLBACK_PIPES
 DPU_ROLLBACK_UNDO
@@ -186,6 +202,8 @@ static void start(uint32_t fsr) {
     gSmmuRegs = {};
     gPanel = {};
     gStopRequested = false;
+    gUndoState = static_cast<uint8_t>(opd2515_disp::DirectUndoState::Idle);
+    gFaultRun = {};
     gVblank = {};
     tries = pauses = 0;
     gRollbackPending = false;
@@ -283,6 +301,46 @@ static void checkResetBarrier() {
     attachVblank();
     opd2515_dpu_direct_undo();
     CHECK(masked && !spinHeld && interrupts && !tries && !bankTranslates());
+
+    // Normal rollback VBlank timeout (triggered by display fault run inside opd2515_dpu_flip):
+    // must close all new submissions (panel + Duo), preserve CB3 translation, keep caller
+    // from prematurely switching directOn=false (CPU copy), and finish hardware handoff once
+    // the VBlank callback exits and retry runs.
+    start(0u);
+    attachVblank(opd2515_disp::kVblankDrainMaxSpins * 4u);
+    gDir.duoBarPx = 120u;
+    gDuo.mapped = true;
+    gFaultRun.over = true;
+    gVblank.inFlightIsr = 1u;
+    bool directOn = true;
+    auto callerFlip = [&](uint32_t iova) {
+        const bool accepted = opd2515_dpu_flip(iova, kPanelStride);
+        if (opd2515_disp::directFlipFallsBackToCpu(accepted, opd2515_dpu_direct_undo_pending())) {
+            directOn = false;
+        }
+        return accepted;
+    };
+    CHECK(!callerFlip(kScanout + 0x1000u));
+    CHECK(gStopRequested && masked && gVblank.suspended && !spinHeld && interrupts);
+    CHECK(gUndoState == static_cast<uint8_t>(opd2515_disp::DirectUndoState::Pending));
+    CHECK(opd2515_dpu_direct_undo_pending());
+    CHECK(directOn && gDir.live && bankTranslates());
+    // Must reject new panel flips and Duo submissions/mappings while handoff is pending.
+    const uint32_t writesWhilePending = gMdssRegs.writes;
+    uint64_t duoPages[512] = {};
+    CHECK(!callerFlip(kScanout + 0x2000u));
+    CHECK(directOn && gMdssRegs.writes == writesWhilePending);
+    CHECK(!opd2515_dpu_duo_buffer_ready());
+    CHECK(!opd2515_dpu_duo_present(0u, true));
+    CHECK(!opd2515_dpu_duo_map_buffer(duoPages, 512u));
+    CHECK(gDir.live && bankTranslates() && opd2515_dpu_direct_undo_pending());
+    // VBlank callback exits -> next flip retries and completes the handoff to boot framebuffer.
+    gVblank.inFlightIsr = 0u;
+    CHECK(!callerFlip(kScanout + 0x3000u));
+    CHECK(!directOn && !opd2515_dpu_direct_undo_pending());
+    CHECK(gUndoState == static_cast<uint8_t>(opd2515_disp::DirectUndoState::Complete));
+    CHECK(!gDir.live && !bankTranslates());
+    CHECK(!gPanel.firmwareRead && gPanel.reads[0] == kSplashPhys && gPanel.reads[1] == kSplashPhys);
 }
 
 int main() {
