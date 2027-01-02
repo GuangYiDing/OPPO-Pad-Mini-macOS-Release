@@ -734,8 +734,8 @@ class UniXnuKernelPatchTests(unittest.TestCase):
 
         # 2. Validate every text_fixups entry against XNU native-text-fixup.patch constraints
         entries = tomllib.loads(board_toml)["payload"]["text_fixups"]
-        # 41 base + 3 WiFi/audio (#250) + 36 fractional HiDPI (#450) + 12 AirPlay mirror (#447) = 92/128.
-        self.assertEqual(len(entries), 92)
+        # 41 base + 3 WiFi/audio (#250) + 37 fractional HiDPI (#450 + Finder #544) + 12 AirPlay mirror (#447) = 93/128.
+        self.assertEqual(len(entries), 93)
         self.assertLessEqual(len(entries), 128)
         self.assertEqual(len(set(entries)), len(entries))
         limit_patch = "0038-opd2515-text-fixup-max-64.patch"
@@ -802,9 +802,25 @@ class UniXnuKernelPatchTests(unittest.TestCase):
 
         # AppKit -[NSCGSWindow _updateLayer]: FMOV D0, #2.0 -> #2.625.
         appkit_offset = 0x18B0E675C - 0x188400000
-        self.assertEqual(entries[-1], "dyld_shared_cache_arm64e.03,2ce675c,0010601e,00b0601e")
+        self.assertIn("dyld_shared_cache_arm64e.03,2ce675c,0010601e,00b0601e", entries)
         self.assertEqual(parsed["dyld_shared_cache_arm64e.03", appkit_offset],
                          (struct.pack("<I", 0x1E601000), struct.pack("<I", 0x1E60B000)))
+
+        # Finder TThumbnailExtractorController::GetThumbnailForNode (arm64e fat slice 0 +0x4000):
+        # VA 0x100708BC8 -> 0x100708AF4 (-0xD4): tbnz w8, #0, -0xd4 -> b -0xd4.
+        finder_va, finder_target_va = 0x100708BC8, 0x100708AF4
+        finder_offset = 0x4000 + (finder_va - 0x100000000)
+        self.assertEqual(finder_offset, 0x70CBC8)
+        self.assertEqual(entries[-1], "Finder,70cbc8,68f90737,cbffff17")
+        f_orig, f_repl = parsed["Finder", finder_offset]
+        orig_insn = int.from_bytes(f_orig, "little")
+        repl_insn = int.from_bytes(f_repl, "little")
+        self.assertEqual(orig_insn & 0xFFF8001F, 0x37000008)  # tbnz w8, #0, imm14 (b5=0, b40=0, Rt=w8)
+        orig_imm14 = (orig_insn >> 5) & 0x3FFF
+        if orig_imm14 & 0x2000:
+            orig_imm14 -= 0x4000
+        self.assertEqual(finder_va + orig_imm14 * 4, finder_target_va)
+        self._assert_arm64_branch(finder_va, repl_insn, finder_target_va)
 
         # 3. Required rounded-corner, orientation-aware Menu Bar height, ATLM cursor & DP mirroring fixups (26C5035r)
         # QuartzCore IOMFBDisplay::clone_update: allow MetalContext::copy_surface GPU fallback for Display Mirroring
