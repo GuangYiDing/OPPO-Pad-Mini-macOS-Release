@@ -2210,7 +2210,8 @@ public enum OPDCommitDecision: Equatable, Sendable {
         buildInfo: OPDBuildInfo,
         bootGuard: OPDBootGuardInfo,
         rollbackSnapshot: OPDCompanionRollbackSnapshot? = nil,
-        pendingPromotion: OPDPendingPromotionRecord? = nil
+        pendingPromotion: OPDPendingPromotionRecord? = nil,
+        stagedDuringCurrentBoot: Bool = false
     ) -> OPDCommitDecision {
         // Only the slot actually booted from the ESP can select a companion suite.
         // A configured default or a Boot Guard record left over on RAMDisk cannot.
@@ -2240,6 +2241,11 @@ public enum OPDCommitDecision: Equatable, Sendable {
             if let snap = rollbackSnapshot, !promo.confirmsPreviousStable(buildInfo, snapshot: snap) {
                 return .deferUntilTargetBoot
             }
+        }
+        // Restarting the daemon cannot prove a reboot, even if the staged kernel
+        // shares the running revision. Do not let this override .completePromotion.
+        if pending != nil && stagedDuringCurrentBoot {
+            return .deferUntilTargetBoot
         }
         guard let p = pending else {
             if let snap = rollbackSnapshot, slot == .stable {

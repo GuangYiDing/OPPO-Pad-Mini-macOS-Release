@@ -694,13 +694,35 @@ private func testDeferredCommitAndRollbackStateMachine() {
     ) == .noPending,
            "staying on Next after failed promotion must not prematurely mutate state")
 
-    // 4f. Pending promotion with a subsequent pendingCommit on promoted Stable -> completePromotion first
+    // 4f. Pending promotion with a subsequent pendingCommit on promoted Stable -> completePromotion first,
+    //     even if pendingCommit was staged during the current boot, then settle pendingCommit on follow-up eval.
     let nextPending = OPDPendingCommitRecord(release: "v0.3.4", gitSha: "deadbeef", stagedAt: "2026-12-20T00:20:00Z", pendingDir: "/tmp/p2", companions: [])
     expect(OPDCommitDecision.evaluate(
         pending: nextPending, buildInfo: matchBuild, bootGuard: stableBoot,
         rollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo
     ) == .completePromotion,
            "promoted Stable kernel with a subsequent pendingCommit must complete promotion before touching snapshots")
+    expect(OPDCommitDecision.evaluate(
+        pending: nextPending, buildInfo: matchBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo,
+        stagedDuringCurrentBoot: true
+    ) == .completePromotion,
+           "stagedDuringCurrentBoot on a coexisting pendingCommit must not defer completing pendingPromotion")
+    expect(OPDCommitDecision.evaluate(
+        pending: nextPending, buildInfo: matchBuild, bootGuard: stableBoot,
+        rollbackSnapshot: nil, pendingPromotion: nil,
+        stagedDuringCurrentBoot: true
+    ) == .deferUntilTargetBoot,
+           "after promotion completes, a same-boot pendingCommit must still defer until target boot")
+    if case .recordRollbackAndKeepOld = OPDCommitDecision.evaluate(
+        pending: nextPending, buildInfo: matchBuild, bootGuard: trippedBg,
+        rollbackSnapshot: nil, pendingPromotion: nil,
+        stagedDuringCurrentBoot: false
+    ) {
+        // expected: intact tripped Boot Guard settles coexisting prior-boot pendingCommit in the same pass
+    } else {
+        expect(false, "after promotion completes, intact tripped Boot Guard must settle coexisting pendingCommit")
+    }
     expect(OPDCommitDecision.evaluate(
         pending: nextPending, buildInfo: unknownBuild, bootGuard: stableBoot,
         rollbackSnapshot: promoSnap, pendingPromotion: unverifiedPromo
