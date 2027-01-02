@@ -309,6 +309,23 @@ struct DuoOverlayState {
     uint32_t origPipe[2][kDuoPipeWords] = {};
 };
 static DuoOverlayState gDuo;
+
+// With CB3 held, or on the boot core alone with the display temporarily powered.
+// A minute refresh can hide our stage without giving up its DMA pipes.
+static void duoSetMixers(bool enabled) {
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        const uint32_t stage = kDuoLmOff[i] + gDuo.lmStageOff;
+        mmioWr32(gDir.mdss, stage + 0x0u, enabled ? 0x100u : gDuo.origLmOp[i]);
+        mmioWr32(gDir.mdss, stage + 0x4u, enabled ? kDuoStageSel : gDuo.origLmSel[i]);
+        mmioWr32(gDir.mdss, stage + 0x8u, enabled ? 0x03ff0000u : gDuo.origLmAlpha[i]);
+    }
+    const uint32_t bits = enabled ? kDuoActiveBits : 0u;
+    mmioWr32(gDir.mdss, kDuoCtl0Off + 0x0fcu, gDuo.origCtlFetch | bits);
+    mmioWr32(gDir.mdss, kDuoCtl0Off + 0x12cu, gDuo.origCtlPipe | bits);
+    const uint32_t intfAct = mmioRd32(gDir.mdss, kDuoCtl0Off + 0x0f4u);
+    if (intfAct) mmioWr32(gDir.mdss, kDuoCtl0Off + 0x110u, intfAct);
+}
+
 // Protected by the panel lock during power transitions.
 static bool gRollbackPending = false;
 static volatile uint32_t gFlipHold = 0u;   // pictures are only remembered
@@ -2054,6 +2071,19 @@ static bool isDuoFault(uint32_t low, uint32_t high) {
     return !high && low >= kDuoIova && low - kDuoIova < opd2515_duo::kDuoPixelTotalBytes;
 }
 
+static void desktopGeometry() {
+    const uint32_t barPx = gDir.duoBarPx;
+    const uint32_t size = ((kPanelHeight - barPx) << 16) | (kPanelWidth / 2u);
+    for (uint32_t p = 0; p < 2u; ++p) {
+        const uint32_t outXy = (barPx << 16) | (gDir.origOutXy[p] & 0xffffu);
+        mmioWr32(gDir.mdss, kVigRec0[p] + kRecSize, size);
+        mmioWr32(gDir.mdss, kVigRec0[p] + kRecXy, p * (kPanelWidth / 2u));
+        mmioWr32(gDir.mdss, kVigRec0[p] + kRecOutSize, size);
+        mmioWr32(gDir.mdss, kVigRec0[p] + kRecOutXy, outXy);
+    }
+    gDir.duoGeomApplied = true;
+}
+
 static void duoDisableOverlayLocked(void) {
     if ((!opd2515_dpu_duo_active() && !gDuo.restorePending) || !gDir.mdss) {
         __atomic_store_n(&gDuo.hwActive, false, __ATOMIC_RELAXED);
@@ -2062,20 +2092,12 @@ static void duoDisableOverlayLocked(void) {
     const MdssUse use;
     gDuo.restorePending = !use.ok;
     if (use.ok && gDuo.savedOrig) {
-        const uint32_t st = gDuo.lmStageOff;
+        duoSetMixers(false);
         for (uint32_t i = 0u; i < 2u; ++i) {
-            const uint32_t lm = kDuoLmOff[i];
-            mmioWr32(gDir.mdss, lm + st + 0x0u, gDuo.origLmOp[i]);
-            mmioWr32(gDir.mdss, lm + st + 0x4u, gDuo.origLmSel[i]);
-            mmioWr32(gDir.mdss, lm + st + 0x8u, gDuo.origLmAlpha[i]);
             for (uint32_t j = 0; j < kDuoPipeWords; ++j) {
                 mmioWr32(gDir.mdss, kDuoPipeOff[i] + kDuoPipeRegs[j], gDuo.origPipe[i][j]);
             }
         }
-        mmioWr32(gDir.mdss, kDuoCtl0Off + 0x0fcu, gDuo.origCtlFetch);
-        mmioWr32(gDir.mdss, kDuoCtl0Off + 0x12cu, gDuo.origCtlPipe);
-        const uint32_t intfAct = mmioRd32(gDir.mdss, kDuoCtl0Off + 0x0f4u);
-        if (intfAct) mmioWr32(gDir.mdss, kDuoCtl0Off + 0x110u, intfAct);
         mmioWr32(gDir.mdss, kCtl0FlushOff, kDuoFlushAll);
         gDuo.savedOrig = false;
     }
@@ -2165,18 +2187,8 @@ static bool duoApplyOverlayLocked(uint32_t bufIdx) {
             mmioWr32(gDir.mdss, r + 0x60u, 0u);
             mmioWr32(gDir.mdss, r + 0x78u, cdp);
         }
-        const uint32_t st = gDuo.lmStageOff;
-        for (uint32_t i = 0u; i < 2u; ++i) {
-            const uint32_t lm = kDuoLmOff[i];
-            mmioWr32(gDir.mdss, lm + st + 0x0u, 0x100u);
-            mmioWr32(gDir.mdss, lm + st + 0x4u, kDuoStageSel);
-            mmioWr32(gDir.mdss, lm + st + 0x8u, 0x03ff0000u);
-        }
-        mmioWr32(gDir.mdss, kDuoCtl0Off + 0x0fcu, gDuo.origCtlFetch | kDuoActiveBits);
-        mmioWr32(gDir.mdss, kDuoCtl0Off + 0x12cu, gDuo.origCtlPipe | kDuoActiveBits);
         arefSet(false);
-        const uint32_t intfAct = mmioRd32(gDir.mdss, kDuoCtl0Off + 0x0f4u);
-        if (intfAct) mmioWr32(gDir.mdss, kDuoCtl0Off + 0x110u, intfAct);
+        duoSetMixers(true);
         mmioWr32(gDir.mdss, kCtl0FlushOff, kDuoFlushAll);
         gDuo.restorePending = false;
         __atomic_store_n(&gDuo.hwActive, true, __ATOMIC_RELAXED);
@@ -2199,18 +2211,8 @@ static void flipLocked(uint32_t iova, uint32_t stride) {
     const MdssUse use;
     const uint32_t useStride = (stride >= kPanelStride && stride <= 16384u) ? (stride & 0xffffu) : kPanelStride;
     if (use.ok && !flipsHeld()) {   // else the display is off: the picture is remembered and shown when it is back
-        const uint32_t barPx = gDir.duoBarPx;
-        const uint32_t mainH = kPanelHeight - barPx;
-        const uint32_t mainSz = (mainH << 16) | (kPanelWidth / 2u);
+        if (gDir.duoBarPx) desktopGeometry();
         for (uint32_t p = 0; p < 2u; ++p) {
-            if (barPx > 0u) {
-                const uint32_t outXy = (barPx << 16) | (gDir.origOutXy[p] & 0xffffu);
-                mmioWr32(gDir.mdss, kVigRec0[p] + kRecSize, mainSz);
-                mmioWr32(gDir.mdss, kVigRec0[p] + kRecXy, p * (kPanelWidth / 2u));
-                mmioWr32(gDir.mdss, kVigRec0[p] + kRecOutSize, mainSz);
-                mmioWr32(gDir.mdss, kVigRec0[p] + kRecOutXy, outXy);
-                gDir.duoGeomApplied = true;
-            }
             mmioWr32(gDir.mdss, kVigRec0[p] + kRecAddr, iova);
             mmioWr32(gDir.mdss, kVigRec0[p] + kRecStride, useStride);
         }
@@ -2828,7 +2830,19 @@ int opd2515_dpu_aod_alone(uint32_t address) {
     AodIo io;
     io.alone = true;
     const Picture theirs = {io.rd(kPipe[0] + kPipeAddress), io.rd(kPipe[0] + kPipeStride)};
+    // The gate stays closed across a cold refresh. Use the restored hardware
+    // picture, even when a newer desktop or overlay request is waiting for wake.
+    const bool cropped = gDir.duoGeomApplied;
+    const bool overlay = gDuo.savedOrig;
+    restoreFullGeometry();
+    if (overlay) {
+        duoSetMixers(false);
+        io.wr(kCtlFlush, kDuoFlushLm | kDuoFlushCtl);
+    }
     const Renewed r = renew(io, Picture{address, kPanelStride}, theirs, __atomic_load_n(&gSavedPhyClkLn, __ATOMIC_ACQUIRE), kFrameLimitUs);
+    if (cropped) desktopGeometry();
+    if (overlay) duoSetMixers(true);
+    if (cropped || overlay) io.wr(kCtlFlush, kPipes | (overlay ? kDuoFlushLm | kDuoFlushCtl : 0u));
     const bool fault = aodFault();
     __atomic_store_n(&gUlpsActive, restAfter(gone, r.rest), __ATOMIC_RELEASE);
     if (r.rest != kLanes) return -4;   // it stays on: its power must not go now

@@ -31,7 +31,7 @@ constexpr uint32_t kDsi = 0x2c0000u, kPhy = 0x2c1000u, kPll = 0x2c1500u, kCc = 0
 // Only words a published driver knows (dispcc-canoe.c; Linux dpu_13_0_kaanapali.h and dpu_hw_catalog.c, +0x1000 here): the gaps between
 // the blocks answer to nobody, and a read of one restarts the tablet.
 enum Kind : uint8_t { kCc_, kPhy_, kPll_, kDsi_, kMdss_, kVbif_, kTop_, kUidle_, kPlain_, kIntf_, kCtl_ };
-struct Block { const char *name; uint32_t off; uint16_t words; Kind kind; };
+struct Block { const char *name; uint32_t off; uint16_t words; Kind kind; uint32_t dmaBit = 0u; };
 constexpr Block kBlocks[] = {
     {"pll0", kCc, 13, kCc_}, {"pll1", kCc + 0x1000u, 13, kCc_},
     {"cc", kCc + 0x8004u, 1, kCc_}, {"cc", kCc + 0x8010u, 1, kCc_}, {"cc", kCc + 0x8020u, 1, kCc_}, {"cc", kCc + 0x8030u, 1, kCc_},
@@ -46,6 +46,11 @@ constexpr Block kBlocks[] = {
     {"uidle", 0x6000u, 0x80 / 4, kUidle_},
     {"vig0", 0x2c000u, 0x84 / 4, kPlain_}, {"vig0r", 0x2d000u, 0x180 / 4, kPlain_}, {"vig0c", 0x2d800u, 0x100 / 4, kPlain_}, {"vig0s", 0x2e000u, 0xec / 4, kPlain_},
     {"vig1", 0x35000u, 0x84 / 4, kPlain_}, {"vig1r", 0x36000u, 0x180 / 4, kPlain_}, {"vig1c", 0x36800u, 0x100 / 4, kPlain_}, {"vig1s", 0x37000u, 0xec / 4, kPlain_},
+    // DMA2/3 used by Duo. Only the programmed words, skipping gaps, status and current addresses.
+    {"dma2", 0xaa010u, 1, kPlain_, 4}, {"dma2", 0xaa028u, 5, kPlain_, 4}, {"dma2", 0xab000u, 3, kPlain_, 4},
+    {"dma2", 0xab014u, 6, kPlain_, 4}, {"dma2", 0xab040u, 2, kPlain_, 4}, {"dma2", 0xab04cu, 6, kPlain_, 4}, {"dma2", 0xab078u, 1, kPlain_, 4},
+    {"dma3", 0xb3010u, 1, kPlain_, 8}, {"dma3", 0xb3028u, 5, kPlain_, 8}, {"dma3", 0xb4000u, 3, kPlain_, 8},
+    {"dma3", 0xb4014u, 6, kPlain_, 8}, {"dma3", 0xb4040u, 2, kPlain_, 8}, {"dma3", 0xb404cu, 6, kPlain_, 8}, {"dma3", 0xb4078u, 1, kPlain_, 8},
     {"lm0", 0x104000u, 0x400 / 4, kPlain_}, {"lm1", 0x10c000u, 0x400 / 4, kPlain_}, {"dspp0", 0x106000u, 0x1800 / 4, kPlain_}, {"dspp1", 0x10e000u, 0x1800 / 4, kPlain_},
     {"pp0", 0x109000u, 16, kPlain_}, {"pp0d", 0x1090a0u, 4, kPlain_}, {"pp0t", 0x1090c0u, 16, kPlain_},
     {"pp1", 0x111000u, 16, kPlain_}, {"pp1d", 0x1110a0u, 4, kPlain_}, {"pp1t", 0x1110c0u, 16, kPlain_},
@@ -59,6 +64,7 @@ IOLock *gLock;
 IOMemoryMap *gMap;
 volatile uint8_t *gVa, *gGcc;
 uint32_t *gSnap;
+uint32_t gDmaActive;   // CTL0 FETCH_ACTIVE / PIPE_ACTIVE when stored
 uint32_t gPending;   // switched off in order: every register behind the domains is out of reach
 uint32_t gHoldPads;   // the panel still shows something: its lanes keep their level while the PHY is off
 uint32_t gHave, gSaves, gRebuilds, gFails, gLastUs, gStores;
@@ -288,7 +294,8 @@ bool dpuOn(void) {
     const uint32_t *s = gSnap;
     for (const Block &b : kBlocks) {
         const bool colour = (b.off & ~0x8000u) == 0x106000u;   // bypassed after the power came
-        for (uint32_t i = 0; b.kind >= kMdss_ && i < (colour ? 0u : b.words); ++i) {
+        const bool inactive = b.dmaBit && !(gDmaActive & b.dmaBit);
+        for (uint32_t i = 0; b.kind >= kMdss_ && !colour && !inactive && i < b.words; ++i) {
             const uint32_t o = b.off + 4u * i;
             if (!skip(b.kind, 4u * i) && rd(o) != s[i]) wr(o, s[i]);
         }
@@ -302,6 +309,7 @@ bool frame(void) {
     gStep = "frame";
     const uint32_t dsc = was(kCtl0 + 0x0e8u), merge = was(kCtl0 + 0x0e4u), intf = was(kCtl0 + 0x0f4u);
     uint32_t flush = 0x3u | (1u << 6) | (1u << 7) | (1u << 17) | (1u << 31);   // both pipes, both mixers, the controller, the interface
+    flush |= gDmaActive << 22;   // DMA2/3: CTL bits 2/3 -> flush bits 24/25
     if (dsc) { wr(kCtl0 + 0x104u, dsc); flush |= 1u << 22; }
     if (merge) { wr(kCtl0 + 0x100u, merge); flush |= 1u << 23; }
     wr(kCtl0 + 0x110u, intf ? intf : 2u);
@@ -388,9 +396,14 @@ bool rebuild(void) {
 }
 
 void store(void) {
+    gDmaActive = (rd(kCtl0 + 0x0fcu) | rd(kCtl0 + 0x12cu)) & 0xcu;
     uint32_t *s = gSnap;
-    for (const Block &b : kBlocks)
-        for (uint32_t i = 0; i < b.words; ++i) *s++ = rd(b.off + 4u * i);
+    for (const Block &b : kBlocks) {
+        if (!b.dmaBit || (gDmaActive & b.dmaBit)) {
+            for (uint32_t i = 0; i < b.words; ++i) s[i] = rd(b.off + 4u * i);
+        }
+        s += b.words;
+    }
     gHave = 1u;
     ++gSaves;
 }
