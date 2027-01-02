@@ -832,6 +832,35 @@ sys.exit(0 if result.testsRun and result.wasSuccessful() else 1)
     return label, "PASS", out, False
 
 
+def _dpu_rollback_watched_files(root: Path = ROOT) -> list[Path]:
+    """Return every file read or included by tests/test_dpu_rollback.py for Gate C cache invalidation."""
+    pkg = root / "board/opd2515/package"
+    return [
+        root / "tests/dpu_rollback_host_test.cpp",
+        pkg / "Opd2515DpuProbe.cpp",
+        pkg / "Opd2515DispGate.h",
+        pkg / "Opd2515DisplayProto.h",
+        pkg / "Opd2515DuoBarProto.h",
+        pkg / "Opd2515DpWide.h",
+        pkg / "Opd2515Dp.h",
+        pkg / "Opd2515DpProto.h",
+    ]
+
+
+def _display_flips_watched_files(root: Path = ROOT) -> list[Path]:
+    """Return every file read or included by tests/test_display_flips.py for Gate C cache invalidation."""
+    pkg = root / "board/opd2515/package"
+    return [
+        pkg / "Opd2515DpuProbe.cpp",
+        pkg / "Opd2515DispCold.cpp",
+        root / "tests/aod_host_test.cpp",
+        pkg / "Opd2515AodProto.h",
+        pkg / "Opd2515DispGate.h",
+        pkg / "Opd2515DisplayProto.h",
+        pkg / "Opd2515DuoBarProto.h",
+    ]
+
+
 def _kpatch_watched_files(root: Path = ROOT) -> list[Path]:
     """Return every workspace/submodule file read by tests/test_unixnu_kernel_patches.py for Gate C cache invalidation."""
     watched = [
@@ -1894,9 +1923,7 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_dpu_rollback",
                 dpu_rollback_test,
-                [ROOT / "tests/dpu_rollback_host_test.cpp", PKG_DIR / "Opd2515DpuProbe.cpp",
-                 PKG_DIR / "Opd2515DispGate.h", PKG_DIR / "Opd2515DuoBarProto.h",
-                 PKG_DIR / "Opd2515DpWide.h", PKG_DIR / "Opd2515Dp.h", PKG_DIR / "Opd2515DpProto.h"],
+                _dpu_rollback_watched_files(ROOT),
             )
         )
 
@@ -2244,8 +2271,7 @@ def gate_c_host_unit_test(
         (
             "test_display_flips",
             "tests/test_display_flips.py",
-            ["board/opd2515/package/Opd2515DpuProbe.cpp", "board/opd2515/package/Opd2515DispGate.h",
-             "board/opd2515/package/Opd2515DuoBarProto.h"],
+            [str(p.relative_to(ROOT).as_posix()) for p in _display_flips_watched_files(ROOT)],
         ),
         (
             "test_sync_ai_model_policy",
