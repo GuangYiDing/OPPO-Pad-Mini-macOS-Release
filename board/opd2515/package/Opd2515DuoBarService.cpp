@@ -37,13 +37,7 @@ extern bool opd2515_dpu_duo_present(uint32_t bufIdx, bool enable);
 extern void opd2515_dpu_duo_get_stats(uint32_t outStats[6]);
 extern void opd2515_duobar_service_start(void);
 extern void opd2515_duobar_cancel_touch(void);
-extern void opd2515_duobar_cancel_touch(void) {
-    Opd2515DuoBarService *svc = __atomic_load_n(&gDuoSvc, __ATOMIC_ACQUIRE);
-    if (!svc) return;
-    svc->cancelTouch();
-}
-
-void opd2515_duobar_push_touch(uint32_t count, const int32_t *xs, const int32_t *ys,
+extern void opd2515_duobar_push_touch(uint32_t count, const int32_t *xs, const int32_t *ys,
                                       const int32_t *ids, uint64_t timestampUs);
 extern void __GLOBAL__sub_I_Opd2515DuoBarService_cpp(void)
     __asm__("__GLOBAL__sub_I_Opd2515DuoBarService.cpp");

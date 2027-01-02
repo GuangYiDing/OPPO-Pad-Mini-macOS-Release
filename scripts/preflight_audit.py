@@ -2274,6 +2274,15 @@ def gate_c_host_unit_test(
             [str(p.relative_to(ROOT).as_posix()) for p in _display_flips_watched_files(ROOT)],
         ),
         (
+            "test_duo_bar_service",
+            "tests/test_duo_bar_service.py",
+            [
+                "board/opd2515/package/Opd2515DuoBarService.cpp",
+                "board/opd2515/package/Opd2515DuoBarProto.h",
+                "board/opd2515/package/Opd2515DpuProbe.cpp",
+            ],
+        ),
+        (
             "test_sync_ai_model_policy",
             "tests/test_sync_ai_model_policy.py",
             [
