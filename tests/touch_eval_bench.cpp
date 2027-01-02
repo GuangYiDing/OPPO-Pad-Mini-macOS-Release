@@ -1129,6 +1129,49 @@ static void assertStrictProductionGates(const BenchMetrics &m) {
     assert(computeScore(m) == 100);
 }
 
+// A contact of about one taxel that stays for `frames` frames of 14 ms: how many clicks reach macOS,
+// and how many of them come from the deferred edge tap?
+struct ContactResult { uint32_t clicks, replays; };
+static ContactResult runContact(uint8_t rot, int row, int col, double peak, int frames) {
+    NewPipeline *p = new NewPipeline();
+    p->init(rot);
+    int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+    uint32_t t = 20000u;
+    SimMatrix sm; sm.clear();
+    sm.addBlobRC(row, col, peak, 0.5, 0.5);
+    for (int f = 0; f < frames; ++f, t += 14u) p->step(sm, t, ox, oy, oid);
+    SimMatrix empty; empty.clear();
+    for (int f = 0; f < 4; ++f, t += 14u) p->step(empty, t, ox, oy, oid);
+    assert(p->obs.activeNow == 0u);
+    const ContactResult res = { p->obs.completedClicks, p->hbp.stats.edgeTapReplays };
+    delete p;
+    return res;
+}
+
+// The deferred edge tap must not be a way around the low-SNR debounce. The expected values are not
+// read back from the edge path: the same one-taxel contact in the middle of the panel, which never
+// goes through the replay, must give the same number of clicks.
+static void testEdgeReplayKeepsLowSnrDebounce() {
+    const struct { double peak; int frames; uint32_t clicks; } cases[] = {
+        { 140.0, 1, 0u }, { 155.0, 1, 0u }, { 170.0, 1, 0u }, // one frame, threshold 120 < peak < 180
+        { 155.0, 2, 1u }, { 155.0, 5, 1u },                   // light, but it stays: a real tap
+        { 250.0, 1, 1u },                                     // clear signal: one frame is enough
+    };
+    for (uint8_t rot = 0u; rot < 4u; ++rot) {
+        // The logical left and right edges are the short ends of the sensor in landscape
+        const bool land = (rot & 1u) != 0u;
+        const int lastRow = static_cast<int>(kRows) - 1, lastCol = static_cast<int>(kCols) - 1;
+        for (const auto &c : cases) {
+            const ContactResult mid = runContact(rot, 15, 24, c.peak, c.frames);
+            assert(mid.clicks == c.clicks && mid.replays == 0u);
+            const ContactResult left = runContact(rot, land ? 15 : 0, land ? 0 : 24, c.peak, c.frames);
+            assert(left.clicks == c.clicks && left.replays == c.clicks);
+            const ContactResult right = runContact(rot, land ? 15 : lastRow, land ? lastCol : 24, c.peak, c.frames);
+            assert(right.clicks == c.clicks && right.replays == c.clicks);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1157,6 +1200,7 @@ int main(int argc, char **argv) {
     }
 
     assertStrictProductionGates(newM);
+    testEdgeReplayKeepsLowSnrDebounce();
     printf("PASS: touch_eval_bench (16/16 physics & A/B suites: score=%d/100, minSep=%.1fmm, 5F=%d%%, palmClicks=%d, cancels=%d, 4rotGrip=%d%%, corners=%d/4, edgeTap=%d, longGrip=%d, idSwaps=%d, rmse=%.2fpx, liftDrift=%dpx)\n",
            computeScore(newM), newM.minSeparableMm, newM.multi5fRecallPct,
            newM.palmSpuriousClicks, newM.palmCancelCount, newM.grip4RotPassPct,

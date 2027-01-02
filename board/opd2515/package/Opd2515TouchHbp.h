@@ -895,11 +895,14 @@ inline void processHbpFrame(
     //    If a compact mid-edge EdgeGuard contact lifted quickly with tiny travel (<= edgeTapMaxMs),
     //    queue a deferred 1-frame Tap pulse (Apple Edge Hold / Tentative semantics) so intentional
     //    taps on bezel-adjacent UI (e.g. keyboard Q/P/A/L, scrollbars) succeed while grips drop!
+    //    stableFrames: only a contact that passed the low-SNR debounce (step 7). Without it, noise of
+    //    a single frame in the edge band became a click, while the middle of the panel drops it.
     for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
         if (st.slots[s].active && st.slotToBlob[s] < 0) {
             const HbpTrackSlot &sl = st.slots[s];
             const uint32_t durMs = (nowMs >= sl.downMs) ? (nowMs - sl.downMs) : 0u;
             if (sl.role == kRoleEdgeGuard && !sl.everPalm && !sl.everCancelled &&
+                sl.stableFrames >= 2u &&
                 st.cfg.edgeTapMaxMs > 0u && durMs <= st.cfg.edgeTapMaxMs &&
                 sl.maxLogTravel <= st.cfg.edgeTapMaxMovePx &&
                 sl.areaTaxels <= 12u && sl.aspectQ8 < 420u) {
