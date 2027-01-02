@@ -2227,7 +2227,9 @@ private final class OPDComposeBarController: NSObject, NSTextViewDelegate {
             let pbLen = NSPasteboard.general.string(forType: .string)?.count ?? -1
             opdKbdPerfLog("[kbd-compose] paste front=\(nowFront?.localizedName ?? "none") appActive=\(NSApp.isActive ? 1 : 0) pbLen=\(pbLen) return=\(sendReturn ? 1 : 0)")
             self.onCommitPaste?(token, sendReturn)
-            let refocusDelay: TimeInterval = sendReturn ? 0.24 : 0.16
+            // Give heavy Electron/Chromium/WPS apps (e.g. OPPO Connect Notes) enough time to
+            // consume the HID Cmd+V event before re-activating OPDTouchControl for the next draft.
+            let refocusDelay: TimeInterval = sendReturn ? 0.45 : 0.38
             DispatchQueue.main.asyncAfter(deadline: .now() + refocusDelay) { [weak self] in
                 guard let self,
                       token == self.commitGate.activeToken,
@@ -4170,7 +4172,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 self.keyView.clearTypedContext()
                 self.clearSystemCandidates()
                 self.refreshSystemCandidates()
-                if self.isPortraitSplitActive {
+                if self.isPortraitSplitActive && !self.composeBar.hasPendingCommit {
                     let scr = opdBuiltinNSScreen(displayID: self.bridge?.builtinDisplayID ?? 0) ?? NSScreen.main ?? NSScreen.screens.first
                     let vf = scr?.visibleFrame ?? (scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008))
                     self.windowAvoidance.apply(
