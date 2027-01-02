@@ -662,6 +662,7 @@ final class OPDMultiTouchKeyView: NSView {
     private var lastDirectTouchTime: CFTimeInterval = 0
     private var lastDirectGRTime: CFTimeInterval = 0
     private var lastCharCommitTime: CFTimeInterval = 0
+    private var pendingInProcessIMEBackspaceMods: UInt8? = nil
     private var isDraggingGrabber: Bool = false
     private var grabberLastScreenPt: NSPoint = .zero
 
@@ -930,6 +931,7 @@ final class OPDMultiTouchKeyView: NSView {
             c.repeatTimer?.invalidate()
         }
         contacts.removeAll()
+        pendingInProcessIMEBackspaceMods = nil
         isSpecialKeyActive = false
         didDragMiniOrb = false
         lastKana = nil
@@ -2070,6 +2072,16 @@ final class OPDMultiTouchKeyView: NSView {
         }
 
         guard let c = contacts.removeValue(forKey: id) else { return }
+        if cancelled {
+            pendingInProcessIMEBackspaceMods = nil
+        } else if contacts.isEmpty, let deferredMods = pendingInProcessIMEBackspaceMods {
+            pendingInProcessIMEBackspaceMods = nil
+            // Defer to the next main-loop turn after touchesEnded unwinds so AppKit
+            // has zero active touches and delivers the real HID Backspace to Sogou / Apple IME.
+            DispatchQueue.main.async { [weak self] in
+                self?.enqueueQuickTap(mods: deferredMods, usage: OPDHidKey.backspace)
+            }
+        }
         if c.heldHidUsage != 0 {
             syncHeldHidState()
             if c.heldHidUsage == OPDHidKey.capsLock { onCapsLockRelease?() }
@@ -2411,12 +2423,25 @@ final class OPDMultiTouchKeyView: NSView {
     private func deliverInProcessBackspaceIfApplicable(wordLevel: Bool, mods: UInt8) -> Bool {
         guard let app = NSApp,
               app.isActive,
-              let textView = app.keyWindow?.firstResponder as? NSTextView,
+              let keyWin = app.keyWindow,
+              let textView = keyWin.firstResponder as? NSTextView,
               textView.isEditable else {
             return false
         }
         let isSecure = (textView.delegate is NSSecureTextField)
             || NSStringFromClass(type(of: textView)).contains("Secure")
+        // When an IME (e.g. Sogou Shuangpin / Apple Pinyin / Japanese) is active or has
+        // marked text, calling deleteBackward(nil) directly commits raw preedit letters,
+        // while injecting HID Backspace during touchesBegan is dropped by AppKit.
+        // Defer the real HID Backspace until touchesEnded (when contacts become empty),
+        // matching how letter keys already reach Sogou / Apple IME 100% natively.
+        if !isSecure && !wordLevel && (textView.hasMarkedText() || usesSystemIME || isChineseActive) {
+            if !contacts.isEmpty {
+                pendingInProcessIMEBackspaceMods = mods
+                return true
+            }
+            return false
+        }
         if mods == OPDHidMod.cmd {
             textView.deleteToBeginningOfLine(nil)
             return true

@@ -104,6 +104,7 @@ final class OPDTopBarView: NSView {
     var contextKind: OPDInputContextKind = .normal { didSet { if oldValue != contextKind { rebuildItems() } } }
     var isGridExpanded: Bool = false { didSet { if oldValue != isGridExpanded { needsDisplay = true } } }
     var highlightUndo: Bool = false { didSet { if oldValue != highlightUndo { rebuildItems() } } }
+    var isComposeBarActive: Bool = false { didSet { if oldValue != isComposeBarActive { rebuildItems() } } }
     var quickTypeCandidates: [String] = [] { didSet { if oldValue != quickTypeCandidates { rebuildItems() } } }
 
     var candidateState: OPDCandidateSnapshot = .empty {
@@ -342,7 +343,8 @@ final class OPDTopBarView: NSView {
             isChinese: isChineseActive,
             quickTypeCandidates: quickTypeCandidates,
             compact: isFloating,
-            highlightUndo: highlightUndo
+            highlightUndo: highlightUndo,
+            composeBarActive: isComposeBarActive
         )
         laidOutItems.removeAll(keepingCapacity: true)
         if isSplitLayout {
