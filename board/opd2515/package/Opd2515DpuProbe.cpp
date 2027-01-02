@@ -1024,8 +1024,15 @@ bool runDsiFpsSwitch(uint32_t hz, bool measureIntf, bool policy = false) {
     }
     if (gDsiLock) IOLockLock(gDsiLock);
     if (gPanelAsleep) {
+        if (!policy) {
+            __atomic_store_n(&gFpsUser, hz, __ATOMIC_RELEASE);
+            __atomic_store_n(&gFpsCur, 0u, __ATOMIC_RELEASE);
+        }
         if (gDsiLock) IOLockUnlock(gDsiLock);
-        return false;
+        if (!policy) {
+            sm8845_usbcon_printf("[dpu] fps=%u Hz deferred (panel asleep)\r\n", hz);
+        }
+        return !policy;
     }
     bool ok = false;
     volatile uint8_t *dsi = nullptr, *pkt = nullptr;
@@ -1263,6 +1270,8 @@ void recordDcs(bool sent, uint32_t bit, const char *stage) {
     else gPanelResult.lastFailure = stage;
 }
 
+void launchWorker(uint32_t mask);
+
 bool runDsiPanelSleep(bool sleepIn, uint64_t epoch, bool onlyAod = false) {
     if (gDsiLock) IOLockLock(gDsiLock);
     if (onlyAod && gAodShown == 0u) {   // the screen was lit meanwhile
@@ -1364,6 +1373,9 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch, bool onlyAod = false) {
         }
         recordDcs(restored, 4u, "restoreRetry");
         gPanelAsleep = false;
+        // BOE XN254 SLPIN/SLPOUT resets volatile refresh-rate registers back to panel default;
+        // clear gFpsCur so the FPS worker / next switch re-applies the user's configured Hz.
+        __atomic_store_n(&gFpsCur, 0u, __ATOMIC_RELEASE);
         opd2515_disp_active_render_reset();
         opd2515_disp::vblankResume(&gVblank);
         sm8845_usbcon_printf("\r\n[dpu] panel WAKE OUT dma=0x%x (0x11, 0x29, bl=%d%%, ulps=%u)\r\n",
@@ -1377,6 +1389,14 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch, bool onlyAod = false) {
     pktMap->release();
     dsiMap->release();
     if (gDsiLock) IOLockUnlock(gDsiLock);
+    if (!sleepIn && complete) {
+        if (gProMotionLock) {
+            IOLockLock(gProMotionLock);
+            opd2515_dispidle::onPanelWake(gPmCtrl);
+            IOLockUnlock(gProMotionLock);
+        }
+        launchWorker(kMaskFpsIdle);
+    }
     return complete;
 }
 
@@ -2733,6 +2753,14 @@ static void panelWatch(void) {
         restarted(gPanelWatch, nowMs());
     }
     IOLockUnlock(gDsiLock);
+    if (what == Do::Restart && ok) {
+        if (gProMotionLock) {
+            IOLockLock(gProMotionLock);
+            opd2515_dispidle::onPanelWake(gPmCtrl);
+            IOLockUnlock(gProMotionLock);
+        }
+        launchWorker(kMaskFpsIdle);
+    }
     if (what == Do::Read && !ok) {
         sm8845_usbcon_printf("\r\n[dpu] panel answer 0x%08x is not right%s\r\n", word, gPanelWatch.alone ? ", left alone until the screen was off" : "");
     } else if (what == Do::Restart) {

@@ -6,6 +6,7 @@
 #include "../board/opd2515/package/Opd2515DisplayProto.h"
 
 #include "../board/opd2515/package/Opd2515Backlight.h"
+#include "../board/opd2515/package/Opd2515DispIdle.h"
 #include "idle_display_cases.h"
 using namespace opd2515_disp;
 
@@ -800,6 +801,143 @@ static void test_subrect_letterbox_swaps() {
         halfSrcBuf, sizeof(halfSrcBuf), kSrcStridePx * 8u + 4u, srBox, drBox, halfLut)); // stride not 8B-aligned
 }
 
+static void test_digital_out_mode_block() {
+    using namespace opd2515_disp;
+
+    // 1. Refresh-rate Hz -> IOMFB digital timingID mapping (falls back to 120 Hz default).
+    assert(timingIdForHz(120u) == kTimingId120Hz);
+    assert(timingIdForHz(144u) == kTimingId144Hz);
+    assert(timingIdForHz(90u)  == kTimingId90Hz);
+    assert(timingIdForHz(60u)  == kTimingId60Hz);
+    assert(timingIdForHz(0u)   == kTimingId120Hz);
+    assert(timingIdForHz(75u)  == kTimingId120Hz);
+
+    // 2. Atomic DP-out (modes, current) snapshot pack/unpack round-trip.
+    const uint64_t snap6_4 = packDpoModeSnap(6u, 4u);
+    assert(unpackDpoModes(snap6_4) == 6u && unpackDpoCurrent(snap6_4) == 4u);
+    assert(unpackDpoModes(packDpoModeSnap(0u, 0u)) == 0u && unpackDpoCurrent(packDpoModeSnap(0u, 0u)) == 0u);
+
+    // 3. Mode resolution for built-in (!dpout) and external DP-out (dpout), including
+    //    hot-unplug / monitor swap / stale latchedTimingId rejection.
+    {
+        // Built-in cold boot (latched=0) falls back to timingIdForHz(vsyncHz).
+        const auto r0 = resolveDigitalOutMode({false, 100u, 0u, 0u, 2000u, 0u, 0u, 60u});
+        assert(r0.colorId == 100u && r0.timingId == kTimingId60Hz);
+        // Built-in latched valid timingId is honored; invalid latched timingId falls back to vsyncHz.
+        const auto r1 = resolveDigitalOutMode({false, 100u, 100u, kTimingId144Hz, 2000u, 0u, 0u, 120u});
+        assert(r1.colorId == 100u && r1.timingId == kTimingId144Hz);
+        const auto r2 = resolveDigitalOutMode({false, 100u, 0u, 9999u, 2000u, 0u, 0u, 90u});
+        assert(r2.colorId == 100u && r2.timingId == kTimingId90Hz);
+
+        // DP-out cold boot (no monitor): reports base timingID 2000.
+        const auto d0 = resolveDigitalOutMode({true, 100u, 0u, 0u, 2000u, 0u, 0u, 60u});
+        assert(d0.colorId == 100u && d0.timingId == 2000u);
+        // Monitor A (6 modes 2000..2005), macOS selected 2004.
+        const auto d1 = resolveDigitalOutMode({true, 100u, 100u, 2004u, 2000u, 6u, 0u, 60u});
+        assert(d1.colorId == 100u && d1.timingId == 2004u);
+        // Monitor A unplugged -> Monitor B (2 modes 2000..2001, dpoCurrent=1):
+        // Even if stale latchedTimingId=2004 remained, bounds check rejects it -> 2000 + dpoCurrent.
+        const auto d2 = resolveDigitalOutMode({true, 100u, 100u, 2004u, 2000u, 2u, 1u, 60u});
+        assert(d2.colorId == 100u && d2.timingId == 2001u);
+        // After unplug clears latchedTimingId=0, reports Monitor B's dpoCurrent.
+        const auto d3 = resolveDigitalOutMode({true, 100u, 100u, 0u, 2000u, 2u, 1u, 60u});
+        assert(d3.colorId == 100u && d3.timingId == 2001u);
+        // Defensive clamp if dpoCurrent >= dpoModes or latchedTimingId < dpoTimingBase.
+        const auto d4 = resolveDigitalOutMode({true, 100u, 0u, 1999u, 2000u, 2u, 5u, 60u});
+        assert(d4.colorId == 100u && d4.timingId == 2000u);
+    }
+
+    // 4. IOMobileFramebufferGetDigitalOutMode() block 0x41 contract:
+    //    44-byte caller buffer zeroed, colorID at +4, timingID at +8, returns 0.
+    uint8_t buf[44];
+    memset(buf, 0xA5, sizeof(buf));
+    assert(fillDigitalOutModeBlock(kBlockDigitalOutMode, 0u, 100u, kTimingId60Hz, buf, sizeof(buf))
+           == kDisplayReturnSuccess);
+    uint32_t w0 = 0xdeadbeefu, w1 = 0u, w2 = 0u;
+    memcpy(&w0, buf + 0, 4);
+    memcpy(&w1, buf + 4, 4);
+    memcpy(&w2, buf + 8, 4);
+    assert(w0 == 0u && w1 == 100u && w2 == kTimingId60Hz);
+    for (size_t i = 12; i < sizeof(buf); ++i) assert(buf[i] == 0u);
+
+    // Exact minimum 12-byte buffer succeeds and clears word 0 as well.
+    uint8_t minBuf[12];
+    memset(minBuf, 0x5A, sizeof(minBuf));
+    assert(fillDigitalOutModeBlock(kBlockDigitalOutMode, 0u, 100u, kTimingId144Hz, minBuf, sizeof(minBuf))
+           == kDisplayReturnSuccess);
+    w0 = 0xdeadbeefu;
+    memcpy(&w0, minBuf + 0, 4);
+    memcpy(&w1, minBuf + 4, 4);
+    memcpy(&w2, minBuf + 8, 4);
+    assert(w0 == 0u && w1 == 100u && w2 == kTimingId144Hz);
+
+    // Exact maximum 4096-byte buffer succeeds; 4097 bytes fails without touching buffer.
+    uint8_t maxBuf[kBlockDigitalOutModeMaxBytes + 1u];
+    memset(maxBuf, 0xC3, sizeof(maxBuf));
+    assert(fillDigitalOutModeBlock(kBlockDigitalOutMode, 0u, 100u, kTimingId90Hz, maxBuf, kBlockDigitalOutModeMaxBytes)
+           == kDisplayReturnSuccess);
+    assert(maxBuf[kBlockDigitalOutModeMaxBytes - 1u] == 0u);
+    assert(maxBuf[kBlockDigitalOutModeMaxBytes] == 0xC3u);
+    memset(maxBuf, 0x7E, sizeof(maxBuf));
+    assert(fillDigitalOutModeBlock(kBlockDigitalOutMode, 0u, 100u, kTimingId90Hz, maxBuf, kBlockDigitalOutModeMaxBytes + 1u)
+           == kDisplayReturnBadArgument);
+    assert(maxBuf[0] == 0x7Eu && maxBuf[kBlockDigitalOutModeMaxBytes] == 0x7Eu);
+
+    // Undersized (0, 11) and null buffers fail with kIOReturnBadArgument and leave buffer untouched.
+    uint8_t guardBuf[16];
+    memset(guardBuf, 0x3C, sizeof(guardBuf));
+    assert(fillDigitalOutModeBlock(kBlockDigitalOutMode, 0u, 100u, kTimingId60Hz, guardBuf, 0u)
+           == kDisplayReturnBadArgument);
+    assert(fillDigitalOutModeBlock(kBlockDigitalOutMode, 0u, 100u, kTimingId60Hz, guardBuf, 11u)
+           == kDisplayReturnBadArgument);
+    for (size_t i = 0; i < sizeof(guardBuf); ++i) assert(guardBuf[i] == 0x3Cu);
+    assert(fillDigitalOutModeBlock(kBlockDigitalOutMode, 0u, 100u, kTimingId60Hz, nullptr, sizeof(buf))
+           == kDisplayReturnBadArgument);
+
+    // Any other blockType (including nullptr/0 size) or non-zero index stays kIOReturnUnsupported
+    // and leaves output buffer untouched.
+    assert(fillDigitalOutModeBlock(0x40u, 0u, 100u, kTimingId60Hz, guardBuf, sizeof(guardBuf))
+           == kDisplayReturnUnsupported);
+    assert(fillDigitalOutModeBlock(0x40u, 0u, 100u, kTimingId60Hz, nullptr, 0u)
+           == kDisplayReturnUnsupported);
+    assert(fillDigitalOutModeBlock(kBlockDigitalOutMode, 1u, 100u, kTimingId60Hz, guardBuf, sizeof(guardBuf))
+           == kDisplayReturnUnsupported);
+    for (size_t i = 0; i < sizeof(guardBuf); ++i) assert(guardBuf[i] == 0x3Cu);
+}
+
+static void test_promotion_panel_wake_reset() {
+    using namespace opd2515_dispidle;
+    Controller c{};
+    initController(c, true); // Balanced: idleRateHz = 60, userHz = 120
+    // Drive controller into idleLow == 1 after >= kLowRateAfterMs (1500 ms) of stillness.
+    (void)tickController(c, 1000u, 0u, 5000u, false, 120u, 120u, false);
+    const auto lowAct = tickController(c, 3000u, 0u, 5000u, false, 120u, 120u, false);
+    assert(lowAct.launchFpsWorker && c.idleLow == 1u);
+    assert(workerTargetHz(c, 120u) == 60u);
+
+    // During sleep (offOrNotLive == true), tickController returns early leaving idleLow == 1.
+    const auto sleepAct = tickController(c, 4000u, 0u, 6000u, true, 120u, 60u, false);
+    assert(!sleepAct.launchFpsWorker && c.idleLow == 1u);
+
+    // Panel wake must reset idleLow and idleState before launching kMaskFpsIdle so the panel
+    // immediately restores userHz (120/144/60 Hz) without bouncing 120 -> 60 -> 120 Hz.
+    const uint32_t highBefore = c.highCnt;
+    onPanelWake(c);
+    assert(c.idleLow == 0u && !c.idleState.lowRate && !c.idleState.init);
+    assert(c.highCnt == highBefore + 1u);
+    assert(workerTargetHz(c, 120u) == 120u);
+    assert(workerTargetHz(c, 144u) == 144u);
+    assert(workerTargetHz(c, 60u)  == 60u);
+
+    // Calling onPanelWake when already high is idempotent (does not double-count highCnt).
+    onPanelWake(c);
+    assert(c.idleLow == 0u && c.highCnt == highBefore + 1u);
+
+    // First governor tick after wake re-initializes idle window and does not immediately drop to 60 Hz.
+    const auto wakeTick = tickController(c, 4100u, 1u, 5000u, false, 120u, 120u, false);
+    assert(c.idleLow == 0u && !wakeTick.launchFpsWorker);
+}
+
 int main() {
     testNativeBrightness();
     testHdrKeepsWhite();
@@ -812,7 +950,9 @@ int main() {
     test_hidpi_scaling_and_product_id();
     test_content_protection_contract();
     test_subrect_letterbox_swaps();
+    test_digital_out_mode_block();
+    test_promotion_panel_wake_reset();
     if (idle_display_tests::run() != 0) return 1;
-    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, HiDPI 2.5x/2.625x, content protection 0x0, subrect letterbox)\n");
+    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, HiDPI 2.5x/2.625x, content protection 0x0, subrect letterbox, getBlock 0x41 + wake Hz)\n");
     return 0;
 }

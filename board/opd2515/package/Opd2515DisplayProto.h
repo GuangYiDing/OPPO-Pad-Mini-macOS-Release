@@ -970,4 +970,88 @@ inline void faultNone(FaultRun &run) {
     if (run.row != 0u && ++run.clean >= kFaultClean) run.row = 0u;
 }
 
+// ============================================================================
+// 10. Digital-Out Mode Block (0x41) for IOMobileFramebufferGetDigitalOutMode
+// ============================================================================
+inline uint32_t timingIdForHz(uint32_t hz) {
+    const FpsModeSpec *spec = findModeByHz(hz);
+    return spec ? spec->timingId : kTimingId120Hz;
+}
+
+inline uint64_t packDpoModeSnap(uint32_t modes, uint32_t current) {
+    return (static_cast<uint64_t>(modes) << 32) | static_cast<uint64_t>(current);
+}
+
+inline uint32_t unpackDpoModes(uint64_t snap) {
+    return static_cast<uint32_t>(snap >> 32);
+}
+
+inline uint32_t unpackDpoCurrent(uint64_t snap) {
+    return static_cast<uint32_t>(snap & 0xffffffffULL);
+}
+
+struct DigitalOutModeQuery {
+    bool     dpout;
+    uint32_t defaultColorId;
+    uint32_t latchedColorId;
+    uint32_t latchedTimingId;
+    uint32_t dpoTimingBase;
+    uint32_t dpoModes;
+    uint32_t dpoCurrent;
+    uint32_t vsyncHz;
+};
+
+struct ResolvedDigitalOutMode {
+    uint32_t colorId;
+    uint32_t timingId;
+};
+
+// Resolve the active (colorId, timingId) reported by getBlock(0x41).
+// For external DP-out, bounds-checks latchedTimingId against [dpoTimingBase, dpoTimingBase + dpoModes)
+// so unplug/monitor-swap/mode-table changes never expose a stale out-of-range timingID.
+inline ResolvedDigitalOutMode resolveDigitalOutMode(const DigitalOutModeQuery &q) {
+    const uint32_t cid = q.latchedColorId ? q.latchedColorId : q.defaultColorId;
+    if (q.dpout) {
+        if (q.latchedTimingId >= q.dpoTimingBase &&
+            q.dpoModes > 0u &&
+            (q.latchedTimingId - q.dpoTimingBase) < q.dpoModes) {
+            return { cid, q.latchedTimingId };
+        }
+        const uint32_t cur = (q.dpoModes > 0u && q.dpoCurrent < q.dpoModes) ? q.dpoCurrent : 0u;
+        return { cid, q.dpoTimingBase + cur };
+    }
+    if (q.latchedTimingId != 0u && findModeByTimingId(q.latchedTimingId) != nullptr) {
+        return { cid, q.latchedTimingId };
+    }
+    return { cid, timingIdForHz(q.vsyncHz) };
+}
+
+// IOMobileFramebufferGetDigitalOutMode() queries IOMobileFramebufferGetBlock()
+// with blockType=0x41 (65), index=0, outSize=44, and reads colorID at +4 and
+// timingID at +8 (uint32_t each). All other block types remain unsupported.
+constexpr uint32_t kBlockDigitalOutMode         = 0x41u;
+constexpr uint32_t kBlockDigitalOutModeMinBytes = 12u;
+constexpr uint32_t kBlockDigitalOutModeMaxBytes = 4096u;
+constexpr int32_t  kDisplayReturnSuccess        = 0;
+constexpr int32_t  kDisplayReturnBadArgument    = static_cast<int32_t>(0xe00002c2u);
+constexpr int32_t  kDisplayReturnUnsupported    = static_cast<int32_t>(0xe00002c7u);
+
+inline int32_t fillDigitalOutModeBlock(uint32_t blockType,
+                                       uint32_t index,
+                                       uint32_t colorId,
+                                       uint32_t timingId,
+                                       void *outBuf,
+                                       uint32_t outSize) {
+    if (blockType != kBlockDigitalOutMode || index != 0u) {
+        return kDisplayReturnUnsupported;
+    }
+    if (!outBuf || outSize < kBlockDigitalOutModeMinBytes || outSize > kBlockDigitalOutModeMaxBytes) {
+        return kDisplayReturnBadArgument;
+    }
+    memset(outBuf, 0, outSize);
+    uint32_t words[3] = { 0u, colorId, timingId };
+    memcpy(outBuf, words, sizeof(words));
+    return kDisplayReturnSuccess;
+}
+
 } // namespace opd2515_disp
