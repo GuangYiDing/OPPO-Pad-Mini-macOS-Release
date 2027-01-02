@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "Opd2515DispGate.h"
+#include "Opd2515DisplayProto.h"
 #include "Opd2515DuoBarProto.h"
 #include "Opd2515Dp.h"
 #include "Opd2515DpWide.h"
@@ -101,8 +102,41 @@ static volatile uint32_t native_ufs_dpu_state = 0u;
 static bool gPanelAsleep = false;
 static volatile uint32_t gUlpsActive = 0u;
 static bool gRcOwned = false;
-static int gVblank = 0;
-namespace opd2515_disp { static bool vblankSuspendAndDrain(int *) { return true; } }
+static opd2515_disp::DpuVblankState gVblank;
+using boolean_t = bool;
+constexpr bool FALSE = false;
+static bool interrupts, spinHeld, *gVblankSpinLock = &spinHeld, masked;
+static unsigned tries, pauses;
+static bool ml_set_interrupts_enabled(bool enabled) {
+    const bool old = interrupts;
+    interrupts = enabled;
+    return old;
+}
+static bool IOSimpleLockTryLock(bool *spin) {
+    CHECK(!interrupts && ++tries <= 1u);
+    return IOLockTryLock(spin);
+}
+static void IOSimpleLockUnlock(bool *spin) { CHECK(!interrupts); IOLockUnlock(spin); }
+static void attachVblank() {
+    interrupts = true;
+    spinHeld = masked = false;
+    tries = pauses = 0;
+    gVblank.attached = 1;
+    gVblank.io.lockIrqSave = [](void *) -> uintptr_t {
+        CHECK(!spinHeld);   // a blocking lock here would never return
+        const bool prev = ml_set_interrupts_enabled(false);
+        spinHeld = true;
+        return prev;
+    };
+    gVblank.io.unlockIrqRestore = [](void *, uintptr_t flags) {
+        IOSimpleLockUnlock(gVblankSpinLock);
+        ml_set_interrupts_enabled(flags);
+    };
+    gVblank.io.rdMdss = [](void *, uint32_t) { return 0u; };
+    gVblank.io.wrMdss = [](void *, uint32_t, uint32_t) { CHECK(spinHeld && !interrupts); };
+    gVblank.io.maskGic = [](void *, bool disable) { masked = disable; };
+    gVblank.io.pause = [](void *) { CHECK(!spinHeld && ++pauses <= 1000u); };
+}
 static bool externalOn = false, dpLocked = false, flipLockedByDP = false, gStopRequested = false;
 static bool latchBars, barsFreed;
 static uint32_t unmapped;
@@ -152,6 +186,8 @@ static void start(uint32_t fsr) {
     gSmmuRegs = {};
     gPanel = {};
     gStopRequested = false;
+    gVblank = {};
+    tries = pauses = 0;
     gRollbackPending = false;
     gDpo.killed = 0;
     gDuo = {};
@@ -223,7 +259,34 @@ static void checkOverlayHandoff() {
     CHECK(regs[0xab04c] == 123 && !bankTranslates());
 }
 
+static void checkResetBarrier() {
+    start(0u);
+    attachVblank();
+    spinHeld = true;
+    undoScanoutForReset();
+    CHECK(gStopRequested && spinHeld && interrupts && tries == 1 && !masked);
+    CHECK(!gMdssRegs.writes && !gSmmuRegs.writes && gDir.live && bankTranslates());
+
+    start(0u);
+    attachVblank();
+    gVblank.inFlightIsr = 1;
+    undoScanoutForReset();
+    CHECK(masked && gVblank.suspended && !spinHeld && interrupts && pauses > 0);
+    CHECK(gDir.live && bankTranslates() && !gSmmuRegs.writes);
+    gVblank.inFlightIsr = 0;
+    tries = 0;
+    interrupts = false;
+    undoScanoutForReset();
+    CHECK(!spinHeld && !interrupts && !gDir.live && !bankTranslates());
+
+    start(0u);
+    attachVblank();
+    opd2515_dpu_direct_undo();
+    CHECK(masked && !spinHeld && interrupts && !tries && !bankTranslates());
+}
+
 int main() {
+    checkResetBarrier();
     checkOverlayHandoff();
     start(0u);
     gDir.duoBarPx = 120;

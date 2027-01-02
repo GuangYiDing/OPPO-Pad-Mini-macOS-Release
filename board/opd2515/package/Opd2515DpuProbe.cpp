@@ -2328,8 +2328,26 @@ bool dpoEmergencyKill(bool emergency);
 // Drain all submitters before restoring the bank. The reboot hook must not
 // wait for a lock owned by a CPU already stopped by the kernel.
 static void undoScanout(bool emergency) {
-    (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
     __atomic_store_n(&gStopRequested, true, __ATOMIC_RELEASE);
+    if (emergency) {
+        // A stopped core may own the IRQ lock or be inside the callback.
+        // Keep the bank translating if either half of the barrier fails.
+        const boolean_t irq = ml_set_interrupts_enabled(FALSE);
+        auto *spin = gVblankSpinLock;
+        if (spin && !IOSimpleLockTryLock(spin)) {
+            (void)ml_set_interrupts_enabled(irq);
+            return;
+        }
+        __atomic_store_n(&gVblank.suspended, 1u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&gVblank.attached, __ATOMIC_ACQUIRE)) {
+            opd2515_disp::vblankWriteRdPtrMaskLocked(&gVblank, false, true);
+        }
+        if (spin) IOSimpleLockUnlock(spin);
+        (void)ml_set_interrupts_enabled(irq);
+        if (!opd2515_disp::vblankDrainInFlight(&gVblank, 1000u)) return;
+    } else if (!opd2515_disp::vblankSuspendAndDrain(&gVblank)) {
+        return;
+    }
     // Stop the external submitters in the same lock order as their worker:
     // DPO -> flip -> CB3. Lost locks on a stopped CPU leave translation intact.
     if (!dpoEmergencyKill(emergency) || !gCb3Lock) return;
