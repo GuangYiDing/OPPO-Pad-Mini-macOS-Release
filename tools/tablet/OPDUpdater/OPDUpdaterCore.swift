@@ -1674,9 +1674,13 @@ enum OPDESPMountLookup {
             return nil
         }
         if required && !output.contains(" on /") { throw Failure.invalidListing }
-        for line in output.split(whereSeparator: \.isNewline) where line.hasPrefix(dev + " ") {
+        for line in output.split(whereSeparator: \.isNewline) {
+            // Match the complete device token even if the rest of its row was truncated.
+            guard let device = line.split(maxSplits: 1, whereSeparator: \.isWhitespace).first,
+                  device == dev else { continue }
             let prefix = dev + " on "
-            guard line.hasPrefix(prefix), let end = line.range(of: " (", options: .backwards),
+            guard line.hasPrefix(prefix + "/"), line.hasSuffix(")"),
+                  let end = line.range(of: " (", options: .backwards),
                   line.distance(from: line.startIndex, to: end.lowerBound) > prefix.count else {
                 if required { throw Failure.invalidListing }
                 continue
