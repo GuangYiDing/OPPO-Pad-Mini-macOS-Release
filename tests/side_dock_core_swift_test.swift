@@ -36,6 +36,7 @@ struct SideDockCoreTest {
         testHardwareBarRotation()
         testHardwareBarSplitStatusLayout()
         testScenePress()
+        testMediaRefresh()
         testFocusWithoutScenes()
         testConsoleNotification()
         testHardwareScreenPower()
@@ -208,6 +209,31 @@ struct SideDockCoreTest {
         check(press.update(id: 7, hit: .statusWifi, revision: 7) && press.lift(revision: 7) == .statusWifi,
               "a new status tap remains available at the same focus revision")
         testHoldElapsed()
+    }
+
+    private static func testMediaRefresh() {
+        var focus = DuoFocusState<Int>()
+        _ = focus.update(81)
+        let openedAt = focus.revision
+        var input = DuoSideDockLifecycleInput(desktopRunning: true, hardwareConnected: true)
+        func presentation(ready: Bool) -> DuoDesktopPresentation {
+            DuoDesktopPresentation(plan: DuoSideDockLifecyclePolicy.evaluate(input), layoutReady: ready,
+                                   serviceEnabled: true, serviceActive: true)
+        }
+        let playing = DuoBarScene(revision: 1, symbols: ["pause.fill"])
+        let paused = DuoBarScene(revision: 2, symbols: ["play.fill"])
+        check(playing.actions != paused.actions && !focus.update(81), "media changes actions at the same target")
+        let pending = presentation(ready: false)
+        check(!pending.visible && pending.keepsPanels && focus.revision == openedAt,
+              "More and selected modifiers survive a media redraw awaiting its latch")
+        check(presentation(ready: true).keepsPanels, "a latched media redraw also preserves panels")
+        input.secureInputProtected = true
+        check(!presentation(ready: false).keepsPanels, "secure input still dismisses the panels")
+        input.secureInputProtected = false
+        input.lastPresentFailed = true
+        check(!presentation(ready: false).keepsPanels, "a failed redraw dismisses the panels")
+        focus.invalidate()
+        check(focus.revision != openedAt, "a different destination invalidates the previous panel")
     }
 
     private static func testFocusWithoutScenes() {

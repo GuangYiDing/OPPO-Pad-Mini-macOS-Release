@@ -480,10 +480,13 @@ enum DuoSideDockLifecyclePolicy {
 /// additionally requires explicit confirmation from a switch-aware daemon.
 struct DuoDesktopPresentation {
     let visible: Bool
+    let keepsPanels: Bool
     let canRetireLegacyApps: Bool
 
     init(plan: DuoSideDockLifecyclePlan, layoutReady: Bool, serviceEnabled: Bool, serviceActive: Bool) {
         visible = layoutReady && plan.allowDesktopIntegrations
+        // A pending media frame changes button availability, not the panel target.
+        keepsPanels = plan.allowDesktopIntegrations
         canRetireLegacyApps = visible && serviceEnabled && serviceActive
     }
 }

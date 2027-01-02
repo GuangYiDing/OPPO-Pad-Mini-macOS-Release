@@ -145,7 +145,7 @@ final class OPDSideDockController: ObservableObject {
         didSet {
             guard !isLoginWindowSession else { return }
             UserDefaults.standard.set(hideDuplicates, forKey: OPDSideDockDefaults.hideDuplicateIcons)
-            syncDesktopIntegrations(visible: desktopPresentation().visible)
+            syncDesktopIntegrations(desktopPresentation())
         }
     }
 
@@ -170,7 +170,7 @@ final class OPDSideDockController: ObservableObject {
         didSet {
             guard !isLoginWindowSession, oldValue != autoHideMenuBarInLandscape else { return }
             UserDefaults.standard.set(autoHideMenuBarInLandscape, forKey: OPDSideDockDefaults.autoHideMenuBarInLandscape)
-            syncDesktopIntegrations(visible: desktopPresentation().visible)
+            syncDesktopIntegrations(desktopPresentation())
         }
     }
 
@@ -387,7 +387,7 @@ final class OPDSideDockController: ObservableObject {
         isDimmed = false
         resources.cleanupAll()
         hardwareDuo.setMouseEdgeBridgeEnabled(false)
-        syncDesktopIntegrations(visible: false)
+        syncDesktopIntegrations(nil)
         notifyLockBarSuppression(false, emitCallback: notify)
     }
 
@@ -469,7 +469,7 @@ final class OPDSideDockController: ObservableObject {
         hardwareDuo.disconnect()
         syncFocusMonitoring(enabled: false)
         desktopServices?.cancelMenu()
-        syncDesktopIntegrations(visible: false)
+        syncDesktopIntegrations(nil)
     }
 
     func update(for snapshot: FullScreenSnapshot) {
@@ -552,22 +552,20 @@ final class OPDSideDockController: ObservableObject {
             // Start/stop invalidate synchronously within this reconciliation.
             focus.start()
             focus.onChange = { [weak self] in
-                self?.contextKeys?.refresh()
-                self?.desktopContextChanged()
+                guard let self else { return }
+                self.morePanel.hide()
+                self.modifiers.hide()
+                self.contextKeys?.refresh()
+                self.reconcile()
             }
-            contextKeys?.onChange = { [weak self] in self?.desktopContextChanged() }
+            // Playback changes invalidate scene actions, but the panel still owns the same focus.
+            contextKeys?.onChange = { [weak self] in self?.reconcile() }
         } else {
             focus.onChange = nil
             focus.stop()
             contextKeys?.onChange = nil
             contextKeys?.stop()
         }
-    }
-
-    private func desktopContextChanged() {
-        morePanel.hide()
-        modifiers.hide()
-        reconcile()
     }
 
     private func reconcile(notifySuppressionChange: Bool = true, rotationDeg: Int? = nil) {
@@ -593,7 +591,7 @@ final class OPDSideDockController: ObservableObject {
             if hardwareDuo.isConnected {
                 hardwareDuo.disconnect()
             }
-            syncDesktopIntegrations(visible: false)
+            syncDesktopIntegrations(nil)
             notifyLockBarSuppression(false, emitCallback: notifySuppressionChange)
             return
         }
@@ -609,7 +607,7 @@ final class OPDSideDockController: ObservableObject {
             if wasVisible {
                 hardwareDuo.disableOverlay()
             }
-            syncDesktopIntegrations(visible: false)
+            syncDesktopIntegrations(nil)
             notifyLockBarSuppression(plan.suppressesFloatingLockToggle, emitCallback: notifySuppressionChange)
             return
         }
@@ -707,7 +705,7 @@ final class OPDSideDockController: ObservableObject {
         // The tap drains captured releases while the next layout latches. Input
         // checks hasPresentedLayout before accepting any new desktop gesture.
         hardwareDuo.setMouseEdgeBridgeEnabled(finalPlan.allowMouseEdgeBridge)
-        syncDesktopIntegrations(visible: desktopPresentation(plan: finalPlan).visible)
+        syncDesktopIntegrations(desktopPresentation(plan: finalPlan))
         let hidesToggle = finalPlan.hidesLockToggle(layoutReady: ready, targets: hardwareDuo.presentedTargets)
         notifyLockBarSuppression(hidesToggle, emitCallback: notify)
         if ready {
@@ -725,12 +723,13 @@ final class OPDSideDockController: ObservableObject {
         )
     }
 
-    private func syncDesktopIntegrations(visible: Bool) {
-        if !visible {
+    private func syncDesktopIntegrations(_ presentation: DuoDesktopPresentation?) {
+        if presentation?.keepsPanels != true {
             morePanel.hide()
             modifiers.hide()
         }
         guard let desktopServices else { return }
+        let visible = presentation?.visible == true
         let next = OPDSideDockCoverage(targets: visible ? hardwareDuo.presentedTargets : [], hideDuplicates: hideDuplicates)
         if next != coverage {
             coverage = next

@@ -331,10 +331,11 @@ final class DuoBarInput {
         if event.getIntegerValueField(.eventSourceUserData) == OPDTouchConstants.syntheticEventTag {
             return Unmanaged.passUnretained(event)
         }
-        let enabled = client.hasPresentedLayout && hardware.isConnected && allowMouseEdgeBridge && !IsSecureEventInputEnabled()
-        if !enabled {
+        let desktopActive = hardware.isConnected && allowMouseEdgeBridge && !IsSecureEventInputEnabled()
+        let enabled = desktopActive && client.hasPresentedLayout
+        if !enabled && mouseInBar { exitMousePointerMode(warpToDesktop: false, rerender: false) }
+        if !desktopActive {
             client.modifiers?.hide()
-            if mouseInBar { exitMousePointerMode(warpToDesktop: false, rerender: false) }
         } else if !mouseInBar, type == .keyDown || type == .leftMouseDown || type == .rightMouseDown {
             client.modifiers?.apply(to: event, type: type)
         }
