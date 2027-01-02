@@ -2,11 +2,15 @@
 // The tablet's own hotspot: section "个人热点" of the page "性能与硬件", and its switch in the menu bar panel.
 //
 // The service opd-hotspot (../opd-hotspot) does the work and keeps name and passphrase in a file for root only. Here they are asked for over its
-// socket; the passphrase only when the user wants to see it, and it is forgotten when the page goes.
+// socket; the passphrase and Wi-Fi QR code only when the user wants to see them, and both are forgotten as soon as the sheet/page goes, the app
+// resigns active, config changes, or the 60-second timer expires.
 
+import AppKit
+import CoreImage
 import Darwin
 import Foundation
 import SwiftUI
+import SystemConfiguration
 import notify
 
 // MARK: - The service's socket
@@ -64,69 +68,72 @@ enum OPDHotspotClient {
         return words
     }
 
-    static func hex(_ text: String) -> String { text.utf8.map { String(format: "%02x", $0) }.joined() }
+    static func hex(_ text: String) -> String { OPDHotspotHex.encode(text) }
+    static func unhex(_ text: String) -> String { OPDHotspotHex.decode(text) }
+}
 
-    static func unhex(_ text: String) -> String {
-        let digits = Array(text.utf8)
-        var bytes: [UInt8] = []
-        for i in stride(from: 0, to: digits.count - 1, by: 2) {
-            guard let byte = UInt8(String(decoding: digits[i...(i + 1)], as: UTF8.self), radix: 16) else { return "" }
-            bytes.append(byte)
+// MARK: - QR Image & Network Interface Helpers
+
+private enum OPDHotspotQRRenderer {
+    /// Generates a razor-sharp integer-scaled QR code image in memory only (never written to disk).
+    static func makeImage(payload: String, targetPoints: CGFloat = 220) -> NSImage? {
+        guard let data = payload.data(using: .utf8),
+              let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let extent = output.extent.integral
+        guard extent.width > 0, extent.height > 0 else { return nil }
+
+        let ciContext = CIContext(options: nil)
+        guard let rawCG = ciContext.createCGImage(output, from: extent) else { return nil }
+        let pixelTarget = max(targetPoints * 2.0, extent.width)
+        let scale = max(1, Int((pixelTarget / extent.width).rounded(.down)))
+        let width = Int(extent.width) * scale
+        let height = Int(extent.height) * scale
+
+        guard let cgContext = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return nil }
+        cgContext.interpolationQuality = .none
+        cgContext.draw(rawCG, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let sharpCG = cgContext.makeImage() else { return nil }
+        return NSImage(cgImage: sharpCG, size: NSSize(width: targetPoints, height: targetPoints))
+    }
+}
+
+private enum OPDNetworkInterfaceNames {
+    static func lookup() -> [String: String] {
+        guard let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else { return [:] }
+        var map: [String: String] = [:]
+        for iface in list {
+            if let bsd = SCNetworkInterfaceGetBSDName(iface) as String?,
+               let localized = SCNetworkInterfaceGetLocalizedDisplayName(iface) as String?,
+               !bsd.isEmpty, !localized.isEmpty {
+                map[bsd] = localized
+            }
         }
-        return String(decoding: bytes, as: UTF8.self)
+        return map
+    }
+
+    static func label(for bsd: String, names: [String: String], offline: Bool) -> String {
+        let base: String
+        if let friendly = names[bsd], !friendly.isEmpty {
+            base = "\(friendly) (\(bsd))"
+        } else {
+            base = bsd
+        }
+        return offline ? base + OPDL10n.s(en: " (Offline)", zh: "（已断开）") : base
     }
 }
 
 // MARK: - Store
-
-struct OPDHotspotStatus: Equatable {
-    var on = false, keep = false, joined = false
-    var state = "off", ended = "none", name = ""
-    var idle = 10, clients = 0, most = 0, mhz = 0
-
-    init() {}
-    init(_ a: [String: String]) {
-        func number(_ key: String) -> Int { Int(a[key] ?? "") ?? 0 }
-        on = number("on") == 1
-        keep = number("keep") == 1
-        joined = number("joined") == 1
-        state = a["state"] ?? "off"
-        ended = a["ended"] ?? "none"
-        name = OPDHotspotClient.unhex(a["name"] ?? "")
-        idle = number("idle")
-        clients = number("clients")
-        most = number("most")
-        mhz = number("mhz")
-    }
-
-    /// What it does, or why it does not, in one sentence. The words are those of ../opd-hotspot/hotspot-core.h.
-    var sentence: String {
-        switch state {
-        case "starting": return OPDL10n.s(en: "Turning on…", zh: "正在打开……")
-        case "stopping": return OPDL10n.s(en: "Turning off…", zh: "正在关闭……")
-        case "no-wifi": return OPDL10n.s(en: "Wi-Fi is off, so the hotspot cannot work. It resumes automatically when Wi-Fi is turned on.", zh: "Wi-Fi 已关闭，热点用不了。打开 Wi-Fi 后热点会自动恢复。")
-        case "not-ready": return OPDL10n.s(en: "Wi-Fi is not ready yet. The hotspot turns on automatically once it is.", zh: "Wi-Fi 还没有准备好，准备好后热点会自动打开。")
-        case "bad-channel": return OPDL10n.s(en: "The Wi-Fi network the tablet is connected to uses a radar channel (or another channel the hotspot cannot use), so the hotspot cannot turn on. Switch to another network or disconnect, and it turns on automatically.", zh: "平板连接的 Wi-Fi 在雷达信道（或热点不能用的信道）上，热点开不了。换一个 Wi-Fi，或断开它，热点会自动打开。")
-        case "up":
-            let band = mhz < 3000 ? "2.4 GHz" : mhz < 5925 ? "5 GHz" : "6 GHz"
-            let base = OPDL10n.s(en: "On (\(band)), \(clients) device(s) connected, up to \(most).", zh: "已打开（\(band)），已连接 \(clients) 台设备，最多 \(most) 台。")
-            return joined ? base : base + OPDL10n.s(en: " The tablet is not connected to Wi-Fi; without another network, these devices have no internet access.", zh: "平板没有连接 Wi-Fi，如果也没有别的网络，这些设备上不了网。")
-        default: break
-        }
-        switch ended {
-        case "idle": return OPDL10n.s(en: "No device was connected for a long time, so the hotspot turned off automatically.", zh: "很久没有设备连接，热点已自动关闭。")
-        case "kernel": return OPDL10n.s(en: "This system version does not support the hotspot. Please update the system first.", zh: "当前系统版本不支持热点，请先更新系统。")
-        case "share": return OPDL10n.s(en: "The hotspot did not turn on: macOS Internet Sharing failed to start. Try again; if it still fails, restart the tablet.", zh: "热点没有打开：macOS 的网络共享启动失败。请再试一次，还不行就重启平板。")
-        case "bridge": return OPDL10n.s(en: "The hotspot did not turn on: it could not join macOS Internet Sharing. Please try again.", zh: "热点没有打开：没能接入 macOS 的网络共享。请再试一次。")
-        case "refused": return OPDL10n.s(en: "The hotspot did not turn on: the Wi-Fi chip refused. Try again later; if it still fails, restart the tablet.", zh: "热点没有打开：Wi-Fi 芯片拒绝了。请稍后再试，还不行就重启平板。")
-        case "restarts": return OPDL10n.s(en: "The Wi-Fi chip kept restarting, so the hotspot was turned off. You can turn it on again later.", zh: "Wi-Fi 芯片连续重启，热点已关闭。可以稍后再打开。")
-        case "stuck": return OPDL10n.s(en: "The Wi-Fi chip has not released the previous hotspot yet. Restart the tablet, then turn it on again.", zh: "Wi-Fi 芯片还没有放开上一次的热点。重启平板后再打开。")
-        case "interface": return OPDL10n.s(en: "The hotspot did not turn on: macOS did not create its network interface. Restart the tablet and try again.", zh: "热点没有打开：系统没有建好热点的网络接口。请重启平板后再试。")
-        case "outside": return OPDL10n.s(en: "Another program turned off the hotspot.", zh: "热点被其他程序关闭了。")
-        default: return OPDL10n.s(en: "When on, other devices can go online through the tablet.", zh: "打开后，其他设备可以通过平板上网。")
-        }
-    }
-}
 
 @MainActor
 final class OPDHotspotStore: ObservableObject {
@@ -136,14 +143,27 @@ final class OPDHotspotStore: ObservableObject {
     @Published private(set) var status = OPDHotspotStatus()
     @Published private(set) var trouble: String?
     @Published private(set) var busy = false
+    @Published private(set) var qrImage: NSImage?
+    @Published var qrPresented = false
     private static let queue = DispatchQueue(label: "org.unixnu.OPDTouchControl.hotspot", qos: .userInitiated)
     private var asking = false, again = false
     private var token: Int32 = 0
+    private var resignObserver: NSObjectProtocol?
+    private var sensitiveAutoClearTask: Task<Void, Never>?
+    private var secretSession = OPDHotspotSecretSession()
+    private var observedApStarts = 0
 
     /// The service posts this when its state or the number of clients has changed: no polling here.
     private init() {
         notify_register_dispatch("org.unixnu.opd.hotspot", &token, DispatchQueue.main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.refresh() }
+        }
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.clearSensitiveDisplay() }
         }
     }
 
@@ -158,14 +178,12 @@ final class OPDHotspotStore: ObservableObject {
 
     var newName: String? { draft.name == status.name ? nil : draft.name }
     var newPassword: String? { draft.password.isEmpty || draft.password == draft.known ? nil : draft.password }
-    var wrong: String? { newName.flatMap { Self.wrong(name: $0) } ?? newPassword.flatMap { Self.wrong(password: $0) } }
+    var hasUnsavedCredentials: Bool { newName != nil || newPassword != nil }
+    private var isPasswordEdited: Bool { newPassword != nil }
+    var wrong: String? { newName.flatMap { OPDHotspotValidation.wrong(name: $0) } ?? newPassword.flatMap { OPDHotspotValidation.wrong(password: $0) } }
 
     /// For the panel, where a sentence has no room
-    var hint: String? {
-        if status.state == "up" { return OPDL10n.s(en: "\(status.clients) device(s)", zh: "\(status.clients) 台") }
-        if trouble != nil || !["none", "idle"].contains(status.ended) { return OPDL10n.s(en: "Error, see Performance & Hardware", zh: "出错，见「性能与硬件」") }
-        return ["no-wifi", "not-ready", "bad-channel"].contains(status.state) ? OPDL10n.s(en: "Waiting for Wi-Fi", zh: "等待 Wi-Fi") : nil
-    }
+    var hint: String? { status.menuBarHint(trouble: trouble) }
 
     func refresh() {
         let there = FileManager.default.fileExists(atPath: OPDHotspotClient.path)
@@ -175,34 +193,159 @@ final class OPDHotspotStore: ObservableObject {
         send("status", quiet: true)
     }
 
-    func turn(_ on: Bool) { send(on ? "on" : "off") }
+    func turn(_ on: Bool) {
+        if !on { closeQR() }
+        send(on ? "on" : "off")
+    }
+
     func setKeep(_ keep: Bool) { send("set keep=\(keep ? 1 : 0)") }
     func setIdle(_ minutes: Int) { send("set idle=\(minutes)") }
+    func setChan(_ mhz: Int) { closeQR(); send("set chan=\(mhz)") }
+    func setUplink(_ name: String) { closeQR(); send("set uplink=\(name)") }
+    func setIPv6(_ enabled: Bool) { send("set ipv6=\(enabled ? 1 : 0)") }
+    func setTunnel(_ enabled: Bool) { closeQR(); send("set tunnel=\(enabled ? 1 : 0)") }
+
+    func updateDraftName(_ value: String) {
+        guard draft.name != value else { return }
+        draft.name = value
+        noteCredentialDraftEdited()
+    }
+
+    func updateDraftPassword(_ value: String) {
+        guard draft.password != value else { return }
+        draft.password = value
+        noteCredentialDraftEdited()
+    }
+
+    func noteCredentialDraftEdited() {
+        let edited = isPasswordEdited
+        secretSession.noteCredentialDraftEdited()
+        syncDisplayAndTimer(wasPasswordEdited: edited)
+    }
 
     func save() {
+        clearSensitiveDisplay()
         var line = "set"
-        if let newName { line += " name=" + OPDHotspotClient.hex(newName) }
-        if let newPassword { line += " pass=" + OPDHotspotClient.hex(newPassword) }
+        if let newName { line += " name=" + OPDHotspotHex.encode(newName) }
+        if let newPassword { line += " pass=" + OPDHotspotHex.encode(newPassword) }
         send(line) { if $0 != nil { self.forget() } }
     }
 
-    func forget() { draft = Draft(); forgotten += 1 }
-    private var forgotten = 0   // an answer to "show" that was asked for before the page went is not kept
+    func forget() {
+        draft = Draft()
+        clearSensitiveDisplay()
+    }
+
+    func closeQR() {
+        let edited = isPasswordEdited
+        secretSession.closeQr()
+        syncDisplayAndTimer(wasPasswordEdited: edited)
+    }
+
+    func clearSensitiveDisplay() {
+        let edited = isPasswordEdited
+        secretSession.clearSensitiveDisplay()
+        syncDisplayAndTimer(wasPasswordEdited: edited)
+    }
+
+    private func syncDisplayAndTimer(wasPasswordEdited: Bool) {
+        if !secretSession.qrOpen {
+            if qrImage != nil { qrImage = nil }
+            if qrPresented { qrPresented = false }
+        }
+        if !secretSession.passwordVisible {
+            if draft.visible { draft.visible = false }
+            let nextPassword = OPDHotspotSecretSession.passwordFieldAfterClear(
+                currentDraft: draft.password,
+                isEdited: wasPasswordEdited
+            )
+            if draft.password != nextPassword { draft.password = nextPassword }
+            if !draft.known.isEmpty { draft.known = "" }
+        }
+        rescheduleSecretTimer()
+    }
+
+    private func rescheduleSecretTimer() {
+        sensitiveAutoClearTask?.cancel()
+        sensitiveAutoClearTask = nil
+        guard let nextExpiry = secretSession.nextExpiryUptime else { return }
+        let delay = max(0.05, nextExpiry - ProcessInfo.processInfo.systemUptime)
+        let nanos = UInt64(delay * 1_000_000_000)
+        sensitiveAutoClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            self?.expireSensitiveIfNeeded()
+        }
+    }
+
+    private func expireSensitiveIfNeeded() {
+        let edited = isPasswordEdited
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if secretSession.expireIfNeeded(nowUptime: nowUptime) {
+            syncDisplayAndTimer(wasPasswordEdited: edited)
+        } else {
+            rescheduleSecretTimer()
+        }
+    }
+
+    func requestQR() {
+        guard !busy, let gen = secretSession.beginQrFetch(hasUnsavedCredentialEdits: hasUnsavedCredentials) else { return }
+        send("show") { [weak self] answer in
+            guard let self, let answer else { return }
+            let wasCurrent = (self.secretSession.qrPendingGen == gen)
+            let payload = OPDHotspotQR.resolvedPayload(from: answer, fallbackSSID: self.status.name)
+            guard self.secretSession.completeQrFetch(
+                gen: gen,
+                payload: payload,
+                hasUnsavedCredentialEdits: self.hasUnsavedCredentials,
+                nowUptime: ProcessInfo.processInfo.systemUptime
+            ) else {
+                if wasCurrent && payload == nil && !self.hasUnsavedCredentials {
+                    self.trouble = OPDL10n.s(en: "Could not generate Wi-Fi QR code.", zh: "无法生成 Wi-Fi 二维码。")
+                }
+                self.rescheduleSecretTimer()
+                return
+            }
+            guard let validPayload = self.secretSession.qrPayload,
+                  let image = OPDHotspotQRRenderer.makeImage(payload: validPayload) else {
+                self.closeQR()
+                self.trouble = OPDL10n.s(en: "Could not generate Wi-Fi QR code.", zh: "无法生成 Wi-Fi 二维码。")
+                return
+            }
+            self.qrImage = image
+            self.qrPresented = true
+            self.rescheduleSecretTimer()
+        }
+    }
 
     func showOrHide() {
         if draft.visible {
-            draft.visible = false
-            if draft.password == draft.known { draft.password = ""; draft.known = "" }
+            let edited = isPasswordEdited
+            secretSession.hidePassword()
+            syncDisplayAndTimer(wasPasswordEdited: edited)
         } else if draft.password.isEmpty {
-            let asked = forgotten
-            send("show") { answer in
-                guard self.forgotten == asked, let pass = answer?["pass"] else { return }
-                self.draft.known = OPDHotspotClient.unhex(pass)
-                self.draft.password = self.draft.known
+            let gen = secretSession.beginPasswordFetch()
+            send("show") { [weak self] answer in
+                guard let self else { return }
+                let decoded = answer?["pass"].flatMap { $0.isEmpty ? nil : OPDHotspotHex.decode($0) }
+                guard let revealed = self.secretSession.completePasswordFetch(
+                    gen: gen,
+                    password: decoded,
+                    hasUnsavedPasswordDraft: !self.draft.password.isEmpty,
+                    nowUptime: ProcessInfo.processInfo.systemUptime
+                ) else {
+                    self.rescheduleSecretTimer()
+                    return
+                }
+                self.draft.known = revealed
+                self.draft.password = revealed
                 self.draft.visible = true
+                self.rescheduleSecretTimer()
             }
         } else {
+            secretSession.showDraftPassword(nowUptime: ProcessInfo.processInfo.systemUptime)
             draft.visible = true
+            rescheduleSecretTimer()
         }
     }
 
@@ -217,39 +360,26 @@ final class OPDHotspotStore: ObservableObject {
                 let good = answer["ok"] == "1" ? answer : nil
                 if let good {
                     let now = OPDHotspotStatus(good)
+                    if now.apStarts > 0 {
+                        self.observedApStarts = now.apStarts
+                    } else if self.status.state == "up" && now.state != "up" {
+                        self.observedApStarts += 1
+                    }
+                    let effectiveStarts = now.apStarts > 0 ? now.apStarts : self.observedApStarts
+                    let edited = self.isPasswordEdited
+                    if self.secretSession.noteExternalStatusChange(name: now.name, apStarts: effectiveStarts, credGen: now.credGen) {
+                        self.syncDisplayAndTimer(wasPasswordEdited: edited)
+                    }
                     if now != self.status { self.status = now }
                     if self.trouble != nil { self.trouble = nil }
                 } else {
-                    self.trouble = Self.sentence(answer["error"])
+                    self.trouble = OPDHotspotStatus.errorSentence(answer["error"])
                     if answer["error"] == "missing" { self.installed = false }
                 }
                 done?(good)
                 if self.again { self.again = false; self.refresh() }
             }
         }
-    }
-
-    private static func sentence(_ error: String?) -> String {
-        switch error {
-        case "missing": return OPDL10n.s(en: "The hotspot service is not installed.", zh: "热点服务没有安装。")
-        case "silent": return OPDL10n.s(en: "The hotspot service did not answer. Please try again later.", zh: "热点服务没有回答，请稍后再试。")
-        case "rights": return OPDL10n.s(en: "Only administrators can use the hotspot settings.", zh: "只有管理员可以使用热点设置。")
-        case "name": return OPDL10n.s(en: "Invalid hotspot name.", zh: "热点名称无效。")
-        case "pass": return OPDL10n.s(en: "Invalid hotspot password.", zh: "热点密码无效。")
-        case "leaving": return OPDL10n.s(en: "The hotspot service is restarting. Try again in a few seconds.", zh: "热点服务正在重新启动，请过几秒再打开。")
-        default: return OPDL10n.s(en: "The hotspot service does not know this request; it may be an older version.", zh: "热点服务不认识这个请求，它可能是旧版本。")
-        }
-    }
-
-    /// nil: fine. The service checks both once more.
-    static func wrong(name: String) -> String? {
-        if name.allSatisfy({ $0 == " " }) { return OPDL10n.s(en: "Enter a hotspot name.", zh: "请输入热点名称。") }
-        return name.utf8.count > 32 ? OPDL10n.s(en: "Name too long: at most 32 English letters or 10 Chinese characters.", zh: "名称太长：最多 32 个英文字母，或 10 个汉字。") : nil
-    }
-
-    static func wrong(password: String) -> String? {
-        if password.utf8.contains(where: { $0 < 32 || $0 > 126 }) { return OPDL10n.s(en: "The password may only contain English letters, digits and ASCII symbols.", zh: "密码只能用英文字母、数字和英文符号。") }
-        return (8...63).contains(password.utf8.count) ? nil : OPDL10n.s(en: "The password must have 8 to 63 characters.", zh: "密码要 8 到 63 个字符。")
     }
 }
 
@@ -258,6 +388,8 @@ final class OPDHotspotStore: ObservableObject {
 @available(macOS 26.0, *)
 struct OPDHotspotSection: View {
     @ObservedObject private var hotspot = OPDHotspotStore.shared
+    @State private var interfaceNames: [String: String] = [:]
+    @State private var showAdvanced = false
 
     var body: some View {
         Section(OPDL10n.s(en: "Personal Hotspot", zh: "个人热点")) {
@@ -265,11 +397,41 @@ struct OPDHotspotSection: View {
                 Toggle(OPDL10n.s(en: "Turn on hotspot", zh: "打开热点"), isOn: Binding(get: { hotspot.status.on }, set: { hotspot.turn($0) }))
                     .disabled(hotspot.busy)
                 note(hotspot.trouble ?? hotspot.status.sentence)
-                TextField(OPDL10n.s(en: "Name", zh: "名称"), text: Binding(get: { hotspot.draft.name ?? hotspot.status.name }, set: { hotspot.draft.name = $0 }))
+                TextField(
+                    OPDL10n.s(en: "Name", zh: "名称"),
+                    text: Binding(
+                        get: { hotspot.draft.name ?? hotspot.status.name },
+                        set: { hotspot.updateDraftName($0) }
+                    )
+                )
                     .autocorrectionDisabled()
                 passwordRow
-                if hotspot.newName != nil || hotspot.newPassword != nil { saveRow }
+                if hotspot.hasUnsavedCredentials { saveRow }
+                qrRow
                 settings
+                if hotspot.status.supportsTravelRouter {
+                    DisclosureGroup(isExpanded: $showAdvanced) {
+                        advancedNetworkControls
+                    } label: {
+                        HStack {
+                            Text(OPDL10n.s(en: "Advanced Network", zh: "高级网络选项"))
+                            if !showAdvanced, let summary = hotspot.status.advancedSummary {
+                                Spacer()
+                                Text(summary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    if !showAdvanced && hotspot.status.hasCollapsedAdvancedAlert {
+                        if hotspot.status.chanBad {
+                            chanBadRow
+                        }
+                        if hotspot.status.tunnelState == "error" || (hotspot.status.tunnel && ["waiting", "unavailable"].contains(hotspot.status.tunnelState)) {
+                            tunnelStatusRow
+                        }
+                    }
+                }
             } else {
                 note(OPDL10n.s(
                     en: "The hotspot service is not installed. See tools/tablet/opd-hotspot/install.sh for how to install it.",
@@ -277,14 +439,67 @@ struct OPDHotspotSection: View {
                 ))
             }
         }
+        .onAppear { interfaceNames = OPDNetworkInterfaceNames.lookup() }
+        .onChange(of: hotspot.status.uplinks) { _, _ in interfaceNames = OPDNetworkInterfaceNames.lookup() }
+        .onDisappear { hotspot.clearSensitiveDisplay() }
+        .sheet(
+            isPresented: Binding(
+                get: { hotspot.qrPresented && hotspot.qrImage != nil },
+                set: { if !$0 { hotspot.clearSensitiveDisplay() } }
+            ),
+            onDismiss: { hotspot.clearSensitiveDisplay() }
+        ) {
+            OPDHotspotQRSheet(
+                image: hotspot.qrImage,
+                ssid: hotspot.status.name,
+                bandCaption: qrBandCaption,
+                onClose: { hotspot.clearSensitiveDisplay() }
+            )
+        }
+    }
+
+    private var hasUnsavedCredentials: Bool {
+        hotspot.hasUnsavedCredentials
+    }
+
+    private var qrRow: some View {
+        HStack {
+            Button {
+                hotspot.requestQR()
+            } label: {
+                Label(OPDL10n.s(en: "Join via QR Code", zh: "扫码入网"), systemImage: "qrcode")
+            }
+            .disabled(hotspot.busy || hasUnsavedCredentials || hotspot.status.name.isEmpty)
+            .help(hasUnsavedCredentials
+                ? OPDL10n.s(en: "Save name or password changes before showing the QR code.", zh: "请先保存名称或密码修改，再查看二维码。")
+                : OPDL10n.s(en: "Show a scannable Wi-Fi QR code for other devices.", zh: "显示可供其他设备扫描连接的 Wi-Fi 二维码。"))
+            if hasUnsavedCredentials {
+                Spacer()
+                note(OPDL10n.s(en: "Save changes first", zh: "请先保存修改"))
+            }
+        }
+    }
+
+    private var qrBandCaption: String {
+        if hotspot.status.state == "up" && hotspot.status.mhz > 0 {
+            return OPDHotspotChannel.shortDescription(forMhz: hotspot.status.mhz) + " · WPA2"
+        }
+        if hotspot.status.chan > 0 {
+            return OPDHotspotChannel.label(forMhz: hotspot.status.chan) + " · WPA2"
+        }
+        return OPDL10n.s(en: "WPA2 Personal", zh: "WPA2 加密")
     }
 
     private var passwordRow: some View {
-        HStack {
+        let passwordBinding = Binding(
+            get: { hotspot.draft.password },
+            set: { hotspot.updateDraftPassword($0) }
+        )
+        return HStack {
             if hotspot.draft.visible {
-                TextField(OPDL10n.s(en: "Password", zh: "密码"), text: $hotspot.draft.password).autocorrectionDisabled()
+                TextField(OPDL10n.s(en: "Password", zh: "密码"), text: passwordBinding).autocorrectionDisabled()
             } else {
-                SecureField(OPDL10n.s(en: "Password", zh: "密码"), text: $hotspot.draft.password, prompt: Text(OPDL10n.s(en: "Set, tap the icon on the right to view", zh: "已设置，点右边查看")))
+                SecureField(OPDL10n.s(en: "Password", zh: "密码"), text: passwordBinding, prompt: Text(OPDL10n.s(en: "Set, tap the icon on the right to view", zh: "已设置，点右边查看")))
             }
             Button { hotspot.showOrHide() } label: { Image(systemName: hotspot.draft.visible ? "eye.slash" : "eye") }
                 .buttonStyle(.borderless)
@@ -301,16 +516,147 @@ struct OPDHotspotSection: View {
         }
     }
 
+    private var chanBadRow: some View {
+        Label(
+            OPDL10n.s(
+                en: "Channel unavailable here; using Auto.",
+                zh: "当前地区不支持此信道，已改回自动。"
+            ),
+            systemImage: "exclamationmark.triangle"
+        )
+        .font(.caption)
+        .foregroundStyle(.orange)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var advancedNetworkControls: some View {
+        Group {
+            Picker(
+                OPDL10n.s(en: "Band & channel", zh: "频段与信道"),
+                selection: Binding(get: { hotspot.status.chan }, set: { hotspot.setChan($0) })
+            ) {
+                ForEach(OPDHotspotChannel.choices(including: hotspot.status.chan), id: \.self) { mhz in
+                    Text(OPDHotspotChannel.label(forMhz: mhz)).tag(mhz)
+                }
+            }
+            .disabled(hotspot.busy)
+
+            if hotspot.status.joined && hotspot.status.chan != 0 {
+                note(OPDL10n.s(
+                    en: "Follows Wi-Fi while connected; applies when disconnected.",
+                    zh: "连接 Wi-Fi 时跟随其信道，断开后生效。"
+                ))
+            }
+            if hotspot.status.chanBad {
+                chanBadRow
+            }
+
+            Picker(
+                OPDL10n.s(en: "Share connection from", zh: "共享网络来源"),
+                selection: Binding(get: { hotspot.status.uplink }, set: { hotspot.setUplink($0) })
+            ) {
+                Text(OPDL10n.s(en: "Auto (System Default)", zh: "自动（跟随系统）")).tag("auto")
+                ForEach(uplinkChoices, id: \.bsd) { item in
+                    Text(OPDNetworkInterfaceNames.label(for: item.bsd, names: interfaceNames, offline: item.offline))
+                        .tag(item.bsd)
+                }
+            }
+            .disabled(hotspot.busy || hotspot.status.tunnel)
+
+            if hotspot.status.tunnel {
+                note(OPDL10n.s(
+                    en: "Follows the active tunnel while enabled.",
+                    zh: "已启用虚拟隧道，自动跟随隧道接口。"
+                ))
+            }
+
+            Toggle(
+                OPDL10n.s(en: "Enable IPv6", zh: "启用 IPv6"),
+                isOn: Binding(get: { hotspot.status.ipv6 }, set: { hotspot.setIPv6($0) })
+            )
+            .disabled(hotspot.busy)
+
+            if hotspot.status.ipv6, let pfx = hotspot.status.ipv6Prefix {
+                Text(OPDL10n.s(en: "IPv6 prefix: \(pfx)", zh: "IPv6 前缀：\(pfx)"))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Toggle(
+                OPDL10n.s(en: "Shared Virtual Tunnel", zh: "共享虚拟隧道"),
+                isOn: Binding(get: { hotspot.status.tunnel }, set: { hotspot.setTunnel($0) })
+            )
+            .disabled(hotspot.busy)
+
+            tunnelStatusRow
+        }
+    }
+
+    @ViewBuilder
+    private var tunnelStatusRow: some View {
+        switch hotspot.status.tunnelState {
+        case "active":
+            Label(hotspot.status.tunnelSentence, systemImage: "checkmark.shield")
+                .font(.caption)
+                .foregroundStyle(.green)
+                .fixedSize(horizontal: false, vertical: true)
+        case "waiting":
+            Label(hotspot.status.tunnelSentence, systemImage: "hourglass")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        case "error":
+            Label(hotspot.status.tunnelSentence, systemImage: "exclamationmark.triangle")
+                .font(.caption)
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+        case "unavailable":
+            Label(hotspot.status.tunnelSentence, systemImage: "exclamationmark.triangle")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        default:
+            note(OPDL10n.s(
+                en: "Route hotspot traffic through an active utun / ipsec tunnel.",
+                zh: "通过本机 utun / ipsec 隧道转发热点流量。"
+            ))
+        }
+    }
+
+    private struct UplinkItem: Hashable {
+        let bsd: String
+        let offline: Bool
+    }
+
+    private var uplinkChoices: [UplinkItem] {
+        var seen = Set<String>(["auto"])
+        var items: [UplinkItem] = []
+        for bsd in hotspot.status.uplinks where !bsd.isEmpty && seen.insert(bsd).inserted {
+            items.append(UplinkItem(bsd: bsd, offline: false))
+        }
+        let current = hotspot.status.uplink
+        if !current.isEmpty && seen.insert(current).inserted {
+            items.append(UplinkItem(bsd: current, offline: true))
+        }
+        return items
+    }
+
     private var settings: some View {
         Group {
             Picker(OPDL10n.s(en: "Turn off automatically when no device is connected", zh: "没有设备连接时自动关闭"), selection: Binding(get: { hotspot.status.idle }, set: { hotspot.setIdle($0) })) {
                 ForEach(idleChoices, id: \.self) { Text($0 == 0 ? OPDL10n.s(en: "Never", zh: "从不") : OPDL10n.s(en: "After \($0) min", zh: "\($0) 分钟后")).tag($0) }
             }
             Toggle(OPDL10n.s(en: "Keep on after restarting the tablet", zh: "重启平板后保持打开"), isOn: Binding(get: { hotspot.status.keep }, set: { hotspot.setKeep($0) }))
-            note(OPDL10n.s(
-                en: "The hotspot uses the same channel as the Wi-Fi network the tablet is connected to, with WPA2 encryption. While it is on, the tablet does not sleep automatically and uses more power. Administrators of this tablet can see the hotspot password.",
-                zh: "热点和平板连接的 Wi-Fi 用同一个信道，加密方式是 WPA2。热点打开时平板不会自动睡眠，更耗电。这台平板的管理员能看到热点密码。"
-            ))
+            note(hotspot.status.supportsTravelRouter
+                ? OPDL10n.s(
+                    en: "The hotspot uses WPA2 encryption and follows the tablet's Wi-Fi channel while Wi-Fi is connected. While it is on, the tablet does not sleep automatically and uses more power. Administrators of this tablet can see the hotspot password.",
+                    zh: "热点采用 WPA2 加密，平板连接 Wi-Fi 时会跟随该 Wi-Fi 信道。热点打开时平板不会自动睡眠，更耗电。这台平板的管理员能看到热点密码。"
+                )
+                : OPDL10n.s(
+                    en: "The hotspot uses the same channel as the Wi-Fi network the tablet is connected to, with WPA2 encryption. While it is on, the tablet does not sleep automatically and uses more power. Administrators of this tablet can see the hotspot password.",
+                    zh: "热点和平板连接的 Wi-Fi 用同一个信道，加密方式是 WPA2。热点打开时平板不会自动睡眠，更耗电。这台平板的管理员能看到热点密码。"
+                ))
         }
         .disabled(hotspot.busy)
     }
@@ -319,5 +665,60 @@ struct OPDHotspotSection: View {
 
     private func note(_ text: String) -> some View {
         Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+// MARK: - Wi-Fi QR Code Sheet
+
+@available(macOS 26.0, *)
+private struct OPDHotspotQRSheet: View {
+    let image: NSImage?
+    let ssid: String
+    let bandCaption: String
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text(OPDL10n.s(en: "Join Hotspot via QR Code", zh: "扫码连接热点"))
+                .font(.headline)
+
+            if let image {
+                Image(nsImage: image)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 220, height: 220)
+                    .padding(20)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(Color.black.opacity(0.08), lineWidth: 1)
+                    )
+            }
+
+            VStack(spacing: 4) {
+                Text(ssid)
+                    .font(.title3.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                Text(bandCaption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Text(OPDL10n.s(
+                en: "Scan with a phone camera to join. Hides automatically after 60 seconds.",
+                zh: "手机扫码即可连接，60 秒后自动关闭。"
+            ))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Button(OPDL10n.s(en: "Close", zh: "关闭"), action: onClose)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.cancelAction)
+        }
+        .padding(24)
+        .frame(width: 340)
     }
 }
