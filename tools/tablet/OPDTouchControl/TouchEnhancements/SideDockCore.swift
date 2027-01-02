@@ -178,6 +178,184 @@ enum DuoHardwareBarAction: Hashable, Sendable {
     }
 }
 
+enum DuoHardwareBarMode: Equatable, Sendable {
+    case desktop
+    case lockScreen
+}
+
+/// Pure mapping from Hot Curtain Lock state onto the hardware Duo bar's lock-screen
+/// hosting contract (`OPDSideDockController.syncLockScreenHost`). Mirrors the native
+/// Aqua lock-screen path: while curtain-locked the bar hosts the lock screen
+/// (keyboard-only, fail-closed); hosting is released completely on every unlock,
+/// dismiss, or teardown path so the desktop Duo bar can never stay suppressed.
+struct DuoCurtainLockHostPolicy: Equatable {
+    let active: Bool
+    let suspended: Bool
+    let showKeyboardButton: Bool
+    let keyboardVisible: Bool
+
+    static func sync(
+        curtainLocked: Bool,
+        hardwareScreenOff: Bool,
+        keyboardButtonAvailable: Bool
+    ) -> DuoCurtainLockHostPolicy {
+        DuoCurtainLockHostPolicy(
+            active: curtainLocked,
+            suspended: curtainLocked && hardwareScreenOff,
+            showKeyboardButton: curtainLocked && keyboardButtonAvailable,
+            keyboardVisible: false
+        )
+    }
+}
+
+/// Pure session-mode policy for the hardware camera-side Duo bar.
+/// Enforces the lock-screen security boundary: on the lock screen, only
+/// display-only status indicators and the virtual keyboard toggle are allowed;
+/// all desktop shortcuts, menu-bar AX triggers, mouse edge bridge, and system
+/// menu-bar auto-hide are strictly disabled.
+enum DuoHardwareBarModePolicy {
+    static func buttons(
+        mode: DuoHardwareBarMode,
+        desktopButtons: [DuoDesktopButton],
+        showLockKeyboardButton: Bool
+    ) -> [DuoDesktopButton] {
+        switch mode {
+        case .desktop:
+            return desktopButtons
+        case .lockScreen:
+            return showLockKeyboardButton ? [.keyboard] : []
+        }
+    }
+
+    static func statusSlotsInteractive(mode: DuoHardwareBarMode) -> Bool {
+        mode == .desktop
+    }
+
+    static func isActionAllowed(_ action: DuoHardwareBarAction, mode: DuoHardwareBarMode) -> Bool {
+        switch mode {
+        case .desktop:
+            return true
+        case .lockScreen:
+            return action == .shortcut(.keyboard)
+        }
+    }
+
+    static func allowsMouseEdgeBridge(mode: DuoHardwareBarMode, isLoginWindowSession: Bool) -> Bool {
+        mode == .desktop && !isLoginWindowSession
+    }
+
+    static func suppressesFloatingLockToggle(
+        mode: DuoHardwareBarMode,
+        lockBarActive: Bool,
+        showLockKeyboardButton: Bool
+    ) -> Bool {
+        mode == .lockScreen && lockBarActive && showLockKeyboardButton
+    }
+}
+
+struct DuoSideDockLifecycleInput: Equatable, Sendable {
+    var barEnabled: Bool = true
+    var onConsoleSession: Bool = true
+    var desktopRunning: Bool = false
+    var desktopEnabled: Bool = true
+    var fullScreenEnabled: Bool = true
+    var isFullScreen: Bool = false
+    var secureInputProtected: Bool = false
+    var lockScreenHosted: Bool = false
+    var lockScreenEnabled: Bool = true
+    var lockScreenSuspended: Bool = false
+    var lockScreenShowKeyboardButton: Bool = true
+    var isLoginWindowSession: Bool = false
+    var hardwareConnected: Bool = false
+    var lastPresentFailed: Bool = false
+    var screensAsleep: Bool = false
+}
+
+struct DuoSideDockLifecyclePlan: Equatable, Sendable {
+    let activeMode: DuoHardwareBarMode?
+    let wantsHardwareConnection: Bool
+    let shouldPresentOverlay: Bool
+    let suppressesFloatingLockToggle: Bool
+    let allowMouseEdgeBridge: Bool
+    let allowDesktopIntegrations: Bool
+}
+
+/// Pure lifecycle reconciliation policy deciding desktop vs. lock-screen ownership
+/// for `OPDSideDockController`.
+/// - Off-console sessions (Fast User Switching, background Aqua, resigning LoginWindow)
+///   must immediately drop hardware ownership (`wantsHardwareConnection == false`) so
+///   they never overwrite the foreground console's shared pixel buffer or hijack touch.
+/// - Lock-screen hosting always takes precedence over desktop state (fail-closed) so
+///   transient lock/unlock notification ordering races can never expose desktop shortcuts.
+/// - Floating lock-toggle suppression requires both a live hardware connection and no
+///   present failure, guaranteeing automatic fallback whenever DPU overlay is unavailable.
+enum DuoSideDockLifecyclePolicy {
+    static func evaluate(_ input: DuoSideDockLifecycleInput) -> DuoSideDockLifecyclePlan {
+        guard input.barEnabled, input.onConsoleSession, !input.screensAsleep else {
+            return DuoSideDockLifecyclePlan(
+                activeMode: nil,
+                wantsHardwareConnection: false,
+                shouldPresentOverlay: false,
+                suppressesFloatingLockToggle: false,
+                allowMouseEdgeBridge: false,
+                allowDesktopIntegrations: false
+            )
+        }
+
+        if input.lockScreenHosted {
+            guard input.lockScreenEnabled else {
+                return DuoSideDockLifecyclePlan(
+                    activeMode: nil,
+                    wantsHardwareConnection: false,
+                    shouldPresentOverlay: false,
+                    suppressesFloatingLockToggle: false,
+                    allowMouseEdgeBridge: false,
+                    allowDesktopIntegrations: false
+                )
+            }
+            let hardwareReady = input.hardwareConnected && !input.lastPresentFailed
+            let shouldPresent = input.hardwareConnected && !input.lockScreenSuspended
+            let suppressesToggle = DuoHardwareBarModePolicy.suppressesFloatingLockToggle(
+                mode: .lockScreen,
+                lockBarActive: hardwareReady,
+                showLockKeyboardButton: input.lockScreenShowKeyboardButton
+            )
+            return DuoSideDockLifecyclePlan(
+                activeMode: .lockScreen,
+                wantsHardwareConnection: true,
+                shouldPresentOverlay: shouldPresent,
+                suppressesFloatingLockToggle: suppressesToggle,
+                allowMouseEdgeBridge: false,
+                allowDesktopIntegrations: false
+            )
+        }
+
+        guard !input.isLoginWindowSession, input.desktopRunning else {
+            return DuoSideDockLifecyclePlan(
+                activeMode: nil,
+                wantsHardwareConnection: false,
+                shouldPresentOverlay: false,
+                suppressesFloatingLockToggle: false,
+                allowMouseEdgeBridge: false,
+                allowDesktopIntegrations: false
+            )
+        }
+
+        let modeEnabled = input.isFullScreen ? input.fullScreenEnabled : input.desktopEnabled
+        let shouldPresent = input.hardwareConnected && !input.secureInputProtected && modeEnabled
+        let presentedCleanly = shouldPresent && !input.lastPresentFailed
+        return DuoSideDockLifecyclePlan(
+            activeMode: shouldPresent ? .desktop : nil,
+            wantsHardwareConnection: true,
+            shouldPresentOverlay: shouldPresent,
+            suppressesFloatingLockToggle: false,
+            allowMouseEdgeBridge: presentedCleanly && DuoHardwareBarModePolicy.allowsMouseEdgeBridge(
+                mode: .desktop, isLoginWindowSession: input.isLoginWindowSession),
+            allowDesktopIntegrations: presentedCleanly
+        )
+    }
+}
+
 struct DuoStatusSlot: Equatable, Sendable {
     let action: DuoHardwareBarAction
     let center: CGPoint

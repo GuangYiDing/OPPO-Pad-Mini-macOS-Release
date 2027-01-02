@@ -35,9 +35,12 @@ struct SideDockCoreTest {
         testHardwareBarRotation()
         testHardwareBarSplitStatusLayout()
         testScenePress()
+        testCurtainLockHostPolicy()
+        testLockScreenModeAndLifecyclePolicy()
         testBurnInPixelShift()
         testRetiredFloatingPreferences()
         testLandscapeAndWifiHelpers()
+        testMenuBarAutoHideStateMachine()
         testPointerRelease()
         await testSerialLatestTaskGate()
         testDisplayTopology()
@@ -152,6 +155,41 @@ struct SideDockCoreTest {
         check(press.update(id: 7, hit: .statusWifi, revision: 7) && press.lift(revision: 7) == .statusWifi,
               "a new status tap remains available at the same focus revision")
         testHoldElapsed()
+    }
+
+    private static func testCurtainLockHostPolicy() {
+        // Hot Curtain Lock maps onto the same hardware lock-screen hosting contract as the
+        // native Aqua lock screen: while curtain-locked the Duo bar must host the lock screen
+        // (keyboard-only, fail-closed), and it must release hosting on every unlock/dismiss path.
+        let locked = DuoCurtainLockHostPolicy.sync(
+            curtainLocked: true, hardwareScreenOff: false, keyboardButtonAvailable: true
+        )
+        check(locked.active && !locked.suspended && locked.showKeyboardButton && !locked.keyboardVisible,
+              "curtain lock with screen on hosts lock screen with keyboard button")
+
+        let lockedDark = DuoCurtainLockHostPolicy.sync(
+            curtainLocked: true, hardwareScreenOff: true, keyboardButtonAvailable: true
+        )
+        check(lockedDark.active && lockedDark.suspended && lockedDark.showKeyboardButton,
+              "curtain lock while hardware screen is off stays hosted but suspended")
+
+        let lockedNoKbd = DuoCurtainLockHostPolicy.sync(
+            curtainLocked: true, hardwareScreenOff: false, keyboardButtonAvailable: false
+        )
+        check(lockedNoKbd.active && lockedNoKbd.showKeyboardButton == false,
+              "curtain lock without an available keyboard button suppresses the button, not the hosting")
+
+        let unlocked = DuoCurtainLockHostPolicy.sync(
+            curtainLocked: false, hardwareScreenOff: false, keyboardButtonAvailable: true
+        )
+        check(!unlocked.active && !unlocked.suspended && !unlocked.showKeyboardButton && !unlocked.keyboardVisible,
+              "curtain unlock releases lock-screen hosting completely")
+
+        let unlockedDark = DuoCurtainLockHostPolicy.sync(
+            curtainLocked: false, hardwareScreenOff: true, keyboardButtonAvailable: true
+        )
+        check(!unlockedDark.active && !unlockedDark.suspended,
+              "stale hardware screen-off must not suspend the desktop Duo bar after unlock")
     }
 
     private static func testHoldElapsed() {
@@ -446,6 +484,244 @@ struct SideDockCoreTest {
               && bar3.variableValue == bar4.variableValue && bar4.variableValue == 1.0,
               "connected Wi-Fi variable values increase monotonically up to full strength")
         check(DuoWifiIndicatorSpec(signalBars: 99) == bar4, "signal bars above 4 clamp to full strength")
+    }
+
+    private static func testLockScreenModeAndLifecyclePolicy() {
+        let desktopBtns: [DuoDesktopButton] = [
+            .keyboard, .touchMode, .layouts, .controlCenter,
+            .more, .settings
+        ]
+        check(DuoHardwareBarModePolicy.buttons(mode: .desktop, desktopButtons: desktopBtns, showLockKeyboardButton: false) == desktopBtns,
+              "desktop mode preserves full configured shortcut list")
+        check(DuoHardwareBarModePolicy.buttons(mode: .lockScreen, desktopButtons: desktopBtns, showLockKeyboardButton: true) == [.keyboard],
+              "lock screen mode strictly restricts buttons to .keyboard only")
+        check(DuoHardwareBarModePolicy.buttons(mode: .lockScreen, desktopButtons: desktopBtns, showLockKeyboardButton: false).isEmpty,
+              "lock screen mode emits zero buttons when keyboard button is suppressed")
+        check(DuoHardwareBarModePolicy.statusSlotsInteractive(mode: .desktop)
+              && !DuoHardwareBarModePolicy.statusSlotsInteractive(mode: .lockScreen),
+              "status indicators are interactive only on desktop, never on lock screen")
+
+        // Security allow-list on lock screen: ONLY .shortcut(.keyboard) is permitted.
+        let allActions: [DuoHardwareBarAction] = [
+            .shortcut(.keyboard),
+            .shortcut(.touchMode),
+            .shortcut(.layouts),
+            .shortcut(.controlCenter),
+            .shortcut(.settings),
+            .shortcut(.more),
+            .scene(index: 0, revision: 123),
+            .statusClock,
+            .statusWifi,
+            .statusBattery
+        ]
+        for action in allActions {
+            check(DuoHardwareBarModePolicy.isActionAllowed(action, mode: .desktop),
+                  "desktop mode permits \(action)")
+            let expectedLock = (action == .shortcut(.keyboard))
+            check(DuoHardwareBarModePolicy.isActionAllowed(action, mode: .lockScreen) == expectedLock,
+                  "lock screen action allow-list for \(action)")
+        }
+
+        check(DuoHardwareBarModePolicy.allowsMouseEdgeBridge(mode: .desktop, isLoginWindowSession: false),
+              "desktop Aqua session allows mouse edge bridge")
+        check(!DuoHardwareBarModePolicy.allowsMouseEdgeBridge(mode: .lockScreen, isLoginWindowSession: false),
+              "Aqua lock screen forbids mouse edge bridge")
+        check(!DuoHardwareBarModePolicy.allowsMouseEdgeBridge(mode: .lockScreen, isLoginWindowSession: true),
+              "root LoginWindow lock screen forbids mouse edge bridge")
+        check(!DuoHardwareBarModePolicy.allowsMouseEdgeBridge(mode: .desktop, isLoginWindowSession: true),
+              "root LoginWindow never allows desktop mouse edge bridge")
+
+        // A saved full-panel choice must release the strip even before the next boot.
+        for (fullScreen, locked, login) in [(false, false, false), (true, false, false),
+                                             (false, true, false), (false, true, true)] {
+            let off = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+                barEnabled: false, desktopRunning: true, isFullScreen: fullScreen,
+                lockScreenHosted: locked, isLoginWindowSession: login, hardwareConnected: true
+            ))
+            check(off.activeMode == nil && !off.wantsHardwareConnection && !off.shouldPresentOverlay
+                  && !off.suppressesFloatingLockToggle && !off.allowMouseEdgeBridge && !off.allowDesktopIntegrations,
+                  "master switch releases input, menu bar and lock-screen keyboard")
+        }
+
+        // Lifecycle state machine: Aqua lock screen active + hardware connected -> present & suppress floating toggle.
+        let aquaLock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            desktopRunning: false, desktopEnabled: true, fullScreenEnabled: true, isFullScreen: false,
+            secureInputProtected: true, lockScreenHosted: true, lockScreenEnabled: true,
+            lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
+            isLoginWindowSession: false, hardwareConnected: true
+        ))
+        check(aquaLock.activeMode == .lockScreen && aquaLock.wantsHardwareConnection
+              && aquaLock.shouldPresentOverlay && aquaLock.suppressesFloatingLockToggle
+              && !aquaLock.allowMouseEdgeBridge && !aquaLock.allowDesktopIntegrations,
+              "active Aqua lock screen presents lock bar, suppresses floating toggle, and disables desktop hooks")
+
+        // Lock-screen precedence race: desktopRunning still true while lockScreenHosted flipped true -> fail-closed to lockScreen.
+        let raceLock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            desktopRunning: true, desktopEnabled: true, fullScreenEnabled: true, isFullScreen: false,
+            secureInputProtected: false, lockScreenHosted: true, lockScreenEnabled: true,
+            lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
+            isLoginWindowSession: false, hardwareConnected: true
+        ))
+        check(raceLock.activeMode == .lockScreen && !raceLock.allowMouseEdgeBridge && !raceLock.allowDesktopIntegrations,
+              "lockScreenHosted always overrides desktopRunning (fail-closed)")
+
+        // Hardware screen-off while locked: stop rendering/polling, keep toggle suppressed so wake never flashes it.
+        let suspendedLock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            desktopRunning: false, lockScreenHosted: true, lockScreenEnabled: true,
+            lockScreenSuspended: true, lockScreenShowKeyboardButton: true,
+            isLoginWindowSession: false, hardwareConnected: true
+        ))
+        check(suspendedLock.activeMode == .lockScreen && suspendedLock.wantsHardwareConnection
+              && !suspendedLock.shouldPresentOverlay && suspendedLock.suppressesFloatingLockToggle,
+              "screen-off lock suspends overlay while staying armed and keeping legacy floating toggle suppressed")
+
+        // Fallback when hardware Duo bar is absent (duo-bar-px == 0) or disabled in Settings.
+        let noHardware = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            desktopRunning: false, lockScreenHosted: true, lockScreenEnabled: true,
+            lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
+            isLoginWindowSession: false, hardwareConnected: false
+        ))
+        check(noHardware.wantsHardwareConnection && !noHardware.shouldPresentOverlay && !noHardware.suppressesFloatingLockToggle,
+              "missing hardware Duo bar falls back cleanly to legacy floating lock toggle")
+
+        let disabledLockBar = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            desktopRunning: false, lockScreenHosted: true, lockScreenEnabled: false,
+            lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
+            isLoginWindowSession: false, hardwareConnected: true
+        ))
+        check(disabledLockBar.activeMode == nil && !disabledLockBar.wantsHardwareConnection
+              && !disabledLockBar.shouldPresentOverlay && !disabledLockBar.suppressesFloatingLockToggle,
+              "disabling lock-screen Duo bar disconnects and falls back to legacy floating lock toggle")
+
+        // External keyboard connected on lock screen: bar still shows read-only status indicators without keyboard button.
+        let extKbdLock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            desktopRunning: false, lockScreenHosted: true, lockScreenEnabled: true,
+            lockScreenSuspended: false, lockScreenShowKeyboardButton: false,
+            isLoginWindowSession: false, hardwareConnected: true
+        ))
+        check(extKbdLock.activeMode == .lockScreen && extKbdLock.shouldPresentOverlay
+              && !extKbdLock.suppressesFloatingLockToggle,
+              "external keyboard hides lock keyboard button while keeping read-only status bar active")
+
+        // Cold-boot root LoginWindow: lock bar active when hosted, completely inactive otherwise.
+        let loginWinLock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            desktopRunning: false, lockScreenHosted: true, lockScreenEnabled: true,
+            lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
+            isLoginWindowSession: true, hardwareConnected: true
+        ))
+        check(loginWinLock.activeMode == .lockScreen && loginWinLock.shouldPresentOverlay
+              && loginWinLock.suppressesFloatingLockToggle && !loginWinLock.allowMouseEdgeBridge,
+              "root LoginWindow native lock space presents lock bar and suppresses floating toggle")
+
+        let loginWinDesktopBlocked = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            desktopRunning: true, lockScreenHosted: false, lockScreenEnabled: true,
+            isLoginWindowSession: true, hardwareConnected: true
+        ))
+        check(loginWinDesktopBlocked.activeMode == nil && !loginWinDesktopBlocked.wantsHardwareConnection
+              && !loginWinDesktopBlocked.shouldPresentOverlay,
+              "root LoginWindow never enters desktop Duo bar mode")
+
+        // Desktop secure input (e.g. Safari password box) hides overlay without activating lock mode.
+        let desktopSecure = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            desktopRunning: true, desktopEnabled: true, fullScreenEnabled: true, isFullScreen: false,
+            secureInputProtected: true, lockScreenHosted: false, lockScreenEnabled: true,
+            isLoginWindowSession: false, hardwareConnected: true
+        ))
+        check(desktopSecure.activeMode == nil && desktopSecure.wantsHardwareConnection
+              && !desktopSecure.shouldPresentOverlay && !desktopSecure.suppressesFloatingLockToggle
+              && !desktopSecure.allowDesktopIntegrations,
+              "desktop secure input hides overlay without entering lock-screen mode")
+
+        // Normal unlocked desktop restores full desktop mode + mouse bridge + integrations.
+        let desktopLive = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            desktopRunning: true, desktopEnabled: true, fullScreenEnabled: true, isFullScreen: false,
+            secureInputProtected: false, lockScreenHosted: false, lockScreenEnabled: true,
+            isLoginWindowSession: false, hardwareConnected: true
+        ))
+        check(desktopLive.activeMode == .desktop && desktopLive.shouldPresentOverlay
+              && desktopLive.allowMouseEdgeBridge && desktopLive.allowDesktopIntegrations
+              && !desktopLive.suppressesFloatingLockToggle,
+              "unlocked desktop enables full Duo bar, mouse bridge, and desktop integrations")
+
+        // Present failure rollback (e.g. DPU not ready / CB3 fault): MUST NOT suppress legacy
+        // floating lock toggle (prevents double lockout) and MUST disable desktop integrations/mouse bridge.
+        let lockPresentFail = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            onConsoleSession: true, desktopRunning: false, lockScreenHosted: true,
+            lockScreenEnabled: true, lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
+            isLoginWindowSession: false, hardwareConnected: true, lastPresentFailed: true
+        ))
+        check(!lockPresentFail.suppressesFloatingLockToggle && !lockPresentFail.allowMouseEdgeBridge,
+              "present() failure on lock screen MUST fall back to legacy floating lock toggle")
+
+        let loginWinPresentFail = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            onConsoleSession: true, desktopRunning: false, lockScreenHosted: true,
+            lockScreenEnabled: true, lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
+            isLoginWindowSession: true, hardwareConnected: true, lastPresentFailed: true
+        ))
+        check(!loginWinPresentFail.suppressesFloatingLockToggle,
+              "present() failure on root LoginWindow MUST fall back to legacy floating lock toggle")
+
+        let desktopPresentFail = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            onConsoleSession: true, desktopRunning: true, desktopEnabled: true,
+            isLoginWindowSession: false, hardwareConnected: true, lastPresentFailed: true
+        ))
+        check(!desktopPresentFail.allowMouseEdgeBridge && !desktopPresentFail.allowDesktopIntegrations,
+              "present() failure on desktop MUST NOT enable mouse bridge or hide top menu bar")
+
+        let desktopPresentRecovered = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            onConsoleSession: true, desktopRunning: true, desktopEnabled: true,
+            isLoginWindowSession: false, hardwareConnected: true, lastPresentFailed: false
+        ))
+        check(desktopPresentRecovered.allowMouseEdgeBridge && desktopPresentRecovered.allowDesktopIntegrations,
+              "recovering from desktop present() failure MUST re-enable mouse bridge and desktop integrations")
+
+        // Off-console sessions (Fast User Switching or LoginWindow handing off to Aqua) MUST
+        // immediately drop hardware ownership so they never overwrite shared pixelBuf or steal touch.
+        for isLogin in [false, true] {
+            let offConsoleLock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+                onConsoleSession: false, desktopRunning: false, lockScreenHosted: true,
+                lockScreenEnabled: true, lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
+                isLoginWindowSession: isLogin, hardwareConnected: true
+            ))
+            check(offConsoleLock.activeMode == nil && !offConsoleLock.wantsHardwareConnection
+                  && !offConsoleLock.shouldPresentOverlay && !offConsoleLock.suppressesFloatingLockToggle
+                  && !offConsoleLock.allowMouseEdgeBridge && !offConsoleLock.allowDesktopIntegrations,
+                  "off-console lock session (loginWindow=\(isLogin)) MUST drop hardware connection immediately")
+        }
+        let offConsoleDesktop = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            onConsoleSession: false, desktopRunning: true, desktopEnabled: true,
+            lockScreenHosted: false, isLoginWindowSession: false, hardwareConnected: true
+        ))
+        check(offConsoleDesktop.activeMode == nil && !offConsoleDesktop.wantsHardwareConnection
+              && !offConsoleDesktop.shouldPresentOverlay,
+              "off-console desktop session MUST drop hardware connection immediately")
+
+        // Lock-screen layout with single .keyboard button sits below camera on vertical bar and clears camera across shifts.
+        for (w, h, vertical) in [(CGFloat(120), CGFloat(1680), true), (CGFloat(1680), CGFloat(120), false)] {
+            let bounds = CGRect(x: 0, y: 0, width: w, height: h)
+            let camKeepOut = vertical
+                ? CGRect(x: 0, y: h * 0.5 - DuoHardwareBarLayout.cameraKeepOutHalfPx, width: w,
+                         height: DuoHardwareBarLayout.cameraKeepOutHalfPx * 2)
+                : CGRect(x: w * 0.5 - DuoHardwareBarLayout.cameraKeepOutHalfPx, y: 0,
+                         width: DuoHardwareBarLayout.cameraKeepOutHalfPx * 2, height: h)
+            for shift in [CGPoint.zero, CGPoint(x: -50, y: -50), CGPoint(x: 50, y: 50)] {
+                let layout = DuoHardwareBarLayout(
+                    width: w, height: h,
+                    indicators: OPDDockIndicators(clock: true, wifi: true, battery: true),
+                    buttons: DuoHardwareBarModePolicy.buttons(mode: .lockScreen, desktopButtons: desktopBtns, showLockKeyboardButton: true),
+                    pixelShift: shift
+                )
+                check(layout.buttons.count == 1 && layout.buttons[0].action == .shortcut(.keyboard),
+                      "lock-screen layout contains exactly one .keyboard slot")
+                let kb = layout.buttons[0]
+                check(bounds.contains(kb.hitRect) && kb.hitRect.intersection(camKeepOut).isEmpty,
+                      "lock-screen .keyboard slot stays in bounds and avoids camera keep-out")
+                if vertical {
+                    check(kb.center.y > h * 0.5 + DuoHardwareBarLayout.cameraKeepOutHalfPx,
+                          "vertical lock-screen .keyboard button sits cleanly below the front camera")
+                }
+            }
+        }
     }
 
     private static func testBurnInPixelShift() {
@@ -784,6 +1060,86 @@ struct SideDockCoreTest {
             check(OPDDockIndicators.load(from: defaults) == indicators, "persist each indicator independently")
             check(indicators.showsGauge == (indicators.wifi || indicators.battery), "showsGauge reflects wifi/battery")
         }
+    }
+
+    private static func testMenuBarAutoHideStateMachine() {
+        var sleeping = DuoSideDockLifecycleInput(desktopRunning: true, hardwareConnected: true, screensAsleep: true)
+        let offPlan = DuoSideDockLifecyclePolicy.evaluate(sleeping)
+        check(!offPlan.wantsHardwareConnection && !offPlan.allowMouseEdgeBridge && !offPlan.allowDesktopIntegrations,
+              "screen sleep before the lock screen pauses desktop state")
+        sleeping.screensAsleep = false
+        check(DuoSideDockLifecyclePolicy.evaluate(sleeping).shouldPresentOverlay, "unlocked wake resumes desktop")
+        var delayed = DuoBarTouchPress()
+        for (elapsed, expected) in [(0.4, DuoDesktopButton.escape), (0.5, .showDesktop)] {
+            _ = delayed.update(id: 1, hit: .shortcut(.escape), now: 40)
+            check(delayed.lift(allowHold: true, now: 40 + elapsed) == .shortcut(expected), "sampled press duration")
+        }
+        let permission = OPDBarAuthorization()
+        var writes = 0
+        let deferredWrite = { permission.sendIfActive { writes += 1; return 1 } }
+        permission.cancel()
+        check(deferredWrite() < 0 && writes == 0, "trusted writes queued before user switch are cancelled")
+        var requests = DuoBarRequestState()
+        requests.confirm(enabled: true)
+        let departed = requests.generation
+        requests.beginWrite()
+        requests.changeSession()
+        requests.changeSession()
+        check(!requests.enabled, "a busy service after user switch cannot revive the previous setting")
+        check(requests.writing, "new console waits for authorization to finish")
+        check(requests.finishWrite(started: departed) && !requests.writing, "late write forces fresh read")
+        check((0..<6).map { _ in requests.readFailed() } == [2, 4, 8, 16, 30, 30], "busy retries continue at capped delay")
+        requests.confirm(enabled: false)
+        check(requests.retryDelay == 0, "fresh status stops retries")
+        var frame = DuoPresentationQueue()
+        frame.enqueue(layoutChanged: true)
+        frame.enqueue(layoutChanged: false)
+        check(frame.layoutChanged, "press redraw cannot swallow a queued rotation")
+        for _ in 0..<4 {
+            check(frame.retryBusyFrame(), "a pending hardware latch defers the frame")
+            frame.enqueue(layoutChanged: false)
+        }
+        check(!frame.retryBusyFrame() && frame.layoutChanged, "redraws cannot extend a busy timeout")
+        frame.submitted()
+        check(frame.waitingForLatch && frame.layoutChanged, "submitted pixels do not yet authorize new targets")
+        frame.enqueue(layoutChanged: true)
+        check(!frame.waitingForLatch && frame.layoutChanged, "a second layout needs a new submit")
+        frame.submitted()
+        let obsolete = frame.schedule()
+        frame.invalidate()
+        frame.enqueue(layoutChanged: false)
+        check(!frame.waitingForLatch && frame.retryBusyFrame(), "a new presentation gets its own retry budget")
+        let fresh = frame.schedule()
+        check(!frame.dequeue(obsolete) && frame.dequeue(fresh), "hidden overlay's callback cannot present after reconnect")
+        var press = DuoBarTouchPress()
+        _ = press.update(id: 0, hit: .shortcut(.escape), revision: 4, now: 0)
+        check(press.holdElapsed(allowHold: true, revision: 5, now: 1) == nil, "new focus invalidates hold")
+        press.cancelIfDraggedOutside(nil)
+        check(press.holdElapsed(allowHold: true, revision: 4, now: 1) == nil, "leaving Esc cancels hold")
+        var retry = DuoMenuBarAutoHideState()
+        retry.apply(shouldAutoHide: true, current: false) { _ in false }
+        check(!retry.isManaging, "failed enable does not assume ownership")
+        retry.apply(shouldAutoHide: true, current: false) { _ in true }
+        retry.apply(shouldAutoHide: false, current: true) { _ in false }
+        check(retry.restoreOnShutdown(currentSystemAutoHide: true) == false, "retry failed restore on shutdown")
+        var sm = DuoMenuBarAutoHideState()
+        check(sm.reconcile(shouldAutoHide: false, currentSystemAutoHide: false) == nil, "no-op when inactive")
+        check(sm.reconcile(shouldAutoHide: true, currentSystemAutoHide: false) == true && sm.isManaging,
+              "landscape activation turns on auto-hide and snapshots user=false")
+        check(sm.reconcile(shouldAutoHide: true, currentSystemAutoHide: true) == nil, "idempotent while active")
+        check(sm.reconcile(shouldAutoHide: false, currentSystemAutoHide: true) == false && !sm.isManaging,
+              "portrait/disable restores user=false")
+        check(sm.reconcile(shouldAutoHide: false, currentSystemAutoHide: false) == nil, "idempotent after restore")
+
+        var smUserOn = DuoMenuBarAutoHideState()
+        check(smUserOn.reconcile(shouldAutoHide: true, currentSystemAutoHide: true) == nil && smUserOn.isManaging,
+              "respect pre-existing user auto-hide without redundant write")
+        check(smUserOn.restoreOnShutdown(currentSystemAutoHide: true) == nil && !smUserOn.isManaging,
+              "shutdown never turns off user's pre-existing auto-hide")
+
+        _ = sm.reconcile(shouldAutoHide: true, currentSystemAutoHide: false)
+        check(sm.restoreOnShutdown(currentSystemAutoHide: true) == false && !sm.isManaging,
+              "shutdown restores the original menu bar preference")
     }
 
     private static func testPointerRelease() {
