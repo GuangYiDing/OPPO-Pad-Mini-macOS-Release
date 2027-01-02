@@ -1548,6 +1548,10 @@ def gate_c_host_unit_test(
     if run_macos and COREFP_SHIM_HOST_TEST_C.is_file():
         jobs.append(_run_corefp_shim)
     if run_macos:
+        jobs.append(lambda: _run_cpp("external_keyboard_host_test", ROOT / "tests/external_keyboard_host_test.mm", (
+            "-fobjc-arc", "-fno-sanitize-recover=all",
+            "-framework", "AppKit", "-framework", "IOKit", "-framework", "ApplicationServices",
+        )))
         jobs.append(lambda: _run_cpp("unlock_objcpp_host_test", UNLOCK_HOST_TEST_CPP, (
             "-x", "objective-c++", "-fobjc-arc", "-fno-sanitize-recover=all",
             "-framework", "Foundation", "-framework", "IOKit", "-framework", "CoreGraphics",
