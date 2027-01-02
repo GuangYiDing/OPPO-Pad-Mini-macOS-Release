@@ -1624,6 +1624,70 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
                 for kit in (live_tc, live_cam_ext):
                     self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v2.0-canary")
 
+        # Relock failures after verified ESP writes in stage-next and rollback must still
+        # complete persistent state transitions before surfacing the relock error.
+        for failures, retry in ((1, "retry succeeded"), (2, "retry errno=")):
+            with self.subTest(op="stage-next", relock_failures=failures):
+                test_esp = shutil.copytree(esp_dir, work / f"relock-stage-esp-{failures}")
+                test_support = work / f"relock-stage-support-{failures}"
+                test_paths = {"OPD_OTA_MOCK_ESP_DIR": str(test_esp), "OPD_OTA_SUPPORT_DIR": str(test_support)}
+                test_base = dict(base_env, **test_paths)
+                test_next = dict(canary_v2_env, **test_paths)
+                fault = dict(test_base, OPD_OTA_MOCK_RELOCK_FAILURES=str(failures))
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], fault)
+                self.assertNotEqual(rc, 0, res)
+                self.assertIn("relock errno=", res["detail"])
+                self.assertIn(retry, res["detail"])
+                self.assertIn('default = "macos-next"', (test_esp / "EFI/UniXNU/unixnu.toml").read_text(encoding="utf-8"))
+                st_after = json.loads((test_support / "state.json").read_text(encoding="utf-8"))
+                pending = st_after.get("pendingCommit")
+                self.assertIsNotNone(pending, st_after)
+                self.assertEqual(pending["release"], "v0.6.2")
+                self.assertTrue(Path(pending["pendingDir"]).is_dir())
+                rc, res = self._run_updater(["commit-pending", "--json"], test_next)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res["data"]["action"], "committed")
+                for kit in (live_tc, live_cam_ext):
+                    self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v2.0-canary")
+                self.assertEqual((test_esp / live_cam_plist.relative_to(esp_dir)).read_text(), "v2.0-canary-plist")
+
+            with self.subTest(op="rollback", relock_failures=failures):
+                test_esp = shutil.copytree(esp_dir, work / f"relock-rb-esp-{failures}")
+                test_support = work / f"relock-rb-support-{failures}"
+                test_paths = {"OPD_OTA_MOCK_ESP_DIR": str(test_esp), "OPD_OTA_SUPPORT_DIR": str(test_support)}
+                test_base = dict(base_env, **test_paths)
+                test_next = dict(canary_v2_env, **test_paths)
+                test_snap = test_support / "rollback-snapshot"
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], test_base)
+                self.assertEqual(rc, 0, res)
+                rc, res = self._run_updater(["commit-pending", "--json"], test_next)
+                self.assertEqual(rc, 0, res)
+                self.assertTrue(test_snap.is_dir())
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v3_cam_only), "--json"], test_next)
+                self.assertEqual(rc, 0, res)
+                pending_dir = Path(res["data"]["pendingCommit"]["pendingDir"])
+                self.assertTrue(pending_dir.is_dir())
+                fault = dict(test_next, OPD_OTA_MOCK_RELOCK_FAILURES=str(failures))
+                rc, res = self._run_updater(["rollback", "--json"], fault)
+                self.assertNotEqual(rc, 0, res)
+                self.assertIn("relock errno=", res["detail"])
+                self.assertIn(retry, res["detail"])
+                self.assertIn('default = "macos-stable"', (test_esp / "EFI/UniXNU/unixnu.toml").read_text(encoding="utf-8"))
+                self.assertFalse(test_snap.exists())
+                self.assertFalse(pending_dir.exists())
+                st_after = json.loads((test_support / "state.json").read_text(encoding="utf-8"))
+                self.assertIsNone(st_after.get("companionRollbackSnapshot"))
+                self.assertIsNone(st_after.get("pendingCommit"))
+                for kit in (live_tc, live_cam_ext):
+                    self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v1.0-stable")
+                self.assertEqual((test_esp / live_cam_plist.relative_to(esp_dir)).read_text(), "v1.0-stable-plist")
+                rc, res = self._run_updater(["commit-pending", "--json"], test_base)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res["data"]["action"], "no_pending")
+                self.assertEqual(res["data"]["status"]["defaultEntry"], "macos-stable")
+                for kit in (live_tc, live_cam_ext):
+                    self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v1.0-stable")
+
         # 6. Missing rollback-snapshot directory MUST make rollback() fail closed WITHOUT mutating ESP unixnu.toml,
         #    AND a subsequent unpromoted canary commit-pending MUST also fail closed (never overwrite stable baseline)!
         rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], base_env)

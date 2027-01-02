@@ -2210,11 +2210,62 @@ public final class OPDUpdaterEngine {
             try verifyTrustBindingsForActiveSlot(manifest.companionTrustBindings, companions: downloaded)
         }
 
+        func finalizeStaging() throws {
+            // Stage companions: deferred two-stage commit when a new kernel was staged,
+            // or immediate atomic install for pure oss_only companion/EFI updates!
+            var state = repairCompanions ? try repairState(for: manifest) : OPDSystemProbe.loadState()
+            if isImmediateOssCompanionInstall {
+                onProgress?(OPDProgressEvent(stage: "stage_companions", message: OPDL10n.s(en: "Atomically updating open-source companion kit…", zh: "原子更新开源随行套件…"), fraction: 0.92))
+                let downloaded = manifest.companions.filter { fetchedAssets[$0.assetName] != nil }
+                let installed = try installCompanions(from: dlDir, companions: downloaded)
+                state.recordInstalled(installed)
+                state.lastCommittedRelease = manifest.release
+                state.lastCommittedGitSha = manifest.gitSha
+                state.pendingCommit = nil
+            } else if !manifest.companions.isEmpty {
+                onProgress?(OPDProgressEvent(stage: "stage_companions", message: OPDL10n.s(en: "Staging companion kit for atomic switch after rebooting into the new kernel…", zh: "暂存随行套件，待重启进新内核后原子切换…"), fraction: 0.92))
+                let pendingRoot = OPDSystemProbe.supportDirURL
+                    .appendingPathComponent(OPDUpdaterConstants.pendingDirName)
+                    .appendingPathComponent(manifest.release)
+                if FileManager.default.fileExists(atPath: pendingRoot.path) {
+                    try FileManager.default.removeItem(at: pendingRoot)
+                }
+                try FileManager.default.createDirectory(at: pendingRoot, withIntermediateDirectories: true)
+
+                var stagedList: [OPDOtaCompanion] = []
+                for app in manifest.companions {
+                    if let dl = fetchedAssets[app.assetName] {
+                        let dst = pendingRoot.appendingPathComponent(app.assetName)
+                        try FileManager.default.copyItem(at: dl, to: dst)
+                        stagedList.append(app)
+                    }
+                }
+                state.pendingCommit = nil
+                if !stagedList.isEmpty {
+                    state.pendingCommit = OPDPendingCommitRecord(
+                        release: manifest.release,
+                        gitSha: manifest.gitSha,
+                        stagedAt: OPDSystemProbe.isoTimestampNow(),
+                        stagedBootSession: OPDSystemProbe.bootSession(),
+                        pendingDir: pendingRoot.path,
+                        companions: stagedList,
+                        companionTrustBindings: manifest.companionTrustBindings
+                    )
+                }
+            } else {
+                state.pendingCommit = nil
+            }
+            // Clear stale rollback notice once a new candidate is cleanly staged
+            state.lastRollback = nil
+            try OPDSystemProbe.saveState(state)
+            if !hasKernelPayload { try activateCommitted(state, onInstalled: onInstalled) }
+        }
+
         // Write ONLY `next` slot (and/or open-source EFI) on p17 unixnu_esp under timed RW lease
         if !effectiveComponents.isEmpty {
             onProgress?(OPDProgressEvent(stage: "esp_write", message: OPDL10n.s(en: "Requesting a temporary write lease on p17 and writing update components…", zh: "申请 p17 临时写租约并写入更新组件…"), fraction: 0.65))
             do {
-            try OPDEspMountSession.withMountedESP(writable: true) { mnt in
+            try OPDEspMountSession.withMountedESP(writable: true, onVerifiedWrite: finalizeStaging) { mnt in
                 let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
                 let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
                 let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
@@ -2283,56 +2334,9 @@ public final class OPDUpdaterEngine {
                     "\(msg) (p17 ESP write completed before fsck failure; companion staging was skipped — verify p17 before rebooting)"
                 )
             }
-        }
-
-        // Stage companions: deferred two-stage commit when a new kernel was staged,
-        // or immediate atomic install for pure oss_only companion/EFI updates!
-        var state = repairCompanions ? try repairState(for: manifest) : OPDSystemProbe.loadState()
-        if isImmediateOssCompanionInstall {
-            onProgress?(OPDProgressEvent(stage: "stage_companions", message: OPDL10n.s(en: "Atomically updating open-source companion kit…", zh: "原子更新开源随行套件…"), fraction: 0.92))
-            let downloaded = manifest.companions.filter { fetchedAssets[$0.assetName] != nil }
-            let installed = try installCompanions(from: dlDir, companions: downloaded)
-            state.recordInstalled(installed)
-            state.lastCommittedRelease = manifest.release
-            state.lastCommittedGitSha = manifest.gitSha
-            state.pendingCommit = nil
-        } else if !manifest.companions.isEmpty {
-            onProgress?(OPDProgressEvent(stage: "stage_companions", message: OPDL10n.s(en: "Staging companion kit for atomic switch after rebooting into the new kernel…", zh: "暂存随行套件，待重启进新内核后原子切换…"), fraction: 0.92))
-            let pendingRoot = OPDSystemProbe.supportDirURL
-                .appendingPathComponent(OPDUpdaterConstants.pendingDirName)
-                .appendingPathComponent(manifest.release)
-            if FileManager.default.fileExists(atPath: pendingRoot.path) {
-                try FileManager.default.removeItem(at: pendingRoot)
-            }
-            try FileManager.default.createDirectory(at: pendingRoot, withIntermediateDirectories: true)
-
-            var stagedList: [OPDOtaCompanion] = []
-            for app in manifest.companions {
-                if let dl = fetchedAssets[app.assetName] {
-                    let dst = pendingRoot.appendingPathComponent(app.assetName)
-                    try FileManager.default.copyItem(at: dl, to: dst)
-                    stagedList.append(app)
-                }
-            }
-            state.pendingCommit = nil
-            if !stagedList.isEmpty {
-                state.pendingCommit = OPDPendingCommitRecord(
-                    release: manifest.release,
-                    gitSha: manifest.gitSha,
-                    stagedAt: OPDSystemProbe.isoTimestampNow(),
-                    stagedBootSession: OPDSystemProbe.bootSession(),
-                    pendingDir: pendingRoot.path,
-                    companions: stagedList,
-                    companionTrustBindings: manifest.companionTrustBindings
-                )
-            }
         } else {
-            state.pendingCommit = nil
+            try finalizeStaging()
         }
-        // Clear stale rollback notice once a new candidate is cleanly staged
-        state.lastRollback = nil
-        try OPDSystemProbe.saveState(state)
-        if !hasKernelPayload { try activateCommitted(state, onInstalled: onInstalled) }
 
         let doneMsg = hasKernelPayload
             ? OPDL10n.s(en: "The next slot is ready, and the new version will be automatically tested after restarting.", zh: "next 槽位准备就绪，重启后将自动试飞新版本。")
@@ -3478,7 +3482,48 @@ public final class OPDUpdaterEngine {
             try validateRollbackSnapshotIntegrity(snap)
         }
 
-        try OPDEspMountSession.withMountedESP(writable: true) { mnt in
+        try OPDEspMountSession.withMountedESP(writable: true, onVerifiedWrite: {
+            // Always reset SDAM Boot Guard cell as soon as ESP points to macos-stable
+            // so a downstream launchctl/reload error cannot leave Boot Guard wedged.
+            _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
+
+            // Restore pre-commit companion rollback snapshot FIRST (before removing any backup/pending dirs).
+            var pendingDirToClean: String? = nil
+            var snapshotDirToClean: String? = nil
+            var restoredIds = Set<String>()
+            var stateDirty = false
+
+            if let snap = state.companionRollbackSnapshot {
+                restoredIds = try restoreCompanionRollbackSnapshot(snap)
+                if !restoredIds.isEmpty {
+                    state.installedCompanionSha256 = snap.previousCompanionSha256
+                    state.lastCommittedRelease = snap.previousRelease
+                    state.lastCommittedGitSha = snap.previousGitSha
+                    state.pendingReload = (state.pendingReload ?? []).union(restoredIds)
+                }
+                snapshotDirToClean = snap.snapshotDir
+                state.companionRollbackSnapshot = nil
+                stateDirty = true
+            }
+            if let p = state.pendingCommit {
+                pendingDirToClean = p.pendingDir
+                state.pendingCommit = nil
+                stateDirty = true
+            }
+            if stateDirty {
+                try OPDSystemProbe.saveState(state)
+            }
+            // Only remove old on-disk artifacts AFTER state.json has durably recorded the rollback.
+            if let pendingPath = pendingDirToClean {
+                try? FileManager.default.removeItem(atPath: pendingPath)
+            }
+            if let snapPath = snapshotDirToClean, let safeDir = try? validateRollbackSnapshotDir(snapPath) {
+                try? FileManager.default.removeItem(at: safeDir)
+            }
+            if !restoredIds.isEmpty {
+                try activateCommitted(state, onInstalled: onInstalled)
+            }
+        }) { mnt in
             let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
             let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
             let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
@@ -3489,46 +3534,6 @@ public final class OPDUpdaterEngine {
                 try FileManager.default.removeItem(at: tomlURL)
             }
             try FileManager.default.moveItem(at: tomlTmp, to: tomlURL)
-        }
-        // Always reset SDAM Boot Guard cell as soon as ESP points to macos-stable
-        // so a downstream launchctl/reload error cannot leave Boot Guard wedged.
-        _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
-
-        // Restore pre-commit companion rollback snapshot FIRST (before removing any backup/pending dirs).
-        var pendingDirToClean: String? = nil
-        var snapshotDirToClean: String? = nil
-        var restoredIds = Set<String>()
-        var stateDirty = false
-
-        if let snap = state.companionRollbackSnapshot {
-            restoredIds = try restoreCompanionRollbackSnapshot(snap)
-            if !restoredIds.isEmpty {
-                state.installedCompanionSha256 = snap.previousCompanionSha256
-                state.lastCommittedRelease = snap.previousRelease
-                state.lastCommittedGitSha = snap.previousGitSha
-                state.pendingReload = (state.pendingReload ?? []).union(restoredIds)
-            }
-            snapshotDirToClean = snap.snapshotDir
-            state.companionRollbackSnapshot = nil
-            stateDirty = true
-        }
-        if let p = state.pendingCommit {
-            pendingDirToClean = p.pendingDir
-            state.pendingCommit = nil
-            stateDirty = true
-        }
-        if stateDirty {
-            try OPDSystemProbe.saveState(state)
-        }
-        // Only remove old on-disk artifacts AFTER state.json has durably recorded the rollback.
-        if let pendingPath = pendingDirToClean {
-            try? FileManager.default.removeItem(atPath: pendingPath)
-        }
-        if let snapPath = snapshotDirToClean, let safeDir = try? validateRollbackSnapshotDir(snapPath) {
-            try? FileManager.default.removeItem(at: safeDir)
-        }
-        if !restoredIds.isEmpty {
-            try activateCommitted(state, onInstalled: onInstalled)
         }
         return status()
     }
