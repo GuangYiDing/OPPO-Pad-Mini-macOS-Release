@@ -402,6 +402,38 @@ def _audit_sysctl_eagain(package: Path) -> list[str]:
     return sorted(errors)
 
 
+def _extract_swift_brace_block(code: str, decl_pattern: str) -> str | None:
+    """Extract the `{ ... }` body of a Swift type/function declaration from comment-stripped code."""
+    m = re.search(decl_pattern, code)
+    if not m:
+        return None
+    open_idx = code.find("{", m.end())
+    if open_idx < 0:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for idx in range(open_idx, len(code)):
+        ch = code[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return code[open_idx:idx + 1]
+    return None
+
+
 def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
     """Static anti-regression invariants for virtual keyboard & Stage 7 DDR coupling (docs/36 K5.2)."""
     errs: list[str] = []
@@ -419,7 +451,7 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
         hide_idx = panel_src.find("func hide(animated:", show_idx if show_idx >= 0 else 0)
         show_raw = panel_src[show_idx:hide_idx] if (show_idx >= 0 and hide_idx > show_idx) else ""
         show_body = "\n".join(re.sub(r"//.*$", "", ln) for ln in show_raw.splitlines())
-        panel_code = "\n".join(re.sub(r"//.*$", "", ln) for ln in panel_src.splitlines())
+        panel_code = re.sub(r"/\*.*?\*/", "", "\n".join(re.sub(r"//.*$", "", ln) for ln in panel_src.splitlines()), flags=re.S)
         mt_code = "\n".join(re.sub(r"//.*$", "", ln) for ln in mt_src.splitlines())
         order_pos = show_body.find("panel.orderFrontRegardless()")
         resume_pos = show_body.find("resumeAudio()")
@@ -429,6 +461,28 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
             errs.append(f"{gate_label}: OPDQuickTypeEngine must run AVAudioEngine off @MainActor with retry backoff (RC1)")
         if "OPDKeyboardGlassBackdrop" in panel_code or "OPDKeyboardBackdropView" not in panel_code:
             errs.append(f"{gate_label}: OPDKeyboardPanel must use lightweight OPDKeyboardBackdropView instead of full-width .glassEffect (RC2)")
+        backdrop_body = _extract_swift_brace_block(panel_code, r"\bclass\s+OPDKeyboardBackdropView\b")
+        if (backdrop_body is None or "NSVisualEffectView" in backdrop_body
+                or ".behindWindow" in backdrop_body
+                or "OPDKeyboardBackdropSurface.resolveKeyplane(" not in backdrop_body):
+            errs.append(
+                f"{gate_label}: OPDKeyboardBackdropView must use plain CALayer plates via "
+                "OPDKeyboardBackdropSurface.resolveKeyplane() without NSVisualEffectView/.behindWindow (RC2)"
+            )
+        shadow_helper = _extract_swift_brace_block(panel_code, r"\bfunc\s+resolvedPanelHasShadow\s*\(\s*\)\s*->\s*Bool")
+        if (shadow_helper is None or "OPDKeyboardBackdropSurface.resolveKeyplane(" not in shadow_helper
+                or ".usesWindowShadow" not in shadow_helper):
+            errs.append(
+                f"{gate_label}: OPDKeyboardPanel must derive panel.hasShadow from "
+                "OPDKeyboardBackdropSurface.resolveKeyplane(...).usesWindowShadow via resolvedPanelHasShadow() (RC2)"
+            )
+        for m_sh in re.finditer(r"\.hasShadow\s*=\s*([^\n;]+)", panel_code):
+            rhs = m_sh.group(1).strip()
+            if rhs not in ("false", "resolvedPanelHasShadow()"):
+                errs.append(
+                    f"{gate_label}: OPDKeyboardPanel must not bypass resolvedPanelHasShadow() / zero-shadow invariant "
+                    f"(found `.hasShadow = {rhs}`) (RC2)"
+                )
         if "NSShadow(" in panel_code or "calloutPanel.setFrameOrigin" in panel_code:
             errs.append(f"{gate_label}: OPDKeyboardPanel callout must avoid CPU NSShadow blur and per-tap calloutPanel.setFrameOrigin IPC (RC3)")
         if "wantsUpdateLayer: Bool { true }" not in mt_code or "setNeedsDisplay(" in mt_code:

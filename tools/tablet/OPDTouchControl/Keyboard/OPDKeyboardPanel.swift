@@ -264,12 +264,10 @@ final class OPDNonActivatingPanel: NSPanel {
 // -----------------------------------------------------------------------------
 @MainActor
 final class OPDKeyboardBackdropView: NSView {
-    // AppKit owns the effect view's backing layer. Put the color wash above the blur.
-    private final class Card: NSVisualEffectView {
-        let wash = NSView()
-    }
-
-    private let cards = [Card(), Card()]
+    // Plain CALayer-backed translucent plates for docked/split/floating keyplanes.
+    // Avoids NSVisualEffectView(.behindWindow) per-frame GPU Gaussian blur over
+    // scrolling translucent windows behind the keyboard.
+    private let cards = [NSView(), NSView()]
     private let glassCards: [NSGlassEffectView] = [
         NSGlassEffectView(), NSGlassEffectView(), NSGlassEffectView(), NSGlassEffectView()
     ]
@@ -287,17 +285,10 @@ final class OPDKeyboardBackdropView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         for card in cards {
-            card.blendingMode = .behindWindow
-            card.material = .hudWindow
-            card.state = .active
             card.wantsLayer = true
             card.layer?.cornerCurve = .continuous
             card.layer?.masksToBounds = true
-            card.wash.wantsLayer = true
-            card.wash.layer?.cornerCurve = .continuous
-            card.wash.layer?.borderWidth = 0.5
-            card.wash.autoresizingMask = [.width, .height]
-            card.addSubview(card.wash)
+            card.layer?.borderWidth = 0.5
             addSubview(card)
         }
         cards[1].isHidden = true
@@ -314,6 +305,7 @@ final class OPDKeyboardBackdropView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
 
     func configure(isDark: Bool, isFloating: Bool, cornerRadius: CGFloat, isSplit: Bool,
+                   reduceTransparency: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
                    isBar: Bool = false, isBarMiniOrb: Bool = false, barEdge: OPDBarEdge = .bottom,
                    barSwapOrbs: Bool = false, barSingleCount: Int = 5, barTotalMiddleCount: Int = 10,
                    barDPadIndex: Int = 2, isDPadExpanded: Bool = false) {
@@ -326,23 +318,27 @@ final class OPDKeyboardBackdropView: NSView {
         self.barTotalMiddleCount = barTotalMiddleCount
         self.barDPadIndex = barDPadIndex
         self.isDPadExpanded = isDPadExpanded
-        let palette = OPDKeyboardPalette.resolve(isDark: isDark, isFloating: isFloating)
-        let tint = palette.backdropTint
-        // The HUD material contributes its own neutral veil (roughly 40...173 in sRGB).
-        // Compensate before compositing so the keycaps inherit the host's hue.
-        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        let transmission = opaque ? 0 : (1 - tint.a) * 255 / 133
-        let alpha = 1 - transmission
-        func channel(_ value: CGFloat) -> CGFloat {
-            (value * tint.a - transmission * 40 / 255) / alpha
-        }
+        let surface = OPDKeyboardBackdropSurface.resolveKeyplane(
+            isDark: isDark,
+            isFloating: isFloating,
+            reduceTransparency: reduceTransparency
+        )
+        let fillColor = CGColor(
+            srgbRed: surface.fill.r,
+            green: surface.fill.g,
+            blue: surface.fill.b,
+            alpha: surface.fill.a
+        )
+        let borderColor = CGColor(
+            srgbRed: surface.border.r,
+            green: surface.border.g,
+            blue: surface.border.b,
+            alpha: surface.border.a
+        )
         for card in cards {
-            card.appearance = NSAppearance(named: .darkAqua)
             card.layer?.cornerRadius = cornerRadius
-            card.wash.layer?.cornerRadius = cornerRadius
-            card.wash.layer?.backgroundColor = CGColor(srgbRed: channel(tint.r), green: channel(tint.g),
-                                                        blue: channel(tint.b), alpha: alpha)
-            card.wash.layer?.borderColor = CGColor(gray: 1, alpha: isDark ? 0.10 : 0.38)
+            card.layer?.backgroundColor = fillColor
+            card.layer?.borderColor = borderColor
         }
         if isBar {
             cards[0].isHidden = true
@@ -353,7 +349,7 @@ final class OPDKeyboardBackdropView: NSView {
             let orbRadius: CGFloat = isBarMiniOrb ? (OPDKeyboardGeometry.barMiniOrbSize / 2) : OPDKeyboardGeometry.barCornerRadius
             for (idx, glass) in glassCards.enumerated() {
                 glass.appearance = barAppearance
-                glass.style = (opaque || !isDark) ? .regular : .clear
+                glass.style = (reduceTransparency || !isDark) ? .regular : .clear
                 glass.cornerRadius = (idx == 3) ? OPDKeyboardGeometry.barDPadCornerRadius : orbRadius
                 glass.tintColor = nil
             }
@@ -1508,6 +1504,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var observedClient: pid_t?
     private var windowTask: Task<Void, Never>?
     private var frontAppObserver: NSObjectProtocol?
+    private var accessibilityObserver: NSObjectProtocol?
     private var lastSourceID = ""
     private let precisionAssist = OPDPrecisionLongPressAssist()
     private var imeIPC: OPDDatagramEndpoint?
@@ -1573,6 +1570,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var lastBackdropBarSwap: Bool?
     private var lastBackdropBarSig: String = ""
     private var lastBackdropDPad: Bool?
+    private var lastBackdropReduceTransparency: Bool?
     private var didWarmUp: Bool = false
     private var visibilityGeneration: UInt64 = 0
     private var observers: [NSObjectProtocol] = []
@@ -2480,6 +2478,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 self.refreshSystemCandidates()
             }
         }
+        if let accessibilityObserver { NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver) }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.updateBackdrop()
+            }
+        }
+        updateBackdrop()
         quickType.onCandidatesUpdated = { [weak self] cands in
             guard let self else { return }
             let allowed = self.isVisible && !self.inputSources.usesComposition &&
@@ -2674,6 +2681,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         precisionAssist.stop()
         if let frontAppObserver { NSWorkspace.shared.notificationCenter.removeObserver(frontAppObserver) }
         frontAppObserver = nil
+        if let accessibilityObserver { NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver) }
+        accessibilityObserver = nil
         inputSources.stop()
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
@@ -4010,7 +4019,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         morph.stop()
         self.morph = nil
         containerView.layer?.opacity = 1
-        panel.hasShadow = presentationMode == .floating
+        panel.hasShadow = resolvedPanelHasShadow()
     }
 
     // Only the final key geometry participates in the kernel's hit rectangles.
@@ -4199,6 +4208,19 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         updateLockToggleAppearance()
     }
 
+    private func resolvedPanelHasShadow() -> Bool {
+        if nativeLockSpaceActive && !usesClassicLockKeyboard && !lockShowingClassicKeyboard {
+            return false
+        }
+        if presentationMode == .bar { return false }
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        return OPDKeyboardBackdropSurface.resolveKeyplane(
+            isDark: effectiveDark,
+            isFloating: presentationMode == .floating,
+            reduceTransparency: reduceTransparency
+        ).usesWindowShadow
+    }
+
     private func updateBackdrop() {
         if nativeLockSpaceActive && !usesClassicLockKeyboard && !lockShowingClassicKeyboard {
             // Both lock popovers (.pin and .qwerty) render their own Liquid
@@ -4209,9 +4231,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         let isBar = (presentationMode == .bar)
         let radius: CGFloat = isBar ? OPDKeyboardGeometry.barCornerRadius : (presentationMode == .split ? 15 : (presentationMode == .floating ? 27 : 28))
-        panel.hasShadow = (presentationMode == .floating)
         let split = (presentationMode == .split)
         let floating = (presentationMode == .floating)
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        panel.hasShadow = resolvedPanelHasShadow()
         let plan = OPDKeyboardLayoutBuilder.shortcutBarRows(
             dpadExpanded: isDPadExpanded,
             singleIDs: barSingleKeyIDs,
@@ -4227,7 +4250,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         guard lastBackdropDark != effectiveDark || lastBackdropFloating != floating || lastBackdropRadius != radius
                 || lastBackdropSplit != split || lastBackdropBar != isBar || lastBackdropBarMiniOrb != isBarMiniOrb
                 || lastBackdropBarEdge != barEdge || lastBackdropBarSwap != barSwapOrbs
-                || lastBackdropBarSig != barSig || lastBackdropDPad != isDPadExpanded else { return }
+                || lastBackdropBarSig != barSig || lastBackdropDPad != isDPadExpanded
+                || lastBackdropReduceTransparency != reduceTransparency else { return }
         lastBackdropDark = effectiveDark
         lastBackdropFloating = floating
         lastBackdropRadius = radius
@@ -4238,7 +4262,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         lastBackdropBarSwap = barSwapOrbs
         lastBackdropBarSig = barSig
         lastBackdropDPad = isDPadExpanded
+        lastBackdropReduceTransparency = reduceTransparency
         backdropView.configure(isDark: effectiveDark, isFloating: floating, cornerRadius: radius, isSplit: split,
+                               reduceTransparency: reduceTransparency,
                                isBar: isBar, isBarMiniOrb: isBarMiniOrb, barEdge: barEdge, barSwapOrbs: barSwapOrbs,
                                barSingleCount: singleCount, barTotalMiddleCount: totalMiddle, barDPadIndex: dpadIndex,
                                isDPadExpanded: isDPadExpanded)

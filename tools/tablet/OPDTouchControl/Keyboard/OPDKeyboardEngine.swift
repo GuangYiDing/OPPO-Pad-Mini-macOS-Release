@@ -894,6 +894,43 @@ public struct OPDKeyboardPalette: Equatable, Sendable {
     }
 }
 
+/// Pure, zero-AppKit visual contract for the virtual keyboard keyplane backdrop plates
+/// (docked, split, and floating layouts; excludes the compact Liquid Glass shortcut bar).
+///
+/// Keyplane plates are already 87%-92% opaque (`OPDKeyboardPalette.backdropTint.a`).
+/// Using a plain `CALayer` plate instead of `NSVisualEffectView(.behindWindow)` eliminates
+/// full-width per-frame WindowServer/GPU Gaussian backdrop blur passes over scrolling
+/// translucent windows (e.g. Spotlight Applications) beneath the keyboard. Floating panels
+/// likewise omit `NSWindow.hasShadow` (dynamic alpha-mask shadow recomputation) and rely on
+/// a slightly stronger hairline border for edge separation.
+public struct OPDKeyboardBackdropSurface: Equatable, Sendable {
+    public let usesWindowShadow: Bool
+    public let fill: OPDRGBA
+    public let border: OPDRGBA
+
+    public static func resolveKeyplane(
+        isDark: Bool,
+        isFloating: Bool,
+        reduceTransparency: Bool
+    ) -> OPDKeyboardBackdropSurface {
+        let tint = OPDKeyboardPalette.resolve(isDark: isDark, isFloating: isFloating).backdropTint
+        let fill = OPDRGBA(tint.r, tint.g, tint.b, reduceTransparency ? 1.0 : tint.a)
+        let border: OPDRGBA
+        if isDark {
+            border = OPDRGBA(1.0, 1.0, 1.0, isFloating ? 0.18 : 0.10)
+        } else {
+            // Subtle dark hairline keeps floating/docked light plates distinct over #FFFFFF windows
+            // without requiring dynamic NSWindow.hasShadow.
+            border = OPDRGBA(0.0, 0.0, 0.0, isFloating ? 0.16 : 0.10)
+        }
+        return OPDKeyboardBackdropSurface(
+            usesWindowShadow: false,
+            fill: fill,
+            border: border
+        )
+    }
+}
+
 // MARK: - 7. Full Stock iPadOS 27.0 Variant Table
 
 public enum OPDIPadOSVariants {
