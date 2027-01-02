@@ -43,7 +43,8 @@ struct Panel {
     bool takes = true;      // false: frames go out, but the flush is not taken
     bool unmapped = false;  // the scan-out address faults
     uint32_t reads[2] = {kScanout, kScanout};
-    uint32_t rcFrames = 0u;
+    uint32_t rcFrames = 0u, duoFrames = 0u;
+    bool delayDuoFlush = false;
     bool firmwareRead = false;
     uint32_t fsrWrites = 0u, flushAtRestore = ~0u;
     void read() {
@@ -61,8 +62,10 @@ struct Panel {
         uint32_t &flush = gMdssRegs.reg[kCtl0FlushOff];
         if (takes && (flush & kFlushMask)) {
             for (uint32_t p = 0; p < 2u; ++p) reads[p] = gMdssRegs.reg[kVigRec0[p] + kRecAddr];
-            flush &= ~(kFlushMask | kDuoFlushAll);
+            flush &= ~kFlushMask;
+            if (!delayDuoFlush) flush &= ~kDuoFlushAll;
         }
+        if (takes && delayDuoFlush && (flush & kDuoFlushAll) && ++duoFrames == 2u) flush &= ~kDuoFlushAll;
         if (takes && (flush & kRcFlush) && ++rcFrames == 2u) flush &= ~kRcFlush;
         read();
     }
@@ -81,6 +84,8 @@ static void mmioWr32(Mmio *m, uint32_t off, uint32_t v) {
     if (m == &gSmmuRegs && off == kFsr) {
         ++gPanel.fsrWrites;
         m->reg[off] &= ~v;   // write one to clear
+    } else if (m == &gMdssRegs && off == kCtl0FlushOff) {
+        m->reg[off] |= v;    // CTL_FLUSH latches written 1-bits until hardware clears them
     } else {
         m->reg[off] = v;
     }
@@ -492,9 +497,11 @@ int main() {
     flipsBack();
     CHECK(gRollbackPending && bankTranslates());
     gPanel.frames = true;
+    gPanel.delayDuoFlush = true;
     retryPanelRollback();
     CHECK(!gRollbackPending && !bankTranslates());
     CHECK(!gDuo.restorePending && !gDir.duoGeomApplied && !gDuo.hwActive);
+    CHECK(gPanel.duoFrames == 2u && gPanel.flushAtRestore == 0u);
     CHECK(gMdssRegs.reg[kVigRec0[0] + kRecAddr] == kSplashPhys && !gPanel.firmwareRead);
 
     start(0u);

@@ -487,6 +487,7 @@ static void restoreFullGeometry() {
 }
 
 bool pipesToPanel(bool waitFlush) {
+    const uint32_t pendingDuo = mmioRd32(gDir.mdss, kCtl0FlushOff) & kDuoFlushAll;
     const bool overlay = opd2515_dpu_duo_active() || gDuo.restorePending;
     duoDisableOverlayLocked();
     restoreFullGeometry();
@@ -494,7 +495,7 @@ bool pipesToPanel(bool waitFlush) {
         mmioWr32(gDir.mdss, kVigRec0[p] + kRecAddr, static_cast<uint32_t>(kSplashPhys));
         mmioWr32(gDir.mdss, kVigRec0[p] + kRecStride, kPanelStride);
     }
-    uint32_t flush = kFlushMask | (overlay ? kDuoFlushAll : 0u);
+    uint32_t flush = kFlushMask | (overlay ? kDuoFlushAll : pendingDuo);
     if (gRcOwned) {
         restorePanelMask();
         flush |= kRcFlush;
