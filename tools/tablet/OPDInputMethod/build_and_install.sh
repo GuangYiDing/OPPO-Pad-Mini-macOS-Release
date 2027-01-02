@@ -108,11 +108,81 @@ for d in cn_dicts en_dicts opencc lua others; do
   fi
 done
 cp "$SCRIPT_DIR/default.custom.yaml" "$APP/Contents/SharedSupport/default.custom.yaml"
+
+# Optional vanilla T9: keep rime_ice first/default, bundle the patch only when
+# rime-ice actually ships t9.schema.yaml, and derive syllables from the local
+# dictionary instead of embedding a vocabulary in source.
+T9_SCHEMA_PRESENT=0
+T9_SYLLABLES_READY=0
+T9_SCHEMA_PATH="$APP/Contents/SharedSupport/t9.schema.yaml"
+T9_CUSTOM_PATH="$APP/Contents/SharedSupport/t9.custom.yaml"
+T9_SYLLABLES_PATH="$APP/Contents/SharedSupport/t9_syllables.txt"
+if [ -f "$T9_SCHEMA_PATH" ] && [ -f "$SCRIPT_DIR/t9.custom.yaml" ]; then
+  T9_SCHEMA_PRESENT=1
+  cp "$SCRIPT_DIR/t9.custom.yaml" "$T9_CUSTOM_PATH"
+  T9_SYLLABLE_SOURCE=""
+  for candidate in \
+    "$RIME_ICE_DIR/cn_dicts/8105.dict.yaml" \
+    "$RIME_ICE_DIR/cn_dicts/41448.dict.yaml"; do
+    if [ -f "$candidate" ]; then
+      T9_SYLLABLE_SOURCE="$candidate"
+      break
+    fi
+  done
+  if [ -z "$T9_SYLLABLE_SOURCE" ] && [ -d "$RIME_ICE_DIR/cn_dicts" ]; then
+    T9_SYLLABLE_SOURCE="$(find "$RIME_ICE_DIR/cn_dicts" -maxdepth 1 -type f -name '*.dict.yaml' | sort | head -n 1 || true)"
+  fi
+  if [ -n "$T9_SYLLABLE_SOURCE" ]; then
+    if python3 - "$T9_SYLLABLE_SOURCE" "$T9_SYLLABLES_PATH" <<'PY'
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+syllables = set()
+for raw in src.read_text(encoding="utf-8").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#") or line in {"---", "..."}:
+        continue
+    if "\t" not in raw:
+        continue
+    parts = raw.split("\t")
+    if len(parts) < 2:
+        continue
+    for token in parts[1].split():
+        token = token.lower()
+        if token and token.isascii() and token.isalpha():
+            syllables.add(token)
+if not syllables:
+    raise SystemExit("no ASCII pinyin syllables found")
+dst.write_text("\n".join(sorted(syllables)) + "\n", encoding="ascii")
+PY
+    then
+      T9_SYLLABLES_READY=1
+      echo "    Derived $(wc -l < "$T9_SYLLABLES_PATH" | tr -d ' ') ASCII pinyin syllables for T9 from $(basename "$T9_SYLLABLE_SOURCE")..."
+    else
+      echo "    WARN: failed to derive optional T9 syllable list; bridge will report T9 unavailable"
+      rm -f "$T9_SYLLABLES_PATH"
+    fi
+  else
+    echo "    WARN: optional T9 syllable dictionary not found; bridge will report T9 unavailable"
+  fi
+else
+  echo "    Optional T9 schema not packaged; rime_ice remains default."
+fi
+
 if [ -x "$RIME_PREFIX/bin/rime_deployer" ]; then
-  echo "    Pre-compiling rime-ice dictionaries for instant cold start on tablet..."
+  echo "    Pre-compiling rime-ice (and optional vanilla T9) dictionaries for instant cold start..."
   mkdir -p "$OUT_DIR/rime-build-tmp"
   cp "$SCRIPT_DIR/default.custom.yaml" "$OUT_DIR/rime-build-tmp/default.custom.yaml"
-  "$RIME_PREFIX/bin/rime_deployer" --build "$OUT_DIR/rime-build-tmp" "$APP/Contents/SharedSupport" "$APP/Contents/SharedSupport/build" >/tmp/opd-rime-deploy.log 2>&1 || true
+  if [ "$T9_SCHEMA_PRESENT" = 1 ]; then
+    cp "$SCRIPT_DIR/t9.custom.yaml" "$OUT_DIR/rime-build-tmp/t9.custom.yaml"
+  fi
+  DEPLOY_STATUS=0
+  "$RIME_PREFIX/bin/rime_deployer" --build "$OUT_DIR/rime-build-tmp" "$APP/Contents/SharedSupport" "$APP/Contents/SharedSupport/build" >"$OUT_DIR/rime-deploy.log" 2>&1 || DEPLOY_STATUS=$?
+  if [ "$T9_SCHEMA_PRESENT" = 1 ] && [ "$T9_SYLLABLES_READY" = 1 ] && [ ! -s "$APP/Contents/SharedSupport/build/t9.prism.bin" ]; then
+    echo "    WARN: optional T9 schema did not precompile (deployer exit $DEPLOY_STATUS); bridge will report T9 unavailable"
+  fi
   rm -rf "$OUT_DIR/rime-build-tmp"
 fi
 
