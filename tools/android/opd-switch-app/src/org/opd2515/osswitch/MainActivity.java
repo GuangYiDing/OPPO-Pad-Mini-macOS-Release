@@ -430,7 +430,7 @@ public final class MainActivity extends Activity {
         btnSwitchMacos.addView(ctaTop);
 
         btnSwitchMacosSub = new TextView(this);
-        btnSwitchMacosSub.setText("全量体检 · 原子更新 efisp 尾槽 · 清理重启标记");
+        btnSwitchMacosSub.setText("无需先选择下方默认系统，一键直接切换 · 全量体检 · 原子更新 efisp 尾槽 · 清理重启标记");
         btnSwitchMacosSub.setTextColor(0xD8FFFFFF);
         btnSwitchMacosSub.setTextSize(12f);
         btnSwitchMacosSub.setPadding(0, dp(4), 0, 0);
