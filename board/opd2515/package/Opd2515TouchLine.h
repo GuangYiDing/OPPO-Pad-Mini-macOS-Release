@@ -126,7 +126,10 @@ inline bool fitLine(const int32_t *d, int32_t *scratch, LineFit &out) {
     const int64_t slope = (best.n * best.sv - best.s * best.v) * 65536 / (best.n * best.ss - best.s * best.s);   // counts for one step of the shape, 16 bits
     out.height = slope * 1024;
     out.offset = static_cast<int32_t>(((best.v * 65536 - slope * best.s) / best.n + (1 << 15)) >> 16);
-    if (best.n < kLineFew && (out.offset > kLineTurn || out.offset < -kLineTurn)) return false;
+    // Lifting a hand after calibration leaves a positive patch. Subtracting it from
+    // the rest of the line creates a false palm, so require a majority for this sign.
+    if (out.offset > kLineTurn && best.n <= kLineHalf) return false;
+    if (out.offset < -kLineTurn && best.n < kLineFew) return false;
     return !lineTurns(out, kLineTurn);
 }
 

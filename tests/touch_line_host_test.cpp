@@ -555,7 +555,7 @@ void testFit() {
 }
 // Start with the shipping defaults and no prior knowledge of the interference.
 // In landscape the last columns are on the right of the display.
-void testRightTouchAtStartup() {
+void testRightTouchAtStartup(double height, const Picture &baseline) {
     HbpEngineState st;
     initHbpEngine(st);
     st.cfg.displayRotation = 3;
@@ -563,9 +563,10 @@ void testRightTouchAtStartup() {
     const Place at{7.0, 43.0};
     for (uint32_t f = 0; f < 16; ++f) {
         const bool down = f >= 4 && f < 14;
-        Picture p;
+        Picture p = baseline;
+        for (double &v : p.s) v = -v;
         if (down) p.finger(at);
-        auto d = frame(p, 1.0);
+        auto d = frame(p, height);
         hbpApplyMaskedCmr(st, d.data(), R, C);
         for (int32_t &v : d) v = -v;
         HbpFrameOutput out{};
@@ -579,7 +580,11 @@ void testRightTouchAtStartup() {
 }  // namespace
 
 int main() {
-    testRightTouchAtStartup();
+    testRightTouchAtStartup(1.0, Picture{});
+    // A hand covering part of the panel during calibration leaves an inverted patch after lift.
+    Picture baseline;
+    baseline.flat(7, 2, 0, 19, 200);
+    testRightTouchAtStartup(0.3, baseline);
     testFit();
     testStrength();
     testContacts();
