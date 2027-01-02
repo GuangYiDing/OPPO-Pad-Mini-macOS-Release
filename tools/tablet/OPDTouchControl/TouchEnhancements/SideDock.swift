@@ -621,8 +621,14 @@ final class OPDSideDockController: ObservableObject {
             if wasVisible {
                 hardwareDuo.disableOverlay()
             }
+            if !hardwareDuo.isConnected {
+                scheduleConnectionRetry()
+            }
             syncDesktopIntegrations(nil)
-            notifyLockBarSuppression(plan.suppressesFloatingLockToggle, emitCallback: notifySuppressionChange)
+            notifyLockBarSuppression(
+                hardwareDuo.isConnected && plan.suppressesFloatingLockToggle,
+                emitCallback: notifySuppressionChange
+            )
             return
         }
 
