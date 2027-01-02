@@ -94,7 +94,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$OUT_DIR/OPDHidBridge.o" \
   "$OUT_DIR/OPDTelemetryBridge.o" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \
-  -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon \
+  -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon -framework Network -framework CoreWLAN \
   -framework ApplicationServices -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework CoreVideo -framework CryptoKit -framework UniformTypeIdentifiers \
   -Xlinker -lc++ \
   -o "$APP/Contents/MacOS/OPDTouchControl"
