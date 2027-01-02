@@ -593,6 +593,9 @@ int main() {
     Picture fingertip;
     fingertip.finger({7, 6});
     testRightTouchAtStartup(0.4, fingertip, {9.5, 42.5}, 617u);
+    Picture partial;
+    partial.flat(7, 2, 3, 19, 180);
+    testRightTouchAtStartup(0.4, partial, {7, 35}, 617u);
     testFit();
     testStrength();
     testContacts();

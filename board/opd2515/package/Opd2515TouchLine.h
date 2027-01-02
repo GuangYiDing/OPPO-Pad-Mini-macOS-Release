@@ -148,7 +148,7 @@ inline BlockShows fitBlock(const int32_t *d, uint32_t lines, int32_t *scratch, L
         if (!strongLine) {
             uint32_t high = 0, positive = 0, negative = 0;
             for (uint32_t c = 0u; c < kLineCells; ++c) {
-                high += d[c] > 3 * kLineTurn;
+                high += d[c] > 2 * kLineTurn + kLineQuiet;
                 positive += d[c] > 2 * kLineTurn;
                 negative += d[c] < -2 * kLineTurn;
             }
