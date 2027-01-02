@@ -7,6 +7,79 @@ import Foundation
 import CoreGraphics
 #endif
 
+// Camera-side corners mirror the panel's opposite (native bottom) corners.
+// A scaled macOS mode can have a 2x backing store and 2.5 panel pixels per point.
+struct DuoCornerMask: Equatable {
+    enum Corner { case topLeft, bottomLeft, topRight, bottomRight }
+
+    let frame: CGRect
+    let rotation: Int
+
+    var corners: [Corner] {
+        switch rotation {
+        case 270: return [.topLeft, .bottomLeft]
+        case 90:  return [.topRight, .bottomRight]
+        case 180: return [.bottomLeft, .bottomRight]
+        default:  return [.topLeft, .topRight]
+        }
+    }
+
+    private var pixelsPerPoint: CGFloat { 1680 / min(frame.width, frame.height) }
+    var span: CGFloat { ceil(180 / pixelsPerPoint) }
+
+    func rect(for corner: Corner) -> CGRect {
+        let left = corner == .topLeft || corner == .bottomLeft
+        let top = corner == .topLeft || corner == .topRight
+        return CGRect(x: left ? frame.minX : frame.maxX - span,
+                      y: top ? frame.maxY - span : frame.minY, width: span, height: span)
+    }
+
+    // Row zero is the top of the image. Mirror first, then recover the two
+    // native panel axes before choosing the asymmetric ColorOS contour.
+    func pixels(for corner: Corner, side: Int) -> [UInt32] {
+        let left = corner == .topLeft || corner == .bottomLeft
+        let top = corner == .topLeft || corner == .topRight
+        let landscape = rotation == 90 || rotation == 270
+        let step = Double(span * pixelsPerPoint) / Double(side)
+        var result = [UInt32](repeating: 0, count: side * side)
+        for row in 0..<side {
+            let dy = (Double(top ? row : side - 1 - row) + 0.5) * step - 0.5
+            for col in 0..<side {
+                let dx = (Double(left ? col : side - 1 - col) + 0.5) * step - 0.5
+                let level = Self.transmission(x: landscape ? dy : dx, y: landscape ? dx : dy)
+                result[row * side + col] = UInt32(((16 - level) * 255 + 8) / 16) << 24
+            }
+        }
+        return result
+    }
+
+    // panel_mask.py scanline(bottom=True), with pixel indices measured from
+    // the outside edge. The RC hardware uses 17 levels from black to clear.
+    private static let edge = [47.56, 35.72, 27.02, 20.35, 15.18, 11.15, 8.00, 5.57, 3.72,
+                               2.36, 1.35, 0.77, 0.24, -0.24, -0.56, -1.06, -1.63, -2.0, -3.0]
+    private static let bottom = [47.56, 35.72, 27.02, 20.35, 15.18, 11.22, 8.14, 5.78, 4.02,
+                                 2.68, 1.69, 1.10, 0.59, 0.12, -0.27, -0.56, -1.06, -1.3, -2.0]
+
+    static func transmission(x: Double, y: Double) -> Int {
+        guard x < 180, y < 170 else { return 16 }
+        let along = max(x, y)
+        guard along >= 35 else { return 0 }
+        let samples = x > y ? bottom : edge
+        let position = (along - 25) / 10
+        let i = Int(position)
+        let t = position - Double(i)
+        let start = samples[i], end = samples[i + 1]
+        let m0 = (end - samples[i - 1]) / 2
+        let m1 = (samples[i + 2] - start) / 2
+        let contour = start + (end - start) * t * t * (3 - 2 * t)
+            + t * (1 - t) * ((1 - t) * m0 - t * m1)
+        let sigma = 0.68 + 0.29 * exp(-(along - 35) / 20)
+        let distance = (contour - min(x, y) - 0.5) / sigma
+        let alpha = Int(127.5 * erfc(-distance / sqrt(2)) + 0.5)
+        return (255 - alpha + 8) / 16
+    }
+}
+
 // MARK: - Shortcuts & Menu Item Matching
 
 #if canImport(ApplicationServices)

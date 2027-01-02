@@ -32,6 +32,7 @@ private func check(_ cond: Bool, _ msg: String, file: StaticString = #file, line
 struct SideDockCoreTest {
     static func main() async throws {
         testImport()
+        testCameraCornerMask()
         testHardwareBarRotation()
         testHardwareBarSplitStatusLayout()
         testScenePress()
@@ -56,6 +57,49 @@ struct SideDockCoreTest {
             exit(1)
         }
         print("PASS: SideDockCoreTest (all checks passed)")
+    }
+
+    private static func testCameraCornerMask() {
+        // Mirror the physical bottom corners on the uncut side (panel_mask.py, bottom=True).
+        for (x, y, transmission) in [(0, 0, 0), (35, 35, 7), (85, 7, 3), (7, 85, 4),
+                                     (155, 0, 11), (0, 155, 14), (179, 0, 15), (180, 0, 16),
+                                     (0, 169, 15), (0, 170, 16), (70, 18, 16)] {
+            check(DuoCornerMask.transmission(x: Double(x), y: Double(y)) == transmission,
+                  "panel transmission at \(x),\(y)")
+        }
+        for (short, long) in [(840, 1200), (672, 960), (640, 914)] {
+            for rotation in [0, 90, 180, 270] {
+                let landscape = rotation == 90 || rotation == 270
+                let frame = CGRect(x: -100, y: 30, width: landscape ? long : short,
+                                   height: landscape ? short : long)
+                let mask = DuoCornerMask(frame: frame, rotation: rotation)
+                let extent = mask.span * 1680 / CGFloat(short)
+                check(extent >= 180 && extent < 183, "physical corner span is independent of HiDPI")
+                let rects = mask.corners.map { mask.rect(for: $0) }
+                check(rects.count == 2 && !rects[0].intersects(rects[1]), "two distinct corners")
+                if short == 840 {
+                    // At 2x every backing pixel maps to one native sample.
+                    for (corner, rect) in zip(mask.corners, rects) {
+                        let pixels = mask.pixels(for: corner, side: 180)
+                        let column = landscape ? 7 : 85
+                        let row = landscape ? 85 : 7
+                        let x = rect.minX == frame.minX ? column : 179 - column
+                        let y = rect.maxY == frame.maxY ? row : 179 - row
+                        check(pixels[y * 180 + x] == 0xcf000000, "mirrored bottom contour, 3/16 transmission")
+                        check(pixels[90 * 180 + 90] == 0, "interior remains clear")
+                    }
+                }
+                for rect in rects {
+                    check(frame.contains(rect), "mask fits the built-in screen")
+                    switch rotation {
+                    case 0: check(rect.maxY == frame.maxY, "top")
+                    case 90: check(rect.maxX == frame.maxX, "right")
+                    case 180: check(rect.minY == frame.minY, "bottom")
+                    default: check(rect.minX == frame.minX, "left")
+                    }
+                }
+            }
+        }
     }
 
     private static func testHardwareBarRotation() {
