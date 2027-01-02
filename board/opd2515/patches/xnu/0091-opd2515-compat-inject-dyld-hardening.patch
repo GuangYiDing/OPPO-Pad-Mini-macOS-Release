@@ -1,0 +1,234 @@
+Harden 0082 owner compat dylib injection against caller-supplied DYLD_* spoofing.
+
+0082-upstream-owner-compat-inject.patch grants dyld insertion policy bits (0xbf)
+in __mac_syscall("AMFI", 90) whenever csblob_get_identity() matches an allowlisted
+Apple platform binary. Previously:
+  1. exec_extract_strings() skipped injection if DYLD_INSERT_LIBRARIES was already
+     present in the caller environment, and left other DYLD_* variables intact;
+  2. A caller invoking an allowlisted binary via a non-canonical path (e.g.
+     //System/Applications/Music.app/Contents/MacOS/Music or a symlink) bypassed
+     exec_extract_strings()'s exact-path rule while still matching the CSID in
+     __mac_syscall("AMFI", 90).
+
+Fix both gaps with per-exec / per-task read-only kernel flags (zero ABI/layout
+change, zero global table, safe across vfork()+execve(), exec error rollback,
+and task_zone reuse):
+  - Add zero-kernel-dependency bsd/kern/opd2515_compat_inject.h with
+    opd2515_compat_strip_dyld_env() and opd2515_compat_should_mark_task().
+  - In exec_extract_strings(), neutralize every caller-supplied DYLD_* entry
+    in-place (DYLD_ -> _YLD_) right before appending the kernel-chosen compat
+    dylib, and latch IMGPF_OPD_COMPAT_INJECT on imgp->ip_flags.
+  - In exec_mach_imgact(), after all exec error exits and vm_map_switch_back(),
+    propagate IMGPF_OPD_COMPAT_INJECT && load_result.platform_binary into the
+    new task's read-only flags via task_set_opd_compat_inject(task)
+    (TFRO_OPD_COMPAT_INJECT = 0x20000000, not inherited across fork/vfork and
+    automatically freed with proc_ro on task teardown).
+  - In security/mac_base.c __mac_syscall("AMFI", 90), require
+    task_has_opd_compat_inject(current_task()) in addition to the platform
+    code-signing identity rule.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 598f3a4..7e12ad3 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -187,6 +187,7 @@
+ #include <IOKit/IOKitKeys.h> /* kIODriverKitEntitlementKey */
+ 
+ #include "kern_exec_internal.h"
++#include "opd2515_compat_inject.h"
+ 
+ #include <CoreEntitlements/CoreEntitlements.h>
+ 
+@@ -2739,6 +2740,11 @@ cleanup_rosetta_fp:
+ 
+ 	vm_map_switch_back(switch_ctx);
+ 
++	if (opd2515_compat_should_mark_task(imgp->ip_flags, IMGPF_OPD_COMPAT_INJECT,
++	    load_result.platform_binary)) {
++		task_set_opd_compat_inject(task);
++	}
++
+ 	/*
+ 	 * Reset signal state.
+ 	 */
+@@ -7118,6 +7124,7 @@ exec_extract_strings(struct image_params *imgp)
+ 	 * that need software fallbacks on boards without Apple SEP hardware.
+ 	 */
+ 	{
++		imgp->ip_flags &= ~IMGPF_OPD_COMPAT_INJECT;
+ #if XNU_TARGET_OS_OSX
+ 		static const char kMusicArg[] __attribute__((section("__DATA_CONST,__const"))) = "music-bridge";
+ 		static const char kMusicPath[] __attribute__((section("__DATA_CONST,__const"))) =
+@@ -7208,21 +7215,18 @@ exec_extract_strings(struct image_params *imgp)
+ #endif /* XNU_TARGET_OS_OSX */
+ 		if (want_insert != NULL) {
+ 			const size_t key_len = sizeof("DYLD_INSERT_LIBRARIES=") - 1;
+-			bool has_insert = false;
+-			for (const char *cur = imgp->ip_endargv; cur < imgp->ip_strendp;) {
+-				size_t slen = strlen(cur);
+-				if (strncmp(cur, want_insert, key_len) == 0) {
+-					has_insert = true;
+-					break;
+-				}
+-				cur += slen + 1;
+-			}
+ 			vnode_t dvp = NULLVP;
+-			if (!has_insert &&
+-			    vnode_lookup(want_insert + key_len, 0, &dvp, imgp->ip_vfs_context) == 0) {
++			if (vnode_lookup(want_insert + key_len, 0, &dvp, imgp->ip_vfs_context) == 0) {
+ 				bool is_reg = vnode_isreg(dvp);
+ 				vnode_put(dvp);
+ 				if (is_reg) {
++					/*
++					 * Neutralize any caller-supplied DYLD_* variables in-place
++					 * before appending the kernel-chosen compat dylib, so the
++					 * AMFI syscall 90 opt-in can never be abused to inject
++					 * arbitrary caller libraries or override search paths.
++					 */
++					(void)opd2515_compat_strip_dyld_env(imgp->ip_endargv, imgp->ip_strendp);
+ 					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(want_insert), UIO_SYSSPACE, TRUE);
+ 					if (error) {
+ 						goto bad;
+@@ -7233,6 +7237,7 @@ exec_extract_strings(struct image_params *imgp)
+ 					}
+ 					imgp->ip_argspace -= new_ptr_size;
+ 					imgp->ip_envc++;
++					imgp->ip_flags |= IMGPF_OPD_COMPAT_INJECT;
+ 				}
+ 			}
+ 		}
+diff --git a/bsd/kern/opd2515_compat_inject.h b/bsd/kern/opd2515_compat_inject.h
+new file mode 100644
+index 0000000..6e5e84b
+--- /dev/null
++++ b/bsd/kern/opd2515_compat_inject.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * Zero-kernel-dependency helpers for hardened owner compat dylib injection
++ * (0082-upstream-owner-compat-inject.patch + 0091-opd2515-compat-inject-dyld-hardening.patch).
++ */
++#ifndef OPD2515_COMPAT_INJECT_H
++#define OPD2515_COMPAT_INJECT_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/*
++ * Neutralize every caller-supplied DYLD_* environment variable in the
++ * NUL-delimited [begin, end) exec env buffer before kernel compat dylib
++ * injection. Preserves string lengths and envc accounting in-place.
++ */
++static inline size_t
++opd2515_compat_strip_dyld_env(char *begin, char *end)
++{
++	size_t stripped = 0;
++
++	if (begin == NULL || end == NULL || begin >= end) {
++		return 0;
++	}
++	char *cur = begin;
++	while (cur < end) {
++		size_t rem = (size_t)(end - cur);
++		size_t slen = 0;
++		while (slen < rem && cur[slen] != '\0') {
++			slen++;
++		}
++		if (slen >= 5 && cur[0] == 'D' && cur[1] == 'Y' &&
++		    cur[2] == 'L' && cur[3] == 'D' && cur[4] == '_') {
++			cur[0] = '_';
++			stripped++;
++		}
++		cur += (slen < rem) ? (slen + 1) : rem;
++	}
++	return stripped;
++}
++
++/*
++ * Decide whether exec_mach_imgact() should set TFRO_OPD_COMPAT_INJECT on the
++ * newly created task: requires both the per-exec kernel-injection flag and
++ * confirmed Apple platform-binary status.
++ */
++static inline bool
++opd2515_compat_should_mark_task(uint32_t ip_flags, uint32_t compat_flag, bool platform_binary)
++{
++	return compat_flag != 0u && (ip_flags & compat_flag) != 0u && platform_binary;
++}
++
++#endif /* OPD2515_COMPAT_INJECT_H */
+diff --git a/bsd/sys/imgact.h b/bsd/sys/imgact.h
+index c5028e4..cbef05c 100644
+--- a/bsd/sys/imgact.h
++++ b/bsd/sys/imgact.h
+@@ -157,6 +157,7 @@ struct image_params {
+ #define IMGPF_PLUGIN_HOST_DISABLE_A_KEYS  0x00002000     /* process hosts plugins, disable ptr auth A keys */
+ #define IMGPF_HW_TPRO           0x00004000      /* HW support for read-only/read-write trusted paths  */
+ #define IMGPF_HARDENED_HEAP     0x00008000      /* enable hardened-heap for the process */
++#define IMGPF_OPD_COMPAT_INJECT 0x00010000      /* kernel stripped DYLD_* and injected owner compat dylib */
+ #define IMGPF_ROSETTA           0x10000000      /* load rosetta runtime */
+ #define IMGPF_ALT_ROSETTA       0x20000000      /* load alternative rosetta runtime */
+ #define IMGPF_NOJOP             0x80000000
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index 6b722e8..5b10704 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -762,6 +762,20 @@ task_get_platform_binary(task_t task)
+ 	return (task_ro_flags_get(task) & TFRO_PLATFORM) != 0;
+ }
+ 
++void
++task_set_opd_compat_inject(task_t task)
++{
++	if (task != TASK_NULL) {
++		task_ro_flags_set(task, TFRO_OPD_COMPAT_INJECT);
++	}
++}
++
++bool
++task_has_opd_compat_inject(task_t task)
++{
++	return task != TASK_NULL && (task_ro_flags_get(task) & TFRO_OPD_COMPAT_INJECT) != 0;
++}
++
+ uint8_t task_get_sanitizer_config(task_t task);
+ uint8_t
+ task_get_sanitizer_config(__unused task_t task)
+diff --git a/osfmk/kern/task.h b/osfmk/kern/task.h
+index a9a1c9a..12f069a 100644
+--- a/osfmk/kern/task.h
++++ b/osfmk/kern/task.h
+@@ -431,6 +431,7 @@ struct task {
+ #if CONFIG_EXCLAVES
+ #define TFRO_HAS_SENSOR_MIN_ON_TIME_ACCESS     0x08000000               /* Access to sensor minimum on time call  */
+ #endif /* CONFIG_EXCLAVES */
++#define TFRO_OPD_COMPAT_INJECT          0x20000000                      /* kernel stripped DYLD_* and injected owner compat dylib */
+ 
+ /*
+  * Task is running within a 64-bit address space.
+@@ -1050,6 +1051,12 @@ extern void     task_set_platform_binary(
+ 	task_t task,
+ 	boolean_t is_platform);
+ 
++extern void     task_set_opd_compat_inject(
++	task_t task);
++
++extern bool     task_has_opd_compat_inject(
++	task_t task);
++
+ #if XNU_TARGET_OS_OSX
+ #if DEVELOPMENT || DEBUG
+ /* Disables task identity security hardening (*_set_exception_ports policy)
+diff --git a/security/mac_base.c b/security/mac_base.c
+index 14228d0..1924aef 100644
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -1691,7 +1691,7 @@ done:
+ 				break;
+ 			}
+ #endif /* XNU_TARGET_OS_OSX */
+-			if (allow) {
++			if (allow && task_has_opd_compat_inject(current_task())) {
+ 				struct {
+ 					uint64_t in_flags;
+ 					user_addr_t out_ptr;
