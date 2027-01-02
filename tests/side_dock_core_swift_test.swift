@@ -37,6 +37,7 @@ struct SideDockCoreTest {
         testHardwareBarSplitStatusLayout()
         testScenePress()
         testFocusWithoutScenes()
+        testConsoleNotification()
         testHardwareScreenPower()
         testNativeUnlockWatch()
         testCurtainLockHostPolicy()
@@ -235,6 +236,24 @@ struct SideDockCoreTest {
               press.holdElapsed(allowHold: true, revision: focus.revision, now: 3) == .shortcut(.modifiers) &&
               press.lift(revision: focus.revision, allowHold: true, now: 3) == nil,
               "without scenes, sliding restarts the hold timer and fires the new key exactly once")
+    }
+
+    @MainActor
+    private static func testConsoleNotification() {
+        let center = NotificationCenter()
+        let resign = Notification.Name("resign")
+        let permission = OPDBarAuthorization()
+        var requests = DuoBarRequestState()
+        let previous = requests.generation
+        requests.beginWrite()
+        let observer = duoObserveConsoleSession(resign, in: center) {
+            requests.changeSession()
+            permission.cancel()
+        }
+        defer { center.removeObserver(observer) }
+        center.post(name: resign, object: nil)
+        check(permission.sendIfActive { 1 } < 0, "resign blocks an old user's send before returning")
+        check(requests.finishWrite(started: previous), "a reply at notification return already has a stale generation")
     }
 
     private static func testHardwareScreenPower() {

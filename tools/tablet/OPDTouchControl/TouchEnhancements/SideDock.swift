@@ -330,10 +330,10 @@ final class OPDSideDockController: ObservableObject {
     }
 
     private func leaveBarSession() {
+        authorization?.cancel()
         requests.changeSession()
         barStatus = nil
         barRequestError = nil
-        authorization?.cancel()
         retryStatus?.cancel()
         retryStatus = nil
         barRequestPending = requests.writing

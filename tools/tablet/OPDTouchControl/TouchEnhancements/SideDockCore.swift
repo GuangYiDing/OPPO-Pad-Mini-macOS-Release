@@ -576,6 +576,15 @@ struct DuoBurnInShift: Equatable, Sendable {
     }
 }
 
+/// A departing console must cancel queued writes before notification delivery returns.
+func duoObserveConsoleSession(
+    _ name: Notification.Name, in center: NotificationCenter, perform: @escaping @MainActor () -> Void
+) -> NSObjectProtocol {
+    center.addObserver(forName: name, object: nil, queue: .main) { _ in
+        MainActor.assumeIsolated { perform() }
+    }
+}
+
 /// Cancel the local authorization prompt if its console session ends.
 final class OPDBarAuthorization: @unchecked Sendable {
     private let lock = NSLock()

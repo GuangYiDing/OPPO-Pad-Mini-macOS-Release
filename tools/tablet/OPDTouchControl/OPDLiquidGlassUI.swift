@@ -798,22 +798,18 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 },
             ]
             sessionObservers = [
-                NSWorkspace.shared.notificationCenter.addObserver(
-                    forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
-                ) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        self?.loginWindowOnConsole = false
-                        self?.loginWindowSideDock?.setConsoleSessionActive(false)
-                    }
+                duoObserveConsoleSession(
+                    NSWorkspace.sessionDidResignActiveNotification, in: NSWorkspace.shared.notificationCenter
+                ) { [weak self] in
+                    self?.loginWindowOnConsole = false
+                    self?.loginWindowSideDock?.setConsoleSessionActive(false)
                 },
-                NSWorkspace.shared.notificationCenter.addObserver(
-                    forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main
-                ) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        self?.loginWindowOnConsole = true
-                        self?.loginWindowSideDock?.setConsoleSessionActive(true)
-                        self?.kbdController?.refreshLockToggleVisibility()
-                    }
+                duoObserveConsoleSession(
+                    NSWorkspace.sessionDidBecomeActiveNotification, in: NSWorkspace.shared.notificationCenter
+                ) { [weak self] in
+                    self?.loginWindowOnConsole = true
+                    self?.loginWindowSideDock?.setConsoleSessionActive(true)
+                    self?.kbdController?.refreshLockToggleVisibility()
                 },
             ]
             store.onToggleKeyboard = { [weak self] in
@@ -1163,29 +1159,21 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             suspensionBehavior: .deliverImmediately
         )
         sessionObservers = [
-            NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.sessionDidResignActiveNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.store.windowLayout.sideDock.setConsoleSessionActive(false)
-                    self?.kbdController?.refreshLockToggleVisibility()
-                }
+            duoObserveConsoleSession(
+                NSWorkspace.sessionDidResignActiveNotification, in: NSWorkspace.shared.notificationCenter
+            ) { [weak self] in
+                self?.store.windowLayout.sideDock.setConsoleSessionActive(false)
+                self?.kbdController?.refreshLockToggleVisibility()
             },
-            NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.sessionDidBecomeActiveNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    // Back on the console: any lock-cycle reply still in flight is
-                    // stale, so end the cycle before the session state can change.
-                    self?.noteLockCycleEnded()
-                    self?.store.windowLayout.sideDock.setConsoleSessionActive(true)
-                    self?.kbdController?.leaveNativeLockScreenIfUnlocked()
-                    self?.kbdController?.refreshLockToggleVisibility()
-                }
+            duoObserveConsoleSession(
+                NSWorkspace.sessionDidBecomeActiveNotification, in: NSWorkspace.shared.notificationCenter
+            ) { [weak self] in
+                // Back on the console: any lock-cycle reply still in flight is
+                // stale, so end the cycle before the session state can change.
+                self?.noteLockCycleEnded()
+                self?.store.windowLayout.sideDock.setConsoleSessionActive(true)
+                self?.kbdController?.leaveNativeLockScreenIfUnlocked()
+                self?.kbdController?.refreshLockToggleVisibility()
                 OPDUnlockDaemonClient.resetLockSwitchLatch(source: "session_active")
             },
         ]
