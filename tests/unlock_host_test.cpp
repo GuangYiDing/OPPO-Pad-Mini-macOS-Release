@@ -1362,6 +1362,12 @@ static void testDisplayOrientationAlignment() {
             lowRes, wrongHeight, {672, 1008, 1344, 2520, 120.0}, {671, 1008, 1680, 2520, 120.0},
             {672, 1007, 1344, 2014, 120.0}, {672, 1008, 2520, 1680, 120.0},
         };
+        CHECK(chooseDisplayScaleTarget({{640, 914, 1680, 2400, 120.0}}, {640, 960, 120.0}) == 0,
+              "login window restores 2.625x on a 120-row camera strip");
+        CHECK(chooseDisplayScaleTarget({{914, 640, 1828, 1280, 120.0}, {914, 640, 2400, 1680, 60.0}},
+                                       {914, 640, 120.0}) == 1, "prefer the native cropped backing");
+        CHECK(chooseDisplayScaleTarget({{640, 914, 1680, 2399, 120.0}}, {640, 960, 120.0}) == -1,
+              "malformed crop is not a lock display");
         CHECK(chooseDisplayScaleTarget(invalid, 2500u, false, 120.0) == -1,
               "reject 1x, near logical sizes, wrong orientation and partial backing matches");
         CHECK(chooseDisplayScaleTarget({legacy, native}, 2500u, false, 120.0) == 1,
