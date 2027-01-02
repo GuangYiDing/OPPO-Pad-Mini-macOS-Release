@@ -334,6 +334,10 @@ struct DuoHitTarget: Equatable {
         guard !rect.isEmpty, case .shortcut(let button) = action else { return nil }
         return button
     }
+
+    static func actionsChanged(from previous: [DuoHitTarget], to next: [DuoHitTarget]) -> Bool {
+        previous.map(\.action) != next.map(\.action)
+    }
 }
 
 enum DuoHardwareBarMode: Equatable, Sendable {
@@ -830,6 +834,69 @@ struct DuoBarTouchPress {
     }
 }
 
+/// Tracks virtual-pointer hover and logical press state independently of
+/// physical button capture (`DuoMouseCapture`).
+struct DuoBarMousePressState {
+    private(set) var press = DuoBarTouchPress()
+    private(set) var hoverAction: DuoHardwareBarAction?
+
+    var hasContact: Bool { press.hasContact }
+    var action: DuoHardwareBarAction? { press.action }
+    var holdDeadline: TimeInterval? { press.holdDeadline }
+
+    mutating func updateHover(_ hit: DuoHardwareBarAction?) {
+        hoverAction = hit
+        press.cancelIfDraggedOutside(hit)
+    }
+
+    mutating func beginPress(
+        hit: DuoHardwareBarAction?,
+        revision: UInt64 = 0,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        hoverAction = hit
+        _ = press.update(id: 0, hit: hit, revision: revision, now: now)
+    }
+
+    mutating func holdElapsed(
+        allowHold: Bool,
+        revision: UInt64 = 0,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> DuoHardwareBarAction? {
+        guard press.action == hoverAction else { return nil }
+        return press.holdElapsed(allowHold: allowHold, revision: revision, now: now)
+    }
+
+    mutating func cancelForLayoutChange(contactDown: Bool) {
+        hoverAction = nil
+        press.cancelForLayoutChange(contactDown: contactDown)
+    }
+
+    mutating func applyPresentedTargets(_ targets: [DuoHitTarget], pointer: CGPoint?) {
+        guard let pointer else {
+            hoverAction = nil
+            return
+        }
+        hoverAction = targets.first { $0.rect.contains(pointer) }?.action
+        press.cancelIfDraggedOutside(hoverAction)
+    }
+
+    mutating func lift(
+        revision: UInt64 = 0,
+        allowHold: Bool = false,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> DuoHardwareBarAction? {
+        let inside = press.action == hoverAction
+        let down = press.lift(revision: revision, allowHold: allowHold, now: now)
+        return inside ? down : nil
+    }
+
+    mutating func reset() {
+        hoverAction = nil
+        press = DuoBarTouchPress()
+    }
+}
+
 /// Routing for a single physical mouse gesture, independent of the visual press.
 struct DuoMouseCapture {
     enum Button { case left, right }
@@ -843,6 +910,10 @@ struct DuoMouseCapture {
     }
 
     private var held: Set<Button> = []
+
+    func isHeld(_ button: Button) -> Bool {
+        held.contains(button)
+    }
 
     mutating func route(_ button: Button, _ phase: Phase, inBar: Bool, barReady: Bool = true) -> Route {
         switch phase {

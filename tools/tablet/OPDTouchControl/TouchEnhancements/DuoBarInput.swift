@@ -25,8 +25,7 @@ final class DuoBarInput {
     private var mouseInBar: Bool = false
     private var cursorHiddenByUs: Bool = false
     private var virtualPointer: CGPoint = .zero
-    private var hoverAction: DuoHardwareBarAction?
-    private var mousePress = DuoBarTouchPress()
+    private var mouseState = DuoBarMousePressState()
     private var mouseCapture = DuoMouseCapture()
     private var edgePushAccum: CGFloat = 0
     private var edgePushTime: TimeInterval = 0
@@ -38,13 +37,13 @@ final class DuoBarInput {
         self.hardware = hardware
     }
 
-    var isInteracting: Bool { mouseInBar || touchPress.hasContact || mousePress.hasContact }
+    var isInteracting: Bool { mouseInBar || touchPress.hasContact || mouseState.hasContact }
     var pointerTip: CGPoint? { mouseInBar ? virtualPointer : nil }
-    var hoveredAction: DuoHardwareBarAction? { mouseInBar ? hoverAction : nil }
+    var hoveredAction: DuoHardwareBarAction? { mouseInBar ? mouseState.hoverAction : nil }
     var pressedActions: Set<DuoHardwareBarAction> {
         var pressed = Set<DuoHardwareBarAction>()
         if let action = touchPress.action { pressed.insert(action) }
-        if let action = mousePress.action { pressed.insert(action) }
+        if let action = mouseState.action { pressed.insert(action) }
         return pressed
     }
 
@@ -94,20 +93,24 @@ final class DuoBarInput {
             exitMousePointerMode(warpToDesktop: false, rerender: false)
         }
         if layoutChanged {
-            pendingMouseRender = false
-            edgePushAccum = 0
-            mousePress = DuoBarTouchPress()
-            hoverAction = nil
-            hitTargets.removeAll()
-            guard cancelPendingPresses() else { return false }
+            guard cancelForLayoutChange() else { return false }
         }
         self.interactiveStatus = interactiveStatus
         self.allowMouseEdgeBridge = allowMouseEdgeBridge
         return true
     }
 
+    @discardableResult
+    func cancelForLayoutChange() -> Bool {
+        pendingMouseRender = false
+        edgePushAccum = 0
+        hitTargets.removeAll()
+        return cancelPendingPresses()
+    }
+
     func setHitTargets(_ targets: [DuoHitTarget]) {
         hitTargets = targets
+        mouseState.applyPresentedTargets(targets, pointer: pointerTip)
     }
 
     // MARK: - Touch Ring
@@ -145,6 +148,9 @@ final class DuoBarInput {
     @discardableResult
     func cancelPendingPresses() -> Bool {
         cancelHoldFire()
+        // Invalidate any logical mouse press & stale hover while keeping physical
+        // button capture intact so the matching release never leaks to the desktop.
+        mouseState.cancelForLayoutChange(contactDown: mouseCapture.isHeld(.left) || mouseState.hasContact)
         guard let latest = hardware.readTouch(after: .max) else { return false }
         lastTouchSeq = latest.seq
         touchPress.cancelForLayoutChange(contactDown: latest.count > 0)
@@ -206,14 +212,14 @@ final class DuoBarInput {
 
     /// Same as `scheduleHoldFireIfPending()` but for the virtual mouse pointer press.
     private func scheduleMouseHoldFireIfPending() {
-        guard interactiveStatus, let deadline = mousePress.holdDeadline else { return }
+        guard interactiveStatus, let deadline = mouseState.holdDeadline else { return }
         holdFireGeneration += 1
         let generation = holdFireGeneration
         let delay = max(0, deadline - ProcessInfo.processInfo.systemUptime)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, let client = self.client, self.holdFireGeneration == generation else { return }
-            guard client.overlayVisible, self.mouseInBar, self.mousePress.action == self.hoverAction,
-                  let fired = self.mousePress.holdElapsed(allowHold: self.interactiveStatus, revision: client.focusRevision()) else { return }
+            guard client.overlayVisible, self.mouseInBar,
+                  let fired = self.mouseState.holdElapsed(allowHold: self.interactiveStatus, revision: client.focusRevision()) else { return }
             self.finishMouseAction(fired)
         }
     }
@@ -415,16 +421,16 @@ final class DuoBarInput {
                 exitMousePointerMode(warpToDesktop: true, rerender: true)
                 return nil
             }
-            hoverAction = hitTargets.first { $0.rect.contains(virtualPointer) }?.action
-            mousePress.cancelIfDraggedOutside(hoverAction)
-            if mousePress.hasContact && mousePress.action == nil { cancelHoldFire() }
+            let hit = hitTargets.first { $0.rect.contains(virtualPointer) }?.action
+            mouseState.updateHover(hit)
+            if mouseState.hasContact && mouseState.action == nil { cancelHoldFire() }
             client.onInteraction?()
             scheduleMouseRender()
             return nil
 
         case .leftMouseDown:
-            hoverAction = hitTargets.first { $0.rect.contains(virtualPointer) }?.action
-            _ = mousePress.update(id: 0, hit: hoverAction, revision: client.focusRevision(), now: Double(event.timestamp) / 1e9)
+            let hit = hitTargets.first { $0.rect.contains(virtualPointer) }?.action
+            mouseState.beginPress(hit: hit, revision: client.focusRevision(), now: Double(event.timestamp) / 1e9)
             client.onInteraction?()
             client.rerenderForPressState()
             scheduleMouseHoldFireIfPending()
@@ -432,9 +438,8 @@ final class DuoBarInput {
 
         case .leftMouseUp:
             cancelHoldFire()
-            let inside = mousePress.action == hoverAction
-            let down = mousePress.lift(revision: client.focusRevision(), allowHold: interactiveStatus, now: Double(event.timestamp) / 1e9)
-            finishMouseAction(inside ? down : nil)
+            let fired = mouseState.lift(revision: client.focusRevision(), allowHold: interactiveStatus, now: Double(event.timestamp) / 1e9)
+            finishMouseAction(fired)
             return nil
 
         default:
@@ -472,8 +477,8 @@ final class DuoBarInput {
         Self.enableBackgroundCursorControl()
         mouseInBar = true
         cancelHoldFire()
-        hoverAction = hitTargets.first { $0.rect.contains(virtualPointer) }?.action
-        mousePress = DuoBarTouchPress()
+        mouseState.reset()
+        mouseState.updateHover(hitTargets.first { $0.rect.contains(virtualPointer) }?.action)
         CGAssociateMouseAndMouseCursorPosition(0)
         if !cursorHiddenByUs {
             CGDisplayHideCursor(builtinID)
@@ -489,8 +494,7 @@ final class DuoBarInput {
 
         mouseInBar = false
         cancelHoldFire()
-        hoverAction = nil
-        mousePress = DuoBarTouchPress()
+        mouseState.reset()
         edgePushAccum = 0
 
         let bounds = CGDisplayBounds(builtinID)

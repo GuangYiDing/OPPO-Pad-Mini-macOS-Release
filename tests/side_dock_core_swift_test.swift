@@ -1588,6 +1588,62 @@ struct SideDockCoreTest {
         let secUp = securePending.resolveEvent(button: (.left, .up), inBar: false, desktopActive: false, layoutReady: false)
         check(secDown.route == .swallow && secDown.exitPointerMode && !secDown.clearPointerFrame && secUp.route == .swallow,
               "inactive desktop swallows bar click without requesting a redraw")
+
+        // Post-render hit-target change (e.g. icon render failure removes the pressed shortcut
+        // after prepareForFrame): invalidates the held mouse press & stale hoverAction while
+        // keeping the physical left-up captured so nothing fires and nothing leaks to desktop.
+        let copyRect = CGRect(x: 0, y: 0, width: 80, height: 80)
+        let pasteRect = CGRect(x: 0, y: 100, width: 80, height: 80)
+        let pointerOnPaste = CGPoint(x: 40, y: 140)
+        let initialTargets = [
+            DuoHitTarget(rect: copyRect, action: .shortcut(.copy)),
+            DuoHitTarget(rect: pasteRect, action: .shortcut(.paste)),
+        ]
+        let degradedTargets = [
+            DuoHitTarget(rect: copyRect, action: .shortcut(.copy)),
+        ]
+        check(DuoHitTarget.actionsChanged(from: initialTargets, to: degradedTargets),
+              "missing shortcut icon is detected as a post-render hit-target change")
+
+        var degradedCapture = DuoMouseCapture()
+        var mouseState = DuoBarMousePressState()
+        let downDecision = degradedCapture.resolveEvent(
+            button: (.left, .down), inBar: true, desktopActive: true, layoutReady: true
+        )
+        check(downDecision.route == .bar && degradedCapture.isHeld(.left), "mouse press starts inside bar")
+        mouseState.beginPress(
+            hit: initialTargets.first { $0.rect.contains(pointerOnPaste) }?.action,
+            revision: 7, now: 10
+        )
+        check(mouseState.action == .shortcut(.paste) && mouseState.hoverAction == .shortcut(.paste),
+              "mouse press records initial shortcut target")
+
+        // Redraw discovers the pressed shortcut icon failed to render -> cancel logical press,
+        // wait for latch, publish degraded targets, then user releases the physical left button.
+        mouseState.cancelForLayoutChange(contactDown: degradedCapture.isHeld(.left) || mouseState.hasContact)
+        mouseState.applyPresentedTargets(degradedTargets, pointer: pointerOnPaste)
+        check(mouseState.action == nil && mouseState.hoverAction == nil,
+              "post-render hit-target change invalidates held mouse press and stale hover")
+        check(mouseState.holdElapsed(allowHold: true, revision: 7, now: 12) == nil,
+              "cancelled mouse press cannot fire hold action")
+
+        let upDecision = degradedCapture.resolveEvent(
+            button: (.left, .up), inBar: true, desktopActive: true, layoutReady: true
+        )
+        check(upDecision.route == .bar && !degradedCapture.isHeld(.left),
+              "physical mouse release stays intercepted by the bar (never leaks to desktop)")
+        let firedAfterDisappear = mouseState.lift(revision: 7, allowHold: true, now: 10.2)
+        check(firedAfterDisappear == nil,
+              "releasing after the pressed shortcut disappeared must not fire the vanished button")
+
+        // Subsequent click on a surviving target works cleanly.
+        let copyPoint = CGPoint(x: 40, y: 40)
+        mouseState.updateHover(degradedTargets.first { $0.rect.contains(copyPoint) }?.action)
+        _ = degradedCapture.resolveEvent(button: (.left, .down), inBar: true, desktopActive: true, layoutReady: true)
+        mouseState.beginPress(hit: mouseState.hoverAction, revision: 7, now: 11)
+        _ = degradedCapture.resolveEvent(button: (.left, .up), inBar: true, desktopActive: true, layoutReady: true)
+        check(mouseState.lift(revision: 7, allowHold: true, now: 11.1) == .shortcut(.copy),
+              "fresh click on surviving shortcut still fires after previous cancellation")
     }
 
     private static func testPointerRelease() {

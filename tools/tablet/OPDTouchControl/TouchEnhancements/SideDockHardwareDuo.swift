@@ -169,9 +169,15 @@ final class OPDHardwareDuoBarClient {
         let logicalPixels = rendered.pixels
         guard !logicalPixels.isEmpty else { disconnect(); return false }
         // A symbol can fail or recover on a status/press redraw. Treat a changed
-        // set of tappable shortcuts as a layout change and wait for its latch.
-        let shortcutsChanged = input.hitTargets.compactMap(\.shortcut) != rendered.targets.compactMap(\.shortcut)
-        presentation.enqueue(layoutChanged: layoutChanged || shortcutsChanged)
+        // set of tappable targets as a layout change, invalidate active presses,
+        // and wait for its latch.
+        let targetsChanged = !layoutChanged && DuoHitTarget.actionsChanged(from: input.hitTargets, to: rendered.targets)
+        if targetsChanged {
+            let hadPressed = !input.pressedActions.isEmpty
+            guard input.cancelForLayoutChange() else { disconnect(); return false }
+            if hadPressed { redrawAfterLatch = true }
+        }
+        presentation.enqueue(layoutChanged: layoutChanged || targetsChanged)
         pendingPicture = PendingPicture(
             pixels: logicalPixels,
             targets: rendered.targets,
