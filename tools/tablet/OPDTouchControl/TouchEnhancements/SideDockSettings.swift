@@ -132,19 +132,13 @@ struct OPDSideDockSettings: View {
 
     private var barOptions: some View {
         Group {
-            Section {
-                Toggle(OPDL10n.s(en: "Show on Desktop", zh: "桌面显示侧边栏"), isOn: $dock.desktopEnabled)
-                Toggle(OPDL10n.s(en: "Show in Full Screen", zh: "全屏显示侧边栏"), isOn: $dock.isEnabled)
-                Toggle(OPDL10n.s(en: "Show on Lock Screen", zh: "锁屏显示侧边栏"), isOn: $dock.lockScreenEnabled)
-                if !layout.trusted && (dock.isEnabled || dock.desktopEnabled) {
+            if !layout.trusted {
+                Section {
                     Button(OPDL10n.s(en: "Allow Accessibility for Window Layout and Menus…",
                                      zh: "为窗口排版和菜单按钮开启辅助功能权限…")) {
                         OPDTouchSession.requestAccessibility()
                     }
                 }
-            } footer: {
-                Text(OPDL10n.s(en: "Renders a pure-black status and shortcut bar directly in the hardware-reserved camera-side strip. On the native lock screen it shows status indicators and the keyboard button, replacing the floating left toggle.",
-                               zh: "在硬件预留的摄像头一侧直接渲染纯黑状态与快捷侧边栏，不占用也不会遮挡主屏幕窗口。原生锁屏下会以安全模式仅显示状态与键盘按钮，并代替左侧悬浮键盘按钮。"))
             }
 
             Section {
@@ -183,25 +177,21 @@ struct OPDSideDockSettings: View {
                 Text(OPDL10n.s(en: "Shown on the camera-side bar across desktop, full screen, and lock screen.",
                                zh: "在桌面、全屏与锁屏模式下均显示在摄像头侧边栏顶部。"))
             }
-            if dock.desktopEnabled || dock.isEnabled {
-                Section {
-                    Toggle(OPDL10n.s(en: "Hide Duplicate Menu Bar Icons", zh: "隐藏重复的菜单栏图标"),
-                           isOn: $dock.hideDuplicates)
-                } footer: {
-                    Text(OPDL10n.s(en: "The keyboard icon hides when its shortcut is shown on the bar. The main icon hides only when both Touch Mode and Control Center are on the bar and menu bar metrics are off.",
-                                   zh: "侧边栏包含键盘按钮时隐藏顶部键盘图标；同时包含触控模式和控制中心按钮，且菜单栏硬件指标已关闭时，才隐藏主图标。"))
-                }
+            Section {
+                Toggle(OPDL10n.s(en: "Hide Duplicate Menu Bar Icons", zh: "隐藏重复的菜单栏图标"),
+                       isOn: $dock.hideDuplicates)
+            } footer: {
+                Text(OPDL10n.s(en: "The keyboard icon hides when its shortcut is shown on the bar. The main icon hides only when both Touch Mode and Control Center are on the bar and menu bar metrics are off.",
+                               zh: "侧边栏包含键盘按钮时隐藏顶部键盘图标；同时包含触控模式和控制中心按钮，且菜单栏硬件指标已关闭时，才隐藏主图标。"))
             }
-            if dock.desktopEnabled || dock.isEnabled || dock.lockScreenEnabled {
-                Section {
-                    Toggle(OPDL10n.s(en: "OLED Pixel Shift", zh: "防烧屏像素微移"), isOn: $dock.burnInShiftEnabled)
-                    Toggle(OPDL10n.s(en: "Dim When Idle", zh: "静置后降低图标亮度"), isOn: $dock.autoDimEnabled)
-                } header: {
-                    Text(OPDL10n.s(en: "OLED Burn-in Protection", zh: "OLED 防烧屏"))
-                } footer: {
-                    Text(OPDL10n.s(en: "Subtly shifts status icons and buttons by 1 px per minute within safe margins to reduce OLED burn-in without entering the camera keep-out.",
-                                   zh: "每分钟自动微移 1 像素，在安全范围内分散 OLED 像素损耗且不会侵入摄像头区域；配合静置降亮可进一步减少残影。"))
-                }
+            Section {
+                Toggle(OPDL10n.s(en: "OLED Pixel Shift", zh: "防烧屏像素微移"), isOn: $dock.burnInShiftEnabled)
+                Toggle(OPDL10n.s(en: "Dim When Idle", zh: "静置后降低图标亮度"), isOn: $dock.autoDimEnabled)
+            } header: {
+                Text(OPDL10n.s(en: "OLED Burn-in Protection", zh: "OLED 防烧屏"))
+            } footer: {
+                Text(OPDL10n.s(en: "Subtly shifts status icons and buttons by 1 px per minute within safe margins to reduce OLED burn-in without entering the camera keep-out.",
+                               zh: "每分钟自动微移 1 像素，在安全范围内分散 OLED 像素损耗且不会侵入摄像头区域；配合静置降亮可进一步减少残影。"))
             }
         }
     }

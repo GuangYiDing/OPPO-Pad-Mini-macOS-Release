@@ -15,9 +15,7 @@ extension OPDSideDockDefaults {
             let current = readDomain(OPDLegacyDock.standalone.identifier) ?? [:]
             let dock = readDomain(OPDLegacyDock.original.identifier) ?? [:]
             let values: [String: Any?] = [
-                desktopEnabled: nil,
                 hideDuplicateIcons: nil,
-                dockEnabled: dock["OPDDuoDock.Enabled"],
                 autoDim: dock["OPDDuoDock.AutoDimV3"]
             ]
             for (key, value) in values where defaults.object(forKey: key) == nil {

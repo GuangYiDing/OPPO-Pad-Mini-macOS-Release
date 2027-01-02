@@ -72,7 +72,6 @@ final class OPDSideDockController: ObservableObject {
     private let contextKeys: (any DuoContextKeys)?
 
     private var status = DuoDockStatus()
-    private var lastSnapshot: FullScreenSnapshot = .none
     private var onConsoleSession = true
     private var screensAsleep = false
     private var hardwareScreenOff = false
@@ -111,34 +110,7 @@ final class OPDSideDockController: ObservableObject {
     // Older daemons do not know about the switch. Keep their existing hardware discovery.
     private var barEnabled: Bool { requests.enabled }
 
-    var desktopRequested: Bool { barEnabled && (desktopEnabled || isEnabled) }
-
-    @Published var isEnabled: Bool {
-        didSet {
-            guard !isLoginWindowSession else { return }
-            UserDefaults.standard.set(isEnabled, forKey: OPDSideDockDefaults.dockEnabled)
-            settingsChanged?()
-        }
-    }
-
-    @Published var desktopEnabled: Bool {
-        didSet {
-            guard !isLoginWindowSession else { return }
-            UserDefaults.standard.set(desktopEnabled, forKey: OPDSideDockDefaults.desktopEnabled)
-            settingsChanged?()
-        }
-    }
-
-    @Published var lockScreenEnabled: Bool {
-        didSet {
-            guard oldValue != lockScreenEnabled else { return }
-            if !isLoginWindowSession {
-                UserDefaults.standard.set(lockScreenEnabled, forKey: OPDSideDockDefaults.lockScreenEnabled)
-            }
-            settingsChanged?()
-            reconcile()
-        }
-    }
+    var desktopRequested: Bool { barEnabled }
 
     @Published var hideDuplicates: Bool {
         didSet {
@@ -205,9 +177,6 @@ final class OPDSideDockController: ObservableObject {
         self.desktopServices = isLoginWindowSession ? nil : desktopServices
         contextKeys = isLoginWindowSession ? nil : makeContextKeys?(focus, modifiers)
         if isLoginWindowSession {
-            self.isEnabled = false
-            self.desktopEnabled = false
-            self.lockScreenEnabled = true
             self.hideDuplicates = false
             self.desktopRail = DuoDesktopRail(selected: [])
             self.indicators = OPDDockIndicators(clock: true, wifi: true, battery: true)
@@ -215,11 +184,6 @@ final class OPDSideDockController: ObservableObject {
             self.burnInShiftEnabled = true
         } else {
             let ud = UserDefaults.standard
-            self.isEnabled = ud.bool(forKey: OPDSideDockDefaults.dockEnabled)
-            self.desktopEnabled = ud.bool(forKey: OPDSideDockDefaults.desktopEnabled)
-            self.lockScreenEnabled = ud.object(forKey: OPDSideDockDefaults.lockScreenEnabled) == nil
-                ? true
-                : ud.bool(forKey: OPDSideDockDefaults.lockScreenEnabled)
             self.hideDuplicates = ud.bool(forKey: OPDSideDockDefaults.hideDuplicateIcons)
             self.desktopRail = OPDSideDockDefaults.desktopRail(in: ud)
             self.indicators = OPDDockIndicators.load(from: ud)
@@ -383,9 +347,8 @@ final class OPDSideDockController: ObservableObject {
         notifyLockBarSuppression(false, emitCallback: notify)
     }
 
-    func start(with snapshot: FullScreenSnapshot) {
+    func start() {
         guard !isLoginWindowSession else { return }
-        lastSnapshot = snapshot
         desktopRunning = true
         lastPresentFailed = false
         lastDisplayTopology = currentDisplayTopology()
@@ -395,7 +358,6 @@ final class OPDSideDockController: ObservableObject {
     func stop() {
         guard desktopRunning else { return }
         desktopRunning = false
-        lastSnapshot = .none
         desktopServices?.cancelMenu()
         reconcile()
     }
@@ -464,11 +426,6 @@ final class OPDSideDockController: ObservableObject {
         syncDesktopIntegrations(nil)
     }
 
-    func update(for snapshot: FullScreenSnapshot) {
-        lastSnapshot = snapshot
-        reconcile()
-    }
-
     private func currentDisplayTopology() -> DuoDisplayTopologySignature {
         let did = opdResolveBuiltinDisplayID()
         return DuoDisplayTopologySignature(
@@ -523,14 +480,10 @@ final class OPDSideDockController: ObservableObject {
             barEnabled: barEnabled,
             onConsoleSession: sessionEval.onConsoleSession,
             desktopRunning: desktopRunning,
-            desktopEnabled: desktopEnabled,
-            fullScreenEnabled: isEnabled,
-            isFullScreen: lastSnapshot.isFullScreen,
             secureInputProtected: IsSecureEventInputEnabled()
                 || sessionEval.desktopSessionProtected
                 || (!isLoginWindowSession && OPDCurtainLockController.shared.isLocked),
             lockScreenHosted: lockScreenHosted,
-            lockScreenEnabled: lockScreenEnabled,
             lockScreenSuspended: lockScreenSuspended,
             lockScreenShowKeyboardButton: lockScreenShowKeyboardButton,
             isLoginWindowSession: isLoginWindowSession,
@@ -806,7 +759,7 @@ final class OPDSideDockController: ObservableObject {
         guard DuoHardwareBarModePolicy.isActionAllowed(action, mode: mode) else { return }
         switch mode {
         case .lockScreen:
-            guard lockScreenHosted, lockScreenEnabled, !lockScreenSuspended,
+            guard lockScreenHosted, !lockScreenSuspended,
                   lockScreenShowKeyboardButton, action == .shortcut(.keyboard) else { return }
             wakeFromIdleDim()
             onLockKeyboardToggle?()

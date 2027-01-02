@@ -33,7 +33,6 @@ final class OPDWindowLayout: ObservableObject, OPDTouchConsumer {
         sideDock.settingsChanged = { [weak self] in self?.settingsChanged?() }
         fullScreenManager.onStateChanged = { [weak self] snapshot in
             self?.fullScreenHandle.update(for: snapshot)
-            self?.sideDock.update(for: snapshot)
         }
         fullScreenHandle.onPlacementSelected = { [weak self] placement, pid, frame in
             self?.fullScreenManager.perform(placement: placement, preferredPid: pid, preferredScreenFrame: frame)
@@ -50,7 +49,7 @@ final class OPDWindowLayout: ObservableObject, OPDTouchConsumer {
             cancelPreview()
             fullScreenHandle.hideImmediately()
         }
-        if showDock { sideDock.start(with: fullScreenManager.currentState) }
+        if showDock { sideDock.start() }
     }
 
     func receive(_ points: [OPDTouchPoint], in frame: CGRect) {

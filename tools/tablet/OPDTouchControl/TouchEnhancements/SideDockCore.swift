@@ -464,12 +464,8 @@ struct DuoSideDockLifecycleInput: Equatable, Sendable {
     var barEnabled: Bool = true
     var onConsoleSession: Bool = true
     var desktopRunning: Bool = false
-    var desktopEnabled: Bool = true
-    var fullScreenEnabled: Bool = true
-    var isFullScreen: Bool = false
     var secureInputProtected: Bool = false
     var lockScreenHosted: Bool = false
-    var lockScreenEnabled: Bool = true
     var lockScreenSuspended: Bool = false
     var lockScreenShowKeyboardButton: Bool = true
     var isLoginWindowSession: Bool = false
@@ -515,16 +511,6 @@ enum DuoSideDockLifecyclePolicy {
         }
 
         if input.lockScreenHosted {
-            guard input.lockScreenEnabled else {
-                return DuoSideDockLifecyclePlan(
-                    activeMode: nil,
-                    wantsHardwareConnection: false,
-                    shouldPresentOverlay: false,
-                    suppressesFloatingLockToggle: false,
-                    allowMouseEdgeBridge: false,
-                    allowDesktopIntegrations: false
-                )
-            }
             let hardwareReady = input.hardwareConnected && !input.lastPresentFailed
             let shouldPresent = input.hardwareConnected && !input.lockScreenSuspended
             let suppressesToggle = DuoHardwareBarModePolicy.suppressesFloatingLockToggle(
@@ -556,8 +542,7 @@ enum DuoSideDockLifecyclePolicy {
             )
         }
 
-        let modeEnabled = input.isFullScreen ? input.fullScreenEnabled : input.desktopEnabled
-        let shouldPresent = input.hardwareConnected && !input.secureInputProtected && modeEnabled
+        let shouldPresent = input.hardwareConnected && !input.secureInputProtected
         let presentedCleanly = shouldPresent && !input.lastPresentFailed
         return DuoSideDockLifecyclePlan(
             activeMode: shouldPresent ? .desktop : nil,
@@ -1493,9 +1478,6 @@ func duoWifiSignalBars(connected: Bool, rssiDbm: Int) -> Int {
 }
 
 enum OPDSideDockDefaults {
-    static let dockEnabled = "Dock.Enabled"
-    static let desktopEnabled = "Dock.Desktop.Enabled"
-    static let lockScreenEnabled = "Dock.LockScreen.Enabled"
     static let pinnedBuiltins = "Dock.Desktop.PinnedBuiltins"
     static let bottomBuiltins = "Dock.Desktop.BottomBuiltins"
     static let menuBuiltins = "Dock.Desktop.MenuBuiltins"
@@ -1515,9 +1497,6 @@ enum OPDSideDockDefaults {
 
     static func register(in defaults: UserDefaults) {
         defaults.register(defaults: [
-            dockEnabled: true,
-            desktopEnabled: true,
-            lockScreenEnabled: true,
             hideDuplicateIcons: true,
             pinnedBuiltins: defaultPins,
             autoDim: false,

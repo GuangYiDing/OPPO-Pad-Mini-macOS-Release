@@ -361,7 +361,6 @@ struct SideDockCoreTest {
         var aquaLock = DuoSideDockLifecycleInput(
             desktopRunning: true,
             lockScreenHosted: true,
-            lockScreenEnabled: true,
             lockScreenSuspended: true,
             lockScreenShowKeyboardButton: true,
             isLoginWindowSession: false,
@@ -500,12 +499,8 @@ struct SideDockCoreTest {
             let desktopPlan = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
                 onConsoleSession: eval.onConsoleSession,
                 desktopRunning: true,
-                desktopEnabled: true,
-                fullScreenEnabled: true,
-                isFullScreen: false,
                 secureInputProtected: eval.desktopSessionProtected,
                 lockScreenHosted: false,
-                lockScreenEnabled: true,
                 isLoginWindowSession: false,
                 hardwareConnected: true
             ))
@@ -516,10 +511,8 @@ struct SideDockCoreTest {
             let lockPlan = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
                 onConsoleSession: eval.onConsoleSession,
                 desktopRunning: true,
-                desktopEnabled: true,
                 secureInputProtected: eval.desktopSessionProtected,
                 lockScreenHosted: true,
-                lockScreenEnabled: true,
                 lockScreenSuspended: false,
                 lockScreenShowKeyboardButton: true,
                 isLoginWindowSession: false,
@@ -538,7 +531,6 @@ struct SideDockCoreTest {
             desktopRunning: true,
             secureInputProtected: offEval.desktopSessionProtected,
             lockScreenHosted: true,
-            lockScreenEnabled: true,
             hardwareConnected: true
         ))
         check(offPlan.activeMode == nil && !offPlan.wantsHardwareConnection
@@ -563,7 +555,6 @@ struct SideDockCoreTest {
             desktopRunning: false,
             secureInputProtected: loginEval.desktopSessionProtected,
             lockScreenHosted: true,
-            lockScreenEnabled: true,
             lockScreenSuspended: false,
             lockScreenShowKeyboardButton: true,
             isLoginWindowSession: true,
@@ -914,10 +905,9 @@ struct SideDockCoreTest {
               "root LoginWindow never allows desktop mouse edge bridge")
 
         // A saved full-panel choice must release the strip even before the next boot.
-        for (fullScreen, locked, login) in [(false, false, false), (true, false, false),
-                                             (false, true, false), (false, true, true)] {
+        for (locked, login) in [(false, false), (true, false), (true, true)] {
             let off = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-                barEnabled: false, desktopRunning: true, isFullScreen: fullScreen,
+                barEnabled: false, desktopRunning: true,
                 lockScreenHosted: locked, isLoginWindowSession: login, hardwareConnected: true
             ))
             check(off.activeMode == nil && !off.wantsHardwareConnection && !off.shouldPresentOverlay
@@ -927,8 +917,7 @@ struct SideDockCoreTest {
 
         // Lifecycle state machine: Aqua lock screen active + hardware connected -> present & suppress floating toggle.
         let aquaLock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-            desktopRunning: false, desktopEnabled: true, fullScreenEnabled: true, isFullScreen: false,
-            secureInputProtected: true, lockScreenHosted: true, lockScreenEnabled: true,
+            desktopRunning: false, secureInputProtected: true, lockScreenHosted: true,
             lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
             isLoginWindowSession: false, hardwareConnected: true
         ))
@@ -939,8 +928,7 @@ struct SideDockCoreTest {
 
         // Lock-screen precedence race: desktopRunning still true while lockScreenHosted flipped true -> fail-closed to lockScreen.
         let raceLock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-            desktopRunning: true, desktopEnabled: true, fullScreenEnabled: true, isFullScreen: false,
-            secureInputProtected: false, lockScreenHosted: true, lockScreenEnabled: true,
+            desktopRunning: true, secureInputProtected: false, lockScreenHosted: true,
             lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
             isLoginWindowSession: false, hardwareConnected: true
         ))
@@ -949,7 +937,7 @@ struct SideDockCoreTest {
 
         // Hardware screen-off while locked: stop rendering/polling, keep toggle suppressed so wake never flashes it.
         let suspendedLock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-            desktopRunning: false, lockScreenHosted: true, lockScreenEnabled: true,
+            desktopRunning: false, lockScreenHosted: true,
             lockScreenSuspended: true, lockScreenShowKeyboardButton: true,
             isLoginWindowSession: false, hardwareConnected: true
         ))
@@ -957,27 +945,18 @@ struct SideDockCoreTest {
               && !suspendedLock.shouldPresentOverlay && suspendedLock.suppressesFloatingLockToggle,
               "screen-off lock suspends overlay while staying armed and keeping legacy floating toggle suppressed")
 
-        // Fallback when hardware Duo bar is absent (duo-bar-px == 0) or disabled in Settings.
+        // Fallback when hardware Duo bar is absent (duo-bar-px == 0).
         let noHardware = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-            desktopRunning: false, lockScreenHosted: true, lockScreenEnabled: true,
+            desktopRunning: false, lockScreenHosted: true,
             lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
             isLoginWindowSession: false, hardwareConnected: false
         ))
         check(noHardware.wantsHardwareConnection && !noHardware.shouldPresentOverlay && !noHardware.suppressesFloatingLockToggle,
               "missing hardware Duo bar falls back cleanly to legacy floating lock toggle")
 
-        let disabledLockBar = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-            desktopRunning: false, lockScreenHosted: true, lockScreenEnabled: false,
-            lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
-            isLoginWindowSession: false, hardwareConnected: true
-        ))
-        check(disabledLockBar.activeMode == nil && !disabledLockBar.wantsHardwareConnection
-              && !disabledLockBar.shouldPresentOverlay && !disabledLockBar.suppressesFloatingLockToggle,
-              "disabling lock-screen Duo bar disconnects and falls back to legacy floating lock toggle")
-
         // External keyboard connected on lock screen: bar still shows read-only status indicators without keyboard button.
         let extKbdLock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-            desktopRunning: false, lockScreenHosted: true, lockScreenEnabled: true,
+            desktopRunning: false, lockScreenHosted: true,
             lockScreenSuspended: false, lockScreenShowKeyboardButton: false,
             isLoginWindowSession: false, hardwareConnected: true
         ))
@@ -987,7 +966,7 @@ struct SideDockCoreTest {
 
         // Cold-boot root LoginWindow: lock bar active when hosted, completely inactive otherwise.
         let loginWinLock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-            desktopRunning: false, lockScreenHosted: true, lockScreenEnabled: true,
+            desktopRunning: false, lockScreenHosted: true,
             lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
             isLoginWindowSession: true, hardwareConnected: true
         ))
@@ -996,7 +975,7 @@ struct SideDockCoreTest {
               "root LoginWindow native lock space presents lock bar and suppresses floating toggle")
 
         let loginWinDesktopBlocked = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-            desktopRunning: true, lockScreenHosted: false, lockScreenEnabled: true,
+            desktopRunning: true, lockScreenHosted: false,
             isLoginWindowSession: true, hardwareConnected: true
         ))
         check(loginWinDesktopBlocked.activeMode == nil && !loginWinDesktopBlocked.wantsHardwareConnection
@@ -1005,8 +984,7 @@ struct SideDockCoreTest {
 
         // Desktop secure input (e.g. Safari password box) hides overlay without activating lock mode.
         let desktopSecure = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-            desktopRunning: true, desktopEnabled: true, fullScreenEnabled: true, isFullScreen: false,
-            secureInputProtected: true, lockScreenHosted: false, lockScreenEnabled: true,
+            desktopRunning: true, secureInputProtected: true, lockScreenHosted: false,
             isLoginWindowSession: false, hardwareConnected: true
         ))
         check(desktopSecure.activeMode == nil && desktopSecure.wantsHardwareConnection
@@ -1016,8 +994,7 @@ struct SideDockCoreTest {
 
         // Normal unlocked desktop restores full desktop mode + mouse bridge + integrations.
         let desktopLive = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-            desktopRunning: true, desktopEnabled: true, fullScreenEnabled: true, isFullScreen: false,
-            secureInputProtected: false, lockScreenHosted: false, lockScreenEnabled: true,
+            desktopRunning: true, secureInputProtected: false, lockScreenHosted: false,
             isLoginWindowSession: false, hardwareConnected: true
         ))
         check(desktopLive.activeMode == .desktop && desktopLive.shouldPresentOverlay
@@ -1029,7 +1006,7 @@ struct SideDockCoreTest {
         // floating lock toggle (prevents double lockout) and MUST disable desktop integrations/mouse bridge.
         let lockPresentFail = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
             onConsoleSession: true, desktopRunning: false, lockScreenHosted: true,
-            lockScreenEnabled: true, lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
+            lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
             isLoginWindowSession: false, hardwareConnected: true, lastPresentFailed: true
         ))
         check(!lockPresentFail.suppressesFloatingLockToggle && !lockPresentFail.allowMouseEdgeBridge,
@@ -1037,21 +1014,21 @@ struct SideDockCoreTest {
 
         let loginWinPresentFail = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
             onConsoleSession: true, desktopRunning: false, lockScreenHosted: true,
-            lockScreenEnabled: true, lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
+            lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
             isLoginWindowSession: true, hardwareConnected: true, lastPresentFailed: true
         ))
         check(!loginWinPresentFail.suppressesFloatingLockToggle,
               "present() failure on root LoginWindow MUST fall back to legacy floating lock toggle")
 
         let desktopPresentFail = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-            onConsoleSession: true, desktopRunning: true, desktopEnabled: true,
+            onConsoleSession: true, desktopRunning: true,
             isLoginWindowSession: false, hardwareConnected: true, lastPresentFailed: true
         ))
         check(!desktopPresentFail.allowMouseEdgeBridge && !desktopPresentFail.allowDesktopIntegrations,
-              "present() failure on desktop MUST NOT enable mouse bridge or hide top menu bar")
+              "present() failure on desktop MUST NOT enable mouse bridge or desktop integrations")
 
         let desktopPresentRecovered = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-            onConsoleSession: true, desktopRunning: true, desktopEnabled: true,
+            onConsoleSession: true, desktopRunning: true,
             isLoginWindowSession: false, hardwareConnected: true, lastPresentFailed: false
         ))
         check(desktopPresentRecovered.allowMouseEdgeBridge && desktopPresentRecovered.allowDesktopIntegrations,
@@ -1062,7 +1039,7 @@ struct SideDockCoreTest {
         for isLogin in [false, true] {
             let offConsoleLock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
                 onConsoleSession: false, desktopRunning: false, lockScreenHosted: true,
-                lockScreenEnabled: true, lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
+                lockScreenSuspended: false, lockScreenShowKeyboardButton: true,
                 isLoginWindowSession: isLogin, hardwareConnected: true
             ))
             check(offConsoleLock.activeMode == nil && !offConsoleLock.wantsHardwareConnection
@@ -1071,7 +1048,7 @@ struct SideDockCoreTest {
                   "off-console lock session (loginWindow=\(isLogin)) MUST drop hardware connection immediately")
         }
         let offConsoleDesktop = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
-            onConsoleSession: false, desktopRunning: true, desktopEnabled: true,
+            onConsoleSession: false, desktopRunning: true,
             lockScreenHosted: false, isLoginWindowSession: false, hardwareConnected: true
         ))
         check(offConsoleDesktop.activeMode == nil && !offConsoleDesktop.wantsHardwareConnection
@@ -2195,6 +2172,7 @@ struct SideDockCoreTest {
         }
         for key in ["Dock.Desktop.Stashed", "Dock.Stashed", "Dock.YRatio", "Dock.EdgeSide",
                     "Dock.DisplayScope", "Dock.EdgePolicy", "Dock.ReserveWindows",
+                    "Dock.Enabled", "Dock.Desktop.Enabled", "Dock.LockScreen.Enabled",
                     "Dock.LandscapeAutoHideMenuBar"] {
             check(defaults.object(forKey: key) == nil, "do not import or register obsolete \(key)")
         }
@@ -2213,12 +2191,12 @@ struct SideDockCoreTest {
             }
             return ["OPDDuoDock.Enabled": false]
         }
-        check(!defaults.bool(forKey: OPDSideDockDefaults.desktopEnabled), "respect disabled desktop dock")
+        check(defaults.object(forKey: "Dock.Desktop.Enabled") == nil, "retired desktop toggle is not imported")
+        check(defaults.object(forKey: "Dock.Enabled") == nil, "retired full-screen toggle is not imported")
+        check(defaults.object(forKey: "Dock.LockScreen.Enabled") == nil, "retired lock-screen toggle is not registered")
         check(!defaults.bool(forKey: OPDSideDockDefaults.hideDuplicateIcons), "respect menu bar override")
         check(defaults.bool(forKey: OPDSideDockDefaults.autoDim), "existing control center preference wins")
         check(defaults.bool(forKey: OPDSideDockDefaults.burnInShift), "OLED pixel shift defaults to enabled")
-        check(defaults.bool(forKey: OPDSideDockDefaults.lockScreenEnabled), "lock-screen Duo bar defaults to enabled")
-        check(!defaults.bool(forKey: OPDSideDockDefaults.dockEnabled), "independent full screen preference")
         check(OPDSideDockDefaults.desktopRail(in: defaults).buttons == [.touchMode, .layouts, .controlCenter, .more, .escape, .keyboard],
               "standalone shortcut preferences are ignored")
         check(defaults.object(forKey: "ImportedStandaloneSettings") == nil, "only copy side dock keys")
