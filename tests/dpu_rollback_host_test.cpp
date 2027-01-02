@@ -13,6 +13,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "Opd2515DispGate.h"
+#include "Opd2515DuoBarProto.h"
+#include "Opd2515Dp.h"
+#include "Opd2515DpWide.h"
+
+DPU_CONSTANTS
 
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
@@ -55,14 +60,18 @@ struct Panel {
         uint32_t &flush = gMdssRegs.reg[kCtl0FlushOff];
         if (takes && (flush & kFlushMask)) {
             for (uint32_t p = 0; p < 2u; ++p) reads[p] = gMdssRegs.reg[kVigRec0[p] + kRecAddr];
-            flush &= ~kFlushMask;
+            flush &= ~(kFlushMask | kDuoFlushAll);
         }
         if (takes && (flush & kRcFlush) && ++rcFrames == 2u) flush &= ~kRcFlush;
         read();
     }
 };
 static Panel gPanel;
-
+static bool locked = false, *gCb3Lock = &locked;
+static bool showingAod = false, *gDsiLock = &showingAod;
+static void IOLockLock(bool *lock) { CHECK(!*lock); *lock = true; }
+static bool IOLockTryLock(bool *lock) { if (*lock) return false; *lock = true; return true; }
+static void IOLockUnlock(bool *lock) { CHECK(*lock); *lock = false; }
 static uint32_t mmioRd32(Mmio *m, uint32_t off) { return m->reg[off]; }
 static void mmioWr32(Mmio *m, uint32_t off, uint32_t v) {
     ++m->writes;
@@ -82,6 +91,9 @@ static struct {
     uint32_t cbOff;
     bool va64, live;
     uint32_t found[7];   // TCR2, TTBR0_L, TTBR0_H, TCR, MAIR0, MAIR1, SCTLR
+    uint32_t duoBarPx = 0, lastIova = 0, lastStride = 0, flipCount = 0;
+    bool duoGeomApplied = false;
+    uint32_t origOutXy[2] = {};
 } gDir;
 static opd2515_dispgate::Gate gMdss = {};
 struct MdssUse : opd2515_dispgate::Use { MdssUse() : Use(gMdss) {} };
@@ -91,11 +103,46 @@ static volatile uint32_t gUlpsActive = 0u;
 static bool gRcOwned = false;
 static int gVblank = 0;
 namespace opd2515_disp { static bool vblankSuspendAndDrain(int *) { return true; } }
-static void dpoEmergencyKill(bool) {}
+static bool externalOn = false, dpLocked = false, flipLockedByDP = false, gStopRequested = false;
+static bool latchBars, barsFreed;
+static uint32_t unmapped;
+constexpr uint32_t kDpoCtl1Off = opd2515_dpwide::kCtlOff, kDpoDirSlots = 4;
+static struct {
+    bool inited = true;
+    bool *lock = &dpLocked, *flipLock = &flipLockedByDP;
+    uint32_t killed = 0, activeHalf = 1, mixers = 1;
+    Opd2515DpLink curLink = {};
+    uint64_t page = 0;
+    uint64_t *pages = &page;
+} gDpo;
+static void dpoOffLocked(bool quiet) {
+    CHECK(dpLocked && (!quiet || (flipLockedByDP && gStopRequested)));
+    externalOn = false;
+}
+static void dpoFreeTestBuf() { CHECK(!externalOn); barsFreed = true; }
+static void IOSleep(unsigned) {
+    if (latchBars) gMdssRegs.reg[kDpoCtl1Off + 0x018u] = 0;
+}
+struct DpoIo { void raw(uint32_t off, uint32_t v) { mmioWr32(gDir.mdss, off, v); } };
+static uint32_t dpoMapHalf(uint32_t, const uint64_t *, uint32_t) { return 0x90000000u; }
+static void sm8845_usbcon_printf(const char *, ...) {}
+uint32_t opd2515_dpout_map_slot(uint32_t, const uint64_t *, uint32_t) {
+    CHECK(!externalOn || (gDpo.activeHalf == 0 && gMdssRegs.reg[kDpoCtl1Off + 0x018u] == 0));
+    ++unmapped;
+    return 0;
+}
+DPO_SWITCH
+DPO_STOP
 static void arefEnd() {}
 static void restorePanelMask() { gRcOwned = false; }
 static void cbTlbAll() {}
 
+static volatile uint32_t gFlipHold = 0u;
+static void arefSet(bool) {}
+static bool opd2515_dpu_duo_active(void);
+bool pipesToPanel(bool);
+void restoreBank();
+DPU_OVERLAY
 DPU_ROLLBACK_PIPES
 DPU_ROLLBACK_UNDO
 
@@ -104,6 +151,11 @@ static void start(uint32_t fsr) {
     gMdssRegs = {};
     gSmmuRegs = {};
     gPanel = {};
+    gStopRequested = false;
+    gRollbackPending = false;
+    gDpo.killed = 0;
+    gDuo = {};
+    gFlipHold = 0;
     gRcOwned = false;
     gPanelAsleep = false;
     gUlpsActive = 0u;
@@ -118,6 +170,96 @@ static void start(uint32_t fsr) {
 }
 
 int main() {
+    start(0u);
+    gDir.duoBarPx = 120;
+    gDuo.mapped = true;
+    CHECK(!opd2515_dpu_duo_present(2u, true));
+    CHECK(opd2515_dpu_duo_present(0u, true) && gDuo.hwActive && !locked);
+    CHECK(gMdssRegs.reg[kDuoPipeOff[0] + 0x104cu] == kDuoIova);
+    CHECK(!opd2515_dpu_duo_buffer_ready());
+    gMdssRegs.reg[kCtl0FlushOff] = 0;
+    CHECK(opd2515_dpu_duo_buffer_ready());
+    gSmmuRegs.reg[kBank + 0x60u] = kDuoIova;
+    gSmmuRegs.reg[kFsr] = 2u;
+    flipsBack();
+    CHECK(!gDuo.hwActive && gDuo.faults == 1 && gPanel.fsrWrites == 1);
+    CHECK(gMdssRegs.reg[kDuoCtl0Off + 0xfcu] == 0u);
+    CHECK(opd2515_dpu_duo_present(0u, true) && gDuo.faults == 1);
+    const uint32_t writes = gMdssRegs.writes;
+    opd2515_dispgate::close(gMdss);
+    CHECK(opd2515_dpu_duo_present(0u, false) && gDuo.restorePending);
+    CHECK(gMdssRegs.writes == writes && !gDuo.hwActive && !gDuo.wantEnabled);
+    opd2515_dispgate::open(gMdss);
+    flipsBack();
+    CHECK(!gDuo.restorePending && !gDuo.hwActive && !locked);
+    CHECK(gMdssRegs.reg[kDuoCtl0Off + 0xfcu] == 0u);
+    gFlipHold = 1u;
+    CHECK(opd2515_dpu_duo_present(1u, true) && !gDuo.hwActive);
+    gDir.lastIova = kScanout;
+    flipsBack();
+    CHECK(gDuo.hwActive && gDir.duoGeomApplied);
+    CHECK(gMdssRegs.reg[kDuoPipeOff[1] + 0x104cu] == kDuoIova + 0x100000u);
+    CHECK(gMdssRegs.reg[kVigRec0[0] + kRecSize] == (2400u << 16 | 840u));
+    opd2515_dpu_direct_undo();
+    CHECK(!opd2515_dpu_duo_present(0u, true));
+    CHECK(!locked && !gDuo.wantEnabled && !gDuo.hwActive && !gDir.duoGeomApplied);
+    CHECK(gMdssRegs.reg[kVigRec0[0] + kRecSize] == (2520u << 16 | 840u));
+    CHECK(!bankTranslates() && !gPanel.firmwareRead);
+    start(0u);
+    gDpo.curLink.modes[0].hdisplay = 1920;
+    gDpo.curLink.modes[0].vdisplay = 1080;
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+        start(0u);
+        gDpo.activeHalf = 1;
+        externalOn = dpLocked = true;
+        gStopRequested = scenario == 1;
+        latchBars = scenario != 2;
+        barsFreed = false;
+        unmapped = 0;
+        dpoSwitchToBarsLocked(scenario == 3 ? 0 : 1);
+        CHECK(externalOn == (scenario == 0) && barsFreed == !externalOn);
+        CHECK(!externalOn || (unmapped == kDpoDirSlots && gDpo.activeHalf == 0));
+        dpLocked = externalOn = false;
+    }
+    start(0u);
+    showingAod = true;
+    undoScanoutForReset();
+    CHECK(showingAod && bankTranslates() && !gPanel.firmwareRead);
+    showingAod = false;
+    opd2515_dpu_direct_undo();
+    CHECK(!bankTranslates() && !showingAod && !locked);
+
+    start(0u);
+    gDir.duoBarPx = 120;
+    gDir.lastIova = kScanout;
+    gDuo.mapped = true;
+    flipsBack();
+    CHECK(opd2515_dpu_duo_present(0u, true));
+    opd2515_dispgate::close(gMdss);
+    opd2515_dpu_direct_undo();
+    CHECK(!gDuo.hwActive && gDuo.restorePending && !gDir.live && bankTranslates());
+    opd2515_dispgate::open(gMdss);
+    gPanel.frames = false;
+    flipsBack();
+    CHECK(gRollbackPending && bankTranslates());
+    gPanel.frames = true;
+    retryPanelRollback();
+    CHECK(!gRollbackPending && !bankTranslates());
+    CHECK(!gDuo.restorePending && !gDir.duoGeomApplied && !gDuo.hwActive);
+    CHECK(gMdssRegs.reg[kVigRec0[0] + kRecAddr] == kSplashPhys && !gPanel.firmwareRead);
+
+    start(0u);
+    dpLocked = true;
+    undoScanoutForReset();
+    CHECK(gStopRequested && gDpo.killed && bankTranslates() && dpLocked);
+    dpLocked = false;
+    start(0u);
+    externalOn = true;
+    locked = true;
+    undoScanoutForReset();
+    CHECK(!externalOn);
+    CHECK(locked && bankTranslates() && !gPanel.firmwareRead);
+    locked = false;
     // The pipes take the boot loader's framebuffer with the next frame, and the bank is put back as the boot loader left it.
     start(0u);
     opd2515_dpu_direct_undo();

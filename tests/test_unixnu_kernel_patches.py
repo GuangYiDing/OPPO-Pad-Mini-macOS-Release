@@ -58,6 +58,21 @@ def _is_valid_unified_diff(path: Path) -> bool:
     return bool(re.search(r"^---\s+\S+", text, re.M) and re.search(r"^\+\+\+\s+\S+", text, re.M))
 
 
+def _display_patches() -> list[tuple[str, str]]:
+    tree = ast.parse(BUILD_DRIVERS_PY.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "nld_patches" for t in node.targets
+        ):
+            return ast.literal_eval(node.value)
+    raise AssertionError("Missing nld_patches in build-opd2515-drivers.py")
+
+
+def _snapshot_writes() -> str:
+    snapshot, = [new for _, new in _display_patches() if "args.source->readBytes" in new]
+    return snapshot.split("if(!args.ok)return;", 1)[1]
+
+
 class UniXnuKernelPatchTests(unittest.TestCase):
     def test_xnu_series_matches_disk_and_is_ordered(self) -> None:
         self.assertTrue(SERIES_FILE.is_file(), f"Missing {SERIES_FILE}")
@@ -1173,16 +1188,7 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         self.assertIn("opd2515_disp::fillDisplayProtectionOptions(primary,dpout,options)", drv_src)
 
         # Parse `nld_patches` AST from build-opd2515-drivers.py and verify all anchors apply cleanly to NativeLegacyDisplay.cpp
-        drv_tree = ast.parse(drv_src)
-        nld_patches_list: list[tuple[str, str]] | None = None
-        for node in drv_tree.body:
-            if isinstance(node, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id == "nld_patches" for t in node.targets
-            ):
-                nld_patches_list = ast.literal_eval(node.value)
-                break
-        self.assertIsNotNone(nld_patches_list, "Failed to locate literal nld_patches list in build-opd2515-drivers.py")
-        assert nld_patches_list is not None
+        nld_patches_list = _display_patches()
         self.assertGreater(len(nld_patches_list), 0)
 
         nld_cpp = UNIXNU_DIR / "drivers" / "GopFramebuffer" / "NativeLegacyDisplay.cpp"
@@ -1193,6 +1199,90 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 nld_text = nld_text.replace(old_s, new_s, 1)
             self.assertIn("uint64_t protectionBits() override {", nld_text)
             self.assertIn("IOReturn getProtectionOptions(uint64_t *options) override {", nld_text)
+
+    def test_duo_snapshot_uses_device_safe_pixel_stores(self) -> None:
+        """Both fb snap and fb hash reach this block with a device-mapped GOP."""
+        write_phase = _snapshot_writes()
+        self.assertNotRegex(write_phase, r"\b(?:memset|bzero)\s*\(")
+        self.assertIn("native_legacy_fill_pixels(", write_phase)
+        self.assertNotIn("return", write_phase, "fall through to snapshotPin.end() and both releases")
+
+    def test_duo_snapshot_bounds_and_row_offsets(self) -> None:
+        import shutil
+        import tempfile
+
+        headers = UNIXNU_DIR / "drivers/GopFramebuffer"
+        cxx = shutil.which("clang++") or shutil.which("c++")
+        if not cxx or not (headers / "NativeLegacyRequest.h").is_file():
+            self.skipTest("Requires the UniXNU GOP header and a C++ compiler")
+        # Exercise the generated write phase with the real volatile GOP fill helper.
+        harness = r'''
+#include "NativeLegacyRequest.h"
+#include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <vector>
+struct Map {
+    uint8_t *base;
+    uint64_t size;
+    uint8_t *getVirtualAddress() { return base; }
+    uint64_t getLength() { return size; }
+};
+struct Source {
+    unsigned calls = 0;
+    uint64_t readBytes(uint64_t offset, void *dst, uint64_t n) {
+        assert(offset == calls * 64 && n == 20);
+        std::memset(dst, ++calls, n);
+        return n;
+    }
+};
+struct Args {
+    Map *bootMap;
+    Source *source;
+    uint32_t width, height, srcStride, dstRowBytes, duoBarPx;
+};
+void snapshot(Args args) {
+''' + _snapshot_writes() + r'''
+}
+int main() {
+    for (uint32_t bar : {0u, 120u}) {
+        for (uint32_t stride : {20u, 32u}) {
+            const uint32_t total = (bar + 3) * stride;
+            std::vector<uint8_t> frame(total + 16, 0xa5);
+            Map map{frame.data() + 8, total};
+            Source src;
+            Args args{&map, &src, 5, 3, 64, stride, bar};
+            snapshot(args);
+            assert(src.calls == 3);
+            for (uint32_t i = 0; i < frame.size(); ++i) {
+                if (i < 8 || i >= total + 8 || (i - 8) % stride >= 20) {
+                    assert(frame[i] == 0xa5); // guard bytes and row padding
+                    continue;
+                }
+                const uint32_t row = (i - 8) / stride;
+                assert(frame[i] == (row < bar ? 0 : row - bar + 1));
+            }
+            if (bar) {
+                std::fill(frame.begin(), frame.end(), 0xa5);
+                const auto original = frame;
+                src.calls = 0;
+                map.size = bar * stride - 1;
+                snapshot(args);
+                assert(frame == original && src.calls == 0);
+                map.size = total;
+                ++map.base;
+                snapshot(args);
+                assert(frame == original && src.calls == 0);
+            }
+        }
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "snapshot"
+            subprocess.run([cxx, "-std=c++17", "-O2", "-I", str(headers), "-x", "c++", "-", "-o", str(exe)],
+                           input=harness, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
 
     def test_build_identity_without_release_tags(self) -> None:
         import ast

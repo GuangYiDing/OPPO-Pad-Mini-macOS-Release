@@ -16,7 +16,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "board/opd2515/package"
-CASES = ("still", "next", "two", "between", "external", "both", "rare", "limits", "run", "external_run", "stays", "stays_in_one_slot", "reported",
+CASES = ("duo", "still", "next", "two", "between", "external", "both", "rare", "limits", "run", "external_run", "stays", "stays_in_one_slot", "reported",
          "last_reported", "sleep")
 
 MODEL = r"""
@@ -97,7 +97,7 @@ static void IOLockLock(IOLock *l) {
 static void IOLockUnlock(IOLock *l) { CHECK(l->held); l->held = false; }
 
 STATE
-struct Direct { volatile uint8_t *mdss, *smmu; bool live; uint32_t flipCount, lastIova, lastStride, cbOff, bank, faultCount; bool va64; uint64_t tablesPa; };
+struct Direct { volatile uint8_t *mdss, *smmu; bool live; uint32_t flipCount, lastIova, lastStride, cbOff, bank, faultCount; bool va64; uint64_t tablesPa; uint32_t duoBarPx = 0, origOutXy[2] = {}; bool duoGeomApplied = false; };
 static Direct gDir = {gMdssMemory, gSmmuMemory, true, 0u, 0u, 0u, kCb, 3u, 0u, true, 0x8a5c00000ull};
 static volatile uint32_t gFlipHold;
 static opd2515_dispgate::Gate gMdss;
@@ -118,6 +118,16 @@ static void opd2515_dpu_direct_undo(void) { CHECK(!gLockMemory.held); ++gUndone;
 
 static void cbTlbAll(bool = false) {}
 
+constexpr uint32_t kPanelWidth = 1680, kPanelHeight = 2520, kRecSize = 0, kRecXy = 4, kRecOutSize = 8, kRecOutXy = 12;
+struct { bool wantEnabled, mapped, hwActive, restorePending; uint32_t curBufIdx, faults; } gDuo = {};
+static bool gRollbackPending = false;
+static void arefEnd() {}
+static bool pipesToPanel(bool) { return true; }
+static void restoreBank() {}
+#include "Opd2515DuoBarProto.h"
+constexpr uint32_t kDuoIova = 0x96000000u;
+static void duoDisableOverlayLocked() { gDuo.hwActive = gDuo.restorePending = false; }
+static bool duoApplyOverlayLocked(uint32_t) { gDuo.hwActive = true; return true; }
 FLIP
 EXTERNAL
 BANK_BACK
@@ -137,7 +147,17 @@ static void oneFault(uint64_t at) { gBank.missing = at & ~0xfffull; (void)gBank.
 int main(int, char **argv) {
     const char *const name = argv[1];
     CHECK(panel(1u) && refresh());
-    if (!std::strcmp(name, "still")) {              // macOS draws nothing for a second: nobody flips, so nobody looks at the fault
+    if (!std::strcmp(name, "duo")) {
+        gDuo.wantEnabled = gDuo.hwActive = true;
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            oneFault(0x96001000u);
+            CHECK((i & 1u) ? panel(1u) : external());
+            CHECK(gDir.live && gBank.fsr == 0x400u && !gDuo.hwActive && !gDuo.wantEnabled);
+        }
+        CHECK(gDuo.faults == 16u && !gDir.faultCount && !gDpo.directFaults);
+        oneFault(0x196001000ull);
+        CHECK(panel(1u) && gDir.faultCount == 1u && gDuo.faults == 16u);
+    } else if (!std::strcmp(name, "still")) {              // macOS draws nothing for a second: nobody flips, so nobody looks at the fault
         oneFault(0x82001000u);
         for (uint32_t i = 0u; i < 120u; ++i) CHECK(refresh());
     } else if (!std::strcmp(name, "next")) {
@@ -260,6 +280,9 @@ class DisplayFaultTests(unittest.TestCase):
         }.items():
             self.assertEqual(source.count("\n" + name), 1, name)
             source = source.replace("\n" + name, "\n" + text)
+        # Overlay programming has its own model. Keep the actual main flip and resume paths.
+        start = source.index("static void duoDisableOverlayLocked(void) {")
+        source = source[:start] + source[source.index("static void flipLocked(", start):]
         with tempfile.TemporaryDirectory() as folder:
             cpp, exe = pathlib.Path(folder) / "test.cpp", pathlib.Path(folder) / "test"
             cpp.write_text(source, encoding="utf-8")

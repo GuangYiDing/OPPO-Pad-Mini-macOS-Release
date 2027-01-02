@@ -61,7 +61,7 @@ static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t * NS
 static opd2515_disp::FaultRun gFaultRun;
 
 constexpr uint32_t kFsrFault = 0x1feu, kPanelStride = 6720u, kFlushMask = 3u, kCtl0FlushOff = 0x20018u, kRecAddr = 0x4cu, kRecStride = 0x5cu, kVigRec0[2] = {0x2d000u, 0x36000u};
-struct Direct { volatile uint8_t *mdss, *smmu; bool live; uint32_t flipCount, lastIova, lastStride, cbOff, bank, faultCount; };
+struct Direct { volatile uint8_t *mdss, *smmu; bool live; uint32_t flipCount, lastIova, lastStride, cbOff, bank, faultCount; uint32_t duoBarPx = 0, origOutXy[2] = {}; bool duoGeomApplied = false; };
 static Direct gDir;
 static volatile uint32_t gFlipHold, gColourKelvin;
 static opd2515_dispgate::Gate gMdss;
@@ -92,6 +92,16 @@ static int opd2515_dispcold_save(void) { point(); return gSaves; }
 static uint32_t bankBack(void) { return 0u; }
 static int opd2515_dispcold_restore(void) { return 1; }
 
+constexpr uint32_t kPanelWidth = 1680, kPanelHeight = 2520, kRecSize = 0, kRecXy = 4, kRecOutSize = 8, kRecOutXy = 12;
+struct { bool wantEnabled, mapped, hwActive, restorePending; uint32_t curBufIdx, faults; } gDuo = {};
+static bool gRollbackPending = false;
+static void arefEnd() {}
+static bool pipesToPanel(bool) { return true; }
+static void restoreBank() {}
+#include "Opd2515DuoBarProto.h"
+constexpr uint32_t kDuoIova = 0x96000000u;
+static void duoDisableOverlayLocked() { gDuo.hwActive = gDuo.restorePending = false; }
+static bool duoApplyOverlayLocked(uint32_t) { gDuo.hwActive = true; return true; }
 FLIP
 SAVE
 POWER_BACK
@@ -198,6 +208,9 @@ class DisplayFlipTests(unittest.TestCase):
         }.items():
             self.assertEqual(source.count("\n" + name), 1, name)
             source = source.replace("\n" + name, "\n" + text)
+        # Overlay programming has its own model. Keep the actual main flip and resume paths.
+        start = source.index("static void duoDisableOverlayLocked(void) {")
+        source = source[:start] + source[source.index("static void flipLocked(", start):]
         with tempfile.TemporaryDirectory() as folder:
             cpp, exe = pathlib.Path(folder) / "test.cpp", pathlib.Path(folder) / "test"
             cpp.write_text(source, encoding="utf-8")

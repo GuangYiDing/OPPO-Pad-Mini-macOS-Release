@@ -2221,6 +2221,234 @@ nld_patches = [
         '        return opd2515_disp::fillDisplayProtectionOptions(primary,dpout,options)?kIOReturnSuccess:kIOReturnBadArgument;\n'
         '    }',
     ),
+    # Hardware Duo camera-side reserved bar (opt-in via duo-bar-px=120, default 0 = no behavior change).
+    (
+        'extern uint32_t opd2515_dpu_get_fps(void);',
+        'extern uint32_t opd2515_dpu_get_fps(void);\n'
+        'extern uint32_t opd2515_dpu_duo_bar_px(void);',
+    ),
+    (
+        '    bool scans() const {return primary || dpout;}',
+        '    bool scans() const {return primary || dpout;}\n'
+        '    uint32_t duoBarPxForPanel() const {return dpout?0u:opd2515_dpu_duo_bar_px();}',
+    ),
+    (
+        '        flip(0xfc800000u,6720u);directBoot=true;shownSlot=-1;',
+        '        flip(0xfc800000u+duoBarPxForPanel()*6720u,6720u);directBoot=true;shownSlot=-1;',
+    ),
+    (
+        '        struct BeginArgs {\n'
+        '            NativeLegacyDisplay *display;\n'
+        '            IOMemoryDescriptor *source;\n'
+        '            IOMemoryMap *bootMap;\n'
+        '            uint32_t width,height,srcStride,dstRowBytes;\n'
+        '            bool ok;\n'
+        '        } args={this,nullptr,nullptr,0,0,0,0,false};\n'
+        '        auto beginAction=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {\n'
+        '            auto *a=static_cast<BeginArgs *>(a0);\n'
+        '            NativeLegacyDisplay *d=a->display;\n'
+        '            if(!d->directOn || d->directBoot || d->shownSlot<0 || !d->bootMapping || !d->shownStride)return kIOReturnSuccess;\n'
+        '            IOMemoryDescriptor *source=d->directSlots[d->shownSlot].memory;\n'
+        '            PE_Video video={};uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);\n'
+        '            if(!source || PE_current_console(&video) || video.v_baseAddr!=d->bootMapping->getPhysicalAddress() ||\n'
+        '               video.v_width!=width || video.v_height!=height || video.v_rowBytes<uint64_t(width)*4)return kIOReturnSuccess;\n'
+        '            if(!d->snapshotPin.begin(d->shownSlot,source))return kIOReturnSuccess;\n'
+        '            source->retain();\n'
+        '            d->bootMapping->retain();\n'
+        '            a->source=source;\n'
+        '            a->bootMap=d->bootMapping;\n'
+        '            a->width=width;\n'
+        '            a->height=height;\n'
+        '            a->srcStride=d->shownStride;\n'
+        '            a->dstRowBytes=uint32_t(video.v_rowBytes);\n'
+        '            a->ok=true;\n'
+        '            return kIOReturnSuccess;\n'
+        '        };\n'
+        '        loop->runAction(beginAction,this,&args);\n'
+        '        if(!args.ok)return;\n'
+        '        uint8_t *out=reinterpret_cast<uint8_t *>(args.bootMap->getVirtualAddress());\n'
+        '        const uint64_t outLen=args.bootMap->getLength();\n'
+        '        const uint64_t rowBytes=uint64_t(args.width)*4;\n'
+        '        for(uint32_t y=0;y<args.height && uint64_t(y+1)*args.dstRowBytes<=outLen;++y)\n'
+        '            if(args.source->readBytes(uint64_t(y)*args.srcStride,out+uint64_t(y)*args.dstRowBytes,rowBytes)!=rowBytes)break;',
+        '        struct BeginArgs {\n'
+        '            NativeLegacyDisplay *display;\n'
+        '            IOMemoryDescriptor *source;\n'
+        '            IOMemoryMap *bootMap;\n'
+        '            uint32_t width,height,srcStride,dstRowBytes,duoBarPx;\n'
+        '            bool ok;\n'
+        '        } args={this,nullptr,nullptr,0,0,0,0,0,false};\n'
+        '        auto beginAction=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {\n'
+        '            auto *a=static_cast<BeginArgs *>(a0);\n'
+        '            NativeLegacyDisplay *d=a->display;\n'
+        '            if(!d->directOn || d->directBoot || d->shownSlot<0 || !d->bootMapping || !d->shownStride)return kIOReturnSuccess;\n'
+        '            IOMemoryDescriptor *source=d->directSlots[d->shownSlot].memory;\n'
+        '            PE_Video video={};uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);\n'
+        '            if(!source || PE_current_console(&video) || video.v_baseAddr!=d->bootMapping->getPhysicalAddress() ||\n'
+        '               video.v_width!=width || video.v_rowBytes<uint64_t(width)*4)return kIOReturnSuccess;\n'
+        '            const uint32_t duoBarPx=d->duoBarPxForPanel();\n'
+        '            if(video.v_height!=height && video.v_height!=height+duoBarPx)return kIOReturnSuccess;\n'
+        '            if(!d->snapshotPin.begin(d->shownSlot,source))return kIOReturnSuccess;\n'
+        '            source->retain();\n'
+        '            d->bootMapping->retain();\n'
+        '            a->source=source;\n'
+        '            a->bootMap=d->bootMapping;\n'
+        '            a->width=width;\n'
+        '            a->height=height;\n'
+        '            a->srcStride=d->shownStride;\n'
+        '            a->dstRowBytes=uint32_t(video.v_rowBytes);\n'
+        '            a->duoBarPx=duoBarPx;\n'
+        '            a->ok=true;\n'
+        '            return kIOReturnSuccess;\n'
+        '        };\n'
+        '        loop->runAction(beginAction,this,&args);\n'
+        '        if(!args.ok)return;\n'
+        '        uint8_t *out=reinterpret_cast<uint8_t *>(args.bootMap->getVirtualAddress());\n'
+        '        const uint64_t outLen=args.bootMap->getLength();\n'
+        '        const uint64_t rowBytes=uint64_t(args.width)*4;\n'
+        '        const uint64_t duoByteOff=uint64_t(args.duoBarPx)*args.dstRowBytes;\n'
+        '        // GOP is device memory. A bulk zero can issue DC ZVA and fault during fb snap/hash.\n'
+        '        if(duoByteOff<=outLen && (!args.duoBarPx ||\n'
+        '           native_legacy_fill_pixels(out,duoByteOff,args.dstRowBytes,args.width,args.duoBarPx,0u))) {\n'
+        '            for(uint32_t y=0;y<args.height && uint64_t(y+1)*args.dstRowBytes<=outLen-duoByteOff;++y)\n'
+        '                if(args.source->readBytes(uint64_t(y)*args.srcStride,out+duoByteOff+uint64_t(y)*args.dstRowBytes,rowBytes)!=rowBytes)break;\n'
+        '        }',
+    ),
+    (
+        '            if(scanVideo(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n'
+        '               blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||\n'
+        '               !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n'
+        '                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+        '            }',
+        '            const uint32_t blankDuoPx=duoBarPxForPanel();\n'
+        '            if(scanVideo(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n'
+        '               blank.v_width!=bw || (blank.v_height!=bh && blank.v_height!=bh+blankDuoPx) || blank.v_depth!=32 || blank.v_rotate ||\n'
+        '               !native_legacy_surface_bounds(bw,uint32_t(blank.v_height),blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n'
+        '                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+        '            }',
+    ),
+    (
+        '            } else if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+        '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {',
+        '            } else if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+        '                bootMapping->getLength(),blank.v_rowBytes,bw,uint32_t(blank.v_height),0xff000000U)) {',
+    ),
+    (
+        '        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !opd2515_disp::validateSurfacePixelBounds(needW,needH,chkBpp,sourceStride,allocation,memory->getLength()) ||\n'
+        '           native_legacy_surface_width(surface)<needW || native_legacy_surface_height(surface)<needH ||\n'
+        '           !fmtOk ||\n'
+        '           scanVideo(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n'
+        '           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||\n'
+        '           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n'
+        '            if(!dpout)native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+        '        }',
+        '        const uint32_t duoBarPx=duoBarPxForPanel();\n'
+        '        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !opd2515_disp::validateSurfacePixelBounds(needW,needH,chkBpp,sourceStride,allocation,memory->getLength()) ||\n'
+        '           native_legacy_surface_width(surface)<needW || native_legacy_surface_height(surface)<needH ||\n'
+        '           !fmtOk ||\n'
+        '           scanVideo(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n'
+        '           video.v_width!=width || (video.v_height!=height && video.v_height!=height+duoBarPx) || video.v_depth!=32 || video.v_rotate) {\n'
+        '            if(!dpout)native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+        '        }\n'
+        '        const uint64_t duoByteOff=uint64_t(duoBarPx)*video.v_rowBytes;\n'
+        '        if(duoByteOff>=bootMapping->getLength() ||\n'
+        '           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength()-duoByteOff,bootMapping->getLength()-duoByteOff)) {\n'
+        '            if(!dpout)native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+        '        }',
+    ),
+    (
+        '        if(!dpout && fullRect && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
+        '        if(!dpout && duoBarPx==0u && fullRect && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
+    ),
+    (
+        '        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);\n'
+        '        if(half) {\n'
+        '            if(!dpout && !native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
+        '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
+        '            const bool halfOk=fullRect\n'
+        '                ? convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,\n'
+        '                    reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)\n'
+        '                : opd2515_disp::convertHalfSubrectWithBlackBars(\n'
+        '                    reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,width,height,\n'
+        '                    reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,sr,dr,halfTable());',
+        '        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);\n'
+        '        volatile uint8_t *dstBase=reinterpret_cast<volatile uint8_t *>(bootMapping->getVirtualAddress())+duoByteOff;\n'
+        '        const uint64_t dstLen=bootMapping->getLength()-duoByteOff;\n'
+        '        if(half) {\n'
+        '            if(!dpout && !native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
+        '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
+        '            const bool halfOk=fullRect\n'
+        '                ? convertHalfRows(dstBase,dstLen,video.v_rowBytes,\n'
+        '                    reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)\n'
+        '                : opd2515_disp::convertHalfSubrectWithBlackBars(\n'
+        '                    dstBase,dstLen,video.v_rowBytes,width,height,\n'
+        '                    reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,sr,dr,halfTable());',
+    ),
+    (
+        '            if(!opd2515_disp::copySubrectWithBlackBars(\n'
+        '                    reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+        '                    bootMapping->getLength(),video.v_rowBytes,width,height,\n'
+        '                    reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+        '                    source->getLength(),sourceStride,sr,dr)) {',
+        '            if(!opd2515_disp::copySubrectWithBlackBars(\n'
+        '                    dstBase,\n'
+        '                    dstLen,video.v_rowBytes,width,height,\n'
+        '                    reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+        '                    source->getLength(),sourceStride,sr,dr)) {',
+    ),
+    (
+        '        if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+        '            bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+        '            source->getLength(),sourceStride,width,height)) {',
+        '        if(!native_legacy_copy_layout(dstBase,\n'
+        '            dstLen,video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+        '            source->getLength(),sourceStride,width,height)) {',
+    ),
+    (
+        '            if(!diffOff && shadow && shadowBytes>=need)\n'
+        '                stored=native_legacy_copy_diff(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+        '                    bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+        '                    source->getLength(),sourceStride,width,height,shadow,shadowValid);\n'
+        '            if(stored!=UINT64_MAX)shadowValid=true;\n'
+        '        }\n'
+        '        if(stored==UINT64_MAX) {\n'
+        '            shadowValid=false;\n'
+        '            if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+        '                bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+        '                source->getLength(),sourceStride,width,height)) {',
+        '            if(!diffOff && shadow && shadowBytes>=need)\n'
+        '                stored=native_legacy_copy_diff(dstBase,\n'
+        '                    dstLen,video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+        '                    source->getLength(),sourceStride,width,height,shadow,shadowValid);\n'
+        '            if(stored!=UINT64_MAX)shadowValid=true;\n'
+        '        }\n'
+        '        if(stored==UINT64_MAX) {\n'
+        '            shadowValid=false;\n'
+        '            if(!native_legacy_copy_pixels(dstBase,\n'
+        '                dstLen,video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+        '                source->getLength(),sourceStride,width,height)) {',
+    ),
+    (
+        '        if(valid) {\n'
+        '            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);\n'
+        '            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
+        '            valid=width==video.v_width && height==video.v_height;\n'
+        '            if(valid) {\n'
+        '                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;',
+        '        if(valid) {\n'
+        '            const uint32_t duoBarPx=(video.v_display==1 && video.v_width==1680 && video.v_height==2520)?opd2515_dpu_duo_bar_px():0u;\n'
+        '            const uint32_t effH=(uint32_t)video.v_height-duoBarPx;\n'
+        '            installBootDimensions((uint32_t)video.v_width,effH);\n'
+        '            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
+        '            valid=width==video.v_width && height==effH;\n'
+        '            if(valid) {\n'
+        '                if(duoBarPx>0u) {\n'
+        '                    (void)native_legacy_fill_pixels(reinterpret_cast<volatile void *>(mapping->getVirtualAddress()),\n'
+        '                                                    mapping->getLength(),video.v_rowBytes,width,duoBarPx,0xff000000U);\n'
+        '                    __asm__ volatile("dsb sy" ::: "memory");\n'
+        '                }\n'
+        '                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;',
+    ),
 ]
 nld_patched = nld_orig
 for old, new in nld_patches:
@@ -2667,6 +2895,7 @@ gpu_regs_hdr = KITS / 'Opd2515Gen8Regs.h'
 agx_accel_src = KITS / 'Opd2515AgxAccelerator.cpp'
 crash_dump_src = KITS / 'Opd2515CrashDump.cpp'
 dpu_probe_src = KITS / 'Opd2515DpuProbe.cpp'
+duo_bar_svc_src = KITS / 'Opd2515DuoBarService.cpp'
 runpy.run_path(str(KITS / 'panel_mask.py'))['write_header'](BOARD_OUT / 'Opd2515PanelMask.h')
 hw_survey_src = KITS / 'Opd2515HwSurvey.cpp'
 buttons_src = KITS / 'Opd2515Buttons.cpp'
@@ -2709,6 +2938,7 @@ board_tasks = [
      ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), False),
     (compile_cpp, crash_dump_src, BOARD_OUT / 'Opd2515CrashDump.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, dpu_probe_src, BOARD_OUT / 'Opd2515DpuProbe.o', ('-I', str(BOARD_OUT), '-mgeneral-regs-only'), True),
+    (compile_cpp, duo_bar_svc_src, BOARD_OUT / 'Opd2515DuoBarService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, hw_survey_src, BOARD_OUT / 'Opd2515HwSurvey.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, buttons_src, BOARD_OUT / 'Opd2515Buttons.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, rtc_src, BOARD_OUT / 'Opd2515Rtc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -2978,6 +3208,7 @@ smc_late = BOARD_OUT / 'Opd2515Smc.late.o'
 power_report_late = BOARD_OUT / 'Opd2515PowerReport.late.o'
 therm_mac_late = BOARD_OUT / 'Opd2515ThermalMac.late.o'
 audio_dev_late = BOARD_OUT / 'Opd2515AudioDevice.late.o'
+duo_bar_svc_late = BOARD_OUT / 'Opd2515DuoBarService.late.o'
 vt_paravirt_late = BOARD_OUT / 'iris_VtParavirt.late.o'
 run_parallel([
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -3001,6 +3232,9 @@ run_parallel([
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515AudioDevice.cpp',
            BOARD_OUT / 'Opd2515AudioDevice.o', audio_dev_late]),
+    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+           '--globalize-symbol=__GLOBAL__sub_I_Opd2515DuoBarService.cpp',
+           BOARD_OUT / 'Opd2515DuoBarService.o', duo_bar_svc_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
            BOARD_OUT / 'iris_VtParavirt.o', vt_paravirt_late]),
@@ -3550,6 +3784,7 @@ objects = [
     agx_accel_late, BOARD_OUT / 'surf-bindings.o', BOARD_OUT / 'surf-addresses.o',
     BOARD_OUT / 'Opd2515CrashDump.o',
     BOARD_OUT / 'Opd2515DpuProbe.o',
+    duo_bar_svc_late,
     BOARD_OUT / 'Opd2515HwSurvey.o',
     BOARD_OUT / 'Opd2515Buttons.o',
     BOARD_OUT / 'Opd2515Rtc.o',

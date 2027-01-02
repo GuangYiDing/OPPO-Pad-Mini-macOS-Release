@@ -859,6 +859,7 @@ def _kpatch_watched_files(root: Path = ROOT) -> list[Path]:
         root / "work/UniXNU/.gitmodules",
         root / "work/UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml",
         root / "work/UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp",
+        root / "work/UniXNU/drivers/GopFramebuffer/NativeLegacyRequest.h",
         root / "work/UniXNU/drivers/RamBlock/NativeRamBlock.cpp",
     ]
     xnu_patch_dir = root / "board/opd2515/patches/xnu"
@@ -1893,7 +1894,9 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_dpu_rollback",
                 dpu_rollback_test,
-                [ROOT / "tests/dpu_rollback_host_test.cpp", PKG_DIR / "Opd2515DpuProbe.cpp", PKG_DIR / "Opd2515DispGate.h"],
+                [ROOT / "tests/dpu_rollback_host_test.cpp", PKG_DIR / "Opd2515DpuProbe.cpp",
+                 PKG_DIR / "Opd2515DispGate.h", PKG_DIR / "Opd2515DuoBarProto.h",
+                 PKG_DIR / "Opd2515DpWide.h", PKG_DIR / "Opd2515Dp.h", PKG_DIR / "Opd2515DpProto.h"],
             )
         )
 
@@ -2216,6 +2219,7 @@ def gate_c_host_unit_test(
             "test_display_fault",
             "tests/test_display_fault.py",
             [
+                "board/opd2515/package/Opd2515DuoBarProto.h",
                 "board/opd2515/package/Opd2515DpuProbe.cpp",
                 "board/opd2515/package/Opd2515DisplayProto.h",
                 "board/opd2515/package/Opd2515DispGate.h",
@@ -2240,7 +2244,8 @@ def gate_c_host_unit_test(
         (
             "test_display_flips",
             "tests/test_display_flips.py",
-            ["board/opd2515/package/Opd2515DpuProbe.cpp", "board/opd2515/package/Opd2515DispGate.h"],
+            ["board/opd2515/package/Opd2515DpuProbe.cpp", "board/opd2515/package/Opd2515DispGate.h",
+             "board/opd2515/package/Opd2515DuoBarProto.h"],
         ),
         (
             "test_sync_ai_model_policy",
