@@ -506,6 +506,17 @@ inline uint32_t panelHzAfterSwitch(uint32_t before, uint32_t hz, bool ok, bool p
     return ok ? hz : policy ? 0u : before;
 }
 
+// Reset volatile low-rate and idle-window state on panel wake or panel restart
+// so the immediate post-wake kMaskFpsIdle restore targets userHz instead of
+// slamming a freshly woken panel to idleRateHz and double-switching on the next tick.
+inline void onPanelWake(Controller &c) {
+    if (c.idleLow != 0u) {
+        c.idleLow = 0u;
+        c.highCnt++;
+    }
+    c.idleState = {};
+}
+
 // Compute the panel Hz that the kMaskFpsIdle worker should switch to (never returns 0).
 inline uint32_t workerTargetHz(const Controller &c, uint32_t userHz) {
     const uint32_t ceiling = userHz ? userHz : 120u;

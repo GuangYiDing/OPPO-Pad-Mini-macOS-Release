@@ -1971,6 +1971,7 @@
   "swapSetColorMatrix": 343,
   "finfoSupportIOSharedQueue": 461,
   "getProtectionOptions": 301,
+  "getBlock": 333,
   "protectionBits": 367
  },
  "leaves": [],
@@ -2002,6 +2003,7 @@
   "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)",
   "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()",
   "getProtectionOptions": "IOReturn getProtectionOptions(uint64_t *)",
+  "getBlock": "IOReturn getBlock(task_t,uint32_t,uint32_t,const uint64_t *,uint32_t,void *,uint32_t)",
   "protectionBits": "uint64_t protectionBits()"
  },
  "bindings": {
@@ -2307,9 +2309,9 @@
    "opaque332_156573",
    "Ev"
   ],
-  "opaque333": [
-   "opaque333_112619",
-   "Ev"
+  "getBlock": [
+   "opaque333_114491",
+   "EP4taskjjPKyjPvj"
   ],
   "opaque334": [
    "opaque334_114864",
