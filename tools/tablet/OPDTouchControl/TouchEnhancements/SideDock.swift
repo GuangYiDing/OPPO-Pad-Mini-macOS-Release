@@ -244,7 +244,7 @@ final class OPDSideDockController: ObservableObject {
         hardwareDuo.onInteraction = { [weak self] in
             self?.wakeFromIdleDim()
         }
-        hardwareDuo.onDelayedLayoutPresented = { [weak self] in
+        hardwareDuo.onPresentedTargetsChanged = { [weak self] in
             self?.syncPresentedLayout(notify: true)
         }
         hardwareDuo.onPresentFailed = { [weak self] in
@@ -698,7 +698,8 @@ final class OPDSideDockController: ObservableObject {
         let ready = hardwareDuo.hasPresentedLayout
         hardwareDuo.setMouseEdgeBridgeEnabled(ready && finalPlan.allowMouseEdgeBridge)
         syncDesktopIntegrations(visible: desktopPresentation(plan: finalPlan).visible)
-        notifyLockBarSuppression(ready && finalPlan.suppressesFloatingLockToggle, emitCallback: notify)
+        let hidesToggle = finalPlan.hidesLockToggle(layoutReady: ready, targets: hardwareDuo.presentedTargets)
+        notifyLockBarSuppression(hidesToggle, emitCallback: notify)
         if ready {
             retryDelay = 1
             retireLegacyAppsIfReady()
@@ -720,7 +721,7 @@ final class OPDSideDockController: ObservableObject {
             modifiers.hide()
         }
         guard let desktopServices else { return }
-        let next = OPDSideDockCoverage(rail: visible ? desktopRail : nil, hideDuplicates: hideDuplicates)
+        let next = OPDSideDockCoverage(targets: visible ? hardwareDuo.presentedTargets : [], hideDuplicates: hideDuplicates)
         if next != coverage {
             coverage = next
             onCoverageChanged?(next)

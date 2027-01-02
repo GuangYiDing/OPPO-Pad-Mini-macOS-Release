@@ -47,6 +47,7 @@ struct SideDockCoreTest {
         testPointerRelease()
         await testSerialLatestTaskGate()
         testDisplayTopology()
+        testPresentedShortcuts()
         testCoveragePolicy()
         testDesktopPresentation()
         await testLegacyRetirementScheduling()
@@ -1029,25 +1030,54 @@ struct SideDockCoreTest {
         check(schedule() == nil, "a successful migration cannot run again automatically")
     }
 
+    private static func testPresentedShortcuts() {
+        let rect = CGRect(x: 0, y: 0, width: 40, height: 40)
+        let keyboard = DuoHitTarget(rect: rect, action: .shortcut(.keyboard))
+        let touch = DuoHitTarget(rect: rect, action: .shortcut(.touchMode))
+        let control = DuoHitTarget(rect: rect, action: .shortcut(.controlCenter))
+        let clock = DuoHitTarget(rect: rect, action: .statusClock)
+        for login in [false, true] {
+            let lock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+                lockScreenHosted: true, isLoginWindowSession: login, hardwareConnected: true))
+            check(!lock.hidesLockToggle(layoutReady: true, targets: [clock]),
+                  "a missing keyboard glyph keeps the floating lock toggle")
+            check(!lock.hidesLockToggle(layoutReady: false, targets: [keyboard]),
+                  "a queued keyboard cannot suppress the fallback before latch")
+            check(lock.hidesLockToggle(layoutReady: true, targets: [keyboard]),
+                  "a confirmed, tappable keyboard replaces the floating toggle")
+        }
+        let noKeyboard = OPDSideDockCoverage(targets: [touch, control])
+        check(noKeyboard.showKeyboard(external: false) && !noKeyboard.showMainItem(metricsEnabled: false),
+              "desktop preserves only the missing keyboard entry")
+        for missingMain in [[keyboard, touch], [keyboard, control]] {
+            let partial = OPDSideDockCoverage(targets: missingMain)
+            check(!partial.showKeyboard(external: false) && partial.showMainItem(metricsEnabled: false),
+                  "either missing main action restores the main item")
+        }
+    }
+
     private static func testCoveragePolicy() {
-        let rail = DuoDesktopRail(selected: [.keyboard, .touchMode, .layouts])
-        let shortRail = DuoDesktopRail(selected: [.layouts])
-        let both = OPDSideDockCoverage(rail: rail, hideDuplicates: true)
+        func targets(_ buttons: [DuoDesktopButton]) -> [DuoHitTarget] {
+            buttons.map { DuoHitTarget(rect: CGRect(x: 0, y: 0, width: 40, height: 40), action: .shortcut($0)) }
+        }
+        let rail = targets([.keyboard, .touchMode, .layouts])
+        let shortRail = targets([.layouts])
+        let both = OPDSideDockCoverage(targets: rail, hideDuplicates: true)
         check(both.keyboard && both.showMainItem(metricsEnabled: false), "default rail keeps the quick panel accessible")
-        let layoutOnly = OPDSideDockCoverage(rail: shortRail, hideDuplicates: true)
+        let layoutOnly = OPDSideDockCoverage(targets: shortRail, hideDuplicates: true)
         check(!layoutOnly.keyboard && layoutOnly.showMainItem(metricsEnabled: false), "keep unpinned items")
-        check(OPDSideDockCoverage(rail: nil, hideDuplicates: true) == OPDSideDockCoverage(), "restore icons when unavailable")
-        check(OPDSideDockCoverage(rail: rail, hideDuplicates: false) == OPDSideDockCoverage(), "allow duplicate icons")
+        check(OPDSideDockCoverage(targets: [], hideDuplicates: true) == OPDSideDockCoverage(), "restore icons when unavailable")
+        check(OPDSideDockCoverage(targets: rail, hideDuplicates: false) == OPDSideDockCoverage(), "allow duplicate icons")
         check(!both.showKeyboard(external: false), "pinned keyboard stays hidden on updates")
         check(layoutOnly.showKeyboard(external: false) && !layoutOnly.showKeyboard(external: true), "external keyboard takes priority")
 
-        let touch = OPDSideDockCoverage(rail: DuoDesktopRail(selected: [.touchMode]))
+        let touch = OPDSideDockCoverage(targets: targets([.touchMode]))
         check(touch.showMainItem(metricsEnabled: false) && !touch.keyboard, "touch mode cannot open the quick panel")
-        let allActions = DuoDesktopRail(selected: [.touchMode, .controlCenter])
-        let covered = OPDSideDockCoverage(rail: allActions)
+        let allActions = targets([.touchMode, .controlCenter])
+        let covered = OPDSideDockCoverage(targets: allActions)
         check(!covered.showMainItem(metricsEnabled: false), "both main item actions are available")
         check(covered.showMainItem(metricsEnabled: true), "metrics always keep their host visible")
-        check(OPDSideDockCoverage(rail: allActions, hideDuplicates: false).showMainItem(metricsEnabled: false),
+        check(OPDSideDockCoverage(targets: allActions, hideDuplicates: false).showMainItem(metricsEnabled: false),
               "explicitly keeping menu icons wins")
     }
 

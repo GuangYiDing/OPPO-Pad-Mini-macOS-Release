@@ -270,6 +270,16 @@ enum DuoHardwareBarAction: Hashable, Sendable {
     }
 }
 
+struct DuoHitTarget: Equatable {
+    let rect: CGRect // logical pixel coordinates (top-left origin)
+    let action: DuoHardwareBarAction
+
+    var shortcut: DuoDesktopButton? {
+        guard !rect.isEmpty, case .shortcut(let button) = action else { return nil }
+        return button
+    }
+}
+
 enum DuoHardwareBarMode: Equatable, Sendable {
     case desktop
     case lockScreen
@@ -382,6 +392,10 @@ struct DuoSideDockLifecyclePlan: Equatable, Sendable {
     let suppressesFloatingLockToggle: Bool
     let allowMouseEdgeBridge: Bool
     let allowDesktopIntegrations: Bool
+
+    func hidesLockToggle(layoutReady: Bool, targets: [DuoHitTarget]) -> Bool {
+        layoutReady && suppressesFloatingLockToggle && targets.contains { $0.shortcut == .keyboard }
+    }
 }
 
 /// Pure lifecycle reconciliation policy deciding desktop vs. lock-screen ownership
@@ -1184,8 +1198,8 @@ struct OPDSideDockCoverage: Equatable {
     let keyboard: Bool
     private let coversMainActions: Bool
 
-    init(rail: DuoDesktopRail? = nil, hideDuplicates: Bool = true) {
-        let buttons = hideDuplicates ? (rail?.buttons ?? []) : []
+    init(targets: [DuoHitTarget] = [], hideDuplicates: Bool = true) {
+        let buttons = hideDuplicates ? targets.compactMap(\.shortcut) : []
         keyboard = buttons.contains(.keyboard)
         coversMainActions = buttons.contains(.touchMode) && buttons.contains(.controlCenter)
     }

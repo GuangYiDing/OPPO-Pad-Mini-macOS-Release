@@ -25,11 +25,6 @@ struct DuoDockStatus: Equatable {
     }
 }
 
-struct DuoHitTarget: Equatable {
-    let rect: CGRect // logical pixel coordinates (top-left origin)
-    let action: DuoHardwareBarAction
-}
-
 /// Generates the pixels and corresponding logical hit regions together.
 @MainActor
 struct DuoBarRenderer {

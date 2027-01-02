@@ -53,8 +53,9 @@ final class OPDHardwareDuoBarClient {
     var onAction: ((DuoHardwareBarAction) -> Void)?
     var onInteraction: (() -> Void)?
     var onPresentFailed: (() -> Void)?
-    var onDelayedLayoutPresented: (() -> Void)?
+    var onPresentedTargetsChanged: (() -> Void)?
     var hasPresentedLayout: Bool { overlayVisible && !presentation.layoutChanged }
+    var presentedTargets: [DuoHitTarget] { hasPresentedLayout ? input.hitTargets : [] }
 
     var isConnected: Bool { hardware.isConnected }
     var isInteracting: Bool { input.isInteracting }
@@ -165,7 +166,10 @@ final class OPDHardwareDuoBarClient {
         )
         let logicalPixels = rendered.pixels
         guard !logicalPixels.isEmpty else { disconnect(); return false }
-        presentation.enqueue(layoutChanged: layoutChanged)
+        // A symbol can fail or recover on a status/press redraw. Treat a changed
+        // set of tappable shortcuts as a layout change and wait for its latch.
+        let shortcutsChanged = input.hitTargets.compactMap(\.shortcut) != rendered.targets.compactMap(\.shortcut)
+        presentation.enqueue(layoutChanged: layoutChanged || shortcutsChanged)
         pendingPicture = PendingPicture(
             pixels: logicalPixels,
             targets: rendered.targets,
@@ -184,7 +188,7 @@ final class OPDHardwareDuoBarClient {
             if !self.presentPendingPicture() {
                 self.onPresentFailed?()
             } else if newLayout && self.hasPresentedLayout {
-                self.onDelayedLayoutPresented?()
+                self.onPresentedTargetsChanged?()
             }
         }
     }
@@ -284,6 +288,7 @@ final class OPDHardwareDuoBarClient {
     }
 
     func rerenderForPressState() {
+        let previous = presentedTargets.compactMap(\.shortcut)
         let ok = renderAndPresent(
             status: lastStatus,
             buttons: lastButtons,
@@ -296,6 +301,8 @@ final class OPDHardwareDuoBarClient {
         )
         if !ok {
             onPresentFailed?()
+        } else if previous != presentedTargets.compactMap(\.shortcut) {
+            onPresentedTargetsChanged?()
         }
     }
 }

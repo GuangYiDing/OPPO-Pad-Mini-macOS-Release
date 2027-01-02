@@ -14,7 +14,7 @@ final class DuoBarInput {
     private(set) var interactiveStatus = true
     private(set) var allowMouseEdgeBridge = true
 
-    private var hitTargets: [DuoHitTarget] = []
+    private(set) var hitTargets: [DuoHitTarget] = []
     private var touchPress = DuoBarTouchPress()
     private var holdFireGeneration = 0
 
