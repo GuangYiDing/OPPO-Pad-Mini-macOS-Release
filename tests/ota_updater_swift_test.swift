@@ -643,6 +643,50 @@ private func testDeferredCommitAndRollbackStateMachine() {
     ) == .deferUntilTargetBoot,
            "unverified promotion with non-matching previous snapshot must block automatic restoration")
 
+    // 4d2. "unknown" sentinel (default OPDBuildInfo() / OPDBuildInfo.parse("release= git= "))
+    //      must be treated as unrecognized in both matchesRunningKernel and confirmsPreviousStable.
+    let defaultUnknownBuild = OPDBuildInfo()
+    let parsedEmptyBuild = OPDBuildInfo.parse("release= git= boot=esp esp_found=1")
+    let parsedUpperUnknownBuild = OPDBuildInfo.parse("release=UNKNOWN git=UNKNOWN boot=esp esp_found=1")
+    let unknownTargetPromo = OPDPendingPromotionRecord(
+        targetRelease: "unknown",
+        targetGitSha: "  UNKNOWN ",
+        startedAt: "2026-12-20T00:10:00Z",
+        verified: false
+    )
+    let unknownPrevSnap = OPDCompanionRollbackSnapshot(
+        previousRelease: "unknown",
+        previousGitSha: "unknown",
+        targetRelease: "v0.3.3",
+        capturedAt: "2026-12-20T00:05:00Z",
+        snapshotDir: "/tmp/rollback-snapshot",
+        members: [],
+        previousCompanionSha256: ["OPDTouchControl": "old"]
+    )
+    expect(!unknownTargetPromo.matchesRunningKernel(defaultUnknownBuild),
+           "unknown targetRelease must never match default OPDBuildInfo() unknown sentinel")
+    expect(!unknownTargetPromo.matchesRunningKernel(parsedEmptyBuild),
+           "unknown targetRelease must never match OPDBuildInfo.parse(\"release= git= ...\")")
+    expect(!unknownTargetPromo.matchesRunningKernel(parsedUpperUnknownBuild),
+           "unknown sentinel comparison must be case-insensitive")
+    expect(!unknownTargetPromo.confirmsPreviousStable(defaultUnknownBuild, snapshot: unknownPrevSnap),
+           "unknown previousRelease must never confirm previous Stable")
+    expect(!unverifiedPromo.confirmsPreviousStable(parsedEmptyBuild, snapshot: unknownPrevSnap),
+           "parsed empty release/git must never confirm previous Stable")
+    expect(!unknownTargetPromo.confirmsPreviousStable(oldBuild, snapshot: promoSnap),
+           "promotion with unknown targetRelease must never confirm previous Stable")
+    let parsedMissingGitForTarget = OPDBuildInfo.parse("release=v0.3.3 git= boot=esp esp_found=1")
+    expect(!verifiedPromo.matchesRunningKernel(parsedMissingGitForTarget),
+           "missing git sentinel must not match a promotion expecting a specific targetGitSha")
+    let parsedMissingGitForPrev = OPDBuildInfo.parse("release=v0.3.2 git= boot=esp esp_found=1")
+    expect(!unverifiedPromo.confirmsPreviousStable(parsedMissingGitForPrev, snapshot: promoSnap),
+           "missing git sentinel must not confirm previous Stable when snapshot has previousGitSha")
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: parsedEmptyBuild, bootGuard: stableBoot,
+        rollbackSnapshot: unknownPrevSnap, pendingPromotion: unknownTargetPromo
+    ) == .deferUntilTargetBoot,
+           "unknown sentinel on both promotion record and running kernel must defer fail-closed")
+
     // 4e. Still running Next slot after failed promotion -> noPending (keep pendingPromotion for retry/reboot)
     expect(OPDCommitDecision.evaluate(
         pending: nil, buildInfo: matchBuild, bootGuard: nextConfirmed,

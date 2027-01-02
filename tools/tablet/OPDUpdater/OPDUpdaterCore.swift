@@ -876,12 +876,28 @@ public struct OPDPendingPromotionRecord: Codable, Equatable, Sendable {
         self.verified = verified
     }
 
+    private static func normalizedIdentifier(_ value: String?) -> String? {
+        guard let raw = value else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.caseInsensitiveCompare("unknown") == .orderedSame {
+            return nil
+        }
+        return trimmed
+    }
+
     public func matchesRunningKernel(_ buildInfo: OPDBuildInfo) -> Bool {
-        let releaseMatch = !targetRelease.isEmpty && buildInfo.release == targetRelease
-        guard releaseMatch else { return false }
-        if targetGitSha.isEmpty { return true }
-        return !buildInfo.git.isEmpty &&
-            (buildInfo.git.hasPrefix(targetGitSha) || targetGitSha.hasPrefix(buildInfo.git))
+        guard let targetRel = Self.normalizedIdentifier(targetRelease),
+              let runningRel = Self.normalizedIdentifier(buildInfo.release),
+              runningRel == targetRel else {
+            return false
+        }
+        guard let targetGit = Self.normalizedIdentifier(targetGitSha) else {
+            return true
+        }
+        guard let runningGit = Self.normalizedIdentifier(buildInfo.git) else {
+            return false
+        }
+        return runningGit.hasPrefix(targetGit) || targetGit.hasPrefix(runningGit)
     }
 
     public func confirmsPreviousStable(
@@ -890,26 +906,30 @@ public struct OPDPendingPromotionRecord: Codable, Equatable, Sendable {
     ) -> Bool {
         guard !verified else { return false }
         guard !matchesRunningKernel(buildInfo) else { return false }
-        guard let prevRelease = snapshot.previousRelease, !prevRelease.isEmpty,
-              !buildInfo.release.isEmpty, buildInfo.release == prevRelease else {
+        guard let prevRelease = Self.normalizedIdentifier(snapshot.previousRelease),
+              let runningRelease = Self.normalizedIdentifier(buildInfo.release),
+              runningRelease == prevRelease else {
             return false
         }
-        if let prevGit = snapshot.previousGitSha, !prevGit.isEmpty {
-            guard !buildInfo.git.isEmpty,
-                  buildInfo.git.hasPrefix(prevGit) || prevGit.hasPrefix(buildInfo.git) else {
+        guard let normTargetRelease = Self.normalizedIdentifier(targetRelease) else {
+            return false
+        }
+        if let prevGit = Self.normalizedIdentifier(snapshot.previousGitSha) {
+            guard let runningGit = Self.normalizedIdentifier(buildInfo.git),
+                  runningGit.hasPrefix(prevGit) || prevGit.hasPrefix(runningGit) else {
                 return false
             }
-            if targetRelease == prevRelease {
-                guard !targetGitSha.isEmpty,
-                      !prevGit.hasPrefix(targetGitSha),
-                      !targetGitSha.hasPrefix(prevGit) else {
+            if normTargetRelease == prevRelease {
+                guard let normTargetGit = Self.normalizedIdentifier(targetGitSha),
+                      !prevGit.hasPrefix(normTargetGit),
+                      !normTargetGit.hasPrefix(prevGit) else {
                     return false
                 }
             }
             return true
         }
         // Without a previous git SHA, only a distinct release tag proves Stable is still old.
-        return !targetRelease.isEmpty && targetRelease != prevRelease
+        return normTargetRelease != prevRelease
     }
 }
 
