@@ -76,3 +76,4 @@
 # Pages of the shared cache with signed pointers: one mapping for all programs (boot-arg shared-auth=0: one per program)
 0089-opd2515-shared-auth-cache.patch
 0090-opd2515-usb-idle-waits.patch
+0091-opd2515-compat-inject-dyld-hardening.patch

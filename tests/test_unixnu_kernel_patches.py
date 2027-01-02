@@ -25,9 +25,11 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -1583,6 +1585,137 @@ int main(void) {
             c_file.write_text(harness, encoding="utf-8")
             c_res = subprocess.run(
                 [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(c_file), "-o", str(bin_file)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
+            r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+
+
+    def test_compat_inject_dyld_hardening_patch(self) -> None:
+        series = _parse_series(SERIES_FILE)
+        p82 = "0082-upstream-owner-compat-inject.patch"
+        p91 = "0091-opd2515-compat-inject-dyld-hardening.patch"
+        self.assertIn(p82, series)
+        self.assertIn(p91, series)
+        self.assertGreater(series.index(p91), series.index(p82))
+
+        patch = (XNU_DIR / p91).read_text(encoding="utf-8")
+        # 1. Verify per-exec IMGPF_OPD_COMPAT_INJECT + per-task RO TFRO_OPD_COMPAT_INJECT wiring.
+        self.assertIn("+#define IMGPF_OPD_COMPAT_INJECT 0x00010000", patch)
+        self.assertIn("+#define TFRO_OPD_COMPAT_INJECT          0x20000000", patch)
+        self.assertIn("+\t\ttask_ro_flags_set(task, TFRO_OPD_COMPAT_INJECT);", patch)
+        self.assertIn("+\treturn task != TASK_NULL && (task_ro_flags_get(task) & TFRO_OPD_COMPAT_INJECT) != 0;", patch)
+        # 2. Verify exec_extract_strings clears flag, strips DYLD_* via real header helper,
+        #    no longer skips on caller DYLD_INSERT_LIBRARIES, and latches IMGPF_OPD_COMPAT_INJECT.
+        self.assertIn("+\t\timgp->ip_flags &= ~IMGPF_OPD_COMPAT_INJECT;", patch)
+        self.assertIn("+\t\t\t\t\t(void)opd2515_compat_strip_dyld_env(imgp->ip_endargv, imgp->ip_strendp);", patch)
+        self.assertIn("+\t\t\t\t\timgp->ip_flags |= IMGPF_OPD_COMPAT_INJECT;", patch)
+        self.assertIn("-\t\t\tif (!has_insert &&", patch)
+        # 3. Verify exec_mach_imgact propagates flag onto task only after vm_map_switch_back()
+        #    and requires load_result.platform_binary.
+        self.assertIn("+\tif (opd2515_compat_should_mark_task(imgp->ip_flags, IMGPF_OPD_COMPAT_INJECT,", patch)
+        self.assertIn("+\t    load_result.platform_binary)) {", patch)
+        self.assertIn("+\t\ttask_set_opd_compat_inject(task);", patch)
+        # 4. Verify AMFI syscall 90 enforces task_has_opd_compat_inject(current_task()).
+        self.assertIn("+\t\t\tif (allow && task_has_opd_compat_inject(current_task())) {", patch)
+
+        # 5. Extract the exact bsd/kern/opd2515_compat_inject.h header from the patch
+        #    and compile+execute an ASan+UBSan C11 host regression test (Red -> Green).
+        cc = shutil.which("cc") or shutil.which("clang")
+        if not cc:
+            self.skipTest("no C compiler available for host unit test")
+
+        hdr_lines = []
+        in_hdr = False
+        for line in patch.splitlines():
+            if line == "diff --git a/bsd/kern/opd2515_compat_inject.h b/bsd/kern/opd2515_compat_inject.h":
+                in_hdr = True
+                continue
+            if in_hdr:
+                if line.startswith("diff --git "):
+                    break
+                if line.startswith(("new file mode", "index ", "--- ", "+++ ", "@@ ")):
+                    continue
+                if line.startswith("+"):
+                    hdr_lines.append(line[1:])
+        extracted_hdr = "\n".join(hdr_lines) + "\n"
+        self.assertIn("opd2515_compat_strip_dyld_env", extracted_hdr)
+        self.assertIn("opd2515_compat_should_mark_task", extracted_hdr)
+
+        harness = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include "opd2515_compat_inject.h"
+
+int main(void) {
+    /* 1. Null / empty / reversed ranges are no-ops. */
+    char one = 'D';
+    assert(opd2515_compat_strip_dyld_env(NULL, NULL) == 0);
+    assert(opd2515_compat_strip_dyld_env(&one, NULL) == 0);
+    assert(opd2515_compat_strip_dyld_env(NULL, &one) == 0);
+    assert(opd2515_compat_strip_dyld_env(&one, &one) == 0);
+    assert(opd2515_compat_strip_dyld_env(&one + 1, &one) == 0);
+    assert(one == 'D');
+
+    /* 2. Standard multi-entry env: neutralize every DYLD_* entry while keeping others intact. */
+    char env[] =
+        "PATH=/usr/bin\0"
+        "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib\0"
+        "DYLD_FRAMEWORK_PATH=/tmp\0"
+        "DYLD_INSERT_LIBRARIES=/tmp/second.dylib\0"
+        "HOME=/var/empty\0";
+    assert(opd2515_compat_strip_dyld_env(env, env + sizeof(env) - 1) == 3);
+    assert(strcmp(env, "PATH=/usr/bin") == 0);
+    assert(strcmp(env + 14, "_YLD_INSERT_LIBRARIES=/tmp/evil.dylib") == 0);
+    assert(strcmp(env + 52, "_YLD_FRAMEWORK_PATH=/tmp") == 0);
+    assert(strcmp(env + 77, "_YLD_INSERT_LIBRARIES=/tmp/second.dylib") == 0);
+    assert(strcmp(env + 117, "HOME=/var/empty") == 0);
+    /* Idempotent on second pass. */
+    assert(opd2515_compat_strip_dyld_env(env, env + sizeof(env) - 1) == 0);
+
+    /* 3. Boundary entries: empty "", exact 5-byte "DYLD_", 4-byte "DYLD", case/prefix mismatches. */
+    char edge[] = "\0DYLD_\0DYLD\0XDYLD_=1\0dyld_foo=1\0DYLD_X=\0";
+    assert(opd2515_compat_strip_dyld_env(edge, edge + sizeof(edge) - 1) == 2);
+    assert(edge[0] == '\0');
+    assert(strcmp(edge + 1, "_YLD_") == 0);
+    assert(strcmp(edge + 7, "DYLD") == 0);
+    assert(strcmp(edge + 12, "XDYLD_=1") == 0);
+    assert(strcmp(edge + 21, "dyld_foo=1") == 0);
+    assert(strcmp(edge + 32, "_YLD_X=") == 0);
+
+    /* 4. Non-NUL-terminated tail (slen == rem) must not over-read (ASan-checked) and still strips. */
+    char tail[10] = { 'D', 'Y', 'L', 'D', '_', 'A', '=', '1', '2', '3' };
+    assert(opd2515_compat_strip_dyld_env(tail, tail + sizeof(tail)) == 1);
+    assert(tail[0] == '_' && memcmp(tail + 1, "YLD_A=123", 9) == 0);
+
+    char short_tail[4] = { 'D', 'Y', 'L', 'D' };
+    assert(opd2515_compat_strip_dyld_env(short_tail, short_tail + sizeof(short_tail)) == 0);
+    assert(short_tail[0] == 'D');
+
+    /* 5. exec_mach_imgact task-marking predicate: requires both IMGPF_OPD_COMPAT_INJECT and platform_binary. */
+    const uint32_t kFlag = 0x00010000u;
+    assert(opd2515_compat_should_mark_task(kFlag, kFlag, true));
+    assert(opd2515_compat_should_mark_task(kFlag | 0x100u, kFlag, true));
+    assert(!opd2515_compat_should_mark_task(kFlag, kFlag, false));       /* non-platform /tmp/akd rejected */
+    assert(!opd2515_compat_should_mark_task(0x100u, kFlag, true));      /* non-canonical path / uninjected rejected */
+    assert(!opd2515_compat_should_mark_task(0u, kFlag, true));
+    assert(!opd2515_compat_should_mark_task(kFlag, 0u, true));
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="opd-0091-test-") as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "opd2515_compat_inject.h").write_text(extracted_hdr, encoding="utf-8")
+            c_file = tmp_dir / "test_0091.c"
+            bin_file = tmp_dir / "test_0091"
+            c_file.write_text(harness, encoding="utf-8")
+            c_res = subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                 "-I", str(tmp_dir), str(c_file), "-o", str(bin_file)],
                 capture_output=True, text=True, timeout=60,
             )
             self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
