@@ -65,6 +65,7 @@ KBD_HOST_TEST_CPP = ROOT / "tests/kbd_host_test.cpp"
 UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
 FACE_HOST_TEST_CPP = ROOT / "tests/face_host_test.cpp"
 ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
+DUO_BAR_HOST_TEST_CPP = ROOT / "tests/duo_bar_host_test.cpp"
 OWN_PANEL_HOST_TEST_CPP = ROOT / "tests/own_panel_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
 UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
@@ -941,6 +942,7 @@ def gate_c_host_unit_test(
         ("pon_log_host_test", PON_LOG_HOST_TEST_CPP),
         ("touch_tap_host_test", TOUCH_TAP_HOST_TEST_CPP),
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
+        ("duo_bar_host_test", DUO_BAR_HOST_TEST_CPP),
         ("awdl_host_test", AWDL_HOST_TEST_CPP),
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),
         ("esp_block_map_host_test", ESP_BLOCK_MAP_HOST_TEST_CPP),

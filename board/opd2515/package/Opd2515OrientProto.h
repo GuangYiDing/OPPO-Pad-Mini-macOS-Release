@@ -8,6 +8,7 @@
 #pragma once
 
 #include <stddef.h>
+#include "Opd2515DuoBarProto.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -1043,8 +1044,13 @@ static inline void unrotateDisplayDims(uint32_t curW, uint32_t curH, uint32_t ro
 }
 
 static inline bool matchesOpdBuiltinGeometry(uint32_t w, uint32_t h) {
-    return (w == kOpdBuiltinNativeW && h == kOpdBuiltinNativeH) ||
-           (w == kOpdBuiltinNativeH && h == kOpdBuiltinNativeW);
+    if ((w == kOpdBuiltinNativeW && h == kOpdBuiltinNativeH) ||
+        (w == kOpdBuiltinNativeH && h == kOpdBuiltinNativeW)) {
+        return true;
+    }
+    const uint32_t longSide = w == kOpdBuiltinNativeW ? h : (h == kOpdBuiltinNativeW ? w : 0u);
+    return longSide < kOpdBuiltinNativeH &&
+        opd2515_duo::sanitizeDuoBarPx(kOpdBuiltinNativeH - longSide, kOpdBuiltinNativeW, kOpdBuiltinNativeH) != 0u;
 }
 
 // Always select the built-in tablet OLED from CGGetOnlineDisplayList (which includes
@@ -1054,6 +1060,13 @@ static inline uint32_t selectBuiltinDisplayId(const OnlineDisplayInfo *displays,
                                               size_t count,
                                               uint32_t fallbackMainId) {
     if (!displays || count == 0u) return fallbackMainId;
+    // Dimensions are already unrotated. Prefer the panel's native portrait
+    // backing over a landscape sink that also advertises a supported crop.
+    for (size_t i = 0u; i < count; ++i) {
+        const auto &d = displays[i];
+        if (d.isBuiltin && d.displayId && d.nativeWidth == kOpdBuiltinNativeW &&
+            matchesOpdBuiltinGeometry(d.nativeWidth, d.nativeHeight)) return d.displayId;
+    }
     for (size_t i = 0u; i < count; ++i) {
         if (displays[i].isBuiltin && displays[i].displayId != 0u &&
             matchesOpdBuiltinGeometry(displays[i].nativeWidth, displays[i].nativeHeight)) {

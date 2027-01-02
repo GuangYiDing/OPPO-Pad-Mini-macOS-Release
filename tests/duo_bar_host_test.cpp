@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host unit tests for Opd2515DuoBarProto.h (same-source Gate C verification).
+#include <cstdio>
+#include <cstdlib>
+#include "../board/opd2515/package/Opd2515DuoBarProto.h"
+#include "../board/opd2515/package/Opd2515OrientProto.h"
+
+static int gFailures = 0;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); \
+        ++gFailures; \
+    } \
+} while (0)
+
+int main() {
+    using namespace opd2515_duo;
+
+    // 1. Parameter sanitization & split geometry
+    CHECK(sanitizeDuoBarPx(0u, 1680u, 2520u) == 0u, "0 disables duo bar");
+    CHECK(sanitizeDuoBarPx(120u, 1680u, 2520u) == 120u, "120px valid on 1680x2520");
+    CHECK(sanitizeDuoBarPx(128u, 1680u, 2520u) == 128u, "128px valid on 1680x2520");
+    CHECK(sanitizeDuoBarPx(63u, 1680u, 2520u) == 0u, "below min rejected");
+    CHECK(sanitizeDuoBarPx(248u, 1680u, 2520u) == 0u, "above max rejected");
+    CHECK(sanitizeDuoBarPx(124u, 1680u, 2520u) == 0u, "unaligned (not %8) rejected");
+    CHECK(sanitizeDuoBarPx(120u, 1920u, 1080u) == 0u, "non-builtin panel rejected");
+
+    const PanelSplit split = computePanelSplit(1680u, 2520u, 120u);
+    CHECK(split.barPx == 120u && split.mainW == 1680u && split.mainH == 2400u && split.mainOutY == 120u,
+          "120px split yields 1680x2400 main at OUT_Y=120");
+    CHECK((split.mainH % 16u) == 0u && (split.mainH * 10u / 25u) == 960u,
+          "2400px is 16px-aligned and exact 960pt at 2.5x HiDPI");
+
+    // 2. Touch partition & lossless linear remapping
+    int32_t mapped = -1;
+    CHECK(!mapTouchYToMainScreen(0, 120u, 2520u, mapped), "py=0 hits duo bar");
+    CHECK(!mapTouchYToMainScreen(119, 120u, 2520u, mapped), "py=119 hits duo bar");
+    CHECK(mapTouchYToMainScreen(120, 120u, 2520u, mapped) && mapped == 0, "py=120 maps to main top 0");
+    CHECK(mapTouchYToMainScreen(2519, 120u, 2520u, mapped) && mapped == 2519, "py=2519 maps to main bottom 2519");
+    CHECK(mapTouchYToMainScreen(1320, 120u, 2520u, mapped) && mapped >= 1259 && mapped <= 1261,
+          "midpoint py=1320 maps to logical midpoint ~1260");
+    CHECK(mapTouchYToMainScreen(50, 0u, 2520u, mapped) && mapped == 50, "barPx=0 passes through unchanged");
+
+    // 3. Multi-touch frame split: one finger in duo bar + one in main screen
+    const int32_t inXs[2] = { 400, 900 };
+    const int32_t inYs[2] = { 60, 1320 };
+    const int32_t inIds[2] = { 1, 2 };
+    int32_t outXs[5] = {}, outYs[5] = {}, outIds[5] = {};
+    uint32_t barContacts = 0u;
+    const uint32_t mainCount = filterTouchFrameForMainScreen(
+        2u, inXs, inYs, inIds, nullptr, nullptr, nullptr,
+        120u, 2520u, 5u, outXs, outYs, outIds, nullptr, nullptr, nullptr, &barContacts
+    );
+    CHECK(mainCount == 1u && barContacts == 1u, "splits duo bar contact from main screen contact");
+    CHECK(outXs[0] == 900 && outIds[0] == 2 && outYs[0] >= 1259 && outYs[0] <= 1261,
+          "preserves main contact id/x and remaps y");
+
+    // 4. Built-in display recognition includes 1680x2400 Duo-cropped mode
+    CHECK(opd2515_orient::matchesOpdBuiltinGeometry(1680u, 2520u), "recognizes stock portrait");
+    CHECK(opd2515_orient::matchesOpdBuiltinGeometry(2520u, 1680u), "recognizes stock landscape");
+    CHECK(opd2515_orient::matchesOpdBuiltinGeometry(1680u, 2400u), "recognizes Duo-cropped portrait");
+    CHECK(opd2515_orient::matchesOpdBuiltinGeometry(2400u, 1680u), "recognizes Duo-cropped landscape");
+    CHECK(!opd2515_orient::matchesOpdBuiltinGeometry(2560u, 1440u), "external monitor still rejected");
+
+    // 5. Split touch frame + shared touch ring (S2/S3)
+    const int32_t sXs[4]  = { 100, 500, 900, 1500 };
+    const int32_t sYs[4]  = {  50, 120, 119, 2519 };
+    const int32_t sIds[4] = {   1,   2,   3,    4 };
+    int32_t mXs[4] = {}, mYs[4] = {}, mIds[4] = {};
+    int32_t bXs[4] = {}, bYs[4] = {}, bIds[4] = {};
+    uint32_t bTotal = 0u;
+    const uint32_t splitMain = splitTouchFrame(
+        4u, sXs, sYs, sIds, nullptr, nullptr, nullptr,
+        120u, 2520u, 4u, mXs, mYs, mIds, nullptr, nullptr, nullptr,
+        4u, bXs, bYs, bIds, &bTotal);
+    CHECK(splitMain == 2u && bTotal == 2u, "splitTouchFrame separates 2 bar + 2 main contacts");
+    CHECK(bIds[0] == 1 && bXs[0] == 100 && bYs[0] == 50, "bar contact 0 raw coords preserved");
+    CHECK(bIds[1] == 3 && bXs[1] == 900 && bYs[1] == 119, "bar contact 1 raw coords preserved");
+    CHECK(mIds[0] == 2 && mYs[0] == 0, "main contact 0 remapped to y=0");
+    CHECK(mIds[1] == 4 && mYs[1] == 2519, "main contact 1 remapped to y=2519");
+
+    DuoBarTouchRing ring = {};
+    initTouchRing(&ring);
+    CHECK(ring.magic == kDuoTouchMagic && ring.version == kDuoTouchVersion && ring.writeSeq == 0u,
+          "initTouchRing sets magic/version/seq");
+    for (uint32_t k = 1u; k <= 40u; ++k) {
+        const uint32_t seq = writeTouchRingFrame(&ring, 2u, bXs, bYs, bIds, 120u, k * 1000ULL);
+        const DuoBarTouchFrame &fr = ring.frames[seq % kDuoTouchRingCap];
+        CHECK(seq == k && ring.writeSeq == k && fr.seq == k && fr.count == 2u && fr.barPx == 120u,
+              "writeTouchRingFrame records wrap-around frames");
+    }
+    const uint32_t liftSeq = writeTouchRingFrame(&ring, 0u, nullptr, nullptr, nullptr, 120u, 99999ULL);
+    CHECK(liftSeq == 41u && ring.frames[liftSeq % kDuoTouchRingCap].count == 0u,
+          "lift-off emits count=0 release frame");
+
+    CHECK(sanitizeDuoBarPx(152, 1680, 2520) == 152, "last complete buffer");
+    CHECK(sanitizeDuoBarPx(160, 1680, 2520) == 0, "first overflow");
+    const opd2515_orient::OnlineDisplayInfo both[] = {
+        {11, true, true, false, 0, 0, 2304, 1680}, {22, true, false, false, 0, 0, 1680, 2400}
+    };
+    CHECK(opd2515_orient::selectBuiltinDisplayId(both, 2, 11) == 22, "reject impossible external crop");
+    uint16_t penY = 120 * 16;
+    CHECK(mapPenY(penY, 120) && penY == 0, "pen and mirror start at the main origin");
+    penY = 119 * 16;
+    CHECK(!mapPenY(penY, 120), "a pen leaving the main display must lift");
+    penY = 40319;
+    CHECK(mapPenY(penY, 120) && penY == 40319, "last pen subpixel");
+    for (int y = 120; y < 2520; ++y) {
+        int32_t xPair[] = {10, 840}, yPair[] = {60, y}, idPair[] = {1, 2};
+        const uint32_t n = splitTouchFrame(2, xPair, yPair, idPair, nullptr, nullptr, nullptr,
+            120, 2520, 2, xPair, yPair, idPair, nullptr, nullptr, nullptr, 2, bXs, bYs, bIds, &bTotal);
+        CHECK(n == 1 && bTotal == 1 && idPair[0] == 2 && bIds[0] == 1, "compact before dispatch");
+        CHECK(yPair[0] == ((y - 120) * 2519 + 1199) / 2399, "one physical to HID conversion");
+    }
+    RegionContacts regions;
+    CHECK(!regions.advance(1, 0, 0), "row 120 starts on desktop");
+    CHECK(regions.advance(0, 1, 0) == 1 && regions.blocked == 1, "row 119 cancels the trackpad tap");
+    CHECK(regions.advance(1, 0, 0) == 1 && regions.blocked == 1, "crossing back cannot press the mouse");
+    regions.advance(0, 0, 0);
+    CHECK(!regions.blocked && !regions.advance(2, 1, 0), "two independent contacts");
+    CHECK(regions.advance(3, 0, 0) == 1 && regions.blocked == 1, "the desktop peer stays live");
+    CHECK(snapshotOffset(1680, 2400, 6720) == 120 * 6720 && snapshotOffset(1680, 2520, 6720) == 0,
+          "first desktop row follows the strip");
+    CHECK(snapshotOffset(1680, 2400, 6720) + 2399 * 6720 == 2519 * 6720, "last row is visible");
+    regions = {};
+    regions.advance(0, 1, 0);
+    regions.advance(1, 0, 0);
+    regions.reject(1);
+    regions.reject(1);
+    regions.advance(1, 0, 0);
+    CHECK(regions.blocked == 1, "palm suppression cannot resurrect a crossing contact");
+    regions.reject(0);
+    regions.advance(1, 0, 0);
+    CHECK(!regions.blocked, "a lift during palm suppression releases the blocked ID");
+    TouchStream stream = {};
+    DuoBarTouchRing baseline = {};
+    DuoBarTouchFrame latest = {};
+    stream.down = true;
+    resumeTouch(stream, baseline, 120);
+    CHECK(nextTouch(baseline, ~uint64_t(0), latest) && latest.count && latest.contacts[0].reserved, "still down on resume");
+    uint32_t lift = 0;
+    stream.advance(lift);
+    resumeTouch(stream, baseline, 120);
+    CHECK(nextTouch(baseline, ~uint64_t(0), latest) && !latest.count, "lift while hidden resets first tap");
+    uint32_t blocked = kCancelTouch;
+    CHECK(!stream.advance(blocked) && !stream.down, "idle cancellation leaves next tap available");
+    CHECK(!stream.advance(blocked, false) && !stream.down, "hidden mode switch is not a contact");
+    blocked = 1;
+    CHECK(stream.advance(blocked, true), "first tap after a hidden mode switch");
+    blocked = 0;
+    CHECK(stream.advance(blocked), "lift first tap");
+    blocked = 1;
+    CHECK(!stream.advance(blocked, false), "real contact starts while hidden");
+    blocked = 1;
+    CHECK(!stream.advance(blocked), "held hidden contact cannot tap on show");
+    blocked = 0;
+    CHECK(stream.advance(blocked), "lift re-arms input");
+    blocked = 2;
+    CHECK(!stream.advance(blocked), "desktop frame inhibits crossing");
+    blocked = 1;
+    CHECK(!stream.advance(blocked), "crossing into bar cannot start a press");
+    blocked = 0;
+    CHECK(stream.advance(blocked), "physical lift resets inhibition");
+    uint32_t contacts = 1;
+    CHECK(stream.advance(contacts), "press");
+    contacts = kCancelTouch;
+    CHECK(stream.advance(contacts) && contacts == kCancelTouch, "IC reset cancels press");
+    contacts = 1;
+    CHECK(!stream.advance(contacts), "ignore moves after reset");
+    contacts = 0;
+    CHECK(stream.advance(contacts) && !stream.down, "rearm after lift");
+    CHECK(!canPresent(0, 0, false) && !canPresent(1ULL << 32, 1, true), "owner and full width");
+    CHECK(canPresent(1, 1, false) && canPresent(0, 0, true), "takeover then disable");
+    DuoBarTouchFrame snapshot = {};
+    for (unsigned i = 0; i < 33; ++i) writeTouchRingFrame(&ring, 1, bXs, bYs, bIds, 120, i);
+    CHECK(nextTouch(ring, liftSeq, snapshot) && snapshot.contacts[0].reserved == 1 &&
+          snapshot.seq == ring.writeSeq, "lost cancellation invalidates whole batch");
+    ring.writeSeq = UINT32_MAX;
+    writeTouchRingFrame(&ring, 0, nullptr, nullptr, nullptr, 120, 0);
+    CHECK(nextTouch(ring, UINT32_MAX, snapshot) && snapshot.seq == 0 && !snapshot.count,
+          "wrap sequence to zero");
+    if (gFailures > 0) {
+        std::fprintf(stderr, "FAILED: duo_bar_host_test (%d failures)\n", gFailures);
+        return 1;
+    }
+    std::printf("PASS: duo_bar_host_test (all checks passed)\n");
+    return 0;
+}

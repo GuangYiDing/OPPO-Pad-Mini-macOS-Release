@@ -365,6 +365,16 @@ static void testMultiDisplayOrientationSync() {
             { 2u, true, true,  true, 0u, 270u, 1920u, 1080u }, // DELL D2421H mistakenly flagged builtin
             { 1u, true, false, true, 2u, 270u, 1680u, 2520u }, // Built-in BOE OLED
         };
+        const OnlineDisplayInfo similarExternal[2] = {
+            { 2u, true, true, true, 0u, 0u, 2400u, 1680u },
+            { 1u, true, false, true, 2u, 0u, 1680u, 2520u },
+        };
+        CHECK(selectBuiltinDisplayId(similarExternal, 2u, 2u) == 1u, "prefer native panel over a landscape external");
+        const OnlineDisplayInfo croppedInternal[2] = {
+            { 2u, false, true, true, 0u, 0u, 1680u, 2520u },
+            { 1u, true, false, true, 2u, 0u, 1680u, 2400u },
+        };
+        CHECK(selectBuiltinDisplayId(croppedInternal, 2u, 2u) == 1u, "preserve panel identity when cropped");
         const uint32_t pickedBoth = selectBuiltinDisplayId(bothFlaggedBuiltin, 2u, 2u);
         CHECK(pickedBoth == 1u, "geometry tiebreaker beats duplicate isBuiltin flag");
         CHECK(isExternalOnlineDisplay(bothFlaggedBuiltin[0], pickedBoth), "DELL treated as external by ID");
