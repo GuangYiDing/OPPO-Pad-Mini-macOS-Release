@@ -3,6 +3,7 @@
 // and multi-finger gesture + virtual relative trackpad state machine (T3) -> Gate C.
 
 #include "Opd2515TouchProto.h"
+#include "Opd2515TouchHbp.h"
 #include "Opd2515TouchGesture.h"
 
 #include <assert.h>
@@ -1775,6 +1776,222 @@ static void testRotationAnimationDefaultOffPolicy() {
     }
 }
 
+
+static void testInputLifecycleResetAndCancellation() {
+    // Reset must drop tracking/palm/deferred state while preserving calibrated configuration.
+    HbpEngineState hbp = {};
+    initHbpEngine(hbp);
+    hbp.cfg.thresh = 4321;
+    hbp.slots[0].active = true;
+    hbp.slots[0].everPalm = true;
+    hbp.slots[0].hidSlot = 2;
+    hbp.palms[0].valid = true;
+    hbp.palmHistCursor = 3u;
+    hbp.deferredTapActive = true;
+    hbp.deferredTapFramesLeft = 1u;
+    resetHbpTracks(hbp);
+    for (uint32_t i = 0; i < kHbpInternalSlots; ++i) {
+        assert(!hbp.slots[i].active && !hbp.slots[i].everPalm && hbp.slots[i].hidSlot == -1);
+    }
+    for (uint32_t i = 0; i < kHbpPalmHistCap; ++i) assert(!hbp.palms[i].valid);
+    assert(hbp.palmHistCursor == 0u && !hbp.deferredTapActive && hbp.deferredTapFramesLeft == 0u);
+    assert(hbp.cfg.thresh == 4321);
+
+    // Gesture/keyboard/pointer latches reset, but gesture configuration is preserved.
+    TouchGestureEngine g = {};
+    initGestureEngine(g);
+    g.cfg.enableThreeFinger = true;
+    g.heldButtons = 0x01u;
+    g.pulseButton = 0x02u;
+    g.tapDragging = true;
+    g.dragLockPending = true;
+    g.threeDragging = true;
+    g.prevFingers = 2u;
+    g.edgeRejected = true;
+    g.cancelledGesturePeers = 3u;
+    g.directTouchSuppressedPrev = true;
+    resetGestureSession(g);
+    assert(g.heldButtons == 0u && g.pulseButton == 0u && g.prevFingers == 0u);
+    assert(!g.tapDragging && !g.dragLockPending && !g.threeDragging);
+    assert(!g.edgeRejected && g.cancelledGesturePeers == 0u && !g.directTouchSuppressedPrev);
+    assert(g.cfg.enableThreeFinger);
+    PointerFirst pf = { true };
+    resetPointerFirst(pf);
+    assert(!pf.down);
+
+    // Full lifecycle cancellation emits one explicit cancel frame and nothing after slots are idle.
+    TouchSlotState st;
+    initTouchSlotState(st);
+    int32_t xs[1] = { 320 }, ys[1] = { 500 }, ids[1] = { 0 };
+    uint8_t active[kTouchReportLen] = {};
+    uint8_t cancel[kTouchReportLen] = {};
+    assert(encodeTouchReport(st, 1, xs, ys, ids, nullptr, 100u, active));
+    assert(active[1] == (kFlagTip | kFlagInRange | kFlagConfidence));
+    assert(encodeTouchCancelReport(st, 120u, cancel));
+    assert(cancel[1] == 0u);
+    assert(rdLe16(cancel + 41u) == 120u);
+    assert(cancel[43] == 0u);
+    assert(!encodeTouchCancelReport(st, 121u, cancel));
+    assert(encodeTouchReport(st, 1, xs, ys, ids, nullptr, 130u, active));
+    assert(active[1] == (kFlagTip | kFlagInRange | kFlagConfidence));
+
+    // A rejected cancellation must not consume the live slot state.  Keep the
+    // prepared copy pending and retry the same active set until the gate accepts.
+    struct CancelGate {
+        bool rejectNext;
+        uint32_t submits;
+        uint32_t accepted;
+        bool submit() {
+            ++submits;
+            if (rejectNext) { rejectNext = false; return false; }
+            ++accepted;
+            return true;
+        }
+    };
+    for (uint32_t n = 1u; n <= kMaxContacts; ++n) {
+        TouchSlotState live;
+        initTouchSlotState(live);
+        int32_t ax[kMaxContacts] = {}, ay[kMaxContacts] = {}, aid[kMaxContacts] = {};
+        for (uint32_t i = 0u; i < n; ++i) {
+            ax[i] = 100 + static_cast<int32_t>(i * 20u);
+            ay[i] = 200 + static_cast<int32_t>(i * 30u);
+            aid[i] = static_cast<int32_t>(i);
+        }
+        uint8_t activeRep[kTouchReportLen] = {};
+        assert(encodeTouchReport(live, n, ax, ay, aid, nullptr, 100u, activeRep));
+        CancelGate gate = { true, 0u, 0u };
+        TouchSlotState prepared;
+        uint8_t cancelRep[kTouchReportLen] = {};
+        assert(encodeTouchCancelReportCopy(live, 110u, cancelRep, prepared));
+        bool accepted = gate.submit();
+        if (accepted) live = prepared;
+        assert(!accepted && gate.submits == 1u && gate.accepted == 0u);
+        for (uint32_t s = 0u; s < n; ++s) assert(live.active[s]);
+
+        assert(encodeTouchCancelReportCopy(live, 111u, cancelRep, prepared));
+        accepted = gate.submit();
+        if (accepted) live = prepared;
+        assert(accepted && gate.submits == 2u && gate.accepted == 1u);
+        for (uint32_t s = 0u; s < kMaxContacts; ++s) assert(!live.active[s]);
+        assert(!encodeTouchCancelReportCopy(live, 112u, cancelRep, prepared));
+    }
+
+    // Real tap -> full lifecycle reset -> immediate same-spot down must not become tap-drag.
+    // Without the reset, the same sequence remains the intentional double-tap-drag control.
+    {
+        TouchGestureEngine tap;
+        initGestureEngine(tap);
+        int32_t x = 700, y = 1100, id = 0;
+        (void)processGestureFrame(tap, kModeTrackpad, 1, &x, &y, &id, 1000u);
+        GestureOutput up = processGestureFrame(tap, kModeTrackpad, 0, nullptr, nullptr, nullptr, 1050u);
+        assert(up.emitTrackpad && up.buttons == 0x01u && tap.stats.taps == 1u);
+        GestureOutput pulse = processGestureTick(tap, 1080u);
+        assert(pulse.emitTrackpad && pulse.buttons == 0x00u);
+        assert(tap.lastTapUpMs == 1050u);
+        const uint32_t tapsBefore = tap.stats.taps;
+        resetGestureSession(tap);
+        assert(tap.lastTapUpMs == 0u && tap.stats.taps == tapsBefore);
+        GestureOutput post = processGestureFrame(tap, kModeTrackpad, 1, &x, &y, &id, 1140u);
+        assert(!post.emitTrackpad && post.buttons == 0x00u);
+        assert(!tap.tapDragging && tap.stats.drags == 0u);
+
+        TouchGestureEngine dbl;
+        initGestureEngine(dbl);
+        (void)processGestureFrame(dbl, kModeTrackpad, 1, &x, &y, &id, 1000u);
+        (void)processGestureFrame(dbl, kModeTrackpad, 0, nullptr, nullptr, nullptr, 1050u);
+        (void)processGestureTick(dbl, 1080u);
+        GestureOutput drag = processGestureFrame(dbl, kModeTrackpad, 1, &x, &y, &id, 1140u);
+        assert(drag.emitTrackpad && drag.buttons == 0x01u);
+        assert(dbl.tapDragging && dbl.stats.drags == 1u);
+        (void)processGestureFrame(dbl, kModeTrackpad, 0, nullptr, nullptr, nullptr, 1200u);
+    }
+
+    // Full lifecycle reset clears every multi-tap/delayed tracker while preserving
+    // calibrated config and accumulated statistics.
+    {
+        TouchGestureEngine delayed;
+        initGestureEngine(delayed);
+        delayed.cfg.enableThreeFinger = true;
+        delayed.cfg.dblTapGapMs = 321u;
+        delayed.stats.taps = 7u;
+        delayed.stats.drags = 4u;
+        delayed.lastMs = 900u;
+        delayed.downMs = 800u;
+        delayed.startCx = 120;
+        delayed.startCy = 240;
+        delayed.maxTravel = 12;
+        delayed.prevIds[0] = 3u;
+        delayed.prevCx = 500;
+        delayed.prevCy = 600;
+        delayed.lastInertiaMs = 700u;
+        delayed.directEdgeStartX = 11;
+        delayed.directEdgeStartY = 22;
+        delayed.directEdgeStartMs = 33u;
+        delayed.directThreeStartCx = 44;
+        delayed.directThreeStartCy = 55;
+        delayed.directThreeStartSpread = 66;
+        delayed.dragLockExpireMs = 1234u;
+        delayed.lastTapUpMs = 1500u;
+        delayed.lastTapUpX = 700;
+        delayed.lastTapUpY = 1100;
+        delayed.pulseReleaseMs = 1600u;
+        delayed.twoStartSpan = 77;
+        delayed.twoPinchAnchorSpan = 88;
+        delayed.lastTwoTapUpMs = 1700u;
+        delayed.lastTwoTapUpX = 10;
+        delayed.lastTwoTapUpY = 20;
+        delayed.fourTapEligible = true;
+        delayed.fourStartMs = 1800u;
+        delayed.fourStartCx = 30;
+        delayed.fourStartCy = 40;
+        delayed.fourStartSpread = 50;
+        delayed.fourMaxTravel = 60;
+        delayed.lastFourTapUpMs = 1900u;
+        delayed.threeTapEligible = true;
+        delayed.threeStartMs = 2000u;
+        delayed.threeStartCx = 70;
+        delayed.threeStartCy = 80;
+        delayed.threeMaxTravel = 90;
+        resetGestureSession(delayed);
+        assert(delayed.lastMs == 0u && delayed.downMs == 0u && delayed.maxTravel == 0);
+        assert(delayed.prevIds[0] == 0u && delayed.prevCx == 0 && delayed.prevCy == 0);
+        assert(delayed.lastInertiaMs == 0u && delayed.directEdgeStartMs == 0u);
+        assert(delayed.directThreeStartSpread == 0 && delayed.dragLockExpireMs == 0u);
+        assert(delayed.lastTapUpMs == 0u && delayed.lastTapUpX == 0 && delayed.lastTapUpY == 0);
+        assert(delayed.pulseReleaseMs == 0u && delayed.twoStartSpan == 0 && delayed.twoPinchAnchorSpan == 0);
+        assert(delayed.lastTwoTapUpMs == 0u && delayed.lastTwoTapUpX == 0 && delayed.lastTwoTapUpY == 0);
+        assert(!delayed.fourTapEligible && delayed.fourStartMs == 0u && delayed.lastFourTapUpMs == 0u);
+        assert(!delayed.threeTapEligible && delayed.threeStartMs == 0u && delayed.threeMaxTravel == 0);
+        assert(delayed.cfg.enableThreeFinger && delayed.cfg.dblTapGapMs == 321u);
+        assert(delayed.stats.taps == 7u && delayed.stats.drags == 4u);
+    }
+
+    // Ordinary palm/per-slot cancellation still removes only the cancelled participant
+    // and keeps the remaining peers latched until they lift.
+    {
+        TouchGestureEngine palm;
+        initGestureEngine(palm);
+        palm.prevRawMask = 0x3u;
+        palm.prevFingers = 2u;
+        palm.heldButtons = 0x01u;
+        palm.lastTapUpMs = 123u;
+        palm.lastTwoTapUpMs = 456u;
+        palm.threeTapEligible = true;
+        palm.fourTapEligible = true;
+        int32_t px = 800, py = 1000, pid = 1;
+        GestureOutput cancelled = processGestureFrame(palm, kModeTrackpad, 1, &px, &py, &pid, 2000u, 0x1u);
+        assert(cancelled.emitTrackpad && cancelled.buttons == 0x00u);
+        assert(palm.cancelledGesturePeers == 0x2u && palm.heldButtons == 0u);
+        assert(palm.lastTapUpMs == 0u && palm.lastTwoTapUpMs == 0u);
+        assert(!palm.threeTapEligible && !palm.fourTapEligible);
+        GestureOutput stillHeld = processGestureFrame(palm, kModeTrackpad, 1, &px, &py, &pid, 2008u);
+        assert(!stillHeld.emitTrackpad && stillHeld.buttons == 0x00u);
+        assert(palm.cancelledGesturePeers == 0x2u);
+        (void)processGestureFrame(palm, kModeTrackpad, 0, nullptr, nullptr, nullptr, 2016u);
+        assert(palm.cancelledGesturePeers == 0u);
+    }
+}
+
 int main() {
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
@@ -1800,6 +2017,7 @@ int main() {
     testPointerFirstOncePerTouch();
     testCurtainLockSuppressesBottomEdgeSystemGestures();
     testRotationAnimationDefaultOffPolicy();
-    printf("PASS: touch_host_test (24/24 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy + pointer first + curtain edge suppress + rotation anim default-off migration 100%% GREEN)\n");
+    testInputLifecycleResetAndCancellation();
+    printf("PASS: touch_host_test (25/25 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy + pointer first + curtain edge suppress + rotation anim default-off migration + input lifecycle reset/cancel 100%% GREEN)\n");
     return 0;
 }

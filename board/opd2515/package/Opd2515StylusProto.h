@@ -109,6 +109,37 @@ struct StylusSample {
     uint16_t frameIdx = 0;
 };
 
+// Serialized by HidInputTurn. Probe latches can already be clear when a
+// timeout loses to sleep, so cancellation uses the last accepted HID point.
+struct StylusHidState {
+    uint8_t flags = 0;
+    uint16_t x = 0, y = 0;
+
+    bool tipDown() const {
+        constexpr uint8_t mask = kFlagInRange | kFlagTipSwitch;
+        return (flags & mask) == mask;
+    }
+
+    template <typename Send>
+    bool submit(uint8_t next, uint16_t px, uint16_t py, Send send) {
+        // A rejected tip-up must not be followed by range exit. On partial
+        // success, the next cancellation retries only the outstanding report.
+        if (!(next & kFlagInRange) && tipDown()) {
+            const uint8_t up = flags & ~kFlagTipSwitch;
+            if (!send(up, px, py)) return false;
+            *this = {up, px, py};
+        }
+        if (!send(next, px, py)) return false;
+        *this = {next, px, py};
+        return true;
+    }
+
+    template <typename Send>
+    bool cancel(Send send) {
+        return !flags || submit(0, x, y, send);
+    }
+};
+
 struct StylusFilter {
     bool     active    = false;
     uint8_t  missCount = 0;
