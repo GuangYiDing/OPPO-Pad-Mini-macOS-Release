@@ -322,6 +322,18 @@ inline void parseEhtAp(const uint8_t *ies, uint32_t ieLen, bool is5g, EhtApInfo 
     if (cap && !parseEhtCaps(cap, capLen, out->heWidths, true, &out->caps) && out->badElements < 0xffu) ++out->badElements;
 }
 
+// The elements of an association response: 802.11be is agreed only if the access point says so there as well
+inline bool answersEht(const uint8_t *ies, uint32_t ieLen) {
+    uint32_t o = 0u;
+    while (ieLen - o >= 2u) {
+        const uint32_t len = ies[o + 1u];
+        if (len > ieLen - o - 2u) return false;
+        if (ies[o] == kIeExtension && len >= 1u + 2u + 9u && ies[o + 2u] == kExtEhtCap) return true;
+        o += 2u + len;
+    }
+    return false;
+}
+
 // ---- The chip: WMI_SERVICE_READY_EXT2 (0x4022) ----
 constexpr uint16_t kTlvMacPhyCapsExt    = 0x036fu; // WMI_MAC_PHY_CAPABILITIES_EXT
 constexpr uint32_t kMacPhyCapsExtMinLen = 0xb0u;   // up to the 5 GHz stream maps, header included
@@ -406,6 +418,7 @@ enum EhtWhy : uint8_t {
     kEhtCipher,      // needs a cipher the software supplicant has not got, or still uses TKIP
     kEhtOverride,    // the network keeps its real security in RSN override elements, which we do not read
     kEhtNoPmf,       // WPA3 or enterprise without protected management frames
+    kEhtNotTaken,    // the association was accepted, but without 802.11be
     kEhtWhyCount,
 };
 
@@ -413,6 +426,7 @@ inline const char *ehtWhyText(uint8_t why) {
     static const char *const kText[kEhtWhyCount] = {
         "use", "switched off", "chip has none", "join without 11ax", "not offered", "damaged element", "refused before",
         "narrower than 11ax", "punctured channel", "basic rates", "cipher", "RSN override", "no PMF",
+        "not in the answer",
     };
     return why < kEhtWhyCount ? kText[why] : "?";
 }
@@ -469,7 +483,7 @@ inline uint8_t clampStreams(uint8_t both) {
 inline uint32_t buildEhtCapElement(uint8_t *out, uint32_t cap, const EhtCaps &own, bool width160) {
     const uint32_t body = 1u + 2u + 9u + 3u + (width160 ? 3u : 0u);
     if (!own.valid || cap < 2u + body || (width160 && !own.has160)) return 0u;
-    uint32_t phy0 = own.phy[0] & ~(kPhy0Mhz320 | kPhy0SuBeamformer | kPhy0BfeeSs320 | kPhy0SoundingDims);
+    uint32_t phy0 = own.phy[0] & ~(1u | kPhy0Mhz320 | kPhy0SuBeamformer | kPhy0BfeeSs320 | kPhy0SoundingDims); // B0 is reserved
     uint32_t phy1 = own.phy[1] & ~(kPhy1PpePresent | kPhy1Dup6g | kPhy1UlMuNonOfdma | kPhy1MuBeamformer | (1u << 22));
     if (!width160) {
         phy0 &= ~kPhy0BfeeSs160;
@@ -541,58 +555,158 @@ inline uint32_t ehtMaxRate100k(uint32_t widthMhz, uint32_t mcsSet) {
     return tones * best * 100u / (6u * 136u);
 }
 
-// ---- Access points where 802.11be went wrong: the next join there is an ordinary 802.11ax one ----
+// ---- A join with 802.11be has failed: what now? ----
 enum EhtFail : uint8_t {
     kFailStart = 1,   // the firmware did not start the interface
-    kFailAssoc,       // refused or unanswered authentication or association
+    kFailAssoc,       // the association request was refused
     kFailPeer,        // the firmware did not take the peer
     kFailKeys,        // no keys: also what a wrong password looks like
-    kFailLost,        // the link broke within kEhtTrialMs
     kFailCrash,       // the Wi-Fi processor crashed
+    kFailLost,        // the link broke within kEhtTrialMs: counts from the second time in a row
+    kFailOther,       // may have nothing to do with 802.11be: counts from the third time in a row
 };
 constexpr uint64_t kEhtTrialMs = 60000u;
-
-// After a failed join. No answer at all is no verdict on 802.11be: once more the same way, and only then without it.
-enum EhtNext : uint8_t { kEhtStop = 0, kEhtOnceMore, kEhtWithout };
 constexpr uint16_t kNoAnswer = 0xfffeu;
-inline EhtNext ehtAfterFailure(bool authOrAssoc, uint16_t status, uint32_t silentTries) {
-    return authOrAssoc && status == kNoAnswer && silentTries == 0u ? kEhtOnceMore : kEhtWithout;
+
+enum EhtPhase : uint8_t { kPhaseEarly = 0, kPhaseSae, kPhaseAuth, kPhaseAssoc, kPhasePeer };
+struct EhtFailure {
+    bool     crashed;   // the Wi-Fi processor or one of its rings
+    uint8_t  phase;
+    uint16_t status;    // from the other side, or kNoAnswer
+};
+enum EhtNext : uint8_t { kEhtStop = 0, kEhtWithout };
+struct EhtVerdict {
+    EhtNext next;       // macOS hears that the join failed, or the same join again at once without 802.11be. Never more than these two tries.
+    uint8_t refuse;     // an EhtFail to remember for this access point, 0 = none
+};
+
+inline EhtVerdict ehtJudge(const EhtFailure &f) {
+    if (f.crashed) return { kEhtStop, kFailCrash };
+    if (f.phase == kPhaseEarly) return { kEhtStop, 0u };                       // nothing of 802.11be was used yet
+    // WPA3 and authentication frames do not mention 802.11be: silence or a refusal there means a wrong password, or an access point that is
+    // busy or wants the station at another one of its network. macOS hears about it and looks around, as without 802.11be.
+    if (f.phase == kPhaseSae || f.phase == kPhaseAuth) return { kEhtStop, kFailOther };
+    if (f.phase == kPhasePeer) return { kEhtWithout, kFailPeer };
+    if (f.status == kNoAnswer) return { kEhtWithout, kFailOther };
+    // 17: full. 30: later, usual with protected management frames while the old session is still there. Most likely not about 802.11be.
+    return { kEhtWithout, static_cast<uint8_t>(f.status == 17u || f.status == 30u ? 0u : kFailAssoc) };
 }
 
+// How long a link was up. Its end is told once, however many goodbyes the access point sends, and not at all when we end it early.
+enum EhtEnd : uint8_t { kEndKnown = 0, kEndShort, kEndHeld };
+struct EhtUptime {
+    uint64_t sinceMs;   // 0 = no link, or its end is known
+    void up(uint64_t nowMs) { sinceMs = nowMs != 0u ? nowMs : 1u; }
+    EhtEnd ends(uint64_t nowMs) {
+        const uint64_t since = sinceMs;
+        sinceMs = 0u;
+        return since == 0u ? kEndKnown : nowMs - since < kEhtTrialMs ? kEndShort : kEndHeld;
+    }
+};
+
+// A passphrase to compare with the one before. Not printed anywhere.
+inline uint32_t passTag(const char *pass, uint32_t len) {
+    uint32_t v = 2166136261u;
+    for (uint32_t i = 0u; i < len; ++i) v = (v ^ static_cast<uint8_t>(pass[i])) * 16777619u;
+    return v;
+}
+
+// ---- Access points where 802.11be went wrong: for a day joins there are ordinary 802.11ax ones ----
 struct EhtRefusals {
     struct Entry {
         bool     used;
         uint8_t  bssid[6];
-        uint8_t  why;
+        uint8_t  why;       // enough by itself; 0 = so far only counted
+        uint8_t  lost;      // in a row
+        uint8_t  other;     // in a row, with this passphrase
         uint16_t status;
+        uint32_t pass;
+        uint64_t atMs;
     };
     static constexpr uint32_t kMax = 8u;
+    static constexpr uint64_t kKeepMs = 24u * 3600u * 1000u;
     Entry    entry[kMax];
     uint32_t next;
-    uint32_t count[kFailCrash + 1u];
+    uint32_t count[kFailOther + 1u];
 
-    Entry *find(const uint8_t bssid[6]) {
-        for (Entry &e : entry) if (e.used && memcmp(e.bssid, bssid, 6u) == 0) return &e;
+    Entry *find(const uint8_t bssid[6], uint64_t nowMs) {
+        for (Entry &e : entry) {
+            if (e.used && nowMs - e.atMs >= kKeepMs) e.used = false;
+            if (e.used && memcmp(e.bssid, bssid, 6u) == 0) return &e;
+        }
         return nullptr;
     }
-    void add(const uint8_t bssid[6], EhtFail why, uint16_t status) {
-        ++count[why];
-        Entry *e = find(bssid);
-        if (!e) {
-            e = &entry[next % kMax];
-            next = (next + 1u) % kMax;
-        }
-        e->used = true;
-        memcpy(e->bssid, bssid, 6u);
-        e->why = why;
-        e->status = status;
+    bool refuses(const uint8_t bssid[6], uint32_t pass, uint64_t nowMs) {
+        const Entry *e = find(bssid, nowMs);
+        if (!e) return false;
+        if (e->lost >= 2u || (e->other >= 3u && e->pass == pass)) return true;  // once may have been a walk out of the house
+        return e->why != 0u && (e->why != kFailKeys || e->pass == pass);        // another passphrase: it was the passphrase
     }
-    // Without 802.11be the keys failed as well: it was the password, so 802.11be gets another chance
-    void keysFailedWithout(const uint8_t bssid[6]) {
-        Entry *e = find(bssid);
-        if (e && e->why == kFailKeys) e->used = false;
+    void add(const uint8_t bssid[6], uint8_t why, uint16_t status, uint32_t pass, uint64_t nowMs) {
+        ++count[why];
+        Entry *e = find(bssid, nowMs);
+        if (!e) {
+            for (Entry &free : entry) if (!free.used && !e) e = &free;
+            if (!e) e = &entry[next++ % kMax];
+            memset(e, 0, sizeof(*e));
+            e->used = true;
+            memcpy(e->bssid, bssid, 6u);
+        } else if (e->pass != pass) {
+            e->other = 0u;
+            if (e->why == kFailKeys) e->why = 0u;
+        }
+        if (why == kFailLost) e->lost += e->lost < 255u ? 1u : 0u;
+        else if (why == kFailOther) e->other += e->other < 255u ? 1u : 0u;
+        else e->why = why;
+        e->status = status;
+        e->pass = pass;
+        e->atMs = nowMs;
+    }
+    // Without 802.11be it failed as well, so 802.11be gets another chance. What the firmware itself said stays.
+    void failedWithout(const uint8_t bssid[6], uint64_t nowMs) {
+        Entry *e = find(bssid, nowMs);
+        if (!e) return;
+        e->lost = e->other = 0u;
+        if (e->why == kFailAssoc || e->why == kFailKeys) e->why = 0u;
+        e->used = e->why != 0u;
+    }
+    // A link with 802.11be is up
+    void answered(const uint8_t bssid[6], uint64_t nowMs) {
+        Entry *e = find(bssid, nowMs);
+        if (!e) return;
+        e->other = 0u;
+        e->used = e->why != 0u || e->lost != 0u;
+    }
+    // It has held for kEhtTrialMs
+    void held(const uint8_t bssid[6], uint64_t nowMs) {
+        Entry *e = find(bssid, nowMs);
+        if (!e) return;
+        e->lost = 0u;
+        e->used = e->why != 0u || e->other != 0u;
     }
     void clear() { memset(this, 0, sizeof(*this)); }
+};
+
+// The tries of one join of macOS
+struct EhtAttempts {
+    uint32_t pass;      // passTag()
+    bool     without;   // the rest of it does without 802.11be
+    uint8_t  noted;     // what the last failed try was put down as, an EhtFail or 0
+
+    // A try has failed; `with`: it was one with 802.11be. True: the same join again at once, without.
+    bool again(const EhtFailure &f, bool with, const uint8_t bssid[6], EhtRefusals *r, uint64_t nowMs) {
+        noted = 0u;
+        if (!with) {
+            // Straight after a try with 802.11be this proves nothing: the access point may not have got over that one yet.
+            if (!without && !f.crashed && f.phase != kPhaseEarly) r->failedWithout(bssid, nowMs);
+            return false;
+        }
+        const EhtVerdict v = ehtJudge(f);
+        noted = v.refuse;
+        if (v.refuse != 0u) r->add(bssid, v.refuse, f.status, pass, nowMs);
+        without = v.next == kEhtWithout;
+        return without;
+    }
 };
 
 } // namespace opd2515_eht

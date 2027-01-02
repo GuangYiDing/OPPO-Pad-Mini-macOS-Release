@@ -465,7 +465,7 @@ static void testCapabilityElement() {
         assert(out[3] == 0 && out[4] == 0);
         const uint8_t *phy = &out[5];
         // Never claimed: reserved B0, 320 MHz and its fields, anything a beamformer does, 6 GHz duplicates
-        for (unsigned b : { 1u, 5u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 43u, 54u, 55u, 57u, 58u, 59u, 60u, 61u, 62u }) assert(!bitOf(phy, b));
+        for (unsigned b : { 0u, 1u, 5u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 43u, 54u, 55u, 57u, 58u, 59u, 60u, 61u, 62u }) assert(!bitOf(phy, b));
         for (unsigned b : { 6u, 7u, 8u, 9u, 25u, 44u, 45u, 51u, 52u, 64u, 65u }) assert(bitOf(phy, b));
         for (unsigned b : { 10u, 11u, 12u, 53u }) assert(bitOf(phy, b) == wide);
         assert(out[14] == 0x22 && out[15] == 0x22 && out[16] == 0x22); // two antennas, whatever the chip says
@@ -534,24 +534,196 @@ static void testRates() {
 static void testRefusals() {
     EhtRefusals r = {};
     uint8_t mac[6] = { 2, 0, 0, 0, 0, 0 };
-    assert(!r.find(mac));
-    r.add(mac, kFailAssoc, 17);
-    assert(r.find(mac) && r.find(mac)->status == 17 && r.count[kFailAssoc] == 1);
-    r.keysFailedWithout(mac);
-    assert(r.find(mac));                // only a key failure can have been the password
-    r.add(mac, kFailKeys, 15);          // same network again: no second entry
-    assert(r.next == 1 && r.find(mac)->why == kFailKeys);
-    r.keysFailedWithout(mac);
-    assert(!r.find(mac));
-    for (uint8_t i = 1; i <= 9; ++i) { mac[5] = i; r.add(mac, kFailLost, i); }
-    mac[5] = 1; assert(!r.find(mac));   // the oldest gives way
-    mac[5] = 2; assert(r.find(mac));
-    mac[5] = 9; assert(r.find(mac));
+    const uint32_t wrong = passTag("wrong one", 9), right = passTag("right one", 9);
+    assert(wrong != right && passTag("", 0) == passTag(nullptr, 0));
+    const uint64_t day = 24u * 3600u * 1000u;
+    assert(!r.refuses(mac, right, 5));
+    r.add(mac, kFailAssoc, 37, right, 5);
+    assert(r.refuses(mac, right, 5) && r.refuses(mac, wrong, 4 + day) && r.find(mac, 5)->status == 37 && r.count[kFailAssoc] == 1);
+    assert(!r.refuses(mac, right, 5 + day) && !r.find(mac, 6));   // over after a day
+
+    r.add(mac, kFailKeys, 15, wrong, 5);
+    assert(r.refuses(mac, wrong, 6) && !r.refuses(mac, right, 6)); // typed again: 802.11be gets its chance
+    r.add(mac, kFailKeys, 15, right, 7);                           // same network again: no second entry
+    assert(r.refuses(mac, right, 8) && r.entry[0].used && !r.entry[1].used);
+
+    for (uint8_t why : { kFailAssoc, kFailKeys }) {                // failed without 802.11be too
+        r.add(mac, why, 1, right, 8);
+        assert(r.refuses(mac, right, 9));
+        r.failedWithout(mac, 9);
+        assert(!r.refuses(mac, right, 9));
+    }
+    for (uint8_t why : { kFailStart, kFailPeer, kFailCrash }) {    // but the firmware's own word stays
+        r.add(mac, why, 1, right, 9);
+        r.failedWithout(mac, 9);
+        assert(r.refuses(mac, right, 9));
+    }
+
+    r.add(mac, kFailCrash, 1, right, 10 + day / 2);                // again: the day begins anew
+    r.held(mac, 10 + day / 2);
+    assert(r.refuses(mac, right, 11 + day));
+    r.add(mac, kFailLost, 3, right, 12 + day);
+    assert(r.refuses(mac, right, 13 + day));                       // a crash is not forgotten over a lost link
+    r.failedWithout(mac, 13 + day);
+    assert(r.find(mac, 13 + day)->why == kFailCrash && r.find(mac, 13 + day)->lost == 0);
+
     r.clear();
-    // 0xfffe: nobody answered. A refusal carries the status of the other side and is final.
-    assert(ehtAfterFailure(true, 0xfffeu, 0u) == kEhtOnceMore && ehtAfterFailure(true, 0xfffeu, 1u) == kEhtWithout);
-    assert(ehtAfterFailure(true, 37u, 0u) == kEhtWithout && ehtAfterFailure(false, 0xfffeu, 0u) == kEhtWithout);
-    assert(!r.find(mac) && r.count[kFailLost] == 0);
+    r.add(mac, kFailLost, 3, right, 10);
+    assert(!r.refuses(mac, right, 11));                            // out of the house, once
+    r.held(mac, 12);
+    r.add(mac, kFailLost, 3, right, 13);
+    assert(!r.refuses(mac, right, 14));
+    r.add(mac, kFailLost, 3, right, 15);
+    assert(r.refuses(mac, right, 16));
+    r.add(mac, kFailLost, 3, right, 15 + day);
+    assert(!r.refuses(mac, right, 16 + day));
+
+    r.clear();                                                     // a link that breaks early and silence take turns
+    r.add(mac, kFailLost, 3, right, 10);
+    r.add(mac, kFailOther, kNoAnswer, right, 11);
+    r.answered(mac, 12);
+    assert(!r.refuses(mac, right, 12));
+    r.add(mac, kFailLost, 3, right, 13);
+    assert(r.refuses(mac, right, 14));
+    r.held(mac, 15);
+    assert(!r.find(mac, 15));
+    for (uint32_t i = 0; i < 2u; ++i) r.add(mac, kFailOther, 15, right, 16);
+    r.held(mac, 16);                                               // is about lost links only
+    r.add(mac, kFailOther, 15, right, 16);
+    assert(r.refuses(mac, right, 17) && !r.refuses(mac, wrong, 17));
+    r.add(mac, kFailOther, 15, wrong, 17);                         // another passphrase: counted anew
+    assert(!r.refuses(mac, wrong, 18) && !r.refuses(mac, right, 18));
+
+    r.clear();                                                     // notes that are over leave room for others
+    r.add(mac, kFailCrash, 1, right, 20);
+    for (uint8_t i = 1; i <= 20; ++i) { mac[5] = i; r.add(mac, kFailOther, 1, right, 20); r.answered(mac, 20); }
+    mac[5] = 0; assert(r.refuses(mac, right, 21));
+
+    r.clear();
+    for (uint8_t i = 1; i <= 9; ++i) { mac[5] = i; r.add(mac, kFailCrash, i, right, 20); }
+    mac[5] = 1; assert(!r.find(mac, 21));                          // the oldest gives way
+    mac[5] = 2; assert(r.find(mac, 21));
+    mac[5] = 9; assert(r.find(mac, 21));
+    r.clear();
+    assert(!r.find(mac, 21) && r.count[kFailCrash] == 0);
+}
+
+// What the driver does with one join of macOS: how often does it try, and what is remembered?
+struct Network { EhtFailure with, without; };   // how a try ends; phase kPhaseEarly in `without` = it succeeds
+struct Outcome { uint32_t tries, withEht; bool joined; };
+
+static const uint8_t kMac[6] = { 2, 0, 0, 0, 1, 0 };
+
+static Outcome joinOnce(const Network &n, EhtRefusals *r, uint32_t pass, uint64_t now) {
+    Outcome o = {};
+    EhtAttempts join = { pass, false, 0u };
+    for (bool again = true; again && o.tries < 50u;) {
+        const bool with = !join.without && !r->refuses(kMac, pass, now);
+        ++o.tries;
+        o.withEht += with ? 1u : 0u;
+        o.joined = !with && n.without.phase == kPhaseEarly;
+        again = !o.joined && join.again(with ? n.with : n.without, with, kMac, r, now);
+    }
+    return o;
+}
+
+static void testTries() {
+    const EhtFailure fine = {};
+    const auto fails = [](EhtPhase phase, uint16_t status) { return EhtFailure{ false, phase, status }; };
+    const uint32_t pass = 7u;
+    for (EhtPhase phase : { kPhaseSae, kPhaseAuth }) {             // 802.11be was not mentioned yet
+        for (uint16_t status : { uint16_t(kNoAnswer), uint16_t(0), uint16_t(1), uint16_t(37) }) {
+            EhtRefusals r = {};
+            const Network n = { fails(phase, status), fine };
+            for (uint32_t i = 0; i < 3u; ++i) {                    // macOS has to look around: one try each time
+                const Outcome o = joinOnce(n, &r, pass, 1);
+                assert(o.tries == 1 && o.withEht == 1 && !o.joined && r.refuses(kMac, pass, 2) == (i == 2u));
+            }
+            assert(!r.refuses(kMac, pass + 1u, 2));                // three wrong passwords say nothing about the right one
+            const Outcome o = joinOnce(n, &r, pass, 3);            // the fourth goes without
+            assert(o.tries == 1 && o.withEht == 0 && o.joined);
+            assert(!r.refuses(kMac, pass, 1u + EhtRefusals::kKeepMs));
+            EhtRefusals away = {};                                 // out of reach: 802.11be was not the reason
+            for (uint32_t i = 0; i < 4u; ++i) (void)joinOnce({ n.with, n.with }, &away, pass, 1);
+            assert(!away.find(kMac, 2));
+            EhtRefusals busy = {};                                 // now and then only
+            for (uint32_t i = 0; i < 20u; ++i) {
+                for (uint32_t k = 0; k < 2u; ++k) assert(joinOnce(n, &busy, pass, 1).withEht == 1);
+                busy.answered(kMac, 1);
+                assert(!busy.find(kMac, 2));
+            }
+        }
+    }
+    {   // silence to the association request: at once without
+        EhtRefusals r = {};
+        for (uint32_t i = 0; i < 3u; ++i) {
+            const Outcome o = joinOnce({ fails(kPhaseAssoc, kNoAnswer), fine }, &r, pass, 1);
+            assert(o.tries == 2 && o.withEht == 1 && o.joined && r.refuses(kMac, pass, 2) == (i == 2u));
+        }
+    }
+    for (uint16_t later : { 17, 30 }) {
+        EhtRefusals r = {};
+        const Outcome o = joinOnce({ fails(kPhaseAssoc, later), fine }, &r, pass, 1);
+        assert(o.tries == 2 && o.withEht == 1 && o.joined && !r.find(kMac, 2));
+    }
+    for (const EhtFailure &f : { fails(kPhaseAssoc, 37), fails(kPhasePeer, kNoAnswer), fails(kPhasePeer, 17) }) {
+        EhtRefusals r = {};
+        const Outcome o = joinOnce({ f, fine }, &r, pass, 1);
+        assert(o.tries == 2 && o.joined && r.refuses(kMac, pass, 2));
+        assert(r.find(kMac, 2)->why == (f.phase == kPhasePeer ? kFailPeer : kFailAssoc));
+    }
+    {   // upset by the request with 802.11be, it refuses the one straight after it too: the next join begins without
+        EhtRefusals r = {};
+        Outcome o = joinOnce({ fails(kPhaseAssoc, 37), fails(kPhaseAuth, kNoAnswer) }, &r, pass, 1);
+        assert(o.tries == 2 && !o.joined && r.refuses(kMac, pass, 2));
+        o = joinOnce({ fails(kPhaseAssoc, 37), fine }, &r, pass, 2);
+        assert(o.tries == 1 && o.withEht == 0 && o.joined && r.refuses(kMac, pass, 3));
+        o = joinOnce({ fails(kPhaseAssoc, 37), fails(kPhaseAssoc, 37) }, &r, pass, 3);   // it refuses everybody
+        assert(o.tries == 1 && !r.find(kMac, 4));
+    }
+    for (EhtPhase phase : { kPhaseEarly, kPhaseAuth, kPhaseAssoc, kPhasePeer }) {   // a crash looks like silence
+        EhtRefusals r = {};
+        EhtFailure f = fails(phase, kNoAnswer);
+        f.crashed = true;
+        assert(joinOnce({ f, fine }, &r, pass, 1).tries == 1 && r.find(kMac, 2)->why == kFailCrash && r.refuses(kMac, pass, 2));
+    }
+    {   // a crash in the join without is no proof that the access point refuses everybody
+        EhtRefusals r = {};
+        r.add(kMac, kFailAssoc, 37, pass, 1);
+        EhtFailure f = fails(kPhaseAssoc, kNoAnswer);
+        f.crashed = true;
+        assert(joinOnce({ fine, f }, &r, pass, 2).withEht == 0 && r.refuses(kMac, pass, 3));
+    }
+    EhtRefusals r = {};
+    assert(joinOnce({ fails(kPhaseEarly, kNoAnswer), fine }, &r, pass, 1).tries == 1 && !r.find(kMac, 2));
+}
+
+static void testUptime() {
+    EhtUptime u = {};
+    assert(u.ends(5) == kEndKnown);
+    for (uint64_t from : { 0u, 1000u }) {
+        u.up(from);
+        assert(u.ends(from + kEhtTrialMs - 1u) == kEndShort && u.ends(from + kEhtTrialMs) == kEndKnown); // a second goodbye
+        u.up(from);
+        assert(u.ends(from + kEhtTrialMs + 1u) == kEndHeld && u.ends(from + kEhtTrialMs + 2u) == kEndKnown);
+    }
+}
+
+static void testAnswer() {
+    std::vector<uint8_t> ies = { 1, 2, 0x8c, 0x98, 255, 13, 108, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0 };
+    assert(answersEht(ies.data(), static_cast<uint32_t>(ies.size())));
+    for (uint32_t n = 0; n < ies.size(); ++n) {
+        std::unique_ptr<uint8_t[]> cut(new uint8_t[n]);
+        if (n) memcpy(cut.get(), ies.data(), n);
+        assert(!answersEht(cut.get(), n));
+    }
+    ies[6] = 106;                                                  // the operation element alone is no answer
+    assert(!answersEht(ies.data(), static_cast<uint32_t>(ies.size())));
+    ies[6] = 108;
+    ies[4] = 221;                                                  // nor is a vendor's element that begins with 108
+    assert(!answersEht(ies.data(), static_cast<uint32_t>(ies.size())));
+    const uint8_t tiny[] = { 255, 1, 108 };
+    assert(!answersEht(tiny, sizeof(tiny)));
 }
 
 // ---- The firmware commands and the association request ----
@@ -658,6 +830,9 @@ int main() {
     testPeer();
     testRates();
     testRefusals();
+    testTries();
+    testUptime();
+    testAnswer();
     testCommands();
     testUnchangedWhenOff();
     std::printf("PASS: Wi-Fi 7 station codecs\n");
