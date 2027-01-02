@@ -143,6 +143,14 @@ static inline bool mapPenY(uint16_t &y, uint32_t barPx) {
 
 constexpr uint32_t kCancelTouch = 0xffffffffu;
 
+// A sampled frame may cancel individual slots and still report other fingers.
+// A reset has no second event, in particular no zero-contact release.
+template <typename Push>
+static inline void dispatchBarTouch(uint32_t contacts, uint32_t cancelMask, bool cancelOnly, Push push) {
+    if (cancelOnly || cancelMask) push(kCancelTouch);
+    if (!cancelOnly) push(contacts);
+}
+
 // Record physical ownership before compacting a frame. Once a finger crosses
 // the split it is cancelled on both sides until its hardware ID disappears.
 struct RegionContacts {

@@ -80,7 +80,7 @@ extern volatile uint32_t opd2515_touch_cancel_mask;
 extern volatile uint32_t opd2515_touch_rotation;
 volatile uint32_t opd2515_touch_pointer_first = 1u;   // kern.opd2515.touch_pointer_first
 extern volatile uint64_t opd2515_touch_capture_abs;
-extern void opd2515_touch_set_sink(void (*sink)(void *), void *ctx);
+extern void opd2515_touch_set_sink(opd2515_touch::TouchSink sink, void *ctx);
 extern void opd2515_boot_guard_save_rotation(uint32_t rot);
 void opd2515_touch_hid_tick(void);
 void opd2515_touch_hid_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515TouchHid.cpp");
@@ -1788,7 +1788,8 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
     }
 }
 
-void dispatchTouchSink(void *) {
+void dispatchTouchSink(void *, opd2515_touch::TouchDelivery delivery) {
+    const bool cancelOnly = delivery == opd2515_touch::TouchDelivery::CancelOnly;
     uint32_t count = 0;
     uint32_t cancelMask = 0u;
     uint64_t captureAbs = 0ULL;
@@ -1845,7 +1846,9 @@ void dispatchTouchSink(void *) {
                 uint32_t rejected = 0;
                 for (uint32_t i = 0; i < count; ++i) rejected |= 1u << (uint32_t(ids[i]) % kMaxContacts);
                 regions.reject(rejected);
-                opd2515_duobar_push_touch(count ? 2u : 0u, nullptr, nullptr, nullptr, 0);
+                opd2515_duo::dispatchBarTouch(count ? 2u : 0u, 0u, cancelOnly, [](uint32_t n) {
+                    opd2515_duobar_push_touch(n, nullptr, nullptr, nullptr, 0);
+                });
             }
             (void)opd2515_touch::pointerFirst(gPointerFirst, count, false);   // the finger may lift meanwhile
             return;
@@ -1874,9 +1877,10 @@ void dispatchTouchSink(void *) {
         absolutetime_to_nanoseconds(captureAbs ? captureAbs : mach_absolute_time(), &ns);
         // Desktop contacts and mixed frames inhibit bar taps until all fingers lift.
         // Only a physical zero frame ends that inhibition, including after an IC reset.
-        if (cancelMask) cancelDuoTouch();
         const uint32_t contacts = (desktop || regions.blocked) ? 2u : n;
-        opd2515_duobar_push_touch(contacts, bx, by, bid, ns / 1000u);
+        opd2515_duo::dispatchBarTouch(contacts, cancelMask, cancelOnly, [&](uint32_t emitted) {
+            opd2515_duobar_push_touch(emitted, bx, by, bid, ns / 1000u);
+        });
     }
     dispatchTouchFrameInternal(count, xs, ys, ids, ws, hidNowMs(), captureAbs, ew, eh, cancelMask);
     if (hadContacts) {

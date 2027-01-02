@@ -544,6 +544,34 @@ inline GoodixHbpHeader parseGoodixHbpHeader(
     return parseGoodixHbpHeaderAs(hdr, lockedProto, maxFrameLen);
 }
 
+// A reset cancels HID slots without sampling the panel. A real sample can
+// carry the same cancellation mask, so the mask alone cannot identify it.
+enum class TouchDelivery : uint8_t { Idle, Sample, CancelOnly };
+using TouchSink = void (*)(void *, TouchDelivery);
+
+struct TouchPublisher {
+    uint32_t prevCount = 0;
+    bool awaitingLift = false;
+
+    TouchDelivery reset() {
+        prevCount = 0;
+        awaitingLift = true;
+        return TouchDelivery::CancelOnly;
+    }
+
+    TouchDelivery sample(uint32_t count, uint32_t cancelMask, uint32_t tracked, bool sinkReady = true) {
+        const bool publish = count || prevCount || cancelMask;
+        prevCount = count;
+        if (awaitingLift && !count && sinkReady) {
+            // HBP can still be debouncing a finger or tracking a rejected palm.
+            if (tracked || cancelMask) return publish ? TouchDelivery::CancelOnly : TouchDelivery::Idle;
+            awaitingLift = false;
+            return TouchDelivery::Sample; // forward the first clean zero even when prevCount was zero
+        }
+        return publish ? TouchDelivery::Sample : TouchDelivery::Idle;
+    }
+};
+
 enum GoodixResetEvent : uint8_t {
     kGoodixResetNone     = 0u,
     kGoodixResetNormal   = 1u, // 0x01: normal status packet, no fault recovery needed

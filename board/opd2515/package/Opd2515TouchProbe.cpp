@@ -105,9 +105,9 @@ void opd2515_touch_set_sleep(int sleep) {
     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
     if (!sleep) thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)));   // tapWait()
 }
-static void (*volatile gTouchHidSink)(void *) = nullptr;
+static opd2515_touch::TouchSink volatile gTouchHidSink = nullptr;
 static void *volatile gTouchHidCtx = nullptr;
-void opd2515_touch_set_sink(void (*sink)(void *), void *ctx) {
+void opd2515_touch_set_sink(opd2515_touch::TouchSink sink, void *ctx) {
     gTouchHidCtx = ctx;
     __atomic_store_n(&gTouchHidSink, sink, __ATOMIC_RELEASE);
 }
@@ -713,6 +713,7 @@ struct GoodixSession {
     uint64_t lastFrameAbs = 0;
     opd2515_touch::HbpEngineState hbp = {};
     opd2515_touch::HbpFrameOutput hbpOut = {};
+    opd2515_touch::TouchPublisher publisher;
     int32_t  recBuf[kMaxTaxels] = {};
     opd2515_touch::TapWatch tap;
     opd2515_touch::PenSetup pen;
@@ -2293,9 +2294,10 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
         __asm__ volatile("dmb ish" ::: "memory");
         opd2515_touch_seq = opd2515_touch_seq + 1u;
         gLastCnt = 0u;
+        const auto delivery = s->publisher.reset();
         if (gHidEnable && native_legacy_retirement_calls > 0) {
-            if (void (*sink)(void *) = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
-                sink(gTouchHidCtx);
+            if (auto sink = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
+                sink(gTouchHidCtx, delivery);
             }
         }
         return true;
@@ -2567,7 +2569,6 @@ void touchBringupThread(void *, wait_result_t) {
 
     // 11. Poll the live matrix and service queued console actions on this
     // SPI thread. Keep console and stylus scratch off the main stack frame.
-    uint32_t prevCount = 0;
     uint32_t moveSeq = 0;
     bool desktopRecalDone = false;
     for (;;) {
@@ -2714,7 +2715,7 @@ void touchBringupThread(void *, wait_result_t) {
             s->baseReady = false;
             s->baseCount = 0;
             s->downStreak = 0;
-            prevCount = 0;
+            s->publisher = {};
             memset(s->baseFp, 0, sizeof(s->baseFp));
             opd2515_touch::resetHbpTracks(s->hbp);
             IOLog("OPD2515-TOUCH: desktop active (retire=%u) -> auto-recalibrating 32x48 baseline\n",
@@ -2809,7 +2810,6 @@ void touchBringupThread(void *, wait_result_t) {
             gHbpProtoVer = static_cast<uint32_t>(ph.proto);
             if (ph.hasReset) {
                 if (handleGoodixResetFlag(s)) {
-                    prevCount = 0u;
                     IOSleep(10);
                     continue;
                 }
@@ -2902,7 +2902,6 @@ void touchBringupThread(void *, wait_result_t) {
             }
             if (fh.hasReset) {
                 if (handleGoodixResetFlag(s)) {
-                    prevCount = 0u;
                     IOSleep(10);
                 }
                 continue;
@@ -3135,7 +3134,13 @@ void touchBringupThread(void *, wait_result_t) {
         const uint32_t valid = s->hbpOut.count;
         const uint32_t cancelMask = s->hbpOut.cancelMask;
 
-        if (valid > 0u || prevCount > 0u || cancelMask != 0u) {
+        // Wait for the first desktop frame so boot-text OLED noise cannot interrupt auto-login.
+        // Only consume a pending post-reset lift if the HID sink can receive it.
+        const bool hidEnabled = gHidEnable && native_legacy_retirement_calls > 0;
+        const auto sink = hidEnabled ? __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE) : nullptr;
+        const uint32_t prevCount = s->publisher.prevCount;
+        const auto delivery = s->publisher.sample(valid, cancelMask, s->hbpOut.activeInternalCount, sink != nullptr);
+        if (delivery != opd2515_touch::TouchDelivery::Idle) {
             gTouchEvents = gTouchEvents + 1;
             gTouchValid = gTouchValid + 1;
             gLastCnt = valid;
@@ -3160,13 +3165,7 @@ void touchBringupThread(void *, wait_result_t) {
             __asm__ volatile("dmb ish" ::: "memory");
             opd2515_touch_seq = opd2515_touch_seq + 1;
 
-            // Gate live HID dispatch until WindowServer has presented at least 1 desktop frame
-            // so boot-text OLED scan noise never interrupts macOS auto-login.
-            if (gHidEnable && native_legacy_retirement_calls > 0) {
-                if (void (*sink)(void *) = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
-                    sink(gTouchHidCtx);
-                }
-            }
+            if (sink) sink(gTouchHidCtx, delivery);
 
             uint32_t rl = gRawLog;
             if (rl >= 1 && gLogBudget > 0 && (valid != prevCount || cancelMask != 0u || (valid > 0u && (++moveSeq % 6u) == 0))) {
@@ -3181,11 +3180,8 @@ void touchBringupThread(void *, wait_result_t) {
                     sm8845_usbcon_printf("[touch] FINGER UP (n=0 cm=0x%x)\r\n", cancelMask);
                 }
             }
-            prevCount = valid;
-        } else {
-            if (gHidEnable && native_legacy_retirement_calls > 0) {
-                opd2515_touch_hid_tick();
-            }
+        } else if (hidEnabled) {
+            opd2515_touch_hid_tick();
         }
         // Wake up ~2 ms before the next 120 Hz (8333 us) frame boundary anchored to spiT0 so
         // the 20 us short-header poll catches the very moment GT9966 raises 0x80!

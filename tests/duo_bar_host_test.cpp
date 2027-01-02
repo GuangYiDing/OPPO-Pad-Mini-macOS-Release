@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include "../board/opd2515/package/Opd2515DuoBarProto.h"
 #include "../board/opd2515/package/Opd2515OrientProto.h"
+#include "../board/opd2515/package/Opd2515TouchProto.h"
 
 static int gFailures = 0;
 
@@ -14,8 +15,48 @@ static int gFailures = 0;
     } \
 } while (0)
 
+static void testResetWhileHeld() {
+    using namespace opd2515_duo;
+    using opd2515_touch::TouchDelivery;
+    opd2515_touch::TouchPublisher publisher;
+    TouchStream stream;
+    DuoBarTouchRing ring = {};
+    auto deliver = [&](TouchDelivery delivery, uint32_t contacts, uint32_t cancelMask) {
+        if (delivery == TouchDelivery::Idle) return;
+        dispatchBarTouch(contacts, cancelMask, delivery == TouchDelivery::CancelOnly, [&](uint32_t count) {
+            if (stream.advance(count)) writeTouchRingFrame(&ring, count, nullptr, nullptr, nullptr, 120, 0);
+        });
+    };
+
+    deliver(publisher.sample(1, 0, 1), 1, 0);
+    deliver(publisher.reset(), 0, 0x1f);
+    CHECK(ring.writeSeq == 2 && ring.frames[2].contacts[0].reserved, "reset sends only a cancellation");
+    deliver(publisher.sample(1, 0, 1), 1, 0);
+    CHECK(ring.writeSeq == 2, "held finger cannot press again after reset");
+    deliver(publisher.sample(2, 0, 2), 2, 0);
+    deliver(publisher.sample(1, 0, 1), 2, 0); // desktop contact inhibits the strip
+    CHECK(ring.writeSeq == 2, "multiple fingers and desktop contacts keep the gesture cancelled");
+    deliver(publisher.reset(), 0, 0x1f);
+    initTouchRing(&ring);
+    resumeTouch(stream, ring, 120);
+    CHECK(ring.writeSeq == 1 && ring.frames[1].contacts[0].reserved, "new session inherits cancellation");
+    deliver(publisher.sample(0, 0, 1), 0, 0);
+    CHECK(stream.cancelled, "a tracked finger still being debounced is not a lift");
+    deliver(publisher.sample(0, 0, 0), 0, 0);
+    CHECK(ring.writeSeq == 2 && ring.frames[2].count == 0 && !stream.down, "first real empty sample re-arms");
+    deliver(publisher.sample(1, 0, 1), 1, 0);
+    CHECK(ring.writeSeq == 3 && ring.frames[3].count == 1, "fresh tap after reset reaches the new session");
+    deliver(publisher.sample(0, 0x1f, 5), 0, 0x1f);
+    CHECK(!stream.down && ring.writeSeq == 5, "ordinary sampled slot cancellation still ends the gesture");
+    deliver(publisher.reset(), 0, 0x1f);
+    deliver(publisher.sample(1, 0, 1), 1, 0);
+    CHECK(ring.writeSeq == 6 && ring.frames[6].count == 1, "an idle reset cannot swallow a new press");
+}
+
 int main() {
     using namespace opd2515_duo;
+
+    testResetWhileHeld();
 
     // 1. Parameter sanitization & split geometry
     CHECK(sanitizeDuoBarPx(0u, 1680u, 2520u) == 0u, "0 disables duo bar");

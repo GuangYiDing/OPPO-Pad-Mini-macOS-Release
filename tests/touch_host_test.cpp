@@ -1478,6 +1478,28 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
         assert(h.seqTag == rdLe16(colZero + 14u));
     }
 
+    // Both reset header paths cancel all HID slots, even with no sampled contacts.
+    {
+        TouchPublisher publisher;
+        assert(publisher.sample(0, 0, 0) == TouchDelivery::Idle);
+        assert(publisher.sample(1, 0, 1) == TouchDelivery::Sample);
+        assert(publisher.reset() == TouchDelivery::CancelOnly);
+        assert(publisher.sample(0, 0, 1) == TouchDelivery::Idle);
+        assert(publisher.sample(0, 0, 0, false) == TouchDelivery::Idle);
+        assert(publisher.sample(0, 0, 0) == TouchDelivery::Sample);
+        assert(publisher.sample(0, 0, 0) == TouchDelivery::Idle);
+        // A measured cancellation can have the same mask as a reset.
+        assert(publisher.sample(0, 0x1f, 5) == TouchDelivery::Sample);
+        assert(publisher.sample(2, 0, 2) == TouchDelivery::Sample);
+        assert(publisher.sample(1, 2, 2) == TouchDelivery::Sample);
+        assert(publisher.sample(0, 0, 0) == TouchDelivery::Sample);
+        assert(publisher.sample(0, 0, 0) == TouchDelivery::Idle);
+        assert(publisher.reset() == TouchDelivery::CancelOnly);
+        assert(publisher.sample(1, 0, 1) == TouchDelivery::Sample);
+        assert(publisher.sample(0, 1, 1) == TouchDelivery::CancelOnly);
+        assert(publisher.sample(0, 0, 0) == TouchDelivery::Sample);
+    }
+
     // 19d. GT9966 IC reset status classification (@ 0x10274)
     {
         assert(classifyGoodixResetEvent(nullptr).kind == kGoodixResetNone);
