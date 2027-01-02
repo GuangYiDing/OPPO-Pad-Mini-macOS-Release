@@ -5,9 +5,10 @@ import IOKit.hidsystem
 
 @MainActor
 enum DuoShortcutSender {
-    static func perform(_ button: DuoDesktopButton, modifiers: DuoModifierPanel) {
+    static func perform(_ button: DuoDesktopButton, modifiers: DuoModifierPanel, expectedPid: pid_t? = nil) {
         guard !IsSecureEventInputEnabled(), !OPDCurtainLockController.shared.isLocked,
-              let app = NSWorkspace.shared.frontmostApplication else { return }
+              let app = NSWorkspace.shared.frontmostApplication,
+              expectedPid == nil || app.processIdentifier == expectedPid else { return }
         let latched = modifiers.consume(for: app.processIdentifier, escape: button == .escape)
         func key(_ code: Int, _ flags: CGEventFlags = []) {
             KeySender.sendKey(CGKeyCode(code), flags: flags.union(latched), targetPid: app.processIdentifier)

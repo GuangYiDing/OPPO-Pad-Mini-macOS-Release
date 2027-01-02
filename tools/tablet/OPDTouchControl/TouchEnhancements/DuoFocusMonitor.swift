@@ -217,14 +217,16 @@ final class DuoFocusMonitor {
 
     /// Re-read AX before dispatch. Ignore a late reply once the monitor
     /// has stopped or another notification has superseded the request.
-    func revalidate(_ perform: @escaping @MainActor (DuoFocusSnapshot) -> Void) {
-        guard let app = snapshot?.app, confirmFrontApp(app) else { return }
-        let expected = revision
+    func revalidate(expectedRevision: UInt64? = nil, _ perform: @escaping @MainActor (DuoFocusSnapshot) -> Void) {
+        let expected = expectedRevision ?? revision
+        guard revision == expected, let app = snapshot?.app, confirmFrontApp(app) else { return }
         queue.async { [weak self] in
             let current = DuoFocusAX.read(app)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.revision == expected else { return }
-                guard let current, current == self.snapshot, self.frontApp() == app else {
+                guard self.frontApp() == app,
+                      self.state.revalidate(expectedRevision: expected, liveSnapshot: current),
+                      let current else {
                     self.focusChanged()
                     return
                 }

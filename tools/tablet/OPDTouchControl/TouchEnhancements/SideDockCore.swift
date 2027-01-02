@@ -214,6 +214,18 @@ enum DuoDesktopButton: String, CaseIterable, Hashable, Sendable {
         default: return nil
         }
     }
+
+    /// Shortcuts that send keystrokes to the focused input target must revalidate
+    /// live AX focus before dispatch.
+    var requiresFocusRevalidation: Bool {
+        switch self {
+        case .escape, .tab, .enter, .backspace, .space,
+             .copy, .paste, .cut, .undo, .redo, .selectAll:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 /// Workspace/AX notifications invalidate a press immediately, even if both
@@ -232,6 +244,30 @@ struct DuoFocusState<Snapshot: Equatable> {
         revision &+= 1
         snapshot = next
         return true
+    }
+
+    /// Revalidate a focus-sensitive dispatch right before sending input.
+    /// Rejects dispatch if the revision moved, no target was captured, the live AX
+    /// read failed (`nil`), or the live target differs from the captured snapshot.
+    /// On a target mismatch or read failure at the expected revision, invalidates
+    /// the stale cached snapshot.
+    mutating func revalidate(expectedRevision: UInt64, liveSnapshot: Snapshot?) -> Bool {
+        guard revision == expectedRevision else { return false }
+        guard let captured = snapshot, let liveSnapshot, liveSnapshot == captured else {
+            invalidate()
+            return false
+        }
+        return true
+    }
+
+    mutating func validateDispatch(
+        for button: DuoDesktopButton,
+        expectedRevision: UInt64,
+        readLiveSnapshot: () -> Snapshot?
+    ) -> Bool {
+        guard revision == expectedRevision else { return false }
+        guard button.requiresFocusRevalidation else { return true }
+        return revalidate(expectedRevision: expectedRevision, liveSnapshot: readLiveSnapshot())
     }
 }
 

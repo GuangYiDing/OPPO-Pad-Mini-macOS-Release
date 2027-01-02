@@ -264,6 +264,55 @@ struct SideDockCoreTest {
               press.holdElapsed(allowHold: true, revision: focus.revision, now: 3) == .shortcut(.modifiers) &&
               press.lift(revision: focus.revision, allowHold: true, now: 3) == nil,
               "without scenes, sliding restarts the hold timer and fires the new key exactly once")
+
+        // Pre-dispatch focus revalidation for target-dependent fixed shortcuts and More commands
+        // when the app emits no AX focus notification and the 2s fallback poll has not fired yet.
+        for targetButton in [DuoDesktopButton.paste, .cut, .backspace, .enter, .copy, .undo, .redo, .selectAll, .escape, .tab, .space] {
+            check(targetButton.requiresFocusRevalidation, "\(targetButton) must require focus revalidation")
+            var delayed = DuoFocusState<Int>()
+            _ = delayed.update(101) // Field A
+            let pressRev = delayed.revision
+            var held = DuoBarTouchPress()
+            _ = held.update(id: 10, hit: .shortcut(targetButton), revision: pressRev)
+            // Focus moves from field A (101) to field B (102) without calling delayed.update(_:).
+            let lifted = held.lift(revision: delayed.revision)
+            check(lifted == .shortcut(targetButton), "cached revision alone does not catch silent focus change")
+            let allowedChanged = delayed.validateDispatch(for: targetButton, expectedRevision: pressRev) { 102 }
+            check(!allowedChanged && delayed.revision != pressRev && delayed.snapshot == nil,
+                  "\(targetButton) must not dispatch when live focus silently moved to another field")
+
+            // Simulate AX read failure (nil) during pre-dispatch revalidation.
+            _ = delayed.update(101)
+            let readFailRev = delayed.revision
+            let allowedFailedRead = delayed.validateDispatch(for: targetButton, expectedRevision: readFailRev) { nil }
+            check(!allowedFailedRead && delayed.revision != readFailRev && delayed.snapshot == nil,
+                  "\(targetButton) must not dispatch when live AX focus read fails")
+
+            // Unchanged live focus still dispatches cleanly.
+            _ = delayed.update(101)
+            let stableRev = delayed.revision
+            let allowedStable = delayed.validateDispatch(for: targetButton, expectedRevision: stableRev) { 101 }
+            check(allowedStable && delayed.revision == stableRev && delayed.snapshot == 101,
+                  "\(targetButton) dispatches when live focus still matches captured field")
+
+            // Unknown initial focus (nil snapshot) fails closed.
+            var uninitialized = DuoFocusState<Int>()
+            let initRev = uninitialized.revision
+            check(!uninitialized.validateDispatch(for: targetButton, expectedRevision: initRev) { 101 },
+                  "\(targetButton) fails closed when no initial focus snapshot was captured")
+        }
+
+        // System-level / non-target shortcuts do not require live AX focus revalidation.
+        for systemButton in [DuoDesktopButton.spotlight, .missionControl, .showDesktop, .volumeUp, .playPause, .captureArea] {
+            check(!systemButton.requiresFocusRevalidation, "\(systemButton) does not depend on text input target")
+            var noFocus = DuoFocusState<Int>()
+            var readCount = 0
+            let allowed = noFocus.validateDispatch(for: systemButton, expectedRevision: noFocus.revision) {
+                readCount += 1
+                return nil
+            }
+            check(allowed && readCount == 0, "\(systemButton) dispatches without AX focus read")
+        }
     }
 
     @MainActor

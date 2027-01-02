@@ -766,7 +766,15 @@ final class OPDSideDockController: ObservableObject {
 
     func performShortcut(_ button: DuoDesktopButton) {
         guard canUseDesktopActions else { return }
-        DuoShortcutSender.perform(button, modifiers: modifiers)
+        guard button.requiresFocusRevalidation else {
+            DuoShortcutSender.perform(button, modifiers: modifiers)
+            return
+        }
+        let expectedRevision = focus.revision
+        focus.revalidate(expectedRevision: expectedRevision) { [weak self] snapshot in
+            guard let self, self.canUseDesktopActions else { return }
+            DuoShortcutSender.perform(button, modifiers: self.modifiers, expectedPid: snapshot.app.pid)
+        }
     }
 
     func toggleModifiers() {
