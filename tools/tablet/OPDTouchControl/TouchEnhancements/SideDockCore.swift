@@ -275,6 +275,18 @@ enum DuoHardwareBarMode: Equatable, Sendable {
     case lockScreen
 }
 
+/// Only valid CGSession samples advance the poller's lock history.
+struct DuoNativeUnlockWatch {
+    private(set) var wasLocked = false
+
+    mutating func shouldReconcile(onConsole: Bool, locked: Bool, nativeHosted: Bool) -> Bool {
+        defer { wasLocked = onConsole && locked }
+        // A notification can mount the keyboard between polls. Retry until the
+        // host leaves, even if a second CGSession read rejected the first edge.
+        return onConsole && !locked && (wasLocked || nativeHosted)
+    }
+}
+
 /// Pure mapping from Hot Curtain Lock state onto the hardware Duo bar's lock-screen
 /// hosting contract (`OPDSideDockController.syncLockScreenHost`). Mirrors the native
 /// Aqua lock-screen path: while curtain-locked the bar hosts the lock screen

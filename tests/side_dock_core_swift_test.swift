@@ -37,6 +37,7 @@ struct SideDockCoreTest {
         testHardwareBarSplitStatusLayout()
         testScenePress()
         testFocusWithoutScenes()
+        testNativeUnlockWatch()
         testCurtainLockHostPolicy()
         testLockScreenModeAndLifecyclePolicy()
         testBurnInPixelShift()
@@ -232,6 +233,27 @@ struct SideDockCoreTest {
               press.holdElapsed(allowHold: true, revision: focus.revision, now: 3) == .shortcut(.modifiers) &&
               press.lift(revision: focus.revision, allowHold: true, now: 3) == nil,
               "without scenes, sliding restarts the hold timer and fires the new key exactly once")
+    }
+
+    private static func testNativeUnlockWatch() {
+        var watch = DuoNativeUnlockWatch()
+        check(!watch.shouldReconcile(onConsole: true, locked: false, nativeHosted: false), "desktop starts idle")
+        // Lock notified and mounted between polls. The unlock notification had an inconclusive snapshot.
+        check(watch.shouldReconcile(onConsole: true, locked: false, nativeHosted: true),
+              "verified unlock clears a host mounted entirely between polls")
+        check(!watch.shouldReconcile(onConsole: true, locked: false, nativeHosted: false),
+              "cleanup stops after the keyboard has left lock space")
+        check(!watch.shouldReconcile(onConsole: true, locked: true, nativeHosted: true),
+              "a stale unlock while locked never tears down the keyboard")
+        check(watch.shouldReconcile(onConsole: true, locked: false, nativeHosted: true), "unlock edge detected")
+        // The callback's second query failed, leaving the keyboard hosted despite the consumed edge.
+        check(watch.shouldReconcile(onConsole: true, locked: false, nativeHosted: true),
+              "retry on the next verified sample after a failed recheck")
+        check(!watch.shouldReconcile(onConsole: false, locked: false, nativeHosted: true),
+              "an off-console sample never tears down a native host")
+        check(!watch.shouldReconcile(onConsole: true, locked: true, nativeHosted: false)
+              && watch.shouldReconcile(onConsole: true, locked: false, nativeHosted: false),
+              "an ordinary falling edge still ends the lock cycle without a keyboard")
     }
 
     private static func testCurtainLockHostPolicy() {
