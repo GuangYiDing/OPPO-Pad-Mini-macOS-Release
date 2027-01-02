@@ -12,7 +12,7 @@ public enum OPDUpdaterConstants {
     public static let githubRepo = "GuangYiDing/OPPO-Pad-Mini-macOS-Release"
     public static let githubReleasesAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases"
     public static let githubCommitsAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commits"
-    public static let updaterVersion = "2.3.0"
+    public static let updaterVersion = "2.4.0"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "NCZGHKR266"
@@ -628,12 +628,13 @@ public struct OPDPendingCommitRecord: Codable, Equatable, Sendable {
     public var release: String
     public var gitSha: String
     public var stagedAt: String
+    public var stagedBootSession: String?
     public var pendingDir: String
     public var companions: [OPDOtaCompanion]
     public var companionTrustBindings: [String: String]
 
     enum CodingKeys: String, CodingKey {
-        case release, gitSha, stagedAt, pendingDir, companions, companionTrustBindings
+        case release, gitSha, stagedAt, stagedBootSession, pendingDir, companions, companionTrustBindings
     }
 
     public init(from decoder: Decoder) throws {
@@ -641,6 +642,7 @@ public struct OPDPendingCommitRecord: Codable, Equatable, Sendable {
         release = try c.decode(String.self, forKey: .release)
         gitSha = try c.decode(String.self, forKey: .gitSha)
         stagedAt = try c.decode(String.self, forKey: .stagedAt)
+        stagedBootSession = try c.decodeIfPresent(String.self, forKey: .stagedBootSession)
         pendingDir = try c.decode(String.self, forKey: .pendingDir)
         companions = try c.decode([OPDOtaCompanion].self, forKey: .companions)
         companionTrustBindings = try c.decodeIfPresent([String: String].self, forKey: .companionTrustBindings) ?? [:]
@@ -650,6 +652,7 @@ public struct OPDPendingCommitRecord: Codable, Equatable, Sendable {
         release: String,
         gitSha: String,
         stagedAt: String,
+        stagedBootSession: String? = nil,
         pendingDir: String,
         companions: [OPDOtaCompanion],
         companionTrustBindings: [String: String] = [:]
@@ -657,9 +660,18 @@ public struct OPDPendingCommitRecord: Codable, Equatable, Sendable {
         self.release = release
         self.gitSha = gitSha
         self.stagedAt = stagedAt
+        self.stagedBootSession = stagedBootSession
         self.pendingDir = pendingDir
         self.companions = companions
         self.companionTrustBindings = companionTrustBindings
+    }
+
+    func stagedDuringBoot(session: String?, bootTime: Date, now: Date = Date()) -> Bool {
+        if let stagedBootSession, let session { return stagedBootSession == session }
+        // A 2.3 daemon recorded whole seconds without a boot ID. A clock reset
+        // can put that timestamp after the current boot's entire time window.
+        guard let date = ISO8601DateFormatter().date(from: stagedAt) else { return false }
+        return date.timeIntervalSince1970 >= floor(bootTime.timeIntervalSince1970) && date <= now
     }
 }
 
@@ -846,6 +858,81 @@ enum OPDJobActivation {
     }
 }
 
+public struct OPDPendingPromotionRecord: Codable, Equatable, Sendable {
+    public var targetRelease: String
+    public var targetGitSha: String
+    public var startedAt: String
+    public var verified: Bool
+
+    public init(
+        targetRelease: String,
+        targetGitSha: String,
+        startedAt: String,
+        verified: Bool = false
+    ) {
+        self.targetRelease = targetRelease
+        self.targetGitSha = targetGitSha
+        self.startedAt = startedAt
+        self.verified = verified
+    }
+
+    private static func normalizedIdentifier(_ value: String?) -> String? {
+        guard let raw = value else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.caseInsensitiveCompare("unknown") == .orderedSame {
+            return nil
+        }
+        return trimmed
+    }
+
+    public func matchesRunningKernel(_ buildInfo: OPDBuildInfo) -> Bool {
+        guard let targetRel = Self.normalizedIdentifier(targetRelease),
+              let runningRel = Self.normalizedIdentifier(buildInfo.release),
+              runningRel == targetRel else {
+            return false
+        }
+        guard let targetGit = Self.normalizedIdentifier(targetGitSha) else {
+            return true
+        }
+        guard let runningGit = Self.normalizedIdentifier(buildInfo.git) else {
+            return false
+        }
+        return runningGit.hasPrefix(targetGit) || targetGit.hasPrefix(runningGit)
+    }
+
+    public func confirmsPreviousStable(
+        _ buildInfo: OPDBuildInfo,
+        snapshot: OPDCompanionRollbackSnapshot
+    ) -> Bool {
+        guard !verified else { return false }
+        guard !matchesRunningKernel(buildInfo) else { return false }
+        guard let prevRelease = Self.normalizedIdentifier(snapshot.previousRelease),
+              let runningRelease = Self.normalizedIdentifier(buildInfo.release),
+              runningRelease == prevRelease else {
+            return false
+        }
+        guard let normTargetRelease = Self.normalizedIdentifier(targetRelease) else {
+            return false
+        }
+        if let prevGit = Self.normalizedIdentifier(snapshot.previousGitSha) {
+            guard let runningGit = Self.normalizedIdentifier(buildInfo.git),
+                  runningGit.hasPrefix(prevGit) || prevGit.hasPrefix(runningGit) else {
+                return false
+            }
+            if normTargetRelease == prevRelease {
+                guard let normTargetGit = Self.normalizedIdentifier(targetGitSha),
+                      !prevGit.hasPrefix(normTargetGit),
+                      !normTargetGit.hasPrefix(prevGit) else {
+                    return false
+                }
+            }
+            return true
+        }
+        // Without a previous git SHA, only a distinct release tag proves Stable is still old.
+        return normTargetRelease != prevRelease
+    }
+}
+
 public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
     public var pendingCommit: OPDPendingCommitRecord?
     public var lastRollback: OPDRollbackRecord?
@@ -856,6 +943,8 @@ public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
     public var pendingReload: Set<String>?
     // Pre-commit snapshot of installed companions so rollback() after commitPending() restores stable companions cleanly.
     public var companionRollbackSnapshot: OPDCompanionRollbackSnapshot?
+    // Persisted across promote-stable so fsck or receipt-save failures never let the next Stable boot restore an obsolete snapshot.
+    public var pendingPromotion: OPDPendingPromotionRecord?
 
     public mutating func recordInstalled(_ hashes: [String: String]) {
         installedCompanionSha256.merge(hashes) { _, new in new }
@@ -876,7 +965,8 @@ public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
         lastCommittedRelease: String? = nil,
         lastCommittedGitSha: String? = nil,
         installedCompanionSha256: [String: String] = [:],
-        companionRollbackSnapshot: OPDCompanionRollbackSnapshot? = nil
+        companionRollbackSnapshot: OPDCompanionRollbackSnapshot? = nil,
+        pendingPromotion: OPDPendingPromotionRecord? = nil
     ) {
         self.pendingCommit = pendingCommit
         self.lastRollback = lastRollback
@@ -884,6 +974,7 @@ public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
         self.lastCommittedGitSha = lastCommittedGitSha
         self.installedCompanionSha256 = installedCompanionSha256
         self.companionRollbackSnapshot = companionRollbackSnapshot
+        self.pendingPromotion = pendingPromotion
     }
 }
 
@@ -1627,15 +1718,145 @@ public enum OPDDiffPlanner {
 
 // MARK: - Dual-Slot unixnu.toml Safe Surgical Patcher
 
+enum OPDDuoBarSlot: String, Codable, Sendable {
+    case stable, next
+
+    init?(boot: String, guardInfo: OPDBootGuardInfo, defaultEntry: String = "") {
+        guard boot == "esp", guardInfo.sdamOk else { return nil }
+        if !guardInfo.raw.isEmpty {
+            let tokens = guardInfo.raw.split(whereSeparator: \.isWhitespace)
+            for field in ["sdam", "state", "slot"] {
+                let values = tokens.filter { $0.hasPrefix(field + "=") }
+                guard values.count == 1, let value = values.first, value.count > field.count + 1 else { return nil }
+            }
+        }
+        // A manual choice or fallback takes precedence over the configured default.
+        if guardInfo.state == "valid" {
+            self.init(rawValue: guardInfo.slot)
+            return
+        }
+        // Promotion and rollback both select Stable and clear Boot Guard before returning.
+        guard guardInfo.state == "empty", guardInfo.slot == "none",
+              defaultEntry == "macos-stable" else { return nil }
+        self = .stable
+    }
+}
+
+enum OPDESPMountLookup {
+    enum Failure: Error { case invalidListing }
+
+    static func path(for dev: String, required: Bool, listing: () throws -> String) throws -> String? {
+        let output: String
+        do { output = try listing() }
+        catch {
+            if required { throw error }
+            return nil
+        }
+        if required && !output.contains(" on /") { throw Failure.invalidListing }
+        for line in output.split(whereSeparator: \.isNewline) {
+            // Match the complete device token even if the rest of its row was truncated.
+            guard let device = line.split(maxSplits: 1, whereSeparator: \.isWhitespace).first,
+                  device == dev else { continue }
+            let prefix = dev + " on "
+            guard line.hasPrefix(prefix + "/"), line.hasSuffix(")"),
+                  let end = line.range(of: " (", options: .backwards),
+                  line.distance(from: line.startIndex, to: end.lowerBound) > prefix.count else {
+                if required { throw Failure.invalidListing }
+                continue
+            }
+            return String(line[..<end.lowerBound].dropFirst(prefix.count))
+        }
+        return nil
+    }
+}
+
+enum OPDEspLeaseRelock {
+    // A verified write is durable even if revoking the lease fails. Retry the
+    // revocation once, then record the write before reporting any relock error.
+    static func finish(
+        verificationError: Error?,
+        relock: () -> Int32,
+        onVerifiedWrite: () throws -> Void,
+        makeLeaseError: (String) -> Error
+    ) throws {
+        let rc = relock()
+        var relockFailure: String?
+        if rc != 0 {
+            let retry = relock()
+            let result = retry == 0 ? "retry succeeded" : "retry errno=\(retry)"
+            relockFailure = "relock errno=\(rc), \(result)"
+        }
+        do {
+            if let verificationError { throw verificationError }
+            try onVerifiedWrite()
+        } catch {
+            guard let relockFailure else { throw error }
+            throw makeLeaseError("\(relockFailure). \(error.localizedDescription)")
+        }
+        if let relockFailure {
+            throw makeLeaseError("write verified, \(relockFailure)")
+        }
+    }
+
+    // Route mount failures through the same relock retry and error reporting path
+    // instead of letting a defer silently discard revocation failures.
+    static func runMounted<T>(
+        writable: Bool,
+        mount: () throws -> Void,
+        relock: () -> Int32,
+        makeLeaseError: (String) -> Error,
+        body: () throws -> T
+    ) throws -> T {
+        do {
+            try mount()
+        } catch {
+            if writable {
+                try finish(
+                    verificationError: error,
+                    relock: relock,
+                    onVerifiedWrite: {},
+                    makeLeaseError: makeLeaseError
+                )
+            }
+            throw error
+        }
+        return try body()
+    }
+}
+
+struct OPDDuoBarChange: Sendable {
+    let enabled: Bool
+    let slot: OPDDuoBarSlot
+    let deadline: TimeInterval
+
+    func permits(_ current: OPDDuoBarSlot, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        slot == current && deadline > now && deadline - now <= 30
+    }
+}
+
+struct OPDDuoBarStatus: Codable, Equatable, Sendable {
+    let slot: OPDDuoBarSlot
+    let enabled: Bool
+    let active: Bool
+
+    // A missing field identifies a daemon that cannot enforce slot-bound writes.
+    var checkedWrites: Bool? = true
+    var needsRestart: Bool { enabled != active }
+}
+
 public enum OPDUnixnuTomlError: Error, LocalizedError, Equatable {
     case missingBootSection
     case missingEntry(String)
     case missingArgsLine(String)
+    case ambiguousEntry(String)
+    case argsTooLong
     case nonPlainBootArgs
     case dataReset
 
     public var errorDescription: String? {
         switch self {
+        case .argsTooLong: return "Boot arguments exceed the DarwinBoot command line limit"
+        case .ambiguousEntry(let id): return "Ambiguous unixnu.toml entry: \(id)"
         case .nonPlainBootArgs: return "Expected plain, unescaped XNU boot arguments for upgrade"
         case .dataReset: return "Refusing data-reset during upgrade: it can erase SHNGDATA. Use a non-install image."
         case .missingBootSection: return "unixnu.toml missing [boot] section"
@@ -1669,7 +1890,7 @@ public enum OPDUnixnuToml {
 
     private static func unquote(_ raw: String) -> String {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.count >= 2 && s.hasPrefix("\"") && s.hasSuffix("\"") {
+        if s.count >= 2 && (s.first == "\"" || s.first == "'") && s.last == s.first {
             return String(s.dropFirst().dropLast())
         }
         return s
@@ -1730,6 +1951,122 @@ public enum OPDUnixnuToml {
         return res
     }
 
+    private static func isDuoBarToken(_ token: Substring) -> Bool {
+        token == "duo-bar-px" || token.hasPrefix("duo-bar-px=")
+    }
+
+    static func duoBarPixels(in args: String) -> Int? {
+        // Mirror sanitizeDuoBarPx in Opd2515DuoBarProto.h, including the 1 MiB buffer limit.
+        guard let token = args.split(whereSeparator: \.isWhitespace).last(where: isDuoBarToken) else { return nil }
+        let value = token.dropFirst("duo-bar-px=".count).lowercased()
+        let px: Int?
+        if value.hasPrefix("0x") { px = Int(value.dropFirst(2), radix: 16) }
+        else if value.hasPrefix("0b") { px = Int(value.dropFirst(2), radix: 2) }
+        else { px = Int(value, radix: value.hasPrefix("0") ? 8 : 10) }
+        guard let px, (64...152).contains(px), px.isMultiple(of: 8) else { return nil }
+        return px
+    }
+
+    private static func withDuoBarPixels(_ pixels: Int?, in args: String) throws -> String {
+        try validateUpgradeArgs(args)
+        var result = ""
+        var start = args.startIndex
+        for token in args.split(whereSeparator: \.isWhitespace) where isDuoBarToken(token) {
+            var end = token.startIndex
+            if end > start { end = args.index(before: end) }
+            result += args[start..<end]
+            start = token.endIndex
+        }
+        result += args[start...]
+        if start != args.startIndex { result = result.trimmingCharacters(in: .whitespaces) }
+        if let pixels {
+            if !result.isEmpty { result += " " }
+            result += "duo-bar-px=\(pixels)"
+        }
+        // An explicit zero keeps a previously non-empty Next entry promotable.
+        if result.isEmpty && start != args.startIndex { result = "duo-bar-px=0" }
+        // Leave room for the board's boot-time suffix and terminator.
+        guard result.utf8.count < 1020 else { throw OPDUnixnuTomlError.argsTooLong }
+        return result
+    }
+
+    // Keep the original String indices so a toggle can replace only the quoted value,
+    // without rewriting [boot], comments, line endings, or the other slot.
+    static func entryArgs(in text: String, id: String) throws -> Substring {
+        var inEntry = false
+        var entryID: Substring?
+        var argsLines: [Substring] = []
+        var match: Substring?
+
+        func plainValue(_ line: Substring, key: String) throws -> Substring {
+            let delimiter: Character = line.first(where: { $0 == "\"" || $0 == "'" }) ?? "\""
+            let fields = line.split(separator: delimiter, maxSplits: 2, omittingEmptySubsequences: false)
+            guard fields.count == 3, fields[0].filter({ !$0.isWhitespace }) == key + "=" else {
+                throw OPDUnixnuTomlError.nonPlainBootArgs
+            }
+            let suffix = fields[2].drop(while: \.isWhitespace)
+            guard (suffix.isEmpty || suffix.hasPrefix("#")), !fields[1].contains("\\") else {
+                throw OPDUnixnuTomlError.nonPlainBootArgs
+            }
+            return fields[1]
+        }
+
+        func finishEntry() throws {
+            if let entryID, entryID == id {
+                guard match == nil else { throw OPDUnixnuTomlError.ambiguousEntry(id) }
+                guard let line = argsLines.first else { throw OPDUnixnuTomlError.missingArgsLine(id) }
+                guard argsLines.count == 1 else { throw OPDUnixnuTomlError.ambiguousEntry(id) }
+                match = try plainValue(line, key: "args")
+            }
+            entryID = nil
+            argsLines.removeAll(keepingCapacity: true)
+        }
+
+        for line in text.split(whereSeparator: \.isNewline) {
+            let s = line.trimmingCharacters(in: .whitespaces)
+            if s.hasPrefix("[") {
+                try finishEntry()
+                inEntry = s.prefix(while: { $0 != "#" }).trimmingCharacters(in: .whitespaces) == "[[entry]]"
+                continue
+            }
+            guard inEntry, let (key, _) = splitKeyVal(s), key == "id" || key == "args" else { continue }
+            if key == "id" {
+                guard entryID == nil else { throw OPDUnixnuTomlError.ambiguousEntry(id) }
+                entryID = try plainValue(line, key: key)
+            } else {
+                argsLines.append(line)
+            }
+        }
+        try finishEntry()
+        guard let match else { throw OPDUnixnuTomlError.missingEntry(id) }
+        return match
+    }
+
+    static func duoBar(_ existing: String, slot: OPDDuoBarSlot, liveArgs: String,
+                       enabled: Bool? = nil) throws -> (toml: String, status: OPDDuoBarStatus) {
+        let args = try entryArgs(in: existing, id: "macos-\(slot.rawValue)")
+        let saved = duoBarPixels(in: String(args))
+        let live = duoBarPixels(in: liveArgs)
+        let desired = enabled ?? (saved != nil)
+        let status = OPDDuoBarStatus(slot: slot, enabled: desired, active: live != nil)
+        guard enabled != nil else { return (existing, status) }
+        let width = desired ? (saved ?? live ?? 120) : nil
+        let updated = try withDuoBarPixels(width, in: String(args))
+        return (existing.replacingCharacters(in: args.startIndex..<args.endIndex, with: updated), status)
+    }
+
+    // The panel split belongs to the destination slot, even when promoting Next into Stable.
+    private static func patchKernel(_ existing: String, entryId: String, args: String) throws -> String {
+        let current = try entryArgs(in: existing, id: entryId)
+        let merged = try withDuoBarPixels(duoBarPixels(in: String(current)), in: args)
+        let updated = existing.replacingCharacters(in: current.startIndex..<current.endIndex, with: merged)
+        let patched = try patch(updated, defaultEntry: entryId)
+        guard try entryArgs(in: patched, id: entryId) == merged else {
+            throw OPDUnixnuTomlError.ambiguousEntry(entryId)
+        }
+        return patched
+    }
+
     /// Updates `[boot]` (`default`, enforcing `fallback = "macos-stable"` & `max_failures = 2`)
     /// and optionally updates ONLY `args = "..."` for `targetEntryId`.
     /// Leaves every other `[[entry]]` (including `macos-stable` during stage-next) untouched.
@@ -1744,7 +2081,9 @@ public enum OPDUnixnuToml {
     ) throws -> String {
         if let newArgs { try validateUpgradeArgs(newArgs) }
         let eol = existing.contains("\r\n") ? "\r\n" : "\n"
-        let rawLines = existing.components(separatedBy: eol)
+        // The boot header and entries can have different line endings after an ESP edit.
+        // Match parse() and entryArgs() so a key never consumes the following sections.
+        let rawLines = existing.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         var out: [String] = []
         out.reserveCapacity(rawLines.count + 5)
 
@@ -1779,7 +2118,8 @@ public enum OPDUnixnuToml {
             }
         }
 
-        for line in rawLines {
+        for rawLine in rawLines {
+            let line = String(rawLine)
             let s = line.trimmingCharacters(in: .whitespaces)
             if s.hasPrefix("[") {
                 if inBoot { flushBootKeys() }
@@ -1843,11 +2183,11 @@ public enum OPDUnixnuToml {
     }
 
     public static func patchForStageNext(_ existing: String, nextArgs: String) throws -> String {
-        try patch(existing, defaultEntry: "macos-next", targetEntryId: "macos-next", newArgs: nextArgs)
+        try patchKernel(existing, entryId: "macos-next", args: nextArgs)
     }
 
     public static func patchForPromoteStable(_ existing: String, stableArgs: String) throws -> String {
-        try patch(existing, defaultEntry: "macos-stable", targetEntryId: "macos-stable", newArgs: stableArgs)
+        try patchKernel(existing, entryId: "macos-stable", args: stableArgs)
     }
 
     public static func patchForRollback(_ existing: String) throws -> String {
@@ -1861,6 +2201,7 @@ public enum OPDCommitDecision: Equatable, Sendable {
     case noPending
     case commitNow
     case deferUntilTargetBoot
+    case completePromotion
     case recordRollbackAndKeepOld(reason: String)
     case restoreSnapshotOnStableRollback(reason: String)
 
@@ -1868,16 +2209,52 @@ public enum OPDCommitDecision: Equatable, Sendable {
         pending: OPDPendingCommitRecord?,
         buildInfo: OPDBuildInfo,
         bootGuard: OPDBootGuardInfo,
-        rollbackSnapshot: OPDCompanionRollbackSnapshot? = nil
+        rollbackSnapshot: OPDCompanionRollbackSnapshot? = nil,
+        pendingPromotion: OPDPendingPromotionRecord? = nil,
+        stagedDuringCurrentBoot: Bool = false
     ) -> OPDCommitDecision {
+        // Only the slot actually booted from the ESP can select a companion suite.
+        // A configured default or a Boot Guard record left over on RAMDisk cannot.
+        guard let slot = OPDDuoBarSlot(boot: buildInfo.boot, guardInfo: bootGuard) else {
+            return (pending == nil && pendingPromotion == nil) ? .noPending : .deferUntilTargetBoot
+        }
+        if slot == .stable, let promo = pendingPromotion {
+            if promo.matchesRunningKernel(buildInfo) {
+                return .completePromotion
+            }
+            if pending == nil {
+                if let snap = rollbackSnapshot,
+                   promo.confirmsPreviousStable(buildInfo, snapshot: snap) {
+                    if bootGuard.tripped {
+                        return .restoreSnapshotOnStableRollback(
+                            reason: OPDL10n.s(en: "Canary kernel \(snap.targetRelease) failed health confirmation (\(bootGuard.fails) failures); Boot Guard automatically rolled back to the stable slot and restored the previous companion suite.", zh: "试飞内核 \(snap.targetRelease) 未通过健康确认（失败 \(bootGuard.fails) 次），Boot Guard 已自动回退至稳定槽位并还原旧版随行套件。")
+                        )
+                    }
+                    if !bootGuard.pending {
+                        return .restoreSnapshotOnStableRollback(
+                            reason: OPDL10n.s(en: "Booted back into the stable slot (\(buildInfo.release)) before promoting \(snap.targetRelease); previous stable companion suite has been restored.", zh: "在升格 \(snap.targetRelease) 前已回退启动至稳定槽位（\(buildInfo.release)），已自动还原稳定槽位随行套件。")
+                        )
+                    }
+                }
+                return .deferUntilTargetBoot
+            }
+            if let snap = rollbackSnapshot, !promo.confirmsPreviousStable(buildInfo, snapshot: snap) {
+                return .deferUntilTargetBoot
+            }
+        }
+        // Restarting the daemon cannot prove a reboot, even if the staged kernel
+        // shares the running revision. Do not let this override .completePromotion.
+        if pending != nil && stagedDuringCurrentBoot {
+            return .deferUntilTargetBoot
+        }
         guard let p = pending else {
-            if let snap = rollbackSnapshot, buildInfo.boot == "esp" {
+            if let snap = rollbackSnapshot, slot == .stable {
                 if bootGuard.tripped {
                     return .restoreSnapshotOnStableRollback(
                         reason: OPDL10n.s(en: "Canary kernel \(snap.targetRelease) failed health confirmation (\(bootGuard.fails) failures); Boot Guard automatically rolled back to the stable slot and restored the previous companion suite.", zh: "试飞内核 \(snap.targetRelease) 未通过健康确认（失败 \(bootGuard.fails) 次），Boot Guard 已自动回退至稳定槽位并还原旧版随行套件。")
                     )
                 }
-                if bootGuard.slot == "stable" && !bootGuard.pending {
+                if !bootGuard.pending {
                     return .restoreSnapshotOnStableRollback(
                         reason: OPDL10n.s(en: "Booted back into the stable slot (\(buildInfo.release)) before promoting \(snap.targetRelease); previous stable companion suite has been restored.", zh: "在升格 \(snap.targetRelease) 前已回退启动至稳定槽位（\(buildInfo.release)），已自动还原稳定槽位随行套件。")
                     )
@@ -1885,17 +2262,17 @@ public enum OPDCommitDecision: Equatable, Sendable {
             }
             return .noPending
         }
-        let releaseMatch = !p.release.isEmpty && buildInfo.release == p.release
-        let gitMatch = p.gitSha.isEmpty || buildInfo.git.hasPrefix(p.gitSha) || p.gitSha.hasPrefix(buildInfo.git)
-        if releaseMatch && gitMatch {
-            return .commitNow
+        if slot == .next {
+            let releaseMatch = !p.release.isEmpty && buildInfo.release == p.release
+            let gitMatch = p.gitSha.isEmpty || buildInfo.git.hasPrefix(p.gitSha) || p.gitSha.hasPrefix(buildInfo.git)
+            return releaseMatch && gitMatch && !bootGuard.tripped ? .commitNow : .deferUntilTargetBoot
         }
         if bootGuard.tripped {
             return .recordRollbackAndKeepOld(
                 reason: OPDL10n.s(en: "New kernel \(p.release) failed to boot \(bootGuard.fails) consecutive times; Boot Guard automatically rolled back to the stable slot and kept the previous companion suite.", zh: "新内核 \(p.release) 连续启动失败 \(bootGuard.fails) 次，Boot Guard 已自动回退至稳定槽位，旧版随行套件已保留。")
             )
         }
-        if bootGuard.slot == "stable" && !bootGuard.pending {
+        if !bootGuard.pending {
             return .recordRollbackAndKeepOld(
                 reason: OPDL10n.s(en: "Currently rolled back to the stable slot (\(buildInfo.release)); the target kernel \(p.release) was not selected, and the previous companion kit was kept.", zh: "当前已回退至稳定槽位（\(buildInfo.release)），未切换到目标内核 \(p.release)，旧版随行套件已保留。")
             )

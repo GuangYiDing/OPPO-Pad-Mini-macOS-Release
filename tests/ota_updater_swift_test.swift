@@ -199,7 +199,187 @@ private func testDifferentialPlanner() {
     expect(offered(upToDate), "missing ESP component")
 }
 
+private func testDuoBarBootEntry() {
+    // Boot Guard records the entry UniXNU launched, even after a manual selection or fallback.
+    let next = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "next")
+    let stable = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "stable", tripped: true)
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: next) == .next, "booted Next")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: stable) == .stable, "fallback booted Stable")
+    expect(OPDDuoBarSlot(boot: "ramdisk", guardInfo: next) == nil, "ignore stale slots on RAM boot")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: OPDBootGuardInfo()) == nil, "no guessing a slot")
+    let cleared = OPDBootGuardInfo(sdamOk: true, state: "empty", slot: "none")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: cleared, defaultEntry: "macos-stable") == .stable,
+           "online promotion selects Stable immediately after clearing Boot Guard")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: next, defaultEntry: "macos-stable") == .next,
+           "a manual Next boot still takes precedence over the default")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: stable, defaultEntry: "macos-next") == .stable,
+           "a newly staged Next kernel must not override the active Stable entry")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: cleared, defaultEntry: "macos-next") == nil,
+           "staging does not prove Next is running")
+    expect(OPDDuoBarSlot(boot: "ramdisk", guardInfo: cleared, defaultEntry: "macos-stable") == nil,
+           "a default cannot select an entry on RAM boot")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: OPDBootGuardInfo(), defaultEntry: "macos-stable") == nil,
+           "missing hardware data cannot authorize a write")
+
+    let original = """
+    [boot]
+    default = "macos-stable"
+    max_failures = 5
+    [[entry]]
+    id = "macos-stable"
+    args = "-v cpus=8"
+    [[entry]]
+    id = "macos-next"
+      args = "debug=0 duo-bar-px=120 other-duo-bar-px=1" # keep
+    """.replacingOccurrences(of: "\n", with: "\r\n")
+    expect(OPDDuoBarSlot(boot: "esp", guardInfo: .parse("sdam=1"), defaultEntry: "macos-stable") == nil,
+           "incomplete guard cannot authorize Stable")
+    expect(OPDUnixnuToml.duoBarPixels(in: "duo-bar-px=120 duo-bar-px=0") == nil, "last width wins")
+    for value in ["0x78", "0170", "120"] {
+        expect(OPDUnixnuToml.duoBarPixels(in: "duo-bar-px=\(value)") == 120, "boot argument radix")
+    }
+    let escaped = original.replacingOccurrences(of: "debug=0 duo-bar", with: "debug=0\\tduo-bar")
+    expect((try? OPDUnixnuToml.duoBar(escaped, slot: .next, liveArgs: "")) == nil, "reject escaped Next before interpreting width")
+    expect((try? OPDUnixnuToml.patchForStageNext(escaped, nextArgs: "-v")) == nil, "never drop an escaped Next width")
+    let escapedStable = original.replacingOccurrences(of: "-v cpus=8", with: "-v\\tduo-bar-px=96")
+    expect((try? OPDUnixnuToml.patchForPromoteStable(escapedStable, stableArgs: "-v")) == nil, "reject ambiguous Stable width")
+    let only = original.replacingOccurrences(of: "debug=0 duo-bar-px=120 other-duo-bar-px=1", with: "duo-bar-px=120")
+    let singleOff = try! OPDUnixnuToml.duoBar(only, slot: .next, liveArgs: "", enabled: false)
+    expect((try? OPDUnixnuToml.entryArgs(in: singleOff.toml, id: "macos-next")) == "duo-bar-px=0", "Next remains promotable")
+    let large = original.replacingOccurrences(of: "-v cpus=8", with: String(repeating: "x", count: 1005))
+    expect((try? OPDUnixnuToml.duoBar(large, slot: .stable, liveArgs: "", enabled: true)) == nil, "1020 byte budget")
+    let rescue = #"""
+    [[entry]]
+    args = "label=\"rescue\""
+    id = "rescue"
+    """#
+    let extra = original + "\r\n" + rescue.replacingOccurrences(of: "\n", with: "\r\n")
+    let suffix = String(extra.dropFirst(original.count))
+    expect((try? OPDUnixnuToml.duoBar(extra, slot: .next, liveArgs: "", enabled: false))?.toml.hasSuffix(suffix) == true,
+           "rescue args must not block a Next write")
+    expect((try? OPDUnixnuToml.patchForStageNext(extra, nextArgs: "-v"))?.hasSuffix(suffix) == true,
+           "staging preserves an unrelated escaped argument")
+    expect((try? OPDUnixnuToml.patchForPromoteStable(extra, stableArgs: "-v"))?.hasSuffix(suffix) == true,
+           "promotion preserves an unrelated escaped argument")
+    let literal = extra.replacingOccurrences(of: "id = \"rescue\"", with: "id = 'rescue'")
+    let literalSuffix = String(literal.dropFirst(original.count))
+    expect((try? OPDUnixnuToml.duoBar(literal, slot: .next, liveArgs: "", enabled: false))?.toml.hasSuffix(literalSuffix) == true,
+           "literal rescue ID survives a toggle")
+    expect((try? OPDUnixnuToml.patchForStageNext(literal, nextArgs: "-v"))?.hasSuffix(literalSuffix) == true,
+           "literal rescue ID survives staging")
+    expect((try? OPDUnixnuToml.patchForPromoteStable(literal, stableArgs: "-v"))?.hasSuffix(literalSuffix) == true,
+           "literal rescue ID survives promotion")
+    let duplicateID = literal.replacingOccurrences(of: "'rescue'", with: "'macos-next'")
+    expect((try? OPDUnixnuToml.duoBar(duplicateID, slot: .next, liveArgs: "", enabled: true)) == nil,
+           "a literal ID cannot hide a duplicate target")
+    let dev = "/dev/disk3s17"
+    var leases = 0
+    for listing in [nil, "", "invalid", "/dev/disk1 on / (apfs)\n/dev/disk3s17 on /bad",
+                    "/dev/disk1 on / (apfs)\n/dev/disk3s17",
+                    "/dev/disk1 on / (apfs)\n/dev/disk3s17\ton /Volumes/EFI (msdos)",
+                    "/dev/disk1 on / (apfs)\n /dev/disk3s17 on /Volumes/EFI (msdos)",
+                    "/dev/disk3s17 on /Volumes/EFI (external) (msdos)"] as [String?] {
+        do {
+            let mounted = try OPDESPMountLookup.path(for: dev, required: true) {
+                guard let listing else { throw OPDESPMountLookup.Failure.invalidListing }
+                return listing
+            }
+            if mounted == nil { leases += 1 }
+        } catch {}
+    }
+    expect(leases == 0, "a failed or ambiguous mount query must not grant an ESP write lease")
+    let free = try! OPDESPMountLookup.path(for: dev, required: true) {
+        "/dev/disk1 on / (apfs)\n/dev/disk3s170 on /Volumes/Other (msdos)"
+    }
+    expect(free == nil, "valid mount table with no ESP mount")
+
+    // Mount failure with a write lease armed must retry relock and report relock + mount errors.
+    struct MockMountError: Error, LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+    for (relockFailures, expectedFragment) in [(0, "diskutil mount failed"), (1, "retry succeeded"), (2, "retry errno=5")] {
+        var remaining = relockFailures
+        var relockCalls = 0
+        var bodyRan = false
+        var caughtMessage = ""
+        do {
+            let _: Int = try OPDEspLeaseRelock.runMounted(
+                writable: true,
+                mount: { throw MockMountError(message: "diskutil mount failed") },
+                relock: {
+                    relockCalls += 1
+                    if remaining > 0 { remaining -= 1; return 5 }
+                    return 0
+                },
+                makeLeaseError: { MockMountError(message: "ESP RW lease failed: \($0)") },
+                body: { bodyRan = true; return 1 }
+            )
+            expect(false, "mount failure must throw")
+        } catch {
+            caughtMessage = error.localizedDescription
+        }
+        expect(!bodyRan, "body must not execute when mount fails")
+        expect(relockCalls == (relockFailures == 0 ? 1 : 2),
+               "mount failure must invoke relock once on success or twice on retry (got \(relockCalls))")
+        expect(caughtMessage.contains("diskutil mount failed"), "mount error must remain visible: \(caughtMessage)")
+        expect(caughtMessage.contains(expectedFragment), "relock result must be visible: \(caughtMessage)")
+        if relockFailures > 0 {
+            expect(caughtMessage.contains("relock errno=5"), "initial relock errno must be reported: \(caughtMessage)")
+        }
+    }
+    // Verified write with relock failure still runs onVerifiedWrite before throwing.
+    var verifiedWriteRan = false
+    var verifiedFailures = 1
+    var verifiedRelockCalls = 0
+    do {
+        try OPDEspLeaseRelock.finish(
+            verificationError: nil,
+            relock: {
+                verifiedRelockCalls += 1
+                if verifiedFailures > 0 { verifiedFailures -= 1; return 5 }
+                return 0
+            },
+            onVerifiedWrite: { verifiedWriteRan = true },
+            makeLeaseError: { MockMountError(message: $0) }
+        )
+        expect(false, "relock failure after verified write must throw")
+    } catch {
+        expect(verifiedWriteRan, "onVerifiedWrite must run before reporting relock failure")
+        expect(verifiedRelockCalls == 2, "relock must retry once")
+        expect(error.localizedDescription.contains("write verified, relock errno=5, retry succeeded"),
+               "verified write relock error must report retry result: \(error.localizedDescription)")
+    }
+    let change = OPDDuoBarChange(enabled: true, slot: .next, deadline: 30)
+    expect(change.permits(.next, now: 5), "fresh Next request")
+    expect(!change.permits(.stable, now: 5), "slot changed during authorization")
+    expect(!change.permits(.next, now: 30), "expired request cannot write")
+    let live = "debug=0 duo-bar-px=120"
+    let off = try! OPDUnixnuToml.duoBar(original, slot: .next, liveArgs: live, enabled: false)
+    expect(off.toml == original.replacingOccurrences(of: " duo-bar-px=120", with: ""),
+           "only remove the Next token, preserving boot keys, Stable, comments and CRLF")
+    expect(!off.status.enabled && off.status.needsRestart, "pending full panel")
+    let read = try! OPDUnixnuToml.duoBar(off.toml, slot: .next, liveArgs: live)
+    expect(read.status == off.status && read.toml == off.toml, "reopening shows the saved setting")
+    let on = try! OPDUnixnuToml.duoBar(off.toml, slot: .next, liveArgs: live, enabled: true)
+    expect(on.status.enabled && !on.status.needsRestart, "cancel before reboot")
+    let again = try! OPDUnixnuToml.duoBar(on.toml, slot: .next, liveArgs: live, enabled: true)
+    expect(again.toml == on.toml, "retry does not duplicate the token")
+    let other = original.replacingOccurrences(of: "default = \"macos-stable\"", with: "default = \"macos-next\"")
+    let enable = try! OPDUnixnuToml.duoBar(other, slot: .stable, liveArgs: "-v", enabled: true)
+    expect(enable.toml == other.replacingOccurrences(of: "cpus=8", with: "cpus=8 duo-bar-px=120"),
+           "enable Stable without changing default or Next")
+    expect(enable.status.needsRestart && !enable.status.active, "pending strip on Stable")
+    for invalid in [original + "\r\n" + original, original.replacingOccurrences(of: "cpus=8", with: "data-reset=1"),
+                    original.replacingOccurrences(of: "macos-stable", with: "unknown"),
+                    original.replacingOccurrences(of: "cpus=8", with: String(repeating: "x", count: 1010))] {
+        expect((try? OPDUnixnuToml.duoBar(invalid, slot: .stable, liveArgs: "", enabled: true)) == nil,
+               "reject ambiguous, unsafe, missing and oversized entries")
+    }
+}
+
 private func testDualSlotUnixnuTomlPatcher() {
+    testDuoBarBootEntry()
     let orig = """
     version = 1
 
@@ -266,6 +446,38 @@ private func testDualSlotUnixnuTomlPatcher() {
     expect(pr.defaultEntry == "macos-stable", "rollback restores default=macos-stable")
     expect(pr.bootGuardPlatform == "qcom-sm8845", "rollback preserves boot_guard_platform=qcom-sm8845")
     expect(pr.entryArgs["macos-stable"] == "cpus=8 stable-old=1", "rollback preserves stable args")
+
+    // Stable has the full panel, Next has the 120 px strip on the dual-boot device.
+    let split = orig.replacingOccurrences(of: "next-old=1", with: "next-old=1 duo-bar-px=120")
+    let mixed = split.replacingOccurrences(of: "version = 1\n\n[boot]\ntimeout = 3\n", with: "[boot]\r\n")
+    let mixedNext = try! OPDUnixnuToml.patchForStageNext(mixed, nextArgs: "-v build=2")
+    let mixedStable = try! OPDUnixnuToml.patchForPromoteStable(mixed, stableArgs: "-v build=2")
+    let mixedRollback = try! OPDUnixnuToml.patchForRollback(mixed)
+    for (text, boot) in [(mixedNext, "macos-next"), (mixedStable, "macos-stable"), (mixedRollback, "macos-stable")] {
+        let config = OPDUnixnuToml.parse(text)
+        expect(config.defaultEntry == boot && config.entryPaths == ps.entryPaths && config.entryArgs.count == 2,
+               "mixed CRLF and LF must preserve both boot entries when changing the default")
+    }
+    expect(OPDUnixnuToml.parse(mixedNext).entryArgs == [
+        "macos-stable": "cpus=8 stable-old=1", "macos-next": "-v build=2 duo-bar-px=120"
+    ], "staging preserves both slot preferences across mixed line endings")
+    expect(OPDUnixnuToml.parse(mixedStable).entryArgs["macos-stable"] == "-v build=2",
+           "promotion updates the destination entry across mixed line endings")
+    let update = try! OPDUnixnuToml.patchForStageNext(split, nextArgs: "-v build=2")
+    expect(OPDUnixnuToml.parse(update).entryArgs["macos-next"] == "-v build=2 duo-bar-px=120",
+           "staging a new kernel preserves the Next strip")
+    let promote = try! OPDUnixnuToml.patchForPromoteStable(split, stableArgs: "-v build=2 duo-bar-px=120")
+    expect(OPDUnixnuToml.parse(promote).entryArgs["macos-stable"] == "-v build=2",
+           "promotion preserves the full Stable panel even when Next has a strip")
+    let full = try! OPDUnixnuToml.patchForStageNext(orig, nextArgs: "-v duo-bar-px=120")
+    expect(OPDUnixnuToml.parse(full).entryArgs["macos-next"] == "-v",
+           "an incoming kernel cannot re-enable a disabled strip")
+    let custom = orig.replacingOccurrences(of: "stable-old=1", with: "duo-bar-px=96")
+    let preserved = try! OPDUnixnuToml.patchForPromoteStable(custom, stableArgs: "-v duo-bar-px=120")
+    expect(OPDUnixnuToml.parse(preserved).entryArgs["macos-stable"] == "-v duo-bar-px=96",
+           "preserve the destination's custom strip width")
+    expect((try? OPDUnixnuToml.patchForStageNext(split, nextArgs: String(repeating: "x", count: 1010))) == nil,
+           "the merged arguments must fit DarwinBoot")
 }
 
 private func testDeferredCommitAndRollbackStateMachine() {
@@ -289,16 +501,52 @@ private func testDeferredCommitAndRollbackStateMachine() {
     receipts.activatePending { _ in expect(false, "Successful activation must not repeat") }
 
     let pending = OPDPendingCommitRecord(release: "v0.3.3", gitSha: "abcd1234", stagedAt: "2026-12-20T00:00:00Z", pendingDir: "/tmp/p", companions: [])
+    let stagedAt = ISO8601DateFormatter().date(from: pending.stagedAt)!
+    expect(pending.stagedDuringBoot(session: "a", bootTime: stagedAt.addingTimeInterval(-30), now: stagedAt),
+           "2.3 pending record must survive daemon restart on either slot")
+    expect(!pending.stagedDuringBoot(session: "a", bootTime: stagedAt.addingTimeInterval(-30), now: stagedAt.addingTimeInterval(-5)),
+           "a future 2.3 timestamp after clock reversal is not evidence of same-boot staging")
+    expect(!pending.stagedDuringBoot(session: "b", bootTime: stagedAt.addingTimeInterval(30)),
+           "evaluate legacy rollback after a real reboot")
+    var modern = pending
+    modern.stagedBootSession = "a"
+    expect(modern.stagedDuringBoot(session: "a", bootTime: stagedAt.addingTimeInterval(30)),
+           "a clock change must not simulate a reboot")
+    expect(!modern.stagedDuringBoot(session: "b", bootTime: stagedAt.addingTimeInterval(-30)),
+           "a new boot takes precedence over wall time")
 
     // 1. Rebooted into matching new kernel on next slot -> commitNow
     let matchBuild = OPDBuildInfo(release: "v0.3.3", git: "abcd1234", abi: "v1", boot: "esp", espFound: true)
     let nextConfirmed = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "next", pending: false, fails: 0, tripped: false, confirmed: true)
     expect(OPDCommitDecision.evaluate(pending: pending, buildInfo: matchBuild, bootGuard: nextConfirmed) == .commitNow,
            "matching build_info must commit pending companions")
+    let manualStable = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "stable")
+    if case .recordRollbackAndKeepOld = OPDCommitDecision.evaluate(
+        pending: pending, buildInfo: matchBuild, bootGuard: manualStable
+    ) {
+        // Same kernel revision, different kit.
+    } else {
+        expect(false, "a manual Stable boot with the same revision must keep Stable companions")
+    }
+    var ramdisk = matchBuild
+    ramdisk.boot = "ramdisk"
+    for stale in [nextConfirmed, manualStable] {
+        expect(OPDCommitDecision.evaluate(pending: pending, buildInfo: ramdisk, bootGuard: stale) == .deferUntilTargetBoot,
+               "RAMDisk must ignore a stale ESP slot")
+    }
+    for unknown in [OPDBootGuardInfo(), OPDBootGuardInfo(sdamOk: false, state: "valid", slot: "next")] {
+        expect(OPDCommitDecision.evaluate(pending: pending, buildInfo: matchBuild, bootGuard: unknown) == .deferUntilTargetBoot,
+               "a matching release without a valid Next boot is insufficient")
+    }
 
     // 2. Boot Guard tripped back to stable -> recordRollbackAndKeepOld
     let oldBuild = OPDBuildInfo(release: "v0.3.2", git: "99998888", abi: "v1", boot: "esp", espFound: true)
     let trippedBg = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "stable", pending: false, fails: 2, tripped: true, confirmed: false)
+    if case .recordRollbackAndKeepOld = OPDCommitDecision.evaluate(pending: pending, buildInfo: matchBuild, bootGuard: trippedBg) {
+        // A failed canary may have the same version but a different companion kit.
+    } else {
+        expect(false, "Boot Guard rollback must precede a matching release and git revision")
+    }
     if case .recordRollbackAndKeepOld = OPDCommitDecision.evaluate(pending: pending, buildInfo: oldBuild, bootGuard: trippedBg) {
         // expected
     } else {
@@ -307,11 +555,189 @@ private func testDeferredCommitAndRollbackStateMachine() {
 
     // 3. Before reboot (still on old kernel with pending=true) -> deferUntilTargetBoot
     let preRebootBg = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "next", pending: true, fails: 0, tripped: false, confirmed: false)
+    expect(OPDCommitDecision.evaluate(pending: pending, buildInfo: matchBuild, bootGuard: preRebootBg) == .commitNow,
+           "a matching Next boot installs companions before desktop confirmation")
     expect(OPDCommitDecision.evaluate(pending: pending, buildInfo: oldBuild, bootGuard: preRebootBg) == .deferUntilTargetBoot,
            "before reboot must defer commit")
 
     expect(OPDCommitDecision.evaluate(pending: nil, buildInfo: matchBuild, bootGuard: nextConfirmed) == .noPending,
            "no pending must return noPending")
+
+    // 4. Pending promotion state machine (fsck launch/verify failure or receipt save failure recovery)
+    let promoSnap = OPDCompanionRollbackSnapshot(
+        previousRelease: "v0.3.2",
+        previousGitSha: "99998888",
+        targetRelease: "v0.3.3",
+        capturedAt: "2026-12-20T00:05:00Z",
+        snapshotDir: "/tmp/rollback-snapshot",
+        members: [],
+        previousCompanionSha256: ["OPDTouchControl": "old"]
+    )
+    let verifiedPromo = OPDPendingPromotionRecord(
+        targetRelease: "v0.3.3",
+        targetGitSha: "abcd1234",
+        startedAt: "2026-12-20T00:10:00Z",
+        verified: true
+    )
+    let unverifiedPromo = OPDPendingPromotionRecord(
+        targetRelease: "v0.3.3",
+        targetGitSha: "abcd1234",
+        startedAt: "2026-12-20T00:10:00Z",
+        verified: false
+    )
+    let stableBoot = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "stable", pending: false, fails: 0, tripped: false, confirmed: true)
+
+    // 4a. Rebooted into promoted Stable kernel matching target -> completePromotion (never restore old suite)
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: matchBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo
+    ) == .completePromotion,
+           "promoted Stable kernel after verified promotion must complete promotion instead of restoring snapshot")
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: matchBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: unverifiedPromo
+    ) == .completePromotion,
+           "promoted Stable kernel after unverified promotion must still complete promotion when version matches")
+
+    // 4b. Unidentifiable / mismatched Stable kernel when promotion was verified -> defer (block auto-restore)
+    let unknownBuild = OPDBuildInfo(release: "", git: "", abi: "v1", boot: "esp", espFound: true)
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: unknownBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo
+    ) == .deferUntilTargetBoot,
+           "unknown Stable version with pending promotion must block automatic snapshot restoration")
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: oldBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo
+    ) == .deferUntilTargetBoot,
+           "verified promotion must block automatic restoration even if buildInfo differs")
+
+    // 4c. Unverified promotion + confirmed old Stable kernel -> allow safe snapshot restoration
+    if case .restoreSnapshotOnStableRollback = OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: oldBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: unverifiedPromo
+    ) {
+        // expected: Stable was confirmed to still run the distinct previous release
+    } else {
+        expect(false, "unverified promotion on confirmed previous Stable release should restore old snapshot")
+    }
+
+    // 4d. Unverified promotion where previous and target release/git are ambiguous -> block auto-restore
+    let ambiguousSnap = OPDCompanionRollbackSnapshot(
+        previousRelease: "v0.3.3",
+        previousGitSha: "abcd1234",
+        targetRelease: "v0.3.3",
+        capturedAt: "2026-12-20T00:05:00Z",
+        snapshotDir: "/tmp/rollback-snapshot",
+        members: [],
+        previousCompanionSha256: ["OPDTouchControl": "old"]
+    )
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: unknownBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: unverifiedPromo
+    ) == .deferUntilTargetBoot,
+           "unverified promotion with unknown Stable version must block automatic restoration")
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: oldBuild, bootGuard: stableBoot,
+        rollbackSnapshot: ambiguousSnap, pendingPromotion: unverifiedPromo
+    ) == .deferUntilTargetBoot,
+           "unverified promotion with non-matching previous snapshot must block automatic restoration")
+
+    // 4d2. "unknown" sentinel (default OPDBuildInfo() / OPDBuildInfo.parse("release= git= "))
+    //      must be treated as unrecognized in both matchesRunningKernel and confirmsPreviousStable.
+    let defaultUnknownBuild = OPDBuildInfo()
+    let parsedEmptyBuild = OPDBuildInfo.parse("release= git= boot=esp esp_found=1")
+    let parsedUpperUnknownBuild = OPDBuildInfo.parse("release=UNKNOWN git=UNKNOWN boot=esp esp_found=1")
+    let unknownTargetPromo = OPDPendingPromotionRecord(
+        targetRelease: "unknown",
+        targetGitSha: "  UNKNOWN ",
+        startedAt: "2026-12-20T00:10:00Z",
+        verified: false
+    )
+    let unknownPrevSnap = OPDCompanionRollbackSnapshot(
+        previousRelease: "unknown",
+        previousGitSha: "unknown",
+        targetRelease: "v0.3.3",
+        capturedAt: "2026-12-20T00:05:00Z",
+        snapshotDir: "/tmp/rollback-snapshot",
+        members: [],
+        previousCompanionSha256: ["OPDTouchControl": "old"]
+    )
+    expect(!unknownTargetPromo.matchesRunningKernel(defaultUnknownBuild),
+           "unknown targetRelease must never match default OPDBuildInfo() unknown sentinel")
+    expect(!unknownTargetPromo.matchesRunningKernel(parsedEmptyBuild),
+           "unknown targetRelease must never match OPDBuildInfo.parse(\"release= git= ...\")")
+    expect(!unknownTargetPromo.matchesRunningKernel(parsedUpperUnknownBuild),
+           "unknown sentinel comparison must be case-insensitive")
+    expect(!unknownTargetPromo.confirmsPreviousStable(defaultUnknownBuild, snapshot: unknownPrevSnap),
+           "unknown previousRelease must never confirm previous Stable")
+    expect(!unverifiedPromo.confirmsPreviousStable(parsedEmptyBuild, snapshot: unknownPrevSnap),
+           "parsed empty release/git must never confirm previous Stable")
+    expect(!unknownTargetPromo.confirmsPreviousStable(oldBuild, snapshot: promoSnap),
+           "promotion with unknown targetRelease must never confirm previous Stable")
+    let parsedMissingGitForTarget = OPDBuildInfo.parse("release=v0.3.3 git= boot=esp esp_found=1")
+    expect(!verifiedPromo.matchesRunningKernel(parsedMissingGitForTarget),
+           "missing git sentinel must not match a promotion expecting a specific targetGitSha")
+    let parsedMissingGitForPrev = OPDBuildInfo.parse("release=v0.3.2 git= boot=esp esp_found=1")
+    expect(!unverifiedPromo.confirmsPreviousStable(parsedMissingGitForPrev, snapshot: promoSnap),
+           "missing git sentinel must not confirm previous Stable when snapshot has previousGitSha")
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: parsedEmptyBuild, bootGuard: stableBoot,
+        rollbackSnapshot: unknownPrevSnap, pendingPromotion: unknownTargetPromo
+    ) == .deferUntilTargetBoot,
+           "unknown sentinel on both promotion record and running kernel must defer fail-closed")
+
+    // 4e. Still running Next slot after failed promotion -> noPending (keep pendingPromotion for retry/reboot)
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: matchBuild, bootGuard: nextConfirmed,
+        rollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo
+    ) == .noPending,
+           "staying on Next after failed promotion must not prematurely mutate state")
+
+    // 4f. Pending promotion with a subsequent pendingCommit on promoted Stable -> completePromotion first,
+    //     even if pendingCommit was staged during the current boot, then settle pendingCommit on follow-up eval.
+    let nextPending = OPDPendingCommitRecord(release: "v0.3.4", gitSha: "deadbeef", stagedAt: "2026-12-20T00:20:00Z", pendingDir: "/tmp/p2", companions: [])
+    expect(OPDCommitDecision.evaluate(
+        pending: nextPending, buildInfo: matchBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo
+    ) == .completePromotion,
+           "promoted Stable kernel with a subsequent pendingCommit must complete promotion before touching snapshots")
+    expect(OPDCommitDecision.evaluate(
+        pending: nextPending, buildInfo: matchBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo,
+        stagedDuringCurrentBoot: true
+    ) == .completePromotion,
+           "stagedDuringCurrentBoot on a coexisting pendingCommit must not defer completing pendingPromotion")
+    expect(OPDCommitDecision.evaluate(
+        pending: nextPending, buildInfo: matchBuild, bootGuard: stableBoot,
+        rollbackSnapshot: nil, pendingPromotion: nil,
+        stagedDuringCurrentBoot: true
+    ) == .deferUntilTargetBoot,
+           "after promotion completes, a same-boot pendingCommit must still defer until target boot")
+    if case .recordRollbackAndKeepOld = OPDCommitDecision.evaluate(
+        pending: nextPending, buildInfo: matchBuild, bootGuard: trippedBg,
+        rollbackSnapshot: nil, pendingPromotion: nil,
+        stagedDuringCurrentBoot: false
+    ) {
+        // expected: intact tripped Boot Guard settles coexisting prior-boot pendingCommit in the same pass
+    } else {
+        expect(false, "after promotion completes, intact tripped Boot Guard must settle coexisting pendingCommit")
+    }
+    expect(OPDCommitDecision.evaluate(
+        pending: nextPending, buildInfo: unknownBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: unverifiedPromo
+    ) == .deferUntilTargetBoot,
+           "unconfirmed Stable kernel with pendingPromotion + pendingCommit must block snapshot rollback")
+
+    // 4g. Persistent state JSON round-trip with pendingPromotion & backward compatibility without it
+    var promoState = OPDUpdaterPersistentState(companionRollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo)
+    let encodedState = try! JSONEncoder().encode(promoState)
+    let decodedState = try! JSONDecoder().decode(OPDUpdaterPersistentState.self, from: encodedState)
+    expect(decodedState.pendingPromotion == verifiedPromo, "pendingPromotion must survive state.json round-trip")
+    promoState.pendingPromotion = nil
+    let legacyJson = Data("{\"installedCompanionSha256\":{}}".utf8)
+    let decodedLegacy = try! JSONDecoder().decode(OPDUpdaterPersistentState.self, from: legacyJson)
+    expect(decodedLegacy.pendingPromotion == nil, "legacy state.json without pendingPromotion must decode cleanly")
 }
 
 func testCompliantSchemaV2SourceBuildAndOssOnly() {

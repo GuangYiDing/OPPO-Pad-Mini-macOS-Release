@@ -22,11 +22,13 @@ import json
 import os
 import plistlib
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -233,8 +235,11 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
             busy = subprocess.run(cmd, env=env, capture_output=True, timeout=15)
             self.assertNotEqual(busy.returncode, 0)
             self.assertIn("Updater busy", json.loads(busy.stdout)["detail"])
-            for command in ("status", "check"):
-                # Both commands can mount the ESP. Reject before probing it.
+            commands = ["status", "check"]
+            if os.geteuid() != 0:  # A broken lock must never install into the test host.
+                commands.append("install-daemon")
+            for command in commands:
+                # Reject before probing the ESP or replacing a busy service.
                 rc, result = self._run_updater([command, "--json"], dict(
                     env, OPD_OTA_MOCK_ESP_DIR=str(self.td), OPD_OTA_GITHUB_API="http://127.0.0.1:1"))
                 self.assertNotEqual(rc, 0)
@@ -400,6 +405,178 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         self.assertEqual(res["data"]["maxFailures"], 2)
         self.assertIsNotNone(res["data"]["pendingCommit"])
 
+        # A daemon restart on the staging boot must leave the pending kit intact.
+        pending = res["data"]["pendingCommit"]
+        rc, resumed = self._run_updater(["commit-pending", "--json"], base_env)
+        self.assertEqual(rc, 0, resumed)
+        self.assertEqual(resumed["data"]["action"], "deferred")
+        self.assertTrue(Path(pending["pendingDir"]).is_dir())
+        rc, current = self._run_updater(["status", "--json"], base_env)
+        self.assertEqual(rc, 0, current)
+        self.assertEqual(current["data"]["pendingCommit"], pending)
+
+        # A previous activation can still be outstanding when the new kit is staged.
+        state_path = support_dir / "state.json"
+        state = json.loads(state_path.read_text())
+        state["pendingReload"] = ["OPDTouchControl"]
+        state_path.write_text(json.dumps(state))
+        toml_before_ipc = read_fat32_file(esp_img, "EFI/UniXNU/unixnu.toml")
+
+        def send_daemon_ipc(sock_path: Path, payload: dict) -> dict:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(20)
+                client.connect(str(sock_path))
+                client.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+                with client.makefile("rb") as response:
+                    return json.loads(response.readline())
+
+        def system_uptime() -> float:
+            return time.clock_gettime(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as ipc_dir:
+            socket_path = Path(ipc_dir) / "test.sock"
+            with (support_dir / "mutation.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                daemon = subprocess.Popen(
+                    [str(self.bin_path), "daemon", "--socket", str(socket_path)],
+                    env=dict(os.environ, **base_env), stderr=subprocess.PIPE, text=True,
+                )
+                try:
+                    time.sleep(0.5)
+                    self.assertIsNone(daemon.poll())
+                    self.assertFalse(socket_path.exists())
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    deadline = time.monotonic() + 20
+                    while True:
+                        self.assertIsNone(daemon.poll())
+                        try:
+                            # The configured default is Next, but this boot is still on Stable.
+                            reply = send_daemon_ipc(socket_path, {"cmd": "duo-bar-get"})
+                            self.assertTrue(reply["ok"], reply)
+                            self.assertEqual(reply["command"], "duo-bar-get")
+                            self.assertEqual(reply["data"]["slot"], "stable")
+                            self.assertTrue(reply["data"]["checkedWrites"])
+                            if os.geteuid() != 0:
+                                unauth = send_daemon_ipc(socket_path, {
+                                    "cmd": "duo-bar-set",
+                                    "enabled": True,
+                                    "slot": "stable",
+                                    "deadline": system_uptime() + 15.0,
+                                })
+                                self.assertFalse(unauth["ok"], unauth)
+                                self.assertEqual(unauth["command"], "duo-bar-set")
+                                self.assertEqual(unauth["error"], "unauthorized")
+                                self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/unixnu.toml"), toml_before_ipc)
+                            break
+                        except (FileNotFoundError, ConnectionRefusedError):
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.05)
+                finally:
+                    daemon.terminate()
+                    _, log = daemon.communicate(timeout=10)
+                self.assertIn("startup commit-pending -> deferred", log)
+                resumed_state = json.loads(state_path.read_text())
+                self.assertFalse(resumed_state.get("pendingReload"))
+                self.assertEqual(resumed_state["pendingCommit"], pending)
+
+        # End-to-end daemon socket IPC write-path checks for duo-bar-set:
+        # rejected requests must leave ESP unixnu.toml byte-for-byte unchanged, and
+        # authorized slot-matched writes must update and cleanly revert unixnu.toml.
+        with tempfile.TemporaryDirectory(dir="/tmp") as ipc_dir:
+            socket_path = Path(ipc_dir) / "write.sock"
+            daemon = subprocess.Popen(
+                [str(self.bin_path), "daemon", "--socket", str(socket_path)],
+                env=dict(os.environ, **base_env, OPD_OTA_MOCK_TRUSTED_PEER="1"),
+                stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                wait_deadline = time.monotonic() + 20
+                while True:
+                    self.assertIsNone(daemon.poll())
+                    try:
+                        initial = send_daemon_ipc(socket_path, {"cmd": "duo-bar-get"})
+                        self.assertTrue(initial["ok"], initial)
+                        self.assertEqual(initial["data"]["slot"], "stable")
+                        self.assertFalse(initial["data"]["enabled"])
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        if time.monotonic() >= wait_deadline:
+                            raise
+                        time.sleep(0.05)
+
+                # Rejected write requests: expired deadline, over-window deadline, wrong slot, non-boolean enabled.
+                rejected_payloads = [
+                    ("expired_deadline", {"cmd": "duo-bar-set", "enabled": True, "slot": "stable", "deadline": max(0.0, system_uptime() - 5.0)}),
+                    ("over_window_deadline", {"cmd": "duo-bar-set", "enabled": True, "slot": "stable", "deadline": system_uptime() + 60.0}),
+                    ("wrong_slot", {"cmd": "duo-bar-set", "enabled": True, "slot": "next", "deadline": system_uptime() + 15.0}),
+                    ("int_enabled", {"cmd": "duo-bar-set", "enabled": 1, "slot": "stable", "deadline": system_uptime() + 15.0}),
+                    ("str_enabled", {"cmd": "duo-bar-set", "enabled": "true", "slot": "stable", "deadline": system_uptime() + 15.0}),
+                    ("null_enabled", {"cmd": "duo-bar-set", "enabled": None, "slot": "stable", "deadline": system_uptime() + 15.0}),
+                    ("bool_deadline", {"cmd": "duo-bar-set", "enabled": True, "slot": "stable", "deadline": True}),
+                ]
+                for label, payload in rejected_payloads:
+                    with self.subTest(duo_bar_rejected=label):
+                        reply = send_daemon_ipc(socket_path, payload)
+                        self.assertFalse(reply["ok"], reply)
+                        self.assertEqual(reply["command"], "duo-bar-set")
+                        self.assertEqual(reply["error"], "operation_failed")
+                        self.assertEqual(
+                            read_fat32_file(esp_img, "EFI/UniXNU/unixnu.toml"),
+                            toml_before_ipc,
+                            f"rejected {label} request must not modify unixnu.toml",
+                        )
+
+                # Authorized write enabling the camera-side bar on the running Stable slot.
+                enable_reply = send_daemon_ipc(socket_path, {
+                    "cmd": "duo-bar-set",
+                    "enabled": True,
+                    "slot": "stable",
+                    "deadline": system_uptime() + 15.0,
+                })
+                self.assertTrue(enable_reply["ok"], enable_reply)
+                self.assertEqual(enable_reply["command"], "duo-bar-set")
+                self.assertEqual(enable_reply["data"]["slot"], "stable")
+                self.assertTrue(enable_reply["data"]["enabled"])
+                toml_enabled = read_fat32_file(esp_img, "EFI/UniXNU/unixnu.toml")
+                self.assertNotEqual(toml_enabled, toml_before_ipc)
+                toml_enabled_text = toml_enabled.decode("utf-8")
+                self.assertIn("duo-bar-px=120", toml_enabled_text)
+                self.assertIn('default = "macos-next"', toml_enabled_text)
+                verify_get = send_daemon_ipc(socket_path, {"cmd": "duo-bar-get"})
+                self.assertTrue(verify_get["ok"], verify_get)
+                self.assertTrue(verify_get["data"]["enabled"])
+
+                # Authorized write disabling it again must restore unixnu.toml byte-for-byte.
+                disable_reply = send_daemon_ipc(socket_path, {
+                    "cmd": "duo-bar-set",
+                    "enabled": False,
+                    "slot": "stable",
+                    "deadline": system_uptime() + 15.0,
+                })
+                self.assertTrue(disable_reply["ok"], disable_reply)
+                self.assertEqual(disable_reply["command"], "duo-bar-set")
+                self.assertFalse(disable_reply["data"]["enabled"])
+                self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/unixnu.toml"), toml_before_ipc)
+            finally:
+                daemon.terminate()
+                daemon.communicate(timeout=10)
+
+        # A previous trip or a cleared boot guard can persist through staging.
+        legacy = json.loads(state_path.read_text())
+        legacy["pendingCommit"].pop("stagedBootSession", None)
+        state_path.write_text(json.dumps(legacy))
+        for guard_state in ("state=valid slot=stable tripped=1", "state=empty slot=none tripped=0",
+                            "state=valid slot=next tripped=0 confirmed=1"):
+            env = dict(base_env, OPD_OTA_MOCK_BOOT_GUARD="sdam=1 pending=0 " + guard_state)
+            if "slot=stable" not in guard_state:
+                env["OPD_OTA_MOCK_BUILD_INFO"] = "release=v0.3.3 git=cafe1234 abi=v1 boot=esp esp_found=1"
+            rc, resumed = self._run_updater(["commit-pending", "--json"], env)
+            self.assertEqual(rc, 0, resumed)
+            self.assertEqual(resumed["data"]["action"], "deferred")
+            self.assertTrue(Path(pending["pendingDir"]).is_dir())
+        state_path.write_text(json.dumps(resumed_state))
+
         # Verify untouched invariants on FAT32 image
         self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/IDENTITY.BIN"), identity_bin)
         self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/scratch-data.img"), scratch_img)
@@ -422,6 +599,11 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         # 10. Re-stage, simulate healthy canary boot into v0.3.3 next (confirmed=1) -> commit-pending swaps app!
         rc, _ = self._run_updater(["stage-next", "--local", str(opdpkg), "--json"], base_env)
         self.assertEqual(rc, 0)
+        # A 2.3 receipt predates the session ID. Wall time may move backwards on reboot.
+        state = json.loads(state_path.read_text())
+        state["pendingCommit"].pop("stagedBootSession", None)
+        state["pendingCommit"]["stagedAt"] = "2099-01-01T00:00:00Z"
+        state_path.write_text(json.dumps(state))
         canary_env = dict(base_env)
         canary_env["OPD_OTA_MOCK_BUILD_INFO"] = f"release=v0.3.3 git=cafe1234 sha=cafe1234 abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0"
         canary_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=next pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=1 raw=0x0"
@@ -1459,23 +1641,40 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         self.assertEqual(live_cam_plist.read_text(), "v1.0-stable-plist")
         self.assertFalse(snap_dir.exists())
 
-        # 5. Boot Guard auto-rollback (.recordRollbackAndKeepOld) MUST restore unpromoted canary snapshot!
-        rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], base_env)
-        self.assertEqual(rc, 0, res)
-        rc, res = self._run_updater(["commit-pending", "--json"], canary_v2_env)
-        self.assertEqual(rc, 0, res)
-        self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v2.0-canary")
-        self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v2.0-canary")
-        rc, res = self._run_updater(["stage-next", "--local", str(pkg_v4_trip), "--json"], canary_v2_env)
-        self.assertEqual(rc, 0, res)
+        # 5. Both manual and automatic Stable boots must restore the unpromoted canary snapshot.
         trip_env = dict(base_env)
         trip_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=2 tripped=1 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0"
-        rc, res = self._run_updater(["commit-pending", "--json"], trip_env)
-        self.assertEqual(rc, 0, res)
-        self.assertEqual(res["data"]["action"], "rolled_back_kept_old")
-        self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v1.0-stable")
-        self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v1.0-stable")
-        self.assertFalse(snap_dir.exists())
+        staged_path = support_dir / "state.json"
+        for tripped, same_revision in ((True, True), (False, False), (False, True)):
+            with self.subTest(tripped=tripped, same_revision=same_revision):
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], base_env)
+                self.assertEqual(rc, 0, res)
+                rc, res = self._run_updater(["commit-pending", "--json"], canary_v2_env)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v2.0-canary")
+                self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v2.0-canary")
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v4_trip), "--json"], canary_v2_env)
+                self.assertEqual(rc, 0, res)
+                staged = json.loads(staged_path.read_text())
+                pending = staged["pendingCommit"]
+                if tripped or not same_revision:
+                    # A 2.3 receipt can appear to be from the future after the clock resets.
+                    pending.pop("stagedBootSession", None)
+                    pending["stagedAt"] = "2099-01-01T00:00:00Z"
+                if same_revision:
+                    # A local package can use the Stable kernel revision with different companions.
+                    pending.update(release="v0.6.0", gitSha="11110000")
+                staged_path.write_text(json.dumps(staged))
+                rc, res = self._run_updater(["commit-pending", "--json"], trip_env if tripped else base_env)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res["data"]["action"], "rolled_back_kept_old")
+                self.assertEqual(res["data"]["status"]["lastRollback"]["tripped"], tripped)
+                self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v1.0-stable")
+                self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v1.0-stable")
+                self.assertEqual(live_cam_plist.read_text(), "v1.0-stable-plist")
+                self.assertFalse(snap_dir.exists())
+                self.assertFalse(Path(pending["pendingDir"]).exists())
+                self.assertIsNone(json.loads(staged_path.read_text()).get("pendingCommit"))
 
         # 5b. Single-canary Boot Guard auto-rollback AFTER early-boot commitPending() cleared pendingCommit
         #     (pendingCommit == nil, companionRollbackSnapshot != nil, tripped=1 on stable) -> MUST restore v1.0-stable!
@@ -1496,6 +1695,342 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v1.0-stable")
         self.assertEqual(live_cam_plist.read_text(), "v1.0-stable-plist")
         self.assertFalse(snap_dir.exists())
+
+        # A relock error after verification must still be reported, including the retry result.
+        # A subsequent Stable startup must never pair the promoted kernel with the old suite.
+        for failures, retry in ((1, "retry succeeded"), (2, "retry errno=")):
+            with self.subTest(relock_failures=failures):
+                test_esp = shutil.copytree(esp_dir, work / f"relock-esp-{failures}")
+                test_support = work / f"relock-support-{failures}"
+                test_paths = {"OPD_OTA_MOCK_ESP_DIR": str(test_esp), "OPD_OTA_SUPPORT_DIR": str(test_support)}
+                test_next = dict(canary_v2_env, **test_paths)
+                test_snap = test_support / "rollback-snapshot"
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], dict(base_env, **test_paths))
+                self.assertEqual(rc, 0, res)
+                rc, res = self._run_updater(["commit-pending", "--json"], test_next)
+                self.assertEqual(rc, 0, res)
+                self.assertTrue(test_snap.is_dir())
+                fault = dict(test_next, OPD_OTA_MOCK_RELOCK_FAILURES=str(failures))
+                rc, res = self._run_updater(["promote-stable", "--json"], fault)
+                self.assertNotEqual(rc, 0, res)
+                self.assertIn("relock errno=", res["detail"])
+                self.assertIn(retry, res["detail"])
+                self.assertFalse(test_snap.exists())
+                self.assertIsNone(json.loads((test_support / "state.json").read_text()).get("companionRollbackSnapshot"))
+                stable_v2 = dict(test_next, OPD_OTA_MOCK_BOOT_GUARD=base_env["OPD_OTA_MOCK_BOOT_GUARD"])
+                rc, res = self._run_updater(["commit-pending", "--json"], stable_v2)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res["data"]["action"], "no_pending")
+                self.assertEqual(res["data"]["status"]["defaultEntry"], "macos-stable")
+                for kit in (live_tc, live_cam_ext):
+                    self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v2.0-canary")
+
+        # Relock failures after verified ESP writes in stage-next and rollback must still
+        # complete persistent state transitions before surfacing the relock error.
+        for failures, retry in ((1, "retry succeeded"), (2, "retry errno=")):
+            with self.subTest(op="stage-next", relock_failures=failures):
+                test_esp = shutil.copytree(esp_dir, work / f"relock-stage-esp-{failures}")
+                test_support = work / f"relock-stage-support-{failures}"
+                test_paths = {"OPD_OTA_MOCK_ESP_DIR": str(test_esp), "OPD_OTA_SUPPORT_DIR": str(test_support)}
+                test_base = dict(base_env, **test_paths)
+                test_next = dict(canary_v2_env, **test_paths)
+                fault = dict(test_base, OPD_OTA_MOCK_RELOCK_FAILURES=str(failures))
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], fault)
+                self.assertNotEqual(rc, 0, res)
+                self.assertIn("relock errno=", res["detail"])
+                self.assertIn(retry, res["detail"])
+                self.assertIn('default = "macos-next"', (test_esp / "EFI/UniXNU/unixnu.toml").read_text(encoding="utf-8"))
+                st_after = json.loads((test_support / "state.json").read_text(encoding="utf-8"))
+                pending = st_after.get("pendingCommit")
+                self.assertIsNotNone(pending, st_after)
+                self.assertEqual(pending["release"], "v0.6.2")
+                self.assertTrue(Path(pending["pendingDir"]).is_dir())
+                rc, res = self._run_updater(["commit-pending", "--json"], test_next)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res["data"]["action"], "committed")
+                for kit in (live_tc, live_cam_ext):
+                    self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v2.0-canary")
+                self.assertEqual((test_esp / live_cam_plist.relative_to(esp_dir)).read_text(), "v2.0-canary-plist")
+
+            with self.subTest(op="rollback", relock_failures=failures):
+                test_esp = shutil.copytree(esp_dir, work / f"relock-rb-esp-{failures}")
+                test_support = work / f"relock-rb-support-{failures}"
+                test_paths = {"OPD_OTA_MOCK_ESP_DIR": str(test_esp), "OPD_OTA_SUPPORT_DIR": str(test_support)}
+                test_base = dict(base_env, **test_paths)
+                test_next = dict(canary_v2_env, **test_paths)
+                test_snap = test_support / "rollback-snapshot"
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], test_base)
+                self.assertEqual(rc, 0, res)
+                rc, res = self._run_updater(["commit-pending", "--json"], test_next)
+                self.assertEqual(rc, 0, res)
+                self.assertTrue(test_snap.is_dir())
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v3_cam_only), "--json"], test_next)
+                self.assertEqual(rc, 0, res)
+                pending_dir = Path(res["data"]["pendingCommit"]["pendingDir"])
+                self.assertTrue(pending_dir.is_dir())
+                fault = dict(test_next, OPD_OTA_MOCK_RELOCK_FAILURES=str(failures))
+                rc, res = self._run_updater(["rollback", "--json"], fault)
+                self.assertNotEqual(rc, 0, res)
+                self.assertIn("relock errno=", res["detail"])
+                self.assertIn(retry, res["detail"])
+                self.assertIn('default = "macos-stable"', (test_esp / "EFI/UniXNU/unixnu.toml").read_text(encoding="utf-8"))
+                self.assertFalse(test_snap.exists())
+                self.assertFalse(pending_dir.exists())
+                st_after = json.loads((test_support / "state.json").read_text(encoding="utf-8"))
+                self.assertIsNone(st_after.get("companionRollbackSnapshot"))
+                self.assertIsNone(st_after.get("pendingCommit"))
+                for kit in (live_tc, live_cam_ext):
+                    self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v1.0-stable")
+                self.assertEqual((test_esp / live_cam_plist.relative_to(esp_dir)).read_text(), "v1.0-stable-plist")
+                rc, res = self._run_updater(["commit-pending", "--json"], test_base)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res["data"]["action"], "no_pending")
+                self.assertEqual(res["data"]["status"]["defaultEntry"], "macos-stable")
+                for kit in (live_tc, live_cam_ext):
+                    self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v1.0-stable")
+
+        # Promotion failures after Stable payloads are written (fsck launch error, fsck verify
+        # error, or final promotion receipt save error) must persist pendingPromotion so the
+        # next Stable boot completes promotion instead of restoring the obsolete snapshot.
+        for mode, extra_env in (
+            ("fsck_launch_fail", {"OPD_OTA_MOCK_FSCK_MODE": "launch_fail"}),
+            ("fsck_verify_fail", {"OPD_OTA_MOCK_FSCK_MODE": "verify_fail"}),
+            ("promote_save_fail", {"OPD_OTA_MOCK_PROMOTE_SAVE_FAIL": "1"}),
+        ):
+            with self.subTest(promotion_fault=mode):
+                test_esp = shutil.copytree(esp_dir, work / f"promo-fault-esp-{mode}")
+                test_support = work / f"promo-fault-support-{mode}"
+                test_paths = {"OPD_OTA_MOCK_ESP_DIR": str(test_esp), "OPD_OTA_SUPPORT_DIR": str(test_support)}
+                test_base = dict(base_env, **test_paths)
+                test_next = dict(canary_v2_env, **test_paths)
+                test_snap = test_support / "rollback-snapshot"
+
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], test_base)
+                self.assertEqual(rc, 0, res)
+                rc, res = self._run_updater(["commit-pending", "--json"], test_next)
+                self.assertEqual(rc, 0, res)
+                self.assertTrue(test_snap.is_dir())
+
+                fault_env = dict(test_next, **extra_env)
+                rc, res = self._run_updater(["promote-stable", "--json"], fault_env)
+                self.assertNotEqual(rc, 0, res)
+                self.assertIn('default = "macos-stable"', (test_esp / "EFI/UniXNU/unixnu.toml").read_text(encoding="utf-8"))
+                self.assertTrue(test_snap.is_dir())
+                st_fault = json.loads((test_support / "state.json").read_text(encoding="utf-8"))
+                promo_rec = st_fault.get("pendingPromotion")
+                self.assertIsNotNone(promo_rec, st_fault)
+                self.assertEqual(promo_rec["targetRelease"], "v0.6.2")
+                self.assertEqual(promo_rec["targetGitSha"], "2222bbbb")
+                self.assertTrue(promo_rec["verified"])
+                self.assertIsNotNone(st_fault.get("companionRollbackSnapshot"))
+
+                # Before confirming the actual running Stable version, automatic rollback must be blocked.
+                unknown_stable = dict(
+                    test_base,
+                    OPD_OTA_MOCK_BUILD_INFO=f"release= git= abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0",
+                )
+                rc, res = self._run_updater(["commit-pending", "--json"], unknown_stable)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res["data"]["action"], "deferred")
+                self.assertTrue(test_snap.is_dir())
+                for kit in (live_tc, live_cam_ext):
+                    self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v2.0-canary")
+
+                # Once booted into the promoted Stable kernel (v0.6.2), commit-pending finishes promotion
+                # and clears SDAM Boot Guard when no coexisting pendingCommit remains.
+                sysctl_log = test_support / "sysctl.log"
+                stable_v2 = dict(
+                    test_next,
+                    OPD_OTA_MOCK_BOOT_GUARD=base_env["OPD_OTA_MOCK_BOOT_GUARD"],
+                    OPD_OTA_MOCK_SYSCTL_LOG=str(sysctl_log),
+                )
+                rc, res = self._run_updater(["commit-pending", "--json"], stable_v2)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res["data"]["action"], "promotion_completed")
+                self.assertEqual(res["data"]["status"]["defaultEntry"], "macos-stable")
+                self.assertFalse(test_snap.exists())
+                self.assertIn("kern.opd2515.boot_guard_confirm=2", sysctl_log.read_text(encoding="utf-8"))
+                st_done = json.loads((test_support / "state.json").read_text(encoding="utf-8"))
+                self.assertIsNone(st_done.get("companionRollbackSnapshot"))
+                self.assertIsNone(st_done.get("pendingPromotion"))
+                for kit in (live_tc, live_cam_ext):
+                    self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v2.0-canary")
+                self.assertEqual((test_esp / live_cam_plist.relative_to(esp_dir)).read_text(), "v2.0-canary-plist")
+
+        # Pending promotion guards: an unsettled pendingPromotion MUST block rollback(),
+        # stage-next, and .commitNow (preventing cross-generation corruption), while retry of
+        # promote-stable preserves verified=true across an early mount failure and settles cleanly.
+        with self.subTest(pending_promotion="guards_and_retry"):
+            test_esp = shutil.copytree(esp_dir, work / "promo-guard-esp")
+            test_support = work / "promo-guard-support"
+            test_paths = {"OPD_OTA_MOCK_ESP_DIR": str(test_esp), "OPD_OTA_SUPPORT_DIR": str(test_support)}
+            test_base = dict(base_env, **test_paths)
+            test_next = dict(canary_v2_env, **test_paths)
+            test_next_v3 = dict(canary_v3_env, **test_paths)
+            test_snap = test_support / "rollback-snapshot"
+
+            rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], test_base)
+            self.assertEqual(rc, 0, res)
+            rc, res = self._run_updater(["commit-pending", "--json"], test_next)
+            self.assertEqual(rc, 0, res)
+            self.assertTrue(test_snap.is_dir())
+            rc, res = self._run_updater(
+                ["promote-stable", "--json"],
+                dict(test_next, OPD_OTA_MOCK_PROMOTE_SAVE_FAIL="1"),
+            )
+            self.assertNotEqual(rc, 0, res)
+            toml_before_guard = (test_esp / "EFI/UniXNU/unixnu.toml").read_bytes()
+
+            # (a) rollback() MUST fail closed without touching unixnu.toml or restoring snapshot
+            rc, res = self._run_updater(["rollback", "--json"], test_next)
+            self.assertNotEqual(rc, 0, "rollback() must fail closed while pendingPromotion is unsettled")
+            self.assertIn("promotion", (res.get("detail") or "").lower())
+            self.assertEqual((test_esp / "EFI/UniXNU/unixnu.toml").read_bytes(), toml_before_guard)
+            self.assertTrue(test_snap.is_dir())
+            for kit in (live_tc, live_cam_ext):
+                self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v2.0-canary")
+
+            # (b) stage-next MUST fail closed while pendingPromotion is unsettled
+            rc, res = self._run_updater(["stage-next", "--local", str(pkg_v3_cam_only), "--json"], test_next)
+            self.assertNotEqual(rc, 0, "stage-next must fail closed while pendingPromotion is unsettled")
+            self.assertIn("promotion", (res.get("detail") or "").lower())
+            self.assertEqual((test_esp / "EFI/UniXNU/unixnu.toml").read_bytes(), toml_before_guard)
+            st_guard = json.loads((test_support / "state.json").read_text(encoding="utf-8"))
+            self.assertIsNotNone(st_guard.get("pendingPromotion"))
+            self.assertIsNone(st_guard.get("pendingCommit"))
+
+            # (b2) .commitNow defensive guard if pendingCommit somehow coexists on Next
+            st_guard["pendingCommit"] = {
+                "release": "v0.6.3",
+                "gitSha": "3333cccc",
+                "stagedAt": "2026-12-20T00:20:00Z",
+                "stagedBootSession": "prior-boot-session",
+                "pendingDir": str(test_support / "pending/v0.6.3"),
+                "companions": [],
+                "companionTrustBindings": {},
+            }
+            (test_support / "state.json").write_text(json.dumps(st_guard), encoding="utf-8")
+            rc, res = self._run_updater(["commit-pending", "--json"], test_next_v3)
+            self.assertNotEqual(rc, 0, ".commitNow must fail closed while pendingPromotion is unsettled")
+            self.assertIn("promotion", (res.get("detail") or "").lower())
+            self.assertTrue(test_snap.is_dir())
+
+            # Clear injected pendingCommit, retry promote-stable with mount fault -> verified stays true, then succeed
+            st_guard["pendingCommit"] = None
+            (test_support / "state.json").write_text(json.dumps(st_guard), encoding="utf-8")
+            rc, res = self._run_updater(
+                ["promote-stable", "--json"],
+                dict(test_next, OPD_OTA_MOCK_MOUNT_FAIL="1"),
+            )
+            self.assertNotEqual(rc, 0, res)
+            st_retry_fail = json.loads((test_support / "state.json").read_text(encoding="utf-8"))
+            self.assertTrue(st_retry_fail["pendingPromotion"]["verified"])
+            rc, res = self._run_updater(["promote-stable", "--json"], test_next)
+            self.assertEqual(rc, 0, res)
+            self.assertFalse(test_snap.exists())
+            st_retry_ok = json.loads((test_support / "state.json").read_text(encoding="utf-8"))
+            self.assertIsNone(st_retry_ok.get("pendingPromotion"))
+
+        # (c) pendingPromotion + pendingCommit coexistence in commit-pending:
+        #     settle pendingPromotion without wiping SDAM prematurely, then settle or defer
+        #     pendingCommit in the same commit-pending call using the intact Boot Guard.
+        for coex_case in ("prior_boot_tripped", "same_boot_deferred"):
+            with self.subTest(pending_promotion_coexistence=coex_case):
+                test_esp = shutil.copytree(esp_dir, work / f"promo-coex-esp-{coex_case}")
+                test_support = work / f"promo-coex-support-{coex_case}"
+                test_paths = {"OPD_OTA_MOCK_ESP_DIR": str(test_esp), "OPD_OTA_SUPPORT_DIR": str(test_support)}
+                test_base = dict(base_env, **test_paths)
+                test_next = dict(canary_v2_env, **test_paths)
+                test_snap = test_support / "rollback-snapshot"
+                pending_v3_dir = test_support / "pending/v0.6.3"
+                sysctl_log = test_support / "sysctl.log"
+
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], test_base)
+                self.assertEqual(rc, 0, res)
+                rc, res = self._run_updater(["commit-pending", "--json"], test_next)
+                self.assertEqual(rc, 0, res)
+                rc, res = self._run_updater(
+                    ["promote-stable", "--json"],
+                    dict(test_next, OPD_OTA_MOCK_PROMOTE_SAVE_FAIL="1"),
+                )
+                self.assertNotEqual(rc, 0, res)
+                self.assertTrue(test_snap.is_dir())
+
+                if coex_case == "prior_boot_tripped":
+                    boot_guard_str = "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=2 tripped=1 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0"
+                    staged_session = "prior-boot-session"
+                else:
+                    boot_guard_str = base_env["OPD_OTA_MOCK_BOOT_GUARD"]
+                    staged_session = boot_guard_str + test_next["OPD_OTA_MOCK_BUILD_INFO"]
+
+                pending_v3_dir.mkdir(parents=True, exist_ok=True)
+                (pending_v3_dir / "marker.txt").write_text("pending-v3", encoding="utf-8")
+                st_coex = json.loads((test_support / "state.json").read_text(encoding="utf-8"))
+                st_coex["pendingCommit"] = {
+                    "release": "v0.6.3",
+                    "gitSha": "3333cccc",
+                    "stagedAt": "2026-12-20T00:20:00Z",
+                    "stagedBootSession": staged_session,
+                    "pendingDir": str(pending_v3_dir),
+                    "companions": [],
+                    "companionTrustBindings": {},
+                }
+                (test_support / "state.json").write_text(json.dumps(st_coex), encoding="utf-8")
+
+                coex_env = dict(
+                    test_next,
+                    OPD_OTA_MOCK_BOOT_GUARD=boot_guard_str,
+                    OPD_OTA_MOCK_SYSCTL_LOG=str(sysctl_log),
+                )
+                rc, res = self._run_updater(["commit-pending", "--json"], coex_env)
+                self.assertEqual(rc, 0, res)
+                st_after = json.loads((test_support / "state.json").read_text(encoding="utf-8"))
+                self.assertIsNone(st_after.get("pendingPromotion"))
+                self.assertIsNone(st_after.get("companionRollbackSnapshot"))
+                self.assertFalse(test_snap.exists())
+                for kit in (live_tc, live_cam_ext):
+                    self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v2.0-canary")
+                logged_sysctls = sysctl_log.read_text(encoding="utf-8") if sysctl_log.exists() else ""
+                self.assertNotIn("kern.opd2515.boot_guard_confirm=2", logged_sysctls)
+
+                if coex_case == "prior_boot_tripped":
+                    self.assertEqual(res["data"]["action"], "rolled_back_kept_old")
+                    self.assertIsNone(st_after.get("pendingCommit"))
+                    self.assertFalse(pending_v3_dir.exists())
+                    rb = st_after.get("lastRollback")
+                    self.assertIsNotNone(rb, st_after)
+                    self.assertEqual(rb["failedRelease"], "v0.6.3")
+                    self.assertEqual(rb["fails"], 2)
+                    self.assertTrue(rb["tripped"])
+                else:
+                    self.assertEqual(res["data"]["action"], "deferred")
+                    self.assertIsNotNone(st_after.get("pendingCommit"))
+                    self.assertEqual(st_after["pendingCommit"]["release"], "v0.6.3")
+                    self.assertTrue(pending_v3_dir.is_dir())
+
+        # Mount failure after arming a write lease must retry relock and report both errors when relock fails.
+        for failures, expect_relock in ((0, None), (1, "retry succeeded"), (2, "retry errno=")):
+            with self.subTest(mount_fail_relock_failures=failures):
+                test_esp = shutil.copytree(esp_dir, work / f"mount-fault-esp-{failures}")
+                test_support = work / f"mount-fault-support-{failures}"
+                toml_before = (test_esp / "EFI/UniXNU/unixnu.toml").read_bytes()
+                fault_env = dict(
+                    base_env,
+                    OPD_OTA_MOCK_ESP_DIR=str(test_esp),
+                    OPD_OTA_SUPPORT_DIR=str(test_support),
+                    OPD_OTA_MOCK_MOUNT_FAIL="1",
+                    OPD_OTA_MOCK_RELOCK_FAILURES=str(failures),
+                )
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], fault_env)
+                self.assertNotEqual(rc, 0, res)
+                self.assertIn("mock mount failed", res["detail"])
+                if expect_relock is None:
+                    self.assertNotIn("relock errno=", res["detail"])
+                else:
+                    self.assertIn("relock errno=", res["detail"])
+                    self.assertIn(expect_relock, res["detail"])
+                self.assertEqual((test_esp / "EFI/UniXNU/unixnu.toml").read_bytes(), toml_before)
+                self.assertFalse((test_support / "state.json").exists())
 
         # 6. Missing rollback-snapshot directory MUST make rollback() fail closed WITHOUT mutating ESP unixnu.toml,
         #    AND a subsequent unpromoted canary commit-pending MUST also fail closed (never overwrite stable baseline)!

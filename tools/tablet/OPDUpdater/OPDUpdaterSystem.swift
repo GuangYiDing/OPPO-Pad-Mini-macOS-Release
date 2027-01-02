@@ -140,6 +140,22 @@ public enum OPDSystemProbe {
     }
 
     public static func writeSysctlInt(_ name: String, value: Int32) -> Int32 {
+        let env = ProcessInfo.processInfo.environment
+        let isMockEsp = !(env["OPD_OTA_MOCK_ESP_DIR"] ?? "").isEmpty || !(env["OPD_OTA_MOCK_ESP_IMG"] ?? "").isEmpty
+        if isMockEsp && env["OPD_OTA_ALLOW_ADHOC_TEST"] == "1",
+           let logPath = env["OPD_OTA_MOCK_SYSCTL_LOG"], !logPath.isEmpty {
+            let bytes = Array("\(name)=\(value)\n".utf8)
+            let fd = open(logPath, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0o600)
+            if fd >= 0 {
+                defer { close(fd) }
+                bytes.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        _ = Darwin.write(fd, base, raw.count)
+                    }
+                }
+            }
+            return 0
+        }
         var v = value
         if sysctlbyname(name, nil, nil, &v, MemoryLayout<Int32>.size) != 0 {
             return errno
@@ -218,25 +234,32 @@ public enum OPDSystemProbe {
     // updater can start while its predecessor still owns the activation receipt.
     static let mutatingCommands: Set<String> = [
         "stage-next", "update-companions", "commit-pending", "promote-stable", "rollback",
-        "init-builder", "reboot",
+        "init-builder", "reboot", "duo-bar-set", "install-daemon",
     ]
 
-    static func lockOperation(_ command: String) throws -> Int32? {
+    static func lockOperation(_ command: String, wait: Bool = false) throws -> Int32? {
         // Even a status or check request can hold an ESP mount when launchd
         // replaces the server. Keep the exclusive lock through the endpoint handoff.
-        let reader = command == "status" || command == "check"
+        let reader = command == "status" || command == "check" || command == "duo-bar-get"
         guard reader || mutatingCommands.contains(command) else { return nil }
         // Unprivileged standalone probes cannot mount a system ESP.
         if (reader || command == "init-builder") && geteuid() != 0 &&
             ProcessInfo.processInfo.environment["OPD_OTA_SUPPORT_DIR"] == nil { return nil }
         try FileManager.default.createDirectory(at: supportDirURL, withIntermediateDirectories: true)
         let path = supportDirURL.appendingPathComponent("mutation.lock").path
-        let mode = reader ? O_SHLOCK : O_EXLOCK
-        let fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | mode | O_NONBLOCK, 0o600)
-        if fd < 0 && errno == EWOULDBLOCK {
+        let mode = reader && command != "duo-bar-get" ? O_SHLOCK : O_EXLOCK
+        let flags = O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | mode
+        let openFlags = wait ? flags : (flags | O_NONBLOCK)
+        var fd: Int32 = -1
+        var openErrno: Int32 = 0
+        repeat {
+            fd = open(path, openFlags, 0o600)
+            openErrno = fd < 0 ? errno : 0
+        } while fd < 0 && wait && openErrno == EINTR
+        if fd < 0 && openErrno == EWOULDBLOCK {
             throw OPDUpdaterSysError.stateInvalid("Updater busy. Retry after the current operation.")
         }
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: openErrno) ?? .EIO) }
         return fd
     }
 
@@ -264,14 +287,43 @@ public enum OPDSystemProbe {
         let fmt = ISO8601DateFormatter()
         return fmt.string(from: Date())
     }
+
+    static func bootSession() -> String? {
+        let env = ProcessInfo.processInfo.environment
+        if let guardInfo = env["OPD_OTA_MOCK_BOOT_GUARD"], !guardInfo.isEmpty {
+            return guardInfo + (env["OPD_OTA_MOCK_BUILD_INFO"] ?? "")
+        }
+        return readSysctlString("kern.bootsessionuuid")
+    }
+
+    static func bootTime() -> Date {
+        var tv = timeval()
+        var size = MemoryLayout<timeval>.size
+        if sysctlbyname("kern.boottime", &tv, &size, nil, 0) == 0, tv.tv_sec > 0 {
+            return Date(timeIntervalSince1970: TimeInterval(tv.tv_sec))
+        }
+        return Date().addingTimeInterval(-ProcessInfo.processInfo.systemUptime)
+    }
 }
 
 // MARK: - Lease-Gated p17 ESP Mount Session (Real Hardware + Mock FAT32 Image)
 
 public final class OPDEspMountSession {
+    private static func finishWrite(verificationError: Error?, relock: () -> Int32,
+                                    onVerifiedWrite: () throws -> Void) throws {
+        try OPDEspLeaseRelock.finish(
+            verificationError: verificationError,
+            relock: relock,
+            onVerifiedWrite: onVerifiedWrite,
+            makeLeaseError: { OPDUpdaterSysError.leaseFailed($0) }
+        )
+    }
+
     public static func withMountedESP<T>(
         writable: Bool,
+        requireUnmounted: Bool = false,
         leaseSeconds: Int32 = OPDUpdaterConstants.defaultLeaseSeconds,
+        onVerifiedWrite: () throws -> Void = {},
         _ body: (URL) throws -> T
     ) throws -> T {
         guard let dev = OPDSystemProbe.findEspBsdDevice() else {
@@ -281,7 +333,38 @@ public final class OPDEspMountSession {
         // Mock directory mode (for fast unit tests)
         if dev.hasPrefix("mock-dir:") {
             let dir = URL(fileURLWithPath: String(dev.dropFirst("mock-dir:".count)))
-            return try body(dir)
+            let env = ProcessInfo.processInfo.environment
+            var failures = Int(env["OPD_OTA_MOCK_RELOCK_FAILURES"] ?? "") ?? 0
+            let mockRelock: () -> Int32 = {
+                guard failures > 0 else { return 0 }
+                failures -= 1
+                return EIO
+            }
+            return try OPDEspLeaseRelock.runMounted(
+                writable: writable,
+                mount: {
+                    if writable && env["OPD_OTA_MOCK_MOUNT_FAIL"] == "1" {
+                        throw OPDUpdaterSysError.commandFailed("/usr/sbin/diskutil mount", 1, "mock mount failed")
+                    }
+                },
+                relock: mockRelock,
+                makeLeaseError: { OPDUpdaterSysError.leaseFailed($0) }
+            ) {
+                let result = try body(dir)
+                if writable {
+                    var verificationError: Error? = nil
+                    switch env["OPD_OTA_MOCK_FSCK_MODE"] {
+                    case "launch_fail":
+                        verificationError = POSIXError(.ENOENT)
+                    case "verify_fail":
+                        verificationError = OPDUpdaterSysError.fsckFailed("mock fsck_msdos verification failed")
+                    default:
+                        break
+                    }
+                    try finishWrite(verificationError: verificationError, relock: mockRelock, onVerifiedWrite: onVerifiedWrite)
+                }
+                return result
+            }
         }
 
         // Mock real FAT32 disk image mode (Host Gate C closed-loop test via hdiutil + fsck_msdos -n)
@@ -290,7 +373,7 @@ public final class OPDEspMountSession {
             let tmpMnt = FileManager.default.temporaryDirectory
                 .appendingPathComponent("opd-esp-mock-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: tmpMnt, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: tmpMnt) }
+            defer { _ = rmdir(tmpMnt.path) }
 
             var attachArgs = ["attach", "-nobrowse", "-noverify", "-mountpoint", tmpMnt.path, imgPath]
             if !writable { attachArgs.insert("-readonly", at: 1) }
@@ -326,6 +409,7 @@ public final class OPDEspMountSession {
                 }
             }
             if let e = bodyErr { throw e }
+            if writable { try onVerifiedWrite() }
             return result!
         }
 
@@ -335,22 +419,15 @@ public final class OPDEspMountSession {
         }
 
         // Check if macOS fskit / DiskArbitration already mounted `dev` (e.g. /Volumes/UNIXNU_ESP).
-        let existingMount: String? = {
-            guard let mOut = try? OPDProcessRunner.check("/sbin/mount", []) else { return nil }
-            for line in mOut.split(whereSeparator: \.isNewline) {
-                let s = String(line)
-                if s.hasPrefix(dev + " on "), let paren = s.range(of: " (") {
-                    let start = s.index(s.startIndex, offsetBy: (dev + " on ").count)
-                    if start < paren.lowerBound {
-                        return String(s[start..<paren.lowerBound])
-                    }
-                }
-            }
-            return nil
-        }()
+        let existingMount = try OPDESPMountLookup.path(for: dev, required: requireUnmounted) {
+            try OPDProcessRunner.check("/sbin/mount", [])
+        }
 
         if !writable, let mntPath = existingMount {
             return try body(URL(fileURLWithPath: mntPath))
+        }
+        if writable && existingMount != nil && requireUnmounted {
+            throw OPDUpdaterSysError.stateInvalid("ESP already mounted. Retry after the current operation.")
         }
         if writable && existingMount != nil {
             _ = try? OPDProcessRunner.run("/usr/sbin/diskutil", ["unmount", "force", dev])
@@ -358,7 +435,7 @@ public final class OPDEspMountSession {
 
         let tmpMnt = URL(fileURLWithPath: "/private/tmp/opd-esp-\(getpid())-\(UUID().uuidString.prefix(8))")
         try FileManager.default.createDirectory(at: tmpMnt, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpMnt) }
+        defer { _ = rmdir(tmpMnt.path) }
 
         var leaseArmed = false
         if writable {
@@ -381,52 +458,65 @@ public final class OPDEspMountSession {
         var mountArgs = ["mount"]
         if !writable { mountArgs.append("readOnly") }
         mountArgs += ["-mountOptions", "nobrowse", "-mountPoint", tmpMnt.path, dev]
-        _ = try OPDProcessRunner.check("/usr/sbin/diskutil", mountArgs)
-
-        var bodyErr: Error? = nil
-        var result: T? = nil
-        do {
-            result = try body(tmpMnt)
-        } catch {
-            bodyErr = error
-        }
-
-        sync()
-        var umountErr: Error? = nil
-        do {
-            let u1 = try OPDProcessRunner.run("/usr/sbin/diskutil", ["unmount", dev])
-            if u1.exitCode != 0 {
-                _ = try OPDProcessRunner.check("/usr/sbin/diskutil", ["unmount", "force", dev])
+        return try OPDEspLeaseRelock.runMounted(
+            writable: leaseArmed,
+            mount: {
+                _ = try OPDProcessRunner.check("/usr/sbin/diskutil", mountArgs)
+            },
+            relock: {
+                leaseArmed = false
+                return OPDSystemProbe.writeSysctlInt("kern.opd2515.esp_rw_lease", value: 0)
+            },
+            makeLeaseError: { OPDUpdaterSysError.leaseFailed($0) }
+        ) {
+            var bodyErr: Error? = nil
+            var result: T? = nil
+            do {
+                result = try body(tmpMnt)
+            } catch {
+                bodyErr = error
             }
-        } catch {
-            umountErr = error
-        }
 
-        var fsckErr: Error? = nil
-        if writable && umountErr == nil {
-            let rawDev = dev.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
-            if let fsck = try? OPDProcessRunner.run("/sbin/fsck_msdos", ["-n", rawDev]) {
-                switch OPDFsckMsdosEvaluator.evaluate(exitCode: fsck.exitCode, stdout: fsck.stdout, stderr: fsck.stderr) {
-                case .clean:
-                    break
-                case .benignVolumeLabelLFNWarning:
-                    fputs("[opd-updater] fsck_msdos -n: ignoring benign legacy volume-label LFN warning (exit \(fsck.exitCode))\n", stderr)
-                case .failed:
-                    fsckErr = OPDUpdaterSysError.fsckFailed((fsck.stdout + " " + fsck.stderr).trimmingCharacters(in: .whitespacesAndNewlines))
+            sync()
+            var umountErr: Error? = nil
+            do {
+                let u1 = try OPDProcessRunner.run("/usr/sbin/diskutil", ["unmount", dev])
+                if u1.exitCode != 0 {
+                    _ = try OPDProcessRunner.check("/usr/sbin/diskutil", ["unmount", "force", dev])
+                }
+            } catch {
+                umountErr = error
+            }
+
+            var fsckErr: Error? = nil
+            if writable && umountErr == nil {
+                let rawDev = dev.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
+                do {
+                    let fsck = try OPDProcessRunner.run("/sbin/fsck_msdos", ["-n", rawDev])
+                    switch OPDFsckMsdosEvaluator.evaluate(exitCode: fsck.exitCode, stdout: fsck.stdout, stderr: fsck.stderr) {
+                    case .clean:
+                        break
+                    case .benignVolumeLabelLFNWarning:
+                        fputs("[opd-updater] fsck_msdos -n: ignoring benign legacy volume-label LFN warning (exit \(fsck.exitCode))\n", stderr)
+                    case .failed:
+                        fsckErr = OPDUpdaterSysError.fsckFailed((fsck.stdout + " " + fsck.stderr).trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                } catch {
+                    fsckErr = error
                 }
             }
-        }
 
-        // Relock immediately before returning
-        if leaseArmed {
-            _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.esp_rw_lease", value: 0)
-            leaseArmed = false
+            let verificationError = bodyErr ?? umountErr ?? fsckErr
+            if leaseArmed {
+                leaseArmed = false
+                try finishWrite(verificationError: verificationError, relock: {
+                    OPDSystemProbe.writeSysctlInt("kern.opd2515.esp_rw_lease", value: 0)
+                }, onVerifiedWrite: onVerifiedWrite)
+            } else if let verificationError {
+                throw verificationError
+            }
+            return result!
         }
-
-        if let e = bodyErr { throw e }
-        if let e = umountErr { throw e }
-        if let e = fsckErr { throw e }
-        return result!
     }
 }
 
@@ -1631,6 +1721,44 @@ public final class OPDUpdaterEngine {
         return out
     }
 
+    static func duoBar(change: OPDDuoBarChange?) throws -> OPDDuoBarStatus {
+        let stale = OPDUpdaterSysError.stateInvalid(OPDL10n.s(
+            en: "The boot entry changed or the request expired. Reload the setting and retry.",
+            zh: "启动项已变化或操作已超时，请重新读取设置后重试。"))
+        if let change, !change.permits(change.slot) { throw stale }
+        let boot = OPDSystemProbe.readBuildInfo().boot
+        let guardInfo = OPDSystemProbe.readBootGuardInfo()
+        let unknownSlot = OPDUpdaterSysError.stateInvalid(OPDL10n.s(
+            en: "Could not identify the running Stable or Next entry.",
+            zh: "无法确认当前启动项，请从 Stable 或 Next 启动后重试。"))
+        guard boot == "esp", guardInfo.sdamOk,
+              let liveArgs = OPDSystemProbe.readSysctlString("kern.bootargs") else { throw unknownSlot }
+        return try OPDEspMountSession.withMountedESP(writable: change != nil, requireUnmounted: true) { mount in
+            let url = mount.appendingPathComponent("EFI/UniXNU/unixnu.toml")
+            let original = try String(contentsOf: url, encoding: .utf8)
+            let defaultEntry = OPDUnixnuToml.parse(original).defaultEntry
+            guard let slot = OPDDuoBarSlot(boot: boot, guardInfo: guardInfo, defaultEntry: defaultEntry) else {
+                throw unknownSlot
+            }
+            guard let change else {
+                return try OPDUnixnuToml.duoBar(original, slot: slot, liveArgs: liveArgs).status
+            }
+            guard change.permits(slot) else { throw stale }
+            let result = try OPDUnixnuToml.duoBar(original, slot: slot, liveArgs: liveArgs, enabled: change.enabled)
+            if result.toml != original {
+                guard try Data(contentsOf: url) == Data(original.utf8),
+                      let current = OPDDuoBarSlot(boot: OPDSystemProbe.readBuildInfo().boot,
+                                                 guardInfo: OPDSystemProbe.readBootGuardInfo(), defaultEntry: defaultEntry),
+                      change.permits(current) else { throw stale }
+                try result.toml.write(to: url, atomically: true, encoding: .utf8)
+                guard try Data(contentsOf: url) == Data(result.toml.utf8) else {
+                    throw OPDUpdaterSysError.stateInvalid("unixnu.toml read-back failed")
+                }
+            }
+            return result.status
+        }
+    }
+
     public static func status(daemonReachable: Bool = false) -> OPDUpdaterStatus {
         let buildInfo = OPDSystemProbe.readBuildInfo()
         let bootGuard = OPDSystemProbe.readBootGuardInfo()
@@ -1904,6 +2032,12 @@ public final class OPDUpdaterEngine {
         onInstalled: (Set<String>) throws -> Void = reloadCompanions,
         onProgress: ((OPDProgressEvent) -> Void)? = nil
     ) throws -> OPDUpdaterStatus {
+        if let promo = OPDSystemProbe.loadState().pendingPromotion {
+            let target = promo.targetRelease.isEmpty ? "unknown" : promo.targetRelease
+            throw OPDUpdaterSysError.stateInvalid(
+                "Unsettled stable promotion (\(target)) is pending; cannot stage a new update until promotion is settled. Reboot into Stable to run commit-pending or retry promote-stable first."
+            )
+        }
         onProgress?(OPDProgressEvent(stage: "check", message: OPDL10n.s(en: "Verifying signatures and breaking-change gates…", zh: "校验签名与破坏性门禁…"), fraction: 0.05))
 
         let localPkg: OPDLocalPackage? = (localPath != nil && !localPath!.isEmpty) ? try OPDLocalPackage.load(from: localPath!) : nil
@@ -2122,14 +2256,75 @@ public final class OPDUpdaterEngine {
             try verifyTrustBindingsForActiveSlot(manifest.companionTrustBindings, companions: downloaded)
         }
 
+        func finalizeStaging() throws {
+            // Stage companions: deferred two-stage commit when a new kernel was staged,
+            // or immediate atomic install for pure oss_only companion/EFI updates!
+            var state = repairCompanions ? try repairState(for: manifest) : OPDSystemProbe.loadState()
+            if let promo = state.pendingPromotion {
+                let target = promo.targetRelease.isEmpty ? "unknown" : promo.targetRelease
+                throw OPDUpdaterSysError.stateInvalid(
+                    "Unsettled stable promotion (\(target)) is pending; refusing to finalize staged update."
+                )
+            }
+            if isImmediateOssCompanionInstall {
+                onProgress?(OPDProgressEvent(stage: "stage_companions", message: OPDL10n.s(en: "Atomically updating open-source companion kit…", zh: "原子更新开源随行套件…"), fraction: 0.92))
+                let downloaded = manifest.companions.filter { fetchedAssets[$0.assetName] != nil }
+                let installed = try installCompanions(from: dlDir, companions: downloaded)
+                state.recordInstalled(installed)
+                state.lastCommittedRelease = manifest.release
+                state.lastCommittedGitSha = manifest.gitSha
+                state.pendingCommit = nil
+            } else if !manifest.companions.isEmpty {
+                onProgress?(OPDProgressEvent(stage: "stage_companions", message: OPDL10n.s(en: "Staging companion kit for atomic switch after rebooting into the new kernel…", zh: "暂存随行套件，待重启进新内核后原子切换…"), fraction: 0.92))
+                let pendingRoot = OPDSystemProbe.supportDirURL
+                    .appendingPathComponent(OPDUpdaterConstants.pendingDirName)
+                    .appendingPathComponent(manifest.release)
+                if FileManager.default.fileExists(atPath: pendingRoot.path) {
+                    try FileManager.default.removeItem(at: pendingRoot)
+                }
+                try FileManager.default.createDirectory(at: pendingRoot, withIntermediateDirectories: true)
+
+                var stagedList: [OPDOtaCompanion] = []
+                for app in manifest.companions {
+                    if let dl = fetchedAssets[app.assetName] {
+                        let dst = pendingRoot.appendingPathComponent(app.assetName)
+                        try FileManager.default.copyItem(at: dl, to: dst)
+                        stagedList.append(app)
+                    }
+                }
+                state.pendingCommit = nil
+                if !stagedList.isEmpty {
+                    state.pendingCommit = OPDPendingCommitRecord(
+                        release: manifest.release,
+                        gitSha: manifest.gitSha,
+                        stagedAt: OPDSystemProbe.isoTimestampNow(),
+                        stagedBootSession: OPDSystemProbe.bootSession(),
+                        pendingDir: pendingRoot.path,
+                        companions: stagedList,
+                        companionTrustBindings: manifest.companionTrustBindings
+                    )
+                }
+            } else {
+                state.pendingCommit = nil
+            }
+            // Clear stale rollback notice once a new candidate is cleanly staged
+            state.lastRollback = nil
+            try OPDSystemProbe.saveState(state)
+            if !hasKernelPayload { try activateCommitted(state, onInstalled: onInstalled) }
+        }
+
         // Write ONLY `next` slot (and/or open-source EFI) on p17 unixnu_esp under timed RW lease
         if !effectiveComponents.isEmpty {
             onProgress?(OPDProgressEvent(stage: "esp_write", message: OPDL10n.s(en: "Requesting a temporary write lease on p17 and writing update components…", zh: "申请 p17 临时写租约并写入更新组件…"), fraction: 0.65))
             do {
-            try OPDEspMountSession.withMountedESP(writable: true) { mnt in
+            try OPDEspMountSession.withMountedESP(writable: true, onVerifiedWrite: finalizeStaging) { mnt in
                 let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
                 let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
                 let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
+                // Validate the merged command line before replacing any kernel files.
+                let patchedToml = hasKernelPayload
+                    ? try OPDUnixnuToml.patchForStageNext(existingToml, nextArgs: effectiveKernelArgs)
+                    : nil
 
                 // Guardrail: never allow any manifest component to overwrite stable slot or IDENTITY.BIN / scratch-data.img
                 for comp in effectiveComponents {
@@ -2167,8 +2362,7 @@ public final class OPDUpdaterEngine {
                 }
 
                 // Patch ONLY macos-next args + default="macos-next" when a kernel payload was staged
-                if hasKernelPayload {
-                    let patchedToml = try OPDUnixnuToml.patchForStageNext(existingToml, nextArgs: effectiveKernelArgs)
+                if let patchedToml {
                     let tomlTmp = uniDir.appendingPathComponent(".unixnu.toml.ota-tmp")
                     try patchedToml.write(to: tomlTmp, atomically: true, encoding: .utf8)
                     if FileManager.default.fileExists(atPath: tomlURL.path) {
@@ -2192,55 +2386,9 @@ public final class OPDUpdaterEngine {
                     "\(msg) (p17 ESP write completed before fsck failure; companion staging was skipped — verify p17 before rebooting)"
                 )
             }
-        }
-
-        // Stage companions: deferred two-stage commit when a new kernel was staged,
-        // or immediate atomic install for pure oss_only companion/EFI updates!
-        var state = repairCompanions ? try repairState(for: manifest) : OPDSystemProbe.loadState()
-        if isImmediateOssCompanionInstall {
-            onProgress?(OPDProgressEvent(stage: "stage_companions", message: OPDL10n.s(en: "Atomically updating open-source companion kit…", zh: "原子更新开源随行套件…"), fraction: 0.92))
-            let downloaded = manifest.companions.filter { fetchedAssets[$0.assetName] != nil }
-            let installed = try installCompanions(from: dlDir, companions: downloaded)
-            state.recordInstalled(installed)
-            state.lastCommittedRelease = manifest.release
-            state.lastCommittedGitSha = manifest.gitSha
-            state.pendingCommit = nil
-        } else if !manifest.companions.isEmpty {
-            onProgress?(OPDProgressEvent(stage: "stage_companions", message: OPDL10n.s(en: "Staging companion kit for atomic switch after rebooting into the new kernel…", zh: "暂存随行套件，待重启进新内核后原子切换…"), fraction: 0.92))
-            let pendingRoot = OPDSystemProbe.supportDirURL
-                .appendingPathComponent(OPDUpdaterConstants.pendingDirName)
-                .appendingPathComponent(manifest.release)
-            if FileManager.default.fileExists(atPath: pendingRoot.path) {
-                try FileManager.default.removeItem(at: pendingRoot)
-            }
-            try FileManager.default.createDirectory(at: pendingRoot, withIntermediateDirectories: true)
-
-            var stagedList: [OPDOtaCompanion] = []
-            for app in manifest.companions {
-                if let dl = fetchedAssets[app.assetName] {
-                    let dst = pendingRoot.appendingPathComponent(app.assetName)
-                    try FileManager.default.copyItem(at: dl, to: dst)
-                    stagedList.append(app)
-                }
-            }
-            state.pendingCommit = nil
-            if !stagedList.isEmpty {
-                state.pendingCommit = OPDPendingCommitRecord(
-                    release: manifest.release,
-                    gitSha: manifest.gitSha,
-                    stagedAt: OPDSystemProbe.isoTimestampNow(),
-                    pendingDir: pendingRoot.path,
-                    companions: stagedList,
-                    companionTrustBindings: manifest.companionTrustBindings
-                )
-            }
         } else {
-            state.pendingCommit = nil
+            try finalizeStaging()
         }
-        // Clear stale rollback notice once a new candidate is cleanly staged
-        state.lastRollback = nil
-        try OPDSystemProbe.saveState(state)
-        if !hasKernelPayload { try activateCommitted(state, onInstalled: onInstalled) }
 
         let doneMsg = hasKernelPayload
             ? OPDL10n.s(en: "The next slot is ready, and the new version will be automatically tested after restarting.", zh: "next 槽位准备就绪，重启后将自动试飞新版本。")
@@ -3186,14 +3334,42 @@ public final class OPDUpdaterEngine {
     public static func commitPending(onInstalled: (Set<String>) throws -> Void = reloadCompanions) throws -> (action: String, status: OPDUpdaterStatus) {
         let buildInfo = OPDSystemProbe.readBuildInfo()
         let bootGuard = OPDSystemProbe.readBootGuardInfo()
+        let bootSession = OPDSystemProbe.bootSession()
+        let bootTime = OPDSystemProbe.bootTime()
         var state = OPDSystemProbe.loadState()
 
-        let decision = OPDCommitDecision.evaluate(
-            pending: state.pendingCommit,
-            buildInfo: buildInfo,
-            bootGuard: bootGuard,
-            rollbackSnapshot: state.companionRollbackSnapshot
-        )
+        func evaluateDecision() -> OPDCommitDecision {
+            let stagedNow = state.pendingCommit?.stagedDuringBoot(session: bootSession, bootTime: bootTime) ?? false
+            return OPDCommitDecision.evaluate(
+                pending: state.pendingCommit,
+                buildInfo: buildInfo,
+                bootGuard: bootGuard,
+                rollbackSnapshot: state.companionRollbackSnapshot,
+                pendingPromotion: state.pendingPromotion,
+                stagedDuringCurrentBoot: stagedNow
+            )
+        }
+
+        var decision = evaluateDecision()
+        if decision == .completePromotion {
+            let oldDir = state.companionRollbackSnapshot?.snapshotDir
+            state.companionRollbackSnapshot = nil
+            state.pendingPromotion = nil
+            try OPDSystemProbe.saveState(state)
+            if let oldDir, let safeDir = try? validateRollbackSnapshotDir(oldDir) {
+                try? FileManager.default.removeItem(at: safeDir)
+            }
+            if state.pendingCommit == nil {
+                _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
+                if state.pendingReload != nil {
+                    try activateCommitted(state, onInstalled: onInstalled)
+                }
+                return ("promotion_completed", status())
+            }
+            // A coexisting pendingCommit remains: keep SDAM Boot Guard intact and continue
+            // settling pendingCommit in this same commitPending() pass.
+            decision = evaluateDecision()
+        }
         switch decision {
         case .noPending:
             if state.pendingReload != nil {
@@ -3202,7 +3378,12 @@ public final class OPDUpdaterEngine {
             }
             return ("no_pending", status())
         case .deferUntilTargetBoot:
+            // Retry activation of the already installed kit independently of the staged one.
+            try activateCommitted(state, onInstalled: onInstalled)
             return ("deferred", status())
+        case .completePromotion:
+            // Settled above before re-evaluating coexisting pendingCommit.
+            return ("promotion_completed", status())
         case .restoreSnapshotOnStableRollback(let reason):
             if let snap = state.companionRollbackSnapshot {
                 let restoredIds = try restoreCompanionRollbackSnapshot(snap)
@@ -3222,6 +3403,7 @@ public final class OPDUpdaterEngine {
                 )
                 let snapPath = snap.snapshotDir
                 state.companionRollbackSnapshot = nil
+                state.pendingPromotion = nil
                 try OPDSystemProbe.saveState(state)
                 if let safeDir = try? validateRollbackSnapshotDir(snapPath) {
                     try? FileManager.default.removeItem(at: safeDir)
@@ -3247,6 +3429,7 @@ public final class OPDUpdaterEngine {
                     snapshotDirToClean = snap.snapshotDir
                     state.companionRollbackSnapshot = nil
                 }
+                state.pendingPromotion = nil
                 state.lastRollback = OPDRollbackRecord(
                     failedRelease: p.release,
                     failedGitSha: p.gitSha,
@@ -3261,12 +3444,18 @@ public final class OPDUpdaterEngine {
                 if let snapPath = snapshotDirToClean, let safeDir = try? validateRollbackSnapshotDir(snapPath) {
                     try? FileManager.default.removeItem(at: safeDir)
                 }
-                if !restoredIds.isEmpty {
+                if !restoredIds.isEmpty || state.pendingReload != nil {
                     try activateCommitted(state, onInstalled: onInstalled)
                 }
             }
             return ("rolled_back_kept_old", status())
         case .commitNow:
+            if let promo = state.pendingPromotion {
+                let target = promo.targetRelease.isEmpty ? "unknown" : promo.targetRelease
+                throw OPDUpdaterSysError.stateInvalid(
+                    "Unsettled stable promotion (\(target)) is pending; refusing to commit staged companions across promotion generations. Reboot into Stable to settle promotion or retry promote-stable first."
+                )
+            }
             guard let p = state.pendingCommit else { return ("no_pending", status()) }
             try verifyTrustBindingsForCommit(p)
             // Stage pre-commit rollback snapshot privately BEFORE overwriting live companions.
@@ -3315,67 +3504,166 @@ public final class OPDUpdaterEngine {
             )])
         }
 
-        try OPDEspMountSession.withMountedESP(writable: true) { mnt in
-            let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
-            let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
-            let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
-            let parsed = OPDUnixnuToml.parse(existingToml)
-            guard let nextArgs = parsed.entryArgs["macos-next"], !nextArgs.isEmpty else {
-                throw OPDUnixnuTomlError.missingArgsLine("macos-next")
-            }
+        var preState = OPDSystemProbe.loadState()
+        let previousPendingPromotion = preState.pendingPromotion
+        let startedAt = OPDSystemProbe.isoTimestampNow()
+        let targetRelease = st.buildInfo.release
+        let targetGitSha = st.buildInfo.git
+        let alreadyVerified = previousPendingPromotion.map {
+            $0.verified && $0.targetRelease == targetRelease && $0.targetGitSha == targetGitSha
+        } ?? false
+        preState.pendingPromotion = OPDPendingPromotionRecord(
+            targetRelease: targetRelease,
+            targetGitSha: targetGitSha,
+            startedAt: startedAt,
+            verified: alreadyVerified
+        )
+        try OPDSystemProbe.saveState(preState)
 
-            let patched = try OPDUnixnuToml.patchForPromoteStable(existingToml, stableArgs: nextArgs)
-            let suffixes = ["", ".adt", ".vroot", ".trustcache", ".gpuaddon"]
-            var copied: [(URL, String)] = []
-            for suf in suffixes {
-                let src = uniDir.appendingPathComponent("Payloads/kernel-next.macho\(suf)")
-                let dst = uniDir.appendingPathComponent("Payloads/kernel-stable.macho\(suf)")
-                guard FileManager.default.fileExists(atPath: src.path) else {
-                    throw OPDUpdaterSysError.invalidPackage("Missing next payload on ESP: \(src.lastPathComponent)")
+        var touchedEsp = false
+        do {
+            try OPDEspMountSession.withMountedESP(writable: true, onVerifiedWrite: finishPromotion) { mnt in
+                let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
+                let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
+                let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
+                let nextArgs = try OPDUnixnuToml.entryArgs(in: existingToml, id: "macos-next")
+                guard !nextArgs.isEmpty else {
+                    throw OPDUnixnuTomlError.missingArgsLine("macos-next")
                 }
-                let srcSha = try OPDOtaCrypto.sha256Hex(fileURL: src)
-                try copyAtomicVerified(from: src, to: dst, expectedSha: srcSha)
-                copied.append((dst, srcSha))
-            }
 
-            let tomlTmp = uniDir.appendingPathComponent(".unixnu.toml.ota-tmp")
-            try patched.write(to: tomlTmp, atomically: true, encoding: .utf8)
-            if FileManager.default.fileExists(atPath: tomlURL.path) {
-                try FileManager.default.removeItem(at: tomlURL)
-            }
-            try FileManager.default.moveItem(at: tomlTmp, to: tomlURL)
-
-            for (dst, want) in copied {
-                let actual = try OPDOtaCrypto.sha256Hex(fileURL: dst)
-                guard actual == want else {
-                    throw OPDUpdaterSysError.hashMismatch(dst.lastPathComponent, expected: want, actual: actual)
+                let patched = try OPDUnixnuToml.patchForPromoteStable(existingToml, stableArgs: String(nextArgs))
+                let suffixes = ["", ".adt", ".vroot", ".trustcache", ".gpuaddon"]
+                var sources: [(src: URL, dst: URL, sha: String)] = []
+                for suf in suffixes {
+                    let src = uniDir.appendingPathComponent("Payloads/kernel-next.macho\(suf)")
+                    let dst = uniDir.appendingPathComponent("Payloads/kernel-stable.macho\(suf)")
+                    guard FileManager.default.fileExists(atPath: src.path) else {
+                        throw OPDUpdaterSysError.invalidPackage("Missing next payload on ESP: \(src.lastPathComponent)")
+                    }
+                    let srcSha = try OPDOtaCrypto.sha256Hex(fileURL: src)
+                    sources.append((src, dst, srcSha))
                 }
+
+                touchedEsp = true
+                for item in sources {
+                    try copyAtomicVerified(from: item.src, to: item.dst, expectedSha: item.sha)
+                }
+
+                let tomlTmp = uniDir.appendingPathComponent(".unixnu.toml.ota-tmp")
+                try patched.write(to: tomlTmp, atomically: true, encoding: .utf8)
+                if FileManager.default.fileExists(atPath: tomlURL.path) {
+                    try FileManager.default.removeItem(at: tomlURL)
+                }
+                try FileManager.default.moveItem(at: tomlTmp, to: tomlURL)
+
+                for item in sources {
+                    let actual = try OPDOtaCrypto.sha256Hex(fileURL: item.dst)
+                    guard actual == item.sha else {
+                        throw OPDUpdaterSysError.hashMismatch(item.dst.lastPathComponent, expected: item.sha, actual: actual)
+                    }
+                }
+
+                // Mark ESP payload replacement as verified before unmount + fsck so a
+                // subsequent fsck launch/verify failure or final receipt save error still
+                // prevents the next Stable boot from restoring an obsolete snapshot.
+                var verifiedState = OPDSystemProbe.loadState()
+                verifiedState.pendingPromotion = OPDPendingPromotionRecord(
+                    targetRelease: targetRelease,
+                    targetGitSha: targetGitSha,
+                    startedAt: startedAt,
+                    verified: true
+                )
+                try OPDSystemProbe.saveState(verifiedState)
             }
-        }
-        // Reset Boot Guard cell cleanly to non-pending and prune obsolete companion rollback snapshot
-        // Persist cleared state BEFORE removing the validated snapshot directory on disk.
-        _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
-        var state = OPDSystemProbe.loadState()
-        if let snap = state.companionRollbackSnapshot {
-            let oldDir = snap.snapshotDir
-            state.companionRollbackSnapshot = nil
-            try OPDSystemProbe.saveState(state)
-            if let safeDir = try? validateRollbackSnapshotDir(oldDir) {
-                try? FileManager.default.removeItem(at: safeDir)
+        } catch {
+            if !touchedEsp {
+                var revertState = OPDSystemProbe.loadState()
+                revertState.pendingPromotion = previousPendingPromotion
+                try? OPDSystemProbe.saveState(revertState)
             }
+            throw error
         }
         return status()
     }
 
-    public static func rollback(onInstalled: (Set<String>) throws -> Void = reloadCompanions) throws -> OPDUpdaterStatus {
-        // Validate companion rollback snapshot integrity BEFORE opening the writable ESP lease or
-        // mutating unixnu.toml / SDAM Boot Guard, so a damaged/missing snapshot fails closed cleanly.
+    private static func finishPromotion() throws {
+        // Keep the confirmed Next boot available for retry until the obsolete
+        // snapshot and pending promotion receipt have been retired in persistent state.
         var state = OPDSystemProbe.loadState()
+        let oldDir = state.companionRollbackSnapshot?.snapshotDir
+        if state.companionRollbackSnapshot != nil || state.pendingPromotion != nil {
+            state.companionRollbackSnapshot = nil
+            state.pendingPromotion = nil
+            let env = ProcessInfo.processInfo.environment
+            let isMockEsp = !(env["OPD_OTA_MOCK_ESP_DIR"] ?? "").isEmpty || !(env["OPD_OTA_MOCK_ESP_IMG"] ?? "").isEmpty
+            if isMockEsp && env["OPD_OTA_MOCK_PROMOTE_SAVE_FAIL"] == "1" {
+                throw POSIXError(.EIO)
+            }
+            try OPDSystemProbe.saveState(state)
+            if let oldDir, let safeDir = try? validateRollbackSnapshotDir(oldDir) {
+                try? FileManager.default.removeItem(at: safeDir)
+            }
+        }
+        _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
+    }
+
+    public static func rollback(onInstalled: (Set<String>) throws -> Void = reloadCompanions) throws -> OPDUpdaterStatus {
+        // Validate state preconditions and companion rollback snapshot integrity BEFORE opening
+        // the writable ESP lease or mutating unixnu.toml / SDAM Boot Guard, so an unsettled
+        // promotion or damaged/missing snapshot fails closed cleanly.
+        var state = OPDSystemProbe.loadState()
+        if let promo = state.pendingPromotion {
+            let target = promo.targetRelease.isEmpty ? "unknown" : promo.targetRelease
+            throw OPDUpdaterSysError.stateInvalid(
+                "Unsettled stable promotion (\(target)) is pending; refusing to restore companion rollback snapshot or switch default slot. Reboot into Stable to settle promotion or retry promote-stable first."
+            )
+        }
         if let snap = state.companionRollbackSnapshot {
             try validateRollbackSnapshotIntegrity(snap)
         }
 
-        try OPDEspMountSession.withMountedESP(writable: true) { mnt in
+        try OPDEspMountSession.withMountedESP(writable: true, onVerifiedWrite: {
+            // Always reset SDAM Boot Guard cell as soon as ESP points to macos-stable
+            // so a downstream launchctl/reload error cannot leave Boot Guard wedged.
+            _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
+
+            // Restore pre-commit companion rollback snapshot FIRST (before removing any backup/pending dirs).
+            var pendingDirToClean: String? = nil
+            var snapshotDirToClean: String? = nil
+            var restoredIds = Set<String>()
+            var stateDirty = false
+
+            if let snap = state.companionRollbackSnapshot {
+                restoredIds = try restoreCompanionRollbackSnapshot(snap)
+                if !restoredIds.isEmpty {
+                    state.installedCompanionSha256 = snap.previousCompanionSha256
+                    state.lastCommittedRelease = snap.previousRelease
+                    state.lastCommittedGitSha = snap.previousGitSha
+                    state.pendingReload = (state.pendingReload ?? []).union(restoredIds)
+                }
+                snapshotDirToClean = snap.snapshotDir
+                state.companionRollbackSnapshot = nil
+                stateDirty = true
+            }
+            if let p = state.pendingCommit {
+                pendingDirToClean = p.pendingDir
+                state.pendingCommit = nil
+                stateDirty = true
+            }
+            if stateDirty {
+                try OPDSystemProbe.saveState(state)
+            }
+            // Only remove old on-disk artifacts AFTER state.json has durably recorded the rollback.
+            if let pendingPath = pendingDirToClean {
+                try? FileManager.default.removeItem(atPath: pendingPath)
+            }
+            if let snapPath = snapshotDirToClean, let safeDir = try? validateRollbackSnapshotDir(snapPath) {
+                try? FileManager.default.removeItem(at: safeDir)
+            }
+            if !restoredIds.isEmpty {
+                try activateCommitted(state, onInstalled: onInstalled)
+            }
+        }) { mnt in
             let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
             let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
             let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
@@ -3386,46 +3674,6 @@ public final class OPDUpdaterEngine {
                 try FileManager.default.removeItem(at: tomlURL)
             }
             try FileManager.default.moveItem(at: tomlTmp, to: tomlURL)
-        }
-        // Always reset SDAM Boot Guard cell as soon as ESP points to macos-stable
-        // so a downstream launchctl/reload error cannot leave Boot Guard wedged.
-        _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
-
-        // Restore pre-commit companion rollback snapshot FIRST (before removing any backup/pending dirs).
-        var pendingDirToClean: String? = nil
-        var snapshotDirToClean: String? = nil
-        var restoredIds = Set<String>()
-        var stateDirty = false
-
-        if let snap = state.companionRollbackSnapshot {
-            restoredIds = try restoreCompanionRollbackSnapshot(snap)
-            if !restoredIds.isEmpty {
-                state.installedCompanionSha256 = snap.previousCompanionSha256
-                state.lastCommittedRelease = snap.previousRelease
-                state.lastCommittedGitSha = snap.previousGitSha
-                state.pendingReload = (state.pendingReload ?? []).union(restoredIds)
-            }
-            snapshotDirToClean = snap.snapshotDir
-            state.companionRollbackSnapshot = nil
-            stateDirty = true
-        }
-        if let p = state.pendingCommit {
-            pendingDirToClean = p.pendingDir
-            state.pendingCommit = nil
-            stateDirty = true
-        }
-        if stateDirty {
-            try OPDSystemProbe.saveState(state)
-        }
-        // Only remove old on-disk artifacts AFTER state.json has durably recorded the rollback.
-        if let pendingPath = pendingDirToClean {
-            try? FileManager.default.removeItem(atPath: pendingPath)
-        }
-        if let snapPath = snapshotDirToClean, let safeDir = try? validateRollbackSnapshotDir(snapPath) {
-            try? FileManager.default.removeItem(at: safeDir)
-        }
-        if !restoredIds.isEmpty {
-            try activateCommitted(state, onInstalled: onInstalled)
         }
         return status()
     }
@@ -3440,11 +3688,20 @@ public final class OPDUpdaterDaemon {
     private static func verifyPeerAuthorized(_ fd: Int32) -> (isRoot: Bool, isTrustedApp: Bool) {
         var cred = xucred()
         var clen = socklen_t(MemoryLayout<xucred>.size)
+        var hasCred = false
         var isRoot = false
         if getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &cred, &clen) == 0 && cred.cr_version == XUCRED_VERSION {
+            hasCred = true
             isRoot = (cred.cr_uid == 0)
         }
         if isRoot { return (true, true) }
+
+        let env = ProcessInfo.processInfo.environment
+        let isMockEsp = !(env["OPD_OTA_MOCK_ESP_DIR"] ?? "").isEmpty || !(env["OPD_OTA_MOCK_ESP_IMG"] ?? "").isEmpty
+        if geteuid() != 0 && isMockEsp && env["OPD_OTA_ALLOW_ADHOC_TEST"] == "1" &&
+           env["OPD_OTA_MOCK_TRUSTED_PEER"] == "1" && hasCred && cred.cr_uid == geteuid() {
+            return (false, true)
+        }
 
         // Verify peer audit token against Team ID NCZGHKR266 + org.unixnu.OPDTouchControl
         var token = audit_token_t()
@@ -3521,12 +3778,35 @@ public final class OPDUpdaterDaemon {
             return
         }
 
-        opLock.lock()
+        if cmd == "duo-bar-get" || cmd == "duo-bar-set" {
+            guard opLock.try() else {
+                let err = OPDCommandEnvelope<String>(ok: false, command: cmd, error: "busy")
+                if let data = try? JSONEncoder().encode(err) { writeLine(fd, data) }
+                return
+            }
+        } else {
+            opLock.lock()
+        }
         defer { opLock.unlock() }
         let enc = JSONEncoder()
         do {
             operationLock = try OPDSystemProbe.lockOperation(cmd)
             switch cmd {
+            case "duo-bar-get", "duo-bar-set":
+                let change: OPDDuoBarChange?
+                if cmd == "duo-bar-set" {
+                    guard let value = obj["enabled"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID(),
+                          let name = obj["slot"] as? String, let slot = OPDDuoBarSlot(rawValue: name),
+                          let deadlineNum = obj["deadline"] as? NSNumber, CFGetTypeID(deadlineNum) != CFBooleanGetTypeID(),
+                          deadlineNum.doubleValue.isFinite else {
+                        throw OPDUpdaterSysError.stateInvalid("Missing or invalid camera-side bar request fields")
+                    }
+                    change = OPDDuoBarChange(enabled: value.boolValue, slot: slot, deadline: deadlineNum.doubleValue)
+                } else {
+                    change = nil
+                }
+                let status = try OPDUpdaterEngine.duoBar(change: change)
+                writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: status)))
             case "status":
                 let st = OPDUpdaterEngine.status(daemonReachable: true)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: st)))
@@ -3605,7 +3885,8 @@ public final class OPDUpdaterDaemon {
     public static func runForever(socketPath: String = OPDUpdaterConstants.socketPath) throws -> Never {
         // Boot-time deferred atomic companion switch (or automatic rollback detection)
         do {
-            let lock = try OPDSystemProbe.lockOperation("commit-pending")
+            // The installer holds the lock until launchd has loaded our replacement.
+            let lock = try OPDSystemProbe.lockOperation("commit-pending", wait: true)
             defer { if let lock { close(lock) } }
             let (action, _) = try OPDUpdaterEngine.commitPending()
             fputs("[opd-updaterd] startup commit-pending -> \(action)\n", stderr)
