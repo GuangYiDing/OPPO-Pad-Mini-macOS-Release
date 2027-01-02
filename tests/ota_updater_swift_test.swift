@@ -504,6 +504,116 @@ private func testDeferredCommitAndRollbackStateMachine() {
 
     expect(OPDCommitDecision.evaluate(pending: nil, buildInfo: matchBuild, bootGuard: nextConfirmed) == .noPending,
            "no pending must return noPending")
+
+    // 4. Pending promotion state machine (fsck launch/verify failure or receipt save failure recovery)
+    let promoSnap = OPDCompanionRollbackSnapshot(
+        previousRelease: "v0.3.2",
+        previousGitSha: "99998888",
+        targetRelease: "v0.3.3",
+        capturedAt: "2026-12-20T00:05:00Z",
+        snapshotDir: "/tmp/rollback-snapshot",
+        members: [],
+        previousCompanionSha256: ["OPDTouchControl": "old"]
+    )
+    let verifiedPromo = OPDPendingPromotionRecord(
+        targetRelease: "v0.3.3",
+        targetGitSha: "abcd1234",
+        startedAt: "2026-12-20T00:10:00Z",
+        verified: true
+    )
+    let unverifiedPromo = OPDPendingPromotionRecord(
+        targetRelease: "v0.3.3",
+        targetGitSha: "abcd1234",
+        startedAt: "2026-12-20T00:10:00Z",
+        verified: false
+    )
+    let stableBoot = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "stable", pending: false, fails: 0, tripped: false, confirmed: true)
+
+    // 4a. Rebooted into promoted Stable kernel matching target -> completePromotion (never restore old suite)
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: matchBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo
+    ) == .completePromotion,
+           "promoted Stable kernel after verified promotion must complete promotion instead of restoring snapshot")
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: matchBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: unverifiedPromo
+    ) == .completePromotion,
+           "promoted Stable kernel after unverified promotion must still complete promotion when version matches")
+
+    // 4b. Unidentifiable / mismatched Stable kernel when promotion was verified -> defer (block auto-restore)
+    let unknownBuild = OPDBuildInfo(release: "", git: "", abi: "v1", boot: "esp", espFound: true)
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: unknownBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo
+    ) == .deferUntilTargetBoot,
+           "unknown Stable version with pending promotion must block automatic snapshot restoration")
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: oldBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo
+    ) == .deferUntilTargetBoot,
+           "verified promotion must block automatic restoration even if buildInfo differs")
+
+    // 4c. Unverified promotion + confirmed old Stable kernel -> allow safe snapshot restoration
+    if case .restoreSnapshotOnStableRollback = OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: oldBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: unverifiedPromo
+    ) {
+        // expected: Stable was confirmed to still run the distinct previous release
+    } else {
+        expect(false, "unverified promotion on confirmed previous Stable release should restore old snapshot")
+    }
+
+    // 4d. Unverified promotion where previous and target release/git are ambiguous -> block auto-restore
+    let ambiguousSnap = OPDCompanionRollbackSnapshot(
+        previousRelease: "v0.3.3",
+        previousGitSha: "abcd1234",
+        targetRelease: "v0.3.3",
+        capturedAt: "2026-12-20T00:05:00Z",
+        snapshotDir: "/tmp/rollback-snapshot",
+        members: [],
+        previousCompanionSha256: ["OPDTouchControl": "old"]
+    )
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: unknownBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: unverifiedPromo
+    ) == .deferUntilTargetBoot,
+           "unverified promotion with unknown Stable version must block automatic restoration")
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: oldBuild, bootGuard: stableBoot,
+        rollbackSnapshot: ambiguousSnap, pendingPromotion: unverifiedPromo
+    ) == .deferUntilTargetBoot,
+           "unverified promotion with non-matching previous snapshot must block automatic restoration")
+
+    // 4e. Still running Next slot after failed promotion -> noPending (keep pendingPromotion for retry/reboot)
+    expect(OPDCommitDecision.evaluate(
+        pending: nil, buildInfo: matchBuild, bootGuard: nextConfirmed,
+        rollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo
+    ) == .noPending,
+           "staying on Next after failed promotion must not prematurely mutate state")
+
+    // 4f. Pending promotion with a subsequent pendingCommit on promoted Stable -> completePromotion first
+    let nextPending = OPDPendingCommitRecord(release: "v0.3.4", gitSha: "deadbeef", stagedAt: "2026-12-20T00:20:00Z", pendingDir: "/tmp/p2", companions: [])
+    expect(OPDCommitDecision.evaluate(
+        pending: nextPending, buildInfo: matchBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo
+    ) == .completePromotion,
+           "promoted Stable kernel with a subsequent pendingCommit must complete promotion before touching snapshots")
+    expect(OPDCommitDecision.evaluate(
+        pending: nextPending, buildInfo: unknownBuild, bootGuard: stableBoot,
+        rollbackSnapshot: promoSnap, pendingPromotion: unverifiedPromo
+    ) == .deferUntilTargetBoot,
+           "unconfirmed Stable kernel with pendingPromotion + pendingCommit must block snapshot rollback")
+
+    // 4g. Persistent state JSON round-trip with pendingPromotion & backward compatibility without it
+    var promoState = OPDUpdaterPersistentState(companionRollbackSnapshot: promoSnap, pendingPromotion: verifiedPromo)
+    let encodedState = try! JSONEncoder().encode(promoState)
+    let decodedState = try! JSONDecoder().decode(OPDUpdaterPersistentState.self, from: encodedState)
+    expect(decodedState.pendingPromotion == verifiedPromo, "pendingPromotion must survive state.json round-trip")
+    promoState.pendingPromotion = nil
+    let legacyJson = Data("{\"installedCompanionSha256\":{}}".utf8)
+    let decodedLegacy = try! JSONDecoder().decode(OPDUpdaterPersistentState.self, from: legacyJson)
+    expect(decodedLegacy.pendingPromotion == nil, "legacy state.json without pendingPromotion must decode cleanly")
 }
 
 func testCompliantSchemaV2SourceBuildAndOssOnly() {

@@ -326,8 +326,18 @@ public final class OPDEspMountSession {
             let dir = URL(fileURLWithPath: String(dev.dropFirst("mock-dir:".count)))
             let result = try body(dir)
             if writable {
-                var failures = Int(ProcessInfo.processInfo.environment["OPD_OTA_MOCK_RELOCK_FAILURES"] ?? "") ?? 0
-                try finishWrite(verificationError: nil, relock: {
+                let env = ProcessInfo.processInfo.environment
+                var verificationError: Error? = nil
+                switch env["OPD_OTA_MOCK_FSCK_MODE"] {
+                case "launch_fail":
+                    verificationError = POSIXError(.ENOENT)
+                case "verify_fail":
+                    verificationError = OPDUpdaterSysError.fsckFailed("mock fsck_msdos verification failed")
+                default:
+                    break
+                }
+                var failures = Int(env["OPD_OTA_MOCK_RELOCK_FAILURES"] ?? "") ?? 0
+                try finishWrite(verificationError: verificationError, relock: {
                     guard failures > 0 else { return 0 }
                     failures -= 1
                     return EIO
@@ -3288,7 +3298,8 @@ public final class OPDUpdaterEngine {
             pending: state.pendingCommit,
             buildInfo: buildInfo,
             bootGuard: bootGuard,
-            rollbackSnapshot: state.companionRollbackSnapshot
+            rollbackSnapshot: state.companionRollbackSnapshot,
+            pendingPromotion: state.pendingPromotion
         )
         // Restarting the daemon on Next cannot prove a reboot, even if the
         // staged kernel shares the running revision. Prefer the boot UUID.
@@ -3307,6 +3318,19 @@ public final class OPDUpdaterEngine {
             // Retry activation of the already installed kit independently of the staged one.
             try activateCommitted(state, onInstalled: onInstalled)
             return ("deferred", status())
+        case .completePromotion:
+            let oldDir = state.companionRollbackSnapshot?.snapshotDir
+            state.companionRollbackSnapshot = nil
+            state.pendingPromotion = nil
+            try OPDSystemProbe.saveState(state)
+            if let oldDir, let safeDir = try? validateRollbackSnapshotDir(oldDir) {
+                try? FileManager.default.removeItem(at: safeDir)
+            }
+            _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
+            if state.pendingReload != nil {
+                try activateCommitted(state, onInstalled: onInstalled)
+            }
+            return ("promotion_completed", status())
         case .restoreSnapshotOnStableRollback(let reason):
             if let snap = state.companionRollbackSnapshot {
                 let restoredIds = try restoreCompanionRollbackSnapshot(snap)
@@ -3326,6 +3350,7 @@ public final class OPDUpdaterEngine {
                 )
                 let snapPath = snap.snapshotDir
                 state.companionRollbackSnapshot = nil
+                state.pendingPromotion = nil
                 try OPDSystemProbe.saveState(state)
                 if let safeDir = try? validateRollbackSnapshotDir(snapPath) {
                     try? FileManager.default.removeItem(at: safeDir)
@@ -3351,6 +3376,7 @@ public final class OPDUpdaterEngine {
                     snapshotDirToClean = snap.snapshotDir
                     state.companionRollbackSnapshot = nil
                 }
+                state.pendingPromotion = nil
                 state.lastRollback = OPDRollbackRecord(
                     failedRelease: p.release,
                     failedGitSha: p.gitSha,
@@ -3419,55 +3445,100 @@ public final class OPDUpdaterEngine {
             )])
         }
 
-        try OPDEspMountSession.withMountedESP(writable: true, onVerifiedWrite: finishPromotion) { mnt in
-            let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
-            let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
-            let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
-            let nextArgs = try OPDUnixnuToml.entryArgs(in: existingToml, id: "macos-next")
-            guard !nextArgs.isEmpty else {
-                throw OPDUnixnuTomlError.missingArgsLine("macos-next")
-            }
+        var preState = OPDSystemProbe.loadState()
+        let previousPendingPromotion = preState.pendingPromotion
+        let startedAt = OPDSystemProbe.isoTimestampNow()
+        let targetRelease = st.buildInfo.release
+        let targetGitSha = st.buildInfo.git
+        preState.pendingPromotion = OPDPendingPromotionRecord(
+            targetRelease: targetRelease,
+            targetGitSha: targetGitSha,
+            startedAt: startedAt,
+            verified: false
+        )
+        try OPDSystemProbe.saveState(preState)
 
-            let patched = try OPDUnixnuToml.patchForPromoteStable(existingToml, stableArgs: String(nextArgs))
-            let suffixes = ["", ".adt", ".vroot", ".trustcache", ".gpuaddon"]
-            var copied: [(URL, String)] = []
-            for suf in suffixes {
-                let src = uniDir.appendingPathComponent("Payloads/kernel-next.macho\(suf)")
-                let dst = uniDir.appendingPathComponent("Payloads/kernel-stable.macho\(suf)")
-                guard FileManager.default.fileExists(atPath: src.path) else {
-                    throw OPDUpdaterSysError.invalidPackage("Missing next payload on ESP: \(src.lastPathComponent)")
+        var touchedEsp = false
+        do {
+            try OPDEspMountSession.withMountedESP(writable: true, onVerifiedWrite: finishPromotion) { mnt in
+                let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
+                let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
+                let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
+                let nextArgs = try OPDUnixnuToml.entryArgs(in: existingToml, id: "macos-next")
+                guard !nextArgs.isEmpty else {
+                    throw OPDUnixnuTomlError.missingArgsLine("macos-next")
                 }
-                let srcSha = try OPDOtaCrypto.sha256Hex(fileURL: src)
-                try copyAtomicVerified(from: src, to: dst, expectedSha: srcSha)
-                copied.append((dst, srcSha))
-            }
 
-            let tomlTmp = uniDir.appendingPathComponent(".unixnu.toml.ota-tmp")
-            try patched.write(to: tomlTmp, atomically: true, encoding: .utf8)
-            if FileManager.default.fileExists(atPath: tomlURL.path) {
-                try FileManager.default.removeItem(at: tomlURL)
-            }
-            try FileManager.default.moveItem(at: tomlTmp, to: tomlURL)
-
-            for (dst, want) in copied {
-                let actual = try OPDOtaCrypto.sha256Hex(fileURL: dst)
-                guard actual == want else {
-                    throw OPDUpdaterSysError.hashMismatch(dst.lastPathComponent, expected: want, actual: actual)
+                let patched = try OPDUnixnuToml.patchForPromoteStable(existingToml, stableArgs: String(nextArgs))
+                let suffixes = ["", ".adt", ".vroot", ".trustcache", ".gpuaddon"]
+                var sources: [(src: URL, dst: URL, sha: String)] = []
+                for suf in suffixes {
+                    let src = uniDir.appendingPathComponent("Payloads/kernel-next.macho\(suf)")
+                    let dst = uniDir.appendingPathComponent("Payloads/kernel-stable.macho\(suf)")
+                    guard FileManager.default.fileExists(atPath: src.path) else {
+                        throw OPDUpdaterSysError.invalidPackage("Missing next payload on ESP: \(src.lastPathComponent)")
+                    }
+                    let srcSha = try OPDOtaCrypto.sha256Hex(fileURL: src)
+                    sources.append((src, dst, srcSha))
                 }
+
+                touchedEsp = true
+                for item in sources {
+                    try copyAtomicVerified(from: item.src, to: item.dst, expectedSha: item.sha)
+                }
+
+                let tomlTmp = uniDir.appendingPathComponent(".unixnu.toml.ota-tmp")
+                try patched.write(to: tomlTmp, atomically: true, encoding: .utf8)
+                if FileManager.default.fileExists(atPath: tomlURL.path) {
+                    try FileManager.default.removeItem(at: tomlURL)
+                }
+                try FileManager.default.moveItem(at: tomlTmp, to: tomlURL)
+
+                for item in sources {
+                    let actual = try OPDOtaCrypto.sha256Hex(fileURL: item.dst)
+                    guard actual == item.sha else {
+                        throw OPDUpdaterSysError.hashMismatch(item.dst.lastPathComponent, expected: item.sha, actual: actual)
+                    }
+                }
+
+                // Mark ESP payload replacement as verified before unmount + fsck so a
+                // subsequent fsck launch/verify failure or final receipt save error still
+                // prevents the next Stable boot from restoring an obsolete snapshot.
+                var verifiedState = OPDSystemProbe.loadState()
+                verifiedState.pendingPromotion = OPDPendingPromotionRecord(
+                    targetRelease: targetRelease,
+                    targetGitSha: targetGitSha,
+                    startedAt: startedAt,
+                    verified: true
+                )
+                try OPDSystemProbe.saveState(verifiedState)
             }
+        } catch {
+            if !touchedEsp {
+                var revertState = OPDSystemProbe.loadState()
+                revertState.pendingPromotion = previousPendingPromotion
+                try? OPDSystemProbe.saveState(revertState)
+            }
+            throw error
         }
         return status()
     }
 
     private static func finishPromotion() throws {
         // Keep the confirmed Next boot available for retry until the obsolete
-        // snapshot has been retired in persistent state.
+        // snapshot and pending promotion receipt have been retired in persistent state.
         var state = OPDSystemProbe.loadState()
-        if let snap = state.companionRollbackSnapshot {
-            let oldDir = snap.snapshotDir
+        let oldDir = state.companionRollbackSnapshot?.snapshotDir
+        if state.companionRollbackSnapshot != nil || state.pendingPromotion != nil {
             state.companionRollbackSnapshot = nil
+            state.pendingPromotion = nil
+            let env = ProcessInfo.processInfo.environment
+            let isMockEsp = !(env["OPD_OTA_MOCK_ESP_DIR"] ?? "").isEmpty || !(env["OPD_OTA_MOCK_ESP_IMG"] ?? "").isEmpty
+            if isMockEsp && env["OPD_OTA_MOCK_PROMOTE_SAVE_FAIL"] == "1" {
+                throw POSIXError(.EIO)
+            }
             try OPDSystemProbe.saveState(state)
-            if let safeDir = try? validateRollbackSnapshotDir(oldDir) {
+            if let oldDir, let safeDir = try? validateRollbackSnapshotDir(oldDir) {
                 try? FileManager.default.removeItem(at: safeDir)
             }
         }
@@ -3508,6 +3579,10 @@ public final class OPDUpdaterEngine {
             if let p = state.pendingCommit {
                 pendingDirToClean = p.pendingDir
                 state.pendingCommit = nil
+                stateDirty = true
+            }
+            if state.pendingPromotion != nil {
+                state.pendingPromotion = nil
                 stateDirty = true
             }
             if stateDirty {

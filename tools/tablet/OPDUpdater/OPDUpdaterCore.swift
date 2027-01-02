@@ -858,6 +858,61 @@ enum OPDJobActivation {
     }
 }
 
+public struct OPDPendingPromotionRecord: Codable, Equatable, Sendable {
+    public var targetRelease: String
+    public var targetGitSha: String
+    public var startedAt: String
+    public var verified: Bool
+
+    public init(
+        targetRelease: String,
+        targetGitSha: String,
+        startedAt: String,
+        verified: Bool = false
+    ) {
+        self.targetRelease = targetRelease
+        self.targetGitSha = targetGitSha
+        self.startedAt = startedAt
+        self.verified = verified
+    }
+
+    public func matchesRunningKernel(_ buildInfo: OPDBuildInfo) -> Bool {
+        let releaseMatch = !targetRelease.isEmpty && buildInfo.release == targetRelease
+        guard releaseMatch else { return false }
+        if targetGitSha.isEmpty { return true }
+        return !buildInfo.git.isEmpty &&
+            (buildInfo.git.hasPrefix(targetGitSha) || targetGitSha.hasPrefix(buildInfo.git))
+    }
+
+    public func confirmsPreviousStable(
+        _ buildInfo: OPDBuildInfo,
+        snapshot: OPDCompanionRollbackSnapshot
+    ) -> Bool {
+        guard !verified else { return false }
+        guard !matchesRunningKernel(buildInfo) else { return false }
+        guard let prevRelease = snapshot.previousRelease, !prevRelease.isEmpty,
+              !buildInfo.release.isEmpty, buildInfo.release == prevRelease else {
+            return false
+        }
+        if let prevGit = snapshot.previousGitSha, !prevGit.isEmpty {
+            guard !buildInfo.git.isEmpty,
+                  buildInfo.git.hasPrefix(prevGit) || prevGit.hasPrefix(buildInfo.git) else {
+                return false
+            }
+            if targetRelease == prevRelease {
+                guard !targetGitSha.isEmpty,
+                      !prevGit.hasPrefix(targetGitSha),
+                      !targetGitSha.hasPrefix(prevGit) else {
+                    return false
+                }
+            }
+            return true
+        }
+        // Without a previous git SHA, only a distinct release tag proves Stable is still old.
+        return !targetRelease.isEmpty && targetRelease != prevRelease
+    }
+}
+
 public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
     public var pendingCommit: OPDPendingCommitRecord?
     public var lastRollback: OPDRollbackRecord?
@@ -868,6 +923,8 @@ public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
     public var pendingReload: Set<String>?
     // Pre-commit snapshot of installed companions so rollback() after commitPending() restores stable companions cleanly.
     public var companionRollbackSnapshot: OPDCompanionRollbackSnapshot?
+    // Persisted across promote-stable so fsck or receipt-save failures never let the next Stable boot restore an obsolete snapshot.
+    public var pendingPromotion: OPDPendingPromotionRecord?
 
     public mutating func recordInstalled(_ hashes: [String: String]) {
         installedCompanionSha256.merge(hashes) { _, new in new }
@@ -888,7 +945,8 @@ public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
         lastCommittedRelease: String? = nil,
         lastCommittedGitSha: String? = nil,
         installedCompanionSha256: [String: String] = [:],
-        companionRollbackSnapshot: OPDCompanionRollbackSnapshot? = nil
+        companionRollbackSnapshot: OPDCompanionRollbackSnapshot? = nil,
+        pendingPromotion: OPDPendingPromotionRecord? = nil
     ) {
         self.pendingCommit = pendingCommit
         self.lastRollback = lastRollback
@@ -896,6 +954,7 @@ public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
         self.lastCommittedGitSha = lastCommittedGitSha
         self.installedCompanionSha256 = installedCompanionSha256
         self.companionRollbackSnapshot = companionRollbackSnapshot
+        self.pendingPromotion = pendingPromotion
     }
 }
 
@@ -2068,6 +2127,7 @@ public enum OPDCommitDecision: Equatable, Sendable {
     case noPending
     case commitNow
     case deferUntilTargetBoot
+    case completePromotion
     case recordRollbackAndKeepOld(reason: String)
     case restoreSnapshotOnStableRollback(reason: String)
 
@@ -2075,12 +2135,37 @@ public enum OPDCommitDecision: Equatable, Sendable {
         pending: OPDPendingCommitRecord?,
         buildInfo: OPDBuildInfo,
         bootGuard: OPDBootGuardInfo,
-        rollbackSnapshot: OPDCompanionRollbackSnapshot? = nil
+        rollbackSnapshot: OPDCompanionRollbackSnapshot? = nil,
+        pendingPromotion: OPDPendingPromotionRecord? = nil
     ) -> OPDCommitDecision {
         // Only the slot actually booted from the ESP can select a companion suite.
         // A configured default or a Boot Guard record left over on RAMDisk cannot.
         guard let slot = OPDDuoBarSlot(boot: buildInfo.boot, guardInfo: bootGuard) else {
-            return pending == nil ? .noPending : .deferUntilTargetBoot
+            return (pending == nil && pendingPromotion == nil) ? .noPending : .deferUntilTargetBoot
+        }
+        if slot == .stable, let promo = pendingPromotion {
+            if promo.matchesRunningKernel(buildInfo) {
+                return .completePromotion
+            }
+            if pending == nil {
+                if let snap = rollbackSnapshot,
+                   promo.confirmsPreviousStable(buildInfo, snapshot: snap) {
+                    if bootGuard.tripped {
+                        return .restoreSnapshotOnStableRollback(
+                            reason: OPDL10n.s(en: "Canary kernel \(snap.targetRelease) failed health confirmation (\(bootGuard.fails) failures); Boot Guard automatically rolled back to the stable slot and restored the previous companion suite.", zh: "试飞内核 \(snap.targetRelease) 未通过健康确认（失败 \(bootGuard.fails) 次），Boot Guard 已自动回退至稳定槽位并还原旧版随行套件。")
+                        )
+                    }
+                    if !bootGuard.pending {
+                        return .restoreSnapshotOnStableRollback(
+                            reason: OPDL10n.s(en: "Booted back into the stable slot (\(buildInfo.release)) before promoting \(snap.targetRelease); previous stable companion suite has been restored.", zh: "在升格 \(snap.targetRelease) 前已回退启动至稳定槽位（\(buildInfo.release)），已自动还原稳定槽位随行套件。")
+                        )
+                    }
+                }
+                return .deferUntilTargetBoot
+            }
+            if let snap = rollbackSnapshot, !promo.confirmsPreviousStable(buildInfo, snapshot: snap) {
+                return .deferUntilTargetBoot
+            }
         }
         guard let p = pending else {
             if let snap = rollbackSnapshot, slot == .stable {
