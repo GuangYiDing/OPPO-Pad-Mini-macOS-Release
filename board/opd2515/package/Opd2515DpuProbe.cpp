@@ -38,6 +38,7 @@
 #include "Opd2515Dp.h"
 #include "Opd2515DpWide.h"
 #include "Opd2515DpProto.h"
+#include "Opd2515PanelEffect.h"
 #include "Opd2515PanelWatch.h"
 
 extern "C" void opd2515_backlight_publish(int pct);
@@ -183,6 +184,8 @@ constexpr uint32_t kMaskFpsSet  = 1u << 6;
 constexpr uint32_t kMaskUlpsTest = 1u << 7;
 constexpr uint32_t kMaskHbmSet  = 1u << 8;
 constexpr uint32_t kMaskFpsIdle = 1u << 9;
+constexpr uint32_t kMaskPanelEffect = 1u << 10;
+constexpr uint32_t kMaskPanelShow = 1u << 11;
 
 static inline uint64_t pteLeafRo(uint64_t pa) {
     // 4 KiB page leaf: valid|page, AF=1, OSH=2, AP=RO(3), AttrIndx=0(NC), nG=1, UXN|PXN
@@ -1126,6 +1129,79 @@ bool runDsiDcsRead(uint32_t *word = nullptr) {
     return ok;
 }
 
+// The panel's brightness compensation (Opd2515PanelEffect.h). gDsiLock is held and the panel is awake in all of these.
+volatile uint32_t gPanelEffect = 1u;   // `dpu panel <0|1>`: 1 = as the stock system, 0 = as the boot loader leaves the chip
+bool gPanelEffectDue = true;           // guarded by gDsiLock, like the next: not sent since the start, or the last try failed (panelWatch)
+uint32_t gPanelEffectTries = 0u;       // in a row without success
+constexpr uint32_t kPanelEffectTries = 5u;
+
+bool panelSendLocked(volatile uint8_t *dsi, volatile uint8_t *pkt, const uint8_t *bytes, uint32_t n) {
+    uint32_t words[opd2515_panel::kWords];
+    const uint32_t count = opd2515_panel::packet(bytes, n, words);
+    return count != 0u && dsi0SendDma(dsi, pkt, words, count, 4u * count, "PANEL", true);
+}
+
+void panelEffectLocked(volatile uint8_t *dsi, volatile uint8_t *pkt) {
+    const uint32_t use = __atomic_load_n(&gPanelEffect, __ATOMIC_ACQUIRE) != 0u ? 1u : 0u;
+    const bool sent = panelSendLocked(dsi, pkt, opd2515_panel::kEffect[use], opd2515_panel::kEffectBytes);
+    if (sent ? gPanelEffectDue : gPanelEffectTries == 0u)   // the first success and the first failure
+        sm8845_usbcon_printf("[dpu] panel: brightness compensation %u %s\r\n", use, sent ? "sent" : "NOT sent");
+    gPanelEffectDue = !sent;
+    gPanelEffectTries = sent ? 0u : gPanelEffectTries + 1u;
+}
+
+// Chooses the page and the first byte, and reads. Only these two choices of the chip change.
+uint32_t panelReadLocked(volatile uint8_t *dsi, volatile uint8_t *pkt, const opd2515_panel::Record &at, uint8_t (&out)[8]) {
+    const uint8_t page[6] = {0xf0u, 0x55u, 0xaau, 0x52u, 0x08u, at.page}, first[2] = {0x6fu, at.off};
+    const uint32_t most[1] = {0x80370000u | at.n}, read[1] = {0xa0060000u | at.reg};
+    if (!panelSendLocked(dsi, pkt, page, 6u) || !panelSendLocked(dsi, pkt, first, 2u) || !dsi0SendDma(dsi, pkt, most, 1u, 4u, "PANEL_MAX", true)) return 0u;
+    mmioWr32(dsi, kDsiRdbkCtl, 1u);
+    mmioWr32(dsi, kDsiRdbkCtl, 0u);
+    if (!dsi0SendDma(dsi, pkt, read, 1u, 4u, "PANEL_READ", true)) return 0u;
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < 100u && count < opd2515_panel::answerBytes(at.n); ++i) {
+        IODelay(20);
+        count = mmioRd32(dsi, kDsiRdbkCtl) >> 16;
+    }
+    uint32_t word[4];
+    for (uint32_t i = 0u; i < 4u; ++i) word[i] = mmioRd32(dsi, kDsiRdbk0 + 4u * i);
+    return opd2515_panel::answer(word, count, at.n, out);
+}
+
+__attribute__((noinline))
+void panelShowLocked(volatile uint8_t *dsi, volatile uint8_t *pkt) {
+    uint32_t same = 0u;
+    for (uint32_t i = 0u; i < opd2515_panel::kRecords; ++i) {
+        opd2515_panel::Record want = {};
+        uint8_t v[8] = {};
+        char text[3u * 8u + 1u] = {};
+        if (!opd2515_panel::record(opd2515_panel::kEffect[1], i, &want)) return;
+        const uint32_t got = panelReadLocked(dsi, pkt, want, v);
+        for (uint32_t k = 0u; k < got; ++k) snprintf(text + 3u * k, 4u, " %02x", v[k]);
+        const bool is = got == want.n && memcmp(v, want.value, want.n) == 0;
+        if (is) ++same;
+        sm8845_usbcon_printf("[dpu] panel page %u %02x+%02x:%s (%s)\r\n", want.page, want.reg, want.off, got != 0u ? text : " no answer", is ? "as stock" : "not as stock");
+    }
+    const uint8_t page[6] = {0xf0u, 0x55u, 0xaau, 0x52u, 0x08u, 0u};
+    (void)panelSendLocked(dsi, pkt, page, 6u);
+    sm8845_usbcon_printf("[dpu] panel: brightness compensation set=%u, %u of %u as stock\r\n", __atomic_load_n(&gPanelEffect, __ATOMIC_ACQUIRE), same, opd2515_panel::kRecords);
+}
+
+void panelEffectRunLocked(bool send, bool show) {
+    volatile uint8_t *dsi = nullptr, *pkt = nullptr;
+    IOMemoryMap *dsiMap = gPanelAsleep ? nullptr : mapMmio(kDsi0Phys, kDsi0Size, &dsi);
+    IOMemoryMap *pktMap = gPanelAsleep ? nullptr : mapMmio(kDsiPktPhys, 0x1000u, &pkt);
+    if (dsiMap && pktMap) {
+        if (send) panelEffectLocked(dsi, pkt);
+        if (send && show) IOSleep(50);   // the chip takes the packet over a little later: read at once, it answers with the old values
+        if (show) panelShowLocked(dsi, pkt);
+    } else if (show) {
+        sm8845_usbcon_printf("[dpu] panel: %s\r\n", gPanelAsleep ? "it sleeps; the setting holds from the next time the screen comes on" : "map failed");
+    }
+    if (dsiMap) dsiMap->release();
+    if (pktMap) pktMap->release();
+}
+
 void runDsiBacklight(uint32_t level, bool allowHbm = false) {
     const uint32_t cap = allowHbm ? opd2515_disp::kDsiBlHbmMax : opd2515_disp::kDsiBlNormalMax;
     // The power button uses zero to blank the OLED on the original driver.
@@ -1363,6 +1439,7 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch, bool onlyAod = false) {
             restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(retry)");
         }
         recordDcs(restored, 4u, "restoreRetry");
+        panelEffectLocked(dsi, pkt);   // last: a packet that hangs must not cost the brightness
         gPanelAsleep = false;
         opd2515_disp_active_render_reset();
         opd2515_disp::vblankResume(&gVblank);
@@ -1436,6 +1513,11 @@ void runProbeMask(uint32_t mask) {
     if (mask & kMaskUlpsTest) {
         runDsiUlpsTest();
     }
+    if (mask & (kMaskPanelEffect | kMaskPanelShow)) {
+        if (gDsiLock) IOLockLock(gDsiLock);
+        panelEffectRunLocked((mask & kMaskPanelEffect) != 0u, (mask & kMaskPanelShow) != 0u);
+        if (gDsiLock) IOLockUnlock(gDsiLock);
+    }
 }
 
 // Coalesce a native slider drag without dropping its final update when the
@@ -1505,6 +1587,8 @@ int opd2515DpuUsbconCmd(const char *line) {
             "  dpu dcs_read      - read BOE XN254 panel power mode (DCS 0x0a, expect 0x9c)\r\n"
             "  dpu bl <1..3515|N%%> - set BOE XN254 OLED brightness via DSI0 DCS 0x51\r\n");
         sm8845_usbcon_printf(
+            "  dpu panel [0|1]   - the panel's brightness compensation: show it, 1 as the stock system (default), 0 as the boot loader leaves it\r\n");
+        sm8845_usbcon_printf(
             "  dpu colour [2610..6940|off] - colour temperature of the panel in kelvin\r\n"
             "  dpu watch [0|1|test <0..20>] - ask the lit panel every 5 s if it is still on, and restart it if not\r\n");
         sm8845_usbcon_printf(
@@ -1522,6 +1606,12 @@ int opd2515DpuUsbconCmd(const char *line) {
     if (strcmp(arg, "dsi") == 0)      { launchWorker(kMaskDsi);     return 1; }
     if (strcmp(arg, "smmu") == 0)     { launchWorker(kMaskSmmu);    return 1; }
     if (strcmp(arg, "dcs_read") == 0) { launchWorker(kMaskDcsRead); return 1; }
+    if (strcmp(arg, "panel") == 0) { launchWorker(kMaskPanelShow); return 1; }
+    if (strcmp(arg, "panel 0") == 0 || strcmp(arg, "panel 1") == 0) {
+        __atomic_store_n(&gPanelEffect, arg[6] == '1' ? 1u : 0u, __ATOMIC_RELEASE);
+        launchWorker(kMaskPanelEffect | kMaskPanelShow);
+        return 1;
+    }
     if (strcmp(arg, "watch") == 0 || strncmp(arg, "watch ", 6) == 0) {
         uint32_t v = 0u;
         if (strncmp(arg, "watch test ", 11) == 0 && parseU32DecOrHex(arg + 11, v) && v <= 20u) {
@@ -2696,6 +2786,7 @@ static bool panelRestartLocked(void) {
         ok = dsi0SendDma(dsi, pkt, &on, 1u, 4u, "DCS_DISPON(0x29)") && ok;
         IOSleep(20);
         ok = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(restore)") && ok;
+        panelEffectLocked(dsi, pkt);
         __atomic_store_n(&gFpsCur, 0u, __ATOMIC_RELEASE);   // panel reset may revert refresh rate; let next switch re-apply
         opd2515_disp::vblankResume(&gVblank);
     }
@@ -2713,8 +2804,14 @@ static void panelWatch(void) {
         absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
         return static_cast<uint32_t>(ns / NSEC_PER_MSEC);
     };
-    const bool lit = __atomic_load_n(&gPanelWatchOn, __ATOMIC_ACQUIRE) != 0u && !gPanelAsleep && !opd2515_dispgate::isClosed(gMdss) &&
-                     opd2515_buttons_is_screen_off() == 0 && __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) == 0u;
+    const bool on = !gPanelAsleep && !opd2515_dispgate::isClosed(gMdss) && opd2515_buttons_is_screen_off() == 0 &&
+                    __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) == 0u;
+    const bool lit = __atomic_load_n(&gPanelWatchOn, __ATOMIC_ACQUIRE) != 0u && on;
+    static uint32_t effectAt = 0u;   // the boot loader does not send it: once macOS draws, and up to five times, 5 s apart
+    if (on && gPanelEffectDue && gPanelEffectTries < kPanelEffectTries && gDir.live && gDir.flipCount != 0u && nowMs() - effectAt >= 5000u) {
+        effectAt = nowMs();
+        panelEffectRunLocked(true, false);
+    }
     const Do what = step(gPanelWatch, nowMs(), lit);
     uint32_t word = 0u, mode = 0u;
     bool ok = false;

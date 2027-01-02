@@ -89,6 +89,7 @@ PLUG_TEMP_HOST_TEST_CPP = ROOT / "tests/plug_temp_host_test.cpp"
 PENCHG_HOST_TEST_CPP = ROOT / "tests/penchg_host_test.cpp"
 DISP_IDLE_HOST_TEST_CPP = ROOT / "tests/disp_idle_host_test.cpp"
 PANEL_WATCH_HOST_TEST_CPP = ROOT / "tests/panel_watch_host_test.cpp"
+PANEL_EFFECT_HOST_TEST_CPP = ROOT / "tests/panel_effect_host_test.cpp"
 STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
 TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
 SENSOR_LIST_HOST_TEST_CPP = ROOT / "tests/sensor_list_host_test.cpp"
@@ -964,6 +965,7 @@ def gate_c_host_unit_test(
         ("penchg_host_test", PENCHG_HOST_TEST_CPP),
         ("disp_idle_host_test", DISP_IDLE_HOST_TEST_CPP),
         ("panel_watch_host_test", PANEL_WATCH_HOST_TEST_CPP),
+        ("panel_effect_host_test", PANEL_EFFECT_HOST_TEST_CPP),
         ("stylus_host_test", STYLUS_HOST_TEST_CPP),
         ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP),
         ("sensor_list_host_test", SENSOR_LIST_HOST_TEST_CPP),
