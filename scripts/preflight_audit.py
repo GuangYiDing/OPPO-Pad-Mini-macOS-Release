@@ -1235,7 +1235,7 @@ def gate_c_host_unit_test(
     def _run_audiox_tuning():
         label = "audiox_tuning_host_test"
         cc = _host_cc(cxx=False)
-        flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
+        flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined", "-pthread"]
         deps = _collect_local_includes([AUDIOX_TUNING_HOST_TEST_C], [AUDIOX_DIR])
         key = _compute_cache_key(label, deps, [cc, *flags])
         if use_cache:
@@ -1256,12 +1256,12 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
-    def _run_audiox():
-        label = "audiox_host_test"
+    def _run_audiox(test_src=AUDIOX_HOST_TEST_C):
+        label = test_src.stem
         if sys.platform != "darwin":
             return label, "SKIP", "SKIP: audiox_host_test (macOS Darwin host only)", False
         srcs = [
-            AUDIOX_HOST_TEST_C,
+            test_src,
             AUDIOX_DIR / "audiox_elf_loader.c",
             AUDIOX_DIR / "audiox_bionic_shim.c",
             AUDIOX_DIR / "audiox_engine.c",
@@ -1543,6 +1543,7 @@ def gate_c_host_unit_test(
         jobs.append(_run_audiox_tuning)
     if run_macos and AUDIOX_HOST_TEST_C.is_file():
         jobs.append(_run_audiox)
+        jobs.append(lambda: _run_audiox(ROOT / "tests/audiox_native_geq_test.c"))
     if run_macos and MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM.is_file():
         jobs.append(_run_music_bridge_fairplay)
     if run_macos and COREFP_SHIM_HOST_TEST_C.is_file():
@@ -1672,6 +1673,13 @@ def gate_c_host_unit_test(
                 frameworks=["Foundation"],
             )
         )
+
+    if run_macos and int(platform.mac_ver()[0].split(".")[0]) >= 26:
+        swift_audio_view = swift_audio_core.with_name("OPDAudioSettingsView.swift")
+        for name in ("audio_eq_slider_appkit_test.swift", "audio_settings_control_ack_test.swift"):
+            jobs.append(lambda src=ROOT / "tests" / name: _run_swift(
+                src.stem, [swift_audio_core, swift_audio_view, src], frameworks=["AppKit", "SwiftUI"]
+            ))
 
     swift_tune_core = ROOT / "tools/tablet/OPDTouchControl/OPDTuneCore.swift"
     swift_tune_test = ROOT / "tests/tune_core_swift_test.swift"

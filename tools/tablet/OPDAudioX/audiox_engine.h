@@ -61,6 +61,13 @@ uint32_t audiox_engine_version(const AudioxEngine *eng);
 // Automatically reloads SPK_<SCENE>_lvl<1..5>.bin + room model when needed.
 int audiox_engine_configure(AudioxEngine *eng, AudioxScene scene, int vol_idx, float gain_db);
 
+// Optional native ten-band graphic EQ replacement. NULL restores the entire
+// vendor preset, not a flat approximation. Call on the non-RT control thread
+// under the same lock as configure(); unsupported DSP versions fail closed.
+int audiox_engine_native_geq_supported(const AudioxEngine *eng);
+int audiox_engine_configure_geq(AudioxEngine *eng, AudioxScene scene, int vol_idx,
+                               float gain_db, const double *gains);
+
 // Enable or bypass processing (1 = active, 0 = transparent pass-through).
 void audiox_engine_set_enabled(AudioxEngine *eng, int enabled);
 int  audiox_engine_is_enabled(const AudioxEngine *eng);

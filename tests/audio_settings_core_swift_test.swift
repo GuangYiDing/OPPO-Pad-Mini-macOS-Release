@@ -130,9 +130,61 @@ private func testSmartPAKernelStatus() {
     check(closedLoop.available && closedLoop.enabled && closedLoop.rawSummary == "active=1 st=9", "closed-loop sysctl")
 }
 
+private func testEqualizer() {
+    let config = OPDAudioEQConfig(profile: .warm, curve: .stock, gains: OPDAudioEQConfig.warmGains)
+    check(OPDAudioEQConfig().command == ["tuning","native","responsive","0","0","0","0","0","0","0","-10","-6","-3"], "measured startup")
+    check(config.command == ["tuning","native","responsive","0.5","2","0","-0.5","1","-3","-5.5","-8.5","-9","-8"], "legacy warm migration")
+    guard let custom = config.adjusting(band: 4, gain: 2.5) else { check(false,"custom slider"); return }
+    check(custom.profile == .native && custom.gains[4] == 2.5 && custom.gains[9] == -8, "adjust warm -> native preserves other bands")
+    check(custom.command?.count == 13, "custom emits exactly ten bands plus command/profile/curve")
+    check(custom.adjusting(band: 10,gain: 1) == nil && custom.adjusting(band: 1,gain: .nan) == nil, "invalid slider rejected")
+    check(!OPDAudioEQConfig.validGains([0,1]) && !OPDAudioEQConfig.validGains(Array(repeating: 12.01,count:10)), "invalid gains rejected")
+    let fields = "alive=1\neq_config_version=1\neq_profile=warm\neq_volume_curve=stock\neq_gains=0.5,2,0,-0.5,1,-3,-5.5,-8.5,-9,-8"
+    check(OPDAudioXStatus.parse(fields)?.equalizer == config, "new status parses exact config")
+    check(OPDAudioXStatus.parse("alive=1")?.equalizer == nil, "old daemon gracefully unsupported")
+    check(OPDAudioXStatus.parse(fields.replacingOccurrences(of:"-8.5",with:"NaN"))?.equalizer == nil, "invalid status refused")
+    let native = config.selecting(.native)
+    check(native.profile.usesVendorDSP && native.profile.hasUserGains && native.gains == config.gains, "scene EQ preserves gains")
+    check(native.adjusting(band: 5, gain: -4)?.profile == .native, "native slider retains scene mode")
+    check(native.command?.count == 13 && native.command?[1] == "native", "native command")
+    let nativeFields = fields.replacingOccurrences(of: "eq_profile=warm", with: "eq_profile=native").replacingOccurrences(of: "curve=stock", with: "curve=responsive") + "\neq_native_supported=1"
+    check(OPDAudioXStatus.parse(nativeFields)?.equalizer == native && OPDAudioXStatus.parse(nativeFields)?.nativeEQSupported == true, "native status and capability")
+    check(OPDAudioXStatus.parse(fields)?.nativeEQSupported == false, "older daemon hides unsupported mode")
+    check(OPDAudioBuiltInPreset(rawValue: "ColorOS 调音校准（实测）")?.title == "ColorOS 调音校准", "old identifier resolves to new title")
+    check(OPDAudioBuiltInPreset.measured.configuration == OPDAudioEQConfig(), "built-in matches startup")
+    check(OPDAudioBuiltInPreset.warm.configuration == native, "warm uses vendor scene")
+    for profile in OPDAudioEQProfile.allCases {
+        let old = OPDAudioEQConfig(profile: profile, curve: .stock, gains: custom.gains)
+        let legacy = try? JSONEncoder().encode(OPDAudioEQExport(name: "旧配置", configuration: old))
+        let restored = legacy.flatMap(OPDAudioEQExport.decode)?.configuration.migrated
+        check(restored?.curve == .responsive && restored?.gains == old.displayGains, "migrate legacy curve and retain edits")
+        check(restored?.profile == (profile == .warm ? .native : profile), "preserve explicit mode")
+    }
+    let document=OPDAudioEQExport(name:"测试",configuration:custom)
+    check(document.encode().flatMap(OPDAudioEQExport.decode) == document, "JSON roundtrip")
+    var invalid=document;invalid.version=99
+    check(invalid.encode()==nil, "unknown schema refused")
+    check(OPDAudioEQExport.decode(Data(repeating:0,count:OPDAudioEQExport.maxSize+1))==nil,"oversized import rejected")
+    let preset=OPDAudioEQPreset(name:"测试",gains:custom.gains)
+    let edited = OPDAudioEQPreset(name: document.name, gains: OPDAudioEQConfig.flatGains)
+    check(!OPDAudioEQPresetLibrary.canAppend(document, to: [edited]), "import preserves same-name edits")
+    check(OPDAudioEQPresetLibrary.canAppend(document, to: []), "new imports can be saved")
+    var failed = OPDAudioXStatus(alive: true, scene: .movie)
+    failed.eqConfigError = true
+    check(!OPDAudioXControlExpectation(scene: .movie).matches(status: failed, route: .audiox), "failed scene must not be acknowledged")
+    let fallback = OPDAudioXStatus.parse("alive=1\nscene=music\neq_config_error=1\neq_scene_error=0")
+    check(OPDAudioXControlExpectation(scene: .music).matches(status: fallback, route: .audiox), "stock scene despite unsupported GEQ")
+    failed.sceneConfigError = true
+    check(!OPDAudioXControlExpectation(scene: .movie).matches(status: failed, route: .audiox), "explicit scene failure")
+    check(!OPDAudioEQPreset(name: "a" + String(repeating: "\u{301}", count: 8192), gains: custom.gains).isValid, "bound grapheme bytes")
+    let data=try? JSONEncoder().encode([preset,preset,OPDAudioEQPreset(name:"",gains:custom.gains)])
+    check(OPDAudioEQPresetLibrary.decode(data)==[preset],"deduplicate and discard invalid presets")
+}
+
 @main
 enum AudioSettingsCoreTests {
     static func main() {
+        testEqualizer()
         testSceneMapping()
         testStatusParsing()
         testControlFileRoundTrip()
@@ -144,6 +196,6 @@ enum AudioSettingsCoreTests {
             fputs("audio_settings_core_swift_test: \(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: audio_settings_core_swift_test (6/6 suites: scenes + status + ctrl + routes + commands + smartpa 100% GREEN)")
+        print("PASS: audio_settings_core_swift_test (7/7 suites: scenes + status + ctrl + routes + commands + smartpa + equalizer 100% GREEN)")
     }
 }

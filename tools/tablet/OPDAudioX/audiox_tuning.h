@@ -6,12 +6,12 @@
 #include <stdint.h>
 #include <string.h>
 
-typedef enum { AUDIOX_TUNING_STOCK = 0, AUDIOX_TUNING_WARM = 1 } AudioxTuning;
+typedef enum { AUDIOX_TUNING_STOCK = 0, AUDIOX_TUNING_WARM = 1, AUDIOX_TUNING_CUSTOM = 2, AUDIOX_TUNING_NATIVE = 3 } AudioxTuning;
 typedef enum { AUDIOX_RENDER_STOCK, AUDIOX_RENDER_BYPASS, AUDIOX_RENDER_WARM } AudioxRenderMode;
 
 static inline AudioxRenderMode audiox_render_mode(AudioxTuning profile, int bypass) {
     if (bypass) return AUDIOX_RENDER_BYPASS;
-    return profile == AUDIOX_TUNING_WARM ? AUDIOX_RENDER_WARM : AUDIOX_RENDER_STOCK;
+    return (profile == AUDIOX_TUNING_WARM || profile == AUDIOX_TUNING_CUSTOM) ? AUDIOX_RENDER_WARM : AUDIOX_RENDER_STOCK;
 }
 
 // First keyboard step is -37.5 dB. Smooth ease-out grows faster at low
@@ -82,19 +82,38 @@ static inline double peq_response(const PersonalEq *e, double hz) {
     return db;
 }
 static inline void peq_reset(PersonalEq *e) { memset(e->z,0,sizeof(e->z)); }
-static inline int peq_init(PersonalEq *e) {
+// Calculate new coefficients off the render thread. Retain the exact upstream
+// warm profile and compute automatic headroom only for arbitrary targets.
+static inline int peq_init_targets(PersonalEq *e, const double targets[PEQ_N], int automaticHeadroom) {
+    for (unsigned i=0; i<PEQ_N; i++)
+        if (!isfinite(targets[i]) || targets[i] < -12.0 || targets[i] > 12.0) return -1;
     memset(e,0,sizeof(*e));
     double gains[PEQ_N];
-    memcpy(gains,eq_db,sizeof(gains));
+    memcpy(gains,targets,sizeof(gains));
     for(int n=0;n<100;n++){
         for(int i=0;i<PEQ_N;i++)e->b[i]=peq_biquad(eq_hz[i],gains[i]);
         double err[PEQ_N], worst=0;
-        for(int i=0;i<PEQ_N;i++){err[i]=eq_db[i]-peq_response(e,eq_hz[i]);worst=fmax(worst,fabs(err[i]));}
-        if(worst<0.015){e->preamp=pow(10,PEQ_PREAMP_DB/20);return 0;}
+        for(int i=0;i<PEQ_N;i++){err[i]=targets[i]-peq_response(e,eq_hz[i]);worst=fmax(worst,fabs(err[i]));}
+        if(worst<0.015){
+            double headroom=PEQ_PREAMP_DB;
+            if (automaticHeadroom) {
+                // Sweep the full audible band, including between slider centres.
+                // Reserve an extra dB for interpolation/transients. Final sample
+                // clamp remains the last line of defense.
+                double peak=0;
+                for (unsigned j=0;j<=1024;j++)
+                    peak=fmax(peak,peq_response(e,10.0*pow(2399.0,(double)j/1024.0)));
+                if (!isfinite(peak)) return -1;
+                headroom=fmin(headroom,-peak-1.0);
+            }
+            e->preamp=pow(10,headroom/20);
+            return 0;
+        }
         for(int i=0;i<PEQ_N;i++){gains[i]+=0.65*err[i];if(!isfinite(gains[i])||fabs(gains[i])>24)return -1;}
     }
     return -1;
 }
+static inline int peq_init(PersonalEq *e) { return peq_init_targets(e,eq_db,0); }
 static inline double peq_sample(PersonalEq *e, unsigned ch, double x){
     x=isfinite(x)?x*e->preamp:0;
     for(int i=0;i<PEQ_N;i++){
@@ -128,7 +147,7 @@ static inline void audiox_prepare_stream_start(AudioxTuning profile, PersonalEq 
         uint64_t write_pos, uint32_t prefill_frames) {
     *rd_pos = write_pos > prefill_frames ? write_pos - prefill_frames : 0;
     *in_frames = *out_rd = *out_wr = 0;
-    if (profile == AUDIOX_TUNING_WARM)
+    if (profile != AUDIOX_TUNING_STOCK)
         audiox_reset_warm_stream(eq, rd_pos, in_frames, out_rd, out_wr, *rd_pos);
 }
 
