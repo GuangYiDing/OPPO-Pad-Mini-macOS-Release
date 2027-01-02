@@ -307,6 +307,12 @@ codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-updater"
 codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-tuned"
 codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-sleepd"
 codesign --force --sign "$SIGN_ID" --entitlements "$OUT_DIR/widget.entitlements" "$APPEX"
-codesign --force --sign "$SIGN_ID" "$APP"
+cat > "$OUT_DIR/duo.entitlements" <<'ENT'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>org.unixnu.opd.duo-bar</key><true/>
+</dict></plist>
+ENT
+codesign --force --sign "$SIGN_ID" --entitlements "$OUT_DIR/duo.entitlements" "$APP"
 
 echo "PASS: Built $APP ($(du -sh "$APP" | awk '{print $1}'))"

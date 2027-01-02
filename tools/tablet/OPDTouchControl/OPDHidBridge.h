@@ -4,6 +4,11 @@
 
 #import <Foundation/Foundation.h>
 #import "OPDTelemetryBridge.h"
+#import <IOKit/IOReturn.h>
+
+static inline bool OPDDuoPresentBusy(kern_return_t status) {
+    return status == kIOReturnBusy;
+}
 
 NS_ASSUME_NONNULL_BEGIN
 
