@@ -136,9 +136,6 @@ struct OPDSideDockSettings: View {
                 Toggle(OPDL10n.s(en: "Show on Desktop", zh: "桌面显示侧边栏"), isOn: $dock.desktopEnabled)
                 Toggle(OPDL10n.s(en: "Show in Full Screen", zh: "全屏显示侧边栏"), isOn: $dock.isEnabled)
                 Toggle(OPDL10n.s(en: "Show on Lock Screen", zh: "锁屏显示侧边栏"), isOn: $dock.lockScreenEnabled)
-                if dock.desktopEnabled {
-                    Toggle(OPDL10n.s(en: "Auto-Hide Top Menu Bar in Landscape", zh: "横屏时自动隐藏顶部菜单栏"), isOn: $dock.autoHideMenuBarInLandscape)
-                }
                 if !layout.trusted && (dock.isEnabled || dock.desktopEnabled) {
                     Button(OPDL10n.s(en: "Allow Accessibility for Window Layout and Menus…",
                                      zh: "为窗口排版和菜单按钮开启辅助功能权限…")) {

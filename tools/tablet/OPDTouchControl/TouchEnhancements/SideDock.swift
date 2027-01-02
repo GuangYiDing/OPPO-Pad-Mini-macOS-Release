@@ -57,7 +57,6 @@ protocol DuoContextKeys: AnyObject {
 @MainActor
 struct DuoDesktopServices {
     let cancelMenu: @MainActor () -> Void
-    let setMenuAutoHide: @MainActor (Bool) -> Void
     let retireLegacyApps: @MainActor () async -> [DuoRetirementIssue]
 }
 
@@ -166,14 +165,6 @@ final class OPDSideDockController: ObservableObject {
         }
     }
 
-    @Published var autoHideMenuBarInLandscape: Bool {
-        didSet {
-            guard !isLoginWindowSession, oldValue != autoHideMenuBarInLandscape else { return }
-            UserDefaults.standard.set(autoHideMenuBarInLandscape, forKey: OPDSideDockDefaults.autoHideMenuBarInLandscape)
-            syncDesktopIntegrations(desktopPresentation())
-        }
-    }
-
     @Published var autoDimEnabled: Bool {
         didSet {
             guard !isLoginWindowSession, oldValue != autoDimEnabled else { return }
@@ -220,7 +211,6 @@ final class OPDSideDockController: ObservableObject {
             self.hideDuplicates = false
             self.desktopRail = DuoDesktopRail(selected: [])
             self.indicators = OPDDockIndicators(clock: true, wifi: true, battery: true)
-            self.autoHideMenuBarInLandscape = false
             self.autoDimEnabled = false
             self.burnInShiftEnabled = true
         } else {
@@ -233,7 +223,6 @@ final class OPDSideDockController: ObservableObject {
             self.hideDuplicates = ud.bool(forKey: OPDSideDockDefaults.hideDuplicateIcons)
             self.desktopRail = OPDSideDockDefaults.desktopRail(in: ud)
             self.indicators = OPDDockIndicators.load(from: ud)
-            self.autoHideMenuBarInLandscape = ud.bool(forKey: OPDSideDockDefaults.autoHideMenuBarInLandscape)
             self.autoDimEnabled = ud.bool(forKey: OPDSideDockDefaults.autoDim)
             self.burnInShiftEnabled = ud.bool(forKey: OPDSideDockDefaults.burnInShift)
         }
@@ -755,9 +744,6 @@ final class OPDSideDockController: ObservableObject {
             coverage = next
             onCoverageChanged?(next)
         }
-        let shouldHideMenu = visible && !lastSnapshot.isFullScreen && desktopEnabled
-            && autoHideMenuBarInLandscape && duoIsLandscapeRotation(Self.currentBuiltinRotationDeg())
-        desktopServices.setMenuAutoHide(shouldHideMenu)
     }
 
     private static func currentBuiltinRotationDeg() -> Int {

@@ -47,7 +47,7 @@ struct SideDockCoreTest {
         testBurnInPixelShift()
         testRetiredFloatingPreferences()
         testLandscapeAndWifiHelpers()
-        testMenuBarAutoHideStateMachine()
+        testLifecycleAndRequestStateMachines()
         testMouseEntryBounds()
         testMouseCapture()
         testPointerRelease()
@@ -1738,7 +1738,7 @@ struct SideDockCoreTest {
         }
     }
 
-    private static func testMenuBarAutoHideStateMachine() {
+    private static func testLifecycleAndRequestStateMachines() {
         var sleeping = DuoSideDockLifecycleInput(desktopRunning: true, hardwareConnected: true, screensAsleep: true)
         let offPlan = DuoSideDockLifecyclePolicy.evaluate(sleeping)
         check(!offPlan.wantsHardwareConnection && !offPlan.allowMouseEdgeBridge && !offPlan.allowDesktopIntegrations,
@@ -1792,30 +1792,6 @@ struct SideDockCoreTest {
         check(press.holdElapsed(allowHold: true, revision: 5, now: 1) == nil, "new focus invalidates hold")
         press.cancelIfDraggedOutside(nil)
         check(press.holdElapsed(allowHold: true, revision: 4, now: 1) == nil, "leaving Esc cancels hold")
-        var retry = DuoMenuBarAutoHideState()
-        retry.apply(shouldAutoHide: true, current: false) { _ in false }
-        check(!retry.isManaging, "failed enable does not assume ownership")
-        retry.apply(shouldAutoHide: true, current: false) { _ in true }
-        retry.apply(shouldAutoHide: false, current: true) { _ in false }
-        check(retry.restoreOnShutdown(currentSystemAutoHide: true) == false, "retry failed restore on shutdown")
-        var sm = DuoMenuBarAutoHideState()
-        check(sm.reconcile(shouldAutoHide: false, currentSystemAutoHide: false) == nil, "no-op when inactive")
-        check(sm.reconcile(shouldAutoHide: true, currentSystemAutoHide: false) == true && sm.isManaging,
-              "landscape activation turns on auto-hide and snapshots user=false")
-        check(sm.reconcile(shouldAutoHide: true, currentSystemAutoHide: true) == nil, "idempotent while active")
-        check(sm.reconcile(shouldAutoHide: false, currentSystemAutoHide: true) == false && !sm.isManaging,
-              "portrait/disable restores user=false")
-        check(sm.reconcile(shouldAutoHide: false, currentSystemAutoHide: false) == nil, "idempotent after restore")
-
-        var smUserOn = DuoMenuBarAutoHideState()
-        check(smUserOn.reconcile(shouldAutoHide: true, currentSystemAutoHide: true) == nil && smUserOn.isManaging,
-              "respect pre-existing user auto-hide without redundant write")
-        check(smUserOn.restoreOnShutdown(currentSystemAutoHide: true) == nil && !smUserOn.isManaging,
-              "shutdown never turns off user's pre-existing auto-hide")
-
-        _ = sm.reconcile(shouldAutoHide: true, currentSystemAutoHide: false)
-        check(sm.restoreOnShutdown(currentSystemAutoHide: true) == false && !sm.isManaging,
-              "shutdown restores the original menu bar preference")
     }
 
     private static func testMouseEntryBounds() {
@@ -2218,7 +2194,8 @@ struct SideDockCoreTest {
                     "OPDDuoDock.DisplayScope": "activeFullScreenDisplay"]
         }
         for key in ["Dock.Desktop.Stashed", "Dock.Stashed", "Dock.YRatio", "Dock.EdgeSide",
-                    "Dock.DisplayScope", "Dock.EdgePolicy", "Dock.ReserveWindows"] {
+                    "Dock.DisplayScope", "Dock.EdgePolicy", "Dock.ReserveWindows",
+                    "Dock.LandscapeAutoHideMenuBar"] {
             check(defaults.object(forKey: key) == nil, "do not import or register obsolete \(key)")
         }
     }

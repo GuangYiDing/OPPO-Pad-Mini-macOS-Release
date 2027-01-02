@@ -1472,7 +1472,7 @@ struct OPDSideDockCoverage: Equatable {
     }
 }
 
-// MARK: - Hardware Duo Bar Helpers & Menu Bar Auto-Hide State
+// MARK: - Hardware Duo Bar Helpers
 
 func duoIsLandscapeRotation(_ rotationDeg: Int) -> Bool {
     let norm = DuoDisplayTopologySignature.normalizeQuadrant(rotationDeg)
@@ -1492,33 +1492,6 @@ func duoWifiSignalBars(connected: Bool, rssiDbm: Int) -> Int {
     }
 }
 
-/// Pure lifecycle state machine for temporarily enabling system menu bar auto-hide
-/// while the landscape hardware Duo bar is active, restoring the user's original
-/// preference cleanly on portrait rotation, disable, or app shutdown.
-struct DuoMenuBarAutoHideState: Equatable, Sendable {
-    private(set) var isManaging = false
-    private var savedUserAutoHide = false
-
-    mutating func reconcile(shouldAutoHide: Bool, currentSystemAutoHide: Bool) -> Bool? {
-        guard shouldAutoHide != isManaging else { return nil }
-        isManaging = shouldAutoHide
-        if shouldAutoHide { savedUserAutoHide = currentSystemAutoHide }
-        let target = shouldAutoHide || savedUserAutoHide
-        return currentSystemAutoHide == target ? nil : target
-    }
-
-    mutating func apply(shouldAutoHide: Bool, current: Bool, write: (Bool) -> Bool) {
-        var next = self
-        if let target = next.reconcile(shouldAutoHide: shouldAutoHide, currentSystemAutoHide: current),
-           !write(target) { return }
-        self = next
-    }
-
-    mutating func restoreOnShutdown(currentSystemAutoHide: Bool) -> Bool? {
-        reconcile(shouldAutoHide: false, currentSystemAutoHide: currentSystemAutoHide)
-    }
-}
-
 enum OPDSideDockDefaults {
     static let dockEnabled = "Dock.Enabled"
     static let desktopEnabled = "Dock.Desktop.Enabled"
@@ -1530,7 +1503,6 @@ enum OPDSideDockDefaults {
     static let hideDuplicateIcons = "Dock.Desktop.HideDuplicateIcons"
     static let autoDim = "Dock.AutoDim"
     static let burnInShift = "Dock.BurnInShift"
-    static let autoHideMenuBarInLandscape = "Dock.LandscapeAutoHideMenuBar"
 
     static func desktopRail(in defaults: UserDefaults = .standard) -> DuoDesktopRail {
         let keys = defaults.stringArray(forKey: pinnedBuiltins) ?? defaultPins
@@ -1548,7 +1520,6 @@ enum OPDSideDockDefaults {
             lockScreenEnabled: true,
             hideDuplicateIcons: true,
             pinnedBuiltins: defaultPins,
-            autoHideMenuBarInLandscape: true,
             autoDim: false,
             burnInShift: true
         ])
