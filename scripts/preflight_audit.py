@@ -1619,6 +1619,17 @@ def gate_c_host_unit_test(
     if run_macos and dock_core.is_file() and dock_test.is_file():
         jobs.append(lambda: _run_swift("side_dock_core_swift_test", [dock_core, dock_migration, dock_test]))
 
+    corner_mask_window = dock_core.with_name("DuoCornerMaskWindow.swift")
+    corner_mask_window_test = ROOT / "tests/duo_corner_mask_window_test.swift"
+    if run_macos and corner_mask_window.is_file() and corner_mask_window_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "duo_corner_mask_window_test",
+                [corner_mask_window, corner_mask_window_test],
+                frameworks=["AppKit"],
+            )
+        )
+
     swift_onboard = ROOT / "tools/tablet/OPDTouchControl/Onboarding/OPDOnboardingCore.swift"
     swift_onboard_test = ROOT / "tests/onboarding_core_swift_test.swift"
     if run_macos and swift_onboard.is_file() and swift_onboard_test.is_file():

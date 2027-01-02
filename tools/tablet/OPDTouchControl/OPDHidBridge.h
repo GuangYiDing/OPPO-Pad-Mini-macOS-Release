@@ -23,9 +23,8 @@ FOUNDATION_EXPORT void OPDObserveIdleLock(void (^handler)(void));
 FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 FOUNDATION_EXPORT BOOL OPDDisplaySaveAcknowledged(NSDictionary *response, NSString * _Nullable * _Nullable wsSync);
 
-// Private SkyLight space bridge used only while the native Aqua lock screen is active.
-// The OPD keyboard remains the rendered view and HID path. This controller only gives
-// that view a lock-screen-visible window space.
+// Lock-screen-visible spaces for the native keyboard and the display's inert
+// corner masks. Each client owns a separate space and its own windows.
 @class NSWindow;
 @interface OPDLockScreenSpaceController : NSObject
 - (nullable instancetype)initWithUUID:(NSString *)uuid;
