@@ -457,9 +457,10 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         legacy = json.loads(state_path.read_text())
         legacy["pendingCommit"].pop("stagedBootSession", None)
         state_path.write_text(json.dumps(legacy))
-        for guard_state in ("state=valid slot=stable tripped=1", "state=empty slot=none tripped=0"):
+        for guard_state in ("state=valid slot=stable tripped=1", "state=empty slot=none tripped=0",
+                            "state=valid slot=next tripped=0 confirmed=1"):
             env = dict(base_env, OPD_OTA_MOCK_BOOT_GUARD="sdam=1 pending=0 " + guard_state)
-            if "slot=none" in guard_state:
+            if "slot=stable" not in guard_state:
                 env["OPD_OTA_MOCK_BUILD_INFO"] = "release=v0.3.3 git=cafe1234 abi=v1 boot=esp esp_found=1"
             rc, resumed = self._run_updater(["commit-pending", "--json"], env)
             self.assertEqual(rc, 0, resumed)
@@ -1531,32 +1532,40 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         self.assertEqual(live_cam_plist.read_text(), "v1.0-stable-plist")
         self.assertFalse(snap_dir.exists())
 
-        # 5. Boot Guard auto-rollback (.recordRollbackAndKeepOld) MUST restore unpromoted canary snapshot!
-        rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], base_env)
-        self.assertEqual(rc, 0, res)
-        rc, res = self._run_updater(["commit-pending", "--json"], canary_v2_env)
-        self.assertEqual(rc, 0, res)
-        self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v2.0-canary")
-        self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v2.0-canary")
-        rc, res = self._run_updater(["stage-next", "--local", str(pkg_v4_trip), "--json"], canary_v2_env)
-        self.assertEqual(rc, 0, res)
-        # A legacy receipt can appear to be from the future after the clock resets.
-        staged_path = support_dir / "state.json"
-        staged = json.loads(staged_path.read_text())
-        staged["pendingCommit"].pop("stagedBootSession", None)
-        staged["pendingCommit"]["stagedAt"] = "2099-01-01T00:00:00Z"
-        # A local package can use the Stable kernel revision with different companions.
-        staged["pendingCommit"]["release"] = "v0.6.0"
-        staged["pendingCommit"]["gitSha"] = "11110000"
-        staged_path.write_text(json.dumps(staged))
+        # 5. Both manual and automatic Stable boots must restore the unpromoted canary snapshot.
         trip_env = dict(base_env)
         trip_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=2 tripped=1 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0"
-        rc, res = self._run_updater(["commit-pending", "--json"], trip_env)
-        self.assertEqual(rc, 0, res)
-        self.assertEqual(res["data"]["action"], "rolled_back_kept_old")
-        self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v1.0-stable")
-        self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v1.0-stable")
-        self.assertFalse(snap_dir.exists())
+        staged_path = support_dir / "state.json"
+        for tripped, same_revision in ((True, True), (False, False), (False, True)):
+            with self.subTest(tripped=tripped, same_revision=same_revision):
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], base_env)
+                self.assertEqual(rc, 0, res)
+                rc, res = self._run_updater(["commit-pending", "--json"], canary_v2_env)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v2.0-canary")
+                self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v2.0-canary")
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v4_trip), "--json"], canary_v2_env)
+                self.assertEqual(rc, 0, res)
+                staged = json.loads(staged_path.read_text())
+                pending = staged["pendingCommit"]
+                if tripped or not same_revision:
+                    # A 2.3 receipt can appear to be from the future after the clock resets.
+                    pending.pop("stagedBootSession", None)
+                    pending["stagedAt"] = "2099-01-01T00:00:00Z"
+                if same_revision:
+                    # A local package can use the Stable kernel revision with different companions.
+                    pending.update(release="v0.6.0", gitSha="11110000")
+                staged_path.write_text(json.dumps(staged))
+                rc, res = self._run_updater(["commit-pending", "--json"], trip_env if tripped else base_env)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res["data"]["action"], "rolled_back_kept_old")
+                self.assertEqual(res["data"]["status"]["lastRollback"]["tripped"], tripped)
+                self.assertEqual((live_tc / "Contents/version.txt").read_text(), "v1.0-stable")
+                self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v1.0-stable")
+                self.assertEqual(live_cam_plist.read_text(), "v1.0-stable-plist")
+                self.assertFalse(snap_dir.exists())
+                self.assertFalse(Path(pending["pendingDir"]).exists())
+                self.assertIsNone(json.loads(staged_path.read_text()).get("pendingCommit"))
 
         # 5b. Single-canary Boot Guard auto-rollback AFTER early-boot commitPending() cleared pendingCommit
         #     (pendingCommit == nil, companionRollbackSnapshot != nil, tripped=1 on stable) -> MUST restore v1.0-stable!

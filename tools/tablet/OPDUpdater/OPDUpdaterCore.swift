@@ -666,11 +666,12 @@ public struct OPDPendingCommitRecord: Codable, Equatable, Sendable {
         self.companionTrustBindings = companionTrustBindings
     }
 
-    func stagedDuringBoot(session: String?, bootTime: Date) -> Bool {
+    func stagedDuringBoot(session: String?, bootTime: Date, now: Date = Date()) -> Bool {
         if let stagedBootSession, let session { return stagedBootSession == session }
-        // A 2.3 daemon recorded a whole-second ISO timestamp, without a boot ID.
+        // A 2.3 daemon recorded whole seconds without a boot ID. A clock reset
+        // can put that timestamp after the current boot's entire time window.
         guard let date = ISO8601DateFormatter().date(from: stagedAt) else { return false }
-        return date.timeIntervalSince1970 >= floor(bootTime.timeIntervalSince1970)
+        return date.timeIntervalSince1970 >= floor(bootTime.timeIntervalSince1970) && date <= now
     }
 }
 

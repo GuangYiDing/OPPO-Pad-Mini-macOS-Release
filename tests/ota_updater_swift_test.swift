@@ -439,8 +439,10 @@ private func testDeferredCommitAndRollbackStateMachine() {
 
     let pending = OPDPendingCommitRecord(release: "v0.3.3", gitSha: "abcd1234", stagedAt: "2026-12-20T00:00:00Z", pendingDir: "/tmp/p", companions: [])
     let stagedAt = ISO8601DateFormatter().date(from: pending.stagedAt)!
-    expect(pending.stagedDuringBoot(session: "a", bootTime: stagedAt.addingTimeInterval(-30)),
-           "2.3 pending record must survive daemon restart on Stable")
+    expect(pending.stagedDuringBoot(session: "a", bootTime: stagedAt.addingTimeInterval(-30), now: stagedAt),
+           "2.3 pending record must survive daemon restart on either slot")
+    expect(!pending.stagedDuringBoot(session: "a", bootTime: stagedAt.addingTimeInterval(-30), now: stagedAt.addingTimeInterval(-5)),
+           "a future 2.3 timestamp after clock reversal is not evidence of same-boot staging")
     expect(!pending.stagedDuringBoot(session: "b", bootTime: stagedAt.addingTimeInterval(30)),
            "evaluate legacy rollback after a real reboot")
     var modern = pending
