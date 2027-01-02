@@ -662,7 +662,7 @@ final class OPDMultiTouchKeyView: NSView {
     private var lastDirectTouchTime: CFTimeInterval = 0
     private var lastDirectGRTime: CFTimeInterval = 0
     private var lastCharCommitTime: CFTimeInterval = 0
-    private var pendingInProcessIMEBackspaceMods: UInt8? = nil
+    private var pendingInProcessHIDTaps: [(mods: UInt8, usage: UInt8)] = []
     private var isDraggingGrabber: Bool = false
     private var grabberLastScreenPt: NSPoint = .zero
 
@@ -730,6 +730,7 @@ final class OPDMultiTouchKeyView: NSView {
         let mods: UInt8
         let usage: UInt8
         let isCursorStep: Bool
+        let holdSeconds: TimeInterval?
         let completion: (() -> Void)?
     }
     private var quickTapQueue: [QueuedTap] = []
@@ -905,8 +906,8 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
-    func sendComboTap(mods: UInt8, usage: UInt8) {
-        enqueueQuickTap(mods: mods, usage: usage)
+    func sendComboTap(mods: UInt8, usage: UInt8, holdSeconds: TimeInterval? = nil) {
+        enqueueQuickTap(mods: mods, usage: usage, holdSeconds: holdSeconds)
     }
 
     func clearTypedContext() {
@@ -931,7 +932,7 @@ final class OPDMultiTouchKeyView: NSView {
             c.repeatTimer?.invalidate()
         }
         contacts.removeAll()
-        pendingInProcessIMEBackspaceMods = nil
+        pendingInProcessHIDTaps.removeAll()
         isSpecialKeyActive = false
         didDragMiniOrb = false
         lastKana = nil
@@ -2073,13 +2074,18 @@ final class OPDMultiTouchKeyView: NSView {
 
         guard let c = contacts.removeValue(forKey: id) else { return }
         if cancelled {
-            pendingInProcessIMEBackspaceMods = nil
-        } else if contacts.isEmpty, let deferredMods = pendingInProcessIMEBackspaceMods {
-            pendingInProcessIMEBackspaceMods = nil
+            pendingInProcessHIDTaps.removeAll()
+        } else if contacts.isEmpty && !pendingInProcessHIDTaps.isEmpty {
+            let deferred = pendingInProcessHIDTaps
+            pendingInProcessHIDTaps.removeAll()
             // Defer to the next main-loop turn after touchesEnded unwinds so AppKit
-            // has zero active touches and delivers the real HID Backspace to Sogou / Apple IME.
+            // has zero active touches and delivers the real HID keyDown (flick-down
+            // symbols, IME Backspace, rollover) to Compose Bar / Sogou / Apple IME.
             DispatchQueue.main.async { [weak self] in
-                self?.enqueueQuickTap(mods: deferredMods, usage: OPDHidKey.backspace)
+                guard let self else { return }
+                for tap in deferred {
+                    self.enqueueQuickTap(mods: tap.mods, usage: tap.usage)
+                }
             }
         }
         if c.heldHidUsage != 0 {
@@ -2334,6 +2340,11 @@ final class OPDMultiTouchKeyView: NSView {
                 let mods = (modifierTracker.stickyMask() & ~OPDHidMod.shift) | (needShift ? OPDHidMod.shift : 0)
                 if outUsage == 0 {
                     delegate?.keyboardViewDidTypeUnicodeText(text)
+                } else if NSApp?.isActive == true && !contacts.isEmpty {
+                    // Flick-down symbols (touchesMoved) & rollover emit while a finger is still
+                    // on our same-process panel; AppKit drops kernel HID keyDown for the active
+                    // app during active touches, so defer until touchesEnded drains contacts.
+                    pendingInProcessHIDTaps.append((mods: mods, usage: outUsage))
                 } else {
                     enqueueQuickTap(mods: mods, usage: outUsage)
                 }
@@ -2437,7 +2448,7 @@ final class OPDMultiTouchKeyView: NSView {
         // matching how letter keys already reach Sogou / Apple IME 100% natively.
         if !isSecure && !wordLevel && (textView.hasMarkedText() || usesSystemIME || isChineseActive) {
             if !contacts.isEmpty {
-                pendingInProcessIMEBackspaceMods = mods
+                pendingInProcessHIDTaps.append((mods: mods, usage: OPDHidKey.backspace))
                 return true
             }
             return false
@@ -2568,14 +2579,14 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
-    private func enqueueQuickTap(mods: UInt8, usage: UInt8, isCursorStep: Bool = false, completion: (() -> Void)? = nil) {
+    private func enqueueQuickTap(mods: UInt8, usage: UInt8, isCursorStep: Bool = false, holdSeconds: TimeInterval? = nil, completion: (() -> Void)? = nil) {
         if isCursorStep {
             let pendingCursor = quickTapQueue.filter { $0.isCursorStep }.count
             if pendingCursor >= 3, let firstIdx = quickTapQueue.firstIndex(where: { $0.isCursorStep }) {
                 quickTapQueue.remove(at: firstIdx)
             }
         }
-        quickTapQueue.append(QueuedTap(mods: mods, usage: usage, isCursorStep: isCursorStep, completion: completion))
+        quickTapQueue.append(QueuedTap(mods: mods, usage: usage, isCursorStep: isCursorStep, holdSeconds: holdSeconds, completion: completion))
         if !quickTapDraining {
             drainNextQuickTap()
         }
@@ -2592,7 +2603,7 @@ final class OPDMultiTouchKeyView: NSView {
         emitComposedReport()
         onKeySent?()
 
-        let holdDelay = next.isCursorStep ? 0.005 : 0.006
+        let holdDelay = next.holdSeconds ?? (next.isCursorStep ? 0.005 : 0.006)
         let gapDelay  = next.isCursorStep ? 0.004 : 0.004
         DispatchQueue.main.asyncAfter(deadline: .now() + holdDelay) { [weak self] in
             guard let self else { return }

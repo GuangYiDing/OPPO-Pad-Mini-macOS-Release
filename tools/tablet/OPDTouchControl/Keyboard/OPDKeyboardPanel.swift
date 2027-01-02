@@ -1444,6 +1444,8 @@ private final class OPDComposeBarController: NSObject, NSTextViewDelegate {
     private var targetApp: NSRunningApplication?
     private var lastExternalApp: NSRunningApplication?
     private var lastDraftOwnerPID: pid_t = 0
+    private var savedFocusedAX: (pid: pid_t, element: AXUIElement)?
+    private let axFocusQueue = DispatchQueue(label: "org.unixnu.opd.compose.ax", qos: .userInteractive)
     private var activeCommitTarget: NSRunningApplication?
     private var pendingClipboardBackup: (snapshot: PasteboardSnapshot, expectedChangeCount: Int)?
     private var appSwitchObserver: NSObjectProtocol?
@@ -1493,6 +1495,7 @@ private final class OPDComposeBarController: NSObject, NSTextViewDelegate {
     func stop() {
         hide(reactivateTarget: false)
         restorePendingClipboardBackupIfUnchanged()
+        savedFocusedAX = nil
         if let obs = appSwitchObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             appSwitchObserver = nil
@@ -1597,7 +1600,9 @@ private final class OPDComposeBarController: NSObject, NSTextViewDelegate {
         if lastDraftOwnerPID != 0 && lastDraftOwnerPID != newPID {
             // Never carry a draft across unrelated apps.
             textView?.string = ""
+            savedFocusedAX = nil
         }
+        captureFocusedAXElement(for: newPID)
         lastDraftOwnerPID = newPID
         targetApp = target
         ensurePanel(baseLevel: baseLevel)
@@ -1663,6 +1668,50 @@ private final class OPDComposeBarController: NSObject, NSTextViewDelegate {
             reactivate(target)
         } else if deactivateSelf && NSApp.isActive {
             NSApp.deactivate()
+        }
+    }
+
+    private func captureFocusedAXElement(for pid: pid_t) {
+        guard pid > 0, AXIsProcessTrusted() else { return }
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.04)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let fr = focusedRef,
+              CFGetTypeID(fr) == AXUIElementGetTypeID() else {
+            return
+        }
+        savedFocusedAX = (pid, fr as! AXUIElement)
+    }
+
+    private struct UncheckedSendableAX: @unchecked Sendable {
+        let element: AXUIElement
+    }
+
+    private func restoreFocusedAXElementIfNeeded(for pid: pid_t) {
+        guard pid > 0, AXIsProcessTrusted(),
+              let saved = savedFocusedAX, saved.pid == pid else { return }
+        let box = UncheckedSendableAX(element: saved.element)
+        axFocusQueue.async {
+            let el = box.element
+            let axApp = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(axApp, 0.05)
+            AXUIElementSetMessagingTimeout(el, 0.05)
+            // Raise the owning window so Electron/WebView apps become key even after
+            // timer-driven reactivation (macOS 27 Cooperative Activation).
+            var winRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &winRef) == .success,
+               let wr = winRef, CFGetTypeID(wr) == AXUIElementGetTypeID() {
+                let win = wr as! AXUIElement
+                AXUIElementSetMessagingTimeout(win, 0.05)
+                _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+            }
+            var curRef: CFTypeRef?
+            let curOK = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &curRef) == .success
+            if !curOK || curRef == nil || !CFEqual(curRef!, el) {
+                let rc = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                opdKbdPerfLog("[kbd-compose] ax-refocus pid=\(pid) rc=\(rc.rawValue)")
+            }
         }
     }
 
@@ -2157,6 +2206,9 @@ private final class OPDComposeBarController: NSObject, NSTextViewDelegate {
             }
             return
         }
+        // Restore the target app's saved AX text element (critical for Electron/WebView apps
+        // such as OPPO Connect Notes whose internal editor can lose focus across rapid blur/focus).
+        restoreFocusedAXElementIfNeeded(for: targetPID)
         // Settle window after OPDTouchControl resigns active so Notes/WPS/Electron finish windowDidBecomeKey.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
             guard let self else {
@@ -3636,11 +3688,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 isSecureInput: self.inputSources.isSecureEventInputEnabled,
                 isPasswordField: self.keyView.inputContextKind == .password
             ) else {
+                opdKbdPerfLog("[kbd-compose] paste blocked by canEmitCommit lock=\(self.nativeLockSpaceActive ? 1 : 0) sec=\(self.inputSources.isSecureEventInputEnabled ? 1 : 0) pw=\(self.keyView.inputContextKind == .password ? 1 : 0)")
                 self.composeBar.cancelPendingCommit()
                 return
             }
-            // Reuse the exact same proven HID Cmd+V path as the top-bar Paste button.
-            self.keyView.sendComboTap(mods: OPDHidMod.cmd, usage: OPDHidKey.v)
+            // Reuse the exact same proven HID Cmd+V path as the top-bar Paste button,
+            // with a 20 ms hold so Electron/Chromium renderers never miss the shortcut.
+            self.keyView.sendComboTap(mods: OPDHidMod.cmd, usage: OPDHidKey.v, holdSeconds: 0.020)
             if sendReturn {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                     guard let self else { return }
@@ -3653,7 +3707,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                         self.composeBar.cancelPendingCommit()
                         return
                     }
-                    self.keyView.sendComboTap(mods: 0, usage: OPDHidKey.enter)
+                    self.keyView.sendComboTap(mods: 0, usage: OPDHidKey.enter, holdSeconds: 0.020)
                 }
             }
         }
