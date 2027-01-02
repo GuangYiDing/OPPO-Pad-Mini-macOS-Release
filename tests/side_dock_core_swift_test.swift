@@ -1460,6 +1460,48 @@ struct SideDockCoreTest {
               "a new desktop down replaces stale capture after a release missed during tap outage")
         _ = capture.route(.left, .down, inBar: true)
         check(capture.route(.left, .up, inBar: true) == .bar, "normal left click still fires")
+
+        // Pointer parked in the bar while a redraw (e.g. Safari playback change) awaits hardware latch:
+        // first press, drag, and release must all be swallowed (0 clicks delivered to the desktop)
+        // and the stale pointer frame must be cleared.
+        for btn in [DuoMouseCapture.Button.left, .right] {
+            var pending = DuoMouseCapture()
+            var inBar = true
+            var desktopClicks = 0
+
+            let down = pending.resolveEvent(button: (btn, .down), inBar: inBar, desktopActive: true, layoutReady: false)
+            if down.exitPointerMode { inBar = false }
+            if down.route == .desktop { desktopClicks += 1 }
+            check(down.route == .swallow && down.exitPointerMode && down.clearPointerFrame,
+                  "click during pending layout latch is swallowed and clears stale pointer frame")
+
+            let drag = pending.resolveEvent(button: (btn, .drag), inBar: inBar, desktopActive: true, layoutReady: false)
+            if drag.route == .desktop { desktopClicks += 1 }
+            check(drag.route == .swallow && !drag.exitPointerMode, "drag after swallowed press stays captured")
+
+            let up = pending.resolveEvent(button: (btn, .up), inBar: inBar, desktopActive: true, layoutReady: true)
+            if up.route == .desktop { desktopClicks += 1 }
+            check(up.route == .swallow, "matching release stays swallowed even after layout latches")
+            check(desktopClicks == 0, "waiting redraw click delivers 0 clicks to the desktop")
+
+            let nextDown = pending.resolveEvent(button: (btn, .down), inBar: inBar, desktopActive: true, layoutReady: true)
+            let nextUp = pending.resolveEvent(button: (btn, .up), inBar: inBar, desktopActive: true, layoutReady: true)
+            check(nextDown.route == .desktop && nextUp.route == .desktop,
+                  "subsequent desktop click passes through normally")
+        }
+
+        // Pointer move during pending latch still exits pointer mode and clears stale pointer frame.
+        var movePending = DuoMouseCapture()
+        let move = movePending.resolveEvent(button: nil, inBar: true, desktopActive: true, layoutReady: false)
+        check(move.route == nil && move.exitPointerMode && move.clearPointerFrame,
+              "pointer move during pending latch exits pointer mode and clears stale pointer")
+
+        // Secure input or disconnect exits pointer mode without scheduling a redraw, while still swallowing clicks.
+        var securePending = DuoMouseCapture()
+        let secDown = securePending.resolveEvent(button: (.left, .down), inBar: true, desktopActive: false, layoutReady: false)
+        let secUp = securePending.resolveEvent(button: (.left, .up), inBar: false, desktopActive: false, layoutReady: false)
+        check(secDown.route == .swallow && secDown.exitPointerMode && !secDown.clearPointerFrame && secUp.route == .swallow,
+              "inactive desktop swallows bar click without requesting a redraw")
     }
 
     private static func testPointerRelease() {

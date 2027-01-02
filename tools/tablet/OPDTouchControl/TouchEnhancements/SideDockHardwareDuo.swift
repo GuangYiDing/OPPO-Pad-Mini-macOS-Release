@@ -38,6 +38,7 @@ final class OPDHardwareDuoBarClient {
         var targets: [DuoHitTarget]
         var rotationDeg: Int
         var fadeRevision: UInt64?
+        var hadPointer: Bool
     }
 
     private var sceneAlpha: CGFloat = 1
@@ -55,6 +56,7 @@ final class OPDHardwareDuoBarClient {
     var onPresentFailed: (() -> Void)?
     var onPresentedTargetsChanged: (() -> Void)?
     var hasPresentedLayout: Bool { overlayVisible && !presentation.layoutChanged }
+    var hasPendingPresentation: Bool { pendingPicture != nil }
     var presentedTargets: [DuoHitTarget] { hasPresentedLayout ? input.hitTargets : [] }
 
     var isConnected: Bool { hardware.isConnected }
@@ -174,7 +176,8 @@ final class OPDHardwareDuoBarClient {
             pixels: logicalPixels,
             targets: rendered.targets,
             rotationDeg: rotationDeg,
-            fadeRevision: sceneAlpha < 1 ? status.scene?.revision : nil
+            fadeRevision: sceneAlpha < 1 ? status.scene?.revision : nil,
+            hadPointer: pointerTip != nil
         )
         return presentPendingPicture()
     }
@@ -245,7 +248,7 @@ final class OPDHardwareDuoBarClient {
         if let revision = picture.fadeRevision {
             finishSceneFade(revision: revision)
         }
-        if redrawAfterLatch {
+        if redrawAfterLatch || (picture.hadPointer && input.pointerTip == nil) {
             redrawAfterLatch = false
             rerenderForPressState()
         }

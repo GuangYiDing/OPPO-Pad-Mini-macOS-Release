@@ -778,20 +778,49 @@ struct DuoMouseCapture {
     enum Phase { case down, drag, up }
     enum Route { case desktop, bar, swallow }
 
+    struct EventDecision: Equatable {
+        let route: Route?
+        let exitPointerMode: Bool
+        let clearPointerFrame: Bool
+    }
+
     private var held: Set<Button> = []
 
-    mutating func route(_ button: Button, _ phase: Phase, inBar: Bool) -> Route {
+    mutating func route(_ button: Button, _ phase: Phase, inBar: Bool, barReady: Bool = true) -> Route {
         switch phase {
         case .down:
             // A disabled tap may have missed the previous release.
-            if inBar { held.insert(button) } else { held.remove(button) }
-            return inBar ? .bar : .desktop
+            if inBar {
+                held.insert(button)
+                return barReady ? .bar : .swallow
+            }
+            held.remove(button)
+            return .desktop
         case .drag:
             guard held.contains(button) else { return .desktop }
         case .up:
             guard held.remove(button) != nil else { return .desktop }
         }
-        return inBar && button == .left ? .bar : .swallow
+        return inBar && barReady && button == .left ? .bar : .swallow
+    }
+
+    /// Determine button ownership before leaving virtual pointer mode so a click
+    /// during a pending layout latch is swallowed as a full down/drag/up pair
+    /// instead of leaking to the desktop window.
+    mutating func resolveEvent(
+        button: (Button, Phase)?,
+        inBar: Bool,
+        desktopActive: Bool,
+        layoutReady: Bool
+    ) -> EventDecision {
+        let barReady = desktopActive && layoutReady
+        let route = button.map { self.route($0.0, $0.1, inBar: inBar, barReady: barReady) }
+        let exitPointerMode = !barReady && inBar
+        return EventDecision(
+            route: route,
+            exitPointerMode: exitPointerMode,
+            clearPointerFrame: exitPointerMode && desktopActive
+        )
     }
 }
 

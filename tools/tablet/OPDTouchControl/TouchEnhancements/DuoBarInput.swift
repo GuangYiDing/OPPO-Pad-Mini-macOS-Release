@@ -308,14 +308,14 @@ final class DuoBarInput {
         return false
     }
 
-    private func routeMouseButton(_ type: CGEventType) -> DuoMouseCapture.Route? {
+    private func mouseButtonPhase(_ type: CGEventType) -> (DuoMouseCapture.Button, DuoMouseCapture.Phase)? {
         switch type {
-        case .leftMouseDown: return mouseCapture.route(.left, .down, inBar: mouseInBar)
-        case .leftMouseDragged: return mouseCapture.route(.left, .drag, inBar: mouseInBar)
-        case .leftMouseUp: return mouseCapture.route(.left, .up, inBar: mouseInBar)
-        case .rightMouseDown: return mouseCapture.route(.right, .down, inBar: mouseInBar)
-        case .rightMouseDragged: return mouseCapture.route(.right, .drag, inBar: mouseInBar)
-        case .rightMouseUp: return mouseCapture.route(.right, .up, inBar: mouseInBar)
+        case .leftMouseDown: return (.left, .down)
+        case .leftMouseDragged: return (.left, .drag)
+        case .leftMouseUp: return (.left, .up)
+        case .rightMouseDown: return (.right, .down)
+        case .rightMouseDragged: return (.right, .drag)
+        case .rightMouseUp: return (.right, .up)
         default: return nil
         }
     }
@@ -333,14 +333,24 @@ final class DuoBarInput {
         }
         let desktopActive = hardware.isConnected && allowMouseEdgeBridge && !IsSecureEventInputEnabled()
         let enabled = desktopActive && client.hasPresentedLayout
-        if !enabled && mouseInBar { exitMousePointerMode(warpToDesktop: false, rerender: false) }
+        let wasInBar = mouseInBar
+        // A hold, rotation, drag, tap timeout, or pending layout latch can end
+        // pointer mode before the physical release. Resolve ownership before exiting.
+        let decision = mouseCapture.resolveEvent(
+            button: mouseButtonPhase(type),
+            inBar: wasInBar,
+            desktopActive: desktopActive,
+            layoutReady: client.hasPresentedLayout
+        )
+        if decision.exitPointerMode {
+            exitMousePointerMode(warpToDesktop: false, rerender: decision.clearPointerFrame)
+        }
         if !desktopActive {
             client.modifiers?.hide()
-        } else if !mouseInBar, type == .keyDown || type == .leftMouseDown || type == .rightMouseDown {
+        } else if !wasInBar, type == .keyDown || type == .leftMouseDown || type == .rightMouseDown {
             client.modifiers?.apply(to: event, type: type)
         }
-        // A hold, rotation, drag or tap timeout can end the visual press before its physical up.
-        let route = routeMouseButton(type)
+        let route = decision.route
         if route == .swallow { return nil }
         guard enabled, route != .desktop else { return Unmanaged.passUnretained(event) }
         let rot = ((client.lastRotationDeg % 360) + 360) % 360
@@ -509,7 +519,7 @@ final class DuoBarInput {
             CGDisplayShowCursor(builtinID)
             cursorHiddenByUs = false
         }
-        if rerender, let client, client.overlayVisible, hardware.isConnected {
+        if rerender, let client, (client.overlayVisible || client.hasPendingPresentation), hardware.isConnected {
             client.rerenderForPressState()
         }
     }
