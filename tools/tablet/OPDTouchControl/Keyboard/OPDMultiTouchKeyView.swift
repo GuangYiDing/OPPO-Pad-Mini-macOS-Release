@@ -341,7 +341,7 @@ final class OPDMultiTouchKeyView: NSView {
         let scale = window?.backingScaleFactor ?? endpointScale ?? 2.0
         var modSig = 0
         for (bit, st) in modifierTracker.states { modSig ^= (Int(bit) &* 17 &+ st.rawValue) }
-        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isShortcutBar ? 1 : 0)|\(isBarMiniOrb ? 1 : 0)|\(barEdge.rawValue)|\(barSpecialKey.rawValue)|\(barSwapOrbs ? 1 : 0)|\(barSingleKeyIDs.joined(separator: ","))|\(barComboKeyIDs.joined(separator: ","))|\(isDPadExpanded ? 1 : 0)|\(isBarPinned ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
+        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isShortcutBar ? 1 : 0)|\(isBarMiniOrb ? 1 : 0)|\(barEdge.rawValue)|\(barSpecialKey.rawValue)|\(barSwapOrbs ? 1 : 0)|\(barSingleKeyIDs.joined(separator: ","))|\(barComboKeyIDs.joined(separator: ","))|\(isDPadExpanded ? 1 : 0)|\(isBarPinned ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(portraitFullKeyboard ? 1 : 0)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
     }
 
     private func ensureStaticKeyplaneCache(shiftEngaged: Bool, cmdEngaged: Bool) -> CGImage? {
@@ -466,6 +466,7 @@ final class OPDMultiTouchKeyView: NSView {
     }
     var isPortrait: Bool = true { didSet { if oldValue != isPortrait { rebuildLayout() } } }
     var landscapeStyle: OPDLandscapeLayoutStyle = .comfort { didSet { if oldValue != landscapeStyle { rebuildLayout() } } }
+    var portraitFullKeyboard: Bool = false { didSet { if oldValue != portraitFullKeyboard { rebuildLayout() } } }
     var inputContextKind: OPDInputContextKind = .normal {
         didSet {
             if oldValue != inputContextKind {
@@ -1011,6 +1012,7 @@ final class OPDMultiTouchKeyView: NSView {
                 isSplit: isSplitLayout,
                 isPortrait: isPortrait,
                 landscapeStyle: landscapeStyle,
+                portraitFullKeyboard: portraitFullKeyboard,
                 contextKind: inputContextKind,
                 keymap: kanaPlane ? nil : systemKeymap
             )
@@ -2775,6 +2777,7 @@ final class OPDMultiTouchKeyView: NSView {
         other.isDarkAppearance = isDarkAppearance
         other.isPortrait = isPortrait
         other.landscapeStyle = landscapeStyle
+        other.portraitFullKeyboard = portraitFullKeyboard
         other.inputContextKind = inputContextKind
         other.isChineseActive = isChineseActive
         other.currentSourceName = currentSourceName

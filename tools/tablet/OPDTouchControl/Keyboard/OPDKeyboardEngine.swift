@@ -974,6 +974,58 @@ public enum OPDComposeBarLayout {
     }
 }
 
+/// Pure, testable geometry & lifecycle policy for the Portrait Split Keyboard Workspace.
+public enum OPDPortraitSplitPolicy {
+    public static func isActive(
+        enabled: Bool,
+        isLoginWindow: Bool,
+        isLockScreen: Bool,
+        screenSize: CGSize,
+        isDockedMode: Bool
+    ) -> Bool {
+        guard enabled, !isLoginWindow, !isLockScreen, isDockedMode else { return false }
+        return screenSize.height >= screenSize.width && screenSize.height > 0
+    }
+
+    public static func dockedHeight(in screenFrame: CGRect) -> CGFloat {
+        guard screenFrame.height > 0 else { return 316.0 }
+        return min(316.0, max(240.0, screenFrame.height * 0.34)).rounded()
+    }
+
+    public static func drawerWindowFrame(
+        above keyboardFrame: CGRect,
+        screenFrame: CGRect,
+        cardHeight: CGFloat = 42.0,
+        bleed: CGFloat = 6.0,
+        gap: CGFloat = 4.0
+    ) -> CGRect {
+        let maxW = max(120.0, screenFrame.width - 16.0)
+        let minW = min(300.0, maxW)
+        let cardW = round(min(max(minW, keyboardFrame.width - 16.0), maxW))
+        let winW = cardW + bleed * 2.0
+        let winH = cardHeight + bleed * 2.0
+        let x = round(min(max(screenFrame.minX + 2.0, keyboardFrame.midX - winW * 0.5),
+                          max(screenFrame.minX + 2.0, screenFrame.maxX - winW - 2.0)))
+        let rawY = keyboardFrame.maxY + gap - bleed
+        let maxY = max(screenFrame.minY, screenFrame.maxY - winH - 2.0)
+        let y = round(min(max(screenFrame.minY, rawY), maxY))
+        return CGRect(x: x, y: y, width: winW, height: winH)
+    }
+
+    /// Auto-hide (`!manual && !force`) is suppressed while Compose Bar is open/committing
+    /// or Portrait Split Workspace is active; `force: true` (stop / lock screen) ALWAYS hides.
+    public static func shouldSuppressHide(
+        manual: Bool,
+        force: Bool,
+        composeVisible: Bool,
+        composePendingCommit: Bool,
+        portraitSplitActive: Bool
+    ) -> Bool {
+        if force || manual { return false }
+        return composeVisible || composePendingCommit || portraitSplitActive
+    }
+}
+
 /// Pure, testable cancellation & safety gate for Compose Bar asynchronous paste/return commits.
 public struct OPDComposeCommitGate: Equatable, Sendable {
     public private(set) var activeToken: UInt64 = 0

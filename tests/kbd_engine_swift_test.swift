@@ -547,6 +547,28 @@ func testFloatingKeyboardQuadrantAvoidance() {
           dtDocked.secondary == .zero,
           "Docked direct-touch helper must union compose bar cleanly")
 
+    // 4b. Portrait Split Workspace policy & geometry
+    check(OPDPortraitSplitPolicy.isActive(enabled: true, isLoginWindow: false, isLockScreen: false, screenSize: CGSize(width: 672, height: 1008), isDockedMode: true),
+          "Portrait docked desktop must activate split workspace")
+    check(!OPDPortraitSplitPolicy.isActive(enabled: true, isLoginWindow: true, isLockScreen: false, screenSize: CGSize(width: 672, height: 1008), isDockedMode: true),
+          "Login-window session must never activate portrait split")
+    check(!OPDPortraitSplitPolicy.isActive(enabled: true, isLoginWindow: false, isLockScreen: true, screenSize: CGSize(width: 672, height: 1008), isDockedMode: true),
+          "Lock screen must never activate portrait split")
+    check(!OPDPortraitSplitPolicy.isActive(enabled: true, isLoginWindow: false, isLockScreen: false, screenSize: CGSize(width: 1008, height: 672), isDockedMode: true),
+          "Landscape must not activate portrait split")
+    check(!OPDPortraitSplitPolicy.isActive(enabled: true, isLoginWindow: false, isLockScreen: false, screenSize: CGSize(width: 672, height: 1008), isDockedMode: false),
+          "Non-docked mode must not activate portrait split")
+    let pSplitH = OPDPortraitSplitPolicy.dockedHeight(in: portraitSF)
+    check(pSplitH == 316.0, "OPD2515 portrait split docked height should be 316 pt, got \(pSplitH)")
+    let drawerF = OPDPortraitSplitPolicy.drawerWindowFrame(above: CGRect(x: 0, y: 0, width: 672, height: 316), screenFrame: portraitSF)
+    check(drawerF.minY + 6 >= 316 && drawerF.maxY <= portraitSF.maxY, "Drawer must sit cleanly above portrait keyboard, got \(drawerF)")
+    check(OPDPortraitSplitPolicy.shouldSuppressHide(manual: false, force: false, composeVisible: false, composePendingCommit: false, portraitSplitActive: true),
+          "Auto-hide must be suppressed in portrait split")
+    check(!OPDPortraitSplitPolicy.shouldSuppressHide(manual: true, force: false, composeVisible: false, composePendingCommit: false, portraitSplitActive: true),
+          "Manual dismiss must hide temporarily in portrait split")
+    check(!OPDPortraitSplitPolicy.shouldSuppressHide(manual: false, force: true, composeVisible: true, composePendingCommit: true, portraitSplitActive: true),
+          "Force hide (stop / lock screen) must NEVER be suppressed")
+
     // 5. Compose commit safety & cancellation gate
     var gate = OPDComposeCommitGate()
     let zeroTok = gate.beginCommit(targetPID: 0)

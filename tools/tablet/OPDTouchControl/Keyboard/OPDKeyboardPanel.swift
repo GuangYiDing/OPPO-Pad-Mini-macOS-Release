@@ -1192,14 +1192,17 @@ private final class OPDKeyboardWindowAvoidance {
 
     private func handleAppActivated(activatedPID: pid_t, selfPID: pid_t) {
         let st = state
+        let genSnapshot = st.currentGen()
         axQueue.async {
+            // If frontAppObserver already called apply() for the newly activated app,
+            // opGen advanced — step aside so apply() atomically restores prev + clamps new.
+            guard st.currentGen() == genSnapshot else { return }
             guard let adj = st.adjusted else { return }
             guard OPDWindowOcclusionPlanner.shouldRestoreOnAppActivation(
                 activatedPID: activatedPID,
                 selfPID: selfPID,
                 adjustedPID: adj.pid
             ) else { return }
-            _ = st.nextGen()
             st.adjusted = nil
             if let cur = Self.readFrame(adj.window),
                OPDWindowOcclusionPlanner.shouldRestoreWindow(currentFrame: cur, appliedFrame: adj.appliedFrame) {
@@ -2268,12 +2271,384 @@ private final class OPDComposeBarController: NSObject, NSTextViewDelegate {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Portrait Split Workspace Mini App Drawer (Liquid Glass Strip Above Keyboard)
+// -----------------------------------------------------------------------------
+@available(macOS 26.0, *)
+@MainActor
+private final class OPDMiniAppDrawerController: NSObject {
+    private static let bleed: CGFloat = 6.0
+    static let cardHeight: CGFloat = 42.0
+    static let gapAboveKeyboard: CGFloat = 4.0
+
+    private var panel: OPDNonActivatingPanel?
+    private var glassView: NSGlassEffectView?
+    private var stackView: NSStackView?
+    private var exitBtn: NSButton?
+    private var dividerView: NSView?
+    private var observers: [NSObjectProtocol] = []
+    private var isDark: Bool = true
+    private var displayedApps: [NSRunningApplication] = []
+    private var didTriggerLongPress: Bool = false
+
+    var onSelectApp: ((NSRunningApplication) -> Void)?
+    var onTemporaryHideRequested: (() -> Void)?
+    var onExitSplitRequested: (() -> Void)?
+    var onVisibilityChanged: ((Bool) -> Void)?
+
+    var isVisible: Bool { panel?.isVisible == true }
+    var visibleFrame: NSRect? {
+        guard let p = panel, p.isVisible else { return nil }
+        return p.frame
+    }
+    var visibleCardFrame: NSRect? {
+        guard let f = visibleFrame else { return nil }
+        return f.insetBy(dx: Self.bleed, dy: Self.bleed)
+    }
+
+    override init() {
+        super.init()
+        start()
+    }
+
+    func start() {
+        guard observers.isEmpty else { return }
+        let ws = NSWorkspace.shared.notificationCenter
+        let names: [Notification.Name] = [
+            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification,
+            NSWorkspace.didActivateApplicationNotification,
+        ]
+        for name in names {
+            observers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isVisible else { return }
+                    self.rebuildAppButtons()
+                }
+            })
+        }
+    }
+
+    func stop() {
+        hide()
+        let ws = NSWorkspace.shared.notificationCenter
+        for o in observers { ws.removeObserver(o) }
+        observers.removeAll()
+    }
+
+    deinit {
+        let ws = NSWorkspace.shared.notificationCenter
+        for o in observers { ws.removeObserver(o) }
+    }
+
+    func show(above keyboardFrame: NSRect, in screen: NSScreen?, baseLevel: NSWindow.Level) {
+        ensurePanel(baseLevel: baseLevel)
+        reposition(above: keyboardFrame, in: screen)
+        setDark(isDark, rebuildIfVisible: false)
+        rebuildAppButtons()
+        guard let p = panel else { return }
+        let wasVisible = p.isVisible
+        p.orderFrontRegardless()
+        if !wasVisible {
+            onVisibilityChanged?(true)
+        }
+    }
+
+    func setDark(_ dark: Bool, rebuildIfVisible: Bool = true) {
+        isDark = dark
+        guard let p = panel else { return }
+        let app = NSAppearance(named: dark ? .darkAqua : .aqua)
+        p.appearance = app
+        glassView?.appearance = app
+        glassView?.style = .regular
+        glassView?.tintColor = nil
+        dividerView?.layer?.backgroundColor = (dark
+            ? NSColor.white.withAlphaComponent(0.18)
+            : NSColor.black.withAlphaComponent(0.12)).cgColor
+        exitBtn?.contentTintColor = dark
+            ? NSColor.white.withAlphaComponent(0.75)
+            : NSColor.black.withAlphaComponent(0.60)
+        if rebuildIfVisible && isVisible {
+            rebuildAppButtons()
+        }
+    }
+
+    func hide() {
+        guard let p = panel, p.isVisible else { return }
+        p.orderOut(nil)
+        onVisibilityChanged?(false)
+    }
+
+    func reposition(above keyboardFrame: NSRect, in screen: NSScreen?) {
+        guard let p = panel else { return }
+        let sf = screen?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
+        let target = OPDPortraitSplitPolicy.drawerWindowFrame(
+            above: keyboardFrame,
+            screenFrame: sf,
+            cardHeight: Self.cardHeight,
+            bleed: Self.bleed,
+            gap: Self.gapAboveKeyboard
+        )
+        if p.frame != target {
+            p.setFrame(target, display: true)
+        }
+    }
+
+    private func ensurePanel(baseLevel: NSWindow.Level) {
+        if panel != nil { return }
+        let b = Self.bleed
+        let initRect = NSRect(x: 8, y: 316, width: 656 + b * 2, height: Self.cardHeight + b * 2)
+        let p = OPDNonActivatingPanel(
+            contentRect: initRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.isFloatingPanel = true
+        p.hidesOnDeactivate = false
+        p.level = baseLevel
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+
+        let host = NSView(frame: NSRect(origin: .zero, size: initRect.size))
+        host.autoresizingMask = [.width, .height]
+        host.wantsLayer = true
+
+        let glass = NSGlassEffectView()
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        glass.style = .regular
+        glass.cornerRadius = Self.cardHeight * 0.5
+        if #available(macOS 27.0, *) {
+            glass.effectIsInteractive = true
+        }
+        host.addSubview(glass)
+        NSLayoutConstraint.activate([
+            glass.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: b),
+            glass.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -b),
+            glass.topAnchor.constraint(equalTo: host.topAnchor, constant: b),
+            glass.bottomAnchor.constraint(equalTo: host.bottomAnchor, constant: -b),
+        ])
+
+        let content = NSView()
+        content.translatesAutoresizingMaskIntoConstraints = false
+        glass.contentView = content
+
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = false
+        scroll.hasHorizontalScroller = false
+
+        let stack = NSStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 6.0
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 6)
+
+        let clipDoc = NSView()
+        clipDoc.translatesAutoresizingMaskIntoConstraints = false
+        clipDoc.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: clipDoc.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: clipDoc.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: clipDoc.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: clipDoc.bottomAnchor),
+            stack.heightAnchor.constraint(equalToConstant: Self.cardHeight),
+        ])
+        scroll.documentView = clipDoc
+
+        let divider = NSView()
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        divider.wantsLayer = true
+
+        let exit = NSButton()
+        exit.translatesAutoresizingMaskIntoConstraints = false
+        exit.bezelStyle = .regularSquare
+        exit.isBordered = false
+        exit.image = NSImage(systemSymbolName: "rectangle.split.1x2.fill", accessibilityDescription: "Hide or Exit Portrait Split")
+        exit.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+        exit.toolTip = OPDL10n.s(en: "Tap to hide temporarily · Hold to turn off portrait split", zh: "轻点临时收起 · 长按关闭竖屏分屏")
+        exit.target = self
+        exit.action = #selector(handleExitTap)
+        let holdGR = NSPressGestureRecognizer(target: self, action: #selector(handleExitLongPress(_:)))
+        holdGR.minimumPressDuration = 0.6
+        holdGR.delaysPrimaryMouseButtonEvents = true
+        exit.addGestureRecognizer(holdGR)
+
+        content.addSubview(scroll)
+        content.addSubview(divider)
+        content.addSubview(exit)
+
+        NSLayoutConstraint.activate([
+            exit.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -8),
+            exit.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            exit.widthAnchor.constraint(equalToConstant: 32),
+            exit.heightAnchor.constraint(equalToConstant: 32),
+
+            divider.trailingAnchor.constraint(equalTo: exit.leadingAnchor, constant: -6),
+            divider.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            divider.widthAnchor.constraint(equalToConstant: 1),
+            divider.heightAnchor.constraint(equalToConstant: 20),
+
+            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 4),
+            scroll.trailingAnchor.constraint(equalTo: divider.leadingAnchor, constant: -6),
+            scroll.topAnchor.constraint(equalTo: content.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+        ])
+
+        p.contentView = host
+        panel = p
+        glassView = glass
+        stackView = stack
+        dividerView = divider
+        exitBtn = exit
+    }
+
+    private func rebuildAppButtons() {
+        guard let stack = stackView else { return }
+        for v in stack.arrangedSubviews {
+            stack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        var seen = Set<pid_t>()
+        let apps = NSWorkspace.shared.runningApplications.filter { app in
+            guard app.activationPolicy == .regular,
+                  !app.isTerminated,
+                  app.processIdentifier != selfPID,
+                  app.icon != nil else { return false }
+            return seen.insert(app.processIdentifier).inserted
+        }.sorted { a, b in
+            let aFinder = (a.bundleIdentifier == "com.apple.finder")
+            let bFinder = (b.bundleIdentifier == "com.apple.finder")
+            if aFinder != bFinder { return aFinder }
+            return a.processIdentifier < b.processIdentifier
+        }
+        displayedApps = apps
+
+        for (idx, app) in apps.enumerated() {
+            let isFront = (app.processIdentifier == frontPID)
+            let wrap = NSView()
+            wrap.translatesAutoresizingMaskIntoConstraints = false
+            wrap.wantsLayer = true
+            wrap.layer?.cornerRadius = 10.0
+            wrap.layer?.cornerCurve = .continuous
+            if isFront {
+                wrap.layer?.backgroundColor = (isDark
+                    ? NSColor.white.withAlphaComponent(0.18)
+                    : NSColor.black.withAlphaComponent(0.10)).cgColor
+            }
+
+            let btn = NSButton()
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.bezelStyle = .regularSquare
+            btn.isBordered = false
+            btn.imagePosition = .imageOnly
+            btn.imageScaling = .scaleProportionallyDown
+            if let iconCopy = app.icon?.copy() as? NSImage {
+                iconCopy.size = NSSize(width: 26, height: 26)
+                btn.image = iconCopy
+            } else {
+                btn.image = app.icon
+            }
+            btn.toolTip = app.localizedName ?? ""
+            btn.tag = idx
+            btn.target = self
+            btn.action = #selector(handleAppButtonTap(_:))
+            wrap.addSubview(btn)
+
+            let dot = NSView()
+            dot.translatesAutoresizingMaskIntoConstraints = false
+            dot.wantsLayer = true
+            dot.layer?.cornerRadius = 2.0
+            dot.layer?.backgroundColor = isFront
+                ? NSColor.controlAccentColor.cgColor
+                : (isDark ? NSColor.white.withAlphaComponent(0.32) : NSColor.black.withAlphaComponent(0.24)).cgColor
+            wrap.addSubview(dot)
+
+            NSLayoutConstraint.activate([
+                wrap.widthAnchor.constraint(equalToConstant: 38),
+                wrap.heightAnchor.constraint(equalToConstant: 38),
+                btn.leadingAnchor.constraint(equalTo: wrap.leadingAnchor),
+                btn.trailingAnchor.constraint(equalTo: wrap.trailingAnchor),
+                btn.topAnchor.constraint(equalTo: wrap.topAnchor),
+                btn.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -3),
+                dot.centerXAnchor.constraint(equalTo: wrap.centerXAnchor),
+                dot.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -1),
+                dot.widthAnchor.constraint(equalToConstant: isFront ? 10 : 4),
+                dot.heightAnchor.constraint(equalToConstant: 3.5),
+            ])
+            stack.addArrangedSubview(wrap)
+        }
+        stack.layoutSubtreeIfNeeded()
+        if let doc = stack.superview {
+            let fit = stack.fittingSize
+            doc.setFrameSize(NSSize(width: max(fit.width, 1), height: Self.cardHeight))
+        }
+    }
+
+    @objc private func handleAppButtonTap(_ sender: NSButton) {
+        let idx = sender.tag
+        guard displayedApps.indices.contains(idx) else { return }
+        let app = displayedApps[idx]
+        guard !app.isTerminated else {
+            rebuildAppButtons()
+            return
+        }
+        opdKbdPerfLog("[kbd-drawer] tap idx=\(idx) app=\(app.localizedName ?? "?") pid=\(app.processIdentifier)")
+        if app.isHidden { app.unhide() }
+        if let url = app.bundleURL {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { [weak self] running, err in
+                guard err == nil, running != nil else { return }
+                Task { @MainActor [weak self] in
+                    self?.onSelectApp?(app)
+                }
+            }
+        } else {
+            if app.activate() {
+                onSelectApp?(app)
+            }
+        }
+    }
+
+    @objc private func handleExitTap() {
+        if didTriggerLongPress {
+            didTriggerLongPress = false
+            return
+        }
+        onTemporaryHideRequested?()
+    }
+
+    @objc private func handleExitLongPress(_ gr: NSPressGestureRecognizer) {
+        switch gr.state {
+        case .began:
+            didTriggerLongPress = true
+            onExitSplitRequested?()
+        case .ended, .cancelled, .failed:
+            DispatchQueue.main.async { [weak self] in
+                self?.didTriggerLongPress = false
+            }
+        default:
+            break
+        }
+    }
+}
+
 @available(macOS 26.0, *)
 @MainActor
 final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OPDTopBarDelegate {
     private static let prefKeyTheme       = "KbdThemeMode"
     private static let prefKeyFloat       = "KbdFloatingMode"
     private static let prefKeyLandscape   = "KbdLandscapeLayoutStyle"
+    private static let prefKeyPortraitSplit = "KbdPortraitSplitWorkspace"
+    private static let prefKeyPortraitFull  = "KbdPortraitFullKeyboard"
     private static let prefKeyCapsule     = "KbdShowEdgeCapsule"
     private static let prefKeyAutoPopup   = "KbdAutoPopupEnabled"
     private static let prefKeyDoubleTap   = "KbdDoubleTapToShowEnabled"
@@ -2309,6 +2684,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     @Published private(set) var isVisible: Bool = false
     private let windowAvoidance = OPDKeyboardWindowAvoidance()
     private let composeBar = OPDComposeBarController()
+    private let miniAppDrawer = OPDMiniAppDrawerController()
     @Published var presentationMode: OPDKeyboardPresentationMode = .docked {
         didSet {
             guard oldValue != presentationMode else { return }
@@ -2366,14 +2742,29 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 if nativeLockSpaceActive || presentationMode == .bar {
                     composeBar.hide(reactivateTarget: false)
                 }
+                if nativeLockSpaceActive || presentationMode != .docked {
+                    miniAppDrawer.hide()
+                }
+                keyView.portraitFullKeyboard = portraitFullKeyboardEnabled || isPortraitSplitActive
                 if nativeLockSpaceActive || presentationMode == .floating || presentationMode == .bar {
                     windowAvoidance.restoreIfUnchanged()
                 } else {
+                    if isPortraitSplitActive {
+                        let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) ?? NSScreen.main ?? NSScreen.screens.first
+                        miniAppDrawer.setDark(effectiveDark)
+                        miniAppDrawer.show(above: computeTargetFrame(), in: scr, baseLevel: Self.keyboardBaseLevel)
+                    }
                     let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0)
                     let vf = scr?.visibleFrame ?? (scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008))
                     let ff = focusMonitor?.lastFocusedFrameInScreen ?? .zero
-                    windowAvoidance.apply(keyboardFrameCocoa: computeTargetFrame(), focusedFrameCocoa: ff, visibleScreenCocoa: vf)
+                    windowAvoidance.apply(
+                        keyboardFrameCocoa: reservedBottomFrameForAvoidance(panelFrame: computeTargetFrame()),
+                        focusedFrameCocoa: ff,
+                        visibleScreenCocoa: vf
+                    )
                 }
+                wasPortraitSplitActive = isPortraitSplitActive
+                syncDirectTouchRectToKernel(panelFrame: currentPanelFrame, force: true)
             }
         }
     }
@@ -2381,6 +2772,104 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         didSet {
             UserDefaults.standard.set(landscapeLayoutStyle.rawValue, forKey: Self.prefKeyLandscape)
             keyView.landscapeStyle = landscapeLayoutStyle
+        }
+    }
+    @Published var portraitSplitWorkspaceEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(portraitSplitWorkspaceEnabled, forKey: Self.prefKeyPortraitSplit)
+            if portraitSplitWorkspaceEnabled {
+                userTemporarilyHidSplit = false
+            }
+            if oldValue != portraitSplitWorkspaceEnabled, isStarted {
+                syncPortraitSplitWorkspace()
+            }
+        }
+    }
+    @Published var portraitFullKeyboardEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(portraitFullKeyboardEnabled, forKey: Self.prefKeyPortraitFull)
+            keyView.portraitFullKeyboard = portraitFullKeyboardEnabled || isPortraitSplitActive
+        }
+    }
+
+    private var isStarted: Bool = false
+    private var wasPortraitSplitActive: Bool = false
+    private var userTemporarilyHidSplit: Bool = false
+    private var startPortraitSplitWork: DispatchWorkItem?
+    private var drawerSelectWork: DispatchWorkItem?
+
+    private var isBuiltinPortrait: Bool {
+        let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) ?? NSScreen.main ?? NSScreen.screens.first
+        guard let sf = scr?.frame else { return true }
+        return sf.height >= sf.width
+    }
+
+    private var isPortraitSplitActive: Bool {
+        let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) ?? NSScreen.main ?? NSScreen.screens.first
+        let sz = scr?.frame.size ?? CGSize(width: 672, height: 1008)
+        return OPDPortraitSplitPolicy.isActive(
+            enabled: portraitSplitWorkspaceEnabled,
+            isLoginWindow: Self.isLoginWindowSession,
+            isLockScreen: nativeLockSpaceActive,
+            screenSize: sz,
+            isDockedMode: presentationMode == .docked
+        )
+    }
+
+    private func reservedBottomFrameForAvoidance(panelFrame: NSRect) -> NSRect {
+        if let df = miniAppDrawer.visibleCardFrame ?? miniAppDrawer.visibleFrame {
+            return panelFrame.union(df)
+        }
+        return panelFrame
+    }
+
+    private func syncPortraitSplitWorkspace() {
+        guard isStarted else { return }
+        keyView.portraitFullKeyboard = portraitFullKeyboardEnabled || isPortraitSplitActive
+        if isPortraitSplitActive {
+            wasPortraitSplitActive = true
+            guard !userTemporarilyHidSplit else { return }
+            let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) ?? NSScreen.main ?? NSScreen.screens.first
+            if !isVisible {
+                show(animated: false)
+                // modeForFreshShow inside show() may have switched presentationMode (e.g. to .bar).
+                guard isPortraitSplitActive else {
+                    miniAppDrawer.hide()
+                    wasPortraitSplitActive = false
+                    return
+                }
+            }
+            let pf = computeTargetFrame()
+            miniAppDrawer.setDark(effectiveDark)
+            miniAppDrawer.show(above: pf, in: scr, baseLevel: Self.keyboardBaseLevel)
+            relayoutPanel(animated: false)
+            if composeBar.isVisible {
+                let anchor = miniAppDrawer.visibleCardFrame.map { currentPanelFrame.union($0) } ?? currentPanelFrame
+                composeBar.reposition(above: anchor, in: scr)
+            }
+            let vf = scr?.visibleFrame ?? (scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008))
+            windowAvoidance.apply(
+                keyboardFrameCocoa: reservedBottomFrameForAvoidance(panelFrame: pf),
+                focusedFrameCocoa: .zero,
+                visibleScreenCocoa: vf
+            )
+            syncDirectTouchRectToKernel(panelFrame: currentPanelFrame, force: true)
+        } else if wasPortraitSplitActive {
+            wasPortraitSplitActive = false
+            miniAppDrawer.hide()
+            if isVisible && presentationMode == .docked {
+                relayoutPanel(animated: false)
+                let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) ?? NSScreen.main ?? NSScreen.screens.first
+                let vf = scr?.visibleFrame ?? (scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008))
+                windowAvoidance.apply(
+                    keyboardFrameCocoa: computeTargetFrame(),
+                    focusedFrameCocoa: .zero,
+                    visibleScreenCocoa: vf
+                )
+            } else if !isVisible || presentationMode == .floating || presentationMode == .bar {
+                windowAvoidance.restoreIfUnchanged()
+            }
+            syncDirectTouchRectToKernel(panelFrame: currentPanelFrame, force: true)
         }
     }
     @Published var themeMode: OPDKeyboardThemeMode = .system {
@@ -3604,14 +4093,54 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if calloutPanel.frame != target {
             calloutPanel.setFrame(target, display: false)
         }
+        let scrForBars = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) ?? scr
+        if miniAppDrawer.isVisible {
+            miniAppDrawer.reposition(above: panelFrame, in: scrForBars)
+        }
         if composeBar.isVisible {
-            composeBar.reposition(above: panelFrame, in: opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) ?? scr)
+            let anchorFrame = miniAppDrawer.visibleCardFrame.map { panelFrame.union($0) } ?? panelFrame
+            composeBar.reposition(above: anchorFrame, in: scrForBars)
         }
     }
 
     func start() {
+        isStarted = true
         windowAvoidance.start()
         composeBar.start()
+        miniAppDrawer.start()
+        miniAppDrawer.onVisibilityChanged = { [weak self] _ in
+            guard let self else { return }
+            self.syncDirectTouchRectToKernel(panelFrame: self.currentPanelFrame, force: true)
+        }
+        miniAppDrawer.onTemporaryHideRequested = { [weak self] in
+            self?.hide(animated: true, manual: true)
+        }
+        miniAppDrawer.onExitSplitRequested = { [weak self] in
+            self?.portraitSplitWorkspaceEnabled = false
+        }
+        miniAppDrawer.onSelectApp = { [weak self] _ in
+            guard let self, self.isPortraitSplitActive else { return }
+            self.drawerSelectWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.isStarted, self.isPortraitSplitActive else { return }
+                let scr = opdBuiltinNSScreen(displayID: self.bridge?.builtinDisplayID ?? 0) ?? NSScreen.main ?? NSScreen.screens.first
+                let vf = scr?.visibleFrame ?? (scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008))
+                self.windowAvoidance.apply(
+                    keyboardFrameCocoa: self.reservedBottomFrameForAvoidance(panelFrame: self.currentPanelFrame),
+                    focusedFrameCocoa: .zero,
+                    visibleScreenCocoa: vf
+                )
+            }
+            self.drawerSelectWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: work)
+        }
+        startPortraitSplitWork?.cancel()
+        let startWork = DispatchWorkItem { [weak self] in
+            guard let self, self.isStarted else { return }
+            self.syncPortraitSplitWorkspace()
+        }
+        startPortraitSplitWork = startWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: startWork)
         keyView.onJapaneseMode = { [weak self] wantsLatin in
             guard let self, self.keyView.inputContextKind != .password, !self.inputSources.isSecureEventInputEnabled else { return }
             let sources = self.inputSources.sources
@@ -3641,6 +4170,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 self.keyView.clearTypedContext()
                 self.clearSystemCandidates()
                 self.refreshSystemCandidates()
+                if self.isPortraitSplitActive {
+                    let scr = opdBuiltinNSScreen(displayID: self.bridge?.builtinDisplayID ?? 0) ?? NSScreen.main ?? NSScreen.screens.first
+                    let vf = scr?.visibleFrame ?? (scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008))
+                    self.windowAvoidance.apply(
+                        keyboardFrameCocoa: self.reservedBottomFrameForAvoidance(panelFrame: self.currentPanelFrame),
+                        focusedFrameCocoa: .zero,
+                        visibleScreenCocoa: vf
+                    )
+                }
             }
         }
         quickType.onCandidatesUpdated = { [weak self] cands in
@@ -3796,6 +4334,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                     self.repositionLockToggle()
                 }
                 self.repositionEdgeCapsule()
+                self.syncPortraitSplitWorkspace()
             }
         })
 
@@ -3867,12 +4406,18 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func stop() {
+        isStarted = false
+        startPortraitSplitWork?.cancel()
+        startPortraitSplitWork = nil
+        drawerSelectWork?.cancel()
+        drawerSelectWork = nil
         composeBar.stop()
+        miniAppDrawer.stop()
         windowAvoidance.stop()
         if nativeLockSpaceActive {
             leaveNativeLockScreen(restoreDesktopBar: false)
         } else {
-            hide(animated: false, manual: false)
+            hide(animated: false, manual: false, force: true)
         }
         hideLockToggle()
         imeIPC?.send(.keyboardState(visible: false, isDocked: false))
@@ -3904,6 +4449,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if ud.object(forKey: Self.prefKeyLandscape) != nil {
             landscapeLayoutStyle = OPDLandscapeLayoutStyle(rawValue: ud.integer(forKey: Self.prefKeyLandscape)) ?? .comfort
         }
+        if ud.object(forKey: Self.prefKeyPortraitFull) != nil {
+            portraitFullKeyboardEnabled = ud.bool(forKey: Self.prefKeyPortraitFull)
+        }
+        if ud.object(forKey: Self.prefKeyPortraitSplit) != nil {
+            portraitSplitWorkspaceEnabled = ud.bool(forKey: Self.prefKeyPortraitSplit)
+        }
+        keyView.portraitFullKeyboard = portraitFullKeyboardEnabled || isPortraitSplitActive
         if ud.object(forKey: Self.prefKeyCapsule) != nil {
             showEdgeCapsule = ud.bool(forKey: Self.prefKeyCapsule)
         }
@@ -4292,6 +4844,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     @discardableResult
     func enterNativeLockScreen() -> Bool {
         composeBar.hide(reactivateTarget: false)
+        miniAppDrawer.hide()
         windowAvoidance.restoreIfUnchanged()
         leaveStaleNativeLockHostIfUnlocked()
         guard !nativeLockSpaceActive else {
@@ -4417,7 +4970,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         visibilityGeneration &+= 1
         containerView.layer?.removeAllAnimations()
         if isVisible {
-            hide(animated: false, manual: false)
+            hide(animated: false, manual: false, force: true)
         }
         hideLockToggle()
         if lockKeyboardAttached {
@@ -4468,6 +5021,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         // user had enabled is visible again on the desktop after unlock.
         updateEdgeCapsuleVisibility()
         opdKbdPerfLog("[kbd-lock-space] detached after Aqua unlock")
+        syncPortraitSplitWorkspace()
     }
 
     // -------------------------------------------------------------------------
@@ -4726,10 +5280,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
 
             if !nativeLockSpaceActive && (presentationMode == .docked || presentationMode == .split) {
+                userTemporarilyHidSplit = false
                 let targetFrame = target
                 let focusFrame = ff
                 let visFrame = vf
                 let avoidGen = visibilityGeneration
+                if isPortraitSplitActive {
+                    wasPortraitSplitActive = true
+                    let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) ?? NSScreen.main ?? NSScreen.screens.first
+                    miniAppDrawer.setDark(effectiveDark)
+                    miniAppDrawer.show(above: targetFrame, in: scr, baseLevel: Self.keyboardBaseLevel)
+                }
                 DispatchQueue.main.async { [weak self] in
                     guard let self,
                           self.visibilityGeneration == avoidGen,
@@ -4737,7 +5298,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                           !self.nativeLockSpaceActive,
                           (self.presentationMode == .docked || self.presentationMode == .split) else { return }
                     self.windowAvoidance.apply(
-                        keyboardFrameCocoa: targetFrame,
+                        keyboardFrameCocoa: self.reservedBottomFrameForAvoidance(panelFrame: targetFrame),
                         focusedFrameCocoa: focusFrame,
                         visibleScreenCocoa: visFrame
                     )
@@ -5042,17 +5603,28 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         layer.add(fade, forKey: "opacity")
     }
 
-    func hide(animated: Bool = true, manual: Bool = false) {
+    func hide(animated: Bool = true, manual: Bool = false, force: Bool = false) {
         if nativeLockSpaceActive {
+            miniAppDrawer.hide()
             composeBar.hide(reactivateTarget: false)
             hideNativeLockPopover(animated: animated, manual: manual)
             return
         }
-        if !manual && (composeBar.isVisible || composeBar.hasPendingCommit) {
-            // Do not let background-app AX auto-hide dismiss an active Compose Bar or cancel
-            // an in-flight Insert paste before its 280 ms settle timer fires.
+        if OPDPortraitSplitPolicy.shouldSuppressHide(
+            manual: manual,
+            force: force,
+            composeVisible: composeBar.isVisible,
+            composePendingCommit: composeBar.hasPendingCommit,
+            portraitSplitActive: isPortraitSplitActive
+        ) {
             return
         }
+        if manual && isPortraitSplitActive {
+            userTemporarilyHidSplit = true
+        }
+        // Manual dismiss (⌨↓ or drawer tap) is strictly temporary: keep
+        // `portraitSplitWorkspaceEnabled` intact so the next show() brings back the drawer.
+        miniAppDrawer.hide()
         composeBar.hide(reactivateTarget: manual && composeBar.isVisible)
         if !manual, presentationMode == .bar, (isBarPinned || isBarMiniOrb) {
             windowAvoidance.restoreIfUnchanged()
@@ -5179,8 +5751,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
         } else if isVisible {
             if presentationMode != .split {
+                let baseP = miniAppDrawer.visibleFrame.map { currentPanelFrame.union($0) } ?? currentPanelFrame
                 let r = OPDComposeBarLayout.directTouchRects(
-                    basePrimary: currentPanelFrame,
+                    basePrimary: baseP,
                     baseSecondary: .zero,
                     composeFrame: composeBar.visibleFrame,
                     isSplit: false
@@ -5246,8 +5819,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
             return visual.insetBy(dx: -bleed, dy: -bleed)
         } else {
-            return CGRect(x: sf.minX, y: sf.minY, width: sf.width,
-                          height: OPDKeyboardGeometry.dockedHeight(in: sf).rounded())
+            let h: CGFloat = isPortraitSplitActive
+                ? OPDPortraitSplitPolicy.dockedHeight(in: sf)
+                : OPDKeyboardGeometry.dockedHeight(in: sf).rounded()
+            return CGRect(x: sf.minX, y: sf.minY, width: sf.width, height: h)
         }
     }
 
@@ -5430,7 +6005,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             let baseFrame = (isVisible && presentationMode == .bar && isBarMiniOrb)
                 ? targetFrame.insetBy(dx: -8, dy: -8).intersection(sf)
                 : targetFrame
-            let withPopover = lockPopoverFrame.map { baseFrame.union($0) } ?? baseFrame
+            let withDrawer = miniAppDrawer.visibleFrame.map { baseFrame.union($0) } ?? baseFrame
+            let withPopover = lockPopoverFrame.map { withDrawer.union($0) } ?? withDrawer
             let r = OPDComposeBarLayout.directTouchRects(
                 basePrimary: withPopover,
                 baseSecondary: .zero,
@@ -5464,6 +6040,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         topBarView.isDarkAppearance = effectiveDark
         candidateGridView.isDarkAppearance = effectiveDark
         composeBar.setDark(effectiveDark)
+        miniAppDrawer.setDark(effectiveDark)
         updateBackdrop()
         if nativeLockSpaceActive { syncLockStageModel() }
         updateEdgeCapsuleAppearance()
@@ -5523,7 +6100,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             setLockSurfaceState(.collapsed)
             return
         }
-        if modeState.shouldCollapseToBarOnDismiss(collapseToBar: collapseToBar, isLockScreen: nativeLockSpaceActive) {
+        if !isPortraitSplitActive && modeState.shouldCollapseToBarOnDismiss(collapseToBar: collapseToBar, isLockScreen: nativeLockSpaceActive) {
             isSyncingModeState = true
             presentationMode = .bar
             isSyncingModeState = false
@@ -6213,7 +6790,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                   !inputSources.isSecureEventInputEnabled else { break }
             let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) ?? NSScreen.main ?? NSScreen.screens.first
             composeBar.setDark(effectiveDark)
-            composeBar.toggle(above: currentPanelFrame, in: scr, baseLevel: Self.keyboardBaseLevel)
+            let anchorFrame = miniAppDrawer.visibleCardFrame.map { currentPanelFrame.union($0) } ?? currentPanelFrame
+            composeBar.toggle(above: anchorFrame, in: scr, baseLevel: Self.keyboardBaseLevel)
         case .openMoreMenu:
             keyboardViewDidRequestComboDeck(anchorRectInScreen: anchorRectInScreen)
         case .spacer:

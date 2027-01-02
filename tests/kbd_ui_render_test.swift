@@ -296,6 +296,29 @@ func runAll() {
     check(termCompact.contains(where: { $0.action == .toggleComposeBar }), "Compact terminal bar should expose Compose Bar")
     check(!normItems.contains(where: { $0.label == "⌃C" }), "Normal bar must NOT show Terminal ⌃C")
 
+    // D5b: Portrait Full Keyboard (Ctrl / Cmd / Arrows across Letters, Numbers, Symbols)
+    for layer in [OPDKeyboardLayer.letters, .numbers, .symbols] {
+        let pFull = OPDKeyboardLayoutBuilder.mainRows(
+            layer: layer, isChinese: false, compact: false, isSplit: false,
+            isPortrait: true, landscapeStyle: .comfort, portraitFullKeyboard: true, contextKind: .normal
+        ).flatMap { $0 }
+        let pFullIDs = Set(pFull.map { $0.id })
+        for req in ["ctrl_l", "cmd_l", "arr_l", "arr_u", "arr_d", "arr_r", "space", "dismiss"] {
+            check(pFullIDs.contains(req), "Portrait full keyboard (\(layer)) missing \(req)")
+        }
+    }
+    let pDefaultIDs = Set(OPDKeyboardLayoutBuilder.mainRows(
+        layer: .letters, isChinese: false, compact: false, isSplit: false,
+        isPortrait: true, landscapeStyle: .comfort, portraitFullKeyboard: false, contextKind: .normal
+    ).flatMap { $0 }.map { $0.id })
+    check(!pDefaultIDs.contains("arr_l") && !pDefaultIDs.contains("ctrl_l"), "Default portrait layout must stay unchanged")
+    // Portrait split / Lock Screen split wings MUST ignore portraitFullKeyboard so arrow keys never crush wings.
+    let pSplitIDs = Set(OPDKeyboardLayoutBuilder.mainRows(
+        layer: .letters, isChinese: false, compact: false, isSplit: true,
+        isPortrait: true, landscapeStyle: .comfort, portraitFullKeyboard: true, contextKind: .normal
+    ).flatMap { $0 }.map { $0.id })
+    check(!pSplitIDs.contains("arr_l") && !pSplitIDs.contains("ctrl_l"), "Portrait split wings must NOT inject 10-key full bottom row")
+
     // D6: Landscape Comfort vs Pro (Light appearance)
     topBar.candidateState = .empty
     keyView.isPortrait = false
