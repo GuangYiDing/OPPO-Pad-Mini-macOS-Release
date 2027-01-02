@@ -4,6 +4,7 @@
 // Standalone Control Center Window (OPDMainWindow), and ControlWidget Sync.
 
 import AppKit
+import Carbon.HIToolbox
 import Combine
 import Foundation
 import SwiftUI
@@ -131,6 +132,7 @@ final class TouchControlStore: ObservableObject {
     var onModeHUD: ((UInt32) -> Void)?
     var onOrientationHUD: ((Int32, Bool, Bool) -> Void)?
     var onRotationWillChange: ((Int32, @escaping () -> Void) -> Void)?
+    var onBuiltinRotationChanged: ((Int) -> Void)?
     var onAutoResizeWindowChanged: ((Bool) -> Void)?
     var onStatusBarUpdate: ((UInt32) -> Void)?
     var onTogglePanel: ((String?) -> Void)?
@@ -224,7 +226,11 @@ final class TouchControlStore: ObservableObject {
         showDesktopPinch = bridge.showDesktopPinch
         smartZoom = bridge.smartZoom
         fourFingerSingleTapToggle = bridge.fourFingerSingleTapToggle
-        displayRotationDeg = bridge.displayRotationDeg
+        let rotation = bridge.displayRotationDeg
+        if rotation != displayRotationDeg {
+            displayRotationDeg = rotation
+            onBuiltinRotationChanged?(Int(rotation))
+        }
         hasExternalDisplay = bridge.hasExternalDisplay
         externalDisplayRotationDeg = bridge.externalDisplayRotationDeg
         autoRotateEnable = bridge.autoRotateEnable
@@ -624,7 +630,7 @@ final class OPDGlassPanelController {
         var y: CGFloat = 300
         if let scr {
             let vf = scr.visibleFrame
-            x = min(max(vf.maxX - w - 6, vf.minX + 6), vf.maxX - w - 6)
+            x = max(vf.minX + 6, vf.maxX - w - 6)
             y = max(vf.maxY - h - 4, vf.minY + 10)
         }
         panel.setFrame(NSRect(x: round(x), y: round(y), width: w, height: h), display: true)
@@ -660,6 +666,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var focusMonitor: OPDFocusMonitor?
     private var statusItem: NSStatusItem?
     private var keyboardStatusItem: NSStatusItem?
+    private var sideDockItems = OPDSideDockCoverage()
+    private var loginWindowSideDock: OPDSideDockController?
+    private let cameraCorners = DuoMainEdgeCornerMaskOverlay()
     private var hudController: OPDGlassHUDController?
     private var panelController: OPDGlassPanelController?
     private var mainWindowController: OPDMainWindowController?
@@ -669,11 +678,12 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var transitionController: OPDRotationTransitionController?
     private var windowAdapter: OPDRotationWindowAdapter?
     private var lockKeyMonitor: Any?
-    private var sessionActiveObserver: NSObjectProtocol?
+    private var sessionObservers: [NSObjectProtocol] = []
     private var sleepObservers: [NSObjectProtocol] = []
     private var sleepHold = OPDSleepSwitchHold()
     private var loginWindowKeyboardStarted = false
     private var loginWindowKeyboardInLockSpace = false
+    private var loginWindowOnConsole = true
     /// OPDUnlock AuthDB state for the root session. Our keyboard enters the lock
     /// space only once this is `.confirmedOff`.
     private var loginWindowAuthDBState = OPDLoginWindowAuthDBState.unresolved
@@ -685,11 +695,30 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        cameraCorners.start()
+        // A half turn keeps the same screen bounds. Follow the bridge's committed
+        // built-in rotation even when AppKit hasn't announced a geometry change.
+        store.onBuiltinRotationChanged = { [weak self] rotation in
+            guard let self else { return }
+            self.cameraCorners.update()
+            let dock = Self.isLoginWindowSession ? self.loginWindowSideDock : self.store.windowLayout.sideDock
+            dock?.syncBuiltinRotation(rotation)
+        }
         let kbd = OPDKeyboardController(bridge: store.bridge)
         let focus = OPDFocusMonitor(keyboard: kbd, bridge: store.bridge)
         kbd.focusMonitor = focus
         kbdController = kbd
         focusMonitor = focus
+        // LoginWindow skips the Aqua daemon warm-up that normally installs this observer.
+        let screen = OPDCurtainLockController.shared
+        screen.onHardwareScreenChanged = { [weak self] screenOff in
+            guard let self else { return }
+            self.kbdController?.handleHardwareScreenEdge(screenOff: screenOff)
+            if !Self.isLoginWindowSession && !screenOff {
+                self.store.windowLayout.sideDock.setScreensAsleep(false)
+            }
+        }
+        screen.startObservingHardwareScreenState()
         kbd.onManualDismiss = { [weak focus] in focus?.noteManualDismiss() }
         kbd.onAutoPopupSettingChanged = { [weak focus] _ in focus?.refreshSettingAndTrust() }
         // Double tap on the native lock / LoginWindow password field summons
@@ -709,6 +738,81 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             // before exec; relax permissions so the subsequent Aqua-session (uid 501) instance can append.
             _ = chmod("/tmp/opd-touch-ui.log", 0o666)
             opdKbdPerfLog("[kbd-session] LoginWindow lightweight launch (euid=\(geteuid()))")
+            kbd.onSyncNativeLockHardwareBar = { [weak self] active, suspended, showKeyboardButton, keyboardVisible in
+                guard let self else { return false }
+                if !active {
+                    return self.loginWindowSideDock?.syncLockScreenHost(
+                        active: false, suspended: false, showKeyboardButton: false, keyboardVisible: false
+                    ) ?? false
+                }
+                let dock: OPDSideDockController
+                if let existing = self.loginWindowSideDock {
+                    dock = existing
+                } else {
+                    let created = OPDSideDockController(isLoginWindowSession: true)
+                    created.onLockKeyboardToggle = { [weak self] in
+                        self?.kbdController?.toggleLockKeyboard()
+                    }
+                    created.onLockBarSuppressionChanged = { [weak self] hosted in
+                        self?.kbdController?.updateLockToggleVisibility(hardwareBarActive: hosted)
+                    }
+                    created.setConsoleSessionActive(self.loginWindowOnConsole)
+                    self.loginWindowSideDock = created
+                    dock = created
+                }
+                return dock.syncLockScreenHost(
+                    active: true,
+                    suspended: suspended,
+                    showKeyboardButton: showKeyboardButton,
+                    keyboardVisible: keyboardVisible
+                )
+            }
+            kbd.onVisibilityChanged = { [weak self] visible in
+                Task { @MainActor [weak self] in
+                    self?.loginWindowSideDock?.updateControls(mode: 1, keyboardVisible: visible, chargeLimitOn: false)
+                }
+            }
+            sleepObservers = [
+                NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.kbdController?.handleWorkspaceWillSleep() }
+                },
+                NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.kbdController?.handleWorkspaceDidWake() }
+                },
+                NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.kbdController?.handleWorkspaceScreensDidSleep() }
+                },
+                NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.kbdController?.handleWorkspaceScreensDidWake() }
+                },
+            ]
+            sessionObservers = [
+                NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.loginWindowOnConsole = false
+                        self?.loginWindowSideDock?.setConsoleSessionActive(false)
+                    }
+                },
+                NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.loginWindowOnConsole = true
+                        self?.loginWindowSideDock?.setConsoleSessionActive(true)
+                        self?.kbdController?.refreshLockToggleVisibility()
+                    }
+                },
+            ]
             store.onToggleKeyboard = { [weak self] in
                 Task { @MainActor in
                     guard let self else { return }
@@ -742,6 +846,24 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         OPDUnlockDaemonClient.primeCacheAsync()
         OPDCurtainLockController.shared.attachTouchBridge(store.bridge)
         installStandardEditMenuIfNeeded()
+        if #available(macOS 26.0, *) {
+            let curtain = OPDCurtainLockController.shared
+            let curtainDock = store.windowLayout.sideDock
+            curtain.onCurtainLockChanged = { [weak curtainDock, weak curtain] locked in
+                guard let curtainDock, let curtain else { return }
+                let spec = DuoCurtainLockHostPolicy.sync(
+                    curtainLocked: locked,
+                    hardwareScreenOff: locked ? curtain.isHardwareScreenOff : false,
+                    keyboardButtonAvailable: true
+                )
+                curtainDock.syncLockScreenHost(
+                    active: spec.active,
+                    suspended: spec.suspended,
+                    showKeyboardButton: spec.showKeyboardButton,
+                    keyboardVisible: spec.keyboardVisible
+                )
+            }
+        }
         // Only the interactive Aqua session owns overlays. Reuse the keyboard's
         // secure-input/session watcher instead of scheduling another poll.
         let enhancements = store.enhancements
@@ -761,8 +883,12 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
         }
         focus.onScreenUnlockedDetected = { [weak self] in
-            self?.noteLockCycleEnded()
-            self?.kbdController?.leaveNativeLockScreen()
+            guard let self, OPDWakeLockPolicy.action(for: self.sessionLockSnapshot()) == .leaveLockSpace else { return }
+            self.noteLockCycleEnded()
+            if !OPDCurtainLockController.shared.isLocked {
+                self.store.enhancements.updateProtection(IsSecureEventInputEnabled())
+            }
+            self.kbdController?.leaveNativeLockScreen()
             OPDUnlockDaemonClient.resetLockSwitchLatch(
                 source: "secure_watch_unlock",
                 onlyDecision: .nativeAqua
@@ -807,6 +933,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             adapter?.isEnabled = enabled
         }
         store.bridge.onBeforeDisplayRotation = { [weak self, weak adapter] _ in
+            OPDSideDockMenuBar.opener.cancelAll()
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
                     self?.panelController?.hide()
@@ -828,6 +955,89 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         )
         setupStatusItem()
         setupKeyboardStatusItem()
+        let dock = store.windowLayout.sideDock
+        dock.onCoverageChanged = { [weak self] coverage in
+            guard let self else { return }
+            self.sideDockItems = coverage
+            self.updateStatusIcon(mode: self.store.mode)
+            self.updateKeyboardStatusItem()
+        }
+        dock.onLockKeyboardToggle = { [weak self] in
+            guard let self else { return }
+            // Native Aqua lock screen owns the toggle; Hot Curtain Lock reveals its own PIN drawer.
+            if OPDCurtainLockController.shared.isLocked {
+                if #available(macOS 26.0, *) {
+                    OPDCurtainLockController.shared.showPinDrawerFromHardwareBar()
+                }
+                return
+            }
+            self.kbdController?.toggleLockKeyboard()
+        }
+        dock.onLockBarSuppressionChanged = { [weak self] hosted in
+            self?.kbdController?.updateLockToggleVisibility(hardwareBarActive: hosted)
+        }
+        kbd.onSyncNativeLockHardwareBar = { [weak dock] active, suspended, showKeyboardButton, keyboardVisible in
+            guard let dock else { return false }
+            return dock.syncLockScreenHost(
+                active: active,
+                suspended: suspended,
+                showKeyboardButton: showKeyboardButton,
+                keyboardVisible: keyboardVisible
+            )
+        }
+        dock.onAction = { [weak self] button in
+            guard let self, !OPDCurtainLockController.shared.isLocked else { return }
+            OPDSideDockMenuBar.opener.cancelAll()
+            switch button {
+            case .keyboard:
+                self.panelController?.hide()
+                self.kbdController?.toggle()
+            case .touchMode:
+                self.panelController?.hide()
+                self.store.toggleMode()
+            case .controlCenter:
+                self.togglePanel()
+            case .more:
+                self.panelController?.hide()
+                self.store.windowLayout.sideDock.toggleMore()
+            case .settings:
+                self.panelController?.hide()
+                self.mainWindowController?.show(section: .sideDock)
+            case .layouts:
+                self.panelController?.hide()
+                self.store.windowLayout.showDockLayouts()
+            case .rotationLock:
+                self.store.bridge.toggleRotationLock()
+            case .notifications:
+                self.store.windowLayout.sideDock.onSystemMenu?(.clock)
+            case .modifiers:
+                self.store.windowLayout.sideDock.toggleModifiers()
+            default:
+                self.store.windowLayout.sideDock.performShortcut(button)
+            }
+        }
+        dock.onSystemMenu = { [weak self] item in
+            guard let self, !OPDCurtainLockController.shared.isLocked else { return }
+            let opener = OPDSideDockMenuBar.opener
+            let ticket = opener.reservePress()
+            self.panelController?.hide()
+            Task { @MainActor [weak self] in
+                guard !OPDCurtainLockController.shared.isLocked else { return }
+                do {
+                    try await opener.press(item, ticket: ticket)
+                } catch is CancellationError {
+                    return
+                } catch OPDSideDockMenuBar.Failure.protected {
+                    return
+                } catch {
+                    guard !OPDCurtainLockController.shared.isLocked,
+                          self?.sessionLockSnapshot() == .valid(onConsole: true, screenIsLocked: false) else { return }
+                    self?.hudController?.show(content: OPDHUDContent(
+                        icon: "menubar.rectangle", title: item.title, subtitle: error.localizedDescription
+                    ))
+                }
+            }
+        }
 
         telemetry.onMenuBarMetricsChanged = { [weak self] _ in
             guard let self else { return }
@@ -847,6 +1057,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             self.hudController?.showOrientation(deg: deg, locked: locked, lockToggleOnly: lockOnly)
         }
         store.onRotationWillChange = { [weak self] _, commit in
+            OPDSideDockMenuBar.opener.cancelAll()
             guard let self else { commit(); return }
             self.panelController?.hide()
             if OPDCurtainLockController.shared.isLocked {
@@ -874,6 +1085,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         store.onLockScreen = { [weak self] in
             self?.store.enhancements.updateProtection(true)
             self?.panelController?.hide()
+            OPDSideDockMenuBar.opener.cancelAll()
             // The native host saves the visible shortcut bar when it attaches.
             let willHostNative = OPDLockScreenKeyboardEntryPolicy.shouldEnterNativeLockSpace(
                 preferNativeAqua: OPDUnlockDaemonClient.preferNativeAquaLockScreen,
@@ -947,43 +1159,68 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             suspensionBehavior: .deliverImmediately
         )
-        sessionActiveObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.sessionDidBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                // Back on the console: any lock-cycle reply still in flight is
-                // stale, so end the cycle before the session state can change.
-                self?.noteLockCycleEnded()
-                self?.kbdController?.leaveNativeLockScreenIfUnlocked()
-            }
-            OPDUnlockDaemonClient.resetLockSwitchLatch(source: "session_active")
-        }
+        sessionObservers = [
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.sessionDidResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.store.windowLayout.sideDock.setConsoleSessionActive(false)
+                    self?.kbdController?.refreshLockToggleVisibility()
+                }
+            },
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.sessionDidBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    // Back on the console: any lock-cycle reply still in flight is
+                    // stale, so end the cycle before the session state can change.
+                    self?.noteLockCycleEnded()
+                    self?.store.windowLayout.sideDock.setConsoleSessionActive(true)
+                    self?.kbdController?.leaveNativeLockScreenIfUnlocked()
+                    self?.kbdController?.refreshLockToggleVisibility()
+                }
+                OPDUnlockDaemonClient.resetLockSwitchLatch(source: "session_active")
+            },
+        ]
         sleepObservers = [
             NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
             ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.sleepHold.willSleep(now: ProcessInfo.processInfo.systemUptime) }
+                MainActor.assumeIsolated {
+                    OPDSideDockMenuBar.opener.cancelAll()
+                    self?.store.windowLayout.sideDock.setScreensAsleep(true)
+                    self?.sleepHold.willSleep(now: ProcessInfo.processInfo.systemUptime)
+                    self?.kbdController?.handleWorkspaceWillSleep()
+                }
+            },
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.kbdController?.handleWorkspaceDidWake()
+                    let asleep = CGDisplayIsAsleep(opdResolveBuiltinDisplayID()) != 0
+                    self?.store.windowLayout.sideDock.setScreensAsleep(asleep)
+                }
+            },
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    OPDSideDockMenuBar.opener.cancelAll()
+                    self?.store.windowLayout.sideDock.setScreensAsleep(true)
+                    self?.kbdController?.handleWorkspaceScreensDidSleep()
+                }
             },
             NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, self.sleepHold.displayIsBack() else { return }
-                    // A wake does not imply a lock: only enter the lock-space host when
-                    // the session is verifiably locked, otherwise tear a stale host down.
-                    switch OPDWakeLockPolicy.action(for: self.sessionLockSnapshot()) {
-                    case .routeAsLocked:
-                        self.redirectNativeLockToOPDUnlock(source: "after_sleep")
-                    case .leaveLockSpace:
-                        self.noteLockCycleEnded()
-                        self.kbdController?.leaveNativeLockScreen()
-                    case .none:
-                        // Unreadable lock state: a wake alone does not justify
-                        // entering the lock space or switching to the login window.
-                        break
-                    }
+                    self?.handleAquaScreensDidWake()
+                    self?.store.windowLayout.sideDock.setScreensAsleep(false)
                 }
             },
         ]
@@ -1064,35 +1301,76 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            mainWindowController?.show(section: .overview)
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        // AppKit can count the camera corner masks even when Control Center is closed.
+        switch OPDControlCenterReopenAction.resolve(
+            session: sessionLockSnapshot(),
+            curtainLocked: OPDCurtainLockController.shared.isLocked,
+            mainWindowVisible: mainWindowVisible,
+            onboardingVisible: onboardingWindowVisible
+        ) {
+        case .ignore:
+            return false
+        case .useAppKit:
+            return true
+        case .showMainWindow:
+            panelController?.hide()
+            mainWindowController?.reopen()
+            return false
         }
-        return true
+    }
+
+    private func handleAquaScreensDidWake() {
+        kbdController?.handleWorkspaceScreensDidWake()
+        guard sleepHold.displayIsBack() else { return }
+        // A wake does not imply a lock: only enter the lock-space host when
+        // the session is verifiably locked, otherwise tear a stale host down.
+        switch OPDWakeLockPolicy.action(for: sessionLockSnapshot()) {
+        case .routeAsLocked:
+            redirectNativeLockToOPDUnlock(source: "after_sleep")
+        case .leaveLockSpace:
+            noteLockCycleEnded()
+            if !OPDCurtainLockController.shared.isLocked {
+                store.enhancements.updateProtection(IsSecureEventInputEnabled())
+            }
+            kbdController?.leaveNativeLockScreen()
+        case .none:
+            // Unreadable lock state: a wake alone does not justify
+            // entering the lock space or switching to the login window.
+            break
+        }
     }
 
     @objc private func handleScreenIsLockedNotification(_ note: Notification) {
         Task { @MainActor [weak self] in
+            guard let self else { return }
+            OPDSideDockMenuBar.opener.cancelAll()
             if OPDCurtainLockController.shared.isLocked {
                 OPDCurtainLockController.shared.forceTeardownOnExternalHardLock()
             }
-            self?.store.enhancements.updateProtection(true)
-            self?.redirectNativeLockToOPDUnlock(source: "dist_screenIsLocked")
+            // Route native lock space before toggling desktop protection so a warm
+            // desktop -> native lock transition switches the hardware Duo bar in place
+            // without a disconnect/reconnect black flash, while still enforcing desktop
+            // protection synchronously right after.
+            self.redirectNativeLockToOPDUnlock(source: "dist_screenIsLocked")
+            self.store.enhancements.updateProtection(true)
         }
     }
 
     @objc private func handleScreenIsUnlockedNotification(_ note: Notification) {
         Task { @MainActor in
-            if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
-               let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
-               !onConsole {
-                // Not on console: still end the lock cycle so a daemon reply in
-                // flight cannot route on a session we are not watching.
+            let snapshot = self.sessionLockSnapshot()
+            if case .valid(onConsole: false, screenIsLocked: _) = snapshot {
                 self.noteLockCycleEnded()
                 return
             }
+            // A delayed notification from an earlier cycle must not remove the current keyboard.
+            guard OPDWakeLockPolicy.action(for: snapshot) == .leaveLockSpace else { return }
             self.sleepHold.unlocked()
             self.noteLockCycleEnded()
+            if !OPDCurtainLockController.shared.isLocked {
+                self.store.enhancements.updateProtection(IsSecureEventInputEnabled())
+            }
             self.kbdController?.leaveNativeLockScreen()
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")
         }
@@ -1242,23 +1520,27 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cameraCorners.stop()
         DistributedNotificationCenter.default().removeObserver(self)
-        if let obs = sessionActiveObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
-            sessionActiveObserver = nil
-        }
+        sessionObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        sessionObservers = []
         sleepObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         sleepObservers = []
         if let m = lockKeyMonitor {
             NSEvent.removeMonitor(m)
             lockKeyMonitor = nil
         }
+        loginWindowSideDock?.restoreSystemStateOnShutdown()
+        loginWindowSideDock = nil
+        if !Self.isLoginWindowSession {
+            store.windowLayout.sideDock.restoreSystemStateOnShutdown()
+            store.enhancements.stop()
+        }
         if let item = keyboardStatusItem {
             NSStatusBar.system.removeStatusItem(item)
             keyboardStatusItem = nil
         }
         telemetry.stop()
-        if !Self.isLoginWindowSession { store.enhancements.stop() }
         focusMonitor?.stop()
         kbdController?.stop()
         windowAdapter?.stop()
@@ -1307,6 +1589,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func syncControlWidgets() {
+        store.windowLayout.sideDock.updateControls(
+            mode: store.mode, keyboardVisible: kbdController?.isVisible ?? false,
+            chargeLimitOn: telemetry.chargeLimitOn
+        )
         store.bridge.syncControlWidgetState(
             withKeyboardVisible: kbdController?.isVisible ?? false,
             alsEnable: telemetry.alsEnable,
@@ -1317,6 +1603,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.isVisible = true
         if let btn = item.button {
             btn.target = self
             btn.action = #selector(onStatusBarClicked(_:))
@@ -1341,9 +1628,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateKeyboardStatusItem() {
         guard let item = keyboardStatusItem else { return }
-        let hasExt = store.bridge.hasExternalHardwareKeyboard
-        item.isVisible = !hasExt
-        guard !hasExt, let btn = item.button else { return }
+        let show = sideDockItems.showKeyboard(external: store.bridge.hasExternalHardwareKeyboard)
+        item.isVisible = show
+        guard show, let btn = item.button else { return }
         let visible = kbdController?.isVisible ?? false
         let sym = visible ? "keyboard.chevron.compact.down" : "keyboard"
         let desc = visible ? OPDL10n.s(en: "Hide Virtual Keyboard", zh: "收起虚拟键盘") : OPDL10n.s(en: "Bring up the virtual keyboard", zh: "呼出虚拟键盘")
@@ -1365,7 +1652,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateStatusIcon(mode: UInt32) {
-        guard let btn = statusItem?.button else { return }
+        guard let item = statusItem else { return }
+        let visible = sideDockItems.showMainItem(metricsEnabled: telemetry.showMenuBarMetrics)
+        if item.isVisible != visible { item.isVisible = visible }
+        guard visible, let btn = item.button else { return }
         let sym: String
         let desc: String
         switch mode {
@@ -1408,8 +1698,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             store.windowLayout.rememberFrontWindow()
             store.bridge.refreshNow()
-            statusItem?.button?.highlight(true)
-            panelController.show(relativeTo: statusItem?.button)
+            let anchor = statusItem?.isVisible == true ? statusItem?.button : nil
+            anchor?.highlight(true)
+            panelController.show(relativeTo: anchor)
         }
     }
 }
