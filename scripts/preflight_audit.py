@@ -52,6 +52,7 @@ WIFI_KEYS_HOST_TEST_CPP = ROOT / "tests/wifi_keys_host_test.cpp"
 WIFI_AP_HOST_TEST_CPP = ROOT / "tests/wifi_ap_host_test.cpp"
 HOTSPOT_HOST_TEST_CPP = ROOT / "tests/hotspot_host_test.cpp"
 WIFI_FOLLOW_HOST_TEST_CPP = ROOT / "tests/wifi_follow_host_test.cpp"
+WIFI_EHT_HOST_TEST_CPP = ROOT / "tests/wifi_eht_host_test.cpp"
 BT_HOST_TEST_CPP = ROOT / "tests/bt_host_test.cpp"
 BT_IRQ_HOST_TEST_CPP = ROOT / "tests/bt_irq_host_test.cpp"
 FBSNAP_HOST_TEST_CPP = ROOT / "tests/fbsnap_host_test.cpp"
@@ -914,6 +915,7 @@ def gate_c_host_unit_test(
         ("wifi_ap_host_test", WIFI_AP_HOST_TEST_CPP),
         ("hotspot_host_test", HOTSPOT_HOST_TEST_CPP),
         ("wifi_follow_host_test", WIFI_FOLLOW_HOST_TEST_CPP),
+        ("wifi_eht_host_test", WIFI_EHT_HOST_TEST_CPP),
         ("bt_host_test", BT_HOST_TEST_CPP),
         ("bt_irq_host_test", BT_IRQ_HOST_TEST_CPP),
         ("fbsnap_host_test", FBSNAP_HOST_TEST_CPP),

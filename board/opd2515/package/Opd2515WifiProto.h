@@ -224,6 +224,7 @@ constexpr uint16_t kTlvSetInitCountryFixed    = 0x0287u;
 constexpr uint16_t kTlvMloPeerAssocParams     = 0x03d0u;
 constexpr uint16_t kTlvMloPeerCreateParams    = 0x03d5u;
 constexpr uint16_t kTlvMloVdevStartParams     = 0x03d6u;
+constexpr uint16_t kTlvEhtRateSet             = 0x03c4u; // WMI_TAG_EHT_RATE_SET (12 B: header, receive set, transmit set)
 constexpr uint16_t kTlvPeerMultiReoFixed      = 0x04c5u;
 constexpr uint16_t kTlvPeerMultiReoEntry      = 0x04c6u;
 
@@ -238,6 +239,7 @@ constexpr uint32_t kVdevParamTxEncapType      = 0x30u; // 2 = ETHERNET
 constexpr uint32_t kVdevParamRxDecapType      = 0x5bu; // 2 = ETHERNET
 constexpr uint32_t kVdevParamDisableCabq      = 0x86u; // WMI_VDEV_PARAM_DISABLE_CABQ (1 = disable AP CABQ buffering on beaconless vdev 1)
 constexpr uint32_t kVdevParamRsnCap           = 0xa0u; // WMI_VDEV_PARAM_RSN_CAP (cm_csr_connect_done_ind @ 0x34cdb4, trace seq 910)
+constexpr uint32_t kVdevParamEhtMuMode        = 0x8005u; // WMI_VDEV_PARAM_SET_EHT_MU_MODE: B0 SU beamformee, B2 MU beamformee, B4/B5 DL/UL OFDMA
 
 struct VdevParamPair {
     uint32_t paramId;
@@ -291,6 +293,7 @@ constexpr uint32_t kPeerFlagVhtExt            = 0x02000000u; // stock trace seq 
 constexpr uint32_t kPeerFlag80MhzVht          = 0x04000000u; // send_peer_assoc_cmd_tlv @ 0xebf18
 constexpr uint32_t kPeerFlagPmf               = 0x08000000u; // 802.11w WMI_PEER_PMF (bit 27)
 constexpr uint32_t kPeerFlag160Mhz            = 0x40000000u; // 160 MHz (stock seq 861)
+constexpr uint32_t kPeerFlagExtEht            = 0x00000001u; // WMI_PEER_EXT_EHT, in peer_flags_ext
 
 constexpr uint32_t kWmiPhyMode11acVht80       = 10u; // stock trace seq 736 & 954 (MODE_11AC_VHT80)
 constexpr uint32_t kWmiPhyMode11axHe20        = 16u; // MODE_11AX_HE20 (5G/6G ONLY; FW 0xc075f730 bit16=1)
@@ -299,6 +302,12 @@ constexpr uint32_t kWmiPhyMode11axHe80        = 18u; // MODE_11AX_HE80 (5G/6G; 1
 constexpr uint32_t kWmiPhyMode11axHe160       = 20u; // MODE_11AX_HE160 (stock seq 584 & 861)
 constexpr uint32_t kWmiPhyMode11axHe20_2g     = 21u; // MODE_11AX_HE20_2G (wmi_host_to_fw_phymode[22], FW bit21=0)
 constexpr uint32_t kWmiPhyMode11axHe40_2g     = 22u; // MODE_11AX_HE40_2G (wmi_host_to_fw_phymode[24], FW bit22=0)
+// 802.11be modes of wlan_defs.h WLAN_PHY_MODE; 27, 29 (80+80, 160+160) and 30 (320 MHz) are not used here
+constexpr uint32_t kWmiPhyMode11beEht20       = 24u;
+constexpr uint32_t kWmiPhyMode11beEht80       = 26u;
+constexpr uint32_t kWmiPhyMode11beEht160      = 28u;
+constexpr uint32_t kWmiPhyMode11beEht20_2g    = 31u;
+constexpr uint32_t kWmiChanFlagAllowEht       = 1u << 21;    // scan channel list only, as the stock driver does
 
 // Returns 5 GHz 160 MHz center frequency (MHz) for primary 20 MHz channel, or 0 if not in a 160 MHz block.
 inline uint32_t he160CenterFreqMhz(uint32_t primaryMhz) {
@@ -424,7 +433,7 @@ inline uint32_t buildWmiInitCmd(uint8_t *tlv, uint32_t cap,
 // ---- 2. WMI_SCAN_CHAN_LIST_CMDID (0x3003, send_scan_chan_list_cmd_tlv @ 0x0ed068) ----
 inline uint32_t buildWmiScanChanListCmd(uint8_t *out, uint32_t cap,
                                         const uint32_t *freqs, uint32_t numFreqs,
-                                        uint32_t pdevId = 0u, bool append = false) {
+                                        uint32_t pdevId = 0u, bool append = false, bool eht = false) {
     if (numFreqs == 0u || numFreqs > 58u) return 0u;
     const uint32_t total = 0x14u + 28u * numFreqs;
     if (cap < total) return 0u;
@@ -440,6 +449,7 @@ inline uint32_t buildWmiScanChanListCmd(uint8_t *out, uint32_t cap,
         // Allow HT | VHT | HE on both bands (and passive only on DFS 5260..5720)
         uint32_t flags = 0x00021800u; // ALLOW_HT(0x800) | ALLOW_VHT(0x1000) | ALLOW_HE(0x20000)
         if (mhz >= 5260u && mhz <= 5720u) flags |= 0x00000480u; // PASSIVE | DFS
+        if (eht) flags |= kWmiChanFlagAllowEht;
         encodeWmiChannel(out + 0x14u + i * 28u, mhz, mhz, mode, flags, 20u);
     }
     return total;
@@ -632,6 +642,7 @@ inline uint32_t buildWmiVdevStartCmd(uint8_t out[0xc0], uint32_t vdevId,
     if (mhz > 0u && mhz < 4000u) {
         if (phyMode == kWmiPhyMode11axHe20) phyMode = kWmiPhyMode11axHe20_2g;
         else if (phyMode == kWmiPhyMode11axHe40) phyMode = kWmiPhyMode11axHe40_2g;
+        else if (phyMode == kWmiPhyMode11beEht20) phyMode = kWmiPhyMode11beEht20_2g;
         else if (phyMode == 4u) phyMode = 5u;
     }
     uint32_t chanFlags = 0u;
@@ -761,6 +772,18 @@ struct PeerHeCap {
     uint32_t phyCap[3];
 };
 
+// 802.11be part of the peer: the access point's own capability words with what both sides can do left in.
+struct PeerEhtCap {
+    uint32_t macCap;
+    uint32_t phyCap[3];
+    uint32_t ops;         // parameters byte of its EHT Operation element
+    uint32_t ppetNssM1;
+    uint32_t ppetRuMask;
+    uint32_t ppet[8];
+    uint32_t rxMcs[2];    // [0] up to 80 MHz, [1] 160 MHz; streams for MCS 0-7, 8-9, 10-11, 12-13, 4 bits each
+    uint32_t txMcs[2];
+};
+
 // ---- 9. WMI_PEER_ASSOC_CMDID (0x6005, send_peer_assoc_cmd_tlv @ 0x0eb9b4) ----
 inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
                                      uint32_t vdevId, const uint8_t bssid[6],
@@ -770,7 +793,8 @@ inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
                                      bool he = false, bool he160 = false,
                                      uint32_t peerHeOps = 0u,
                                      const PeerHeCap *peerHeCap = nullptr,
-                                     uint32_t peerAkm = kWmiAuthWpa2Psk) {
+                                     uint32_t peerAkm = kWmiAuthWpa2Psk,
+                                     const PeerEhtCap *peerEht = nullptr) {
     // Basic-rate MSB (0x80) matching stock trace -02 seq 954 (8c 12 98 24 b0 48 60 6c)
     static const uint8_t kLegacy5g[8]  = { 0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c };
     static const uint8_t kLegacy2g[12] = { 0x82,0x84,0x8b,0x96,0x0c,0x12,0x18,0x24,0x30,0x48,0x60,0x6c };
@@ -785,7 +809,10 @@ inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
     const uint32_t htAl  = (nHt + 3u) & ~3u;
     const uint32_t nHeRates = useHe ? (useHe160 ? 2u : 1u) : 0u;
     const uint32_t heRateBytes = nHeRates * 12u; // each WMI_TAG_HE_RATE_SET (0x0285) = 4B hdr + 8B payload
-    const uint32_t total = 0x190u + legAl + htAl + heRateBytes;
+    const bool useEht = useHe && peerEht;
+    const uint32_t nEhtRates = useEht ? (useHe160 ? 2u : 1u) : 0u;
+    const uint32_t ehtRateBytes = nEhtRates * 12u;
+    const uint32_t total = 0x190u + legAl + htAl + heRateBytes + ehtRateBytes;
     if (cap < total) return 0u;
     memset(out, 0, total);
 
@@ -824,6 +851,10 @@ inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
         } else {
             pmode = kWmiPhyMode11axHe20_2g;
         }
+        if (useEht) {
+            pmode = !is5Ghz ? kWmiPhyMode11beEht20_2g
+                            : (useHe160 ? kWmiPhyMode11beEht160 : (useVht80 ? kWmiPhyMode11beEht80 : kWmiPhyMode11beEht20));
+        }
     } else if (useVht80) {
         pmode = kWmiPhyMode11acVht80;
     } else {
@@ -858,6 +889,16 @@ inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
     //   +0xb4 = 0xffffffff (puncture bitmap, all 20MHz subchannels active)
     wrLe32(out + 0x0acu, peerAkm);
     wrLe32(out + 0x0b4u, 0xffffffffu);
+    if (useEht) {
+        // wmi_peer_assoc_complete_cmd_fixed_param: +0xb0 peer_flags_ext, +0xb8 MAC, +0xc0 PHY, +0xcc operation, +0xd0 PPE thresholds
+        wrLe32(out + 0x0b0u, kPeerFlagExtEht);
+        wrLe32(out + 0x0b8u, peerEht->macCap);
+        for (uint32_t i = 0u; i < 3u; ++i) wrLe32(out + 0x0c0u + i * 4u, peerEht->phyCap[i]);
+        wrLe32(out + 0x0ccu, peerEht->ops);
+        wrLe32(out + 0x0d0u, peerEht->ppetNssM1);
+        wrLe32(out + 0x0d4u, peerEht->ppetRuMask);
+        for (uint32_t i = 0u; i < 8u; ++i) wrLe32(out + 0x0d8u + i * 4u, peerEht->ppet[i]);
+    }
     wrLe32(out + 0x0fcu, htSupported ? 2u : 1u); // max_tx_nss
     if (!is5Ghz) wrLe32(out + 0x104u, 0x0cu);    // cck_tx | cck_rx
 
@@ -890,8 +931,14 @@ inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
     wrLe32(out + pos + 0x00u, makeTlvHdr(kTlvArrayStruc, 0x44u));
     wrLe32(out + pos + 0x04u, makeTlvHdr(kTlvMloPeerAssocParams, 0x40u));
     pos += 72u;
-    // Trailing TLV6..8: empty EHT MCS, MLO partner links, T2LM
-    wrLe32(out + pos, makeTlvHdr(kTlvArrayStruc, 0u)); pos += 4u;
+    // Trailing TLV6..8: EHT MCS (empty without 802.11be), empty MLO partner links, T2LM
+    wrLe32(out + pos, makeTlvHdr(kTlvArrayStruc, static_cast<uint16_t>(ehtRateBytes))); pos += 4u;
+    for (uint32_t i = 0u; i < nEhtRates; ++i) {
+        wrLe32(out + pos + 0x00u, makeTlvHdr(kTlvEhtRateSet, 0x08u));
+        wrLe32(out + pos + 0x04u, peerEht->rxMcs[i]);
+        wrLe32(out + pos + 0x08u, peerEht->txMcs[i]);
+        pos += 12u;
+    }
     wrLe32(out + pos, makeTlvHdr(kTlvArrayStruc, 0u)); pos += 4u;
     wrLe32(out + pos, makeTlvHdr(kTlvArrayStruc, 0u)); pos += 4u;
     return pos;

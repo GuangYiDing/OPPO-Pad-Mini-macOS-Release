@@ -12,7 +12,7 @@
 //   ath11k reads it, ath11k_mac_op_get_txpower). Only this one has to be asked for; see Power.
 // - What nobody has reported is unknown, and macOS is told so.
 //
-// Rates: IEEE 802.11-2020 19.3.5 and 21.5, 802.11ax-2021 27.5: data tones * coded bits per tone * streams / symbol time.
+// Rates: IEEE 802.11-2020 19.3.5 and 21.5, 802.11ax-2021 27.5, 802.11be-2024 36.5: data tones * coded bits per tone * streams / symbol time.
 // Requests and answers of macOS: the structures of apple80211_ioctl.h (as published in OpenIntelWireless/itlwm).
 // No kernel dependencies: the driver and tests/wifi_rate_host_test.cpp compile this file.
 #pragma once
@@ -23,7 +23,7 @@
 
 namespace opd2515_rate {
 
-enum Kind : uint8_t { kNone = 0, kCck, kOfdm, kHt, kVht, kHe };   // 802.11b, a/g, n, ac, ax
+enum Kind : uint8_t { kNone = 0, kCck, kOfdm, kHt, kVht, kHe, kEht };   // 802.11b, a/g, n, ac, ax, be
 
 struct Rate {
     Kind     kind = kNone;
@@ -35,9 +35,9 @@ struct Rate {
     bool modern() const { return kind >= kHt; }
 };
 
-// Data tones of the whole channel or, for 802.11ax, of the part of it that the frame had (`ruTones`, 0 = the whole). 0: there is no such channel.
+// Data tones of the whole channel or, for 802.11ax and be, of the part of it that the frame had (`ruTones`, 0 = the whole). 0: there is no such channel.
 inline uint32_t dataTones(Kind kind, uint32_t mhz, uint32_t ruTones) {
-    if (kind != kHe) return mhz == 20u ? 52u : mhz == 40u ? 108u : mhz == 80u ? 234u : mhz == 160u ? 468u : 0u;
+    if (kind < kHe) return mhz == 20u ? 52u : mhz == 40u ? 108u : mhz == 80u ? 234u : mhz == 160u ? 468u : 0u;
     if (ruTones == 0u) ruTones = mhz == 20u ? 242u : mhz == 40u ? 484u : mhz == 80u ? 996u : mhz == 160u ? 1992u : 0u;
     static const uint16_t kRu[7][2] = { { 26u, 24u }, { 52u, 48u }, { 106u, 102u }, { 242u, 234u }, { 484u, 468u }, { 996u, 980u }, { 1992u, 1960u } };
     for (const auto &r : kRu) if (r[0] == ruTones) return r[1];
@@ -52,7 +52,7 @@ inline bool decode(uint32_t word, Rate *out) {
     static const uint16_t kMhz[4] = { 20u, 40u, 80u, 160u }, kGi[4] = { 800u, 400u, 1600u, 3200u };
     static const uint8_t kOfdmCode[8] = { 48u, 24u, 12u, 6u, 54u, 36u, 18u, 9u };      // Mbit/s in the order of the PLCP code of 802.11a, 8 to 15
     static const uint8_t kCckCode[7] = { 110u, 55u, 20u, 10u, 110u, 55u, 20u };        // 100 kbit/s, long and short preamble
-    static const uint8_t kBits12[12] = { 6u, 12u, 18u, 24u, 36u, 48u, 54u, 60u, 72u, 80u, 90u, 100u };   // coded bits per tone, times 12
+    static const uint8_t kBits12[14] = { 6u, 12u, 18u, 24u, 36u, 48u, 54u, 60u, 72u, 80u, 90u, 100u, 108u, 120u };   // coded bits per tone, times 12
     const uint32_t width = (word >> 1) & 7u, type = (word >> 4) & 0xfu, mcs = (word >> 12) & 0xfu;
     if (width >= 4u) return false;
     Rate r;
@@ -68,9 +68,10 @@ inline bool decode(uint32_t word, Rate *out) {
         *out = r;
         return true;
     }
-    r.kind = type == 2u || type == 8u ? kHt : type == 3u ? kVht : type == 4u ? kHe : kNone;
-    const bool he = r.kind == kHe;
-    if (r.kind == kNone || mcs > (r.kind == kHt ? 7u : 11u) || r.nss > 4u || (he ? r.giNs == 400u : r.giNs > 800u)) return false;
+    // 6 is 802.11be in the hardware (HAL_DOT11BE in hal_internal.h); the 5 of the stock driver's statistics is a number of its own
+    r.kind = type == 2u || type == 8u ? kHt : type == 3u ? kVht : type == 4u ? kHe : type == 6u ? kEht : kNone;
+    const bool he = r.kind >= kHe;
+    if (r.kind == kNone || mcs > (r.kind == kHt ? 7u : r.kind == kEht ? 13u : 11u) || r.nss > 4u || (he ? r.giNs == 400u : r.giNs > 800u)) return false;
     const uint32_t tones = dataTones(r.kind, r.mhz, he && ((word >> 16) & 1u) ? (word >> 17) & 0xfffu : 0u);
     if (tones == 0u) return false;
     const uint32_t time12 = 12u * ((he ? 12800u : 3200u) + r.giNs);

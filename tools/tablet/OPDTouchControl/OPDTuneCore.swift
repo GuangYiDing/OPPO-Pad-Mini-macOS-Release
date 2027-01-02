@@ -14,7 +14,7 @@ enum OPDTuneKey: String, CaseIterable {
     case batteryEmpty = "battery.empty"
     case gpuMax = "gpu.max", gpuMin = "gpu.min", gpuTemp = "gpu.temp", gpuMemory = "gpu.mem", memoryAuto = "memory.auto", memoryHigh = "memory.high"
     case sensorsSystem = "sensors.macos", touchWake = "touch.wake", dispPromotion = "disp.promotion"
-    case wifiFollow = "wifi.follow"
+    case wifiFollow = "wifi.follow", wifiSeven = "wifi.eht"
     /// The clock on the dark screen. The last two say how the user reads the time; the page keeps them in step with the system.
     case screenAod = "screen.aod", screenAodStyle = "screen.aodstyle", screenAodFrom = "screen.aodfrom", screenAodTo = "screen.aodto", screenAodSleep = "screen.aodsleep"
     case clock12 = "clock.h12", clockChinese = "clock.zh"
@@ -23,7 +23,7 @@ enum OPDTuneKey: String, CaseIterable {
 
     var stock: Int {
         switch self {
-        case .memoryAuto, .cpuAhead, .cpuDark, .sensorsSystem, .touchWake: return 1
+        case .memoryAuto, .cpuAhead, .cpuDark, .sensorsSystem, .touchWake, .wifiSeven: return 1
         case .dispPromotion: return 4 // 4 = restore kernel boot default (respects opd-dispidle=0/1)
         default: return 0
         }
@@ -40,7 +40,7 @@ enum OPDTuneKey: String, CaseIterable {
         case .cpuOff: return 0...125
         case .batteryEmpty: return 0...1
         case .caseMore: return 0...5
-        case .cpuAhead, .cpuBusyMiddle, .cpuDark, .memoryAuto, .memoryHigh, .sensorsSystem, .clock12, .clockChinese, .screenAodSleep, .wifiFollow, .thermalSystem, .torchDark: return 0...1
+        case .cpuAhead, .cpuBusyMiddle, .cpuDark, .memoryAuto, .memoryHigh, .sensorsSystem, .clock12, .clockChinese, .screenAodSleep, .wifiFollow, .wifiSeven, .thermalSystem, .torchDark: return 0...1
         case .dispPromotion: return 0...4
         case .cpuRamp: return 0...160
         case .cpuBackground: return 0...3322
