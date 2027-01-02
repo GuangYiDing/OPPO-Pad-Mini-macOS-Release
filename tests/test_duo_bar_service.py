@@ -241,6 +241,19 @@ def strip_comments(text: str) -> str:
     return re.sub(token, lambda m: m.group(0) if m.group(0)[0] in "\"'" else " ", text, flags=re.S)
 
 
+def function_body(source: str, signature: str) -> str:
+    start = source.index(signature)
+    depth = 0
+    for i in range(source.index("{", start), len(source)):
+        if source[i] == "{":
+            depth += 1
+        elif source[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : i + 1]
+    raise AssertionError(f"unbalanced braces after {signature}")
+
+
 class DuoBarServiceTests(unittest.TestCase):
     def test_service_cpp_syntax_compiles_cleanly(self) -> None:
         cxx = shutil.which("clang++") or shutil.which("g++")
@@ -272,6 +285,46 @@ class DuoBarServiceTests(unittest.TestCase):
         src = strip_comments(SERVICE_CPP.read_text(encoding="utf-8"))
         defs = re.findall(r"\bvoid\s+opd2515_duobar_cancel_touch\s*\(\s*void\s*\)\s*\{", src)
         self.assertEqual(len(defs), 1, f"expected exactly 1 definition of opd2515_duobar_cancel_touch, got {len(defs)}")
+
+    def test_duo_hw_active_hide_gen_release_acquire_contract(self) -> None:
+        dpu = strip_comments(DPU_CPP.read_text(encoding="utf-8"))
+        svc = strip_comments(SERVICE_CPP.read_text(encoding="utf-8"))
+
+        # Writer publishes hwActive=true with release semantics after any hideGen increment.
+        apply_body = function_body(dpu, "static bool duoApplyOverlayLocked(uint32_t bufIdx) {")
+        self.assertRegex(
+            apply_body,
+            r"__atomic_store_n\s*\(\s*&gDuo\.hwActive\s*,\s*true\s*,\s*__ATOMIC_(?:RELEASE|SEQ_CST)\s*\)",
+            "duoApplyOverlayLocked must publish gDuo.hwActive=true with release ordering",
+        )
+        self.assertNotRegex(
+            dpu,
+            r"__atomic_(?:load|store|exchange|fetch_add)_n?\s*\(\s*&gDuo\.(?:hwActive|hideGen)\b[^;]*__ATOMIC_RELAXED",
+            "gDuo.hwActive and gDuo.hideGen must not use __ATOMIC_RELAXED",
+        )
+
+        # Readers acquire hwActive before loading hideGen so visible=true always observes the incremented hideGen.
+        active_body = function_body(dpu, "bool opd2515_dpu_duo_active(void) {")
+        self.assertRegex(
+            active_body,
+            r"__atomic_load_n\s*\(\s*&gDuo\.hwActive\s*,\s*__ATOMIC_(?:ACQUIRE|SEQ_CST)\s*\)",
+            "opd2515_dpu_duo_active must load gDuo.hwActive with acquire ordering",
+        )
+        hide_gen_body = function_body(dpu, "uint32_t opd2515_dpu_duo_hide_gen(void) {")
+        self.assertRegex(
+            hide_gen_body,
+            r"__atomic_load_n\s*\(\s*&gDuo\.hideGen\s*,\s*__ATOMIC_(?:ACQUIRE|SEQ_CST)\s*\)",
+            "opd2515_dpu_duo_hide_gen must load gDuo.hideGen with acquire ordering",
+        )
+
+        push_body = function_body(svc, "void Opd2515DuoBarService::pushTouch(")
+        active_pos = push_body.index("opd2515_dpu_duo_active()")
+        hide_gen_pos = push_body.index("opd2515_dpu_duo_hide_gen()")
+        self.assertLess(
+            active_pos,
+            hide_gen_pos,
+            "pushTouch must acquire-load opd2515_dpu_duo_active() before reading opd2515_dpu_duo_hide_gen()",
+        )
 
 
 if __name__ == "__main__":

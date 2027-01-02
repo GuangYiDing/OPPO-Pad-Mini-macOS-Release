@@ -2210,7 +2210,7 @@ static bool duoApplyOverlayLocked(uint32_t bufIdx) {
         duoSetMixers(true);
         mmioWr32(gDir.mdss, kCtl0FlushOff, kDuoFlushAll);
         gDuo.restorePending = false;
-        __atomic_store_n(&gDuo.hwActive, true, __ATOMIC_RELAXED);
+        __atomic_store_n(&gDuo.hwActive, true, __ATOMIC_RELEASE);
     } else {
         for (uint32_t i = 0u; i < 2u; ++i) {
             mmioWr32(gDir.mdss, kDuoPipeOff[i] + 0x104cu, iova);
@@ -3244,7 +3244,7 @@ bool opd2515_dpu_duo_present(uint32_t bufIdx, bool enable) {
 
 // HID needs only the live overlay flag, without a display lock or MMIO.
 bool opd2515_dpu_duo_active(void) {
-    return __atomic_load_n(&gDuo.hwActive, __ATOMIC_RELAXED);
+    return __atomic_load_n(&gDuo.hwActive, __ATOMIC_ACQUIRE);
 }
 
 uint32_t opd2515_dpu_duo_hide_gen(void) {
