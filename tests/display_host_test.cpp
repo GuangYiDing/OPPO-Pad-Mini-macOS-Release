@@ -800,6 +800,154 @@ static void test_subrect_letterbox_swaps() {
         halfSrcBuf, sizeof(halfSrcBuf), kSrcStridePx * 8u + 4u, srBox, drBox, halfLut)); // stride not 8B-aligned
 }
 
+static void test_blank_noblank_guard() {
+    using namespace opd2515_disp;
+    // 1. Predicate truth table: only primary (!dpout) with noblank != 0 skips directToBoot().
+    assert(shouldSkipBlankDirectToBoot(false, 1u));
+    assert(shouldSkipBlankDirectToBoot(false, 2u));
+    assert(shouldSkipBlankDirectToBoot(false, 0xffffffffu));
+    assert(!shouldSkipBlankDirectToBoot(false, 0u));
+    assert(!shouldSkipBlankDirectToBoot(true, 0u));
+    assert(!shouldSkipBlankDirectToBoot(true, 1u));
+
+    struct MockBlank {
+        bool fillOk = true;
+        bool bootSplashCleared = false;
+        bool shadowValid = true;
+        uint32_t fills = 0u, cleans = 0u, barriers = 0u, shadowInvs = 0u;
+        uint32_t directBoots = 0u, bootFlips = 0u, clearFails = 0u;
+        uint32_t suppressed = 0u, fillErrors = 0u, notes = 0u;
+        BlankScanNote lastNote = BlankScanNote::kNone;
+        // Strict event sequence log: F=fill, C=clean, B=barrier, S=shadowInv, D=directToBoot, P=flipBoot, U=unchanged, K=blank, E=fillErr, X=clearFail
+        char seq[32] = {};
+        size_t seqLen = 0u;
+        void push(char ch) { if (seqLen + 1u < sizeof(seq)) { seq[seqLen++] = ch; seq[seqLen] = '\0'; } }
+    };
+
+    auto makeSplashOps = [](MockBlank *m) -> DirectToBootSplashOps {
+        return {
+            m,
+            [](void *c) -> bool {
+                auto *s = static_cast<MockBlank *>(c);
+                s->fills++; s->push('F');
+                return s->fillOk;
+            },
+            [](void *c) { auto *s = static_cast<MockBlank *>(c); s->barriers++; s->push('B'); },
+            [](void *c) { auto *s = static_cast<MockBlank *>(c); s->shadowValid = false; s->shadowInvs++; s->push('S'); },
+            [](void *c) { auto *s = static_cast<MockBlank *>(c); s->bootFlips++; s->push('P'); },
+            [](void *c) { auto *s = static_cast<MockBlank *>(c); s->clearFails++; s->push('X'); },
+        };
+    };
+
+    auto makeBlankOps = [&](MockBlank *m) -> BlankSwapOps {
+        return {
+            m,
+            [](void *c) -> bool {
+                auto *s = static_cast<MockBlank *>(c);
+                s->fills++; s->push('F');
+                return s->fillOk;
+            },
+            [](void *c) { auto *s = static_cast<MockBlank *>(c); s->cleans++; s->push('C'); },
+            [](void *c) { auto *s = static_cast<MockBlank *>(c); s->barriers++; s->push('B'); },
+            [](void *c) { auto *s = static_cast<MockBlank *>(c); s->shadowValid = false; s->shadowInvs++; s->push('S'); },
+            [](void *c) {
+                auto *s = static_cast<MockBlank *>(c);
+                s->directBoots++; s->push('D');
+                // Nested directToBoot() uses the same bootSplashCleared flag: must not double-fill after blank fill.
+                DirectToBootSplashOps sops = {
+                    s,
+                    [](void *c2) -> bool { auto *q = static_cast<MockBlank *>(c2); q->fills++; q->push('F'); return q->fillOk; },
+                    [](void *c2) { auto *q = static_cast<MockBlank *>(c2); q->barriers++; q->push('B'); },
+                    [](void *c2) { auto *q = static_cast<MockBlank *>(c2); q->shadowValid = false; q->shadowInvs++; q->push('S'); },
+                    [](void *c2) { auto *q = static_cast<MockBlank *>(c2); q->bootFlips++; q->push('P'); },
+                    [](void *c2) { auto *q = static_cast<MockBlank *>(c2); q->clearFails++; q->push('X'); },
+                };
+                (void)runPrimaryDirectToBoot(&s->bootSplashCleared, sops);
+            },
+            [](void *c, BlankScanNote n) {
+                auto *s = static_cast<MockBlank *>(c);
+                s->notes++; s->lastNote = n;
+                s->push(n == BlankScanNote::kUnchanged ? 'U' : 'K');
+            },
+            [](void *c) { static_cast<MockBlank *>(c)->suppressed++; },
+            [](void *c) { auto *s = static_cast<MockBlank *>(c); s->fillErrors++; s->push('E'); },
+        };
+    };
+
+    // 2. Suppressed primary blank (noblank=1): never flips to boot, never fills, reports kUnchanged.
+    {
+        MockBlank m;
+        assert(runBlankSwap(false, 1u, &m.bootSplashCleared, makeBlankOps(&m)));
+        assert(strcmp(m.seq, "U") == 0);
+        assert(m.fills == 0u && m.directBoots == 0u && m.bootFlips == 0u);
+        assert(m.suppressed == 1u && m.notes == 1u && m.lastNote == BlankScanNote::kUnchanged);
+        assert(!m.bootSplashCleared && m.shadowValid && m.fillErrors == 0u);
+    }
+
+    // 3. Unsuppressed primary blank (noblank=0): fills black strictly BEFORE directToBoot(),
+    //    sets bootSplashCleared + clears shadowValid, no double fill inside directToBoot(), notes kBlank.
+    {
+        MockBlank m;
+        assert(runBlankSwap(false, 0u, &m.bootSplashCleared, makeBlankOps(&m)));
+        assert(strcmp(m.seq, "FCBSDPK") == 0);
+        assert(m.fills == 1u && m.barriers == 1u && m.shadowInvs == 1u && !m.shadowValid);
+        assert(m.bootSplashCleared && m.directBoots == 1u && m.bootFlips == 1u);
+        assert(m.notes == 1u && m.lastNote == BlankScanNote::kBlank && m.suppressed == 0u);
+    }
+
+    // 4. Primary blank fill failure: aborts BEFORE flipping, marking bootSplashCleared, or noting scan.
+    {
+        MockBlank m;
+        m.fillOk = false;
+        assert(!runBlankSwap(false, 0u, &m.bootSplashCleared, makeBlankOps(&m)));
+        assert(strcmp(m.seq, "FE") == 0);
+        assert(!m.bootSplashCleared && m.shadowValid && m.directBoots == 0u && m.notes == 0u && m.fillErrors == 1u);
+    }
+
+    // 5. External DP-out blank (dpout=true, even with noblank=1): always blanks + cleans + flips,
+    //    NEVER touches primary bootSplashCleared, shadowValid, or ScanReturn (taken/retired symmetry).
+    {
+        MockBlank m;
+        BlankSwapOps dpoOps = makeBlankOps(&m);
+        dpoOps.directToBoot = [](void *c) { auto *s = static_cast<MockBlank *>(c); s->directBoots++; s->push('D'); };
+        assert(runBlankSwap(true, 1u, &m.bootSplashCleared, dpoOps));
+        assert(strcmp(m.seq, "FCD") == 0);
+        assert(!m.bootSplashCleared && m.shadowValid && m.notes == 0u && m.suppressed == 0u && m.fillErrors == 0u);
+
+        // External DP-out fill failure returns false without invoking primary onFillError or directToBoot.
+        MockBlank mFail;
+        mFail.fillOk = false;
+        BlankSwapOps dpoFailOps = makeBlankOps(&mFail);
+        dpoFailOps.directToBoot = [](void *c) { auto *s = static_cast<MockBlank *>(c); s->directBoots++; s->push('D'); };
+        assert(!runBlankSwap(true, 0u, &mFail.bootSplashCleared, dpoFailOps));
+        assert(strcmp(mFail.seq, "F") == 0);
+        assert(mFail.directBoots == 0u && mFail.notes == 0u && mFail.fillErrors == 0u);
+    }
+
+    // 6. Primary directToBoot() one-shot splash clear: retry after failure, single clear on success,
+    //    and no redundant clear on subsequent flips.
+    {
+        MockBlank m;
+        m.fillOk = false;
+        assert(!runPrimaryDirectToBoot(&m.bootSplashCleared, makeSplashOps(&m)));
+        assert(strcmp(m.seq, "FXP") == 0);
+        assert(!m.bootSplashCleared && m.shadowValid && m.clearFails == 1u && m.bootFlips == 1u);
+
+        // Retry succeeds: clears splash, barrier, invalidates shadowValid, sets bootSplashCleared, flips.
+        m.fillOk = true;
+        m.seqLen = 0u; m.seq[0] = '\0';
+        assert(runPrimaryDirectToBoot(&m.bootSplashCleared, makeSplashOps(&m)));
+        assert(strcmp(m.seq, "FBSP") == 0);
+        assert(m.bootSplashCleared && !m.shadowValid && m.bootFlips == 2u);
+
+        // Subsequent directToBoot() skips redundant fill and only flips.
+        m.seqLen = 0u; m.seq[0] = '\0';
+        assert(!runPrimaryDirectToBoot(&m.bootSplashCleared, makeSplashOps(&m)));
+        assert(strcmp(m.seq, "P") == 0);
+        assert(m.bootFlips == 3u && m.fills == 2u);
+    }
+}
+
 int main() {
     testNativeBrightness();
     testHdrKeepsWhite();
@@ -812,6 +960,7 @@ int main() {
     test_hidpi_scaling_and_product_id();
     test_content_protection_contract();
     test_subrect_letterbox_swaps();
+    test_blank_noblank_guard();
     if (idle_display_tests::run() != 0) return 1;
     printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, HiDPI 2.5x/2.625x, content protection 0x0, subrect letterbox)\n");
     return 0;

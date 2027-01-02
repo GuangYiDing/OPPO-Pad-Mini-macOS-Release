@@ -894,7 +894,35 @@ nld_patches = [
         '            directBoot=true;shownSlot=-1;\n'
         '            return;\n'
         '        }\n'
-        '        flip(0xfc800000u,6720u);directBoot=true;shownSlot=-1;',
+        '        const opd2515_disp::DirectToBootSplashOps splashOps={\n'
+        '            this,\n'
+        '            [](void *c)->bool {\n'
+        '                auto *d=static_cast<NativeLegacyDisplay *>(c);\n'
+        '                if(!d->bootMapping)return false;\n'
+        '                PE_Video bv={};\n'
+        '                uint32_t bw=0,bh=0;d->getDisplayDimensions(&bw,&bh);\n'
+        '                return !d->scanVideo(&bv) && bw && bh &&\n'
+        '                       bv.v_baseAddr==d->bootMapping->getPhysicalAddress() &&\n'
+        '                       bv.v_width==bw && bv.v_height==bh && bv.v_depth==32 && !bv.v_rotate &&\n'
+        '                       native_legacy_surface_bounds(bw,bh,bv.v_rowBytes,d->bootMapping->getLength(),d->bootMapping->getLength()) &&\n'
+        '                       native_legacy_fill_pixels(reinterpret_cast<volatile void *>(d->bootMapping->getVirtualAddress()),\n'
+        '                           d->bootMapping->getLength(),bv.v_rowBytes,bw,bh,0xff000000U);\n'
+        '            },\n'
+        '            [](void *){__asm__ volatile("dsb sy" ::: "memory");},\n'
+        '            [](void *c){static_cast<NativeLegacyDisplay *>(c)->shadowValid=false;},\n'
+        '            [](void *c){\n'
+        '                auto *d=static_cast<NativeLegacyDisplay *>(c);\n'
+        '                d->flip(0xfc800000u,6720u);d->directBoot=true;d->shownSlot=-1;\n'
+        '            },\n'
+        '            [](void *c){\n'
+        '                auto *d=static_cast<NativeLegacyDisplay *>(c);\n'
+        '                if(!d->bootSplashFailLogged){\n'
+        '                    d->bootSplashFailLogged=true;\n'
+        '                    IOLog("OPD2515-FB: directToBoot splash clear skipped (console/bounds mismatch)\\n");\n'
+        '                }\n'
+        '            },\n'
+        '        };\n'
+        '        (void)opd2515_disp::runPrimaryDirectToBoot(&bootSplashCleared,splashOps);',
     ),
     (
         '        if(directOn && !half && !gpuBypass && !latchRequest) {',
@@ -932,20 +960,47 @@ nld_patches = [
         '        }',
     ),
     (
+        '            directToBoot();\n'
+        '            noteScanTaken(request,&scanBlank);\n'
         '            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
         '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {\n'
         '                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
         '            }',
-        '            if(!dpout && __atomic_load_n(&opd2515_fb_noblank,__ATOMIC_ACQUIRE)) {\n'
-        '                opd2515_fb_blank_suppressed=opd2515_fb_blank_suppressed+1;\n'
-        '                if(opd2515_fb_blank_suppressed<=8) {\n'
-        '                    IOLog("OPD2515-FB: blank swap #%u suppressed (noblank=1)\\n",opd2515_fb_blank_suppressed);\n'
-        '                }\n'
-        '                opd2515_fb_notify_blank_suppressed();\n'
-        '            } else if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
-        '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {\n'
-        '                if(!dpout)native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
-        '            } else { dpoClean(); }',
+        '            struct BlankCtx {\n'
+        '                NativeLegacyDisplay *d;\n'
+        '                const OriginalLegacySwapRequest *req;\n'
+        '                uint64_t rowBytes;\n'
+        '                uint32_t bw,bh;\n'
+        '            } bctx={this,request,blank.v_rowBytes,bw,bh};\n'
+        '            const opd2515_disp::BlankSwapOps blankOps={\n'
+        '                &bctx,\n'
+        '                [](void *c)->bool {\n'
+        '                    auto *b=static_cast<BlankCtx *>(c);\n'
+        '                    return native_legacy_fill_pixels(reinterpret_cast<volatile void *>(b->d->bootMapping->getVirtualAddress()),\n'
+        '                        b->d->bootMapping->getLength(),b->rowBytes,b->bw,b->bh,0xff000000U);\n'
+        '                },\n'
+        '                [](void *c){static_cast<BlankCtx *>(c)->d->dpoClean();},\n'
+        '                [](void *){__asm__ volatile("dsb sy" ::: "memory");},\n'
+        '                [](void *c){static_cast<BlankCtx *>(c)->d->shadowValid=false;},\n'
+        '                [](void *c){static_cast<BlankCtx *>(c)->d->directToBoot();},\n'
+        '                [](void *c,opd2515_disp::BlankScanNote n){\n'
+        '                    auto *b=static_cast<BlankCtx *>(c);\n'
+        '                    if(n==opd2515_disp::BlankScanNote::kUnchanged)b->d->noteScanTaken(b->req,native_display::ScanReturn::kUnchanged);\n'
+        '                    else if(n==opd2515_disp::BlankScanNote::kBlank)b->d->noteScanTaken(b->req,&NativeLegacyDisplay::scanBlank);\n'
+        '                },\n'
+        '                [](void *){\n'
+        '                    opd2515_fb_blank_suppressed=opd2515_fb_blank_suppressed+1;\n'
+        '                    if(opd2515_fb_blank_suppressed<=8) {\n'
+        '                        IOLog("OPD2515-FB: blank swap #%u suppressed (noblank=1)\\n",opd2515_fb_blank_suppressed);\n'
+        '                    }\n'
+        '                    opd2515_fb_notify_blank_suppressed();\n'
+        '                },\n'
+        '                [](void *c){\n'
+        '                    auto *b=static_cast<BlankCtx *>(c);\n'
+        '                    native_legacy_transfer_observed(kIOReturnBadArgument,b->req,0);\n'
+        '                },\n'
+        '            };\n'
+        '            if(!opd2515_disp::runBlankSwap(dpout,__atomic_load_n(&opd2515_fb_noblank,__ATOMIC_ACQUIRE),&bootSplashCleared,blankOps))return;',
     ),
     (
         '        // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through\n'
@@ -1312,7 +1367,7 @@ nld_patches = [
     # plus retireSwap() failure wedge recovery (aligned with UniXNU/GopFramebuffer PR #16).
     (
         '    bool directOn=false,directBoot=true;',
-        '''    bool directOn=false,directBoot=true;
+        '''    bool directOn=false,directBoot=true,bootSplashCleared=false,bootSplashFailLogged=false;
     IOInterruptEventSource *vblankWakeSource; // no initializer: zero-allocated by IOKit
     bool gopHwVblank;                         // no initializer: zero-allocated by IOKit
     static void hwVblankCallback(void *ctx) {
