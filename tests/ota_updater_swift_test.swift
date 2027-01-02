@@ -275,6 +275,9 @@ private func testDuoBarBootEntry() {
     let dev = "/dev/disk3s17"
     var leases = 0
     for listing in [nil, "", "invalid", "/dev/disk1 on / (apfs)\n/dev/disk3s17 on /bad",
+                    "/dev/disk1 on / (apfs)\n/dev/disk3s17",
+                    "/dev/disk1 on / (apfs)\n/dev/disk3s17\ton /Volumes/EFI (msdos)",
+                    "/dev/disk1 on / (apfs)\n /dev/disk3s17 on /Volumes/EFI (msdos)",
                     "/dev/disk3s17 on /Volumes/EFI (external) (msdos)"] as [String?] {
         do {
             let mounted = try OPDESPMountLookup.path(for: dev, required: true) {
@@ -285,7 +288,9 @@ private func testDuoBarBootEntry() {
         } catch {}
     }
     expect(leases == 0, "a failed or ambiguous mount query must not grant an ESP write lease")
-    let free = try! OPDESPMountLookup.path(for: dev, required: true) { "/dev/disk1 on / (apfs)" }
+    let free = try! OPDESPMountLookup.path(for: dev, required: true) {
+        "/dev/disk1 on / (apfs)\n/dev/disk3s170 on /Volumes/Other (msdos)"
+    }
     expect(free == nil, "valid mount table with no ESP mount")
     let change = OPDDuoBarChange(enabled: true, slot: .next, deadline: 30)
     expect(change.permits(.next, now: 5), "fresh Next request")
