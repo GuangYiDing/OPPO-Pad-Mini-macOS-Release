@@ -585,6 +585,12 @@ int main() {
     Picture baseline;
     baseline.flat(7, 2, 0, 19, 200);
     testRightTouchAtStartup(0.3, baseline);
+    Picture shifted;
+    shifted.flat(7, 2, 3, 19, 200);
+    testRightTouchAtStartup(0.3, shifted);
+    Picture wider;
+    wider.flat(7, 2, 0, 20, 240);
+    testRightTouchAtStartup(0.4, wider);
     testFit();
     testStrength();
     testContacts();

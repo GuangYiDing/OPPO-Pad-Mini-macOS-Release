@@ -139,8 +139,21 @@ enum class BlockShows : uint8_t { kNothing, kBothWays, kShape };
 // `fit`: what to take from each of `lines` lines. A line without a good fit gives its median.
 inline BlockShows fitBlock(const int32_t *d, uint32_t lines, int32_t *scratch, LineFit *fit) {
     bool fullUp = false, fullDown = false;
+    bool highPatch = false, strongLine = false;
     int32_t way = 0, changes = 0;       // direction of the last line that shows interference: 1 up, -1 down
     for (uint32_t r = 0u; r < lines; ++r, d += kLineCells) {
+        // A lifted hand can leave a high patch on top of weak interference.
+        // Count each polarity separately so a finger beside the patch cannot
+        // make it look like a strong common signal across most of the line.
+        if (!strongLine) {
+            uint32_t positive = 0, negative = 0;
+            for (uint32_t c = 0u; c < kLineCells; ++c) {
+                highPatch |= d[c] > 3 * kLineTurn;
+                positive += d[c] > 2 * kLineTurn;
+                negative += d[c] < -2 * kLineTurn;
+            }
+            strongLine = positive > kLineHalf || negative > kLineHalf;
+        }
         LineFit &f = fit[r];
         if (!fitLine(d, scratch, f)) {
             for (uint32_t c = 0u; c < kLineCells; ++c) scratch[c] = d[c];
@@ -153,7 +166,7 @@ inline BlockShows fitBlock(const int32_t *d, uint32_t lines, int32_t *scratch, L
         way = isUp ? 1 : -1;
         if (q.n >= kLineProof) (isUp ? fullUp : fullDown) = true;
     }
-    if (changes < 2) return BlockShows::kNothing;
+    if (changes < 2 || (highPatch && !strongLine)) return BlockShows::kNothing;
     return fullUp && fullDown ? BlockShows::kShape : BlockShows::kBothWays;
 }
 
