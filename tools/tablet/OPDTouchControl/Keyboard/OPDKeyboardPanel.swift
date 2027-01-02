@@ -1125,6 +1125,1157 @@ private final class OPDKeyboardMorph: NSView {
 
 @available(macOS 26.0, *)
 @MainActor
+private final class OPDKeyboardWindowAvoidance {
+    private static let prefKeyEnabled = "KeyboardWindowAvoidance"
+
+    private struct AdjustedWindow: @unchecked Sendable {
+        let pid: pid_t
+        let window: AXUIElement
+        let originalFrame: CGRect
+        let appliedFrame: CGRect
+    }
+
+    /// Single-owner state mutated strictly on `axQueue`; `genLock` guards atomic generation
+    /// checks so stale in-flight AX writes are aborted right before `writeFrame`.
+    private final class State: @unchecked Sendable {
+        let genLock = NSLock()
+        private var _opGen: UInt64 = 0
+        var adjusted: AdjustedWindow?
+
+        func nextGen() -> UInt64 {
+            genLock.lock()
+            _opGen &+= 1
+            let v = _opGen
+            genLock.unlock()
+            return v
+        }
+
+        func currentGen() -> UInt64 {
+            genLock.lock()
+            let v = _opGen
+            genLock.unlock()
+            return v
+        }
+    }
+
+    private let state = State()
+    private var appSwitchObserver: NSObjectProtocol?
+
+    var isEnabled: Bool {
+        if let v = UserDefaults.standard.object(forKey: Self.prefKeyEnabled) as? Bool {
+            return v
+        }
+        return true
+    }
+
+    private nonisolated static let axTimeoutSec: Float = 0.08
+    private let axQueue = DispatchQueue(label: "org.unixnu.opd.winavoid", qos: .userInteractive)
+
+    init() {
+        start()
+    }
+
+    func start() {
+        guard appSwitchObserver == nil else { return }
+        appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let activatedPID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier ?? 0
+            let selfPID = ProcessInfo.processInfo.processIdentifier
+            Task { @MainActor [weak self] in
+                self?.handleAppActivated(activatedPID: activatedPID, selfPID: selfPID)
+            }
+        }
+    }
+
+    private func handleAppActivated(activatedPID: pid_t, selfPID: pid_t) {
+        let st = state
+        axQueue.async {
+            guard let adj = st.adjusted else { return }
+            guard OPDWindowOcclusionPlanner.shouldRestoreOnAppActivation(
+                activatedPID: activatedPID,
+                selfPID: selfPID,
+                adjustedPID: adj.pid
+            ) else { return }
+            _ = st.nextGen()
+            st.adjusted = nil
+            if let cur = Self.readFrame(adj.window),
+               OPDWindowOcclusionPlanner.shouldRestoreWindow(currentFrame: cur, appliedFrame: adj.appliedFrame) {
+                _ = Self.writeFrame(adj.window, frame: adj.originalFrame)
+            }
+        }
+    }
+
+    func stop() {
+        if let obs = appSwitchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            appSwitchObserver = nil
+        }
+        let st = state
+        _ = st.nextGen()
+        axQueue.sync {
+            guard let adj = st.adjusted else { return }
+            st.adjusted = nil
+            if let cur = Self.readFrame(adj.window),
+               OPDWindowOcclusionPlanner.shouldRestoreWindow(currentFrame: cur, appliedFrame: adj.appliedFrame) {
+                _ = Self.writeFrame(adj.window, frame: adj.originalFrame)
+            }
+        }
+    }
+
+    func invalidateOnScreenChange() {
+        let st = state
+        _ = st.nextGen()
+        axQueue.async {
+            st.adjusted = nil
+        }
+    }
+
+    deinit {
+        if let obs = appSwitchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+    }
+
+    private static func cocoaToTopLeft(_ r: CGRect, primaryHeight: CGFloat) -> CGRect {
+        CGRect(x: r.minX, y: primaryHeight - r.maxY, width: r.width, height: r.height)
+    }
+
+    private nonisolated static func readFrame(_ win: AXUIElement) -> CGRect? {
+        AXUIElementSetMessagingTimeout(win, axTimeoutSec)
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let pr = posRef, let sr = sizeRef,
+              CFGetTypeID(pr) == AXValueGetTypeID(), CFGetTypeID(sr) == AXValueGetTypeID() else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(pr as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sr as! AXValue, .cgSize, &sz) else {
+            return nil
+        }
+        return CGRect(origin: pt, size: sz)
+    }
+
+    private nonisolated static func writeFrame(_ win: AXUIElement, frame: CGRect) -> Bool {
+        AXUIElementSetMessagingTimeout(win, axTimeoutSec)
+        var posSettable = DarwinBoolean(false)
+        var sizeSettable = DarwinBoolean(false)
+        let canPos = AXUIElementIsAttributeSettable(win, kAXPositionAttribute as CFString, &posSettable) == .success && posSettable.boolValue
+        let canSize = AXUIElementIsAttributeSettable(win, kAXSizeAttribute as CFString, &sizeSettable) == .success && sizeSettable.boolValue
+        guard canPos || canSize else { return false }
+
+        var ok = false
+        if canPos {
+            var pt = CGPoint(x: frame.minX, y: frame.minY)
+            if let pv = AXValueCreate(.cgPoint, &pt),
+               AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pv) == .success {
+                ok = true
+            }
+        }
+        if canSize {
+            var sz = CGSize(width: frame.width, height: frame.height)
+            if let sv = AXValueCreate(.cgSize, &sz),
+               AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sv) == .success {
+                ok = true
+            }
+        }
+        return ok
+    }
+
+    private nonisolated static func isFullScreen(_ win: AXUIElement) -> Bool {
+        AXUIElementSetMessagingTimeout(win, axTimeoutSec)
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &ref) == .success,
+              let num = ref as? NSNumber else {
+            return false
+        }
+        return num.boolValue
+    }
+
+    private nonisolated static func isStandardWindow(_ win: AXUIElement) -> Bool {
+        AXUIElementSetMessagingTimeout(win, axTimeoutSec)
+        var subRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &subRef) == .success,
+           let sub = subRef as? String {
+            return sub == (kAXStandardWindowSubrole as String)
+        }
+        return false
+    }
+
+    func apply(keyboardFrameCocoa: CGRect, focusedFrameCocoa: CGRect, visibleScreenCocoa: CGRect) {
+        guard isEnabled, AXIsProcessTrusted() else { return }
+        guard let app = NSWorkspace.shared.frontmostApplication else { return }
+        let pid = app.processIdentifier
+        if pid == ProcessInfo.processInfo.processIdentifier { return }
+        let bid = app.bundleIdentifier ?? ""
+        if bid == "com.apple.dock" || bid == "com.apple.loginwindow" { return }
+
+        let primaryH = NSScreen.screens.first?.frame.maxY ?? visibleScreenCocoa.maxY
+        let kbdTL = Self.cocoaToTopLeft(keyboardFrameCocoa, primaryHeight: primaryH)
+        let visTL = Self.cocoaToTopLeft(visibleScreenCocoa, primaryHeight: primaryH)
+        let st = state
+        let gen = st.nextGen()
+        _ = focusedFrameCocoa
+
+        axQueue.async {
+            guard st.currentGen() == gen else { return }
+            let axApp = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(axApp, Self.axTimeoutSec)
+            var winRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef) != .success || winRef == nil {
+                AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &winRef)
+            }
+            if winRef == nil {
+                var listRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &listRef) == .success,
+                   let arr = listRef as? [AXUIElement],
+                   let stdWin = arr.first(where: { Self.isStandardWindow($0) }) {
+                    winRef = stdWin
+                }
+            }
+            guard let wr = winRef, CFGetTypeID(wr) == AXUIElementGetTypeID() else {
+                return
+            }
+            let win = wr as! AXUIElement
+
+            let prevAdjusted = st.adjusted
+            let sameAsPrev = prevAdjusted != nil && prevAdjusted!.pid == pid && CFEqual(prevAdjusted!.window, win)
+            if let prev = prevAdjusted, !sameAsPrev {
+                st.adjusted = nil
+                if let curPrev = Self.readFrame(prev.window),
+                   OPDWindowOcclusionPlanner.shouldRestoreWindow(currentFrame: curPrev, appliedFrame: prev.appliedFrame) {
+                    _ = Self.writeFrame(prev.window, frame: prev.originalFrame)
+                }
+            }
+            guard st.currentGen() == gen else { return }
+            if Self.isFullScreen(win) { return }
+            guard let curFrame = Self.readFrame(win) else { return }
+
+            // Preserve manual user resizes while keyboard stays open across mode switches.
+            let baseOriginal: CGRect
+            if let prev = prevAdjusted, sameAsPrev,
+               OPDWindowOcclusionPlanner.shouldRestoreWindow(currentFrame: curFrame, appliedFrame: prev.appliedFrame) {
+                baseOriginal = prev.originalFrame
+            } else {
+                baseOriginal = curFrame
+            }
+
+            // Like iPadOS safe-area insets: when a docked/split keyboard is up, keep the
+            // entire frontmost window bottom above the keyboard (passing .zero targetRect)
+            // so Electron/xterm.js apps (e.g. SCTerm, VS Code, browsers) whose hidden AX
+            // textarea sits at y=0 or 1px still get lifted/shrunk cleanly above the keyboard.
+            guard let planned = OPDWindowOcclusionPlanner.planWindowFrame(
+                windowFrame: baseOriginal,
+                targetRect: .zero,
+                keyboardFrame: kbdTL,
+                visibleScreenFrame: visTL
+            ) else {
+                return
+            }
+
+            // Re-check generation right before mutating the window so hide()/rotation cancels cleanly.
+            guard st.currentGen() == gen else { return }
+            if Self.writeFrame(win, frame: planned) {
+                let readBack = Self.readFrame(win)
+                // Async-resizing apps (Electron/Chromium/WPS) may still report `baseOriginal`
+                // on an immediate readback; fall back to `planned` so restore still matches.
+                let actual: CGRect
+                if let rb = readBack, !OPDWindowOcclusionPlanner.shouldRestoreWindow(currentFrame: rb, appliedFrame: baseOriginal, tolerance: 2.0) {
+                    actual = rb
+                } else {
+                    actual = planned
+                }
+                st.adjusted = AdjustedWindow(pid: pid, window: win, originalFrame: baseOriginal, appliedFrame: actual)
+            }
+        }
+    }
+
+    func restoreIfUnchanged() {
+        let st = state
+        _ = st.nextGen()
+        axQueue.async {
+            guard let adj = st.adjusted else { return }
+            st.adjusted = nil
+            guard let cur = Self.readFrame(adj.window) else { return }
+            guard OPDWindowOcclusionPlanner.shouldRestoreWindow(currentFrame: cur, appliedFrame: adj.appliedFrame) else {
+                return
+            }
+            _ = Self.writeFrame(adj.window, frame: adj.originalFrame)
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Anti-Occlusion Compose Bar (Works with 100% of Apps Including Min-Height
+// Clamped Desktop Apps like WPS, OPPO Connect Notes, and Electron/SCTerm)
+// -----------------------------------------------------------------------------
+private final class OPDComposeBarPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+private final class OPDPassthroughLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@available(macOS 26.0, *)
+@MainActor
+private final class OPDComposeBarController: NSObject, NSTextViewDelegate {
+    private static let bleed: CGFloat = 8.0
+    private static let minCardHeight: CGFloat = 52.0
+    private static let maxCardHeight: CGFloat = 104.0
+
+    private var panel: OPDComposeBarPanel?
+    private var glassView: NSGlassEffectView?
+    private var closeBtn: NSButton?
+    private var appIconView: NSImageView?
+    private var appIconWidthConstraint: NSLayoutConstraint?
+    private var textView: NSTextView?
+    private var placeholderLabel: OPDPassthroughLabel?
+    private var clearBtn: NSButton?
+    private var insertBtn: NSButton?
+    private var sendBtn: NSButton?
+    private var targetApp: NSRunningApplication?
+    private var lastExternalApp: NSRunningApplication?
+    private var lastDraftOwnerPID: pid_t = 0
+    private var savedFocusedAX: (pid: pid_t, element: AXUIElement)?
+    private let axFocusQueue = DispatchQueue(label: "org.unixnu.opd.compose.ax", qos: .userInteractive)
+    private var activeCommitTarget: NSRunningApplication?
+    private var pendingClipboardBackup: (snapshot: PasteboardSnapshot, expectedChangeCount: Int)?
+    private var appSwitchObserver: NSObjectProtocol?
+    private var isDark: Bool = true
+    private var focusToken: UInt64 = 0
+    private var commitGate = OPDComposeCommitGate()
+    private var currentCardHeight: CGFloat = 52.0
+    private var targetFrame: NSRect = .zero
+    private var lastKeyboardFrame: NSRect = .zero
+    private weak var lastScreen: NSScreen?
+
+    override init() {
+        super.init()
+        start()
+    }
+
+    func start() {
+        guard appSwitchObserver == nil else { return }
+        appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let pid = app?.processIdentifier ?? 0
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let app, pid != 0, pid != ProcessInfo.processInfo.processIdentifier, !app.isTerminated {
+                    self.lastExternalApp = app
+                }
+                guard self.isVisible else { return }
+                if pid != 0 && pid != ProcessInfo.processInfo.processIdentifier {
+                    // User tapped directly into another app: dismiss without calling deactivate()
+                    // so we never race the newly activated app.
+                    self.hide(reactivateTarget: false, deactivateSelf: false)
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let obs = appSwitchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+    }
+
+    func stop() {
+        hide(reactivateTarget: false)
+        restorePendingClipboardBackupIfUnchanged()
+        savedFocusedAX = nil
+        if let obs = appSwitchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            appSwitchObserver = nil
+        }
+    }
+
+    var onVisibilityChanged: ((Bool) -> Void)?
+    var onCommitPaste: ((UInt64, Bool) -> Void)?
+    var shouldRefocusAfterCommit: (() -> Bool)?
+
+    var isVisible: Bool { panel?.isVisible == true }
+    var hasPendingCommit: Bool { commitGate.pendingTargetPID > 0 }
+    var visibleFrame: NSRect? {
+        guard let p = panel, p.isVisible else { return nil }
+        return targetFrame.isEmpty ? p.frame : targetFrame
+    }
+
+    func cancelPendingCommit() {
+        commitGate.cancel()
+        activeCommitTarget = nil
+        restorePendingClipboardBackupIfUnchanged()
+    }
+
+    func canEmitCommit(
+        token: UInt64,
+        isLockScreen: Bool,
+        isSecureInput: Bool,
+        isPasswordField: Bool
+    ) -> Bool {
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let terminated = activeCommitTarget?.isTerminated == true
+        return commitGate.canEmitPaste(
+            token: token,
+            appResigned: !NSApp.isActive,
+            frontmostPID: frontPID,
+            targetTerminated: terminated,
+            isLockScreen: isLockScreen,
+            isSecureInput: isSecureInput,
+            isPasswordField: isPasswordField,
+            isComposeBarOpen: isVisible
+        )
+    }
+
+    func setDark(_ dark: Bool) {
+        isDark = dark
+        guard let p = panel else { return }
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        p.appearance = appearance
+        glassView?.appearance = appearance
+        glassView?.style = .regular
+        glassView?.tintColor = nil
+
+        textView?.textColor = dark ? .white : .labelColor
+        textView?.insertionPointColor = NSColor.controlAccentColor
+        placeholderLabel?.textColor = dark
+            ? NSColor.white.withAlphaComponent(0.42)
+            : NSColor.black.withAlphaComponent(0.38)
+        closeBtn?.layer?.backgroundColor = (dark
+            ? NSColor.white.withAlphaComponent(0.11)
+            : NSColor.black.withAlphaComponent(0.07)).cgColor
+        closeBtn?.contentTintColor = dark
+            ? NSColor.white.withAlphaComponent(0.75)
+            : NSColor.black.withAlphaComponent(0.55)
+        clearBtn?.contentTintColor = dark
+            ? NSColor.white.withAlphaComponent(0.48)
+            : NSColor.black.withAlphaComponent(0.36)
+        updateActionButtonsAppearance()
+    }
+
+    func toggle(above keyboardFrame: NSRect, in screen: NSScreen?, baseLevel: NSWindow.Level) {
+        if isVisible {
+            hide(reactivateTarget: true)
+        } else {
+            show(above: keyboardFrame, in: screen, baseLevel: baseLevel)
+        }
+    }
+
+    func show(above keyboardFrame: NSRect, in screen: NSScreen?, baseLevel: NSWindow.Level) {
+        cancelPendingCommit()
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let resolvedTarget: NSRunningApplication?
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != selfPID,
+           !front.isTerminated {
+            lastExternalApp = front
+            resolvedTarget = front
+        } else {
+            // If OPDTouchControl itself is transiently frontmost (with no Settings/Control Center
+            // standard window open), fall back to the most recently active external app.
+            let hasOwnRegularWindow = NSApp.windows.contains { $0.isVisible && !($0 is NSPanel) }
+            if !hasOwnRegularWindow, let last = lastExternalApp, !last.isTerminated {
+                resolvedTarget = last
+            } else {
+                resolvedTarget = nil
+            }
+        }
+        guard let target = resolvedTarget else {
+            targetApp = nil
+            return
+        }
+        let newPID = target.processIdentifier
+        if lastDraftOwnerPID != 0 && lastDraftOwnerPID != newPID {
+            // Never carry a draft across unrelated apps.
+            textView?.string = ""
+            savedFocusedAX = nil
+        }
+        captureFocusedAXElement(for: newPID)
+        lastDraftOwnerPID = newPID
+        targetApp = target
+        ensurePanel(baseLevel: baseLevel)
+        updateTargetChrome()
+        updateDynamicHeight(notifyDirectTouch: false)
+        reposition(above: keyboardFrame, in: screen)
+        setDark(isDark)
+        guard let p = panel, let tv = textView else { return }
+        focusToken &+= 1
+        let tok = focusToken
+        let finalFrame = targetFrame.isEmpty ? p.frame : targetFrame
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !reduceMotion {
+            p.alphaValue = 0.0
+            p.setFrameOrigin(NSPoint(x: finalFrame.minX, y: finalFrame.minY - 8.0))
+            activateComposeInput(panel: p, textView: tv)
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                p.animator().alphaValue = 1.0
+                p.animator().setFrameOrigin(finalFrame.origin)
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isVisible else { return }
+                    self.onVisibilityChanged?(true)
+                }
+            })
+        } else {
+            p.alphaValue = 1.0
+            activateComposeInput(panel: p, textView: tv)
+        }
+
+        // Re-assert key focus after the top-bar touch-up event finishes so the caret
+        // is immediately active without needing a second tap in the text box.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+            guard let self, self.focusToken == tok, self.isVisible,
+                  let p2 = self.panel, let tv2 = self.textView else { return }
+            self.activateComposeInput(panel: p2, textView: tv2)
+        }
+        onVisibilityChanged?(true)
+        opdKbdPerfLog("[kbd-compose] opened target=\(targetApp?.localizedName ?? "none")")
+    }
+
+    private func activateComposeInput(panel p: OPDComposeBarPanel, textView tv: NSTextView) {
+        NSApp.activate(ignoringOtherApps: true)
+        p.orderFrontRegardless()
+        p.makeKeyAndOrderFront(nil)
+        p.makeFirstResponder(tv)
+    }
+
+    func hide(reactivateTarget: Bool, cancelCommit: Bool = true, deactivateSelf: Bool = true) {
+        focusToken &+= 1
+        if cancelCommit {
+            cancelPendingCommit()
+        }
+        let target = targetApp
+        targetApp = nil
+        guard let p = panel, p.isVisible else { return }
+        p.orderOut(nil)
+        onVisibilityChanged?(false)
+        if reactivateTarget, let target, !target.isTerminated {
+            reactivate(target)
+        } else if deactivateSelf && NSApp.isActive {
+            NSApp.deactivate()
+        }
+    }
+
+    private func captureFocusedAXElement(for pid: pid_t) {
+        guard pid > 0, AXIsProcessTrusted() else { return }
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.04)
+        var focusedRef: CFTypeRef?
+        var rc = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef)
+        if rc != .success || focusedRef == nil {
+            // Electron/Chromium apps lazily expose their internal webview AX tree only after
+            // AXManualAccessibility is enabled on the AXApplication element.
+            _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            rc = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef)
+        }
+        guard rc == .success,
+              let fr = focusedRef,
+              CFGetTypeID(fr) == AXUIElementGetTypeID() else {
+            return
+        }
+        let el = fr as! AXUIElement
+        savedFocusedAX = (pid, el)
+    }
+
+    private struct UncheckedSendableAX: @unchecked Sendable {
+        let element: AXUIElement
+    }
+
+    private func restoreFocusedAXElementIfNeeded(for pid: pid_t) {
+        guard pid > 0, AXIsProcessTrusted(),
+              let saved = savedFocusedAX, saved.pid == pid else { return }
+        let box = UncheckedSendableAX(element: saved.element)
+        axFocusQueue.async {
+            let el = box.element
+            AXUIElementSetMessagingTimeout(el, 0.05)
+            // Raise & promote the owning window so Electron/WebView apps become key even after
+            // timer-driven reactivation (macOS 27 Cooperative Activation).
+            var winRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &winRef) == .success,
+               let wr = winRef, CFGetTypeID(wr) == AXUIElementGetTypeID() {
+                let win = wr as! AXUIElement
+                AXUIElementSetMessagingTimeout(win, 0.05)
+                _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+            }
+            // Unconditionally re-assert kAXFocusedAttribute on the saved element because
+            // Chromium/Electron's AX cache can still report the element as focused even after
+            // the inner DOM <textarea> dropped its blinking caret on window blur.
+            let rc = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            opdKbdPerfLog("[kbd-compose] ax-refocus pid=\(pid) rc=\(rc.rawValue)")
+        }
+    }
+
+    private func reactivate(_ target: NSRunningApplication) {
+        NSApp.yieldActivation(to: target)
+        NSApp.deactivate()
+        _ = target.activate()
+    }
+
+    func reposition(above keyboardFrame: NSRect, in screen: NSScreen?) {
+        lastKeyboardFrame = keyboardFrame
+        lastScreen = screen
+        guard let p = panel else { return }
+        let sf = screen?.frame ?? NSRect(x: 0, y: 0, width: 1008, height: 672)
+        let vf = screen?.visibleFrame ?? sf
+        let target = OPDComposeBarLayout.windowFrame(
+            keyboardFrame: keyboardFrame,
+            cardHeight: currentCardHeight,
+            bleed: Self.bleed,
+            screenFrame: sf,
+            visibleFrame: vf
+        )
+        targetFrame = target
+        glassView?.cornerRadius = (currentCardHeight <= 58.0) ? (currentCardHeight * 0.5) : 24.0
+        if p.frame != target {
+            p.setFrame(target, display: true)
+        }
+    }
+
+    private func ensurePanel(baseLevel: NSWindow.Level) {
+        if panel != nil { return }
+        let b = Self.bleed
+        let initFrame = NSRect(x: 100, y: 360, width: 640 + b * 2, height: Self.minCardHeight + b * 2)
+        let p = OPDComposeBarPanel(
+            contentRect: initFrame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.isFloatingPanel = true
+        p.hidesOnDeactivate = false
+        p.becomesKeyOnlyIfNeeded = false
+        p.level = NSWindow.Level(rawValue: baseLevel.rawValue + 1)
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+
+        let host = NSView(frame: NSRect(origin: .zero, size: initFrame.size))
+        host.autoresizingMask = [.width, .height]
+        host.wantsLayer = true
+
+        let glass = NSGlassEffectView()
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        glass.style = .regular
+        glass.cornerRadius = Self.minCardHeight * 0.5
+        if #available(macOS 27.0, *) {
+            glass.effectIsInteractive = true
+        }
+        host.addSubview(glass)
+        NSLayoutConstraint.activate([
+            glass.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: b),
+            glass.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -b),
+            glass.topAnchor.constraint(equalTo: host.topAnchor, constant: b),
+            glass.bottomAnchor.constraint(equalTo: host.bottomAnchor, constant: -b),
+        ])
+
+        let content = NSView()
+        content.translatesAutoresizingMaskIntoConstraints = false
+        glass.contentView = content
+
+        let close = NSButton()
+        close.translatesAutoresizingMaskIntoConstraints = false
+        close.bezelStyle = .regularSquare
+        close.isBordered = false
+        close.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close")
+        close.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        close.wantsLayer = true
+        close.layer?.cornerRadius = 16.0
+        close.layer?.cornerCurve = .continuous
+        close.target = self
+        close.action = #selector(handleCloseTap)
+
+        let iconView = NSImageView()
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.wantsLayer = true
+        iconView.layer?.cornerRadius = 5.0
+        iconView.layer?.cornerCurve = .continuous
+        iconView.layer?.masksToBounds = true
+
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = false
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 420, height: 32))
+        tv.isEditable = true
+        tv.isSelectable = true
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.allowsUndo = true
+        tv.drawsBackground = false
+        tv.font = NSFont.systemFont(ofSize: 16.5, weight: .regular)
+        tv.textContainerInset = NSSize(width: 2, height: 7)
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.textContainer?.widthTracksTextView = true
+        tv.delegate = self
+        scroll.documentView = tv
+
+        let placeholder = OPDPassthroughLabel(labelWithString: "")
+        placeholder.translatesAutoresizingMaskIntoConstraints = false
+        placeholder.font = NSFont.systemFont(ofSize: 15.5, weight: .regular)
+        placeholder.lineBreakMode = .byTruncatingTail
+        placeholder.isEditable = false
+        placeholder.isSelectable = false
+
+        let clear = NSButton()
+        clear.translatesAutoresizingMaskIntoConstraints = false
+        clear.bezelStyle = .regularSquare
+        clear.isBordered = false
+        clear.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Clear")
+        clear.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        clear.isHidden = true
+        clear.target = self
+        clear.action = #selector(handleClearTap)
+
+        let insert = NSButton(title: OPDL10n.s(en: "Insert", zh: "填入"), target: self, action: #selector(handleInsertTap))
+        insert.translatesAutoresizingMaskIntoConstraints = false
+        insert.bezelStyle = .regularSquare
+        insert.isBordered = false
+        insert.keyEquivalent = ""
+        insert.wantsLayer = true
+        insert.layer?.cornerRadius = 18.0
+        insert.layer?.cornerCurve = .continuous
+        insert.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+
+        let send = NSButton()
+        send.translatesAutoresizingMaskIntoConstraints = false
+        send.bezelStyle = .regularSquare
+        send.isBordered = false
+        send.image = NSImage(systemSymbolName: "return", accessibilityDescription: "Insert and Return")
+        send.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+        send.wantsLayer = true
+        send.layer?.cornerRadius = 18.0
+        send.layer?.cornerCurve = .continuous
+        send.target = self
+        send.action = #selector(handleInsertAndReturnTap)
+
+        content.addSubview(close)
+        content.addSubview(iconView)
+        content.addSubview(scroll)
+        content.addSubview(placeholder)
+        content.addSubview(clear)
+        content.addSubview(insert)
+        content.addSubview(send)
+
+        let iconW = iconView.widthAnchor.constraint(equalToConstant: 22)
+        NSLayoutConstraint.activate([
+            close.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 10),
+            close.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10),
+            close.widthAnchor.constraint(equalToConstant: 32),
+            close.heightAnchor.constraint(equalToConstant: 32),
+
+            iconView.leadingAnchor.constraint(equalTo: close.trailingAnchor, constant: 8),
+            iconView.centerYAnchor.constraint(equalTo: close.centerYAnchor),
+            iconW,
+            iconView.heightAnchor.constraint(equalToConstant: 22),
+
+            send.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -9),
+            send.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
+            send.widthAnchor.constraint(equalToConstant: 36),
+            send.heightAnchor.constraint(equalToConstant: 36),
+
+            insert.trailingAnchor.constraint(equalTo: send.leadingAnchor, constant: -6),
+            insert.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
+            insert.widthAnchor.constraint(equalToConstant: 66),
+            insert.heightAnchor.constraint(equalToConstant: 36),
+
+            clear.trailingAnchor.constraint(equalTo: insert.leadingAnchor, constant: -4),
+            clear.centerYAnchor.constraint(equalTo: close.centerYAnchor),
+            clear.widthAnchor.constraint(equalToConstant: 24),
+            clear.heightAnchor.constraint(equalToConstant: 24),
+
+            scroll.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
+            scroll.trailingAnchor.constraint(equalTo: clear.leadingAnchor, constant: -2),
+            scroll.topAnchor.constraint(equalTo: content.topAnchor, constant: 8),
+            scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
+
+            placeholder.leadingAnchor.constraint(equalTo: scroll.leadingAnchor, constant: 6),
+            placeholder.trailingAnchor.constraint(equalTo: scroll.trailingAnchor, constant: -4),
+            placeholder.centerYAnchor.constraint(equalTo: close.centerYAnchor),
+        ])
+
+        p.contentView = host
+        panel = p
+        glassView = glass
+        closeBtn = close
+        appIconView = iconView
+        appIconWidthConstraint = iconW
+        textView = tv
+        placeholderLabel = placeholder
+        clearBtn = clear
+        insertBtn = insert
+        sendBtn = send
+    }
+
+    private func updateTargetChrome() {
+        if let icon = targetApp?.icon {
+            appIconView?.image = icon
+            appIconView?.isHidden = false
+            appIconWidthConstraint?.constant = 22
+        } else {
+            appIconView?.image = nil
+            appIconView?.isHidden = true
+            appIconWidthConstraint?.constant = 0
+        }
+        if let name = targetApp?.localizedName, !name.isEmpty {
+            placeholderLabel?.stringValue = OPDL10n.s(
+                en: "Type for \(name)…",
+                zh: "输入到「\(name)」…"
+            )
+        } else {
+            placeholderLabel?.stringValue = OPDL10n.s(
+                en: "Type here…",
+                zh: "在此输入…"
+            )
+        }
+        updateInputDrivenState()
+    }
+
+    private func updateInputDrivenState() {
+        guard let tv = textView else { return }
+        let hasContent = !tv.string.isEmpty || tv.hasMarkedText()
+        placeholderLabel?.isHidden = hasContent
+        clearBtn?.isHidden = tv.string.isEmpty
+        updateActionButtonsAppearance()
+    }
+
+    private func updateActionButtonsAppearance() {
+        let hasContent = (textView?.string.isEmpty == false) || (textView?.hasMarkedText() == true)
+        let title = OPDL10n.s(en: "Insert", zh: "填入")
+        let titleFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        if hasContent {
+            insertBtn?.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            insertBtn?.attributedTitle = NSAttributedString(
+                string: title,
+                attributes: [.font: titleFont, .foregroundColor: NSColor.white]
+            )
+            sendBtn?.layer?.backgroundColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.18)
+                : NSColor.black.withAlphaComponent(0.10)).cgColor
+            sendBtn?.contentTintColor = isDark ? .white : .labelColor
+        } else {
+            let mutedFg = isDark
+                ? NSColor.white.withAlphaComponent(0.45)
+                : NSColor.black.withAlphaComponent(0.38)
+            insertBtn?.layer?.backgroundColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.10)
+                : NSColor.black.withAlphaComponent(0.06)).cgColor
+            insertBtn?.attributedTitle = NSAttributedString(
+                string: title,
+                attributes: [.font: titleFont, .foregroundColor: mutedFg]
+            )
+            sendBtn?.layer?.backgroundColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.08)
+                : NSColor.black.withAlphaComponent(0.05)).cgColor
+            sendBtn?.contentTintColor = isDark
+                ? NSColor.white.withAlphaComponent(0.40)
+                : NSColor.black.withAlphaComponent(0.34)
+        }
+    }
+
+    private func updateDynamicHeight(notifyDirectTouch: Bool) {
+        guard let tv = textView, let lm = tv.layoutManager, let tc = tv.textContainer else { return }
+        lm.ensureLayout(for: tc)
+        let textH = lm.usedRect(for: tc).height
+        let desired = round(min(max(Self.minCardHeight, textH + 30.0), Self.maxCardHeight))
+        guard abs(desired - currentCardHeight) >= 1.0 else { return }
+        currentCardHeight = desired
+        if !lastKeyboardFrame.isEmpty {
+            reposition(above: lastKeyboardFrame, in: lastScreen)
+            if notifyDirectTouch && isVisible {
+                onVisibilityChanged?(true)
+            }
+        }
+    }
+
+    func textDidChange(_ notification: Notification) {
+        updateInputDrivenState()
+        updateDynamicHeight(notifyDirectTouch: true)
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+        updateInputDrivenState()
+    }
+
+    @objc private func handleCloseTap() {
+        hide(reactivateTarget: true)
+    }
+
+    @objc private func handleClearTap() {
+        guard let tv = textView else { return }
+        if tv.hasMarkedText() {
+            tv.inputContext?.discardMarkedText()
+        }
+        tv.string = ""
+        updateInputDrivenState()
+        updateDynamicHeight(notifyDirectTouch: true)
+        panel?.makeFirstResponder(tv)
+    }
+
+    private typealias PasteboardSnapshot = [[NSPasteboard.PasteboardType: Data]]
+
+    private static func snapshotPasteboard(_ pb: NSPasteboard) -> PasteboardSnapshot {
+        guard let items = pb.pasteboardItems else { return [] }
+        return items.compactMap { item in
+            var dict: [NSPasteboard.PasteboardType: Data] = [:]
+            for t in item.types {
+                if let d = item.data(forType: t) {
+                    dict[t] = d
+                }
+            }
+            return dict.isEmpty ? nil : dict
+        }
+    }
+
+    private static func restorePasteboard(_ snapshot: PasteboardSnapshot, expectedChangeCount: Int?) {
+        let pb = NSPasteboard.general
+        if let exp = expectedChangeCount, pb.changeCount != exp { return }
+        pb.clearContents()
+        guard !snapshot.isEmpty else { return }
+        let items: [NSPasteboardItem] = snapshot.map { dict in
+            let item = NSPasteboardItem()
+            for (t, d) in dict {
+                item.setData(d, forType: t)
+            }
+            return item
+        }
+        _ = pb.writeObjects(items)
+    }
+
+    private func restorePendingClipboardBackupIfUnchanged() {
+        guard let backup = pendingClipboardBackup else { return }
+        pendingClipboardBackup = nil
+        Self.restorePasteboard(backup.snapshot, expectedChangeCount: backup.expectedChangeCount)
+    }
+
+    private func restoreDraftOnAbort(_ text: String, ownerPID: pid_t) {
+        guard !text.isEmpty, let tv = textView, tv.string.isEmpty else { return }
+        lastDraftOwnerPID = ownerPID
+        tv.string = text
+        updateInputDrivenState()
+        updateDynamicHeight(notifyDirectTouch: false)
+    }
+
+    @objc private func handleInsertTap() {
+        commit(sendReturn: false)
+    }
+
+    @objc private func handleInsertAndReturnTap() {
+        commit(sendReturn: true)
+    }
+
+    private func commit(sendReturn: Bool) {
+        guard let tv = textView else {
+            hide(reactivateTarget: true)
+            return
+        }
+        if tv.hasMarkedText() {
+            tv.unmarkText()
+        }
+        // IMPORTANT: NSTextView.string returns textStorage's live NSMutableString!
+        // Force a true independent Swift String copy before clearing tv.string,
+        // otherwise tv.string = "" mutates the bridged backing buffer to "" before NSPasteboard reads it.
+        let text = String(Array(tv.string))
+        guard !text.isEmpty else {
+            if !hasPendingCommit {
+                tv.string = ""
+                updateInputDrivenState()
+                updateDynamicHeight(notifyDirectTouch: false)
+                hide(reactivateTarget: true)
+            }
+            return
+        }
+        guard let target = targetApp, !target.isTerminated, target.processIdentifier > 0 else {
+            hide(reactivateTarget: false)
+            return
+        }
+
+        let pb = NSPasteboard.general
+        // Preserve the original user clipboard across rapid back-to-back commits.
+        let savedSnapshot: PasteboardSnapshot
+        if let existing = pendingClipboardBackup, pb.changeCount == existing.expectedChangeCount {
+            savedSnapshot = existing.snapshot
+        } else {
+            savedSnapshot = Self.snapshotPasteboard(pb)
+        }
+        pb.clearContents()
+        let transientItem = NSPasteboardItem()
+        transientItem.setString(text, forType: .string)
+        transientItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        let setOk = pb.writeObjects([transientItem])
+        let pbReadback = pb.string(forType: .string)
+        let expectedChangeCount = pb.changeCount
+        guard setOk && pbReadback == text else {
+            // Preserve the user's drafted text and full prior clipboard on pasteboard failure.
+            Self.restorePasteboard(savedSnapshot, expectedChangeCount: nil)
+            opdKbdPerfLog("[kbd-compose] pasteboard set failed setOk=\(setOk ? 1 : 0) match=\(pbReadback == text ? 1 : 0)")
+            return
+        }
+
+        pendingClipboardBackup = (savedSnapshot, expectedChangeCount)
+        let targetPID = target.processIdentifier
+        activeCommitTarget = target
+        let commitTok = commitGate.beginCommit(targetPID: targetPID)
+        tv.string = ""
+        updateInputDrivenState()
+        updateDynamicHeight(notifyDirectTouch: false)
+        hide(reactivateTarget: true, cancelCommit: false)
+
+        opdKbdPerfLog("[kbd-compose] commit len=\(text.count) setOk=1 return=\(sendReturn ? 1 : 0) target=\(target.localizedName ?? "none") pid=\(targetPID)")
+        waitForTargetAndPaste(
+            token: commitTok,
+            draftText: text,
+            target: target,
+            targetPID: targetPID,
+            attemptsLeft: 20,
+            sendReturn: sendReturn,
+            savedSnapshot: savedSnapshot,
+            expectedChangeCount: expectedChangeCount
+        )
+    }
+
+    private func waitForTargetAndPaste(
+        token: UInt64,
+        draftText: String,
+        target: NSRunningApplication,
+        targetPID: pid_t,
+        attemptsLeft: Int,
+        sendReturn: Bool,
+        savedSnapshot: PasteboardSnapshot,
+        expectedChangeCount: Int
+    ) {
+        guard token == commitGate.activeToken, !isVisible else {
+            restoreDraftOnAbort(draftText, ownerPID: targetPID)
+            restorePendingClipboardBackupIfUnchanged()
+            return
+        }
+        if target.isTerminated {
+            cancelPendingCommit()
+            restoreDraftOnAbort(draftText, ownerPID: targetPID)
+            opdKbdPerfLog("[kbd-compose] paste aborted: target terminated pid=\(targetPID)")
+            return
+        }
+        let front = NSWorkspace.shared.frontmostApplication
+        let frontPID = front?.processIdentifier ?? 0
+        let appResigned = !NSApp.isActive
+        let ready = appResigned && (frontPID == targetPID)
+        if !ready {
+            guard attemptsLeft > 0 else {
+                cancelPendingCommit()
+                restoreDraftOnAbort(draftText, ownerPID: targetPID)
+                opdKbdPerfLog("[kbd-compose] paste aborted: timeout front=\(front?.localizedName ?? "none") appActive=\(NSApp.isActive ? 1 : 0)")
+                return
+            }
+            if attemptsLeft < 20, attemptsLeft % 4 == 0 {
+                reactivate(target)
+            } else if NSApp.isActive {
+                NSApp.deactivate()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+                guard let self else {
+                    Self.restorePasteboard(savedSnapshot, expectedChangeCount: expectedChangeCount)
+                    return
+                }
+                self.waitForTargetAndPaste(
+                    token: token,
+                    draftText: draftText,
+                    target: target,
+                    targetPID: targetPID,
+                    attemptsLeft: attemptsLeft - 1,
+                    sendReturn: sendReturn,
+                    savedSnapshot: savedSnapshot,
+                    expectedChangeCount: expectedChangeCount
+                )
+            }
+            return
+        }
+        // Restore the target app's saved AX text element (critical for Electron/WebView apps
+        // such as OPPO Connect Notes whose internal editor can lose focus across rapid blur/focus).
+        restoreFocusedAXElementIfNeeded(for: targetPID)
+        // Settle window after OPDTouchControl resigns active so Notes/WPS/Electron finish windowDidBecomeKey.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
+            guard let self else {
+                Self.restorePasteboard(savedSnapshot, expectedChangeCount: expectedChangeCount)
+                return
+            }
+            guard token == self.commitGate.activeToken, !self.isVisible else {
+                self.restoreDraftOnAbort(draftText, ownerPID: targetPID)
+                self.restorePendingClipboardBackupIfUnchanged()
+                return
+            }
+            let nowFront = NSWorkspace.shared.frontmostApplication
+            let pbLen = NSPasteboard.general.string(forType: .string)?.count ?? -1
+            opdKbdPerfLog("[kbd-compose] paste front=\(nowFront?.localizedName ?? "none") appActive=\(NSApp.isActive ? 1 : 0) pbLen=\(pbLen) return=\(sendReturn ? 1 : 0)")
+            self.onCommitPaste?(token, sendReturn)
+            let refocusDelay: TimeInterval = sendReturn ? 0.24 : 0.16
+            DispatchQueue.main.asyncAfter(deadline: .now() + refocusDelay) { [weak self] in
+                guard let self,
+                      token == self.commitGate.activeToken,
+                      !self.isVisible,
+                      !target.isTerminated,
+                      self.shouldRefocusAfterCommit?() == true else { return }
+                self.reopenAfterCommit(for: target)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                if let self {
+                    self.restorePendingClipboardBackupIfUnchanged()
+                } else {
+                    Self.restorePasteboard(savedSnapshot, expectedChangeCount: expectedChangeCount)
+                }
+            }
+        }
+    }
+
+    private func reopenAfterCommit(for target: NSRunningApplication) {
+        commitGate.cancel()
+        activeCommitTarget = nil
+        targetApp = target
+        lastDraftOwnerPID = target.processIdentifier
+        guard let p = panel, let tv = textView else { return }
+        updateTargetChrome()
+        updateDynamicHeight(notifyDirectTouch: false)
+        if !lastKeyboardFrame.isEmpty {
+            reposition(above: lastKeyboardFrame, in: lastScreen)
+        }
+        setDark(isDark)
+        focusToken &+= 1
+        let tok = focusToken
+        p.alphaValue = 1.0
+        activateComposeInput(panel: p, textView: tv)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self, self.focusToken == tok, self.isVisible,
+                  let p2 = self.panel, let tv2 = self.textView else { return }
+            self.activateComposeInput(panel: p2, textView: tv2)
+        }
+        onVisibilityChanged?(true)
+    }
+}
+
+@available(macOS 26.0, *)
+@MainActor
 final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OPDTopBarDelegate {
     private static let prefKeyTheme       = "KbdThemeMode"
     private static let prefKeyFloat       = "KbdFloatingMode"
@@ -1162,6 +2313,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     static var isLoginWindowSession: Bool { geteuid() < 500 }
 
     @Published private(set) var isVisible: Bool = false
+    private let windowAvoidance = OPDKeyboardWindowAvoidance()
+    private let composeBar = OPDComposeBarController()
     @Published var presentationMode: OPDKeyboardPresentationMode = .docked {
         didSet {
             guard oldValue != presentationMode else { return }
@@ -1216,6 +2369,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 relayoutPanel(animated: !nativeLockSpaceActive)
                 sendIMEKeyboardState()
                 refreshSystemCandidates()
+                if nativeLockSpaceActive || presentationMode == .bar {
+                    composeBar.hide(reactivateTarget: false)
+                }
+                if nativeLockSpaceActive || presentationMode == .floating || presentationMode == .bar {
+                    windowAvoidance.restoreIfUnchanged()
+                } else {
+                    let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0)
+                    let vf = scr?.visibleFrame ?? (scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008))
+                    let ff = focusMonitor?.lastFocusedFrameInScreen ?? .zero
+                    windowAvoidance.apply(keyboardFrameCocoa: computeTargetFrame(), focusedFrameCocoa: ff, visibleScreenCocoa: vf)
+                }
             }
         }
     }
@@ -2446,9 +3610,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if calloutPanel.frame != target {
             calloutPanel.setFrame(target, display: false)
         }
+        if composeBar.isVisible {
+            composeBar.reposition(above: panelFrame, in: opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) ?? scr)
+        }
     }
 
     func start() {
+        windowAvoidance.start()
+        composeBar.start()
         keyView.onJapaneseMode = { [weak self] wantsLatin in
             guard let self, self.keyView.inputContextKind != .password, !self.inputSources.isSecureEventInputEnabled else { return }
             let sources = self.inputSources.sources
@@ -2503,6 +3672,50 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         precisionAssist.isEnabled = precisionLongPressRightClick
         precisionAssist.shouldIgnoreScreenPoint = { [weak self] pt in
             self?.containsScreenPoint(pt) ?? false
+        }
+        composeBar.onVisibilityChanged = { [weak self] visible in
+            guard let self else { return }
+            self.topBarView.isComposeBarActive = visible
+            self.syncDirectTouchRectToKernel(panelFrame: self.currentPanelFrame, force: true)
+        }
+        composeBar.shouldRefocusAfterCommit = { [weak self] in
+            guard let self else { return false }
+            return self.isVisible &&
+                !self.nativeLockSpaceActive &&
+                !self.inputSources.isSecureEventInputEnabled &&
+                self.keyView.inputContextKind != .password &&
+                self.presentationMode != .bar
+        }
+        composeBar.onCommitPaste = { [weak self] token, sendReturn in
+            guard let self else { return }
+            guard self.composeBar.canEmitCommit(
+                token: token,
+                isLockScreen: self.nativeLockSpaceActive,
+                isSecureInput: self.inputSources.isSecureEventInputEnabled,
+                isPasswordField: self.keyView.inputContextKind == .password
+            ) else {
+                opdKbdPerfLog("[kbd-compose] paste blocked by canEmitCommit lock=\(self.nativeLockSpaceActive ? 1 : 0) sec=\(self.inputSources.isSecureEventInputEnabled ? 1 : 0) pw=\(self.keyView.inputContextKind == .password ? 1 : 0)")
+                self.composeBar.cancelPendingCommit()
+                return
+            }
+            // Reuse the exact same proven HID Cmd+V path as the top-bar Paste button,
+            // with a 20 ms hold so Electron/Chromium renderers never miss the shortcut.
+            self.keyView.sendComboTap(mods: OPDHidMod.cmd, usage: OPDHidKey.v, holdSeconds: 0.020)
+            if sendReturn {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                    guard let self else { return }
+                    guard self.composeBar.canEmitCommit(
+                        token: token,
+                        isLockScreen: self.nativeLockSpaceActive,
+                        isSecureInput: self.inputSources.isSecureEventInputEnabled,
+                        isPasswordField: self.keyView.inputContextKind == .password
+                    ) else {
+                        self.composeBar.cancelPendingCommit()
+                        return
+                    }
+                    self.keyView.sendComboTap(mods: 0, usage: OPDHidKey.enter, holdSeconds: 0.020)
+                }
+            }
         }
         precisionAssist.start()
 
@@ -2580,6 +3793,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.windowAvoidance.invalidateOnScreenChange()
                 self.floatingOrigin = nil
                 if self.isVisible {
                     self.relayoutPanel(animated: false)
@@ -2659,6 +3873,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func stop() {
+        composeBar.stop()
+        windowAvoidance.stop()
         if nativeLockSpaceActive {
             leaveNativeLockScreen(restoreDesktopBar: false)
         } else {
@@ -3081,6 +4297,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     ///   latch the caller's "in lock space" flag.
     @discardableResult
     func enterNativeLockScreen() -> Bool {
+        composeBar.hide(reactivateTarget: false)
+        windowAvoidance.restoreIfUnchanged()
         leaveStaleNativeLockHostIfUnlocked()
         guard !nativeLockSpaceActive else {
             // Repeated lock notifications must not collapse a keyboard the user
@@ -3513,6 +4731,25 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 calloutPanel.orderFrontRegardless()
             }
 
+            if !nativeLockSpaceActive && (presentationMode == .docked || presentationMode == .split) {
+                let targetFrame = target
+                let focusFrame = ff
+                let visFrame = vf
+                let avoidGen = visibilityGeneration
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          self.visibilityGeneration == avoidGen,
+                          self.isVisible,
+                          !self.nativeLockSpaceActive,
+                          (self.presentationMode == .docked || self.presentationMode == .split) else { return }
+                    self.windowAvoidance.apply(
+                        keyboardFrameCocoa: targetFrame,
+                        focusedFrameCocoa: focusFrame,
+                        visibleScreenCocoa: visFrame
+                    )
+                }
+            }
+
             let tOrderMs = (CACurrentMediaTime() - tShowStart) * 1000.0
             let gen = visibilityGeneration
             DispatchQueue.main.async { [weak self] in
@@ -3813,10 +5050,20 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     func hide(animated: Bool = true, manual: Bool = false) {
         if nativeLockSpaceActive {
+            composeBar.hide(reactivateTarget: false)
             hideNativeLockPopover(animated: animated, manual: manual)
             return
         }
-        if !manual, presentationMode == .bar, (isBarPinned || isBarMiniOrb) { return }
+        if !manual && (composeBar.isVisible || composeBar.hasPendingCommit) {
+            // Do not let background-app AX auto-hide dismiss an active Compose Bar or cancel
+            // an in-flight Insert paste before its 280 ms settle timer fires.
+            return
+        }
+        composeBar.hide(reactivateTarget: manual && composeBar.isVisible)
+        if !manual, presentationMode == .bar, (isBarPinned || isBarMiniOrb) {
+            windowAvoidance.restoreIfUnchanged()
+            return
+        }
         if manual {
             isBarPinned = false
             isBarMiniOrb = false
@@ -3842,6 +5089,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
 
         guard isVisible else {
+            windowAvoidance.restoreIfUnchanged()
             keyView.suspendAudio()
             syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
             return
@@ -3849,6 +5097,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         visibilityGeneration &+= 1
         let gen = visibilityGeneration
         isVisible = false
+        windowAvoidance.restoreIfUnchanged()
         // A transparent panel would still take the taps meant for the window below it.
         panel.ignoresMouseEvents = true
         keyView.suspendAudio()
@@ -3934,10 +5183,25 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 let rects = OPDLockScreenKeyboardGeometry.hiddenDirectTouchRects(toggleFrame: lockToggleWindow?.frame)
                 if rects.primary.contains(pt) || rects.secondary.contains(pt) { return true }
             }
-        } else if isVisible && currentPanelFrame.contains(pt) {
-            if presentationMode != .split { return true }
-            let wings = OPDKeyboardGeometry.wings(in: currentPanelFrame)
-            if wings.left.contains(pt) || wings.right.contains(pt) { return true }
+        } else if isVisible {
+            if presentationMode != .split {
+                let r = OPDComposeBarLayout.directTouchRects(
+                    basePrimary: currentPanelFrame,
+                    baseSecondary: .zero,
+                    composeFrame: composeBar.visibleFrame,
+                    isSplit: false
+                )
+                if r.primary.contains(pt) { return true }
+            } else {
+                let wings = OPDKeyboardGeometry.wings(in: currentPanelFrame)
+                let r = OPDComposeBarLayout.directTouchRects(
+                    basePrimary: wings.left,
+                    baseSecondary: wings.right,
+                    composeFrame: composeBar.visibleFrame,
+                    isSplit: true
+                )
+                if r.primary.contains(pt) || r.secondary.contains(pt) { return true }
+            }
         }
         if let p = popoverPanel, p.isVisible && p.frame.contains(pt) { return true }
         if let c = edgeCapsulePanel, c.isVisible && c.frame.contains(pt) { return true }
@@ -4159,16 +5423,28 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 if left.intersects(pf) { left = left.union(pf) }
                 if right.intersects(pf) { right = right.union(pf) }
             }
-            _ = bridge?.syncLogicalPanelFrame(left, inScreenFrame: sf, rotationDeg: rot)
-            _ = bridge?.syncSecondaryLogicalPanelFrame(right, inScreenFrame: sf, rotationDeg: rot)
+            let r = OPDComposeBarLayout.directTouchRects(
+                basePrimary: left,
+                baseSecondary: right,
+                composeFrame: composeBar.visibleFrame,
+                isSplit: true
+            )
+            _ = bridge?.syncLogicalPanelFrame(r.primary, inScreenFrame: sf, rotationDeg: rot)
+            _ = bridge?.syncSecondaryLogicalPanelFrame(r.secondary, inScreenFrame: sf, rotationDeg: rot)
         } else {
             // Give the 48x48 mini orb (60x60 with bleed) an extra 8 pt touch halo so bezel grabs never miss.
             let baseFrame = (isVisible && presentationMode == .bar && isBarMiniOrb)
                 ? targetFrame.insetBy(dx: -8, dy: -8).intersection(sf)
                 : targetFrame
-            let rect = lockPopoverFrame.map { baseFrame.union($0) } ?? baseFrame
-            _ = bridge?.syncLogicalPanelFrame(rect, inScreenFrame: sf, rotationDeg: rot)
-            _ = bridge?.syncSecondaryLogicalPanelFrame(.zero, inScreenFrame: sf, rotationDeg: rot)
+            let withPopover = lockPopoverFrame.map { baseFrame.union($0) } ?? baseFrame
+            let r = OPDComposeBarLayout.directTouchRects(
+                basePrimary: withPopover,
+                baseSecondary: .zero,
+                composeFrame: composeBar.visibleFrame,
+                isSplit: false
+            )
+            _ = bridge?.syncLogicalPanelFrame(r.primary, inScreenFrame: sf, rotationDeg: rot)
+            _ = bridge?.syncSecondaryLogicalPanelFrame(r.secondary, inScreenFrame: sf, rotationDeg: rot)
         }
     }
 
@@ -4193,6 +5469,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.isDarkAppearance = effectiveDark
         topBarView.isDarkAppearance = effectiveDark
         candidateGridView.isDarkAppearance = effectiveDark
+        composeBar.setDark(effectiveDark)
         updateBackdrop()
         if nativeLockSpaceActive { syncLockStageModel() }
         updateEdgeCapsuleAppearance()
@@ -4644,6 +5921,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let effectiveKind: OPDInputContextKind = (inputSources.isSecureEventInputEnabled || nativeLockSpaceActive) ? .password : kind
         keyView.inputContextKind = effectiveKind
         topBarView.contextKind = effectiveKind
+        if effectiveKind == .password {
+            composeBar.hide(reactivateTarget: false)
+        }
         if effectiveKind == .password || effectiveKind == .terminal || effectiveKind == .url {
             quickType.clear()
             topBarView.quickTypeCandidates = []
@@ -4933,6 +6213,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             let partialCount = quickType.currentPartialWord.count
             keyView.replaceTrailingPartialWord(charsToDelete: partialCount, with: text)
             quickType.clear()
+        case .toggleComposeBar:
+            guard !nativeLockSpaceActive,
+                  keyView.inputContextKind != .password,
+                  !inputSources.isSecureEventInputEnabled else { break }
+            let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0) ?? NSScreen.main ?? NSScreen.screens.first
+            composeBar.setDark(effectiveDark)
+            composeBar.toggle(above: currentPanelFrame, in: scr, baseLevel: Self.keyboardBaseLevel)
         case .openMoreMenu:
             keyboardViewDidRequestComboDeck(anchorRectInScreen: anchorRectInScreen)
         case .spacer:

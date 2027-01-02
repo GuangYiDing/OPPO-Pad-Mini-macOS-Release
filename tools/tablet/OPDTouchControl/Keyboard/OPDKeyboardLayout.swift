@@ -231,6 +231,7 @@ enum OPDTopBarAction: Equatable {
     case pasteAndGo
     case clearField
     case quickType(index: Int, text: String)
+    case toggleComposeBar
     case openMoreMenu
     case spacer
 }
@@ -861,8 +862,17 @@ enum OPDKeyboardLayoutBuilder {
         isChinese: Bool,
         quickTypeCandidates: [String],
         compact: Bool,
-        highlightUndo: Bool = false
+        highlightUndo: Bool = false,
+        composeBarActive: Bool = false
     ) -> [OPDTopBarItem] {
+        let composeItem = OPDTopBarItem(
+            id: "tb_compose",
+            label: compact ? "" : OPDL10n.s(en: "Compose", zh: "输入条"),
+            symbol: "square.and.pencil",
+            action: .toggleComposeBar,
+            isEmphasized: composeBarActive,
+            minWidth: compact ? 44 : 84
+        )
         switch context {
         case .password:
             // Strictly hide ALL predictions & candidates in password fields!
@@ -883,6 +893,7 @@ enum OPDKeyboardLayoutBuilder {
                 OPDTopBarItem(id: "url_pg",  label: compact ? OPDL10n.s(en: "Go", zh: "前往") : OPDL10n.s(en: "Paste and Go", zh: "粘贴并前往"), symbol: "arrow.right.circle", action: .pasteAndGo, isEmphasized: true, minWidth: compact ? 58 : 96),
             ]
             if !compact {
+                items.append(composeItem)
                 items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
             }
             return items
@@ -896,6 +907,7 @@ enum OPDKeyboardLayoutBuilder {
                 OPDTopBarItem(id: "em_paste", label: OPDL10n.s(en: "Paste", zh: "粘贴"), symbol: "doc.on.clipboard", action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v), minWidth: 56),
             ]
             if !compact {
+                items.append(composeItem)
                 items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
             }
             return items
@@ -917,6 +929,7 @@ enum OPDKeyboardLayoutBuilder {
                     OPDTopBarItem(id: "tm_sp", action: .spacer, isFlexible: true, minWidth: 4),
                 ]
             }
+            items.append(composeItem)
             items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: compact ? 36 : 44))
             return items
 
@@ -968,6 +981,7 @@ enum OPDKeyboardLayoutBuilder {
                 action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v),
                 minWidth: 44
             ), at: compact ? 1 : 2)
+            items.append(composeItem)
             items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
             return items
         }
