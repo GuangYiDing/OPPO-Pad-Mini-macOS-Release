@@ -122,7 +122,7 @@ struct TuneCoreSwiftTest {
 
         let noTrailingNl = OPDTunePolicy.parseSettings("gpu.max 900\ncpu.temp 90")
         check(noTrailingNl[.gpuMax] == 900 && noTrailingNl[.cpuTemp] == 90, "accepts valid last line without trailing newline")
-        check(OPDTuneKey.batteryEmpty.stock == 0 && OPDTunePolicy.parseSettings("battery.empty 1\n")[.batteryEmpty] == 1, "battery.empty is off unless the file says 1")
+        check(OPDTuneKey.batteryEmpty.stock == 1 && OPDTunePolicy.parseSettings("battery.empty 0\n")[.batteryEmpty] == 0, "battery.empty is on unless the file says 0")
         check(OPDTunePolicy.parseSettings("battery.empty 2\n").isEmpty, "battery.empty is 0 or 1")
         let interiorSpaces = OPDTunePolicy.parseSettings("cpu.temp  90\n")
         check(interiorSpaces[.cpuTemp] == 90, "accepts interior spaces after separator (matches strtol)")

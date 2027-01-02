@@ -23,7 +23,7 @@ enum OPDTuneKey: String, CaseIterable {
 
     var stock: Int {
         switch self {
-        case .memoryAuto, .cpuAhead, .cpuDark, .sensorsSystem, .touchWake: return 1
+        case .memoryAuto, .batteryEmpty, .cpuAhead, .cpuDark, .sensorsSystem, .touchWake: return 1
         case .dispPromotion: return 4 // 4 = restore kernel boot default (respects opd-dispidle=0/1)
         default: return 0
         }

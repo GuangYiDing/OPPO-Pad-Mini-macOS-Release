@@ -21,7 +21,9 @@ struct Sim {
     }
     Step look(uint32_t ms = 5000u) {
         r.at += ms;
-        return lowStep(w, r, emptyMv(r.charger, limit));
+        Reading now = r;                                                 // as the driver does it
+        now.pct = ruleLevel(limit, r.pct);
+        return lowStep(w, now, emptyMv(r.charger, limit));
     }
     Step look(int32_t mv, uint32_t ms = 5000u) { r.mv = r.otherMv = mv; return look(ms); }
     // Seconds after the first low reading until it says so, -1 = not within a day.
@@ -55,6 +57,35 @@ void testStockTimes() {
     int n = 0;
     while (f.look() != kOffNow) { if (++n % 6 == 0 && f.r.pct != 0u) f.r.pct--; assert(n < 100); }
     assert(n >= 4 && n < 16);
+}
+
+// A heavy load pulls a battery with charge in it below the limit: no sleep before the level would have come down to 10 % the stock way.
+void testLevelAndSleep() {
+    for (const uint32_t pct : {1u, 9u, 10u}) assert(Sim(3250, pct).until(kSleepNow) == 20 && Sim(3150, pct, true).until(kSleepNow) == 60);
+    assert(Sim(3250, 11u).until(kSleepNow) == 20 + 15 && Sim(3250, 50u).until(kSleepNow) == 20 + 40 * 15 && Sim(3150, 50u, true).until(kSleepNow) == 60 + 40 * 15);
+    assert(Sim(3250, 100u).until(kSleepNow) == 20 + 90 * 15 && Sim(3250, 101u).until(kSleepNow) == 20 + 90 * 15);
+    // A game at 50 %: nine minutes of it below the limit, then a menu.
+    Sim s(3250, 50u);
+    for (int n = 0; n < 20; ++n) {
+        for (int i = 0; i < 9 * 12; ++i) assert(s.look(3250) == kLow);
+        assert(s.look(3350) == kNear);
+    }
+}
+
+// A trial takes a level of more than 10 % for 10 %, and nothing else does.
+void testTrialLevel() {
+    for (const uint32_t pct : {0u, 3u, 10u}) assert(ruleLevel(4400, pct) == pct && ruleLevel(0, pct) == pct);
+    for (const uint32_t pct : {11u, 92u, 101u}) assert(ruleLevel(4400, pct) == 10u && ruleLevel(0, pct) == pct);
+}
+
+// Started with an empty battery: 90 s are left alone, then the time begins.
+void testStart() {
+    Sim s(3250, 0u);
+    s.r.at = 0u;
+    for (int i = 1; i < 18; ++i) assert(s.look() == kFine);
+    assert(s.r.at == 85000u);
+    for (int i = 0; i < 4; ++i) assert(s.look() == kLow);
+    assert(s.look() == kOffNow && s.r.at == 110000u);
 }
 
 // Close to the limit it is read more often.
@@ -321,6 +352,9 @@ void testRunsEmpty() {
 
 int main() {
     testStockTimes();
+    testLevelAndSleep();
+    testTrialLevel();
+    testStart();
     testNear();
     testDips();
     testOddReadings();
