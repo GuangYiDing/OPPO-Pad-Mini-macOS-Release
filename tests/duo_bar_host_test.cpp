@@ -141,6 +141,19 @@ int main() {
         {11, true, true, false, 0, 0, 2304, 1680}, {22, true, false, false, 0, 0, 1680, 2400}
     };
     CHECK(opd2515_orient::selectBuiltinDisplayId(both, 2, 11) == 22, "reject impossible external crop");
+    const opd2515_orient::OnlineDisplayInfo compatOrderA[] = {
+        {1, true,  true,  true, 0, 0, 1344, 1920},
+        {2, false, false, true, 1, 0, 2400, 1680},
+    };
+    const opd2515_orient::OnlineDisplayInfo compatOrderB[] = { compatOrderA[1], compatOrderA[0] };
+    CHECK(opd2515_orient::selectBuiltinDisplayId(compatOrderA, 2, 1) == 1,
+          "unique isBuiltin 1344x1920 beats external 2400x1680 (ID 1 first)");
+    CHECK(opd2515_orient::selectBuiltinDisplayId(compatOrderB, 2, 1) == 1,
+          "unique isBuiltin 1344x1920 beats external 2400x1680 (ID 2 first)");
+    CHECK(!opd2515_orient::planBuiltinMirrorMaster(compatOrderA, 2, 1, 0).shouldPromote,
+          "never promote external 2400x1680 over builtin master (ID 1 first)");
+    CHECK(!opd2515_orient::planBuiltinMirrorMaster(compatOrderB, 2, 1, 0).shouldPromote,
+          "never promote external 2400x1680 over builtin master (ID 2 first)");
     uint16_t penY = 120 * 16;
     CHECK(mapPenY(penY, 120) && penY == 0, "pen and mirror start at the main origin");
     penY = 119 * 16;

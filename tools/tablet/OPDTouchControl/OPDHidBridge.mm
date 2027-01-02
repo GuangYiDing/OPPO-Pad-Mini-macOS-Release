@@ -1293,6 +1293,10 @@ static inline uint64_t opdMonotonicMs(void) {
     if (!plan.shouldPromote || plan.builtinDisplayId == 0u || plan.slaveCount == 0u) {
         return NO;
     }
+    const CGDirectDisplayID builtinId = static_cast<CGDirectDisplayID>(plan.builtinDisplayId);
+    if (!isOPD2515Display(builtinId)) {
+        return NO;
+    }
 
     CGDisplayConfigRef cfg = NULL;
     CGError rc = CGBeginDisplayConfiguration(&cfg);
@@ -1300,7 +1304,6 @@ static inline uint64_t opdMonotonicMs(void) {
         NSLog(@"[display-mirror] CGBeginDisplayConfiguration failed: %d", (int)rc);
         return NO;
     }
-    const CGDirectDisplayID builtinId = static_cast<CGDirectDisplayID>(plan.builtinDisplayId);
     rc = CGConfigureDisplayMirrorOfDisplay(cfg, builtinId, kCGNullDirectDisplay);
     for (uint32_t i = 0u; rc == kCGErrorSuccess && i < plan.slaveCount; ++i) {
         rc = CGConfigureDisplayMirrorOfDisplay(cfg, static_cast<CGDirectDisplayID>(plan.slaveDisplayIds[i]), builtinId);

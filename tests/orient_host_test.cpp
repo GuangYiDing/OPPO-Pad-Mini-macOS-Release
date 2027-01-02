@@ -513,6 +513,26 @@ static void testMultiDisplayOrientationSync() {
         CHECK(p7.shouldPromote && p7.builtinDisplayId == 1u && p7.slaveCount == 2u &&
               p7.slaveDisplayIds[0] == 3u && p7.slaveDisplayIds[1] == 4u,
               "multi-external mirror set re-parents all mirrored externals under built-in display");
+
+        // 5g. Built-in panel using 2.5x compat backing (1344x1920) as mirror master while
+        //     external display advertises 2400x1680 (matches cropped geometry). Must always
+        //     select ID 1 and never promote ID 2, regardless of enumeration order.
+        const OnlineDisplayInfo compatBuiltinFirst[2] = {
+            { 1u, true,  true,  true, 0u, 0u, 1344u, 1920u },
+            { 2u, false, false, true, 1u, 0u, 2400u, 1680u },
+        };
+        const OnlineDisplayInfo compatExternalFirst[2] = {
+            compatBuiltinFirst[1],
+            compatBuiltinFirst[0],
+        };
+        CHECK(selectBuiltinDisplayId(compatBuiltinFirst, 2u, 1u) == 1u,
+              "2.5x compat builtin (ID 1 first) beats external 2400x1680 geometry match");
+        CHECK(selectBuiltinDisplayId(compatExternalFirst, 2u, 1u) == 1u,
+              "2.5x compat builtin (ID 2 first) beats external 2400x1680 geometry match");
+        const BuiltinMirrorMasterPlan p8a = planBuiltinMirrorMaster(compatBuiltinFirst, 2u, 1u, 0u);
+        const BuiltinMirrorMasterPlan p8b = planBuiltinMirrorMaster(compatExternalFirst, 2u, 1u, 0u);
+        CHECK(!p8a.shouldPromote, "2.5x compat builtin already master (ID 1 first) does not promote external");
+        CHECK(!p8b.shouldPromote, "2.5x compat builtin already master (ID 2 first) does not promote external");
     }
 
     // 6. Mirrored external display one-time portrait -> landscape stream upgrade state machine
