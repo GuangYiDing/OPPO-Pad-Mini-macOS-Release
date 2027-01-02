@@ -43,7 +43,11 @@ struct GoodixSession {
     uint32_t matchedFwAddr = 0x10014, cmdAddr = 0x10174, frameDataAddr = 0x1036c, dummyLen = 3;
     GoodixFwVersion refFw = {};
     TapWatch tap;
+    ScanWatch scan;
     PenSetup pen;
+    uint32_t lastFrameTag = ~0u;
+    uint64_t frameAckAbs = 0;
+    GoodixHbpProto hbpProto = kHbpProtoAuto;
     uint8_t frameTx[kFrameMaxReadLen + 16] = {}, frameRx[kFrameMaxReadLen + 16] = {};
     struct Spi { uint32_t snap_dma_tx, snap_dma_rx, snap_irq; } spi = {};
     struct Pin { uint32_t rd32(unsigned off); } tlmmIrq;
@@ -67,6 +71,28 @@ struct Controller {
     uint8_t tapCode = 0xcc;
     bool closed = false, closeDuringRead = false;
     Race race = Race::None;
+    // The lit screen: the next frame comes 8 ms after the last was acknowledged, until something stops it.
+    enum Stop { kGoes, kDamagedOnce, kWrongLengthOnce, kAlwaysDamaged, kIgnoresAck, kDead, kQuiet } stop = kGoes;
+    bool lit = false, failLit = false, resetHelps = true, badRead = false, badVersion = false;
+    unsigned number = 0, nextAt = 0;
+    void showNext() {
+        if (frame[0] || ms < nextAt || stop == kDead || stop == kQuiet) return;
+        memset(frame, 0, 16);
+        frame[0] = 0x80;
+        ++number;
+        frame[4] = static_cast<uint8_t>(number);
+        frame[5] = static_cast<uint8_t>(number >> 8u);
+        frame[6] = 3092u & 0xffu;
+        frame[7] = stop == kWrongLengthOnce ? 0xffu : 3092u >> 8u;
+        seal(frame, 14);
+        if (stop == kDamagedOnce || stop == kAlwaysDamaged) frame[12] ^= 1;
+        if (stop == kDamagedOnce || stop == kWrongLengthOnce) stop = kGoes;
+    }
+    void acknowledged() {
+        if (stop == kIgnoresAck || stop == kDead) return;
+        frame[0] = 0;
+        nextAt = ms + 8u;
+    }
     bool low() const {
         if (race == Race::GestureAckError || race == Race::ResumeDuringAck) return false;
         // A frame ACK can release the pin before the overlapping event
@@ -95,12 +121,15 @@ uint32_t GoodixSession::Pin::rd32(unsigned off) {
 int opd2515_tap_line_low() { return ic.low(); }
 constexpr unsigned NSEC_PER_MSEC = 1000000u;
 uint64_t mach_absolute_time() { return ic.ms; }
+void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns) { *ns = abs * NSEC_PER_MSEC; }
 void clock_interval_to_deadline(unsigned ms, unsigned scale, uint64_t *deadline) {
     assert(scale == NSEC_PER_MSEC);
     *deadline = ic.ms + ms;
 }
 uint32_t gIcResetCnt, gHdrCsumErr, gHdrLenErr;
 uint32_t gTapLine, gTapDone, gTapKinds[5], gTapWaits, gTapLost, gTapWakeFails, gTapRefused, gChipSleeps;
+uint32_t gScanQuiet, gScanBadAcks, gScanResets, gTouchSpiErr, gHdrPollMisses, gFrameReacks, gHbpProtoVer, gCsumStrict = 1;
+unsigned lifts;   // the real one goes to the HID devices
 uint32_t opd2515_touch_tap_wake = 1, opd2515_touch_dark_sleep = 1;
 int opd2515_sensors_get_telemetry(int32_t *, int8_t *, uint8_t *, int32_t *, uint8_t *on, uint8_t *closed) {
     *on = 1;
@@ -164,6 +193,11 @@ bool goodixReset(GoodixSession &, uint8_t *) {
     assert(!ic.reading);
     ++ic.resets;
     ic.reset = true;
+    if (ic.lit && ic.resetHelps) {
+        ic.stop = Controller::kGoes;
+        ic.frame[0] = 0;
+        ic.nextAt = ic.ms + 8u;
+    }
     return true;
 }
 void penSetUpAgain(GoodixSession &) {}
@@ -171,6 +205,7 @@ int geni_spi_transfer(GoodixSession::Spi *, const uint8_t *tx, uint8_t *rx, size
     ++ic.transfers;
     if (ic.transfers == ic.expireAt) ic.ms += 250;
     if (ic.transfers == ic.cancelAt) gTouchSleeping = 0;
+    if (ic.failLit) return -1;
     assert(tx[1] == 0 && tx[2] == 1);
     const unsigned addr = 0x10000u + tx[3] * 256u + tx[4];
     if (tx[0] == 0xf0) {
@@ -201,6 +236,10 @@ int geni_spi_transfer(GoodixSession::Spi *, const uint8_t *tx, uint8_t *rx, size
             ++ic.eventClears;
         } else {
             assert(addr == 0x1036c);
+            if (ic.lit) {
+                ic.acknowledged();
+                return 0;
+            }
             assert(!ic.event[0] && ic.fullReads > ic.clears);
             if (ic.race == Race::ClearError) return -1;
             if (ic.race == Race::DuringClear || ic.race == Race::LostAck) ic.tap();
@@ -224,6 +263,11 @@ int geni_spi_transfer(GoodixSession::Spi *, const uint8_t *tx, uint8_t *rx, size
         if (ic.failVersion && !ic.reset) return -1;
         if (ic.race == Race::DuringFirmware && ic.fwReads == 2) ic.tap();
         memset(rx, 0, len);
+        if (ic.lit) {   // the usual firmware is the one in refFw, all 0 here
+            if (ic.stop == Controller::kDead || ic.badVersion) memset(rx, 0xff, len);
+            ic.badVersion = false;
+            return 0;
+        }
         if (!ic.reset) {
             memcpy(rx + 10, "GEST", 4);
             seal(rx, 28);
@@ -241,6 +285,15 @@ int geni_spi_transfer(GoodixSession::Spi *, const uint8_t *tx, uint8_t *rx, size
     } else {
         assert(addr == 0x1036c && len <= 4096);
         ic.ms += ic.hbpMs;
+        if (ic.lit) {
+            ic.showNext();
+            memcpy(rx, ic.frame, len);
+            if (ic.badRead && rx[0]) {
+                rx[13] ^= 1;
+                ic.badRead = false;
+            }
+            return 0;
+        }
         if (ic.race == Race::BadHeaderTap && len == 16) {
             ic.frame[12] ^= 1;
             ic.tap();
@@ -268,6 +321,12 @@ int geni_spi_transfer(GoodixSession::Spi *, const uint8_t *tx, uint8_t *rx, size
 #define OPD2515_TOUCH_TAP_HOST_TEST
 #include "../board/opd2515/package/Opd2515TouchProbe.cpp"
 #undef OPD2515_TOUCH_TAP_HOST_TEST
+void liftAll(GoodixSession *s) {
+    ++lifts;
+    s->lastFrameTag = ~0u;
+    s->hbpProto = kHbpProtoAuto;
+}
+void logBadHbpHeader(GoodixSession *, const uint8_t *, uint32_t) {}
 
 // Direct listen() calls model a controller already armed for a double tap.
 void armDouble(GoodixSession &s) {
@@ -1297,6 +1356,200 @@ void testSingleTapAndHallCoverGuard() {
     assert(closedSleep.tap.is == kAsleep && closedSleep.chip.resets == 0u && closedSleep.chip.sleeps == 1u);
 }
 
+// ---- The controller stops while the screen is lit ----
+// The touch thread's round up to the frame: recoverScan(), peekFrame() and goodFrame() are the driver's own, as it calls them. `watched` = false
+// never looks whether it has stopped and does not acknowledge a damaged frame, as the driver was before.
+struct Lit {
+    GoodixSession s;
+    bool watched;
+    unsigned frames = 0;
+    explicit Lit(bool on) : watched(on) {
+        ic = {};
+        ic.lit = true;
+        ic.ms = 1000;
+        gScanQuiet = gScanBadAcks = gScanResets = gFrameReacks = lifts = 0;
+    }
+    void round() {
+        ++ic.ms;
+        if (!watched) s.scan.restart();
+        if (recoverScan(s)) return;
+        if (peekFrame(s).found != FramePeek::kNew) return;
+        uint8_t head[16] = {};
+        assert(goodixSpiRead(s, s.frameDataAddr, head, sizeof(head), s.dummyLen));
+        goodFrame(s, legacyFrameTag(head), ic.ms);
+        ++frames;
+        acknowledgeFrame(s);
+    }
+    unsigned run(unsigned ms) {   // good frames in this time
+        const unsigned before = frames, until = ic.ms + ms;
+        while (ic.ms < until) round();
+        return frames - before;
+    }
+};
+
+void testStopsForGoodWithoutTheWatch() {
+    for (auto stop : {Controller::kDamagedOnce, Controller::kWrongLengthOnce, Controller::kIgnoresAck, Controller::kDead}) {
+        Lit t(false);
+        assert(t.run(1000) > 100);
+        ic.stop = stop;
+        t.run(50);
+        assert(t.run(60000) == 0 && ic.resets == 0);
+    }
+}
+
+void testWrongLength() {   // a sound header with a length no frame has
+    Lit t(true);
+    t.run(1000);
+    gHdrLenErr = 0;
+    ic.stop = Controller::kWrongLengthOnce;
+    assert(t.run(1000) > 100 && gHdrLenErr > 0 && gScanBadAcks == 1 && ic.resets == 0);
+}
+
+void testDamagedFrame() {
+    Lit t(true);
+    assert(t.run(1000) > 100 && gScanQuiet == 0);
+    ic.stop = Controller::kDamagedOnce;   // acknowledged unread, the next one is good
+    assert(t.run(1000) > 100 && gScanBadAcks == 1 && ic.resets == 0);
+    const unsigned shown = ic.number, good = t.frames;
+    ic.badRead = true;   // only the transfer was damaged: the frame is read again and not lost
+    t.run(1000);
+    assert(!ic.badRead && gScanBadAcks == 1 && ic.number - shown == t.frames - good && ic.resets == 0);
+    ic.nextAt = ic.ms + 200;   // the same with the first frame after a pause, when the last acknowledgement is long ago
+    ic.badRead = true;
+    t.run(1000);
+    assert(!ic.badRead && gScanBadAcks == 1 && ic.number - shown == t.frames - good && ic.resets == 0);
+    ic.stop = Controller::kAlwaysDamaged;
+    t.run(5000);
+    assert(ic.resets == 1 && ic.stop == Controller::kGoes && t.run(1000) > 100);
+}
+
+void testReset() {
+    for (auto stop : {Controller::kIgnoresAck, Controller::kDead}) {
+        Lit t(true);
+        t.run(1000);
+        ic.stop = stop;
+        t.run(stop == Controller::kDead ? 2900 : 900);   // not before it is certain
+        assert(ic.resets == 0);
+        t.run(300);
+        assert(ic.resets == 1 && gScanResets == 1 && lifts == 1 && t.s.tap.wasReset && t.s.tap.is == kRunning);
+        assert(t.run(1000) > 100 && ic.resets == 1);
+    }
+}
+
+void testQuietIsNoFault() {   // it answers and shows nothing: nobody knows that this is wrong
+    Lit t(true);
+    t.run(1000);
+    ic.stop = Controller::kQuiet;
+    t.run(600000);
+    assert(ic.resets == 0 && gScanQuiet >= 590 && gScanQuiet <= 600);
+    ic.badVersion = true;    // one read that went wrong is not enough
+    t.run(10000);
+    assert(!ic.badVersion && ic.resets == 0);
+    ic.stop = Controller::kDamagedOnce;   // nor is one damaged frame, and then quiet again
+    t.round();
+    ic.stop = Controller::kQuiet;
+    t.run(10000);
+    assert(gScanBadAcks == 1 && ic.resets == 0);
+    ic.stop = Controller::kGoes;
+    assert(t.run(1000) > 100);
+}
+
+void testResetThatDoesNotHelp() {
+    for (auto stop : {Controller::kIgnoresAck, Controller::kDead, Controller::kAlwaysDamaged}) {
+        Lit t(true);
+        ic.resetHelps = false;
+        ic.stop = stop;
+        t.run(600000);
+        // after 1, 2, 4 .. 64 s, then every 64 s; wake() tries up to three times each
+        assert(gScanResets >= 12 && gScanResets <= 16 && ic.resets <= 3 * gScanResets);
+        ic.resetHelps = true;
+        t.run(70000);
+        assert(ic.stop == Controller::kGoes && t.run(1000) > 100);
+        t.run(ScanWatch::kSteadyMs);
+        assert(t.s.scan.resets == 0);   // it has helped: the next time is not made to wait
+    }
+}
+
+void testNowAndThenAGoodFrame() {   // one good frame does not show that the resets help: they stay rare
+    Lit t(true);
+    ic.resetHelps = false;
+    for (unsigned i = 0; i < 60; ++i) {
+        ic.stop = Controller::kAlwaysDamaged;
+        t.run(9900);
+        ic.stop = Controller::kGoes;
+        t.run(100);
+    }
+    assert(t.frames >= 60 && gScanResets >= 10 && gScanResets <= 16);
+}
+
+void testDamageAmongGoodFrames() {   // good frames with a damaged one every half second are not steady
+    Lit t(true);
+    ic.stop = Controller::kDead;
+    while (gScanResets == 0) t.round();
+    ic.stop = Controller::kGoes;
+    for (unsigned i = 0; i < 60; ++i) {
+        assert(t.run(500) > 40);
+        ic.stop = Controller::kDamagedOnce;
+        t.run(20);
+        ic.stop = Controller::kGoes;
+    }
+    assert(t.s.scan.resets == 1 && gScanResets == 1);
+    t.run(ScanWatch::kSteadyMs + 1000);
+    assert(t.s.scan.resets == 0);
+}
+
+void testThreadHadToWait() {   // no look at the controller for a long time proves nothing
+    for (bool damaged : {false, true}) {
+        Lit t(true);
+        t.run(1000);
+        if (damaged) {
+            ic.stop = Controller::kDamagedOnce;
+            while (!t.s.scan.damaged) t.round();
+        } else {
+            ic.stop = Controller::kIgnoresAck;   // one acknowledgement is lost
+            while (gFrameReacks == 0) t.round();
+        }
+        ic.ms += 5000;
+        ic.stop = Controller::kGoes;
+        assert(t.run(1000) > 90 && ic.resets == 0);
+    }
+}
+
+void testPenAfterwards() {   // its three tries were spent on a dead controller, which then came back by itself
+    Lit t(true);
+    t.s.pen.on = true;
+    ic.resetHelps = false;
+    ic.stop = Controller::kDead;
+    t.run(5000);
+    assert(t.s.pen.lost);
+    t.s.pen.tries = 3;
+    ic.stop = Controller::kGoes;
+    ic.frame[0] = 0;
+    t.run(1000);
+    assert(!t.s.pen.due());
+    t.run(ScanWatch::kSteadyMs);
+    assert(t.s.pen.due());
+}
+
+void testBusErrorIsNoFrame() {
+    Lit t(true);
+    t.run(1000);
+    gTouchSpiErr = 0;
+    ic.failLit = true;
+    assert(t.run(2500) == 0 && gTouchSpiErr > 2000 && ic.resets == 0);
+    ic.failLit = false;
+    assert(t.run(1000) > 100 && ic.resets == 0);
+}
+
+void testDarkIsNotQuiet() {
+    Lit t(true);
+    t.run(1000);
+    ic.ms += 3600000;
+    t.s.scan.restart();   // what the thread does while the screen is dark
+    t.round();
+    assert(gScanQuiet == 0 && ic.resets == 0 && t.run(1000) > 100);
+}
+
 } // namespace
 
 int main() {
@@ -1339,6 +1592,18 @@ int main() {
     testFailures();
     testSingleTapAndHallCoverGuard();
     testSingleTapDrain();
-    printf("touch_tap_host_test: ALL PASSED (GEST release, HBP races, deadlines, pre-reset, single/double tap, Hall guard, dark sleep, pen, reset recovery)\n");
+    testStopsForGoodWithoutTheWatch();
+    testWrongLength();
+    testDamagedFrame();
+    testReset();
+    testQuietIsNoFault();
+    testResetThatDoesNotHelp();
+    testNowAndThenAGoodFrame();
+    testDamageAmongGoodFrames();
+    testThreadHadToWait();
+    testPenAfterwards();
+    testBusErrorIsNoFrame();
+    testDarkIsNotQuiet();
+    printf("touch_tap_host_test: ALL PASSED (GEST release, HBP races, deadlines, pre-reset, single/double tap, Hall guard, dark sleep, pen, reset recovery, lit scan recovery)\n");
     return 0;
 }

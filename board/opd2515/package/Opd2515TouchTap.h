@@ -211,4 +211,75 @@ private:
 };
 static_assert(sizeof(TapWatch) == 20, "keep the existing touch watch footprint");
 
+// The screen is lit and the controller should show one frame after the other. It waits with the next until the last is acknowledged, so three
+// things stop the touch screen for good, or until the screen was dark once:
+//   - a damaged frame: nobody takes it, and so nobody acknowledged it
+//   - a frame that stays, however often it is acknowledged
+//   - no good frame, while the usual firmware does not answer or only damaged frames come
+// No frame at all from a firmware that answers is counted, no more: nobody has measured whether it may pause on a quiet panel.
+// Times are milliseconds of a clock that does not start at 0; 0 = not set.
+struct ScanWatch {
+    static constexpr uint64_t kTooLongMs = 1000u;   // without a good frame, or with the same one
+    static constexpr uint64_t kSteadyMs  = 10000u;  // nothing but good frames for so long after a reset: it has helped
+    static constexpr uint32_t kBadLooks  = 3u;      // one failed read is no proof
+    static constexpr uint32_t kBadAcks   = 5u;      // nor is one look at the clock after this thread has waited long for the processor
+    static constexpr uint32_t kMaxShift  = 6u;      // at most one reset in 64 s, if none helps
+    uint64_t goodMs = 0u, steadyMs = 0u, lookedMs = 0u, standsMs = 0u, resetMs = 0u;
+    uint32_t badLooks = 0u, badAcks = 0u, resets = 0u;
+    bool damaged = false;   // such a frame since the last look
+
+    void restart() {   // dark screen, or just reset
+        goodMs = steadyMs = lookedMs = 0u;
+        badLooks = 0u;
+        damaged = false;
+        gone();
+    }
+    // true = the last resets have helped
+    bool good(uint64_t now) {
+        const uint64_t since = steadyMs != 0u ? steadyMs : now;
+        restart();
+        goodMs = now;
+        steadyMs = since;
+        if (resets == 0u || now - since < kSteadyMs) return false;
+        resets = 0u;
+        return true;
+    }
+    void gone() { standsMs = 0u; badAcks = 0u; }   // acknowledged, and the next is not there yet
+    void acknowledgedAgain(uint64_t now) {
+        steadyMs = 0u;
+        if (standsMs == 0u) standsMs = now;
+        ++badAcks;
+    }
+    // true = acknowledge it. Not at once: it may be the transfer that was damaged, then the next read is good.
+    bool isDamaged(uint64_t now, uint64_t msSinceAck) {
+        damaged = true;
+        steadyMs = 0u;
+        if (standsMs == 0u) standsMs = now;
+        if (now - standsMs < kFrameStuckMs || msSinceAck < kFrameStuckMs) return false;
+        ++badAcks;
+        return true;
+    }
+    // Every round of the touch thread. firmwareRuns() reads the version; it is asked once a second, and only without good frames. true = reset it.
+    template <class Runs> bool look(uint64_t now, Runs firmwareRuns) {
+        if (goodMs == 0u) goodMs = now;
+        if (badAcks >= kBadAcks && now - standsMs >= kTooLongMs) return resetDue(now);
+        if (now - goodMs < kTooLongMs || (lookedMs != 0u && now - lookedMs < kTooLongMs)) return false;
+        lookedMs = now;
+        steadyMs = 0u;
+        const bool sound = firmwareRuns() && !damaged;
+        damaged = false;
+        badLooks = sound ? 0u : badLooks + 1u;
+        return badLooks >= kBadLooks && resetDue(now);
+    }
+
+private:
+    bool resetDue(uint64_t now) {
+        if (resets != 0u && now - resetMs < (kTooLongMs << (resets < kMaxShift ? resets : kMaxShift))) return false;
+        ++resets;
+        resetMs = now;
+        restart();
+        return true;
+    }
+};
+
 }  // namespace opd2515_touch
