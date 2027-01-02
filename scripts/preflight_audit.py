@@ -1613,11 +1613,17 @@ def gate_c_host_unit_test(
     if run_macos and swift_interact.is_file() and swift_interact_test.is_file():
         jobs.append(lambda: _run_swift("interaction_core_swift_test", [swift_interact, swift_interact_test]))
 
+    swift_lock_policy = ROOT / "tools/tablet/OPDTouchControl/OPDLockScreenPolicyCore.swift"
     dock_core = ROOT / "tools/tablet/OPDTouchControl/TouchEnhancements/SideDockCore.swift"
     dock_migration = dock_core.with_name("SideDockMigration.swift")
     dock_test = ROOT / "tests/side_dock_core_swift_test.swift"
-    if run_macos and dock_core.is_file() and dock_test.is_file():
-        jobs.append(lambda: _run_swift("side_dock_core_swift_test", [dock_core, dock_migration, dock_test]))
+    if run_macos and swift_lock_policy.is_file() and dock_core.is_file() and dock_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "side_dock_core_swift_test",
+                [swift_lock_policy, dock_core, dock_migration, dock_test],
+            )
+        )
 
     corner_mask_window = dock_core.with_name("DuoCornerMaskWindow.swift")
     corner_mask_window_test = ROOT / "tests/duo_corner_mask_window_test.swift"
@@ -1647,7 +1653,6 @@ def gate_c_host_unit_test(
     if run_macos and swift_onboard.is_file() and swift_onboard_test.is_file():
         jobs.append(lambda: _run_swift("onboarding_core_swift_test", [swift_onboard, swift_onboard_test]))
 
-    swift_lock_policy = ROOT / "tools/tablet/OPDTouchControl/OPDLockScreenPolicyCore.swift"
     swift_lock_policy_test = ROOT / "tests/lock_screen_policy_swift_test.swift"
     if run_macos and swift_lock_policy.is_file() and swift_lock_policy_test.is_file():
         jobs.append(lambda: _run_swift("lock_screen_policy_swift_test", [swift_lock_policy, swift_lock_policy_test]))

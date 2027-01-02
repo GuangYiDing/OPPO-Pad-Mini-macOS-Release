@@ -509,26 +509,37 @@ final class OPDSideDockController: ObservableObject {
 
     // MARK: - Hardware Duo Bar Reconciliation
 
-    private func isLiveSessionOnConsole() -> Bool {
-        guard onConsoleSession else { return false }
-        guard !isLoginWindowSession else { return true }
-        if case .valid(let onConsole, _) = OPDSessionLockSnapshot.fromCGSessionDictionary(
-            CGSessionCopyCurrentDictionary() as? [String: Any]
-        ) {
-            return onConsole
+    private func liveSessionLockEvaluation() -> DuoSessionLockEvaluation {
+        guard onConsoleSession else {
+            return DuoSessionLockEvaluation.evaluate(
+                .unknown, consoleSessionActive: false, isLoginWindowSession: isLoginWindowSession
+            )
         }
-        return true
+        guard !isLoginWindowSession else {
+            return DuoSessionLockEvaluation.evaluate(
+                .unknown, consoleSessionActive: true, isLoginWindowSession: true
+            )
+        }
+        let snapshot = OPDSessionLockSnapshot.fromCGSessionDictionary(
+            CGSessionCopyCurrentDictionary() as? [String: Any]
+        )
+        return DuoSessionLockEvaluation.evaluate(
+            snapshot, consoleSessionActive: true, isLoginWindowSession: false
+        )
     }
 
     private func makeLifecycleInput() -> DuoSideDockLifecycleInput {
-        DuoSideDockLifecycleInput(
+        let sessionEval = liveSessionLockEvaluation()
+        return DuoSideDockLifecycleInput(
             barEnabled: barEnabled,
-            onConsoleSession: isLiveSessionOnConsole(),
+            onConsoleSession: sessionEval.onConsoleSession,
             desktopRunning: desktopRunning,
             desktopEnabled: desktopEnabled,
             fullScreenEnabled: isEnabled,
             isFullScreen: lastSnapshot.isFullScreen,
-            secureInputProtected: IsSecureEventInputEnabled() || (!isLoginWindowSession && OPDCurtainLockController.shared.isLocked),
+            secureInputProtected: IsSecureEventInputEnabled()
+                || sessionEval.desktopSessionProtected
+                || (!isLoginWindowSession && OPDCurtainLockController.shared.isLocked),
             lockScreenHosted: lockScreenHosted,
             lockScreenEnabled: lockScreenEnabled,
             lockScreenSuspended: lockScreenSuspended,

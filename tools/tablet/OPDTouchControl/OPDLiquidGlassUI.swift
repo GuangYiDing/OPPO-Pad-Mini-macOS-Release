@@ -846,27 +846,31 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         OPDUnlockDaemonClient.primeCacheAsync()
         OPDCurtainLockController.shared.attachTouchBridge(store.bridge)
         installStandardEditMenuIfNeeded()
+        let enhancements = store.enhancements
         if #available(macOS 26.0, *) {
             let curtain = OPDCurtainLockController.shared
             let curtainDock = store.windowLayout.sideDock
-            curtain.onCurtainLockChanged = { [weak curtainDock, weak curtain] locked in
-                guard let curtainDock, let curtain else { return }
-                let spec = DuoCurtainLockHostPolicy.sync(
-                    curtainLocked: locked,
-                    hardwareScreenOff: locked ? curtain.isHardwareScreenOff : false,
-                    keyboardButtonAvailable: true
-                )
-                curtainDock.syncLockScreenHost(
-                    active: spec.active,
-                    suspended: spec.suspended,
-                    showKeyboardButton: spec.showKeyboardButton,
-                    keyboardVisible: spec.keyboardVisible
-                )
+            curtain.onCurtainLockChanged = { [weak curtainDock, weak curtain, weak enhancements] locked in
+                if let curtainDock, let curtain {
+                    let spec = DuoCurtainLockHostPolicy.sync(
+                        curtainLocked: locked,
+                        hardwareScreenOff: locked ? curtain.isHardwareScreenOff : false,
+                        keyboardButtonAvailable: true
+                    )
+                    curtainDock.syncLockScreenHost(
+                        active: spec.active,
+                        suspended: spec.suspended,
+                        showKeyboardButton: spec.showKeyboardButton,
+                        keyboardVisible: spec.keyboardVisible
+                    )
+                }
+                if locked {
+                    enhancements?.updateProtection(true)
+                }
             }
         }
         // Only the interactive Aqua session owns overlays. Reuse the keyboard's
         // secure-input/session watcher instead of scheduling another poll.
-        let enhancements = store.enhancements
         store.selectionBar.keyboard = kbd
         enhancements.register(store.selectionBar)
         focus.onInputProtectionChecked = { [weak enhancements] protected in
@@ -878,6 +882,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         focus.onScreenLockedDetected = { [weak self] in
             if OPDCurtainLockController.shared.isLocked {
+                self?.store.enhancements.updateProtection(true)
                 OPDCurtainLockController.shared.forceTeardownOnExternalHardLock()
             }
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
@@ -1342,6 +1347,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             OPDSideDockMenuBar.opener.cancelAll()
             if OPDCurtainLockController.shared.isLocked {
+                self.store.enhancements.updateProtection(true)
                 OPDCurtainLockController.shared.forceTeardownOnExternalHardLock()
             }
             // Route native lock space before toggling desktop protection so a warm

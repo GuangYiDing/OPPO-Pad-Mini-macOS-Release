@@ -357,6 +357,39 @@ struct DuoNativeUnlockWatch {
     }
 }
 
+/// Pure evaluation of a live `OPDSessionLockSnapshot` for the hardware Duo bar.
+/// Separates foreground console ownership (required for both desktop and
+/// lock-screen hosting) from desktop-session protection (which blocks `.desktop`
+/// mode and mouse edge bridge without breaking `.lockScreen` hosting while
+/// locked or unreadable).
+struct DuoSessionLockEvaluation: Equatable, Sendable {
+    let onConsoleSession: Bool
+    let desktopSessionProtected: Bool
+
+    static func evaluate(
+        _ snapshot: OPDSessionLockSnapshot,
+        consoleSessionActive: Bool = true,
+        isLoginWindowSession: Bool = false
+    ) -> DuoSessionLockEvaluation {
+        guard consoleSessionActive else {
+            return DuoSessionLockEvaluation(onConsoleSession: false, desktopSessionProtected: true)
+        }
+        guard !isLoginWindowSession else {
+            return DuoSessionLockEvaluation(onConsoleSession: true, desktopSessionProtected: false)
+        }
+        switch snapshot {
+        case .valid(onConsole: true, screenIsLocked: false):
+            return DuoSessionLockEvaluation(onConsoleSession: true, desktopSessionProtected: false)
+        case .valid(onConsole: true, screenIsLocked: true):
+            return DuoSessionLockEvaluation(onConsoleSession: true, desktopSessionProtected: true)
+        case .valid(onConsole: false, screenIsLocked: _):
+            return DuoSessionLockEvaluation(onConsoleSession: false, desktopSessionProtected: true)
+        case .unknown:
+            return DuoSessionLockEvaluation(onConsoleSession: true, desktopSessionProtected: true)
+        }
+    }
+}
+
 /// Pure mapping from Hot Curtain Lock state onto the hardware Duo bar's lock-screen
 /// hosting contract (`OPDSideDockController.syncLockScreenHost`). Mirrors the native
 /// Aqua lock-screen path: while curtain-locked the bar hosts the lock screen

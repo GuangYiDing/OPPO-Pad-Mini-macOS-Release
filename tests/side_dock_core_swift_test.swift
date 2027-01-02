@@ -42,6 +42,7 @@ struct SideDockCoreTest {
         testHardwareScreenPower()
         testNativeUnlockWatch()
         testCurtainLockHostPolicy()
+        testSessionLockSnapshotProtection()
         testLockScreenModeAndLifecyclePolicy()
         testBurnInPixelShift()
         testRetiredFloatingPreferences()
@@ -446,6 +447,131 @@ struct SideDockCoreTest {
         )
         check(!unlockedDark.active && !unlockedDark.suspended,
               "stale hardware screen-off must not suspend the desktop Duo bar after unlock")
+    }
+
+    private static func testSessionLockSnapshotProtection() {
+        let unlocked = OPDSessionLockSnapshot.valid(onConsole: true, screenIsLocked: false)
+        let locked = OPDSessionLockSnapshot.valid(onConsole: true, screenIsLocked: true)
+        let offConsoleUnlocked = OPDSessionLockSnapshot.valid(onConsole: false, screenIsLocked: false)
+        let offConsoleLocked = OPDSessionLockSnapshot.valid(onConsole: false, screenIsLocked: true)
+
+        // Aqua console session snapshot mapping.
+        let evalUnlocked = DuoSessionLockEvaluation.evaluate(unlocked, isLoginWindowSession: false)
+        check(evalUnlocked == DuoSessionLockEvaluation(onConsoleSession: true, desktopSessionProtected: false),
+              "unlocked on-console Aqua session allows desktop")
+
+        let evalLocked = DuoSessionLockEvaluation.evaluate(locked, isLoginWindowSession: false)
+        check(evalLocked == DuoSessionLockEvaluation(onConsoleSession: true, desktopSessionProtected: true),
+              "locked on-console Aqua session stays on-console for lock bar while blocking desktop")
+
+        for offSnapshot in [offConsoleUnlocked, offConsoleLocked] {
+            let evalOff = DuoSessionLockEvaluation.evaluate(offSnapshot, isLoginWindowSession: false)
+            check(evalOff == DuoSessionLockEvaluation(onConsoleSession: false, desktopSessionProtected: true),
+                  "off-console Aqua session drops hardware ownership and blocks desktop")
+        }
+
+        let evalUnknown = DuoSessionLockEvaluation.evaluate(.unknown, isLoginWindowSession: false)
+        check(evalUnknown == DuoSessionLockEvaluation(onConsoleSession: true, desktopSessionProtected: true),
+              "unknown Aqua snapshot fails closed for desktop without breaking active lock bar")
+
+        // Resigned workspace session always drops console ownership regardless of snapshot.
+        for isLogin in [false, true] {
+            for snap in [unlocked, locked, offConsoleUnlocked, .unknown] {
+                let evalResigned = DuoSessionLockEvaluation.evaluate(
+                    snap, consoleSessionActive: false, isLoginWindowSession: isLogin
+                )
+                check(evalResigned == DuoSessionLockEvaluation(onConsoleSession: false, desktopSessionProtected: true),
+                      "resigned console session drops ownership (loginWindow=\(isLogin))")
+            }
+        }
+
+        // Root LoginWindow has no Aqua CGSession lock state: keep existing LoginWindow semantics intact.
+        for snap in [unlocked, locked, offConsoleUnlocked, .unknown] {
+            let evalLogin = DuoSessionLockEvaluation.evaluate(snap, isLoginWindowSession: true)
+            check(evalLogin == DuoSessionLockEvaluation(onConsoleSession: true, desktopSessionProtected: false),
+                  "active LoginWindow stays on-console regardless of Aqua snapshot")
+        }
+
+        // End-to-end lifecycle policy check: locked and unknown Aqua snapshots MUST block
+        // desktop mode & mouse edge bridge even if desktopRunning is still true and
+        // IsSecureEventInputEnabled() is false, while still permitting .lockScreen hosting.
+        for snap in [locked, .unknown] {
+            let eval = DuoSessionLockEvaluation.evaluate(snap, isLoginWindowSession: false)
+            let desktopPlan = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+                onConsoleSession: eval.onConsoleSession,
+                desktopRunning: true,
+                desktopEnabled: true,
+                fullScreenEnabled: true,
+                isFullScreen: false,
+                secureInputProtected: eval.desktopSessionProtected,
+                lockScreenHosted: false,
+                lockScreenEnabled: true,
+                isLoginWindowSession: false,
+                hardwareConnected: true
+            ))
+            check(desktopPlan.activeMode == nil && !desktopPlan.shouldPresentOverlay
+                  && !desktopPlan.allowMouseEdgeBridge && !desktopPlan.allowDesktopIntegrations,
+                  "snapshot \(snap) must block desktop mode and mouse edge bridge")
+
+            let lockPlan = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+                onConsoleSession: eval.onConsoleSession,
+                desktopRunning: true,
+                desktopEnabled: true,
+                secureInputProtected: eval.desktopSessionProtected,
+                lockScreenHosted: true,
+                lockScreenEnabled: true,
+                lockScreenSuspended: false,
+                lockScreenShowKeyboardButton: true,
+                isLoginWindowSession: false,
+                hardwareConnected: true
+            ))
+            check(lockPlan.activeMode == .lockScreen && lockPlan.wantsHardwareConnection
+                  && lockPlan.shouldPresentOverlay && lockPlan.suppressesFloatingLockToggle
+                  && !lockPlan.allowMouseEdgeBridge && !lockPlan.allowDesktopIntegrations,
+                  "snapshot \(snap) must still permit hosted lock-screen bar")
+        }
+
+        // Off-console snapshot drops hardware ownership even if lockScreenHosted is true.
+        let offEval = DuoSessionLockEvaluation.evaluate(offConsoleLocked, isLoginWindowSession: false)
+        let offPlan = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            onConsoleSession: offEval.onConsoleSession,
+            desktopRunning: true,
+            secureInputProtected: offEval.desktopSessionProtected,
+            lockScreenHosted: true,
+            lockScreenEnabled: true,
+            hardwareConnected: true
+        ))
+        check(offPlan.activeMode == nil && !offPlan.wantsHardwareConnection
+              && !offPlan.shouldPresentOverlay && !offPlan.suppressesFloatingLockToggle,
+              "off-console snapshot drops hardware connection completely")
+
+        // LoginWindow still never enters desktop mode even with desktopSessionProtected == false,
+        // and still presents .lockScreen when hosted.
+        let loginEval = DuoSessionLockEvaluation.evaluate(.unknown, isLoginWindowSession: true)
+        let loginDesktop = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            onConsoleSession: loginEval.onConsoleSession,
+            desktopRunning: true,
+            secureInputProtected: loginEval.desktopSessionProtected,
+            lockScreenHosted: false,
+            isLoginWindowSession: true,
+            hardwareConnected: true
+        ))
+        check(loginDesktop.activeMode == nil && !loginDesktop.wantsHardwareConnection && !loginDesktop.shouldPresentOverlay,
+              "LoginWindow never enters desktop mode")
+        let loginLock = DuoSideDockLifecyclePolicy.evaluate(DuoSideDockLifecycleInput(
+            onConsoleSession: loginEval.onConsoleSession,
+            desktopRunning: false,
+            secureInputProtected: loginEval.desktopSessionProtected,
+            lockScreenHosted: true,
+            lockScreenEnabled: true,
+            lockScreenSuspended: false,
+            lockScreenShowKeyboardButton: true,
+            isLoginWindowSession: true,
+            hardwareConnected: true
+        ))
+        check(loginLock.activeMode == .lockScreen && loginLock.shouldPresentOverlay
+              && loginLock.suppressesFloatingLockToggle && !loginLock.allowMouseEdgeBridge,
+              "LoginWindow lock-screen bar continues to work")
     }
 
     private static func testHoldElapsed() {
