@@ -105,6 +105,8 @@ struct MdssUse : opd2515_dispgate::Use { MdssUse() : Use(gMdss) {} };
 struct External { bool inited; IOLock *flipLock; volatile uint32_t hwOn; uint32_t directFlips, directFaults; };
 static External gDpo = {true, &gFlipLockMemory, 1u, 0u, 0u};
 static uint32_t gUndone, gLines;
+static volatile uint32_t gStopRequested = 0u;
+static volatile uint32_t gUndoState = static_cast<uint32_t>(opd2515_disp::DirectUndoState::Idle);
 static char gLog[1u << 20];   // all that was printed
 static void arefSet(bool) {}
 [[maybe_unused]] static void noteFlip() {}   // a driver that counts the pictures for the refresh rate calls it here
@@ -114,12 +116,12 @@ template <class... Args> static void sm8845_usbcon_printf(const char *format, Ar
     const size_t at = std::strlen(gLog);
     std::snprintf(gLog + at, sizeof(gLog) - at, format, args...);
 }
-static void opd2515_dpu_direct_undo(void) { CHECK(!gLockMemory.held); ++gUndone; gDir.live = false; }   // for the rest of the boot
+static bool opd2515_dpu_direct_undo(void) { CHECK(!gLockMemory.held); ++gUndone; gDir.live = false; gUndoState = static_cast<uint32_t>(opd2515_disp::DirectUndoState::Complete); return true; }   // for the rest of the boot
 
 static void cbTlbAll(bool = false) {}
 
 constexpr uint32_t kPanelWidth = 1680, kPanelHeight = 2520, kRecSize = 0, kRecXy = 4, kRecOutSize = 8, kRecOutXy = 12;
-struct { bool wantEnabled, mapped, hwActive, restorePending; uint32_t curBufIdx, faults; } gDuo = {};
+struct { bool wantEnabled, mapped, hwActive, restorePending; uint32_t curBufIdx, faults, hideGen; } gDuo = {};
 static bool gRollbackPending = false;
 static void arefEnd() {}
 static bool pipesToPanel(bool) { return true; }

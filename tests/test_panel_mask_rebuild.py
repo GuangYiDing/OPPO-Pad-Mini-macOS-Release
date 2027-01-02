@@ -40,8 +40,9 @@ class PanelMaskRebuildTests(unittest.TestCase):
             # From the shape's header to the end of initPanelMask(), the last function before restoreFullGeometry() and its comment.
             up_to_init_panel_mask_end(span('#include "Opd2515PanelMask.h"', "\nstatic void restoreFullGeometry() {")),
             span("// ---- Colour temperature", "\n    return true;\n}\n"),
-            '''struct { bool wantEnabled, mapped, hwActive, restorePending; uint32_t curBufIdx, faults; } gDuo = {};
+            '''struct { bool wantEnabled, mapped, hwActive, restorePending; uint32_t curBufIdx, faults, hideGen; } gDuo = {};
 static bool gRollbackPending = false;
+static bool directSubmissionsOpen(void) { return gDir.live; }
 static void arefEnd() {}
 static bool pipesToPanel(bool) { return true; }
 static void restoreBank() {}
