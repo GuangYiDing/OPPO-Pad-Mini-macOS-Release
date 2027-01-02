@@ -383,6 +383,7 @@ struct DuoSideDockLifecycleInput: Equatable, Sendable {
     var hardwareConnected: Bool = false
     var lastPresentFailed: Bool = false
     var screensAsleep: Bool = false
+    var hardwareScreenOff: Bool = false
 }
 
 struct DuoSideDockLifecyclePlan: Equatable, Sendable {
@@ -448,7 +449,8 @@ enum DuoSideDockLifecyclePolicy {
             )
         }
 
-        guard !input.isLoginWindowSession, input.desktopRunning else {
+        // Native and curtain hosts handle panel edges via their own suspension state.
+        guard !input.isLoginWindowSession, input.desktopRunning, !input.hardwareScreenOff else {
             return DuoSideDockLifecyclePlan(
                 activeMode: nil,
                 wantsHardwareConnection: false,

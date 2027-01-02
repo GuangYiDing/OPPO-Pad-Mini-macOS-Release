@@ -37,6 +37,7 @@ struct SideDockCoreTest {
         testHardwareBarSplitStatusLayout()
         testScenePress()
         testFocusWithoutScenes()
+        testHardwareScreenPower()
         testNativeUnlockWatch()
         testCurtainLockHostPolicy()
         testLockScreenModeAndLifecyclePolicy()
@@ -234,6 +235,28 @@ struct SideDockCoreTest {
               press.holdElapsed(allowHold: true, revision: focus.revision, now: 3) == .shortcut(.modifiers) &&
               press.lift(revision: focus.revision, allowHold: true, now: 3) == nil,
               "without scenes, sliding restarts the hold timer and fires the new key exactly once")
+    }
+
+    private static func testHardwareScreenPower() {
+        var state = DuoSideDockLifecycleInput(desktopRunning: true, hardwareConnected: true, hardwareScreenOff: true)
+        func stopped() -> Bool {
+            let plan = DuoSideDockLifecyclePolicy.evaluate(state)
+            return plan.activeMode == nil && !plan.shouldPresentOverlay && !plan.wantsHardwareConnection
+                && !plan.allowMouseEdgeBridge && !plan.allowDesktopIntegrations
+        }
+        check(stopped(), "a dark panel at startup keeps the desktop dock disconnected")
+        state.hardwareScreenOff = false
+        check(DuoSideDockLifecyclePolicy.evaluate(state).allowMouseEdgeBridge, "hardware-only wake resumes desktop")
+        state.hardwareScreenOff = true
+        check(stopped(), "hardware-only sleep releases the desktop, mouse and overlay")
+        state.screensAsleep = true
+        state.hardwareScreenOff = false
+        check(stopped(), "panel wake cannot clear workspace sleep")
+        state.hardwareScreenOff = true
+        state.screensAsleep = false
+        check(stopped(), "workspace wake cannot clear hardware sleep")
+        state.hardwareScreenOff = false
+        check(DuoSideDockLifecyclePolicy.evaluate(state).shouldPresentOverlay, "resume after both are awake")
     }
 
     private static func testNativeUnlockWatch() {

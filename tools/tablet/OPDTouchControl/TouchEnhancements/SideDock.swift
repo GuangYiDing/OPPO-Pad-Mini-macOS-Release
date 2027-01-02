@@ -76,6 +76,7 @@ final class OPDSideDockController: ObservableObject {
     private var lastSnapshot: FullScreenSnapshot = .none
     private var onConsoleSession = true
     private var screensAsleep = false
+    private var hardwareScreenOff = false
     private var desktopRunning = false
     private var lockScreenHosted = false
     private var lockScreenSuspended = false
@@ -364,6 +365,12 @@ final class OPDSideDockController: ObservableObject {
         retryDelay = min(retryDelay * 2, 30)
     }
 
+    func setHardwareScreenOff(_ off: Bool) {
+        guard hardwareScreenOff != off else { return }
+        hardwareScreenOff = off
+        if !lockScreenHosted { reconcile() }
+    }
+
     func setScreensAsleep(_ asleep: Bool) {
         guard screensAsleep != asleep else { return }
         screensAsleep = asleep
@@ -526,7 +533,8 @@ final class OPDSideDockController: ObservableObject {
             isLoginWindowSession: isLoginWindowSession,
             hardwareConnected: hardwareDuo.isConnected,
             lastPresentFailed: lastPresentFailed,
-            screensAsleep: screensAsleep
+            screensAsleep: screensAsleep,
+            hardwareScreenOff: hardwareScreenOff
         )
     }
 

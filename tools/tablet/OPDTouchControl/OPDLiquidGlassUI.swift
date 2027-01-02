@@ -714,11 +714,14 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         screen.onHardwareScreenChanged = { [weak self] screenOff in
             guard let self else { return }
             self.kbdController?.handleHardwareScreenEdge(screenOff: screenOff)
-            if !Self.isLoginWindowSession && !screenOff {
-                self.store.windowLayout.sideDock.setScreensAsleep(false)
+            if !Self.isLoginWindowSession {
+                self.store.windowLayout.sideDock.setHardwareScreenOff(screenOff)
             }
         }
         screen.startObservingHardwareScreenState()
+        if !Self.isLoginWindowSession {
+            store.windowLayout.sideDock.setHardwareScreenOff(screen.isHardwareScreenOff)
+        }
         kbd.onManualDismiss = { [weak focus] in focus?.noteManualDismiss() }
         kbd.onAutoPopupSettingChanged = { [weak focus] _ in focus?.refreshSettingAndTrust() }
         // Double tap on the native lock / LoginWindow password field summons
