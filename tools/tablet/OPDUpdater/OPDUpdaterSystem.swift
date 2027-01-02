@@ -3252,12 +3252,9 @@ public final class OPDUpdaterEngine {
             bootGuard: bootGuard,
             rollbackSnapshot: state.companionRollbackSnapshot
         )
-        // A stale trip can outlive staging. A live canary snapshot on a tripped
-        // Stable boot, however, needs restoration even if the clock went back.
-        let legacyTargetBoot = bootGuard.slot == "next" && !bootGuard.tripped && decision == .commitNow
-        let restoringCanary = bootGuard.slot == "stable" && bootGuard.tripped && state.companionRollbackSnapshot != nil
+        // Restarting the daemon on Next cannot prove a reboot, even if the
+        // staged kernel shares the running revision. Prefer the boot UUID.
         if let pending = state.pendingCommit,
-           pending.stagedBootSession != nil || (!legacyTargetBoot && !restoringCanary),
            pending.stagedDuringBoot(session: OPDSystemProbe.bootSession(), bootTime: OPDSystemProbe.bootTime()) {
             decision = .deferUntilTargetBoot
         }
