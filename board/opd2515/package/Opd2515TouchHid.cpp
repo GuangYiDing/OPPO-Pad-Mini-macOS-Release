@@ -39,6 +39,17 @@
 
 #include "Opd2515TouchProto.h"
 #include "Opd2515TouchGesture.h"
+#include "Opd2515DuoBarProto.h"
+
+extern "C" uint32_t opd2515_dpu_duo_bar_px(void);
+extern "C" bool opd2515_dpu_duo_active(void);
+extern "C" void opd2515_duobar_push_touch(uint32_t count, const int32_t *xs, const int32_t *ys,
+                                          const int32_t *ids, uint64_t timestampUs);
+static void cancelDuoTouch() {
+    if (opd2515_dpu_duo_bar_px() != 0u) {
+        opd2515_duobar_push_touch(opd2515_duo::kCancelTouch, nullptr, nullptr, nullptr, 0);
+    }
+}
 #include "Opd2515KbdProto.h"
 #include "Opd2515Rproc.h"
 #include "Opd2515Sensors.h"
@@ -302,6 +313,8 @@ IORegistryEntry *findEventDriver(IORegistryEntry *parent, unsigned depth) {
 static char gDisplayUuid[37] = {};
 static char gMatchedDriverName[64] = "(none)";
 static volatile uint32_t gActiveMode = 2; // default 2=mouse (overridden by boot-arg touchmode=1); 1=touch, 3=both, 4=trackpad
+// The public sequence acknowledges every request. Only actual transitions invalidate queued input.
+static volatile uint32_t gMouseModeGeneration = 1;
 static volatile uint32_t gModeSeq = 1;    // increments on every mode change (4f toggle, serial, HID setReport)
 static volatile uint32_t gActionSeq = 0;  // increments on system gesture actions forwarded to userland (ShowDesktop/Launchpad)
 static volatile uint32_t gSmartZoomed = 0;
@@ -471,7 +484,7 @@ class Opd2515TouchHid : public IOHIDDevice {
         }
     }
 
-    static IOReturn submitAction(OSObject *owner, void *bytes, void *length, void *, void *) {
+    static IOReturn submitAction(OSObject *owner, void *bytes, void *length, void *mouseSeq, void *inPlace) {
         Opd2515TouchHid *self = OSDynamicCast(Opd2515TouchHid, owner);
         if (!self) return kIOReturnBadArgument;
         uintptr_t len = reinterpret_cast<uintptr_t>(length);
@@ -483,6 +496,22 @@ class Opd2515TouchHid : public IOHIDDevice {
         else                                 lenOk = (len == kTouchReportLen);
         if (self->stopping || self->reporting) return kIOReturnNotReady;
         if (!self->inputReport || !lenOk) return kIOReturnBadArgument;
+        if (self->kind == kDevMouse) {
+            if (mouseSeq && !opd2515_touch::currentMouseFrame(*static_cast<uint32_t *>(mouseSeq),
+                    __atomic_load_n(&gMouseModeGeneration, __ATOMIC_ACQUIRE), __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE))) {
+                return kIOReturnAborted;
+            }
+            auto *report = static_cast<uint8_t *>(bytes);
+            if (inPlace) {
+                report[2] = static_cast<uint8_t>(self->lastMouseX);
+                report[3] = static_cast<uint8_t>(self->lastMouseX >> 8);
+                report[4] = static_cast<uint8_t>(self->lastMouseY);
+                report[5] = static_cast<uint8_t>(self->lastMouseY >> 8);
+            } else {
+                self->lastMouseX = report[2] | (report[3] << 8);
+                self->lastMouseY = report[4] | (report[5] << 8);
+            }
+        }
         self->reporting = true;
         self->inputReport->setLength(len);
         IOReturn rc = (self->inputReport->writeBytes(0, bytes, len) == len)
@@ -552,12 +581,12 @@ public:
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kTouchReportLen)));
     }
 
-    void sendMouseReport(uint8_t buttons, int32_t x, int32_t y, int8_t wheel = 0) {
+    void sendMouseReport(uint8_t buttons, int32_t x, int32_t y, int8_t wheel = 0,
+                         uint32_t *modeSeq = nullptr, bool releaseInPlace = false) {
         if (!gate || stopping || kind != kDevMouse) return;
+        // All reports, including releases and synthesized HID events, are in HID space.
         if (x < 0) x = 0; else if (x > 1679) x = 1679;
         if (y < 0) y = 0; else if (y > 2519) y = 2519;
-        lastMouseX = x;
-        lastMouseY = y;
         uint8_t report[kMouseReportLen] = {
             kMouseReportId,
             static_cast<uint8_t>(buttons & 0x07u),
@@ -571,7 +600,8 @@ public:
         absolutetime_to_nanoseconds(now, &ns);
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
-        gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kMouseReportLen)));
+        gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kMouseReportLen)),
+                        modeSeq, releaseInPlace ? this : nullptr);
     }
 
     void sendTrackpadReport(uint8_t buttons, int16_t dx, int16_t dy, int8_t scrollV, int8_t scrollH) {
@@ -587,12 +617,8 @@ public:
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kTrackpadReportLen)));
     }
 
-    void sendMouseFrame(bool pressed, int32_t x, int32_t y) {
-        if (!pressed) {
-            sendMouseReport(0u, lastMouseX, lastMouseY, 0);
-        } else {
-            sendMouseReport(1u, x, y, 0);
-        }
+    void sendMouseFrame(bool pressed, int32_t x, int32_t y, uint32_t *modeSeq = nullptr) {
+        sendMouseReport(pressed ? 1u : 0u, x, y, 0, modeSeq, !pressed);
     }
 
     void sendKeyReport(uint8_t mods, uint8_t usage) {
@@ -1547,7 +1573,14 @@ static void resetGestureAndReleaseTrackpad() {
 static void applyModeChangeInternal(uint32_t mode, const char *source) {
     if (mode < 1u || mode > 4u) mode = 1u;
     const uint32_t prev = __atomic_exchange_n(&gActiveMode, mode, __ATOMIC_ACQ_REL);
+    opd2515_touch::advanceMouseMode(gMouseModeGeneration, prev, mode);
     const uint32_t seq  = __atomic_add_fetch(&gModeSeq, 1u, __ATOMIC_ACQ_REL);
+    cancelDuoTouch();
+    if ((prev & 2u) != 0 && prev != mode) {
+        if (Opd2515TouchHid *mouse = __atomic_load_n(&gMouseDev, __ATOMIC_ACQUIRE)) {
+            mouse->sendMouseFrame(false, 0, 0);
+        }
+    }
     resetGestureAndReleaseTrackpad();
     if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
         t->sendTouchFrame(0, nullptr, nullptr, nullptr, nullptr);
@@ -1679,6 +1712,7 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
                                        uint64_t captureAbs = 0ULL,
                                        const uint8_t *ew = nullptr, const uint8_t *eh = nullptr,
                                        uint32_t cancelMask = 0u) {
+    uint32_t frameSeq = __atomic_load_n(&gMouseModeGeneration, __ATOMIC_ACQUIRE);
     const uint32_t mode = __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
     if (!__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) return;
     syncGestureConfigIfNeeded();
@@ -1705,7 +1739,8 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
     } else if (mode == opd2515_touch::kModeTouch) {
         opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
             gGesture, mode, count, xs, ys, ids, nowMs, cancelMask);
-        if (opd2515_touch::pointerFirst(gPointerFirst, count, !go.cancelDirectTouch && !go.suppressDirectTouch && go.edgeDropMask == 0u) &&
+        const bool given = !go.cancelDirectTouch && !go.suppressDirectTouch && go.edgeDropMask == 0u;
+        if (opd2515_touch::pointerFirst(gPointerFirst, count, given, opd2515_dpu_duo_active()) &&
             __atomic_load_n(&opd2515_touch_pointer_first, __ATOMIC_RELAXED) != 0u) {
             if (Opd2515TouchHid *m = __atomic_load_n(&gMouseDev, __ATOMIC_ACQUIRE)) m->sendMouseReport(0u, xs[0], ys[0]);
         }
@@ -1746,8 +1781,8 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
         }
         if ((mode & 2u) != 0) {
             if (Opd2515TouchHid *m = __atomic_load_n(&gMouseDev, __ATOMIC_ACQUIRE)) {
-                if (count > 0) m->sendMouseFrame(true, xs[0], ys[0]);
-                else           m->sendMouseFrame(false, 0, 0);
+                if (count > 0) m->sendMouseFrame(true, xs[0], ys[0], &frameSeq);
+                else           m->sendMouseFrame(false, 0, 0, &frameSeq);
             }
         }
     }
@@ -1759,6 +1794,8 @@ void dispatchTouchSink(void *) {
     uint64_t captureAbs = 0ULL;
     int32_t xs[kMaxContacts] = {}, ys[kMaxContacts] = {}, ids[kMaxContacts] = {}, ws[kMaxContacts] = {};
     uint8_t ew[kMaxContacts] = {}, eh[kMaxContacts] = {};
+    static opd2515_duo::RegionContacts regions;
+    bool coherent = false;
     for (unsigned tries = 0; tries < 4; ++tries) {
         uint32_t s1 = __atomic_load_n(&opd2515_touch_seq, __ATOMIC_ACQUIRE);
         if (s1 & 1u) continue;
@@ -1778,8 +1815,13 @@ void dispatchTouchSink(void *) {
         uint32_t s2 = __atomic_load_n(&opd2515_touch_seq, __ATOMIC_ACQUIRE);
         if (s1 == s2) {
             count = n;
+            coherent = true;
             break;
         }
+    }
+    if (!coherent) {
+        cancelDuoTouch();
+        return;
     }
 
     // Pen-priority palm rejection: suppress/cancel concurrent finger contacts while stylus
@@ -1795,17 +1837,49 @@ void dispatchTouchSink(void *) {
                 if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
                     t->sendTouchCancelFrame(captureAbs);
                 }
+                cancelDuoTouch();
                 resetGestureAndReleaseTrackpad();
             }
             if (count > 0) __atomic_fetch_add(&gStylusPalmDrops, 1u, __ATOMIC_RELAXED);
+            if (opd2515_dpu_duo_bar_px()) {
+                uint32_t rejected = 0;
+                for (uint32_t i = 0; i < count; ++i) rejected |= 1u << (uint32_t(ids[i]) % kMaxContacts);
+                regions.reject(rejected);
+                opd2515_duobar_push_touch(count ? 2u : 0u, nullptr, nullptr, nullptr, 0);
+            }
             (void)opd2515_touch::pointerFirst(gPointerFirst, count, false);   // the finger may lift meanwhile
             return;
         }
         __atomic_store_n(&gStylusCancelledTouch, 0u, __ATOMIC_RELEASE);
     }
 
+    // Partition physical samples once, before keyboard rects, gestures, pointer
+    // or trackpad dispatch. The output compacts in place, always toward index 0.
+    const bool hadContacts = count != 0u;
+    const uint32_t bar = opd2515_dpu_duo_bar_px();
+    if (bar != 0u) {
+        uint32_t desktop = 0, strip = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t bit = 1u << (uint32_t(ids[i]) % kMaxContacts);
+            if (ys[i] < static_cast<int32_t>(bar)) strip |= bit;
+            else desktop |= bit;
+        }
+        cancelMask = regions.advance(desktop, strip, cancelMask);
+        int32_t bx[kMaxContacts], by[kMaxContacts], bid[kMaxContacts];
+        uint32_t n = 0;
+        count = opd2515_duo::splitTouchFrame(count, xs, ys, ids, ws, ew, eh, bar,
+            opd2515_duo::kPanelFullH, kMaxContacts, xs, ys, ids, ws, ew, eh,
+            kMaxContacts, bx, by, bid, &n, regions.blocked, kMaxContacts);
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(captureAbs ? captureAbs : mach_absolute_time(), &ns);
+        // Desktop contacts and mixed frames inhibit bar taps until all fingers lift.
+        // Only a physical zero frame ends that inhibition, including after an IC reset.
+        if (cancelMask) cancelDuoTouch();
+        const uint32_t contacts = (desktop || regions.blocked) ? 2u : n;
+        opd2515_duobar_push_touch(contacts, bx, by, bid, ns / 1000u);
+    }
     dispatchTouchFrameInternal(count, xs, ys, ids, ws, hidNowMs(), captureAbs, ew, eh, cancelMask);
-    if (count > 0) {
+    if (hadContacts) {
         uint64_t now = mach_absolute_time(), dtNs = 0, nowNs = 0;
         absolutetime_to_nanoseconds(now, &nowNs);
         __atomic_store_n(&opd2515_ui_touch_abs, now, __ATOMIC_RELEASE);
@@ -2574,6 +2648,9 @@ __attribute__((visibility("hidden")))
 void opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
                               uint16_t pressure, int8_t tiltX, int8_t tiltY,
                               uint64_t captureAbs) {
+    const bool physicalRange = (flags & opd2515_stylus::kFlagInRange) != 0;
+    const bool physicalTip = physicalRange && (flags & opd2515_stylus::kFlagTipSwitch);
+    if (!opd2515_duo::mapPenY(y, opd2515_dpu_duo_bar_px())) flags = 0u;
     const uint8_t curFlags = static_cast<uint8_t>(flags & 0x1fu);
     const bool inRange = (curFlags & opd2515_stylus::kFlagInRange) != 0u;
     const bool tipDown = inRange && ((curFlags & opd2515_stylus::kFlagTipSwitch) != 0u);
@@ -2588,7 +2665,7 @@ void opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
     }
 
     const uint32_t palmMode = __atomic_load_n(&gStylusPenPalmMode, __ATOMIC_ACQUIRE);
-    const bool shouldRejectPalm = (palmMode == 2u) ? inRange : (palmMode == 1u ? tipDown : false);
+    const bool shouldRejectPalm = (palmMode == 2u) ? physicalRange : (palmMode == 1u && physicalTip);
     if (shouldRejectPalm) {
         const uint64_t now = mach_absolute_time();
         __atomic_store_n(&gStylusActiveAbs, now, __ATOMIC_RELEASE);
@@ -2596,6 +2673,7 @@ void opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
             if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
                 t->sendTouchCancelFrame(captureAbs);
             }
+            cancelDuoTouch();
             resetGestureAndReleaseTrackpad();
         }
     }
