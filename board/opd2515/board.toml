@@ -401,6 +401,13 @@ text_fixups = [
   # Otherwise QuartzCore collect_surfaces stops at that surface (bit 2 at +0x9c),
   # cutting off cross-window Liquid Glass / BentoBackdrop capture.
   "dyld_shared_cache_arm64e.03,2ce675c,0010601e,00b0601e",
+  # Finder TThumbnailExtractorController::GetThumbnailForNode (26C5035r arm64e fat slice 0 +0x70cbc8,
+  # VA 0x100708bc8): replace `tbnz w8, #0, -0xd4` (68f90737) with `b -0xd4` (cbffff17).
+  # TThumbnailImage keys truncate scale via fcvtzu to uint8_t (2.5x/2.625x -> 2), so the redundant
+  # GetScalesForSize tail check (0x100708b38, reached only after IsStale==0 && HasThumbnail==1 for
+  # every needed scale) returns {1.0, 2.0}, fails to erase 2.5 from std::set<double> neededScales,
+  # and re-enqueues thumbnail extraction at ~530 req/s (~130-145% CPU) forever.
+  "Finder,70cbc8,68f90737,cbffff17",
 ]
 # Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
 # owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,
