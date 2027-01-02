@@ -355,14 +355,19 @@ public enum OPDNativeLockPopoverPrefsPolicy {
     }
 
     /// Whether the 48 pt edge toggle capsule should be mounted while in the
-    /// native lock space. Root LoginWindow sessions always keep the toggle
-    /// mounted so they never lose their sole entry point.
+    /// native lock space. When the hardware camera-side Duo bar is actively
+    /// hosting the lock-screen keyboard button (`hardwareDuoBarActive == true`),
+    /// the legacy floating left capsule is suppressed to avoid duplicate controls;
+    /// otherwise root LoginWindow sessions always keep the toggle mounted so they
+    /// never lose their sole entry point.
     public static func shouldShowLockToggle(
         showTogglePref: Bool,
         hideOnExternalKeyboard: Bool,
         externalKeyboardConnected: Bool,
-        isLoginWindowSession: Bool
+        isLoginWindowSession: Bool,
+        hardwareDuoBarActive: Bool = false
     ) -> Bool {
+        if hardwareDuoBarActive { return false }
         if isLoginWindowSession { return true }
         guard showTogglePref else { return false }
         if hideOnExternalKeyboard && externalKeyboardConnected { return false }
@@ -379,6 +384,63 @@ public enum OPDNativeLockPopoverPrefsPolicy {
         guard doubleTapPref else { return false }
         if hideOnExternalKeyboard && externalKeyboardConnected { return false }
         return true
+    }
+}
+
+/// Pure suspension state machine for the native lock-screen hardware Duo bar,
+/// unifying macOS workspace sleep/wake notifications (`willSleep`, `didWake`,
+/// `screensDidSleep`, `screensDidWake`) with kernel/daemon hardware panel
+/// power edges (`org.unixnu.opdunlock.screen-state`).
+/// - Preserves `workspaceDisplayAsleep` across desktop sleep -> auto-lock so a
+///   sleeping display never starts polling or blitting pixels when lock engages.
+/// - Clears sleep latches on `didWake`, `screensDidWake`, or a physical panel
+///   wake edge so aborted sleep or wake without `screensDidWake` never wedges
+///   the hardware bar suspended while suppressing the floating fallback toggle.
+public struct OPDLockHardwareBarSuspendState: Equatable, Sendable {
+    public private(set) var workspaceSystemAsleep: Bool = false
+    public private(set) var workspaceDisplayAsleep: Bool = false
+    public private(set) var hardwareScreenOff: Bool = false
+
+    public init() {}
+
+    public var isSuspended: Bool {
+        workspaceSystemAsleep || workspaceDisplayAsleep || hardwareScreenOff
+    }
+
+    public mutating func onWillSleep() {
+        workspaceSystemAsleep = true
+    }
+
+    public mutating func onDidWake(hardwareScreenOff: Bool) {
+        workspaceSystemAsleep = false
+        workspaceDisplayAsleep = false
+        self.hardwareScreenOff = hardwareScreenOff
+    }
+
+    public mutating func onScreensDidSleep() {
+        workspaceDisplayAsleep = true
+    }
+
+    public mutating func onScreensDidWake(hardwareScreenOff: Bool) {
+        onDidWake(hardwareScreenOff: hardwareScreenOff)
+    }
+
+    public mutating func onHardwareScreenEdge(screenOff: Bool) {
+        hardwareScreenOff = screenOff
+        if !screenOff {
+            workspaceSystemAsleep = false
+            workspaceDisplayAsleep = false
+        }
+    }
+
+    public mutating func onEnterNativeLock(hardwareScreenOff: Bool) {
+        self.hardwareScreenOff = hardwareScreenOff
+    }
+
+    public mutating func onLeaveNativeLock() {
+        workspaceSystemAsleep = false
+        workspaceDisplayAsleep = false
+        hardwareScreenOff = false
     }
 }
 

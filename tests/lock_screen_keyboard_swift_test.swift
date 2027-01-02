@@ -78,6 +78,7 @@ struct LockScreenKeyboardSwiftTest {
             testAsciiHidMap,
             testLockDesktopGridSuppression,
             testNativeLockPopoverPrefsPolicy,
+            testLockHardwareBarSuspendState,
             testRootLoginWindowDisablesPin,
             testUserLockKeyboardStyleAndPinOptOut,
             testVerifyOutcomeAndUnlockStatePolicies,
@@ -89,7 +90,7 @@ struct LockScreenKeyboardSwiftTest {
             fputs("FAILED: lock_screen_keyboard_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        let names = "mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility + loginwindow-auto-popup + lock-entry-policy + lock-routing + loginwindow-authdb-state + wake-lock-policy + popover-merge + pin-entry-buffer + pin-length-normalization + unlock-status-parse + unlock-mode-fallback + verify-error-routing + surface-state + floating-surface-geometry + field-gesture + ascii-hid-map + lock-desktop-grid-suppression + native-lock-popover-prefs + root-loginwindow-qwerty-only + lock-style-and-pin-opt-out + verify-outcome-and-unlock-state + injection-guard-and-hid-queue"
+        let names = "mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility + loginwindow-auto-popup + lock-entry-policy + lock-routing + loginwindow-authdb-state + wake-lock-policy + popover-merge + pin-entry-buffer + pin-length-normalization + unlock-status-parse + unlock-mode-fallback + verify-error-routing + surface-state + floating-surface-geometry + field-gesture + ascii-hid-map + lock-desktop-grid-suppression + native-lock-popover-prefs + lock-hardware-bar-suspend + root-loginwindow-qwerty-only + lock-style-and-pin-opt-out + verify-outcome-and-unlock-state + injection-guard-and-hid-queue"
         print("PASS: lock_screen_keyboard_swift_test (\(suites.count)/\(suites.count) suites: \(names))")
     }
 
@@ -666,6 +667,90 @@ struct LockScreenKeyboardSwiftTest {
             doubleTapPref: false, hideOnExternalKeyboard: false,
             externalKeyboardConnected: false),
               "disabling double-tap pref blocks field double-tap summoning")
+
+        // When the hardware camera-side Duo bar actively hosts the lock-screen keyboard button,
+        // the legacy floating left capsule is suppressed in both Aqua and root LoginWindow, and
+        // automatically falls back when the hardware bar is unavailable (false).
+        check(!OPDNativeLockPopoverPrefsPolicy.shouldShowLockToggle(
+            showTogglePref: true, hideOnExternalKeyboard: false,
+            externalKeyboardConnected: false, isLoginWindowSession: false,
+            hardwareDuoBarActive: true),
+              "active hardware Duo bar suppresses legacy floating toggle in Aqua lock screen")
+        check(!OPDNativeLockPopoverPrefsPolicy.shouldShowLockToggle(
+            showTogglePref: true, hideOnExternalKeyboard: false,
+            externalKeyboardConnected: false, isLoginWindowSession: true,
+            hardwareDuoBarActive: true),
+              "active hardware Duo bar suppresses legacy floating toggle in root LoginWindow")
+        check(OPDNativeLockPopoverPrefsPolicy.shouldShowLockToggle(
+            showTogglePref: true, hideOnExternalKeyboard: false,
+            externalKeyboardConnected: false, isLoginWindowSession: true,
+            hardwareDuoBarActive: false),
+              "unavailable hardware Duo bar falls back to legacy floating toggle in root LoginWindow")
+        check(OPDNativeLockPopoverPrefsPolicy.shouldShowLockToggle(
+            showTogglePref: true, hideOnExternalKeyboard: true,
+            externalKeyboardConnected: false, isLoginWindowSession: false,
+            hardwareDuoBarActive: false),
+              "a failed presentation restores the Aqua capsule")
+        check(!OPDNativeLockPopoverPrefsPolicy.shouldShowLockToggle(
+            showTogglePref: true, hideOnExternalKeyboard: true,
+            externalKeyboardConnected: true, isLoginWindowSession: false,
+            hardwareDuoBarActive: false),
+              "an external keyboard still hides the fallback in Aqua")
+        check(OPDNativeLockPopoverPrefsPolicy.shouldShowLockToggle(
+            showTogglePref: false, hideOnExternalKeyboard: true,
+            externalKeyboardConnected: true, isLoginWindowSession: true,
+            hardwareDuoBarActive: false),
+              "an external keyboard never removes the last LoginWindow entry")
+    }
+
+    private static func testLockHardwareBarSuspendState() {
+        var s = OPDLockHardwareBarSuspendState()
+        check(!s.isSuspended, "fresh suspend state starts awake")
+
+        // 1. willSleep -> didWake without screensDidWake MUST NOT wedge suspended.
+        s.onWillSleep()
+        check(s.isSuspended, "willSleep suspends hardware bar")
+        s.onDidWake(hardwareScreenOff: false)
+        check(!s.isSuspended, "didWake clears system sleep latch even without screensDidWake")
+
+        // 2. Dark wake / Power Nap: didWake while hardware panel is still off stays suspended,
+        //    then physical panel wake edge unsuspends cleanly.
+        s.onWillSleep()
+        s.onDidWake(hardwareScreenOff: true)
+        check(s.isSuspended, "dark wake with hardwareScreenOff=true keeps bar suspended")
+        s.onScreensDidWake(hardwareScreenOff: true)
+        check(s.isSuspended, "display wake still respects the physical panel readback")
+        s.onHardwareScreenEdge(screenOff: false)
+        check(!s.isSuspended, "hardware wake edge unsuspends bar cleanly")
+
+        // 3. Desktop display sleep BEFORE auto-lock MUST stay suspended upon entering native lock.
+        s.onScreensDidSleep()
+        check(s.isSuspended, "screensDidSleep suspends")
+        s.onEnterNativeLock(hardwareScreenOff: false)
+        check(s.isSuspended, "entering native lock after desktop screensDidSleep keeps bar suspended")
+        s.onScreensDidWake(hardwareScreenOff: false)
+        check(!s.isSuspended, "screensDidWake unsuspends after pre-lock display sleep")
+
+        // 4. Hardware btn-tap screen-off/wake cycle (both Aqua and root LoginWindow).
+        s.onEnterNativeLock(hardwareScreenOff: true)
+        check(s.isSuspended, "entering lock while panel is physically off starts suspended")
+        s.onHardwareScreenEdge(screenOff: false)
+        check(!s.isSuspended, "physical panel wake edge resumes rendering")
+        s.onHardwareScreenEdge(screenOff: true)
+        check(s.isSuspended, "physical panel screen-off edge suspends rendering")
+
+        // 5. Physical wake clears any stale workspace display/system sleep latches.
+        s.onWillSleep()
+        s.onScreensDidSleep()
+        s.onHardwareScreenEdge(screenOff: false)
+        check(!s.isSuspended, "physical panel wake overrides stale workspace sleep latches")
+
+        // 6. Leaving native lock resets all latches cleanly.
+        s.onWillSleep()
+        s.onScreensDidSleep()
+        s.onHardwareScreenEdge(screenOff: true)
+        s.onLeaveNativeLock()
+        check(!s.isSuspended, "leaving native lock resets all suspension latches")
     }
 
     private static func testRootLoginWindowDisablesPin() {
