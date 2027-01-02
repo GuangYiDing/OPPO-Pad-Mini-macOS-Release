@@ -132,6 +132,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <true/>
     <key>NSCameraUsageDescription</key>
     <string>OPPO Pad 控制中心需要使用前置摄像头进行本地面容解锁录入（仅提取并加密保存面部特征向量，绝不保存或上传照片）。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>OPPO Pad 控制中心通过 Apple Events 向 Safari 发送视频控制指令，仅读写前台网页的媒体播放状态，不访问任何网页内容。</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

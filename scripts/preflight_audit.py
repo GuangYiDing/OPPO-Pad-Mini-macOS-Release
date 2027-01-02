@@ -1635,6 +1635,13 @@ def gate_c_host_unit_test(
     if run_macos and touch_bar_scene.is_file() and touch_bar_test.is_file():
         jobs.append(lambda: _run_swift("touch_bar_scene_swift_test", [touch_bar_scene, touch_bar_test]))
 
+    safari_probe = dock_core.with_name("SafariVideoProbe.swift")
+    safari_video_test = ROOT / "tests/safari_video_apple_events_swift_test.swift"
+    if run_macos and safari_probe.is_file() and safari_video_test.is_file():
+        jobs.append(
+            lambda: _run_swift("safari_video_apple_events_swift_test", [safari_probe, touch_bar_scene, safari_video_test])
+        )
+
     swift_onboard = ROOT / "tools/tablet/OPDTouchControl/Onboarding/OPDOnboardingCore.swift"
     swift_onboard_test = ROOT / "tests/onboarding_core_swift_test.swift"
     if run_macos and swift_onboard.is_file() and swift_onboard_test.is_file():
