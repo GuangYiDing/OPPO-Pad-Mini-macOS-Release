@@ -178,6 +178,60 @@ enum DuoHardwareBarAction: Hashable, Sendable {
     }
 }
 
+struct DuoStatusSlot: Equatable, Sendable {
+    let action: DuoHardwareBarAction
+    let center: CGPoint
+    let hitRect: CGRect
+    let haloSize: CGSize
+    let isCapsuleHalo: Bool
+}
+
+struct DuoButtonSlot: Equatable, Sendable {
+    let action: DuoHardwareBarAction
+    let center: CGPoint
+    let hitRect: CGRect
+}
+
+/// Pure OLED burn-in pixel-shift generator for the hardware Duo camera-side strip.
+/// Uses two coprime odd-period triangle waves (1 px per minute) so consecutive steps never
+/// jump by more than 1 px along either axis while visiting every 2D lattice point.
+struct DuoBurnInShift: Equatable, Sendable {
+    static let maxCrossPx: Int = 6
+    static let maxAlongPx: Int = 8
+
+    /// Maximum safe pixel-shift amplitude along the short axis for a given bar breadth.
+    static func safeCrossAmplitude(forBreadth breadth: CGFloat) -> Int {
+        min(maxCrossPx, max(0, Int(floor((breadth - 68) / 8.0))))
+    }
+
+    /// Maximum safe pixel-shift amplitude along the long axis for a given bar length.
+    static func safeAlongAmplitude(forLength length: CGFloat) -> Int {
+        length >= 1000 ? maxAlongPx : 0
+    }
+
+    /// Triangle wave of amplitude `amplitude` with odd period `4 * amplitude + 1`
+    /// centered so step 0 starts at 0 and |wave(n+1) - wave(n)| <= 1 for all n.
+    static func wave(step: Int, amplitude: Int) -> Int {
+        guard amplitude > 0 else { return 0 }
+        let span = amplitude * 2
+        let period = span * 2 + 1
+        // Reduce `step` modulo `period` first so Int.max / Int.min never overflow.
+        let m = ((step % period) + amplitude + period) % period
+        let idx = m <= span ? m : (period - m)
+        return idx - amplitude
+    }
+
+    /// Returns the logical (dx, dy) pixel offset for the given minute step and canvas size.
+    static func offset(step: Int, width: CGFloat, height: CGFloat) -> CGPoint {
+        let vertical = height > width
+        let crossAmp = safeCrossAmplitude(forBreadth: min(width, height))
+        let alongAmp = safeAlongAmplitude(forLength: max(width, height))
+        let cross = CGFloat(wave(step: step, amplitude: crossAmp))
+        let along = CGFloat(wave(step: step, amplitude: alongAmp))
+        return vertical ? CGPoint(x: cross, y: along) : CGPoint(x: along, y: cross)
+    }
+}
+
 /// Cancel the local authorization prompt if its console session ends.
 final class OPDBarAuthorization: @unchecked Sendable {
     private let lock = NSLock()
@@ -443,6 +497,282 @@ enum DuoHardwareOrientation {
             }
         default:
             dst.update(from: src, count: panelW * barPx)
+        }
+    }
+}
+
+/// Pure geometry for the hardware Duo camera-side strip shared by the renderer,
+/// touch/pointer hit-testing, and host unit tests.
+/// Keeps Time, Wi-Fi, and Battery as independent non-overlapping status slots,
+/// while reserving safe margins for OLED burn-in pixel shifting.
+struct DuoHardwareBarLayout: Equatable, Sendable {
+    // Physical BOE XN254 front camera punch-hole sits at 840 px (radius 33 px -> 804..876 px).
+    // Reserve 840 +/- 82 px (164 px total) completely clear of icons and touch targets.
+    static let cameraKeepOutHalfPx: CGFloat = 82
+    static let batteryPointSize: CGFloat = 38
+
+    let isVertical: Bool
+    let wifiScale: CGFloat
+    let batteryScale: CGFloat
+    let buttonHaloRadius: CGFloat
+    let appliedShift: CGPoint
+    let clock: DuoStatusSlot?
+    let wifi: DuoStatusSlot?
+    let battery: DuoStatusSlot?
+    let buttons: [DuoButtonSlot]
+
+    var statusSlots: [DuoStatusSlot] {
+        [clock, wifi, battery].compactMap { $0 }
+    }
+
+    init(
+        width: CGFloat,
+        height: CGFloat,
+        indicators: OPDDockIndicators,
+        buttons: [DuoDesktopButton],
+        scene: DuoBarScene? = nil,
+        pixelShift: CGPoint = .zero
+    ) {
+        let vertical = height > width
+        let breadth = max(1, min(width, height))
+        let length = max(1, max(width, height))
+        let crossLimit = CGFloat(DuoBurnInShift.safeCrossAmplitude(forBreadth: breadth))
+        let alongLimit = CGFloat(DuoBurnInShift.safeAlongAmplitude(forLength: length))
+        let shiftCross = min(max(vertical ? pixelShift.x : pixelShift.y, -crossLimit), crossLimit)
+        let shiftAlong = min(max(vertical ? pixelShift.y : pixelShift.x, -alongLimit), alongLimit)
+        let shift = vertical ? CGPoint(x: shiftCross, y: shiftAlong) : CGPoint(x: shiftAlong, y: shiftCross)
+
+        let maxHalo = max(1, breadth - 12 - crossLimit * 2)
+        var btnHaloR = min(44, max(12, maxHalo * 0.5))
+        let iconScale = min(1.0, max(0.60, (breadth - 24 - crossLimit * 2) / 84.0))
+        self.isVertical = vertical
+        self.wifiScale = iconScale
+        self.batteryScale = max(0, min(1, (breadth - 12 - crossLimit * 2) / 68))
+        self.appliedShift = shift
+
+        // A nil scene denotes the lock screen. Its sole optional keyboard
+        // stays after the camera. An empty desktop scene still keeps More above.
+        let fixed = buttons.map(DuoHardwareBarAction.shortcut)
+        let upperCount = buttons.firstIndex(of: .more).map { $0 + 1 } ?? buttons.count
+        let beforeCamera = scene == nil ? [] : Array(fixed.prefix(upperCount))
+        let bottom = scene == nil ? [] : Array(fixed.dropFirst(upperCount))
+        let afterCamera = scene?.actions ?? fixed
+        var buttonSlots: [DuoButtonSlot] = []
+        func place(_ actions: [DuoHardwareBarAction], from start: CGFloat, to end: CGFloat,
+                   before: Bool, maxSpan: CGFloat = 124) {
+            guard !actions.isEmpty, end > start else { return }
+            let span = floor(min(maxSpan, (end - start) / CGFloat(actions.count)))
+            guard span > 0 else { return }
+            let slack = end - start - span * CGFloat(actions.count)
+            let inset = vertical ? (before ? slack : 0) : slack * 0.5
+            for (index, action) in actions.enumerated() {
+                let origin = floor(start + inset) + CGFloat(index) * span + shiftAlong
+                let rect = vertical
+                    ? CGRect(x: 0, y: origin, width: width, height: span)
+                    : CGRect(x: origin, y: 0, width: span, height: height)
+                let center = vertical
+                    ? CGPoint(x: rect.midX + shiftCross, y: rect.midY)
+                    : CGPoint(x: rect.midX, y: rect.midY + shiftCross)
+                buttonSlots.append(DuoButtonSlot(action: action, center: center, hitRect: rect))
+            }
+        }
+        let nearEdge = length * 0.5 - Self.cameraKeepOutHalfPx - alongLimit
+        let farEdge = length * 0.5 + Self.cameraKeepOutHalfPx + alongLimit
+        func placeLowerGroups(endingAt end: CGFloat) {
+            // Size for a full scene even when empty, so fixed keys never move or resize.
+            let gap: CGFloat = bottom.isEmpty ? 0 : (vertical ? 64 : 40)
+            let capacity = CGFloat(DuoBarScene.maxActions + bottom.count)
+            let span = min(vertical ? 122 : 100, floor((end - farEdge - gap) / capacity))
+            if !vertical && !bottom.isEmpty {
+                // Keep 5 px on each side of the pressed halo inside its touch target.
+                btnHaloR = min(btnHaloR, max(12, floor(span * 0.5) - 5))
+            }
+            let bottomStart = end - max(0, span) * CGFloat(bottom.count)
+            place(afterCamera, from: farEdge, to: bottomStart - gap, before: false,
+                  maxSpan: bottom.isEmpty ? 124 : 110)
+            place(bottom, from: bottomStart, to: end, before: true)
+        }
+        if vertical {
+            let cx = width * 0.5 + shiftCross
+            let topSafe: CGFloat = 72
+            let bottomSafe: CGFloat = 72
+            var cursor = topSafe
+
+            var clockSlot: DuoStatusSlot?
+            if indicators.clock {
+                let cy = cursor + 22 + shiftAlong
+                clockSlot = DuoStatusSlot(
+                    action: .statusClock,
+                    center: CGPoint(x: cx, y: cy),
+                    hitRect: CGRect(x: 0, y: cy - 30, width: width, height: 60),
+                    haloSize: CGSize(width: min(maxHalo, 96), height: 52),
+                    isCapsuleHalo: true
+                )
+                cursor += 60
+            }
+
+            var wifiSlot: DuoStatusSlot?
+            if indicators.wifi {
+                let cy = cursor + 36 + shiftAlong
+                let haloD = min(maxHalo, 76)
+                wifiSlot = DuoStatusSlot(
+                    action: .statusWifi,
+                    center: CGPoint(x: cx, y: cy),
+                    hitRect: CGRect(x: 0, y: cy - 38, width: width, height: 76),
+                    haloSize: CGSize(width: haloD, height: haloD),
+                    isCapsuleHalo: false
+                )
+                cursor += 76
+            }
+
+            var batterySlot: DuoStatusSlot?
+            if indicators.battery {
+                let cy = cursor + 38 + shiftAlong
+                let haloW = min(maxHalo, 96)
+                let haloH: CGFloat = 62
+                batterySlot = DuoStatusSlot(
+                    action: .statusBattery,
+                    center: CGPoint(x: cx, y: cy),
+                    hitRect: CGRect(x: 0, y: cy - 34, width: width, height: 68),
+                    haloSize: CGSize(width: haloW, height: haloH),
+                    isCapsuleHalo: true
+                )
+                cursor += 76
+            }
+
+            self.clock = clockSlot
+            self.wifi = wifiSlot
+            self.battery = batterySlot
+
+            let hasStatus = clockSlot != nil || wifiSlot != nil || batterySlot != nil
+            place(beforeCamera, from: cursor + (hasStatus ? 64 : alongLimit), to: nearEdge,
+                  before: true, maxSpan: 102)
+            placeLowerGroups(endingAt: height - bottomSafe - alongLimit)
+        } else {
+            let cy = height * 0.5 + shiftCross
+            // Reclaim the outer margins for portrait shortcuts. Shallower bars put
+            // the status capsules closer to the rounded corners and need more inset.
+            let sideSafe: CGFloat = bottom.isEmpty ? 136 : max(80, 132 - height * 0.5)
+
+            var clockSlot: DuoStatusSlot?
+            if indicators.clock {
+                let cx = sideSafe + 60 + shiftAlong
+                clockSlot = DuoStatusSlot(
+                    action: .statusClock,
+                    center: CGPoint(x: cx, y: cy),
+                    hitRect: CGRect(x: cx - 66, y: 0, width: 132, height: height),
+                    haloSize: CGSize(width: 124, height: min(maxHalo, 64)),
+                    isCapsuleHalo: true
+                )
+            }
+
+            var rightEdge = width - sideSafe - alongLimit
+            var batterySlot: DuoStatusSlot?
+            if indicators.battery {
+                let slotW: CGFloat = 112
+                let baseCx = rightEdge - slotW * 0.5 + 8
+                let cx = baseCx + shiftAlong
+                let rect = CGRect(x: cx - slotW * 0.5, y: 0, width: slotW, height: height)
+                batterySlot = DuoStatusSlot(
+                    action: .statusBattery,
+                    center: CGPoint(x: cx, y: cy),
+                    hitRect: rect,
+                    haloSize: CGSize(width: slotW - 8, height: min(maxHalo, 64)),
+                    isCapsuleHalo: true
+                )
+                rightEdge = (baseCx - slotW * 0.5) - 8
+            }
+
+            var wifiSlot: DuoStatusSlot?
+            if indicators.wifi {
+                let baseCx = rightEdge - 40
+                let cx = baseCx + shiftAlong
+                let haloD = min(maxHalo, 76)
+                let rect = CGRect(x: cx - 40, y: 0, width: 80, height: height)
+                wifiSlot = DuoStatusSlot(
+                    action: .statusWifi,
+                    center: CGPoint(x: cx, y: cy),
+                    hitRect: rect,
+                    haloSize: CGSize(width: haloD, height: haloD),
+                    isCapsuleHalo: false
+                )
+                rightEdge = (baseCx - 40) - 8
+            }
+
+            self.clock = clockSlot
+            self.wifi = wifiSlot
+            self.battery = batterySlot
+
+            let leftStart = indicators.clock ? sideSafe + 144 : sideSafe + 12 + alongLimit
+            place(beforeCamera, from: leftStart, to: nearEdge, before: true)
+            placeLowerGroups(endingAt: rightEdge - 12)
+        }
+        self.buttonHaloRadius = btnHaloR
+        self.buttons = buttonSlots
+    }
+}
+
+struct DuoBatteryIndicatorSpec: Equatable, Sendable {
+    enum Tone: Sendable { case normal, charging, low, critical, unknown }
+    let symbolName: String
+    let tone: Tone
+    let labelText: String
+    let fraction: CGFloat
+    /// Whether the renderer clips a bright fill layer to `fraction` on top of a
+    /// dimmed base. True for every known charge level (charging or not) so the
+    /// battery body visually tracks the real level; false only for the unknown
+    /// placeholder, which stays flat.
+    let showsProportionalFill: Bool
+
+    init(batteryPct: Int, batteryKnown: Bool, isCharging: Bool) {
+        let level = min(100, max(0, batteryPct))
+        fraction = batteryKnown ? CGFloat(level) / 100 : 0
+        labelText = batteryKnown ? "\(level)" : "–"
+        showsProportionalFill = batteryKnown
+        if isCharging {
+            tone = .charging
+            symbolName = "battery.100percent"
+            return
+        }
+        guard batteryKnown else {
+            tone = .unknown
+            symbolName = "battery.0percent"
+            return
+        }
+        switch level {
+        case 0...15: tone = .critical
+        case 16...25: tone = .low
+        default: tone = .normal
+        }
+        // A solid SF Symbol keeps the percentage legible at all charge levels.
+        symbolName = "battery.100percent"
+    }
+}
+
+/// Visual representation for the standalone Wi-Fi status slot from 0..4 signal bars.
+struct DuoWifiIndicatorSpec: Equatable, Sendable {
+    let symbolName: String
+    let variableValue: Double?
+    let alphaScale: CGFloat
+
+    init(signalBars: Int) {
+        switch min(max(signalBars, 0), 4) {
+        case 0:
+            symbolName = "wifi.slash"
+            variableValue = nil
+            alphaScale = 0.38
+        case 1:
+            symbolName = "wifi"
+            variableValue = 0.25
+            alphaScale = 0.96
+        case 2:
+            symbolName = "wifi"
+            variableValue = 0.55
+            alphaScale = 0.96
+        default:
+            symbolName = "wifi"
+            variableValue = 1.0
+            alphaScale = 0.96
         }
     }
 }
