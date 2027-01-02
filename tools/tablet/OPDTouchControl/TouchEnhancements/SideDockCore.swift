@@ -143,6 +143,66 @@ enum DuoDesktopButton: String, CaseIterable, Hashable, Sendable {
     }
 }
 
+/// Cancel the local authorization prompt if its console session ends.
+final class OPDBarAuthorization: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        defer { lock.unlock() }
+        cancelled = true
+        if let process, process.isRunning { process.terminate() }
+    }
+
+    // Serialize cancellation with one nonblocking socket write, never with the reply.
+    func sendIfActive(_ send: () -> Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled ? -1 : send()
+    }
+
+    func start(_ prompt: Process) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !cancelled else { throw CancellationError() }
+        try prompt.run()
+        process = prompt
+    }
+}
+
+/// A returning console must observe a pending write before issuing its next read.
+struct DuoBarRequestState {
+    private(set) var generation: UInt64 = 0
+    private(set) var writing = false
+    private(set) var retryDelay = 0
+    private(set) var enabled = false
+
+    mutating func confirm(enabled: Bool) {
+        self.enabled = enabled
+        retryDelay = 0
+    }
+
+    mutating func changeSession() {
+        generation &+= 1
+        enabled = false
+        retryDelay = 0
+    }
+
+    mutating func beginWrite() { writing = true }
+
+    mutating func finishWrite(started: UInt64) -> Bool {
+        writing = false
+        return started != generation
+    }
+
+    mutating func readFailed() -> Int {
+        retryDelay = min(30, max(2, retryDelay * 2))
+        return retryDelay
+    }
+}
+
 struct OPDDockIndicators: Equatable, Sendable {
     var clock = true
     var wifi = true
