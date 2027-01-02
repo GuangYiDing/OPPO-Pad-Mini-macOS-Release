@@ -1749,6 +1749,30 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
                     self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v2.0-canary")
                 self.assertEqual((test_esp / live_cam_plist.relative_to(esp_dir)).read_text(), "v2.0-canary-plist")
 
+        # Mount failure after arming a write lease must retry relock and report both errors when relock fails.
+        for failures, expect_relock in ((0, None), (1, "retry succeeded"), (2, "retry errno=")):
+            with self.subTest(mount_fail_relock_failures=failures):
+                test_esp = shutil.copytree(esp_dir, work / f"mount-fault-esp-{failures}")
+                test_support = work / f"mount-fault-support-{failures}"
+                toml_before = (test_esp / "EFI/UniXNU/unixnu.toml").read_bytes()
+                fault_env = dict(
+                    base_env,
+                    OPD_OTA_MOCK_ESP_DIR=str(test_esp),
+                    OPD_OTA_SUPPORT_DIR=str(test_support),
+                    OPD_OTA_MOCK_MOUNT_FAIL="1",
+                    OPD_OTA_MOCK_RELOCK_FAILURES=str(failures),
+                )
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], fault_env)
+                self.assertNotEqual(rc, 0, res)
+                self.assertIn("mock mount failed", res["detail"])
+                if expect_relock is None:
+                    self.assertNotIn("relock errno=", res["detail"])
+                else:
+                    self.assertIn("relock errno=", res["detail"])
+                    self.assertIn(expect_relock, res["detail"])
+                self.assertEqual((test_esp / "EFI/UniXNU/unixnu.toml").read_bytes(), toml_before)
+                self.assertFalse((test_support / "state.json").exists())
+
         # 6. Missing rollback-snapshot directory MUST make rollback() fail closed WITHOUT mutating ESP unixnu.toml,
         #    AND a subsequent unpromoted canary commit-pending MUST also fail closed (never overwrite stable baseline)!
         rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], base_env)

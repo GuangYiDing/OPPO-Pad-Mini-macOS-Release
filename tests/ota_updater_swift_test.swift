@@ -292,6 +292,64 @@ private func testDuoBarBootEntry() {
         "/dev/disk1 on / (apfs)\n/dev/disk3s170 on /Volumes/Other (msdos)"
     }
     expect(free == nil, "valid mount table with no ESP mount")
+
+    // Mount failure with a write lease armed must retry relock and report relock + mount errors.
+    struct MockMountError: Error, LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+    for (relockFailures, expectedFragment) in [(0, "diskutil mount failed"), (1, "retry succeeded"), (2, "retry errno=5")] {
+        var remaining = relockFailures
+        var relockCalls = 0
+        var bodyRan = false
+        var caughtMessage = ""
+        do {
+            let _: Int = try OPDEspLeaseRelock.runMounted(
+                writable: true,
+                mount: { throw MockMountError(message: "diskutil mount failed") },
+                relock: {
+                    relockCalls += 1
+                    if remaining > 0 { remaining -= 1; return 5 }
+                    return 0
+                },
+                makeLeaseError: { MockMountError(message: "ESP RW lease failed: \($0)") },
+                body: { bodyRan = true; return 1 }
+            )
+            expect(false, "mount failure must throw")
+        } catch {
+            caughtMessage = error.localizedDescription
+        }
+        expect(!bodyRan, "body must not execute when mount fails")
+        expect(relockCalls == (relockFailures == 0 ? 1 : 2),
+               "mount failure must invoke relock once on success or twice on retry (got \(relockCalls))")
+        expect(caughtMessage.contains("diskutil mount failed"), "mount error must remain visible: \(caughtMessage)")
+        expect(caughtMessage.contains(expectedFragment), "relock result must be visible: \(caughtMessage)")
+        if relockFailures > 0 {
+            expect(caughtMessage.contains("relock errno=5"), "initial relock errno must be reported: \(caughtMessage)")
+        }
+    }
+    // Verified write with relock failure still runs onVerifiedWrite before throwing.
+    var verifiedWriteRan = false
+    var verifiedFailures = 1
+    var verifiedRelockCalls = 0
+    do {
+        try OPDEspLeaseRelock.finish(
+            verificationError: nil,
+            relock: {
+                verifiedRelockCalls += 1
+                if verifiedFailures > 0 { verifiedFailures -= 1; return 5 }
+                return 0
+            },
+            onVerifiedWrite: { verifiedWriteRan = true },
+            makeLeaseError: { MockMountError(message: $0) }
+        )
+        expect(false, "relock failure after verified write must throw")
+    } catch {
+        expect(verifiedWriteRan, "onVerifiedWrite must run before reporting relock failure")
+        expect(verifiedRelockCalls == 2, "relock must retry once")
+        expect(error.localizedDescription.contains("write verified, relock errno=5, retry succeeded"),
+               "verified write relock error must report retry result: \(error.localizedDescription)")
+    }
     let change = OPDDuoBarChange(enabled: true, slot: .next, deadline: 30)
     expect(change.permits(.next, now: 5), "fresh Next request")
     expect(!change.permits(.stable, now: 5), "slot changed during authorization")

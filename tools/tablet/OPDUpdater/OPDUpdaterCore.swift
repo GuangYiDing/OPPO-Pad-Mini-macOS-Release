@@ -1750,6 +1750,60 @@ enum OPDESPMountLookup {
     }
 }
 
+enum OPDEspLeaseRelock {
+    // A verified write is durable even if revoking the lease fails. Retry the
+    // revocation once, then record the write before reporting any relock error.
+    static func finish(
+        verificationError: Error?,
+        relock: () -> Int32,
+        onVerifiedWrite: () throws -> Void,
+        makeLeaseError: (String) -> Error
+    ) throws {
+        let rc = relock()
+        var relockFailure: String?
+        if rc != 0 {
+            let retry = relock()
+            let result = retry == 0 ? "retry succeeded" : "retry errno=\(retry)"
+            relockFailure = "relock errno=\(rc), \(result)"
+        }
+        do {
+            if let verificationError { throw verificationError }
+            try onVerifiedWrite()
+        } catch {
+            guard let relockFailure else { throw error }
+            throw makeLeaseError("\(relockFailure). \(error.localizedDescription)")
+        }
+        if let relockFailure {
+            throw makeLeaseError("write verified, \(relockFailure)")
+        }
+    }
+
+    // Route mount failures through the same relock retry and error reporting path
+    // instead of letting a defer silently discard revocation failures.
+    static func runMounted<T>(
+        writable: Bool,
+        mount: () throws -> Void,
+        relock: () -> Int32,
+        makeLeaseError: (String) -> Error,
+        body: () throws -> T
+    ) throws -> T {
+        do {
+            try mount()
+        } catch {
+            if writable {
+                try finish(
+                    verificationError: error,
+                    relock: relock,
+                    onVerifiedWrite: {},
+                    makeLeaseError: makeLeaseError
+                )
+            }
+            throw error
+        }
+        return try body()
+    }
+}
+
 struct OPDDuoBarChange: Sendable {
     let enabled: Bool
     let slot: OPDDuoBarSlot
