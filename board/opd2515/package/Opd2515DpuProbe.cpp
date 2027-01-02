@@ -175,6 +175,12 @@ constexpr uint32_t kDuoFlushCtl    = (1u << 17) | (1u << 31);    // CTL0 + ACTIV
 constexpr uint32_t kDuoFlushAll    = kDuoFlushPipes | kDuoFlushLm | kDuoFlushCtl;
 constexpr uint32_t kDuoActiveBits  = (1u << 2)  | (1u << 3);     // DMA2 | DMA3 in CTL0 FETCH_ACTIVE / PIPE_ACTIVE
 constexpr uint32_t kDuoStageSel    = 0x0302u;                    // LM BLENDn_PIPE_SEL: right=DMA3(3), left=DMA2(2)
+// Only configuration words programmed by Duo. Never replay a status or a trigger.
+constexpr uint32_t kDuoPipeRegs[] = {
+    0x10, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x1000, 0x1004, 0x1008, 0x1014, 0x1018, 0x101c,
+    0x1020, 0x1024, 0x1028, 0x1040, 0x1044, 0x104c, 0x1050, 0x1054, 0x1058, 0x105c, 0x1060, 0x1078
+};
+constexpr uint32_t kDuoPipeWords = sizeof(kDuoPipeRegs) / sizeof(kDuoPipeRegs[0]);
 
 // DPU 13.0 DP-out block offsets (verified against capture/live.dts)
 constexpr uint32_t kDpoTopStatus = 0x001014u;
@@ -300,6 +306,7 @@ struct DuoOverlayState {
     uint32_t origLmOp[2] = {};
     uint32_t origLmSel[2] = {};
     uint32_t origLmAlpha[2] = {};
+    uint32_t origPipe[2][kDuoPipeWords] = {};
 };
 static DuoOverlayState gDuo;
 // Protected by the panel lock during power transitions.
@@ -466,7 +473,7 @@ bool pipesToPanel(bool waitFlush) {
         mmioWr32(gDir.mdss, kVigRec0[p] + kRecAddr, static_cast<uint32_t>(kSplashPhys));
         mmioWr32(gDir.mdss, kVigRec0[p] + kRecStride, kPanelStride);
     }
-    uint32_t flush = kFlushMask | (overlay ? kDuoFlushLm | kDuoFlushCtl : 0u);
+    uint32_t flush = kFlushMask | (overlay ? kDuoFlushAll : 0u);
     if (gRcOwned) {
         restorePanelMask();
         flush |= kRcFlush;
@@ -2061,12 +2068,16 @@ static void duoDisableOverlayLocked(void) {
             mmioWr32(gDir.mdss, lm + st + 0x0u, gDuo.origLmOp[i]);
             mmioWr32(gDir.mdss, lm + st + 0x4u, gDuo.origLmSel[i]);
             mmioWr32(gDir.mdss, lm + st + 0x8u, gDuo.origLmAlpha[i]);
+            for (uint32_t j = 0; j < kDuoPipeWords; ++j) {
+                mmioWr32(gDir.mdss, kDuoPipeOff[i] + kDuoPipeRegs[j], gDuo.origPipe[i][j]);
+            }
         }
         mmioWr32(gDir.mdss, kDuoCtl0Off + 0x0fcu, gDuo.origCtlFetch);
         mmioWr32(gDir.mdss, kDuoCtl0Off + 0x12cu, gDuo.origCtlPipe);
         const uint32_t intfAct = mmioRd32(gDir.mdss, kDuoCtl0Off + 0x0f4u);
         if (intfAct) mmioWr32(gDir.mdss, kDuoCtl0Off + 0x110u, intfAct);
-        mmioWr32(gDir.mdss, kCtl0FlushOff, kDuoFlushLm | kDuoFlushCtl);
+        mmioWr32(gDir.mdss, kCtl0FlushOff, kDuoFlushAll);
+        gDuo.savedOrig = false;
     }
     __atomic_store_n(&gDuo.hwActive, false, __ATOMIC_RELAXED);
 }
@@ -2080,6 +2091,22 @@ static bool duoApplyOverlayLocked(uint32_t bufIdx) {
         gDuo.curBufIdx = bufIdx;
         gDuo.wantEnabled = true;
         return true;
+    }
+    // Ownership lasts until the restore actually reaches the hardware. A replay
+    // (including a deferred restore) may still see our own active bits and stage.
+    if (!gDuo.savedOrig) {
+        const uint32_t fetch = mmioRd32(gDir.mdss, kDuoCtl0Off + 0x0fcu);
+        const uint32_t pipe = mmioRd32(gDir.mdss, kDuoCtl0Off + 0x12cu);
+        if ((fetch | pipe) & kDuoActiveBits) return false;
+        const auto freeStage = [](uint32_t stage) {
+            return mmioRd32(gDir.mdss, kDuoLmOff[0] + stage + 4u) == 0xc0c0u &&
+                   mmioRd32(gDir.mdss, kDuoLmOff[1] + stage + 4u) == 0xc0c0u;
+        };
+        const uint32_t stage = freeStage(0x40u) ? 0x40u : 0x70u;
+        if (stage == 0x70u && !freeStage(stage)) return false;
+        gDuo.lmStageOff = stage;
+        gDuo.origCtlFetch = fetch;
+        gDuo.origCtlPipe = pipe;
     }
     const uint32_t fsr = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
     if (fsr & kFsrFault) {
@@ -2098,16 +2125,14 @@ static bool duoApplyOverlayLocked(uint32_t bufIdx) {
     const uint32_t iova  = kDuoIova + bufIdx * opd2515_duo::kDuoBufSlotBytes;
     if (!opd2515_dpu_duo_active()) {
         if (!gDuo.savedOrig) {
-            gDuo.origCtlFetch = mmioRd32(gDir.mdss, kDuoCtl0Off + 0x0fcu);
-            gDuo.origCtlPipe  = mmioRd32(gDir.mdss, kDuoCtl0Off + 0x12cu);
-            const bool stage0Free = (mmioRd32(gDir.mdss, kDuoLmOff[0] + 0x44u) == 0xc0c0u) &&
-                                    (mmioRd32(gDir.mdss, kDuoLmOff[1] + 0x44u) == 0xc0c0u);
-            gDuo.lmStageOff = stage0Free ? 0x40u : 0x70u;
             for (uint32_t i = 0u; i < 2u; ++i) {
                 const uint32_t lm = kDuoLmOff[i];
                 gDuo.origLmOp[i]    = mmioRd32(gDir.mdss, lm + gDuo.lmStageOff + 0x0u);
                 gDuo.origLmSel[i]   = mmioRd32(gDir.mdss, lm + gDuo.lmStageOff + 0x4u);
                 gDuo.origLmAlpha[i] = mmioRd32(gDir.mdss, lm + gDuo.lmStageOff + 0x8u);
+                for (uint32_t j = 0; j < kDuoPipeWords; ++j) {
+                    gDuo.origPipe[i][j] = mmioRd32(gDir.mdss, kDuoPipeOff[i] + kDuoPipeRegs[j]);
+                }
             }
             gDuo.savedOrig = true;
         }

@@ -164,12 +164,67 @@ static void start(uint32_t fsr) {
     gSmmuRegs.reg[kTtbr0] = kTables;
     gSmmuRegs.reg[kFsr] = fsr;
     gMdssRegs.reg[kIntf1Frame] = 1000u;
+    for (uint32_t lm : {0x104000u, 0x10c000u}) {
+        gMdssRegs.reg[lm + 0x44u] = 0xc0c0u;
+        gMdssRegs.reg[lm + 0x74u] = 0xc0c0u;
+    }
     for (uint32_t p = 0; p < 2u; ++p) gMdssRegs.reg[kVigRec0[p] + kRecAddr] = kScanout;
     native_ufs_dpu_state = 1u;
     gMdssRegs.writes = gSmmuRegs.writes = 0u;
 }
 
+static void checkOverlayHandoff() {
+    // No single stage free on both halves, or one of the requested DMA pipes already fetching.
+    for (unsigned conflict = 0; conflict < 7; ++conflict) {
+        start(0u);
+        gDir.duoBarPx = 120;
+        gDuo.mapped = true;
+        auto &regs = gMdssRegs.reg;
+        if (conflict < 3) {
+            regs[0x104044] = 0x1110;
+            regs[conflict == 0 ? 0x104074 : 0x10c074] = 0x1312;
+            if (conflict == 2) regs[0x10c044] = regs[0x104074] = 0x1110;
+        } else {
+            regs[conflict < 5 ? 0x200fc : 0x2012c] = conflict % 2 ? 4u : 8u;
+        }
+        const auto before = regs;
+        CHECK(!opd2515_dpu_duo_present(0, true));
+        CHECK(!locked && !gDuo.hwActive && !gDuo.savedOrig && !gDuo.wantEnabled);
+        CHECK(!gMdssRegs.writes && !gSmmuRegs.writes);
+        for (auto [off, value] : before) CHECK(regs.at(off) == value);
+        regs[0x200fc] = regs[0x2012c] = 0x30000;
+        regs[0x104074] = regs[0x10c074] = 0xc0c0;
+        CHECK(opd2515_dpu_duo_present(0, true));
+        CHECK(gDuo.lmStageOff == (conflict < 3 ? 0x70u : 0x40u));
+        CHECK(regs[0x200fc] == 0x3000c && regs[0x2012c] == 0x3000c);
+    }
+
+    start(0u);
+    gDir.duoBarPx = 120;
+    gDuo.mapped = true;
+    auto &regs = gMdssRegs.reg;
+    for (uint32_t pipe : {0xaa000u, 0xb3000u}) {
+        for (unsigned off = 0; off <= 0x1078; off += 4) regs[pipe + off] = pipe + off;
+    }
+    const auto original = regs;
+    CHECK(opd2515_dpu_duo_present(0, true));
+    CHECK(opd2515_dpu_duo_present(1, true));
+    flipsBack();  // the active bits belong to us during replay
+    CHECK(gDuo.hwActive && regs[0xab04c] == 0x96100000 && regs[0xb404c] == 0x96100000);
+    CHECK(opd2515_dpu_duo_present(1, false));
+    for (auto [off, value] : original) CHECK(regs.at(off) == value);
+    regs[0x2012c] = 4;
+    const auto writes = gMdssRegs.writes;
+    CHECK(!opd2515_dpu_duo_present(0, true) && gMdssRegs.writes == writes);
+    regs[0x2012c] = 0;
+    regs[0xab04c] = 123;
+    CHECK(opd2515_dpu_duo_present(0, true));
+    opd2515_dpu_direct_undo();
+    CHECK(regs[0xab04c] == 123 && !bankTranslates());
+}
+
 int main() {
+    checkOverlayHandoff();
     start(0u);
     gDir.duoBarPx = 120;
     gDuo.mapped = true;
