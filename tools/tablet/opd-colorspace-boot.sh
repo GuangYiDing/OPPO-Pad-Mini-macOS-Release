@@ -47,12 +47,21 @@ resolve_target_uid() {
     esac
 }
 
-is_named_valid() {
-    # Expects `did=<nonzero> ... cs_name=<non-(null)>`
-    echo "$1" | /usr/bin/grep -Eq 'did=[1-9][0-9]*' || return 1
-    echo "$1" | /usr/bin/grep -Eq 'cs_name=' || return 1
-    echo "$1" | /usr/bin/grep -Fq 'cs_name=(null)' && return 1
+is_profile_valid() {
+    # Accepts either:
+    #   1) A named colorspace (e.g. `did=1 ... cs_name=kCGColorSpaceDisplayP3`) with no pending custom ICC, or
+    #   2) A preserved user custom ICC (`did=1 ... cs_name=(null) custom_profile=/...`).
+    printf '%s\n' "$1" | /usr/bin/grep -Eq '(^|[[:space:]])did=[1-9][0-9]*([[:space:]]|$)' || return 1
+    printf '%s\n' "$1" | /usr/bin/grep -Eq '(^|[[:space:]])cs_name=[^[:space:]]+' || return 1
+    printf '%s\n' "$1" | /usr/bin/grep -Eq '(^|[[:space:]])custom_profile_pending=' && return 1
+    if printf '%s\n' "$1" | /usr/bin/grep -Eq '(^|[[:space:]])cs_name=\(null\)([[:space:]]|$)'; then
+        printf '%s\n' "$1" | /usr/bin/grep -Eq '(^|[[:space:]])custom_profile=/' || return 1
+    fi
     return 0
+}
+
+run_colorspace() {
+    /bin/launchctl asuser "$TARGET_UID" "$OPD_CS_BIN" --uid "$TARGET_UID" "$@" 2>&1
 }
 
 log "starting (default_uid=${OPD_CS_UID} timeout=${OPD_CS_TIMEOUT_S}s settle=${OPD_CS_SETTLE_S}s)"
@@ -80,15 +89,15 @@ if [ "$elapsed" -ge "$OPD_CS_TIMEOUT_S" ]; then
     exit 1
 fi
 
-# Phase 2: Apply Display P3 profile via `launchctl asuser <uid>` with short retry for CoreDisplay init.
+# Phase 2: Ensure Display P3 (or preserve user custom ICC) via `launchctl asuser <uid>` as TARGET_UID.
 attempt=1
 max_attempts=15
 applied=0
 last_out=""
 while [ "$attempt" -le "$max_attempts" ]; do
-    last_out="$(/bin/launchctl asuser "$TARGET_UID" "$OPD_CS_BIN" ensure 2>&1)"
+    last_out="$(run_colorspace ensure)"
     rc=$?
-    if [ "$rc" -eq 0 ] && is_named_valid "$last_out"; then
+    if [ "$rc" -eq 0 ] && is_profile_valid "$last_out"; then
         log "ensure ok on attempt ${attempt}: ${last_out}"
         applied=1
         break
@@ -99,7 +108,7 @@ while [ "$attempt" -le "$max_attempts" ]; do
 done
 
 if [ "$applied" -ne 1 ]; then
-    log "ERROR: failed to enforce Display P3 after ${max_attempts} attempts (last='${last_out}')"
+    log "ERROR: failed to ensure display profile after ${max_attempts} attempts (last='${last_out}')"
     exit 1
 fi
 
@@ -107,16 +116,17 @@ fi
 if [ "$OPD_CS_SETTLE_S" -gt 0 ]; then
     /bin/sleep "$OPD_CS_SETTLE_S"
 fi
-status_out="$(/bin/launchctl asuser "$TARGET_UID" "$OPD_CS_BIN" status 2>&1)"
-if is_named_valid "$status_out"; then
+status_out="$(run_colorspace status)"
+status_rc=$?
+if [ "$status_rc" -eq 0 ] && is_profile_valid "$status_out"; then
     log "verified after ${OPD_CS_SETTLE_S}s settle: ${status_out}"
     exit 0
 fi
 
-log "detected post-settle revert (${status_out}); re-running ensure"
-retry_out="$(/bin/launchctl asuser "$TARGET_UID" "$OPD_CS_BIN" ensure 2>&1)"
+log "detected post-settle revert (rc=${status_rc}: ${status_out}); re-running ensure"
+retry_out="$(run_colorspace ensure)"
 retry_rc=$?
-if [ "$retry_rc" -eq 0 ] && is_named_valid "$retry_out"; then
+if [ "$retry_rc" -eq 0 ] && is_profile_valid "$retry_out"; then
     log "post-settle recovery ok: ${retry_out}"
     exit 0
 fi

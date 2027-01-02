@@ -108,7 +108,7 @@ install_local() {
     echo "==> launchctl print system/${LABEL} (summary):"
     launchctl print "system/${LABEL}" 2>&1 | grep -E 'state =|runs =|last exit code =|path =|program =' || true
     echo "==> opd-colorspace status (gui/501):"
-    launchctl asuser 501 "$BIN_DST" status || true
+    launchctl asuser 501 "$BIN_DST" --uid 501 status || true
     echo "PASS: Installed ${LABEL} LaunchDaemon."
 }
 
@@ -175,7 +175,7 @@ launchctl print system/org.unixnu.opd-colorspace 2>&1 | grep -E "state =|runs =|
 echo "=== /var/log/opd-colorspace.log (tail) ==="
 tail -n 10 /var/log/opd-colorspace.log 2>/dev/null || true
 echo "=== opd-colorspace status ==="
-launchctl asuser 501 /usr/local/bin/opd-colorspace status
+launchctl asuser 501 /usr/local/bin/opd-colorspace --uid 501 status
 '
 
     if [ -n "$sudo_pw" ]; then
