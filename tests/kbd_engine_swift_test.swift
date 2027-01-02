@@ -1036,6 +1036,57 @@ func testFocusSuppressionAndRetapPolicy() {
     ), "Blank-pane tap while suppressed on Field A (>0.85s) must still fall through to Step 3 and suppress distant refocus")
 }
 
+func testKeyboardBackdropSurfacePolicy() {
+    for isDark in [false, true] {
+        for isFloating in [false, true] {
+            let pal = OPDKeyboardPalette.resolve(isDark: isDark, isFloating: isFloating)
+            let normal = OPDKeyboardBackdropSurface.resolveKeyplane(
+                isDark: isDark,
+                isFloating: isFloating,
+                reduceTransparency: false
+            )
+            let opaque = OPDKeyboardBackdropSurface.resolveKeyplane(
+                isDark: isDark,
+                isFloating: isFloating,
+                reduceTransparency: true
+            )
+            check(!normal.usesWindowShadow && !opaque.usesWindowShadow,
+                  "Keyplane panel must NOT enable dynamic NSWindow.hasShadow")
+            check(normal.fill == pal.backdropTint,
+                  "Keyplane fill must match palette.backdropTint directly without HUD-veil alpha compensation")
+            check(abs(opaque.fill.r - pal.backdropTint.r) < 1e-9 &&
+                  abs(opaque.fill.g - pal.backdropTint.g) < 1e-9 &&
+                  abs(opaque.fill.b - pal.backdropTint.b) < 1e-9 &&
+                  abs(opaque.fill.a - 1.0) < 1e-9,
+                  "Reduce Transparency must preserve tint RGB and promote alpha to 1.0")
+            for surf in [normal, opaque] {
+                for c in [surf.fill.r, surf.fill.g, surf.fill.b, surf.fill.a,
+                          surf.border.r, surf.border.g, surf.border.b, surf.border.a] {
+                    check(c.isFinite && c >= 0.0 && c <= 1.0, "Backdrop RGBA channel out of [0,1]: \(c)")
+                }
+                check(surf.border.a > 0.0, "Keyplane border alpha must be positive")
+                if isDark {
+                    check(surf.border.r == 1.0 && surf.border.g == 1.0 && surf.border.b == 1.0,
+                          "Dark keyplane border must be a bright hairline")
+                } else {
+                    check(surf.border.r == 0.0 && surf.border.g == 0.0 && surf.border.b == 0.0,
+                          "Light keyplane border must be a dark hairline for contrast over white windows")
+                }
+            }
+        }
+        for reduceTransparency in [false, true] {
+            let docked = OPDKeyboardBackdropSurface.resolveKeyplane(
+                isDark: isDark, isFloating: false, reduceTransparency: reduceTransparency
+            )
+            let floating = OPDKeyboardBackdropSurface.resolveKeyplane(
+                isDark: isDark, isFloating: true, reduceTransparency: reduceTransparency
+            )
+            check(floating.border.a > docked.border.a,
+                  "Floating keyplane must use a stronger hairline border to separate cleanly without NSWindow.hasShadow")
+        }
+    }
+}
+
 @main
 struct KbdEngineSwiftTestMain {
     static func main() {
@@ -1052,6 +1103,7 @@ struct KbdEngineSwiftTestMain {
         testVariantsAndQuickPath(keys)
         testPresentationModeAndCLISemantics()
         testFocusSuppressionAndRetapPolicy()
-        print("PASS: kbd_engine_swift_test (12/12 suites: defaults + rollover/spacebar + Return release + HID composer + ZH/term/pw guards + flick/swipe-del/mods + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants + presentation/CLI mode semantics + focus dismiss/re-tap/iBeam policy 100% GREEN)")
+        testKeyboardBackdropSurfacePolicy()
+        print("PASS: kbd_engine_swift_test (13/13 suites: defaults + rollover/spacebar + Return release + HID composer + ZH/term/pw guards + flick/swipe-del/mods + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants + presentation/CLI mode semantics + focus dismiss/re-tap/iBeam policy + zero-blur keyplane backdrop policy 100% GREEN)")
     }
 }
