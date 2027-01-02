@@ -1096,8 +1096,10 @@ enum OPDKeyboardLayoutBuilder {
     ) -> [[OPDKeySpec]] {
         let delete = OPDKeySpec(id: "bs", role: .backspace, style: .function, weight: showSideKeys ? 1.45 : 1.24,
                                 sfSymbol: "delete.left")
-        let r1: [OPDKeySpec] = (showSideKeys ? [
-            OPDKeySpec(id: "tab", role: .tab, style: .function, weight: 1.25, sfSymbol: "arrow.right.to.line"),
+        let showPortraitTab = isPortrait && portraitFullKeyboard && showArrows && !compact
+        let tabWeight: CGFloat = showSideKeys ? 1.25 : 0.92
+        let r1: [OPDKeySpec] = ((showSideKeys || showPortraitTab) ? [
+            OPDKeySpec(id: "tab", role: .tab, style: .function, weight: tabWeight, sfSymbol: "arrow.right.to.line"),
         ] : []) + [
             flick("q", 0x14, "q", "Q", "1", OPDHidKey.num1, false, [v("1", OPDHidKey.num1, 0), v("`", OPDHidKey.grave, 0)]),
             flick("w", 0x1A, "w", "W", "2", OPDHidKey.num2, false),
