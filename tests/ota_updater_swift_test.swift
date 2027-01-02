@@ -438,6 +438,17 @@ private func testDeferredCommitAndRollbackStateMachine() {
     receipts.activatePending { _ in expect(false, "Successful activation must not repeat") }
 
     let pending = OPDPendingCommitRecord(release: "v0.3.3", gitSha: "abcd1234", stagedAt: "2026-12-20T00:00:00Z", pendingDir: "/tmp/p", companions: [])
+    let stagedAt = ISO8601DateFormatter().date(from: pending.stagedAt)!
+    expect(pending.stagedDuringBoot(session: "a", bootTime: stagedAt.addingTimeInterval(-30)),
+           "2.3 pending record must survive daemon restart on Stable")
+    expect(!pending.stagedDuringBoot(session: "b", bootTime: stagedAt.addingTimeInterval(30)),
+           "evaluate legacy rollback after a real reboot")
+    var modern = pending
+    modern.stagedBootSession = "a"
+    expect(modern.stagedDuringBoot(session: "a", bootTime: stagedAt.addingTimeInterval(30)),
+           "a clock change must not simulate a reboot")
+    expect(!modern.stagedDuringBoot(session: "b", bootTime: stagedAt.addingTimeInterval(-30)),
+           "a new boot takes precedence over wall time")
 
     // 1. Rebooted into matching new kernel on next slot -> commitNow
     let matchBuild = OPDBuildInfo(release: "v0.3.3", git: "abcd1234", abi: "v1", boot: "esp", espFound: true)
@@ -448,6 +459,11 @@ private func testDeferredCommitAndRollbackStateMachine() {
     // 2. Boot Guard tripped back to stable -> recordRollbackAndKeepOld
     let oldBuild = OPDBuildInfo(release: "v0.3.2", git: "99998888", abi: "v1", boot: "esp", espFound: true)
     let trippedBg = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "stable", pending: false, fails: 2, tripped: true, confirmed: false)
+    if case .recordRollbackAndKeepOld = OPDCommitDecision.evaluate(pending: pending, buildInfo: matchBuild, bootGuard: trippedBg) {
+        // A failed canary may have the same version but a different companion kit.
+    } else {
+        expect(false, "Boot Guard rollback must precede a matching release and git revision")
+    }
     if case .recordRollbackAndKeepOld = OPDCommitDecision.evaluate(pending: pending, buildInfo: oldBuild, bootGuard: trippedBg) {
         // expected
     } else {

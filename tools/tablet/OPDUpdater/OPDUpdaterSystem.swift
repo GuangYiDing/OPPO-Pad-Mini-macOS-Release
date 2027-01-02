@@ -218,10 +218,10 @@ public enum OPDSystemProbe {
     // updater can start while its predecessor still owns the activation receipt.
     static let mutatingCommands: Set<String> = [
         "stage-next", "update-companions", "commit-pending", "promote-stable", "rollback",
-        "init-builder", "reboot", "duo-bar-set",
+        "init-builder", "reboot", "duo-bar-set", "install-daemon",
     ]
 
-    static func lockOperation(_ command: String) throws -> Int32? {
+    static func lockOperation(_ command: String, wait: Bool = false) throws -> Int32? {
         // Even a status or check request can hold an ESP mount when launchd
         // replaces the server. Keep the exclusive lock through the endpoint handoff.
         let reader = command == "status" || command == "check" || command == "duo-bar-get"
@@ -232,7 +232,8 @@ public enum OPDSystemProbe {
         try FileManager.default.createDirectory(at: supportDirURL, withIntermediateDirectories: true)
         let path = supportDirURL.appendingPathComponent("mutation.lock").path
         let mode = reader && command != "duo-bar-get" ? O_SHLOCK : O_EXLOCK
-        let fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | mode | O_NONBLOCK, 0o600)
+        let flags = O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | mode
+        let fd = open(path, wait ? flags : flags | O_NONBLOCK, 0o600)
         if fd < 0 && errno == EWOULDBLOCK {
             throw OPDUpdaterSysError.stateInvalid("Updater busy. Retry after the current operation.")
         }
@@ -263,6 +264,23 @@ public enum OPDSystemProbe {
     public static func isoTimestampNow() -> String {
         let fmt = ISO8601DateFormatter()
         return fmt.string(from: Date())
+    }
+
+    static func bootSession() -> String? {
+        let env = ProcessInfo.processInfo.environment
+        if let guardInfo = env["OPD_OTA_MOCK_BOOT_GUARD"], !guardInfo.isEmpty {
+            return guardInfo + (env["OPD_OTA_MOCK_BUILD_INFO"] ?? "")
+        }
+        return readSysctlString("kern.bootsessionuuid")
+    }
+
+    static func bootTime() -> Date {
+        var tv = timeval()
+        var size = MemoryLayout<timeval>.size
+        if sysctlbyname("kern.boottime", &tv, &size, nil, 0) == 0, tv.tv_sec > 0 {
+            return Date(timeIntervalSince1970: TimeInterval(tv.tv_sec))
+        }
+        return Date().addingTimeInterval(-ProcessInfo.processInfo.systemUptime)
     }
 }
 
@@ -2268,6 +2286,7 @@ public final class OPDUpdaterEngine {
                     release: manifest.release,
                     gitSha: manifest.gitSha,
                     stagedAt: OPDSystemProbe.isoTimestampNow(),
+                    stagedBootSession: OPDSystemProbe.bootSession(),
                     pendingDir: pendingRoot.path,
                     companions: stagedList,
                     companionTrustBindings: manifest.companionTrustBindings
@@ -3227,12 +3246,21 @@ public final class OPDUpdaterEngine {
         let bootGuard = OPDSystemProbe.readBootGuardInfo()
         var state = OPDSystemProbe.loadState()
 
-        let decision = OPDCommitDecision.evaluate(
+        var decision = OPDCommitDecision.evaluate(
             pending: state.pendingCommit,
             buildInfo: buildInfo,
             bootGuard: bootGuard,
             rollbackSnapshot: state.companionRollbackSnapshot
         )
+        // A stale trip can outlive staging. A live canary snapshot on a tripped
+        // Stable boot, however, needs restoration even if the clock went back.
+        let legacyTargetBoot = bootGuard.slot == "next" && !bootGuard.tripped && decision == .commitNow
+        let restoringCanary = bootGuard.slot == "stable" && bootGuard.tripped && state.companionRollbackSnapshot != nil
+        if let pending = state.pendingCommit,
+           pending.stagedBootSession != nil || (!legacyTargetBoot && !restoringCanary),
+           pending.stagedDuringBoot(session: OPDSystemProbe.bootSession(), bootTime: OPDSystemProbe.bootTime()) {
+            decision = .deferUntilTargetBoot
+        }
         switch decision {
         case .noPending:
             if state.pendingReload != nil {
@@ -3241,6 +3269,8 @@ public final class OPDUpdaterEngine {
             }
             return ("no_pending", status())
         case .deferUntilTargetBoot:
+            // Retry activation of the already installed kit independently of the staged one.
+            try activateCommitted(state, onInstalled: onInstalled)
             return ("deferred", status())
         case .restoreSnapshotOnStableRollback(let reason):
             if let snap = state.companionRollbackSnapshot {
@@ -3666,7 +3696,8 @@ public final class OPDUpdaterDaemon {
     public static func runForever(socketPath: String = OPDUpdaterConstants.socketPath) throws -> Never {
         // Boot-time deferred atomic companion switch (or automatic rollback detection)
         do {
-            let lock = try OPDSystemProbe.lockOperation("commit-pending")
+            // The installer holds the lock until launchd has loaded our replacement.
+            let lock = try OPDSystemProbe.lockOperation("commit-pending", wait: true)
             defer { if let lock { close(lock) } }
             let (action, _) = try OPDUpdaterEngine.commitPending()
             fputs("[opd-updaterd] startup commit-pending -> \(action)\n", stderr)
