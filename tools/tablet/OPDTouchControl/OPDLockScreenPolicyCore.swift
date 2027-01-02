@@ -116,6 +116,25 @@ public enum OPDSessionLockSnapshot: Equatable, Sendable {
     }
 }
 
+/// Only the main window and onboarding count as destinations for a Dock click.
+enum OPDControlCenterReopenAction: Equatable {
+    case ignore
+    case useAppKit
+    case showMainWindow
+
+    static func resolve(
+        session: OPDSessionLockSnapshot,
+        curtainLocked: Bool,
+        mainWindowVisible: Bool,
+        onboardingVisible: Bool
+    ) -> Self {
+        guard session == .valid(onConsole: true, screenIsLocked: false), !curtainLocked else {
+            return .ignore
+        }
+        return mainWindowVisible || onboardingVisible ? .useAppKit : .showMainWindow
+    }
+}
+
 /// Frozen lock-screen strategy for a single lock cycle (lock -> unlock).
 public enum OPDLockCycleDecision: String, Equatable, Sendable {
     /// Path 2B: Fast User Switch to LoginWindow for OPDUnlock touch PIN/pattern UI.
