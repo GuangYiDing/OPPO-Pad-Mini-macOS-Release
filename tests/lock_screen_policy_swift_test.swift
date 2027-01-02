@@ -6,6 +6,7 @@
 //   4. Per-cycle freeze, rollback, 1.5 s confirmation timeout & stale cycle reconciliation
 //   5. OPDUnlockControlCard UI presentation closure (daemonReachable / authdbEnabled / toggle visibility)
 //   6. A sleep chosen with the screen on holds the switch to the login window back until the display is back
+//   7. Reopening Control Center from the Dock with persistent overlay windows
 
 import Foundation
 
@@ -27,12 +28,32 @@ struct LockScreenPolicySwiftTest {
         testCycleFreezeRollbackAndReconciliation()
         testUnlockCardPresentation()
         testSleepHoldsTheSwitch()
+        testControlCenterReopen()
 
         if failures > 0 {
             fputs("FAILED: lock_screen_policy_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: lock_screen_policy_swift_test (6/6 suites: preference + session-snapshot + lock-routing + cycle-reconcile + card-ui-state + sleep-hold 100% GREEN)")
+        print("PASS: lock_screen_policy_swift_test (7/7 suites: preference + session-snapshot + lock-routing + cycle-reconcile + card-ui-state + sleep-hold + dock-reopen 100% GREEN)")
+    }
+
+    private static func testControlCenterReopen() {
+        let desktop = OPDSessionLockSnapshot.valid(onConsole: true, screenIsLocked: false)
+        func reopen(_ session: OPDSessionLockSnapshot, curtain: Bool = false,
+                    main: Bool = false, onboarding: Bool = false) -> OPDControlCenterReopenAction {
+            OPDControlCenterReopenAction.resolve(
+                session: session, curtainLocked: curtain, mainWindowVisible: main, onboardingVisible: onboarding
+            )
+        }
+
+        check(reopen(desktop) == .showMainWindow, "corner masks alone must not swallow a Dock click")
+        check(reopen(desktop, main: true) == .useAppKit, "an open window keeps its selected settings page")
+        check(reopen(desktop, onboarding: true) == .useAppKit, "keep the current onboarding step")
+        check(reopen(desktop, curtain: true) == .ignore, "the curtain can cover an unlocked Aqua session")
+        check(reopen(.valid(onConsole: true, screenIsLocked: true)) == .ignore, "native lock blocks reopen")
+        check(reopen(.valid(onConsole: false, screenIsLocked: false)) == .ignore, "ignore inactive sessions")
+        check(reopen(.unknown) == .ignore, "an unreadable session must not open desktop settings")
+        check(reopen(desktop, curtain: true, main: true) == .ignore, "a locked session takes precedence")
     }
 
     private static func testSleepHoldsTheSwitch() {

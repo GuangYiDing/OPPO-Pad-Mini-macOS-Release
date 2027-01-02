@@ -11,6 +11,7 @@ import SwiftUI
 enum OPDControlCenterSection: String, CaseIterable, Identifiable {
     case overview
     case touch
+    case sideDock
     case keyboard
     case unlock
     case display
@@ -24,6 +25,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return OPDL10n.s(en: "Hardware Overview", zh: "硬件总览")
         case .touch:    return OPDL10n.s(en: "Touch & Gestures", zh: "触控与手势")
+        case .sideDock: return OPDL10n.s(en: "Camera-Side Bar", zh: "摄像头侧边栏")
         case .keyboard: return OPDL10n.s(en: "Virtual Keyboard", zh: "虚拟键盘")
         case .unlock:   return OPDL10n.s(en: "Face & Touch Unlock", zh: "面容与触控解锁")
         case .display:  return OPDL10n.s(en: "Display & Sensors", zh: "显示与传感")
@@ -37,6 +39,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "gauge.with.dots.needle.67percent"
         case .touch:    return "hand.point.up.left.and.text"
+        case .sideDock: return "sidebar.right"
         case .keyboard: return "keyboard"
         case .unlock:   return "faceid"
         case .display:  return "display"
@@ -258,6 +261,9 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
             return NSHostingController(rootView: AnyView(OPDHardwareMonitorView(telemetry: telemetry)))
         case .touch:
             return NSHostingController(rootView: AnyView(OPDTouchSettingsView(store: store, kbd: kbd)))
+        case .sideDock:
+            let layout = store.windowLayout
+            return NSHostingController(rootView: AnyView(OPDSideDockSettings(dock: layout.sideDock, layout: layout)))
         case .keyboard:
             return NSHostingController(rootView: AnyView(OPDKeyboardSettingsView(
                 store: store,
@@ -323,6 +329,10 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
                     self.presentDiagExportSheet()
                 }
             }
+    }
+
+    func reopen() {
+        show(section: window?.isMiniaturized == true ? currentSection : .overview)
     }
 
     func show(section: OPDControlCenterSection) {

@@ -164,6 +164,65 @@ class Probe(unittest.TestCase):
             )
             self.assertNotEqual(k8, k9, "Gate C cache key must invalidate when files appear in forbidden patch dirs")
 
+    def test_dpu_rollback_and_display_flips_watched_files_complete(self):
+        self.assertTrue(
+            hasattr(audit, "_dpu_rollback_watched_files") and hasattr(audit, "_display_flips_watched_files"),
+            "preflight_audit must expose watched-file helpers for test_dpu_rollback and test_display_flips",
+        )
+        rollback_watched = {p.resolve() for p in audit._dpu_rollback_watched_files(audit.ROOT)}
+        for rel in (
+            "tests/dpu_rollback_host_test.cpp",
+            "board/opd2515/package/Opd2515DpuProbe.cpp",
+            "board/opd2515/package/Opd2515DispGate.h",
+            "board/opd2515/package/Opd2515DisplayProto.h",
+            "board/opd2515/package/Opd2515DuoBarProto.h",
+            "board/opd2515/package/Opd2515DpWide.h",
+            "board/opd2515/package/Opd2515Dp.h",
+            "board/opd2515/package/Opd2515DpProto.h",
+        ):
+            self.assertIn((audit.ROOT / rel).resolve(), rollback_watched, f"test_dpu_rollback missing {rel}")
+
+        flips_watched = {p.resolve() for p in audit._display_flips_watched_files(audit.ROOT)}
+        for rel in (
+            "board/opd2515/package/Opd2515DpuProbe.cpp",
+            "board/opd2515/package/Opd2515DispCold.cpp",
+            "tests/aod_host_test.cpp",
+            "board/opd2515/package/Opd2515AodProto.h",
+            "board/opd2515/package/Opd2515DispGate.h",
+            "board/opd2515/package/Opd2515DisplayProto.h",
+            "board/opd2515/package/Opd2515DuoBarProto.h",
+        ):
+            self.assertIn((audit.ROOT / rel).resolve(), flips_watched, f"test_display_flips missing {rel}")
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            for rel in (
+                "board/opd2515/package/Opd2515DisplayProto.h",
+                "board/opd2515/package/Opd2515DispCold.cpp",
+                "board/opd2515/package/Opd2515AodProto.h",
+                "tests/aod_host_test.cpp",
+            ):
+                p = ws / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("// v1\n", encoding="utf-8")
+
+            rk0 = audit._compute_cache_key("test_dpu_rollback", audit._dpu_rollback_watched_files(ws), [])
+            (ws / "board/opd2515/package/Opd2515DisplayProto.h").write_text("// v2\n", encoding="utf-8")
+            rk1 = audit._compute_cache_key("test_dpu_rollback", audit._dpu_rollback_watched_files(ws), [])
+            self.assertNotEqual(rk0, rk1, "test_dpu_rollback cache key must invalidate on Opd2515DisplayProto.h")
+
+            fk0 = audit._compute_cache_key("test_display_flips", audit._display_flips_watched_files(ws), [])
+            for rel in (
+                "board/opd2515/package/Opd2515DispCold.cpp",
+                "board/opd2515/package/Opd2515AodProto.h",
+                "tests/aod_host_test.cpp",
+                "board/opd2515/package/Opd2515DisplayProto.h",
+            ):
+                (ws / rel).write_text(f"// updated {rel}\n", encoding="utf-8")
+                fk_next = audit._compute_cache_key("test_display_flips", audit._display_flips_watched_files(ws), [])
+                self.assertNotEqual(fk0, fk_next, f"test_display_flips cache key must invalidate on {rel}")
+                fk0 = fk_next
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

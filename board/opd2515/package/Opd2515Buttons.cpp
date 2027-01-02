@@ -42,6 +42,7 @@ void opd2515_kbd_set_keepalive(uint32_t sec);
 uint32_t opd2515_kbd_get_keepalive(void);
 void opd2515_dpu_step_backlight(int deltaPct);
 void opd2515_touch_set_sleep(int sleep);
+void opd2515_duobar_cancel_touch(void);
 void opd2515_touch_post_lock_action(void);
 int  opd2515_touch_ctrl_active(void);
 int  opd2515_sensors_get_telemetry(int32_t accel[3], int8_t *orient, uint8_t *alsOn,
@@ -355,6 +356,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
             opd2515_hid_key_tap(0x09u, 0x14u); // Fallback Ctrl+Cmd+Q lock screen
         }
         opd2515_touch_set_sleep(1);
+        opd2515_duobar_cancel_touch();
         panelOk = opd2515_dpu_panel_transition(true, epoch);
         opd2515_sensors_set_sleep(1);      // Pause continuous IMU/ALS streams while screen is off (Hall stays active)
         opd2515_penchg_set_screen_on(0);   // Switch MT5806 to slow scan while screen is off

@@ -492,6 +492,30 @@ struct DisplayScaleSwiftTest {
             current: OPDDisplayModeCandidate(width: 1260, height: 840, pixelWidth: 2520, pixelHeight: 1680, refreshRate: 144),
             target: legacyMode(144)
         ) == true, "size mismatch must always trigger reapply even if Hz matches")
+
+        let portraitCrop = OPDDisplayModeCandidate(width: 640, height: 914, pixelWidth: 1680, pixelHeight: 2400, refreshRate: 120)
+        check(OPDDisplayScaleCore.selectedPreset(for: portraitCrop) == 2.625, "cropped native backing")
+        check(OPDDisplayScaleCore.selectBestHiDpiModeIndex(
+            candidates: [portraitCrop], targetWidth: 640, targetHeight: 960, preferredRefreshRate: 144
+        ) == 0, "portrait native crop must survive rotation")
+        // Duo hardware-cropped built-in panel (1680x2400 -> 1200x840 / 960x672 / 914x640)
+        let duoLandscapeModes: [OPDDisplayModeCandidate] = [
+            OPDDisplayModeCandidate(width: 1200, height: 840, pixelWidth: 1200, pixelHeight: 840, refreshRate: 144.0), // 1x decoy
+            OPDDisplayModeCandidate(width: 1200, height: 840, pixelWidth: 2400, pixelHeight: 1680, refreshRate: 120.0), // 1: 2.0x 120Hz
+            OPDDisplayModeCandidate(width: 1200, height: 840, pixelWidth: 2400, pixelHeight: 1680, refreshRate: 144.0), // 2: 2.0x 144Hz
+            OPDDisplayModeCandidate(width: 960,  height: 672, pixelWidth: 1920, pixelHeight: 1344, refreshRate: 120.0), // 3: 2.5x 120Hz
+            OPDDisplayModeCandidate(width: 960,  height: 672, pixelWidth: 1920, pixelHeight: 1344, refreshRate: 144.0), // 4: 2.5x 144Hz
+            OPDDisplayModeCandidate(width: 914,  height: 640, pixelWidth: 1828, pixelHeight: 1280, refreshRate: 144.0), // 5: 2.625x 144Hz
+        ]
+        check(OPDDisplayScaleCore.selectBestHiDpiModeIndex(
+            candidates: duoLandscapeModes, targetWidth: 1260, targetHeight: 840, preferredRefreshRate: 144.0
+        ) == 2, "Duo 2.0x landscape must resolve 1260x840 -> 1200x840 @144Hz")
+        check(OPDDisplayScaleCore.selectBestHiDpiModeIndex(
+            candidates: duoLandscapeModes, targetWidth: 1008, targetHeight: 672, preferredRefreshRate: 120.0
+        ) == 3, "Duo 2.5x landscape must resolve 1008x672 -> 960x672 @120Hz")
+        check(OPDDisplayScaleCore.selectBestHiDpiModeIndex(
+            candidates: duoLandscapeModes, targetWidth: 960, targetHeight: 640, preferredRefreshRate: 144.0
+        ) == 5, "Duo 2.625x landscape must resolve 960x640 -> 914x640 @144Hz (not 960x672)")
     }
 
     private static func testDetectFactor() {

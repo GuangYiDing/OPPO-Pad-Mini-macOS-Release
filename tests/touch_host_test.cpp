@@ -1478,6 +1478,28 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
         assert(h.seqTag == rdLe16(colZero + 14u));
     }
 
+    // Both reset header paths cancel all HID slots, even with no sampled contacts.
+    {
+        TouchPublisher publisher;
+        assert(publisher.sample(0, 0, 0) == TouchDelivery::Idle);
+        assert(publisher.sample(1, 0, 1) == TouchDelivery::Sample);
+        assert(publisher.reset() == TouchDelivery::CancelOnly);
+        assert(publisher.sample(0, 0, 1) == TouchDelivery::Idle);
+        assert(publisher.sample(0, 0, 0, false) == TouchDelivery::Idle);
+        assert(publisher.sample(0, 0, 0) == TouchDelivery::Sample);
+        assert(publisher.sample(0, 0, 0) == TouchDelivery::Idle);
+        // A measured cancellation can have the same mask as a reset.
+        assert(publisher.sample(0, 0x1f, 5) == TouchDelivery::Sample);
+        assert(publisher.sample(2, 0, 2) == TouchDelivery::Sample);
+        assert(publisher.sample(1, 2, 2) == TouchDelivery::Sample);
+        assert(publisher.sample(0, 0, 0) == TouchDelivery::Sample);
+        assert(publisher.sample(0, 0, 0) == TouchDelivery::Idle);
+        assert(publisher.reset() == TouchDelivery::CancelOnly);
+        assert(publisher.sample(1, 0, 1) == TouchDelivery::Sample);
+        assert(publisher.sample(0, 1, 1) == TouchDelivery::CancelOnly);
+        assert(publisher.sample(0, 0, 0) == TouchDelivery::Sample);
+    }
+
     // 19d. GT9966 IC reset status classification (@ 0x10274)
     {
         assert(classifyGoodixResetEvent(nullptr).kind == kGoodixResetNone);
@@ -1702,6 +1724,14 @@ static void testPointerFirstOncePerTouch() {
     assert(!pointerFirst(p, 1u, false) && !pointerFirst(p, 1u, true));       // kept from macOS when it landed: not later either
     assert(!pointerFirst(p, 0u, true) && pointerFirst(p, 1u, true));
     assert(!pointerFirst(p, 1u, false) && !pointerFirst(p, 0u, false) && pointerFirst(p, 1u, true));   // lifted while a pen was near: the next tap counts
+
+    // A visible Duo bar and a separate pointer move on landing can consume
+    // the desktop click. Hiding the bar mid-touch must not create a new move.
+    assert(!pointerFirst(p, 0u, true, true));
+    assert(!pointerFirst(p, 1u, true, true));
+    assert(!pointerFirst(p, 1u, true, false));
+    assert(!pointerFirst(p, 0u, true, false));
+    assert(pointerFirst(p, 1u, true, false));
 }
 
 // Suite 23: Curtain Lock edge-gesture suppression preserves full 1:1 bottom-bezel direct touch
@@ -1776,6 +1806,16 @@ static void testRotationAnimationDefaultOffPolicy() {
 }
 
 int main() {
+    volatile uint32_t mouseGeneration = 1u;
+    const uint32_t releaseGeneration = mouseGeneration;
+    opd2515_touch::advanceMouseMode(mouseGeneration, 2u, 2u);
+    assert(opd2515_touch::currentMouseFrame(releaseGeneration, mouseGeneration, 2u));
+    opd2515_touch::advanceMouseMode(mouseGeneration, 2u, 4u);
+    opd2515_touch::advanceMouseMode(mouseGeneration, 4u, 2u);
+    assert(!opd2515_touch::currentMouseFrame(releaseGeneration, mouseGeneration, 2u));
+    assert(opd2515_touch::currentMouseFrame(1, 1, 2));
+    assert(!opd2515_touch::currentMouseFrame(1, 2, 4));
+    assert(!opd2515_touch::currentMouseFrame(1, 3, 2));
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
     testClampingAndDescriptorLayout();

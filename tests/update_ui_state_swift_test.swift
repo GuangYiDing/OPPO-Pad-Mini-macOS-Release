@@ -140,6 +140,15 @@ private func testPrimaryActionsAndBlockers() {
     expect(snapFallback.canInstallOssOnly && snapFallback.ossOnlyBytes == 4_200_000, "builder_not_ready with signed companions must enable ossOnly fallback")
     expect(snapFallback.canInitBuilder, "builder_not_ready-only blocker must enable 1-click init-builder CTA")
 
+    // The last released daemon predates slot-checked camera-side bar writes.
+    var legacyBarDaemon = stOldDaemon
+    legacyBarDaemon.updaterVersion = "2.3.0"
+    let legacyBar = OPDUpdateUIStateMachine.deriveSnapshot(status: legacyBarDaemon, checkResult: nil, phase: .idle)
+    expect(legacyBar.daemonNeedsUpgrade, "offer an upgrade for 2.3.0 without checked bar writes")
+    legacyBarDaemon.updaterVersion = OPDUpdaterConstants.updaterVersion
+    let pairedBar = OPDUpdateUIStateMachine.deriveSnapshot(status: legacyBarDaemon, checkResult: nil, phase: .idle)
+    expect(!pairedBar.daemonNeedsUpgrade, "the bundled daemon should clear the upgrade banner")
+
     // 5. Fresh install: daemon not installed yet (real probe returns daemonReachable=false with current updaterVersion)
     let stFreshInstall = OPDUpdaterStatus(
         updaterVersion: OPDUpdaterConstants.updaterVersion,

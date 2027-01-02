@@ -6,6 +6,7 @@ import Carbon.HIToolbox
 @MainActor
 protocol OPDTouchConsumer: AnyObject {
     var requested: Bool { get }
+    var needsTouchFrames: Bool { get }
     var needsPointerAccess: Bool { get }
     var settingsChanged: (() -> Void)? { get set }
     func update(available: Bool, directTouch: Bool, trusted: Bool)
@@ -83,12 +84,13 @@ final class OPDTouchSession: NSObject {
         trusted = AXIsProcessTrusted()
         listenAccess = pointerAccess
         let screen = opdBuiltinNSScreen(displayID: bridge.builtinDisplayID)
-        let available = started && !protected && trusted && screen?.frame.isEmpty == false
+        // The side dock can still open the keyboard and settings before AX access is granted.
+        let sessionAvailable = started && !protected && screen?.frame.isEmpty == false
         for consumer in consumers {
-            consumer.update(available: available, directTouch: directTouch, trusted: trusted)
+            consumer.update(available: sessionAvailable, directTouch: directTouch, trusted: trusted)
         }
-        guard available, directTouch, let frame = screen?.frame, !frame.isEmpty,
-              consumers.contains(where: { $0.requested }) else {
+        guard sessionAvailable, trusted, directTouch, let frame = screen?.frame, !frame.isEmpty,
+              consumers.contains(where: { $0.needsTouchFrames }) else {
             bridge.onDirectTouchFrame = nil
             touching = false
             waitForLift = false
@@ -108,7 +110,7 @@ final class OPDTouchSession: NSObject {
                 OPDTouchPoint(id: contact.contactID, position: CGPoint(
                     x: frame.minX + contact.x * frame.width, y: frame.maxY - contact.y * frame.height))
             }
-            for consumer in self.consumers where consumer.requested { consumer.receive(points, in: frame) }
+            for consumer in self.consumers where consumer.needsTouchFrames { consumer.receive(points, in: frame) }
         }
     }
 

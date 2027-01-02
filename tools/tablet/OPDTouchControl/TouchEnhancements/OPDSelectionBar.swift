@@ -44,10 +44,12 @@ final class OPDSelectionBar: ObservableObject, OPDTouchConsumer {
         }
     }
 
+    var needsTouchFrames: Bool { requested }
+
     func update(available: Bool, directTouch: Bool, trusted: Bool) {
         self.directTouch = directTouch
         if self.trusted != trusted { self.trusted = trusted }
-        let wantsSelection = available && requested
+        let wantsSelection = available && trusted && requested
         if wantsSelection != observingSelection {
             observingSelection = wantsSelection
             if wantsSelection {

@@ -96,7 +96,7 @@ final class OPDFocusMonitor {
     /// SecurityAgent (unsafe/hang-prone at lock).
     var onLockFieldDoubleTap: (() -> Void)?
     private var wasScreenLocked: Bool = false
-    private var wasSessionScreenLocked: Bool = false
+    private var unlockWatch = DuoNativeUnlockWatch()
     // Lock-screen field-tap tracking for OPDLockFieldGesture classification.
     private var lockFieldLastTapAt: CFTimeInterval?
     private var lockFieldLastTapLoc: NSPoint?
@@ -736,22 +736,17 @@ final class OPDFocusMonitor {
     private func checkSecureInputTransition(trigger: String) {
         let nowSecure = IsSecureEventInputEnabled()
         let snapshot = currentSessionLockSnapshot()
-        let prevCGLocked = wasSessionScreenLocked
+        let prevCGLocked = unlockWatch.wasLocked
         let isValidOnConsole: Bool
         let isCGLocked: Bool
         switch snapshot {
         case .valid(let onConsole, let screenIsLocked):
             isValidOnConsole = onConsole
             isCGLocked = screenIsLocked
-            if onConsole {
-                wasSessionScreenLocked = screenIsLocked
-                if prevCGLocked && !screenIsLocked {
-                    onScreenUnlockedDetected?()
-                }
-            } else {
-                // Session switched off-console (e.g. Path 2B LoginWindow); do not synthesize an
-                // Aqua unlock here—returning to console resets via sessionDidBecomeActiveNotification.
-                wasSessionScreenLocked = false
+            if unlockWatch.shouldReconcile(
+                onConsole: onConsole, locked: screenIsLocked, nativeHosted: keyboard?.isInNativeLockScreen == true
+            ) {
+                onScreenUnlockedDetected?()
             }
             // Reconcile any timed-out `.pending` native cycle (after an `.unknown` 1.5 s check)
             // or stale `.confirmed` native cycle (fast unlock between 500 ms polls + dropped unlock).

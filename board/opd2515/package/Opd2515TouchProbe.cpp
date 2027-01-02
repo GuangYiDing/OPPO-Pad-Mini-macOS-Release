@@ -89,6 +89,7 @@ volatile uint64_t opd2515_touch_capture_abs = 0;
 volatile uint32_t opd2515_touch_max_x = 1680;
 volatile uint32_t opd2515_touch_max_y = 2520;
 static volatile uint32_t gTouchSleeping = 0;
+static volatile uint32_t gTouchSleepCancel = 0;
 // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen (Opd2515TouchTap.h).
 volatile uint32_t opd2515_touch_tap_wake = 1u;   // s6 tune touch.wake
 // Without that the controller sleeps while the screen is dark; 0 = it is only not read.
@@ -102,12 +103,15 @@ static void tapLineFell(void) {                  // primary interrupt, arm or re
 // The last core asks before it waits: the line fell, but the touch thread did not get to run any more.
 int opd2515_touch_tap_pending(void) { return __atomic_load_n(&gTapLine, __ATOMIC_ACQUIRE) != __atomic_load_n(&gTapDone, __ATOMIC_ACQUIRE) ? 1 : 0; }
 void opd2515_touch_set_sleep(int sleep) {
+    if (sleep) {
+        __atomic_store_n(&gTouchSleepCancel, 1u, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
     if (!sleep) thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)));   // tapWait()
 }
-static void (*volatile gTouchHidSink)(void *) = nullptr;
+static opd2515_touch::TouchSink volatile gTouchHidSink = nullptr;
 static void *volatile gTouchHidCtx = nullptr;
-void opd2515_touch_set_sink(void (*sink)(void *), void *ctx) {
+void opd2515_touch_set_sink(opd2515_touch::TouchSink sink, void *ctx) {
     gTouchHidCtx = ctx;
     __atomic_store_n(&gTouchHidSink, sink, __ATOMIC_RELEASE);
 }
@@ -713,6 +717,7 @@ struct GoodixSession {
     uint64_t lastFrameAbs = 0;
     opd2515_touch::HbpEngineState hbp = {};
     opd2515_touch::HbpFrameOutput hbpOut = {};
+    opd2515_touch::TouchPublisher publisher;
     int32_t  recBuf[kMaxTaxels] = {};
     opd2515_touch::TapWatch tap;
     opd2515_touch::PenSetup pen;
@@ -748,7 +753,7 @@ static volatile int32_t  gThresh         = 120; // detection threshold (~6x abov
 static volatile int32_t  gSign           = -1;  // -1=(base-raw) confirmed on BOE XN254 GT9966; 0=auto, +1=(raw-base)
 static volatile uint32_t gLayout         = 0;   // 0=32x48 (row=0..31->X, col=0..47->Y), 1=48x32 (row=0..47->Y, col=0..31->X)
 static volatile uint32_t gSmooth         = 2;   // EMA weight / 8 (0=raw, 2=25% prev + 75% new)
-static volatile uint32_t gCmrMode        = 2;   // common-mode rejection: 0=off, 1=row, 2=row+col, 3=row by its shape+col (Opd2515TouchLine.h)
+static volatile uint32_t gCmrMode        = opd2515_touch::kDefaultCmrMode;
 static volatile uint32_t gRecalReq       = 0;
 static volatile uint32_t gPenTrace       = 0;
 static volatile uint32_t gPenTraceAll    = 0;
@@ -1073,7 +1078,7 @@ static int opd2515TouchUsbconCmd(const char *line) {
             "\r\n[touch] commands:\r\n"
             "  touch status | heatmap | cal - status, top taxels, recalibrate baseline\r\n"
             "  touch thresh <N>             - detection threshold (default 120)\r\n"
-            "  touch cmr <0..3>             - common-mode rejection (default 2=row+col, 3=row by its shape+col)\r\n"
+            "  touch cmr <0..3>             - common-mode rejection (2=row+col, default 3=row by its shape+col)\r\n"
             "  touch sign <0|1|-1>          - -1=base-raw (default), 1=raw-base, 0=auto\r\n"
             "  touch layout <0|1>           - 0=32x48 (r->X,c->Y), 1=48x32 (c->X,r->Y)\r\n"
             "  touch smooth <0..7>          - EMA smoothing weight / 8 (default 2)\r\n"
@@ -2285,6 +2290,7 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
             opd2515_touch_hid_stylus(0u, lastPenX, lastPenY, 0u, 0, 0, resetAbs);
         }
         // Cancel any active HID touch slots immediately so an IC/WDT reset never leaves a stuck finger.
+        // If HID is currently closed, TouchPublisher retains cancelPending until the first sample after re-enable.
         opd2515_touch_seq = opd2515_touch_seq + 1u;
         __asm__ volatile("dmb ish" ::: "memory");
         opd2515_touch_capture_abs = resetAbs;
@@ -2293,10 +2299,11 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
         __asm__ volatile("dmb ish" ::: "memory");
         opd2515_touch_seq = opd2515_touch_seq + 1u;
         gLastCnt = 0u;
-        if (gHidEnable && native_legacy_retirement_calls > 0) {
-            if (void (*sink)(void *) = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
-                sink(gTouchHidCtx);
-            }
+        const bool hidEnabled = gHidEnable && native_legacy_retirement_calls > 0;
+        const auto sink = hidEnabled ? __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE) : nullptr;
+        const auto delivery = s->publisher.reset(sink != nullptr);
+        if (sink && delivery != opd2515_touch::TouchDelivery::Idle) {
+            sink(gTouchHidCtx, delivery);
         }
         return true;
     }
@@ -2567,11 +2574,40 @@ void touchBringupThread(void *, wait_result_t) {
 
     // 11. Poll the live matrix and service queued console actions on this
     // SPI thread. Keep console and stylus scratch off the main stack frame.
-    uint32_t prevCount = 0;
     uint32_t moveSeq = 0;
     bool desktopRecalDone = false;
+    auto cancelPendingSleepTouch = [s]() {
+        if (__atomic_exchange_n(&gTouchSleepCancel, 0u, __ATOMIC_ACQ_REL) == 0u) return;
+        const uint64_t cancelAbs = mach_absolute_time();
+        const bool hadStylus = gStylusFilter.active || gStylusLastInR != 0u || gStylusLastTip != 0u;
+        const uint16_t lastPenX = static_cast<uint16_t>(gStylusLastX);
+        const uint16_t lastPenY = static_cast<uint16_t>(gStylusLastY);
+        opd2515_touch::resetHbpTracks(s->hbp);
+        gStylusFilter.reset();
+        gStylusLastInR = 0u;
+        gStylusLastTip = 0u;
+        const bool hidEnabled = gHidEnable && native_legacy_retirement_calls > 0;
+        if (hadStylus && hidEnabled) {
+            gStylusEmitCnt = gStylusEmitCnt + 1u;
+            opd2515_touch_hid_stylus(0u, lastPenX, lastPenY, 0u, 0, 0, cancelAbs);
+        }
+        opd2515_touch_seq = opd2515_touch_seq + 1u;
+        __asm__ volatile("dmb ish" ::: "memory");
+        opd2515_touch_capture_abs = cancelAbs;
+        opd2515_touch_count = 0u;
+        opd2515_touch_cancel_mask = 0x1fu;
+        __asm__ volatile("dmb ish" ::: "memory");
+        opd2515_touch_seq = opd2515_touch_seq + 1u;
+        gLastCnt = 0u;
+        const auto sink = hidEnabled ? __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE) : nullptr;
+        const auto delivery = s->publisher.reset(sink != nullptr);
+        if (sink && delivery != opd2515_touch::TouchDelivery::Idle) {
+            sink(gTouchHidCtx, delivery);
+        }
+    };
     for (;;) {
         if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
+            cancelPendingSleepTouch();
             if (opd2515_touch_tap_wake == 0u && opd2515_touch_dark_sleep == 0u && s->tap.is == opd2515_touch::kRunning) {
                 IOSleep(200);
                 continue;
@@ -2580,6 +2616,7 @@ void touchBringupThread(void *, wait_result_t) {
             tapWait(*s);
             continue;
         }
+        cancelPendingSleepTouch();
         tapLit(*s);
         if (s->tap.is != opd2515_touch::kRunning) {   // it does not answer: nothing to read, the next look resets it again
             IOSleep(4);
@@ -2714,7 +2751,7 @@ void touchBringupThread(void *, wait_result_t) {
             s->baseReady = false;
             s->baseCount = 0;
             s->downStreak = 0;
-            prevCount = 0;
+            s->publisher = {};
             memset(s->baseFp, 0, sizeof(s->baseFp));
             opd2515_touch::resetHbpTracks(s->hbp);
             IOLog("OPD2515-TOUCH: desktop active (retire=%u) -> auto-recalibrating 32x48 baseline\n",
@@ -2809,7 +2846,6 @@ void touchBringupThread(void *, wait_result_t) {
             gHbpProtoVer = static_cast<uint32_t>(ph.proto);
             if (ph.hasReset) {
                 if (handleGoodixResetFlag(s)) {
-                    prevCount = 0u;
                     IOSleep(10);
                     continue;
                 }
@@ -2902,7 +2938,6 @@ void touchBringupThread(void *, wait_result_t) {
             }
             if (fh.hasReset) {
                 if (handleGoodixResetFlag(s)) {
-                    prevCount = 0u;
                     IOSleep(10);
                 }
                 continue;
@@ -3135,7 +3170,13 @@ void touchBringupThread(void *, wait_result_t) {
         const uint32_t valid = s->hbpOut.count;
         const uint32_t cancelMask = s->hbpOut.cancelMask;
 
-        if (valid > 0u || prevCount > 0u || cancelMask != 0u) {
+        // Wait for the first desktop frame so boot-text OLED noise cannot interrupt auto-login.
+        // Only consume a pending post-reset lift if the HID sink can receive it.
+        const bool hidEnabled = gHidEnable && native_legacy_retirement_calls > 0;
+        const auto sink = hidEnabled ? __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE) : nullptr;
+        const uint32_t prevCount = s->publisher.prevCount;
+        const auto delivery = s->publisher.sample(valid, cancelMask, s->hbpOut.activeInternalCount, sink != nullptr);
+        if (delivery != opd2515_touch::TouchDelivery::Idle) {
             gTouchEvents = gTouchEvents + 1;
             gTouchValid = gTouchValid + 1;
             gLastCnt = valid;
@@ -3160,13 +3201,7 @@ void touchBringupThread(void *, wait_result_t) {
             __asm__ volatile("dmb ish" ::: "memory");
             opd2515_touch_seq = opd2515_touch_seq + 1;
 
-            // Gate live HID dispatch until WindowServer has presented at least 1 desktop frame
-            // so boot-text OLED scan noise never interrupts macOS auto-login.
-            if (gHidEnable && native_legacy_retirement_calls > 0) {
-                if (void (*sink)(void *) = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
-                    sink(gTouchHidCtx);
-                }
-            }
+            if (sink) sink(gTouchHidCtx, delivery);
 
             uint32_t rl = gRawLog;
             if (rl >= 1 && gLogBudget > 0 && (valid != prevCount || cancelMask != 0u || (valid > 0u && (++moveSeq % 6u) == 0))) {
@@ -3181,11 +3216,8 @@ void touchBringupThread(void *, wait_result_t) {
                     sm8845_usbcon_printf("[touch] FINGER UP (n=0 cm=0x%x)\r\n", cancelMask);
                 }
             }
-            prevCount = valid;
-        } else {
-            if (gHidEnable && native_legacy_retirement_calls > 0) {
-                opd2515_touch_hid_tick();
-            }
+        } else if (hidEnabled) {
+            opd2515_touch_hid_tick();
         }
         // Wake up ~2 ms before the next 120 Hz (8333 us) frame boundary anchored to spiT0 so
         // the 20 us short-header poll catches the very moment GT9966 raises 0x80!

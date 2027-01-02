@@ -2,10 +2,11 @@
 import Cocoa
 import QuartzCore
 import Carbon.HIToolbox
+import SwiftUI
 
 // MARK: - Non-Activating Floating Panel (Instant Pass-Through Dismiss on Scroll/Gesture)
 
-final class OPDTouchOverlayPanel: NSPanel {
+class OPDTouchOverlayPanel: NSPanel {
     var onScrollOrGestureInterrupt: (() -> Void)?
 
     override var canBecomeKey: Bool { false }
@@ -160,4 +161,11 @@ class OPDOverlayButton: NSView {
             onTap?()
         }
     }
+}
+
+/// NSHostingView subclass for non-activating overlay panels: the first click
+/// lands on the content instead of being consumed to activate the panel.
+/// Without this the first tap on a freshly ordered-front panel is swallowed.
+final class OPDOverlayHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

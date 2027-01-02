@@ -970,4 +970,21 @@ inline void faultNone(FaultRun &run) {
     if (run.row != 0u && ++run.clean >= kFaultClean) run.row = 0u;
 }
 
+// ============================================================================
+// 10. Direct Scan-Out Normal Rollback Handoff State
+// ============================================================================
+// When a normal (non-emergency) rollback times out waiting for an in-flight
+// VBlank ISR callback to exit, new submissions are closed immediately while
+// SMMU translation remains active and the caller must NOT drop to CPU copies
+// until a retry finishes handing the pipes back to the boot framebuffer.
+enum class DirectUndoState : uint8_t {
+    Idle     = 0u,
+    Pending  = 1u,
+    Complete = 2u,
+};
+
+inline bool directFlipFallsBackToCpu(bool flipAccepted, bool undoPending) {
+    return !flipAccepted && !undoPending;
+}
+
 } // namespace opd2515_disp

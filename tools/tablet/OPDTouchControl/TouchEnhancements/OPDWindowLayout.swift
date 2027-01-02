@@ -14,7 +14,10 @@ final class OPDWindowLayout: ObservableObject, OPDTouchConsumer {
     }
     @Published private(set) var trusted = AXIsProcessTrusted()
     var settingsChanged: (() -> Void)?
-    var requested: Bool { tilingEnabled }
+    let sideDock: OPDSideDockController
+    var requested: Bool { tilingEnabled || sideDock.desktopRequested }
+    var needsTouchFrames: Bool { tilingEnabled }
+    private var pullEnabled = false
     let needsPointerAccess = false
     private let fullScreenManager = FullScreenManager()
     private lazy var fullScreenHandle = FullScreenHandleController()
@@ -22,6 +25,12 @@ final class OPDWindowLayout: ObservableObject, OPDTouchConsumer {
     private var previewObserver: NSObjectProtocol?
 
     init() {
+        let isLoginWindow = (geteuid() < 500)
+        if !isLoginWindow {
+            OPDSideDockDefaults.prepare(.standard)
+        }
+        sideDock = OPDSideDockController(isLoginWindowSession: isLoginWindow)
+        sideDock.settingsChanged = { [weak self] in self?.settingsChanged?() }
         fullScreenManager.onStateChanged = { [weak self] snapshot in
             self?.fullScreenHandle.update(for: snapshot)
         }
@@ -32,21 +41,24 @@ final class OPDWindowLayout: ObservableObject, OPDTouchConsumer {
 
     func update(available: Bool, directTouch: Bool, trusted: Bool) {
         if self.trusted != trusted { self.trusted = trusted }
-        let enabled = available && directTouch && tilingEnabled
-        guard enabled != fullScreenManager.isEnabled else { return }
-        fullScreenManager.isEnabled = enabled
-        if !enabled {
+        let showDock = available && sideDock.desktopRequested
+        pullEnabled = available && trusted && directTouch && tilingEnabled
+        if !showDock { sideDock.stop() }
+        fullScreenManager.isEnabled = trusted && (showDock || pullEnabled)
+        if !fullScreenManager.isEnabled {
             cancelPreview()
             fullScreenHandle.hideImmediately()
         }
+        if showDock { sideDock.start() }
     }
 
     func receive(_ points: [OPDTouchPoint], in frame: CGRect) {
-        guard fullScreenManager.isEnabled else { return }
+        guard pullEnabled else { return }
         fullScreenHandle.handleTouches(points, screenFrame: frame)
     }
 
     func cancelTouches() {
+        sideDock.handleScreenParametersChanged()
         guard fullScreenManager.isEnabled else { return }
         cancelPreview()
         fullScreenHandle.cancelPull()
@@ -79,15 +91,39 @@ final class OPDWindowLayout: ObservableObject, OPDTouchConsumer {
             guard let self, self.fullScreenManager.isEnabled, !IsSecureEventInputEnabled(),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == target,
                   let screen = opdBuiltinNSScreen() else { return }
-            self.fullScreenManager.refreshNow()
-            self.fullScreenHandle.showPreview(for: target, on: screen)
-            self.previewObserver = NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.fullScreenHandle.hideImmediately()
-                    self?.cancelPreview()
-                }
+            self.showLayouts(for: target, on: screen)
+        }
+    }
+
+    func showDockLayouts() {
+        guard trusted else {
+            OPDTouchSession.requestAccessibility()
+            return
+        }
+        guard fullScreenManager.isEnabled, !IsSecureEventInputEnabled(),
+              let front = NSWorkspace.shared.frontmostApplication else { return }
+        if front.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            presentWindowPanel()
+            return
+        }
+        let snapshot = fullScreenManager.currentState
+        let screen = snapshot.targetPid == front.processIdentifier
+            ? NSScreen.screens.first(where: { $0.frame == snapshot.screenFrame })
+            : NSScreen.main
+        guard let screen = screen ?? opdBuiltinNSScreen() else { return }
+        showLayouts(for: front.processIdentifier, on: screen)
+    }
+
+    private func showLayouts(for target: pid_t, on screen: NSScreen) {
+        cancelPreview()
+        fullScreenManager.refreshNow()
+        fullScreenHandle.showPreview(for: target, on: screen)
+        previewObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.fullScreenHandle.hideImmediately()
+                self?.cancelPreview()
             }
         }
     }

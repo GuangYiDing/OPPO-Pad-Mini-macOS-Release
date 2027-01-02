@@ -8,6 +8,7 @@
 #pragma once
 
 #include <stddef.h>
+#include "Opd2515DuoBarProto.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -1043,8 +1044,13 @@ static inline void unrotateDisplayDims(uint32_t curW, uint32_t curH, uint32_t ro
 }
 
 static inline bool matchesOpdBuiltinGeometry(uint32_t w, uint32_t h) {
-    return (w == kOpdBuiltinNativeW && h == kOpdBuiltinNativeH) ||
-           (w == kOpdBuiltinNativeH && h == kOpdBuiltinNativeW);
+    if ((w == kOpdBuiltinNativeW && h == kOpdBuiltinNativeH) ||
+        (w == kOpdBuiltinNativeH && h == kOpdBuiltinNativeW)) {
+        return true;
+    }
+    const uint32_t longSide = w == kOpdBuiltinNativeW ? h : (h == kOpdBuiltinNativeW ? w : 0u);
+    return longSide < kOpdBuiltinNativeH &&
+        opd2515_duo::sanitizeDuoBarPx(kOpdBuiltinNativeH - longSide, kOpdBuiltinNativeW, kOpdBuiltinNativeH) != 0u;
 }
 
 // Always select the built-in tablet OLED from CGGetOnlineDisplayList (which includes
@@ -1054,20 +1060,50 @@ static inline uint32_t selectBuiltinDisplayId(const OnlineDisplayInfo *displays,
                                               size_t count,
                                               uint32_t fallbackMainId) {
     if (!displays || count == 0u) return fallbackMainId;
+    // Trust a unique identity-verified built-in panel regardless of its current
+    // backing size (e.g. 2.5x compat 1344x1920), so an external display that
+    // happens to match a cropped geometry (2400x1680) can never usurp it.
+    size_t builtinCount = 0u;
+    uint32_t firstBuiltinId = 0u;
     for (size_t i = 0u; i < count; ++i) {
-        if (displays[i].isBuiltin && displays[i].displayId != 0u &&
-            matchesOpdBuiltinGeometry(displays[i].nativeWidth, displays[i].nativeHeight)) {
-            return displays[i].displayId;
+        if (displays[i].isBuiltin && displays[i].displayId != 0u) {
+            if (builtinCount == 0u) firstBuiltinId = displays[i].displayId;
+            ++builtinCount;
+        }
+    }
+    if (builtinCount == 1u) return firstBuiltinId;
+
+    if (builtinCount > 1u) {
+        // Multiple candidates flagged built-in: disambiguate strictly among them.
+        // Dimensions are already unrotated; prefer native portrait width first.
+        for (size_t i = 0u; i < count; ++i) {
+            const auto &d = displays[i];
+            if (d.isBuiltin && d.displayId != 0u && d.nativeWidth == kOpdBuiltinNativeW &&
+                matchesOpdBuiltinGeometry(d.nativeWidth, d.nativeHeight)) {
+                return d.displayId;
+            }
+        }
+        for (size_t i = 0u; i < count; ++i) {
+            const auto &d = displays[i];
+            if (d.isBuiltin && d.displayId != 0u &&
+                matchesOpdBuiltinGeometry(d.nativeWidth, d.nativeHeight)) {
+                return d.displayId;
+            }
+        }
+        return firstBuiltinId;
+    }
+
+    // No identity-verified built-in candidate: fall back to panel geometry.
+    for (size_t i = 0u; i < count; ++i) {
+        const auto &d = displays[i];
+        if (d.displayId != 0u && d.nativeWidth == kOpdBuiltinNativeW &&
+            matchesOpdBuiltinGeometry(d.nativeWidth, d.nativeHeight)) {
+            return d.displayId;
         }
     }
     for (size_t i = 0u; i < count; ++i) {
         if (displays[i].displayId != 0u &&
             matchesOpdBuiltinGeometry(displays[i].nativeWidth, displays[i].nativeHeight)) {
-            return displays[i].displayId;
-        }
-    }
-    for (size_t i = 0u; i < count; ++i) {
-        if (displays[i].isBuiltin && displays[i].displayId != 0u) {
             return displays[i].displayId;
         }
     }

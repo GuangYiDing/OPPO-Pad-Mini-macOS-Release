@@ -975,6 +975,11 @@ final class OPDCurtainLockController: NSObject {
 
     var isLocked: Bool { powerState.phase != .hidden }
 
+    // Native Aqua and LoginWindow share the existing screen-state subscription.
+    var isHardwareScreenOff: Bool { isLocked ? powerState.screenOff : readCurrentHardwareScreenState().screenOff }
+    var onHardwareScreenChanged: ((Bool) -> Void)?
+    var onCurtainLockChanged: ((Bool) -> Void)?
+
     /// Called once at OPDTouchControl launch so Curtain Lock can subscribe directly to
     /// 120Hz hardware GT9966 touch frames (0x27c6:0x9966) while locked (0% overhead on desktop).
     func attachTouchBridge(_ bridge: OPDTouchBridge) {
@@ -1194,6 +1199,7 @@ final class OPDCurtainLockController: NSObject {
             let hwEpoch = packed >> 1
             Task { @MainActor in
                 self?.handleHardwareScreenEdge(hwEpoch: hwEpoch, screenOff: screenOff)
+                if hwEpoch != 0 || screenOff { self?.onHardwareScreenChanged?(screenOff) }
             }
         }
         if status != NOTIFY_STATUS_OK {
@@ -1216,6 +1222,7 @@ final class OPDCurtainLockController: NSObject {
     @discardableResult
     func lockNow(reason: String = "power_key") -> Bool {
         if isLocked { return true }
+        OPDSideDockMenuBar.opener.cancelAll()
         startObservingHardwareScreenState()
 
         // Single atomic RPC: activate root curtain_lock + PROC_EXIT watchdog + fetch fresh status snapshot
@@ -1296,6 +1303,8 @@ final class OPDCurtainLockController: NSObject {
 
         logMetric("curtain_locked reason=\(reason) epoch=\(lockEpoch) screenOff=\(lockScreenOff ? 1 : 0) faceReady=\(faceReady ? 1 : 0) rot=\(currentBuiltinRotationDeg())")
 
+        onCurtainLockChanged?(true)
+
         // If locked interactively while screen stays ON (e.g. UI "立即锁屏" button, NOT power-button sleep),
         // wait 380ms grace before triggering face scan so power-key lock-to-sleep triggers 0 camera wakeups!
         graceWork?.cancel()
@@ -1326,6 +1335,12 @@ final class OPDCurtainLockController: NSObject {
         ui.phase = .hidden
         applyPowerOutput(out)
         logMetric("curtain_torn_down_external_hard_lock")
+    }
+
+    func showPinDrawerFromHardwareBar() {
+        guard isLocked, !powerState.screenOff, let canvas,
+              canvas.canSwipeUpToPin?() == true else { return }
+        canvas.onSwipeUpToPin?()
     }
 
     private func handleHardwareScreenEdge(hwEpoch: UInt64, screenOff: Bool) {
@@ -1370,6 +1385,7 @@ final class OPDCurtainLockController: NSObject {
             applyPowerOutput(out)
             logMetric("screen_wake epoch=\(hwEpoch) autoScan=\(out.shouldStartFaceScan ? 1 : 0) rot=\(currentBuiltinRotationDeg())")
         }
+        onCurtainLockChanged?(true)
     }
 
     private func applyPowerOutput(_ out: OPDCurtainPowerOutput) {
@@ -1697,6 +1713,7 @@ final class OPDCurtainLockController: NSObject {
         cancelRotationTransitionAndResetBackdrop(orderOut: true)
         rotationBackdropView?.setWallpaperCG(nil)
         window?.orderOut(nil)
+        onCurtainLockChanged?(false)
         canvas?.setWallpaperImage(nil)
         ui.enteredPin = ""
         ui.nativePassword = ""

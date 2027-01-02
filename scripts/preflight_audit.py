@@ -65,6 +65,7 @@ KBD_HOST_TEST_CPP = ROOT / "tests/kbd_host_test.cpp"
 UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
 FACE_HOST_TEST_CPP = ROOT / "tests/face_host_test.cpp"
 ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
+DUO_BAR_HOST_TEST_CPP = ROOT / "tests/duo_bar_host_test.cpp"
 OWN_PANEL_HOST_TEST_CPP = ROOT / "tests/own_panel_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
 UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
@@ -831,6 +832,35 @@ sys.exit(0 if result.testsRun and result.wasSuccessful() else 1)
     return label, "PASS", out, False
 
 
+def _dpu_rollback_watched_files(root: Path = ROOT) -> list[Path]:
+    """Return every file read or included by tests/test_dpu_rollback.py for Gate C cache invalidation."""
+    pkg = root / "board/opd2515/package"
+    return [
+        root / "tests/dpu_rollback_host_test.cpp",
+        pkg / "Opd2515DpuProbe.cpp",
+        pkg / "Opd2515DispGate.h",
+        pkg / "Opd2515DisplayProto.h",
+        pkg / "Opd2515DuoBarProto.h",
+        pkg / "Opd2515DpWide.h",
+        pkg / "Opd2515Dp.h",
+        pkg / "Opd2515DpProto.h",
+    ]
+
+
+def _display_flips_watched_files(root: Path = ROOT) -> list[Path]:
+    """Return every file read or included by tests/test_display_flips.py for Gate C cache invalidation."""
+    pkg = root / "board/opd2515/package"
+    return [
+        pkg / "Opd2515DpuProbe.cpp",
+        pkg / "Opd2515DispCold.cpp",
+        root / "tests/aod_host_test.cpp",
+        pkg / "Opd2515AodProto.h",
+        pkg / "Opd2515DispGate.h",
+        pkg / "Opd2515DisplayProto.h",
+        pkg / "Opd2515DuoBarProto.h",
+    ]
+
+
 def _kpatch_watched_files(root: Path = ROOT) -> list[Path]:
     """Return every workspace/submodule file read by tests/test_unixnu_kernel_patches.py for Gate C cache invalidation."""
     watched = [
@@ -858,6 +888,7 @@ def _kpatch_watched_files(root: Path = ROOT) -> list[Path]:
         root / "work/UniXNU/.gitmodules",
         root / "work/UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml",
         root / "work/UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp",
+        root / "work/UniXNU/drivers/GopFramebuffer/NativeLegacyRequest.h",
         root / "work/UniXNU/drivers/RamBlock/NativeRamBlock.cpp",
     ]
     xnu_patch_dir = root / "board/opd2515/patches/xnu"
@@ -941,6 +972,7 @@ def gate_c_host_unit_test(
         ("pon_log_host_test", PON_LOG_HOST_TEST_CPP),
         ("touch_tap_host_test", TOUCH_TAP_HOST_TEST_CPP),
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
+        ("duo_bar_host_test", DUO_BAR_HOST_TEST_CPP),
         ("awdl_host_test", AWDL_HOST_TEST_CPP),
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),
         ("esp_block_map_host_test", ESP_BLOCK_MAP_HOST_TEST_CPP),
@@ -1581,12 +1613,46 @@ def gate_c_host_unit_test(
     if run_macos and swift_interact.is_file() and swift_interact_test.is_file():
         jobs.append(lambda: _run_swift("interaction_core_swift_test", [swift_interact, swift_interact_test]))
 
+    swift_lock_policy = ROOT / "tools/tablet/OPDTouchControl/OPDLockScreenPolicyCore.swift"
+    dock_core = ROOT / "tools/tablet/OPDTouchControl/TouchEnhancements/SideDockCore.swift"
+    dock_migration = dock_core.with_name("SideDockMigration.swift")
+    dock_test = ROOT / "tests/side_dock_core_swift_test.swift"
+    if run_macos and swift_lock_policy.is_file() and dock_core.is_file() and dock_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "side_dock_core_swift_test",
+                [swift_lock_policy, dock_core, dock_migration, dock_test],
+            )
+        )
+
+    corner_mask_window = dock_core.with_name("DuoCornerMaskWindow.swift")
+    corner_mask_window_test = ROOT / "tests/duo_corner_mask_window_test.swift"
+    if run_macos and corner_mask_window.is_file() and corner_mask_window_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "duo_corner_mask_window_test",
+                [corner_mask_window, corner_mask_window_test],
+                frameworks=["AppKit"],
+            )
+        )
+
+    touch_bar_scene = dock_core.with_name("TouchBarScene.swift")
+    touch_bar_test = ROOT / "tests/touch_bar_scene_swift_test.swift"
+    if run_macos and touch_bar_scene.is_file() and touch_bar_test.is_file():
+        jobs.append(lambda: _run_swift("touch_bar_scene_swift_test", [touch_bar_scene, touch_bar_test]))
+
+    safari_probe = dock_core.with_name("SafariVideoProbe.swift")
+    safari_video_test = ROOT / "tests/safari_video_apple_events_swift_test.swift"
+    if run_macos and safari_probe.is_file() and safari_video_test.is_file():
+        jobs.append(
+            lambda: _run_swift("safari_video_apple_events_swift_test", [safari_probe, touch_bar_scene, safari_video_test])
+        )
+
     swift_onboard = ROOT / "tools/tablet/OPDTouchControl/Onboarding/OPDOnboardingCore.swift"
     swift_onboard_test = ROOT / "tests/onboarding_core_swift_test.swift"
     if run_macos and swift_onboard.is_file() and swift_onboard_test.is_file():
         jobs.append(lambda: _run_swift("onboarding_core_swift_test", [swift_onboard, swift_onboard_test]))
 
-    swift_lock_policy = ROOT / "tools/tablet/OPDTouchControl/OPDLockScreenPolicyCore.swift"
     swift_lock_policy_test = ROOT / "tests/lock_screen_policy_swift_test.swift"
     if run_macos and swift_lock_policy.is_file() and swift_lock_policy_test.is_file():
         jobs.append(lambda: _run_swift("lock_screen_policy_swift_test", [swift_lock_policy, swift_lock_policy_test]))
@@ -1891,7 +1957,7 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_dpu_rollback",
                 dpu_rollback_test,
-                [ROOT / "tests/dpu_rollback_host_test.cpp", PKG_DIR / "Opd2515DpuProbe.cpp", PKG_DIR / "Opd2515DispGate.h"],
+                _dpu_rollback_watched_files(ROOT),
             )
         )
 
@@ -2214,6 +2280,7 @@ def gate_c_host_unit_test(
             "test_display_fault",
             "tests/test_display_fault.py",
             [
+                "board/opd2515/package/Opd2515DuoBarProto.h",
                 "board/opd2515/package/Opd2515DpuProbe.cpp",
                 "board/opd2515/package/Opd2515DisplayProto.h",
                 "board/opd2515/package/Opd2515DispGate.h",
@@ -2238,7 +2305,16 @@ def gate_c_host_unit_test(
         (
             "test_display_flips",
             "tests/test_display_flips.py",
-            ["board/opd2515/package/Opd2515DpuProbe.cpp", "board/opd2515/package/Opd2515DispGate.h"],
+            [str(p.relative_to(ROOT).as_posix()) for p in _display_flips_watched_files(ROOT)],
+        ),
+        (
+            "test_duo_bar_service",
+            "tests/test_duo_bar_service.py",
+            [
+                "board/opd2515/package/Opd2515DuoBarService.cpp",
+                "board/opd2515/package/Opd2515DuoBarProto.h",
+                "board/opd2515/package/Opd2515DpuProbe.cpp",
+            ],
         ),
         (
             "test_sync_ai_model_policy",

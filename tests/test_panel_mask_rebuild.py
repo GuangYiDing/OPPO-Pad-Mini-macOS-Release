@@ -28,7 +28,7 @@ class PanelMaskRebuildTests(unittest.TestCase):
             return span(head, "\n}\n")
 
         def up_to_init_panel_mask_end(text: str) -> str:
-            text = text[: -len("\nbool pipesToPanel(bool waitFlush) {")]
+            text = text[: -len("\nstatic void restoreFullGeometry() {")]
             self.assertIn("\nvoid initPanelMask() {\n", text)
             end = text.rindex("\n}\n") + len("\n}\n")
             # Between the two functions only blank lines and comments.
@@ -37,9 +37,17 @@ class PanelMaskRebuildTests(unittest.TestCase):
 
         parts = [
             span("static volatile uint32_t gFlipHold", "MdssUse() : Use(gMdss) {}\n};\n"),
-            # From the shape's header to the end of initPanelMask(), the last function before pipesToPanel() and its comment.
-            up_to_init_panel_mask_end(span('#include "Opd2515PanelMask.h"', "\nbool pipesToPanel(bool waitFlush) {")),
+            # From the shape's header to the end of initPanelMask(), the last function before restoreFullGeometry() and its comment.
+            up_to_init_panel_mask_end(span('#include "Opd2515PanelMask.h"', "\nstatic void restoreFullGeometry() {")),
             span("// ---- Colour temperature", "\n    return true;\n}\n"),
+            '''struct { bool wantEnabled, mapped, hwActive, restorePending; uint32_t curBufIdx, faults, hideGen; } gDuo = {};
+static bool gRollbackPending = false;
+static bool directSubmissionsOpen(void) { return gDir.live; }
+static void arefEnd() {}
+static bool pipesToPanel(bool) { return true; }
+static void restoreBank() {}
+static void duoDisableOverlayLocked() { gDuo.hwActive = gDuo.restorePending = false; }
+static bool duoApplyOverlayLocked(uint32_t) { gDuo.hwActive = true; return true; }''',
             function("static void flipsBack("),
             function("int opd2515_dpu_power_save(void) {"),
             function("static int powerBackLocked(uint32_t *bankWords) {"),

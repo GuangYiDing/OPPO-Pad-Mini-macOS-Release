@@ -94,7 +94,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$OUT_DIR/OPDHidBridge.o" \
   "$OUT_DIR/OPDTelemetryBridge.o" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \
-  -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon \
+  -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon -framework Network -framework CoreWLAN \
   -framework ApplicationServices -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework CoreVideo -framework CryptoKit -framework UniformTypeIdentifiers \
   -Xlinker -lc++ \
   -o "$APP/Contents/MacOS/OPDTouchControl"
@@ -132,6 +132,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <true/>
     <key>NSCameraUsageDescription</key>
     <string>OPPO Pad 控制中心需要使用前置摄像头进行本地面容解锁录入（仅提取并加密保存面部特征向量，绝不保存或上传照片）。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>OPPO Pad 控制中心通过 Apple Events 向 Safari 发送视频控制指令，仅读写前台网页的媒体播放状态，不访问任何网页内容。</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
@@ -307,6 +309,12 @@ codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-updater"
 codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-tuned"
 codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-sleepd"
 codesign --force --sign "$SIGN_ID" --entitlements "$OUT_DIR/widget.entitlements" "$APPEX"
-codesign --force --sign "$SIGN_ID" "$APP"
+cat > "$OUT_DIR/duo.entitlements" <<'ENT'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>org.unixnu.opd.duo-bar</key><true/>
+</dict></plist>
+ENT
+codesign --force --sign "$SIGN_ID" --entitlements "$OUT_DIR/duo.entitlements" "$APP"
 
 echo "PASS: Built $APP ($(du -sh "$APP" | awk '{print $1}'))"

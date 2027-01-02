@@ -63,12 +63,23 @@ public enum OPDDisplayScaleCore {
         return landscape ? (long, short) : (short, long)
     }
 
-    /// Only the six OPD2515 presets can use a 1:1 panel backing.
+    // A 1 MiB slot fits up to 152 aligned rows at 1680 BGRA pixels.
+    private static func croppedBacking(short: Int, long: Int) -> Int? {
+        guard [840, 672, 640].contains(short) else { return nil }
+        for bar in stride(from: 64, through: 152, by: 8) {
+            let height = 2520 - bar
+            if (height * short + 840) / 1680 == long { return height }
+        }
+        return nil
+    }
+
     public static func nativeBackingSize(width: Int, height: Int) -> (width: Int, height: Int)? {
         switch (width, height) {
         case (840, 1260), (672, 1008), (640, 960): return (1680, 2520)
         case (1260, 840), (1008, 672), (960, 640): return (2520, 1680)
-        default: return nil
+        default:
+            guard let pixels = croppedBacking(short: min(width, height), long: max(width, height)) else { return nil }
+            return width > height ? (pixels, 1680) : (1680, pixels)
         }
     }
 
@@ -114,6 +125,23 @@ public enum OPDDisplayScaleCore {
         } ?? []
         if matchingIndices.isEmpty {
             matchingIndices = matchingBacking(targetWidth * 2, targetHeight * 2)
+        }
+        if matchingIndices.isEmpty,
+           let backing = nativeBackingSize(width: targetWidth, height: targetHeight),
+           max(backing.width, backing.height) == 2520 {
+            let short = min(targetWidth, targetHeight)
+            let landscape = targetWidth > targetHeight
+            let cropped = candidates.indices.filter { index in
+                let c = candidates[index]
+                return (landscape ? c.height : c.width) == short &&
+                    croppedBacking(short: short, long: landscape ? c.width : c.height) != nil &&
+                    selectedPreset(for: c) != nil
+            }
+            let native = cropped.filter { index in
+                let c = candidates[index]
+                return min(c.pixelWidth, c.pixelHeight) == 1680
+            }
+            matchingIndices = native.isEmpty ? cropped : native
         }
         guard var bestIdx = matchingIndices.first else { return nil }
 
