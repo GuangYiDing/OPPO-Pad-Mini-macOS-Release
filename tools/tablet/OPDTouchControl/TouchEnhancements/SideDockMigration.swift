@@ -119,6 +119,95 @@ enum OPDLegacyDock: String, CaseIterable {
         if let readError { throw readError }
     }
 
+    struct LaunchctlResult: Equatable, Sendable {
+        let status: Int32
+        let stderr: String
+        let uncaughtSignal: Bool
+
+        init(status: Int32, stderr: String = "", uncaughtSignal: Bool = false) {
+            self.status = status
+            self.stderr = stderr
+            self.uncaughtSignal = uncaughtSignal
+        }
+
+        enum PrintState: Equatable, Sendable {
+            case loaded
+            case notFound
+            case queryFailed
+        }
+
+        var printState: PrintState {
+            guard !uncaughtSignal else { return .queryFailed }
+            if status == 0 { return .loaded }
+            if status == 113 || stderr.range(of: "Could not find service", options: .caseInsensitive) != nil {
+                return .notFound
+            }
+            return .queryFailed
+        }
+    }
+
+    enum LaunchctlUnloadError: LocalizedError, Equatable, Sendable {
+        case queryFailed(command: String, status: Int32, detail: String)
+        case bootoutFailed(status: Int32, detail: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .queryFailed(let command, let status, let detail):
+                return detail.isEmpty
+                    ? "launchctl \(command) failed with exit status \(status)."
+                    : "launchctl \(command) failed (\(status)): \(detail)"
+            case .bootoutFailed(let status, let detail):
+                return detail.isEmpty
+                    ? "launchctl bootout failed with exit status \(status)."
+                    : "launchctl bootout failed (\(status)): \(detail)"
+            }
+        }
+    }
+
+    @MainActor
+    static func unloadLoginItem(
+        service: String,
+        run: @MainActor (_ command: String, _ service: String) async throws -> LaunchctlResult
+    ) async throws {
+        let initial = try await run("print", service)
+        switch initial.printState {
+        case .notFound:
+            return
+        case .queryFailed:
+            throw LaunchctlUnloadError.queryFailed(
+                command: "print",
+                status: initial.status,
+                detail: initial.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        case .loaded:
+            break
+        }
+
+        let bootout = try await run("bootout", service)
+        if !bootout.uncaughtSignal && bootout.status == 0 {
+            return
+        }
+
+        // Confirm whether the service actually disappeared; any query error must
+        // fail closed so the login item stays intact and migration remains retryable.
+        let recheck = try await run("print", service)
+        switch recheck.printState {
+        case .notFound:
+            return
+        case .loaded:
+            throw LaunchctlUnloadError.bootoutFailed(
+                status: bootout.status,
+                detail: bootout.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        case .queryFailed:
+            throw LaunchctlUnloadError.queryFailed(
+                command: "print",
+                status: recheck.status,
+                detail: recheck.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+    }
+
     #if os(macOS)
     @MainActor
     static func retireInstalledApps() async -> [RetirementIssue] {
@@ -146,28 +235,27 @@ enum OPDLegacyDock: String, CaseIterable {
 
     private func unloadLoginItem() async throws {
         let service = "gui/\(getuid())/\(identifier)"
-        func launchctl(_ command: String) async throws -> Int32 {
+        try await Self.unloadLoginItem(service: service, run: Self.runLaunchctl)
+    }
+
+    private static func runLaunchctl(_ command: String, _ service: String) async throws -> LaunchctlResult {
+        try await Task.detached {
             let process = Process()
+            let stderrPipe = Pipe()
             process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
             process.arguments = [command, service]
             process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            return try await withCheckedThrowingContinuation { continuation in
-                process.terminationHandler = { finished in
-                    continuation.resume(returning: finished.terminationStatus)
-                }
-                do {
-                    try process.run()
-                } catch {
-                    process.terminationHandler = nil
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
-        if try await launchctl("print") == 0, try await launchctl("bootout") != 0,
-           try await launchctl("print") == 0 {
-            throw CocoaError(.fileWriteNoPermission)
-        }
+            process.standardError = stderrPipe
+            try process.run()
+            let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            let stderrText = String(data: stderrData, encoding: .utf8) ?? ""
+            return LaunchctlResult(
+                status: process.terminationStatus,
+                stderr: stderrText,
+                uncaughtSignal: process.terminationReason != .exit
+            )
+        }.value
     }
     #endif
 }

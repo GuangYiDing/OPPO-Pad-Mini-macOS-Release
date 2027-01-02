@@ -1349,6 +1349,198 @@ struct SideDockCoreTest {
         let retried = await migrate()
         check(retried.isEmpty && defaults.bool(forKey: completed) && unloads == 3 && terminations == 1 &&
               !files.fileExists(atPath: item.path), "retry cleans up the recovered login item and marks completion")
+
+        try await testLegacyLaunchctlUnloadBranches()
+    }
+
+    @MainActor
+    private static func testLegacyLaunchctlUnloadBranches() async throws {
+        let files = FileManager.default
+        let dock = OPDLegacyDock.standalone
+        let completed = "Dock.RetiredStandaloneApps"
+        let program = "/Applications/OPDTouchKit.app/Contents/MacOS/OPDTouchKit"
+        let plistData = try PropertyListSerialization.data(
+            fromPropertyList: ["Label": dock.identifier, "ProgramArguments": [program]],
+            format: .binary,
+            options: 0
+        )
+
+        func makeSandbox() throws -> (UserDefaults, String, URL, URL) {
+            let domain = "org.unixnu.test.launchctl-unload." + UUID().uuidString
+            let defaults = UserDefaults(suiteName: domain)!
+            let home = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+            let item = dock.loginItem(in: home)
+            try files.createDirectory(at: item.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try plistData.write(to: item)
+            return (defaults, domain, home, item)
+        }
+
+        // Branch 1: initial `launchctl print` fails with a transient/query error (not "service not found").
+        // Must keep login item, report a visible error, and NOT mark permanent completion.
+        do {
+            let (defaults, domain, home, item) = try makeSandbox()
+            defer {
+                defaults.removePersistentDomain(forName: domain)
+                try? files.removeItem(at: home)
+            }
+            var commands: [String] = []
+            let issues = await OPDLegacyDock.retirePending(in: defaults) { legacy in
+                try await legacy.retire(
+                    in: home,
+                    app: home.appendingPathComponent(legacy.rawValue + ".app"),
+                    unload: {
+                        try await OPDLegacyDock.unloadLoginItem(service: "gui/501/\(legacy.identifier)") { cmd, _ in
+                            commands.append(cmd)
+                            return OPDLegacyDock.LaunchctlResult(status: 37, stderr: "Operation already in progress")
+                        }
+                    },
+                    trash: { try files.removeItem(at: $0) },
+                    terminate: {}
+                )
+            }
+            check(commands == ["print"], "initial print query failure does not invoke bootout")
+            check(issues.map(\.name) == [dock.rawValue] && !(issues.first?.reason.isEmpty ?? true),
+                  "initial print query failure surfaces a visible retirement issue")
+            check(files.fileExists(atPath: item.path), "initial print query failure preserves login item")
+            check(!defaults.bool(forKey: completed), "initial print query failure leaves migration retryable")
+        }
+
+        // Branch 2: initial `print` succeeds (loaded), `bootout` fails, and recheck `print` also fails with query error.
+        // Must keep login item, report a visible error, and NOT mark permanent completion.
+        do {
+            let (defaults, domain, home, item) = try makeSandbox()
+            defer {
+                defaults.removePersistentDomain(forName: domain)
+                try? files.removeItem(at: home)
+            }
+            var step = 0
+            let responses: [OPDLegacyDock.LaunchctlResult] = [
+                OPDLegacyDock.LaunchctlResult(status: 0),
+                OPDLegacyDock.LaunchctlResult(status: 5, stderr: "Boot-out failed: 5: Input/output error"),
+                OPDLegacyDock.LaunchctlResult(status: 112, stderr: "Could not find domain for"),
+            ]
+            var commands: [String] = []
+            let issues = await OPDLegacyDock.retirePending(in: defaults) { legacy in
+                try await legacy.retire(
+                    in: home,
+                    app: home.appendingPathComponent(legacy.rawValue + ".app"),
+                    unload: {
+                        try await OPDLegacyDock.unloadLoginItem(service: "gui/501/\(legacy.identifier)") { cmd, _ in
+                            commands.append(cmd)
+                            let res = responses[step]
+                            step += 1
+                            return res
+                        }
+                    },
+                    trash: { try files.removeItem(at: $0) },
+                    terminate: {}
+                )
+            }
+            check(commands == ["print", "bootout", "print"], "bootout failure triggers a print recheck")
+            check(issues.map(\.name) == [dock.rawValue] && !(issues.first?.reason.isEmpty ?? true),
+                  "bootout failure + recheck query failure surfaces a visible retirement issue")
+            check(files.fileExists(atPath: item.path), "bootout + recheck failure preserves login item")
+            check(!defaults.bool(forKey: completed), "bootout + recheck failure leaves migration retryable")
+        }
+
+        // Branch 3: `launchctl print` unambiguously reports service not found (exit 113 / Could not find service).
+        // Must succeed, remove the login item, and record permanent completion.
+        for notFoundResult in [
+            OPDLegacyDock.LaunchctlResult(status: 113, stderr: "Could not find service \"com.opd2515.OPDTouchKit\" in domain for user gui: 501"),
+            OPDLegacyDock.LaunchctlResult(status: 113, stderr: ""),
+            OPDLegacyDock.LaunchctlResult(status: 3, stderr: "Could not find service \"com.opd2515.OPDTouchKit\""),
+        ] {
+            let (defaults, domain, home, item) = try makeSandbox()
+            defer {
+                defaults.removePersistentDomain(forName: domain)
+                try? files.removeItem(at: home)
+            }
+            var commands: [String] = []
+            let issues = await OPDLegacyDock.retirePending(in: defaults) { legacy in
+                try await legacy.retire(
+                    in: home,
+                    app: home.appendingPathComponent(legacy.rawValue + ".app"),
+                    unload: {
+                        try await OPDLegacyDock.unloadLoginItem(service: "gui/501/\(legacy.identifier)") { cmd, _ in
+                            commands.append(cmd)
+                            return notFoundResult
+                        }
+                    },
+                    trash: { try files.removeItem(at: $0) },
+                    terminate: {}
+                )
+            }
+            check(commands == ["print"], "absent service skips bootout")
+            check(issues.isEmpty, "explicitly absent service retires cleanly without error")
+            check(!files.fileExists(atPath: item.path), "explicitly absent service removes login item")
+            check(defaults.bool(forKey: completed), "explicitly absent service records completion")
+        }
+
+        // Extra check: bootout fails while service stays loaded keeps login item & retryability;
+        // bootout racing with exit followed by explicit 113 not-found completes cleanly;
+        // uncaught signal on print is always a query failure even with status 113.
+        do {
+            let (defaults, domain, home, item) = try makeSandbox()
+            defer {
+                defaults.removePersistentDomain(forName: domain)
+                try? files.removeItem(at: home)
+            }
+            var step = 0
+            let responses: [OPDLegacyDock.LaunchctlResult] = [
+                OPDLegacyDock.LaunchctlResult(status: 0),
+                OPDLegacyDock.LaunchctlResult(status: 1, stderr: "Operation not permitted"),
+                OPDLegacyDock.LaunchctlResult(status: 0),
+            ]
+            let issues = await OPDLegacyDock.retirePending(in: defaults) { legacy in
+                try await legacy.retire(
+                    in: home,
+                    app: home.appendingPathComponent(legacy.rawValue + ".app"),
+                    unload: {
+                        try await OPDLegacyDock.unloadLoginItem(service: "gui/501/\(legacy.identifier)") { _, _ in
+                            let res = responses[step]
+                            step += 1
+                            return res
+                        }
+                    },
+                    trash: { try files.removeItem(at: $0) },
+                    terminate: {}
+                )
+            }
+            check(issues.map(\.name) == [dock.rawValue] && files.fileExists(atPath: item.path) && !defaults.bool(forKey: completed),
+                  "bootout failure with service still loaded preserves login item and stays retryable")
+        }
+        do {
+            let (defaults, domain, home, item) = try makeSandbox()
+            defer {
+                defaults.removePersistentDomain(forName: domain)
+                try? files.removeItem(at: home)
+            }
+            var step = 0
+            let responses: [OPDLegacyDock.LaunchctlResult] = [
+                OPDLegacyDock.LaunchctlResult(status: 0),
+                OPDLegacyDock.LaunchctlResult(status: 3, stderr: "No such process"),
+                OPDLegacyDock.LaunchctlResult(status: 113, stderr: "Could not find service \"com.opd2515.OPDTouchKit\""),
+            ]
+            let issues = await OPDLegacyDock.retirePending(in: defaults) { legacy in
+                try await legacy.retire(
+                    in: home,
+                    app: home.appendingPathComponent(legacy.rawValue + ".app"),
+                    unload: {
+                        try await OPDLegacyDock.unloadLoginItem(service: "gui/501/\(legacy.identifier)") { _, _ in
+                            let res = responses[step]
+                            step += 1
+                            return res
+                        }
+                    },
+                    trash: { try files.removeItem(at: $0) },
+                    terminate: {}
+                )
+            }
+            check(issues.isEmpty && !files.fileExists(atPath: item.path) && defaults.bool(forKey: completed),
+                  "bootout race confirmed absent by exit 113 completes retirement")
+        }
+        check(OPDLegacyDock.LaunchctlResult(status: 113, stderr: "Could not find service", uncaughtSignal: true).printState == .queryFailed,
+              "signal-terminated launchctl print is treated as query failure")
     }
 
     private static func testSystemMenus() {
