@@ -3631,11 +3631,20 @@ public final class OPDUpdaterDaemon {
     private static func verifyPeerAuthorized(_ fd: Int32) -> (isRoot: Bool, isTrustedApp: Bool) {
         var cred = xucred()
         var clen = socklen_t(MemoryLayout<xucred>.size)
+        var hasCred = false
         var isRoot = false
         if getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &cred, &clen) == 0 && cred.cr_version == XUCRED_VERSION {
+            hasCred = true
             isRoot = (cred.cr_uid == 0)
         }
         if isRoot { return (true, true) }
+
+        let env = ProcessInfo.processInfo.environment
+        let isMockEsp = !(env["OPD_OTA_MOCK_ESP_DIR"] ?? "").isEmpty || !(env["OPD_OTA_MOCK_ESP_IMG"] ?? "").isEmpty
+        if geteuid() != 0 && isMockEsp && env["OPD_OTA_ALLOW_ADHOC_TEST"] == "1" &&
+           env["OPD_OTA_MOCK_TRUSTED_PEER"] == "1" && hasCred && cred.cr_uid == geteuid() {
+            return (false, true)
+        }
 
         // Verify peer audit token against Team ID NCZGHKR266 + org.unixnu.OPDTouchControl
         var token = audit_token_t()

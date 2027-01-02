@@ -420,6 +420,19 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         state = json.loads(state_path.read_text())
         state["pendingReload"] = ["OPDTouchControl"]
         state_path.write_text(json.dumps(state))
+        toml_before_ipc = read_fat32_file(esp_img, "EFI/UniXNU/unixnu.toml")
+
+        def send_daemon_ipc(sock_path: Path, payload: dict) -> dict:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(20)
+                client.connect(str(sock_path))
+                client.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+                with client.makefile("rb") as response:
+                    return json.loads(response.readline())
+
+        def system_uptime() -> float:
+            return time.clock_gettime(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
+
         with tempfile.TemporaryDirectory(dir="/tmp") as ipc_dir:
             socket_path = Path(ipc_dir) / "test.sock"
             with (support_dir / "mutation.lock").open("a") as lock:
@@ -437,17 +450,23 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
                     while True:
                         self.assertIsNone(daemon.poll())
                         try:
-                            with socket.socket(socket.AF_UNIX) as client:
-                                client.settimeout(20)
-                                client.connect(str(socket_path))
-                                # The configured default is Next, but this boot is still on Stable.
-                                client.sendall(b'{"cmd":"duo-bar-get"}\n')
-                                with client.makefile("rb") as response:
-                                    reply = json.loads(response.readline())
-                                self.assertTrue(reply["ok"], reply)
-                                self.assertEqual(reply["command"], "duo-bar-get")
-                                self.assertEqual(reply["data"]["slot"], "stable")
-                                self.assertTrue(reply["data"]["checkedWrites"])
+                            # The configured default is Next, but this boot is still on Stable.
+                            reply = send_daemon_ipc(socket_path, {"cmd": "duo-bar-get"})
+                            self.assertTrue(reply["ok"], reply)
+                            self.assertEqual(reply["command"], "duo-bar-get")
+                            self.assertEqual(reply["data"]["slot"], "stable")
+                            self.assertTrue(reply["data"]["checkedWrites"])
+                            if os.geteuid() != 0:
+                                unauth = send_daemon_ipc(socket_path, {
+                                    "cmd": "duo-bar-set",
+                                    "enabled": True,
+                                    "slot": "stable",
+                                    "deadline": system_uptime() + 15.0,
+                                })
+                                self.assertFalse(unauth["ok"], unauth)
+                                self.assertEqual(unauth["command"], "duo-bar-set")
+                                self.assertEqual(unauth["error"], "unauthorized")
+                                self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/unixnu.toml"), toml_before_ipc)
                             break
                         except (FileNotFoundError, ConnectionRefusedError):
                             if time.monotonic() >= deadline:
@@ -460,6 +479,87 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
                 resumed_state = json.loads(state_path.read_text())
                 self.assertFalse(resumed_state.get("pendingReload"))
                 self.assertEqual(resumed_state["pendingCommit"], pending)
+
+        # End-to-end daemon socket IPC write-path checks for duo-bar-set:
+        # rejected requests must leave ESP unixnu.toml byte-for-byte unchanged, and
+        # authorized slot-matched writes must update and cleanly revert unixnu.toml.
+        with tempfile.TemporaryDirectory(dir="/tmp") as ipc_dir:
+            socket_path = Path(ipc_dir) / "write.sock"
+            daemon = subprocess.Popen(
+                [str(self.bin_path), "daemon", "--socket", str(socket_path)],
+                env=dict(os.environ, **base_env, OPD_OTA_MOCK_TRUSTED_PEER="1"),
+                stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                wait_deadline = time.monotonic() + 20
+                while True:
+                    self.assertIsNone(daemon.poll())
+                    try:
+                        initial = send_daemon_ipc(socket_path, {"cmd": "duo-bar-get"})
+                        self.assertTrue(initial["ok"], initial)
+                        self.assertEqual(initial["data"]["slot"], "stable")
+                        self.assertFalse(initial["data"]["enabled"])
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        if time.monotonic() >= wait_deadline:
+                            raise
+                        time.sleep(0.05)
+
+                # Rejected write requests: expired deadline, over-window deadline, wrong slot, non-boolean enabled.
+                rejected_payloads = [
+                    ("expired_deadline", {"cmd": "duo-bar-set", "enabled": True, "slot": "stable", "deadline": max(0.0, system_uptime() - 5.0)}),
+                    ("over_window_deadline", {"cmd": "duo-bar-set", "enabled": True, "slot": "stable", "deadline": system_uptime() + 60.0}),
+                    ("wrong_slot", {"cmd": "duo-bar-set", "enabled": True, "slot": "next", "deadline": system_uptime() + 15.0}),
+                    ("int_enabled", {"cmd": "duo-bar-set", "enabled": 1, "slot": "stable", "deadline": system_uptime() + 15.0}),
+                    ("str_enabled", {"cmd": "duo-bar-set", "enabled": "true", "slot": "stable", "deadline": system_uptime() + 15.0}),
+                    ("null_enabled", {"cmd": "duo-bar-set", "enabled": None, "slot": "stable", "deadline": system_uptime() + 15.0}),
+                ]
+                for label, payload in rejected_payloads:
+                    with self.subTest(duo_bar_rejected=label):
+                        reply = send_daemon_ipc(socket_path, payload)
+                        self.assertFalse(reply["ok"], reply)
+                        self.assertEqual(reply["command"], "duo-bar-set")
+                        self.assertEqual(reply["error"], "operation_failed")
+                        self.assertEqual(
+                            read_fat32_file(esp_img, "EFI/UniXNU/unixnu.toml"),
+                            toml_before_ipc,
+                            f"rejected {label} request must not modify unixnu.toml",
+                        )
+
+                # Authorized write enabling the camera-side bar on the running Stable slot.
+                enable_reply = send_daemon_ipc(socket_path, {
+                    "cmd": "duo-bar-set",
+                    "enabled": True,
+                    "slot": "stable",
+                    "deadline": system_uptime() + 15.0,
+                })
+                self.assertTrue(enable_reply["ok"], enable_reply)
+                self.assertEqual(enable_reply["command"], "duo-bar-set")
+                self.assertEqual(enable_reply["data"]["slot"], "stable")
+                self.assertTrue(enable_reply["data"]["enabled"])
+                toml_enabled = read_fat32_file(esp_img, "EFI/UniXNU/unixnu.toml")
+                self.assertNotEqual(toml_enabled, toml_before_ipc)
+                toml_enabled_text = toml_enabled.decode("utf-8")
+                self.assertIn("duo-bar-px=120", toml_enabled_text)
+                self.assertIn('default = "macos-next"', toml_enabled_text)
+                verify_get = send_daemon_ipc(socket_path, {"cmd": "duo-bar-get"})
+                self.assertTrue(verify_get["ok"], verify_get)
+                self.assertTrue(verify_get["data"]["enabled"])
+
+                # Authorized write disabling it again must restore unixnu.toml byte-for-byte.
+                disable_reply = send_daemon_ipc(socket_path, {
+                    "cmd": "duo-bar-set",
+                    "enabled": False,
+                    "slot": "stable",
+                    "deadline": system_uptime() + 15.0,
+                })
+                self.assertTrue(disable_reply["ok"], disable_reply)
+                self.assertEqual(disable_reply["command"], "duo-bar-set")
+                self.assertFalse(disable_reply["data"]["enabled"])
+                self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/unixnu.toml"), toml_before_ipc)
+            finally:
+                daemon.terminate()
+                daemon.communicate(timeout=10)
 
         # A previous trip or a cleared boot guard can persist through staging.
         legacy = json.loads(state_path.read_text())
