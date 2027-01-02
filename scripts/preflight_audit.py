@@ -66,6 +66,7 @@ UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
 FACE_HOST_TEST_CPP = ROOT / "tests/face_host_test.cpp"
 ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
 OWN_PANEL_HOST_TEST_CPP = ROOT / "tests/own_panel_host_test.cpp"
+COLORSPACE_POLICY_HOST_TEST_CPP = ROOT / "tests/colorspace_policy_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
 UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
 ESP_BLOCK_MAP_HOST_TEST_CPP = ROOT / "tests/esp_block_map_host_test.cpp"
@@ -941,6 +942,7 @@ def gate_c_host_unit_test(
         ("pon_log_host_test", PON_LOG_HOST_TEST_CPP),
         ("touch_tap_host_test", TOUCH_TAP_HOST_TEST_CPP),
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
+        ("colorspace_policy_host_test", COLORSPACE_POLICY_HOST_TEST_CPP),
         ("awdl_host_test", AWDL_HOST_TEST_CPP),
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),
         ("esp_block_map_host_test", ESP_BLOCK_MAP_HOST_TEST_CPP),
@@ -2098,6 +2100,12 @@ def gate_c_host_unit_test(
             "tools/tablet/opd-early/org.unixnu.opd-early.plist",
             "tools/tablet/OPDTouchControl/org.unixnu.opd-touch-ui.plist",
             "tools/tablet/OPDPenBridge/org.unixnu.opd-pen-bridge.plist",
+        ]),
+        ("test_opd_colorspace_boot", "tests/test_opd_colorspace_boot.py", [
+            "tools/tablet/opd-colorspace-boot.sh",
+            "tools/tablet/install-opd-colorspace.sh",
+            "tools/tablet/opd-colorspace.c",
+            "tools/tablet/opd-colorspace-policy.h",
         ]),
         ("test_bt_irq_wiring", "tests/test_bt_irq_wiring.py", [
             "board/opd2515/package/Opd2515Bluetooth.c", "board/opd2515/scripts/build-opd2515-drivers.py",
