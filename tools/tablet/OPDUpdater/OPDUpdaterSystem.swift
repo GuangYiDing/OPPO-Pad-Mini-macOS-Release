@@ -287,27 +287,14 @@ public enum OPDSystemProbe {
 // MARK: - Lease-Gated p17 ESP Mount Session (Real Hardware + Mock FAT32 Image)
 
 public final class OPDEspMountSession {
-    // A verified write is durable even if revoking the lease fails. Retry the
-    // revocation once, then record the write before reporting any relock error.
     private static func finishWrite(verificationError: Error?, relock: () -> Int32,
                                     onVerifiedWrite: () throws -> Void) throws {
-        let rc = relock()
-        var relockFailure: String?
-        if rc != 0 {
-            let retry = relock()
-            let result = retry == 0 ? "retry succeeded" : "retry errno=\(retry)"
-            relockFailure = "relock errno=\(rc), \(result)"
-        }
-        do {
-            if let verificationError { throw verificationError }
-            try onVerifiedWrite()
-        } catch {
-            guard let relockFailure else { throw error }
-            throw OPDUpdaterSysError.leaseFailed("\(relockFailure). \(error.localizedDescription)")
-        }
-        if let relockFailure {
-            throw OPDUpdaterSysError.leaseFailed("write verified, \(relockFailure)")
-        }
+        try OPDEspLeaseRelock.finish(
+            verificationError: verificationError,
+            relock: relock,
+            onVerifiedWrite: onVerifiedWrite,
+            makeLeaseError: { OPDUpdaterSysError.leaseFailed($0) }
+        )
     }
 
     public static func withMountedESP<T>(
@@ -324,26 +311,38 @@ public final class OPDEspMountSession {
         // Mock directory mode (for fast unit tests)
         if dev.hasPrefix("mock-dir:") {
             let dir = URL(fileURLWithPath: String(dev.dropFirst("mock-dir:".count)))
-            let result = try body(dir)
-            if writable {
-                let env = ProcessInfo.processInfo.environment
-                var verificationError: Error? = nil
-                switch env["OPD_OTA_MOCK_FSCK_MODE"] {
-                case "launch_fail":
-                    verificationError = POSIXError(.ENOENT)
-                case "verify_fail":
-                    verificationError = OPDUpdaterSysError.fsckFailed("mock fsck_msdos verification failed")
-                default:
-                    break
-                }
-                var failures = Int(env["OPD_OTA_MOCK_RELOCK_FAILURES"] ?? "") ?? 0
-                try finishWrite(verificationError: verificationError, relock: {
-                    guard failures > 0 else { return 0 }
-                    failures -= 1
-                    return EIO
-                }, onVerifiedWrite: onVerifiedWrite)
+            let env = ProcessInfo.processInfo.environment
+            var failures = Int(env["OPD_OTA_MOCK_RELOCK_FAILURES"] ?? "") ?? 0
+            let mockRelock: () -> Int32 = {
+                guard failures > 0 else { return 0 }
+                failures -= 1
+                return EIO
             }
-            return result
+            return try OPDEspLeaseRelock.runMounted(
+                writable: writable,
+                mount: {
+                    if writable && env["OPD_OTA_MOCK_MOUNT_FAIL"] == "1" {
+                        throw OPDUpdaterSysError.commandFailed("/usr/sbin/diskutil mount", 1, "mock mount failed")
+                    }
+                },
+                relock: mockRelock,
+                makeLeaseError: { OPDUpdaterSysError.leaseFailed($0) }
+            ) {
+                let result = try body(dir)
+                if writable {
+                    var verificationError: Error? = nil
+                    switch env["OPD_OTA_MOCK_FSCK_MODE"] {
+                    case "launch_fail":
+                        verificationError = POSIXError(.ENOENT)
+                    case "verify_fail":
+                        verificationError = OPDUpdaterSysError.fsckFailed("mock fsck_msdos verification failed")
+                    default:
+                        break
+                    }
+                    try finishWrite(verificationError: verificationError, relock: mockRelock, onVerifiedWrite: onVerifiedWrite)
+                }
+                return result
+            }
         }
 
         // Mock real FAT32 disk image mode (Host Gate C closed-loop test via hdiutil + fsck_msdos -n)
@@ -437,56 +436,65 @@ public final class OPDEspMountSession {
         var mountArgs = ["mount"]
         if !writable { mountArgs.append("readOnly") }
         mountArgs += ["-mountOptions", "nobrowse", "-mountPoint", tmpMnt.path, dev]
-        _ = try OPDProcessRunner.check("/usr/sbin/diskutil", mountArgs)
-
-        var bodyErr: Error? = nil
-        var result: T? = nil
-        do {
-            result = try body(tmpMnt)
-        } catch {
-            bodyErr = error
-        }
-
-        sync()
-        var umountErr: Error? = nil
-        do {
-            let u1 = try OPDProcessRunner.run("/usr/sbin/diskutil", ["unmount", dev])
-            if u1.exitCode != 0 {
-                _ = try OPDProcessRunner.check("/usr/sbin/diskutil", ["unmount", "force", dev])
-            }
-        } catch {
-            umountErr = error
-        }
-
-        var fsckErr: Error? = nil
-        if writable && umountErr == nil {
-            let rawDev = dev.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
+        return try OPDEspLeaseRelock.runMounted(
+            writable: leaseArmed,
+            mount: {
+                _ = try OPDProcessRunner.check("/usr/sbin/diskutil", mountArgs)
+            },
+            relock: {
+                leaseArmed = false
+                return OPDSystemProbe.writeSysctlInt("kern.opd2515.esp_rw_lease", value: 0)
+            },
+            makeLeaseError: { OPDUpdaterSysError.leaseFailed($0) }
+        ) {
+            var bodyErr: Error? = nil
+            var result: T? = nil
             do {
-                let fsck = try OPDProcessRunner.run("/sbin/fsck_msdos", ["-n", rawDev])
-                switch OPDFsckMsdosEvaluator.evaluate(exitCode: fsck.exitCode, stdout: fsck.stdout, stderr: fsck.stderr) {
-                case .clean:
-                    break
-                case .benignVolumeLabelLFNWarning:
-                    fputs("[opd-updater] fsck_msdos -n: ignoring benign legacy volume-label LFN warning (exit \(fsck.exitCode))\n", stderr)
-                case .failed:
-                    fsckErr = OPDUpdaterSysError.fsckFailed((fsck.stdout + " " + fsck.stderr).trimmingCharacters(in: .whitespacesAndNewlines))
+                result = try body(tmpMnt)
+            } catch {
+                bodyErr = error
+            }
+
+            sync()
+            var umountErr: Error? = nil
+            do {
+                let u1 = try OPDProcessRunner.run("/usr/sbin/diskutil", ["unmount", dev])
+                if u1.exitCode != 0 {
+                    _ = try OPDProcessRunner.check("/usr/sbin/diskutil", ["unmount", "force", dev])
                 }
             } catch {
-                fsckErr = error
+                umountErr = error
             }
-        }
 
-        let verificationError = bodyErr ?? umountErr ?? fsckErr
-        if leaseArmed {
-            // finishWrite owns revocation from here. The defer covers early mount errors.
-            leaseArmed = false
-            try finishWrite(verificationError: verificationError, relock: {
-                OPDSystemProbe.writeSysctlInt("kern.opd2515.esp_rw_lease", value: 0)
-            }, onVerifiedWrite: onVerifiedWrite)
-        } else if let verificationError {
-            throw verificationError
+            var fsckErr: Error? = nil
+            if writable && umountErr == nil {
+                let rawDev = dev.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
+                do {
+                    let fsck = try OPDProcessRunner.run("/sbin/fsck_msdos", ["-n", rawDev])
+                    switch OPDFsckMsdosEvaluator.evaluate(exitCode: fsck.exitCode, stdout: fsck.stdout, stderr: fsck.stderr) {
+                    case .clean:
+                        break
+                    case .benignVolumeLabelLFNWarning:
+                        fputs("[opd-updater] fsck_msdos -n: ignoring benign legacy volume-label LFN warning (exit \(fsck.exitCode))\n", stderr)
+                    case .failed:
+                        fsckErr = OPDUpdaterSysError.fsckFailed((fsck.stdout + " " + fsck.stderr).trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                } catch {
+                    fsckErr = error
+                }
+            }
+
+            let verificationError = bodyErr ?? umountErr ?? fsckErr
+            if leaseArmed {
+                leaseArmed = false
+                try finishWrite(verificationError: verificationError, relock: {
+                    OPDSystemProbe.writeSysctlInt("kern.opd2515.esp_rw_lease", value: 0)
+                }, onVerifiedWrite: onVerifiedWrite)
+            } else if let verificationError {
+                throw verificationError
+            }
+            return result!
         }
-        return result!
     }
 }
 
