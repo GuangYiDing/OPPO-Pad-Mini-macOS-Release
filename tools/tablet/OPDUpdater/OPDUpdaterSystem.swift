@@ -249,11 +249,17 @@ public enum OPDSystemProbe {
         let path = supportDirURL.appendingPathComponent("mutation.lock").path
         let mode = reader && command != "duo-bar-get" ? O_SHLOCK : O_EXLOCK
         let flags = O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | mode
-        let fd = open(path, wait ? flags : flags | O_NONBLOCK, 0o600)
-        if fd < 0 && errno == EWOULDBLOCK {
+        let openFlags = wait ? flags : (flags | O_NONBLOCK)
+        var fd: Int32 = -1
+        var openErrno: Int32 = 0
+        repeat {
+            fd = open(path, openFlags, 0o600)
+            openErrno = fd < 0 ? errno : 0
+        } while fd < 0 && wait && openErrno == EINTR
+        if fd < 0 && openErrno == EWOULDBLOCK {
             throw OPDUpdaterSysError.stateInvalid("Updater busy. Retry after the current operation.")
         }
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: openErrno) ?? .EIO) }
         return fd
     }
 
@@ -3503,11 +3509,14 @@ public final class OPDUpdaterEngine {
         let startedAt = OPDSystemProbe.isoTimestampNow()
         let targetRelease = st.buildInfo.release
         let targetGitSha = st.buildInfo.git
+        let alreadyVerified = previousPendingPromotion.map {
+            $0.verified && $0.targetRelease == targetRelease && $0.targetGitSha == targetGitSha
+        } ?? false
         preState.pendingPromotion = OPDPendingPromotionRecord(
             targetRelease: targetRelease,
             targetGitSha: targetGitSha,
             startedAt: startedAt,
-            verified: false
+            verified: alreadyVerified
         )
         try OPDSystemProbe.saveState(preState)
 
@@ -3788,10 +3797,11 @@ public final class OPDUpdaterDaemon {
                 if cmd == "duo-bar-set" {
                     guard let value = obj["enabled"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID(),
                           let name = obj["slot"] as? String, let slot = OPDDuoBarSlot(rawValue: name),
-                          let deadline = obj["deadline"] as? Double else {
+                          let deadlineNum = obj["deadline"] as? NSNumber, CFGetTypeID(deadlineNum) != CFBooleanGetTypeID(),
+                          deadlineNum.doubleValue.isFinite else {
                         throw OPDUpdaterSysError.stateInvalid("Missing or invalid camera-side bar request fields")
                     }
-                    change = OPDDuoBarChange(enabled: value.boolValue, slot: slot, deadline: deadline)
+                    change = OPDDuoBarChange(enabled: value.boolValue, slot: slot, deadline: deadlineNum.doubleValue)
                 } else {
                     change = nil
                 }
