@@ -146,12 +146,14 @@ inline BlockShows fitBlock(const int32_t *d, uint32_t lines, int32_t *scratch, L
         // Count each polarity separately so a finger beside the patch cannot
         // make it look like a strong common signal across most of the line.
         if (!strongLine) {
-            uint32_t positive = 0, negative = 0;
+            uint32_t high = 0, positive = 0, negative = 0;
             for (uint32_t c = 0u; c < kLineCells; ++c) {
-                highPatch |= d[c] > 3 * kLineTurn;
+                high += d[c] > 3 * kLineTurn;
                 positive += d[c] > 2 * kLineTurn;
                 negative += d[c] < -2 * kLineTurn;
             }
+            // Only a patch large enough to supply a fit can masquerade as a line.
+            highPatch |= high >= kLineCells / 3u;
             strongLine = positive > kLineHalf || negative > kLineHalf;
         }
         LineFit &f = fit[r];

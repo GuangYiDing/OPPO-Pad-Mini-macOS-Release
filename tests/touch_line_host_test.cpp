@@ -555,12 +555,11 @@ void testFit() {
 }
 // Start with the shipping defaults and no prior knowledge of the interference.
 // In landscape the last columns are on the right of the display.
-void testRightTouchAtStartup(double height, const Picture &baseline) {
+void testRightTouchAtStartup(double height, const Picture &baseline, Place at = {7.0, 43.0}, uint32_t seed = 515u) {
     HbpEngineState st;
     initHbpEngine(st);
     st.cfg.displayRotation = 3;
-    gRng.seed(515u);
-    const Place at{7.0, 43.0};
+    gRng.seed(seed);
     for (uint32_t f = 0; f < 16; ++f) {
         const bool down = f >= 4 && f < 14;
         Picture p = baseline;
@@ -591,6 +590,9 @@ int main() {
     Picture wider;
     wider.flat(7, 2, 0, 20, 240);
     testRightTouchAtStartup(0.4, wider);
+    Picture fingertip;
+    fingertip.finger({7, 6});
+    testRightTouchAtStartup(0.4, fingertip, {9.5, 42.5}, 617u);
     testFit();
     testStrength();
     testContacts();
