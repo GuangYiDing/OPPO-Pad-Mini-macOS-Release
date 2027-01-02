@@ -221,6 +221,14 @@ public enum OPDSystemProbe {
         "init-builder", "reboot",
     ]
 
+    // On battery opd-sleepd puts the tablet to sleep soon after the screen went off, unless a program says that it needs the system.
+    // Says so for a command that changes something; call the result when it is done.
+    static func keepSystemAwake(for command: String) -> () -> Void {
+        guard mutatingCommands.contains(command) else { return {} }
+        let activity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "opd-updater: \(command)")
+        return { ProcessInfo.processInfo.endActivity(activity) }
+    }
+
     static func lockOperation(_ command: String) throws -> Int32? {
         // Even a status or check request can hold an ESP mount when launchd
         // replaces the server. Keep the exclusive lock through the endpoint handoff.
@@ -3484,7 +3492,9 @@ public final class OPDUpdaterDaemon {
     private static func handleClient(_ fd: Int32) {
         var installed = Set<String>()
         var operationLock: Int32?
+        var mayRest: () -> Void = {}
         defer {
+            defer { mayRest() }
             Darwin.close(fd)
             if let operationLock {
                 defer { close(operationLock) }
@@ -3524,6 +3534,7 @@ public final class OPDUpdaterDaemon {
         opLock.lock()
         defer { opLock.unlock() }
         let enc = JSONEncoder()
+        mayRest = OPDSystemProbe.keepSystemAwake(for: cmd)
         do {
             operationLock = try OPDSystemProbe.lockOperation(cmd)
             switch cmd {
@@ -3607,6 +3618,8 @@ public final class OPDUpdaterDaemon {
         do {
             let lock = try OPDSystemProbe.lockOperation("commit-pending")
             defer { if let lock { close(lock) } }
+            let mayRest = OPDSystemProbe.keepSystemAwake(for: "commit-pending")
+            defer { mayRest() }
             let (action, _) = try OPDUpdaterEngine.commitPending()
             fputs("[opd-updaterd] startup commit-pending -> \(action)\n", stderr)
         } catch {

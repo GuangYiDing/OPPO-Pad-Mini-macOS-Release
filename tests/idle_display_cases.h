@@ -212,7 +212,7 @@ inline int run() {
     testTransitions(sample(Supply::AC, 600));
     s = sample(Supply::AC, 86400);
     s.hw.modeToken = kDefaultMode;
-    check(27, s.hw.mode() == 0 && Policy{}.step(s) == Action::None, "disabled on first boot");
+    check(27, s.hw.mode() == 2 && Policy{}.step(s) != Action::None, "enforced on first boot");
     s.hw.modeToken = nextModeToken(s.hw.modeToken, modeForEnabled(true));
     bool never = true;
     for (auto source : {Supply::AC, Supply::Battery}) {
@@ -237,8 +237,8 @@ inline int run() {
     s.nowMs += 61000;
     check(30, s.hw.mode() == 2 && stale.modeToken != s.hw.modeToken &&
               toggle.step(s) == Action::Lock, "UI on starts a fresh generation");
-    check(31, preferenceMode({}) == 0 && preferenceMode("{}") == 0 &&
-              preferenceMode(R"({"other":0})") == 0, "missing file or field");
+    check(31, preferenceMode({}) == 2 && preferenceMode("{}") == 2 &&
+              preferenceMode(R"({"other":0})") == 2, "missing file or field");
     check(32, preferenceMode(R"({"mode":0})") == 0 && preferenceMode(" { \"mode\" : 1 }\n") == 1 &&
               preferenceMode(R"({"mode":2})") == 2 && preferenceMode(encodePreference(0)) == 0 &&
               preferenceMode(encodePreference(1)) == 1 && preferenceMode(encodePreference(2)) == 2,
@@ -247,8 +247,8 @@ inline int run() {
     for (auto bad : {"{", "{\"mode\":0", "null", R"({"mode":-1})", R"({"mode":3})",
                      R"({"mode":0.5})", R"({"mode":"0"})", R"({"mode":false})",
                      R"({"mode":0,"mode":1})", R"({"mode":0}x)", R"({"mode":01})"})
-        rejected &= preferenceMode(bad) == 0;
-    check(33, rejected, "corrupt preference falls back to off");
+        rejected &= preferenceMode(bad) == 2;
+    check(33, rejected, "corrupt preference falls back to on");
     Policy saver;
     s = sample(Supply::Battery, 299);
     s.session = Session::Locked;

@@ -14,7 +14,7 @@ inline std::string encodePreference(int mode) {
 }
 
 // This private file has exactly one field. Require the complete document so
-// a truncated write, duplicate key or numeric prefix falls back to OFF.
+// a truncated write, duplicate key or numeric prefix falls back to the default.
 inline int preferenceMode(std::string_view json) {
     auto trim = [&] {
         auto start = json.find_first_not_of(" \t\r\n");

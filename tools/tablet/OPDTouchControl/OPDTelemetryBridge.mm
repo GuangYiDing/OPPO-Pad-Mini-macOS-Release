@@ -608,6 +608,12 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
     CFRelease(info);
     return ac;
 }
+- (int32_t)readDisplaySleepMinutesForAdapter:(BOOL)adapter {
+    NSDictionary *all = CFBridgingRelease(IOPMCopyActivePMPreferences());
+    NSDictionary *one = [all isKindOfClass:NSDictionary.class] ? all[adapter ? @kIOPMACPowerKey : @kIOPMBatteryPowerKey] : nil;
+    NSNumber *minutes = [one isKindOfClass:NSDictionary.class] ? one[@"Display Sleep Timer"] : nil;
+    return [minutes isKindOfClass:NSNumber.class] ? minutes.intValue : -1;
+}
 - (int32_t)readEnergyModeForAdapter:(BOOL)adapter {
     NSDictionary *all = CFBridgingRelease(IOPMCopyActivePMPreferences());
     NSDictionary *one = [all isKindOfClass:NSDictionary.class] ? all[adapter ? @kIOPMACPowerKey : @kIOPMBatteryPowerKey] : nil;

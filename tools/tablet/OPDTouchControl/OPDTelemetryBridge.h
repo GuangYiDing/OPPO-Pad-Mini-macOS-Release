@@ -149,6 +149,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)setHallEnable:(BOOL)enable;
 - (int32_t)readPowerMode;             // kern.opd2515.power_mode in force: -1 unavailable, 0=stock, 1=saver, 2=free, 3=nobody has chosen
 - (BOOL)readOnAdapter;
+- (int32_t)readDisplaySleepMinutesForAdapter:(BOOL)adapter;   // System Settings > Lock Screen: 0 = never, -1 = cannot be read
 - (int32_t)readEnergyModeForAdapter:(BOOL)adapter;   // macOS's choice: 0=automatic, 1=low power, 2=high power
 - (int32_t)readFbPerfMode;            // -1 unavailable, 0=off, 1=light, 2=full
 - (BOOL)setFbPerfMode:(int32_t)mode;

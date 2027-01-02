@@ -65,6 +65,8 @@ struct OPDUpdaterCLI {
         do {
             let lock = try OPDSystemProbe.lockOperation(cmd)
             defer { if let lock { close(lock) } }
+            let mayRest = OPDSystemProbe.keepSystemAwake(for: cmd)
+            defer { mayRest() }
             switch cmd {
             case "daemon":
                 let sock = flagValue("--socket") ?? OPDUpdaterConstants.socketPath
