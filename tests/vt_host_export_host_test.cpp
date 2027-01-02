@@ -46,6 +46,7 @@ struct Coder {
 std::recursive_mutex gDevice;
 std::map<uint32_t, Coder> gCoders;
 bool gRefuses;             // it takes no frame
+std::vector<std::pair<uint8_t, uint8_t>> gGiven;   // of every picture that the device was given: its first byte of luma and of chroma
 size_t gKeepsBack;         // so many pictures it codes only when it is told to stop
 std::atomic<unsigned> gStops, gGoesOn;  // how often it was told to stop, and to go on
 int64_t gSpoilt = -1;      // this frame comes out spoilt: what it does then
@@ -128,6 +129,8 @@ static int queued(uint32_t session, void *buffer, IOMemoryDescriptor *memory) {
     Coder &c = gCoders.at(session);
     if (b.type == Capture) { c.room.push_back({b.index, memory}); return 0; }
     if (gRefuses) return 5;
+    const uint8_t *bytes = static_cast<const uint8_t *>(static_cast<IOBufferMemoryDescriptor *>(memory)->getBytesNoCopy());
+    gGiven.push_back({bytes[0], bytes[(c.width + 127) / 128 * 128 * ((c.height + 31) / 32 * 32)]});
     c.raw.push_back(b);
     return 0;
 }
@@ -141,8 +144,21 @@ void iris_media_unmap(QcomIrisBuffer *) {}
 namespace {
 constexpr uint32_t Width = 320, Height = 192, SurfaceId = 7;
 uint8_t gPixels[Width * Height * 3 / 2];
-struct SurfaceClient : IOUserClient {   // IOSurfaceRootUserClient's methods 0x22 (look up) and 0x23, as VtHost.cpp calls them
+std::atomic<uint8_t> gDraws{0};         // not 0: a GPU job that gives the surface this luma (and one more as chroma) is not over yet
+std::atomic<bool> gGpuBusy{false};      // and it does not end before this is false
+std::atomic<int> gLocks{0}, gLocked{0}; // IOSurface locks so far, and those held now
+struct SurfaceClient : IOUserClient {   // IOSurfaceRootUserClient's methods 2 (lock), 3 (unlock), 0x22 (look up) and 0x23, as VtHost.cpp calls them
     IOReturn callExternalMethod(uint32_t selector, IOExternalMethodArguments *a) override {
+        if (selector == 2 || selector == 3) {
+            const uint32_t *in = static_cast<const uint32_t *>(a->structureInput);
+            assert(a->structureInputSize == 12 && in[0] == SurfaceId && in[1] == 1 && a->structureOutputSize == (selector == 2 ? 0xc68 : 4));   // to read
+            if (selector == 3) { assert(gLocked-- == 1); return kIOReturnSuccess; }
+            while (gGpuBusy) usleep(200);   // as the lock waits for the surface's last writer
+            if (const uint8_t luma = gDraws.exchange(0)) { memset(gPixels, luma, Width * Height); memset(gPixels + Width * Height, luma + 1, Width * Height / 2); }
+            ++gLocks;
+            assert(gLocked++ == 0);
+            return kIOReturnSuccess;
+        }
         if (selector == 0x23) { a->scalarOutput[0] = a->scalarInput[0]; return kIOReturnSuccess; }
         if (selector != 0x22) return kIOReturnSuccess;
         if (a->scalarInput[0] != SurfaceId) return kIOReturnUnsupported;
@@ -595,9 +611,58 @@ void fillsUp() {
 }
 }
 
+// A program gives its frames when the GPU has got the work, not when it is done (Metal: waitUntilScheduled). The encoder takes what the GPU drew, and the
+// program does not wait for it: the next frame is taken while the worker waits for the GPU.
+static void takesWhatTheGpuDraws() {
+    Guest g;
+    assert(!g.start());
+    size_t from;
+    { std::lock_guard<std::recursive_mutex> l(gDevice); from = gGiven.size(); }
+    const int locks = gLocks;
+    for (int n = 0; n < 12; n += 2) {
+        memset(gPixels, 1, sizeof gPixels);
+        gGpuBusy = true;
+        gDraws = uint8_t(80 + n);
+        assert(!g.answer(g.give(n)));
+        assert(!g.answer(g.give(n + 1)));
+        usleep(5000);
+        gGpuBusy = false;
+        while (g.out() < size_t(n + 2)) { codeOne(); usleep(200); }
+        std::lock_guard<std::recursive_mutex> l(gDevice);
+        assert(gGiven.size() == from + n + 2);
+        for (int k = n; k < n + 2; ++k) assert(gGiven[from + k] == std::make_pair(uint8_t(80 + n), uint8_t(81 + n)));
+    }
+    assert(gLocks == locks + 12 && !gLocked);
+}
+
+// The GPU needs longer for a frame than the encoder may be silent for before it is told to stop, and the program asks for its frames after every one. The
+// encoder has not been given the frame yet, so that is no silence.
+static bool waitsForASlowGpu() {
+    Guest g;
+    assert(!g.start());
+    gStops = 0;
+    std::atomic<bool> over{false};
+    std::thread device([&] { while (!over) { usleep(1000); codeOne(); } });
+    for (int64_t n = 0; n < 4; ++n) {
+        gGpuBusy = true;
+        gDraws = uint8_t(90 + n);
+        assert(!g.answer(g.give(n)));
+        std::thread gpu([] { usleep(240000); gGpuBusy = false; });
+        assert(!g.finish());
+        gpu.join();
+    }
+    assert(g.inOrder(0, 4, 0));
+    over = true;
+    device.join();
+    g.end();
+    return !gStops;
+}
+
 int main() {
     SurfaceRoot root;
     opdHostSurfaceRoot = &root;
+    takesWhatTheGpuDraws();
+    inTime("waitsForASlowGpu", waitsForASlowGpu);
     inTime("exportsAFile", exportsAFile);
     inTime("asksOften", asksOften);
     inTime("keepsSomeBack", keepsSomeBack);
@@ -611,5 +676,5 @@ int main() {
     neverTakesAFrame();
     endsWhileHeld();
     fillsUp();
-    printf("PASS: vt_host_export_host_test (300 frames as fast as they are taken, a finish every few frames without a stop, an encoder that keeps two back, more threads than frames may be inside, a spoilt picture, an encoder that stands still, a lock held over a frame and over a burst, a slow callback and one that never returns, a failure, a refusal and an end while an answer is held, a full ring)\n");
+    printf("PASS: vt_host_export_host_test (frames that the GPU has not finished drawing, a GPU slower than the encoder may be silent, 300 frames as fast as they are taken, a finish every few frames without a stop, an encoder that keeps two back, more threads than frames may be inside, a spoilt picture, an encoder that stands still, a lock held over a frame and over a burst, a slow callback and one that never returns, a failure, a refusal and an end while an answer is held, a full ring)\n");
 }

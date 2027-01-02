@@ -2600,6 +2600,24 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
 
 void retireFrame(Session *s, Session::Frame *f);
 
+// IOSurfaceLock for reading, and the unlock, on the worker. The lock waits until the GPU has finished drawing into the surface, 250 ms at most
+// (Opd2515AgxSurface.h): a program may give a frame as soon as the command buffer that draws it is scheduled. Without surfaceLock, which the program's thread takes for its
+// next frame; the surfaces' client stays, teardown ends the worker before it closes that.
+bool readSurface(Session *s, uint32_t id, bool begin) {
+    IOLockLock(s->surfaceLock);
+    IOUserClient *client = s->surfaces;
+    if (client) client->retain();
+    IOLockUnlock(s->surfaceLock);
+    const uint32_t size = begin ? LockResultBytes : 4, in[3] = {id, 1u /* kIOSurfaceLockReadOnly */, 0u};
+    void *result = client ? IOMallocZero(size) : nullptr;
+    const IOReturn r = result ? surfaceMethod(client, begin ? SurfaceLock : SurfaceUnlock, nullptr, 0, nullptr, 0, result, size, in, sizeof in) : kIOReturnUnsupported;
+    if (result) IOFree(result, size);
+    OSSafeReleaseNULL(client);
+    static uint32_t logged;
+    if (r != kIOReturnSuccess && logged++ < 4) IOLog("vt: encoder: %s of surface %u: %#x, its picture is taken as it is\n", begin ? "lock" : "unlock", id, r);
+    return r == kIOReturnSuccess;
+}
+
 // The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 or P010, whose layout x420 has (the lock held, released for the copy).
 bool feedFrame(Session *s) {
     unsigned index = OutputBuffers;
@@ -2633,6 +2651,7 @@ bool feedFrame(Session *s) {
     const uint32_t stride = s->encStride, scanline = s->encScanline;
     const uint32_t uvScanlines = (((h + 1u) >> 1) + 15u) & ~15u;
     const uint32_t need = (stride * scanline + stride * uvScanlines + 4095u) & ~4095u;
+    const bool locked = readSurface(s, view.id, true);
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kCopyMemory, s->client->task);
     if (memory && memory->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(memory);   // not wired: nothing to complete() below
     IOMemoryMap *map = memory ? memory->createMappingInTask(kernel_task, 0, kCopyMapping) : nullptr;
@@ -2658,6 +2677,7 @@ bool feedFrame(Session *s) {
     }
     OSSafeReleaseNULL(map);
     if (memory) { memory->complete(); memory->release(); }
+    if (locked) (void)readSurface(s, view.id, false);
     if (forceKey) (void)setEncControl(s, CidForceKeyFrame, 1);
     V4l2Buffer b = {};
     b.index = index; b.type = TypeOutputMplane;
@@ -2665,6 +2685,7 @@ bool feedFrame(Session *s) {
     b.plane.bytesused = need;
     const int r = queueBuffer(s, b, out);
     IOLockLock(s->lock);
+    if (s->encDrainAt) clock_interval_to_deadline(EncodeKeptMs, kMillisecondScale, &s->encDrainAt);   // from now on it can be silent, not while the GPU drew
     if (r) {
         // The device did not take it, so no coded picture will come for it.
         failed(85, r);
