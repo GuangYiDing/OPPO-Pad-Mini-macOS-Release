@@ -1688,6 +1688,67 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
                 for kit in (live_tc, live_cam_ext):
                     self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v1.0-stable")
 
+        # Promotion failures after Stable payloads are written (fsck launch error, fsck verify
+        # error, or final promotion receipt save error) must persist pendingPromotion so the
+        # next Stable boot completes promotion instead of restoring the obsolete snapshot.
+        for mode, extra_env in (
+            ("fsck_launch_fail", {"OPD_OTA_MOCK_FSCK_MODE": "launch_fail"}),
+            ("fsck_verify_fail", {"OPD_OTA_MOCK_FSCK_MODE": "verify_fail"}),
+            ("promote_save_fail", {"OPD_OTA_MOCK_PROMOTE_SAVE_FAIL": "1"}),
+        ):
+            with self.subTest(promotion_fault=mode):
+                test_esp = shutil.copytree(esp_dir, work / f"promo-fault-esp-{mode}")
+                test_support = work / f"promo-fault-support-{mode}"
+                test_paths = {"OPD_OTA_MOCK_ESP_DIR": str(test_esp), "OPD_OTA_SUPPORT_DIR": str(test_support)}
+                test_base = dict(base_env, **test_paths)
+                test_next = dict(canary_v2_env, **test_paths)
+                test_snap = test_support / "rollback-snapshot"
+
+                rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], test_base)
+                self.assertEqual(rc, 0, res)
+                rc, res = self._run_updater(["commit-pending", "--json"], test_next)
+                self.assertEqual(rc, 0, res)
+                self.assertTrue(test_snap.is_dir())
+
+                fault_env = dict(test_next, **extra_env)
+                rc, res = self._run_updater(["promote-stable", "--json"], fault_env)
+                self.assertNotEqual(rc, 0, res)
+                self.assertIn('default = "macos-stable"', (test_esp / "EFI/UniXNU/unixnu.toml").read_text(encoding="utf-8"))
+                self.assertTrue(test_snap.is_dir())
+                st_fault = json.loads((test_support / "state.json").read_text(encoding="utf-8"))
+                promo_rec = st_fault.get("pendingPromotion")
+                self.assertIsNotNone(promo_rec, st_fault)
+                self.assertEqual(promo_rec["targetRelease"], "v0.6.2")
+                self.assertEqual(promo_rec["targetGitSha"], "2222bbbb")
+                self.assertTrue(promo_rec["verified"])
+                self.assertIsNotNone(st_fault.get("companionRollbackSnapshot"))
+
+                # Before confirming the actual running Stable version, automatic rollback must be blocked.
+                unknown_stable = dict(
+                    test_base,
+                    OPD_OTA_MOCK_BUILD_INFO=f"release= git= abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0",
+                )
+                rc, res = self._run_updater(["commit-pending", "--json"], unknown_stable)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res["data"]["action"], "deferred")
+                self.assertTrue(test_snap.is_dir())
+                for kit in (live_tc, live_cam_ext):
+                    self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v2.0-canary")
+
+                # Once booted into the promoted Stable kernel (v0.6.2), commit-pending finishes promotion.
+                stable_v2 = dict(test_next, OPD_OTA_MOCK_BOOT_GUARD=base_env["OPD_OTA_MOCK_BOOT_GUARD"])
+                rc, res = self._run_updater(["commit-pending", "--json"], stable_v2)
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res["data"]["action"], "promotion_completed")
+                self.assertEqual(res["data"]["status"]["defaultEntry"], "macos-stable")
+                self.assertFalse(test_snap.exists())
+                st_done = json.loads((test_support / "state.json").read_text(encoding="utf-8"))
+                self.assertIsNone(st_done.get("companionRollbackSnapshot"))
+                self.assertIsNone(st_done.get("pendingPromotion"))
+                for kit in (live_tc, live_cam_ext):
+                    self.assertEqual((test_esp / kit.relative_to(esp_dir) / "Contents/version.txt").read_text(), "v2.0-canary")
+                self.assertEqual((test_esp / live_cam_plist.relative_to(esp_dir)).read_text(), "v2.0-canary-plist")
+
         # 6. Missing rollback-snapshot directory MUST make rollback() fail closed WITHOUT mutating ESP unixnu.toml,
         #    AND a subsequent unpromoted canary commit-pending MUST also fail closed (never overwrite stable baseline)!
         rc, res = self._run_updater(["stage-next", "--local", str(pkg_v2_ok), "--json"], base_env)
