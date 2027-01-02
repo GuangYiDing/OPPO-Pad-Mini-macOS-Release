@@ -1684,6 +1684,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    swift_hotspot_core = ROOT / "tools/tablet/OPDTouchControl/OPDHotspotCore.swift"
+    swift_hotspot_test = ROOT / "tests/hotspot_swift_test.swift"
+    if run_macos and swift_l10n.is_file() and swift_hotspot_core.is_file() and swift_hotspot_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "hotspot_swift_test",
+                [swift_l10n, swift_hotspot_core, swift_hotspot_test],
+                frameworks=["Foundation"],
+            )
+        )
+
     swift_switch_core = ROOT / "tools/tablet/OPDTouchControl/OPDSwitchCore.swift"
     swift_switch_test = ROOT / "tests/opd_switch_swift_test.swift"
     if run_macos and swift_switch_core.is_file() and swift_switch_test.is_file():
