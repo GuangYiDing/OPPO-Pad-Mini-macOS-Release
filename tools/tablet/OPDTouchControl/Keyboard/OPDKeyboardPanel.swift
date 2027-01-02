@@ -2588,7 +2588,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 }
                 if self.nativeLockSpaceActive {
                     self.repositionLockToggle()
-                    self.refreshLockToggleVisibility()
                 }
                 self.repositionEdgeCapsule()
             }
@@ -3086,9 +3085,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     func enterNativeLockScreen() -> Bool {
         leaveStaleNativeLockHostIfUnlocked()
         guard !nativeLockSpaceActive else {
+            let hadFallback = lockToggleWindow != nil
             // Repeated lock notifications must not collapse a keyboard the user
             // already expanded; only make sure the toggle entry exists.
-            refreshLockToggleVisibility()
+            if lockToggleWindow == nil { showLockToggle() }
             // A repeat notification is also the recovery path when the earlier
             // status query failed (daemon restarted mid-lock): re-ask so the
             // three-mode panel can replace the PIN-only fallback. A degraded
@@ -3098,6 +3098,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             if lockUnlockStatus == nil || lockUnlockStatus?.vaultCorrupt == true {
                 queryLockUnlockStatus()
             }
+            // Retry the handoff only for a pre-existing fallback. A new one
+            // already tried the bar during this notification.
+            if hadFallback { refreshLockToggleVisibility() }
             return true
         }
         // The private space controller is created on demand so ordinary desktop
@@ -3181,7 +3184,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         updateEdgeCapsuleVisibility()
         updateLockToggleAppearance()
         lockBarSuspendState.onEnterNativeLock(hardwareScreenOff: OPDCurtainLockController.shared.isHardwareScreenOff)
-        refreshLockToggleVisibility()
+        showLockToggle()
         if showLoginKeyboard {
             // The user had the keyboard up when the attach raced it: bring it
             // back instead of leaving it silently folded.
@@ -3278,6 +3281,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     /// Keeps the toggle button and its direct-touch rect in sync after a rotation
     /// or HiDPI change, whether or not the keyboard is expanded.
     private func repositionLockToggle() {
+        // Rotation also moves the hardware bar when there is no capsule.
+        defer { refreshLockToggleVisibility() }
         guard nativeLockSpaceActive, let w = lockToggleWindow else { return }
         let rect = lockToggleRect()
         if w.frame != rect { w.setFrame(rect, display: true) }
@@ -3311,6 +3316,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     func refreshLockToggleVisibility() {
         guard nativeLockSpaceActive else { return }
+        showLockToggle()
+    }
+
+    private func showLockToggle() {
         // The capsule preference controls the floating fallback only. Both
         // entry points respect external keyboards except at the login window.
         let showButton = OPDNativeLockPopoverPrefsPolicy.shouldShowLockToggle(

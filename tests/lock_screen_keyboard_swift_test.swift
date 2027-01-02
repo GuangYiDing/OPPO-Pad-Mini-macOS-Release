@@ -78,7 +78,6 @@ struct LockScreenKeyboardSwiftTest {
             testAsciiHidMap,
             testLockDesktopGridSuppression,
             testNativeLockPopoverPrefsPolicy,
-            testLockHardwareBarSuspendState,
             testRootLoginWindowDisablesPin,
             testUserLockKeyboardStyleAndPinOptOut,
             testVerifyOutcomeAndUnlockStatePolicies,
@@ -90,7 +89,7 @@ struct LockScreenKeyboardSwiftTest {
             fputs("FAILED: lock_screen_keyboard_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        let names = "mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility + loginwindow-auto-popup + lock-entry-policy + lock-routing + loginwindow-authdb-state + wake-lock-policy + popover-merge + pin-entry-buffer + pin-length-normalization + unlock-status-parse + unlock-mode-fallback + verify-error-routing + surface-state + floating-surface-geometry + field-gesture + ascii-hid-map + lock-desktop-grid-suppression + native-lock-popover-prefs + lock-hardware-bar-suspend + root-loginwindow-qwerty-only + lock-style-and-pin-opt-out + verify-outcome-and-unlock-state + injection-guard-and-hid-queue"
+        let names = "mode-mapping + toggle-geometry + split-touch + floating-touch + hidden-touch + notifications + host-reconcile + attach-visibility + loginwindow-auto-popup + lock-entry-policy + lock-routing + loginwindow-authdb-state + wake-lock-policy + popover-merge + pin-entry-buffer + pin-length-normalization + unlock-status-parse + unlock-mode-fallback + verify-error-routing + surface-state + floating-surface-geometry + field-gesture + ascii-hid-map + lock-desktop-grid-suppression + native-lock-popover-prefs + root-loginwindow-qwerty-only + lock-style-and-pin-opt-out + verify-outcome-and-unlock-state + injection-guard-and-hid-queue"
         print("PASS: lock_screen_keyboard_swift_test (\(suites.count)/\(suites.count) suites: \(names))")
     }
 
@@ -629,6 +628,8 @@ struct LockScreenKeyboardSwiftTest {
     }
 
     private static func testNativeLockPopoverPrefsPolicy() {
+        testLockHardwareBarSuspendState()
+
         // Default Aqua prefs show the toggle and allow double-tap summoning.
         check(OPDNativeLockPopoverPrefsPolicy.shouldShowLockToggle(
             showTogglePref: true, hideOnExternalKeyboard: true,
