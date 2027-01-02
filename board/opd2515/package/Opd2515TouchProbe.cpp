@@ -748,7 +748,7 @@ static volatile int32_t  gThresh         = 120; // detection threshold (~6x abov
 static volatile int32_t  gSign           = -1;  // -1=(base-raw) confirmed on BOE XN254 GT9966; 0=auto, +1=(raw-base)
 static volatile uint32_t gLayout         = 0;   // 0=32x48 (row=0..31->X, col=0..47->Y), 1=48x32 (row=0..47->Y, col=0..31->X)
 static volatile uint32_t gSmooth         = 2;   // EMA weight / 8 (0=raw, 2=25% prev + 75% new)
-static volatile uint32_t gCmrMode        = 2;   // common-mode rejection: 0=off, 1=row, 2=row+col, 3=row by its shape+col (Opd2515TouchLine.h)
+static volatile uint32_t gCmrMode        = opd2515_touch::kDefaultCmrMode;
 static volatile uint32_t gRecalReq       = 0;
 static volatile uint32_t gPenTrace       = 0;
 static volatile uint32_t gPenTraceAll    = 0;
@@ -1073,7 +1073,7 @@ static int opd2515TouchUsbconCmd(const char *line) {
             "\r\n[touch] commands:\r\n"
             "  touch status | heatmap | cal - status, top taxels, recalibrate baseline\r\n"
             "  touch thresh <N>             - detection threshold (default 120)\r\n"
-            "  touch cmr <0..3>             - common-mode rejection (default 2=row+col, 3=row by its shape+col)\r\n"
+            "  touch cmr <0..3>             - common-mode rejection (2=row+col, default 3=row by its shape+col)\r\n"
             "  touch sign <0|1|-1>          - -1=base-raw (default), 1=raw-base, 0=auto\r\n"
             "  touch layout <0|1>           - 0=32x48 (r->X,c->Y), 1=48x32 (c->X,r->Y)\r\n"
             "  touch smooth <0..7>          - EMA smoothing weight / 8 (default 2)\r\n"

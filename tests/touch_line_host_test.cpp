@@ -553,10 +553,33 @@ void testFit() {
         assert(fitLine(d, scratch, f[0]) == (cells == 28u));
     }
 }
+// Start with the shipping defaults and no prior knowledge of the interference.
+// In landscape the last columns are on the right of the display.
+void testRightTouchAtStartup() {
+    HbpEngineState st;
+    initHbpEngine(st);
+    st.cfg.displayRotation = 3;
+    gRng.seed(515u);
+    const Place at{7.0, 43.0};
+    for (uint32_t f = 0; f < 16; ++f) {
+        const bool down = f >= 4 && f < 14;
+        Picture p;
+        if (down) p.finger(at);
+        auto d = frame(p, 1.0);
+        hbpApplyMaskedCmr(st, d.data(), R, C);
+        for (int32_t &v : d) v = -v;
+        HbpFrameOutput out{};
+        processHbpFrame(st, d.data(), R, C, 1000u + 8u * f, out);
+        assert(out.cancelMask == 0);
+        assert(out.count == (down ? 1u : 0u));
+        if (down) assert(std::hypot(out.xs[0] - at.r * 1679 / 31, out.ys[0] - at.c * 2519 / 47) < 27.0);
+    }
+    assert(st.stats.palmRejects == 0 && st.stats.palmSatRejects == 0);
+}
 }  // namespace
 
 int main() {
-    assert(defaultHbpConfig().cmrMode == kMiddle);
+    testRightTouchAtStartup();
     testFit();
     testStrength();
     testContacts();
