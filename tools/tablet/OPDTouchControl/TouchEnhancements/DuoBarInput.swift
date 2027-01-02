@@ -357,29 +357,10 @@ final class DuoBarInput {
             let loc = event.location
             let dx = CGFloat(event.getDoubleValueField(.mouseEventDeltaX))
             let dy = CGFloat(event.getDoubleValueField(.mouseEventDeltaY))
-            let onEdge: Bool
-            let push: CGFloat
-            let probeOutside: CGPoint
-            switch rot {
-            case 270: // Camera on LEFT
-                onEdge = loc.x <= bounds.minX + 1.5 && loc.y >= bounds.minY && loc.y <= bounds.maxY
-                push = -dx
-                probeOutside = CGPoint(x: bounds.minX - 4, y: loc.y)
-            case 90: // Camera on RIGHT
-                onEdge = loc.x >= bounds.maxX - 1.5 && loc.y >= bounds.minY && loc.y <= bounds.maxY
-                push = dx
-                probeOutside = CGPoint(x: bounds.maxX + 4, y: loc.y)
-            case 180: // Camera on BOTTOM
-                onEdge = loc.y >= bounds.maxY - 1.5 && loc.x >= bounds.minX && loc.x <= bounds.maxX
-                push = dy
-                probeOutside = CGPoint(x: loc.x, y: bounds.maxY + 4)
-            default: // 0° Camera on TOP
-                onEdge = loc.y <= bounds.minY + 1.5 && loc.x >= bounds.minX && loc.x <= bounds.maxX
-                push = -dy
-                probeOutside = CGPoint(x: loc.x, y: bounds.minY - 4)
-            }
-
-            guard onEdge, push > 0, !hasExternalDisplayAt(probeOutside, excluding: builtinID) else {
+            guard let push = DuoHardwareOrientation.edgePush(
+                at: loc, delta: CGPoint(x: dx, y: dy), bounds: bounds, rotationDeg: rot,
+                hasExternalDisplay: { hasExternalDisplayAt($0, excluding: builtinID) }
+            ) else {
                 edgePushAccum = 0
                 return Unmanaged.passUnretained(event)
             }

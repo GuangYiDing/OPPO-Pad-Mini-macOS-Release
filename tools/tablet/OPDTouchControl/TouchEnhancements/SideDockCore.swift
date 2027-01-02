@@ -802,6 +802,37 @@ enum DuoHardwareOrientation {
         return (panelW, barPx) // horizontal bar on top (0) or bottom (180)
     }
 
+    static func edgePush(
+        at loc: CGPoint, delta: CGPoint, bounds: CGRect, rotationDeg rot: Int,
+        hasExternalDisplay: (CGPoint) -> Bool
+    ) -> CGFloat? {
+        guard bounds.contains(loc) else { return nil }
+        let onEdge: Bool
+        let push: CGFloat
+        let probeOutside: CGPoint
+        switch rot {
+        case 270: // Camera on LEFT
+            onEdge = loc.x <= bounds.minX + 1.5
+            push = -delta.x
+            probeOutside = CGPoint(x: bounds.minX - 4, y: loc.y)
+        case 90: // Camera on RIGHT
+            onEdge = loc.x >= bounds.maxX - 1.5
+            push = delta.x
+            probeOutside = CGPoint(x: bounds.maxX + 4, y: loc.y)
+        case 180: // Camera on BOTTOM
+            onEdge = loc.y >= bounds.maxY - 1.5
+            push = delta.y
+            probeOutside = CGPoint(x: loc.x, y: bounds.maxY + 4)
+        default: // 0° Camera on TOP
+            onEdge = loc.y <= bounds.minY + 1.5
+            push = -delta.y
+            probeOutside = CGPoint(x: loc.x, y: bounds.minY - 4)
+        }
+
+        guard onEdge, push > 0, !hasExternalDisplay(probeOutside) else { return nil }
+        return push
+    }
+
     static func movePointer(_ point: CGPoint, delta: CGPoint, width: Int, height: Int,
                             rotationDeg: Int) -> (position: CGPoint, exited: Bool) {
         let x = point.x + delta.x

@@ -46,6 +46,7 @@ struct SideDockCoreTest {
         testRetiredFloatingPreferences()
         testLandscapeAndWifiHelpers()
         testMenuBarAutoHideStateMachine()
+        testMouseEntryBounds()
         testMouseCapture()
         testPointerRelease()
         await testSerialLatestTaskGate()
@@ -1385,6 +1386,29 @@ struct SideDockCoreTest {
         _ = sm.reconcile(shouldAutoHide: true, currentSystemAutoHide: false)
         check(sm.restoreOnShutdown(currentSystemAutoHide: true) == false && !sm.isManaging,
               "shutdown restores the original menu bar preference")
+    }
+
+    private static func testMouseEntryBounds() {
+        let bounds = CGRect(x: -120, y: 30, width: 800, height: 600)
+        let edges: [(Int, CGPoint, CGPoint)] = [
+            (270, CGPoint(x: -120, y: 100), CGPoint(x: -5, y: 0)),
+            (90, CGPoint(x: 679, y: 100), CGPoint(x: 5, y: 0)),
+            (180, CGPoint(x: 200, y: 629), CGPoint(x: 0, y: 5)),
+            (0, CGPoint(x: 200, y: 30), CGPoint(x: 0, y: -5)),
+        ]
+        for (rotation, edge, delta) in edges {
+            func push(_ point: CGPoint, adjacent: Bool = false) -> CGFloat? {
+                DuoHardwareOrientation.edgePush(at: point, delta: delta, bounds: bounds, rotationDeg: rotation) {
+                    adjacent && !bounds.contains($0)
+                }
+            }
+            check(push(edge) == 5, "outward movement on the built-in edge can enter")
+            check(push(edge, adjacent: true) == nil, "a neighboring display owns the crossing")
+            let external = CGPoint(x: edge.x + delta.x * 20, y: edge.y + delta.y * 20)
+            check(push(external) == nil, "offset external display beyond a gap cannot enter at \(rotation) degrees")
+            let interior = CGPoint(x: edge.x - delta.x, y: edge.y - delta.y)
+            check(push(interior) == nil, "only the narrow edge qualifies")
+        }
     }
 
     private static func testMouseCapture() {
