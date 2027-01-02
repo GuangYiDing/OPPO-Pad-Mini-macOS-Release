@@ -287,10 +287,34 @@ public enum OPDSystemProbe {
 // MARK: - Lease-Gated p17 ESP Mount Session (Real Hardware + Mock FAT32 Image)
 
 public final class OPDEspMountSession {
+    // A verified write is durable even if revoking the lease fails. Retry the
+    // revocation once, then record the write before reporting any relock error.
+    private static func finishWrite(verificationError: Error?, relock: () -> Int32,
+                                    onVerifiedWrite: () throws -> Void) throws {
+        let rc = relock()
+        var relockFailure: String?
+        if rc != 0 {
+            let retry = relock()
+            let result = retry == 0 ? "retry succeeded" : "retry errno=\(retry)"
+            relockFailure = "relock errno=\(rc), \(result)"
+        }
+        do {
+            if let verificationError { throw verificationError }
+            try onVerifiedWrite()
+        } catch {
+            guard let relockFailure else { throw error }
+            throw OPDUpdaterSysError.leaseFailed("\(relockFailure). \(error.localizedDescription)")
+        }
+        if let relockFailure {
+            throw OPDUpdaterSysError.leaseFailed("write verified, \(relockFailure)")
+        }
+    }
+
     public static func withMountedESP<T>(
         writable: Bool,
         requireUnmounted: Bool = false,
         leaseSeconds: Int32 = OPDUpdaterConstants.defaultLeaseSeconds,
+        onVerifiedWrite: () throws -> Void = {},
         _ body: (URL) throws -> T
     ) throws -> T {
         guard let dev = OPDSystemProbe.findEspBsdDevice() else {
@@ -300,7 +324,16 @@ public final class OPDEspMountSession {
         // Mock directory mode (for fast unit tests)
         if dev.hasPrefix("mock-dir:") {
             let dir = URL(fileURLWithPath: String(dev.dropFirst("mock-dir:".count)))
-            return try body(dir)
+            let result = try body(dir)
+            if writable {
+                var failures = Int(ProcessInfo.processInfo.environment["OPD_OTA_MOCK_RELOCK_FAILURES"] ?? "") ?? 0
+                try finishWrite(verificationError: nil, relock: {
+                    guard failures > 0 else { return 0 }
+                    failures -= 1
+                    return EIO
+                }, onVerifiedWrite: onVerifiedWrite)
+            }
+            return result
         }
 
         // Mock real FAT32 disk image mode (Host Gate C closed-loop test via hdiutil + fsck_msdos -n)
@@ -345,6 +378,7 @@ public final class OPDEspMountSession {
                 }
             }
             if let e = bodyErr { throw e }
+            if writable { try onVerifiedWrite() }
             return result!
         }
 
@@ -432,16 +466,16 @@ public final class OPDEspMountSession {
             }
         }
 
-        // The defer retries revocation if this first attempt fails.
+        let verificationError = bodyErr ?? umountErr ?? fsckErr
         if leaseArmed {
-            let rc = OPDSystemProbe.writeSysctlInt("kern.opd2515.esp_rw_lease", value: 0)
-            guard rc == 0 else { throw OPDUpdaterSysError.leaseFailed("relock errno=\(rc)") }
+            // finishWrite owns revocation from here. The defer covers early mount errors.
             leaseArmed = false
+            try finishWrite(verificationError: verificationError, relock: {
+                OPDSystemProbe.writeSysctlInt("kern.opd2515.esp_rw_lease", value: 0)
+            }, onVerifiedWrite: onVerifiedWrite)
+        } else if let verificationError {
+            throw verificationError
         }
-
-        if let e = bodyErr { throw e }
-        if let e = umountErr { throw e }
-        if let e = fsckErr { throw e }
         return result!
     }
 }
@@ -3381,7 +3415,7 @@ public final class OPDUpdaterEngine {
             )])
         }
 
-        try OPDEspMountSession.withMountedESP(writable: true) { mnt in
+        try OPDEspMountSession.withMountedESP(writable: true, onVerifiedWrite: finishPromotion) { mnt in
             let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
             let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
             let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
@@ -3418,9 +3452,12 @@ public final class OPDUpdaterEngine {
                 }
             }
         }
-        // Reset Boot Guard cell cleanly to non-pending and prune obsolete companion rollback snapshot
-        // Persist cleared state BEFORE removing the validated snapshot directory on disk.
-        _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
+        return status()
+    }
+
+    private static func finishPromotion() throws {
+        // Keep the confirmed Next boot available for retry until the obsolete
+        // snapshot has been retired in persistent state.
         var state = OPDSystemProbe.loadState()
         if let snap = state.companionRollbackSnapshot {
             let oldDir = snap.snapshotDir
@@ -3430,7 +3467,7 @@ public final class OPDUpdaterEngine {
                 try? FileManager.default.removeItem(at: safeDir)
             }
         }
-        return status()
+        _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
     }
 
     public static func rollback(onInstalled: (Set<String>) throws -> Void = reloadCompanions) throws -> OPDUpdaterStatus {
