@@ -2010,6 +2010,12 @@ public final class OPDUpdaterEngine {
         onInstalled: (Set<String>) throws -> Void = reloadCompanions,
         onProgress: ((OPDProgressEvent) -> Void)? = nil
     ) throws -> OPDUpdaterStatus {
+        if let promo = OPDSystemProbe.loadState().pendingPromotion {
+            let target = promo.targetRelease.isEmpty ? "unknown" : promo.targetRelease
+            throw OPDUpdaterSysError.stateInvalid(
+                "Unsettled stable promotion (\(target)) is pending; cannot stage a new update until promotion is settled. Reboot into Stable to run commit-pending or retry promote-stable first."
+            )
+        }
         onProgress?(OPDProgressEvent(stage: "check", message: OPDL10n.s(en: "Verifying signatures and breaking-change gates…", zh: "校验签名与破坏性门禁…"), fraction: 0.05))
 
         let localPkg: OPDLocalPackage? = (localPath != nil && !localPath!.isEmpty) ? try OPDLocalPackage.load(from: localPath!) : nil
@@ -2232,6 +2238,12 @@ public final class OPDUpdaterEngine {
             // Stage companions: deferred two-stage commit when a new kernel was staged,
             // or immediate atomic install for pure oss_only companion/EFI updates!
             var state = repairCompanions ? try repairState(for: manifest) : OPDSystemProbe.loadState()
+            if let promo = state.pendingPromotion {
+                let target = promo.targetRelease.isEmpty ? "unknown" : promo.targetRelease
+                throw OPDUpdaterSysError.stateInvalid(
+                    "Unsettled stable promotion (\(target)) is pending; refusing to finalize staged update."
+                )
+            }
             if isImmediateOssCompanionInstall {
                 onProgress?(OPDProgressEvent(stage: "stage_companions", message: OPDL10n.s(en: "Atomically updating open-source companion kit…", zh: "原子更新开源随行套件…"), fraction: 0.92))
                 let downloaded = manifest.companions.filter { fetchedAssets[$0.assetName] != nil }
@@ -3405,6 +3417,12 @@ public final class OPDUpdaterEngine {
             }
             return ("rolled_back_kept_old", status())
         case .commitNow:
+            if let promo = state.pendingPromotion {
+                let target = promo.targetRelease.isEmpty ? "unknown" : promo.targetRelease
+                throw OPDUpdaterSysError.stateInvalid(
+                    "Unsettled stable promotion (\(target)) is pending; refusing to commit staged companions across promotion generations. Reboot into Stable to settle promotion or retry promote-stable first."
+                )
+            }
             guard let p = state.pendingCommit else { return ("no_pending", status()) }
             try verifyTrustBindingsForCommit(p)
             // Stage pre-commit rollback snapshot privately BEFORE overwriting live companions.
@@ -3554,9 +3572,16 @@ public final class OPDUpdaterEngine {
     }
 
     public static func rollback(onInstalled: (Set<String>) throws -> Void = reloadCompanions) throws -> OPDUpdaterStatus {
-        // Validate companion rollback snapshot integrity BEFORE opening the writable ESP lease or
-        // mutating unixnu.toml / SDAM Boot Guard, so a damaged/missing snapshot fails closed cleanly.
+        // Validate state preconditions and companion rollback snapshot integrity BEFORE opening
+        // the writable ESP lease or mutating unixnu.toml / SDAM Boot Guard, so an unsettled
+        // promotion or damaged/missing snapshot fails closed cleanly.
         var state = OPDSystemProbe.loadState()
+        if let promo = state.pendingPromotion {
+            let target = promo.targetRelease.isEmpty ? "unknown" : promo.targetRelease
+            throw OPDUpdaterSysError.stateInvalid(
+                "Unsettled stable promotion (\(target)) is pending; refusing to restore companion rollback snapshot or switch default slot. Reboot into Stable to settle promotion or retry promote-stable first."
+            )
+        }
         if let snap = state.companionRollbackSnapshot {
             try validateRollbackSnapshotIntegrity(snap)
         }
@@ -3587,10 +3612,6 @@ public final class OPDUpdaterEngine {
             if let p = state.pendingCommit {
                 pendingDirToClean = p.pendingDir
                 state.pendingCommit = nil
-                stateDirty = true
-            }
-            if state.pendingPromotion != nil {
-                state.pendingPromotion = nil
                 stateDirty = true
             }
             if stateDirty {
