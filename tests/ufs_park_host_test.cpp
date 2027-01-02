@@ -26,6 +26,8 @@ struct Model {
     int enterFault = 0;                // -4: the link goes to sleep but its interrupt never comes; -5: the controller reports an error of the link
     uint64_t sleptAt = 0, refClkAt = 0;
     int failExits = 0, exits = 0, refused = 0, asked = 0;
+    bool rests = false;                // the controller has put the link to rest by itself and is not ready (UCRDY, bit 3) until its timer is off and 30 us have passed
+    uint64_t backAt = 0;
     Model() {
         r[0x18] = 0x1003u;             // the controller's own hibernate is on
         r[0x24] = 0x00000fffu;         // interrupts
@@ -37,7 +39,11 @@ struct Model {
         clk[0x068] = 0x100u; clk[0x0ec] = 0x200u; clk[0x058] = 0x300u;   // sources of the symbol clocks: the PHY (0)
     }
     bool runs(uint32_t o) { return (clk[o] & 1u) != 0u; }
-    uint32_t hc(uint32_t o) { assert(runs(0x028)); return r[o]; }
+    uint32_t hc(uint32_t o) {
+        assert(runs(0x028));
+        if (rests && backAt != 0u && now >= backAt) { rests = false; r[0x270c] = r[0x2700]; r[0x30] |= 8u; }
+        return r[o];
+    }
     void hc(uint32_t o, uint32_t v) {
         assert(runs(0x028));           // an access without this clock hangs the bus
         if (o == 0x20u) { r[o] &= ~v; return; }   // write one to clear
@@ -46,7 +52,9 @@ struct Model {
             else assert(asleep && now - sleptAt >= 50u);     // ufs-qcom.c: 50 us after the link fell asleep, or what the chip asks for and 10 more
         }
         r[o] = v;
+        if (o == 0x18u && v == 0u && rests) backAt = now + 30u;
         if (o != 0x90u) return;
+        assert(!rests);                // no command while the controller itself moves the link
         assert(r[0x24] == 0u);         // nobody else serves the end of the command
         r[0x20] |= 1u << 10;
         if (v == 0x01u) {
@@ -121,6 +129,16 @@ int main() {
         State s = {};
         m.r[0x18] = 0u;
         assert(park(m, s, kUfsParkAll) == 0 && unpark(m, s) == 0 && m.r[0x18] == 0u);
+    }
+    {   // the link rests by itself when the sleep comes: brought back first, then parked as always
+        Model m;
+        State s = {};
+        m.rests = true;
+        m.r[0x2700] = 6u;
+        m.r[0x30] = 0x107u;
+        assert(park(m, s, kUfsParkAll) == 0 && s.parked && m.asleep && !m.rests);
+        assert(unpark(m, s) == 0);
+        same(m);
     }
     {   // a request under way, or no link: refused, nothing touched
         Model m;

@@ -104,11 +104,15 @@ template <class Io> int park(Io &io, State &s, uint32_t groups) {
     if (s.parked) return -10;
     s.asleep = s.failed = false;                                      // of an earlier sleep
     if (io.hc(kDbr) != 0u) return -11;                                // a request is still under way
-    if ((io.hc(kHcs) & kLinkUp) != kLinkUp) return -12;               // no healthy link to begin with
     s.ie = io.hc(kIe);
     s.ahit = io.hc(kAhit);
     io.hc(kIe, 0u);
-    automaticOff(io, s.ahit);
+    automaticOff(io, s.ahit);                                         // first: a controller that moves the link by itself is not ready for a moment
+    if ((io.hc(kHcs) & kLinkUp) != kLinkUp) {                         // no healthy link to begin with
+        io.hc(kAhit, s.ahit);
+        io.hc(kIe, s.ie);
+        return -12;
+    }
     const int rc = hibernate(io, kDmeHibernateEnter, kIsHibernateEnter);
     if (rc != 0) {
         s.asleep = rc <= -4 && wakeLink(io, s, false) != 0;           // the command was taken: the link may sleep, and nobody else would wake it

@@ -606,6 +606,10 @@ static void s_bystander(void) { // six resets for other reasons take the same wr
     pthread_mutex_lock(&c_lock); f_hold = false; pthread_cond_signal(&c_cond); pthread_mutex_unlock(&c_lock); pthread_join(t, NULL);
     CHECK(c_resets >= 6u, "%u resets", c_resets); CHECK(g_rc == 0, "a write failed because of the resets of others"); CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 64u, q) == 0 && !memcmp(g_mine, q, 64u * 4096u), "data");
 }
+static void *let_go_later(void *arg) {  // after 0.8 s of the driver's time
+    (void)arg; const uint64_t from = now_us(); while (now_us() - from < 800000ULL) real_sleep(1000000);
+    pthread_mutex_lock(&c_lock); f_hold = false; pthread_cond_signal(&c_cond); pthread_mutex_unlock(&c_lock); return NULL;
+}
 static void *switcher(void *arg) {      // every switch may be changed while the disk is in use
     static const char *const all[] = { "opd_ufs_coherent", "opd_ufs_direct", "opd_ufs_read_pipe", "opd_ufs_write_pipe", "opd_ufs_no_early_poll" };
     uint32_t s = 5u; (void)arg;
@@ -854,7 +858,45 @@ static void s_ah8_timeout(void) {
     CHECK(sm8845_ufs_ah8_set(0u, out) == 0 && R(REG_AHIT) == 0u, "AH8 disable failed");
 }
 #endif
+#ifdef HAVE_AH8_START
+static void s_ah8_start(void) { // what is set after the start; only with a controller that can be reset
+    uint8_t *p = buffer(4), *q = buffer(0); pthread_t t; (void)coherent_now(); c_ahit_writes = 0u;
+    (void)ctl("opd_ufs_recover", true, 0); CHECK(sm8845_ufs_ah8_start(100u) == -5 && c_ahit_writes == 0u && R(REG_AHIT) == 0u, "on without a way back"); (void)ctl("opd_ufs_recover", true, 1);
+    CHECK(sm8845_ufs_ah8_start(100u) == 0 && R(REG_AHIT) == ((3u << 10) | 100u), "not on: %#x", R(REG_AHIT));
+    CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 64u, p, 0) == 0 && sm8845_ufs_read_blocks(WIN_FIRST, 64u, q) == 0 && !memcmp(p, q, 64u * 4096u), "data");
+    CHECK(sm8845_ufs_ah8_set(0u, NULL) == 0, "off"); g_mine = buffer(6); g_rc = 99;     // a disk that is busy for longer than one try
+    pthread_mutex_lock(&c_lock); f_hold = true; pthread_mutex_unlock(&c_lock); pthread_create(&t, NULL, one_write, NULL); while (!pending() && g_rc == 99) real_sleep(20000);
+    pthread_t late; pthread_create(&late, NULL, let_go_later, NULL);
+    CHECK(sm8845_ufs_ah8_start(100u) == 0 && R(REG_AHIT) == ((3u << 10) | 100u), "gave up on a busy disk"); pthread_join(late, NULL); pthread_join(t, NULL); CHECK(g_rc == 0, "write %d", g_rc);
+}
+static volatile bool g_stop_reading; static uint64_t g_longest;
+static void *reads_on(void *arg) { uint8_t *q = arg; while (!g_stop_reading) { const uint64_t from = now_us(); CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 8u, q) == 0, "read"); const uint64_t took = now_us() - from; if (took > g_longest) g_longest = took; } return NULL; }
+static void s_ah8_lost_slot(void) {     // the disk is never quiet again: the link stays awake, and nobody is held up by the attempts
+    uint8_t *q = buffer(0); pthread_t t; (void)coherent_now(); c_ahit_writes = 0u;
+    (void)ctl("opd_ufs_recover", true, 0); f_op = 0x88; f_mute = 1; CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 8u, q) != 0, "a read without an answer"); f_op = 0; (void)ctl("opd_ufs_recover", true, 1);
+    pthread_create(&t, NULL, reads_on, q); CHECK(sm8845_ufs_ah8_start(100u) == -3 && c_ahit_writes == 0u && R(REG_AHIT) == 0u, "on"); g_stop_reading = true; pthread_join(t, NULL);
+    CHECK(g_longest < 250000u, "a read waited %llu us", (unsigned long long)g_longest);
+}
+static void *set_later(void *arg) { (void)arg; g_rc = sm8845_ufs_ah8_set(5u, NULL); return NULL; }
+static void s_ah8_failed(void) { // silent while the link was allowed to rest: reset and sent again as always, but that was the last rest. A reset that somebody asked for does not count
+    uint8_t *p = buffer(7), *q = buffer(0); const uint32_t want = (3u << 10) | 100u; pthread_t t; (void)coherent_now();
+    f_op = 0x88; f_mute = 1; CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 8u, q) == 0 && c_resets == 1u && R(REG_AHIT) == 0u, "a silent request while it never rests"); f_op = 0;     // does not count either
+    CHECK(sm8845_ufs_ah8_start(100u) == 0, "start");
+    for (unsigned i = 0; i < 4u; ++i) { CHECK(ask_reset() >= 0 && R(REG_AHIT) == want, "reset %u that was asked for: %#x", i, R(REG_AHIT)); }
+    const unsigned before = c_resets;
+    f_op = 0x8a; f_mute = 1; pthread_create(&t, NULL, set_later, NULL);       // somebody sets it while the failed request is waited for
+    CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 64u, p, 0) == 0, "the write failed"); f_op = 0; pthread_join(t, NULL);
+    CHECK(c_resets == before + 1u && R(REG_AHIT) == 0u, "%u resets, %#x, set %d", c_resets - before, R(REG_AHIT), g_rc);
+    CHECK(sm8845_ufs_ah8_set(100u, NULL) == -4 && sm8845_ufs_ah8_start(5u) == -4 && R(REG_AHIT) == 0u, "on again"); CHECK(sm8845_ufs_ah8_set(0u, NULL) == 0, "off is always possible");
+    CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 64u, q) == 0 && !memcmp(p, q, 64u * 4096u), "data"); load(true); CHECK(!g_errors && R(REG_AHIT) == 0u, "%d errors, %#x", g_errors, R(REG_AHIT));
+}
+#endif
 static const struct { const char *name; void (*fn)(void); int want; } g_all[] = {
+#ifdef HAVE_AH8_START
+    { "ah8_start", s_ah8_start, 0 },
+    { "ah8_lost_slot", s_ah8_lost_slot, 0 },
+    { "ah8_failed", s_ah8_failed, 0 },
+#endif
 #ifdef HAVE_AH8
     { "ah8_basic", s_ah8_basic, 0 },
     { "ah8_reject", s_ah8_reject, 0 },

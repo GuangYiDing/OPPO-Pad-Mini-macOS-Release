@@ -54,6 +54,8 @@ def assemble(out: Path) -> None:
         text = "#define HAVE_EFISP_SWITCH 1\n" + text
     if "\nsm8845_ufs_ah8_set(" in text:
         text = "#define HAVE_AH8 1\n" + text
+    if "\nsm8845_ufs_ah8_start(" in text:
+        text = "#define HAVE_AH8_START 1\n" + text
     (out / "sm8845_ufs.host.c").write_text(text, encoding="utf-8")
 
 
@@ -246,6 +248,17 @@ class UfsDriverSimTests(unittest.TestCase):
 
     def test_auto_hibern8_drain_timeout_recovers_cleanly(self) -> None:
         self.run_sim("ah8_timeout")
+
+    def test_link_rests_by_default_only_if_it_can_be_brought_back(self) -> None:
+        for extra in ((), ("plain-controller",)):
+            self.run_sim("ah8_start", *extra)
+
+    def test_link_setting_holds_nobody_up_when_a_request_was_lost(self) -> None:
+        self.run_sim("ah8_lost_slot")
+
+    def test_link_rests_no_more_after_the_controller_went_silent(self) -> None:
+        for extra in ((), ("plain-controller",)):
+            self.run_sim("ah8_failed", *extra)
 
 
 class EspBlockDeviceTests(unittest.TestCase):
