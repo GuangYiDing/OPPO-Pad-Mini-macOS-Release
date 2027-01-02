@@ -1630,6 +1630,11 @@ def gate_c_host_unit_test(
             )
         )
 
+    touch_bar_scene = dock_core.with_name("TouchBarScene.swift")
+    touch_bar_test = ROOT / "tests/touch_bar_scene_swift_test.swift"
+    if run_macos and touch_bar_scene.is_file() and touch_bar_test.is_file():
+        jobs.append(lambda: _run_swift("touch_bar_scene_swift_test", [touch_bar_scene, touch_bar_test]))
+
     swift_onboard = ROOT / "tools/tablet/OPDTouchControl/Onboarding/OPDOnboardingCore.swift"
     swift_onboard_test = ROOT / "tests/onboarding_core_swift_test.swift"
     if run_macos and swift_onboard.is_file() and swift_onboard_test.is_file():
