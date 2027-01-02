@@ -9,6 +9,7 @@ import Foundation
 final class SafariVideoBridge: TouchBarVideoController {
     private var started = false
     private var inFlight: SafariVideoRequest?
+    private var needsFreshQuery = false
     private var actions = SafariVideoActions()
     private var refresh: DispatchWorkItem?
     private var timeout: DispatchWorkItem?
@@ -53,11 +54,13 @@ final class SafariVideoBridge: TouchBarVideoController {
     func start(onChange: @escaping (TouchBarVideo?) -> Void) {
         self.onChange = onChange
         started = true
+        needsFreshQuery = true
         query()
     }
 
     func stop() {
         started = false
+        needsFreshQuery = false
         inFlight?.cancel()
         actions.clear()
         refresh?.cancel()
@@ -89,6 +92,7 @@ final class SafariVideoBridge: TouchBarVideoController {
 
     private func run(_ js: String, isAction: Bool, lifetime: TimeInterval = 1.5) {
         guard started, inFlight == nil else { return }
+        needsFreshQuery = false
         refresh?.cancel()
         let request = SafariVideoRequest(lifetime: lifetime)
         inFlight = request
@@ -111,9 +115,14 @@ final class SafariVideoBridge: TouchBarVideoController {
                 guard self.started else { return }
                 guard let result, request.isCurrent() else {
                     self.actions.clear()
-                    self.finish(nil)
+                    if self.needsFreshQuery {
+                        self.query()
+                    } else {
+                        self.finish(nil)
+                    }
                     return
                 }
+                self.needsFreshQuery = false
                 if result.error == .permissionDenied {
                     let notify = self.onChange
                     self.stop()
