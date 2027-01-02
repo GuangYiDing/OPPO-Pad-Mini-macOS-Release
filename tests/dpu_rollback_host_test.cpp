@@ -68,9 +68,11 @@ struct Panel {
     }
 };
 static Panel gPanel;
+static opd2515_dispgate::Gate gMdss = {};
+struct MdssUse : opd2515_dispgate::Use { MdssUse() : Use(gMdss) {} };
 static bool locked = false, *gCb3Lock = &locked;
 static bool showingAod = false, *gDsiLock = &showingAod;
-static void IOLockLock(bool *lock) { CHECK(!*lock); *lock = true; }
+static void IOLockLock(bool *lock) { CHECK(!*lock); if (lock == gDsiLock) CHECK(opd2515_dispgate::isEmpty(gMdss)); *lock = true; }
 static bool IOLockTryLock(bool *lock) { if (*lock) return false; *lock = true; return true; }
 static void IOLockUnlock(bool *lock) { CHECK(*lock); *lock = false; }
 static uint32_t mmioRd32(Mmio *m, uint32_t off) { return m->reg[off]; }
@@ -111,8 +113,6 @@ static uint64_t gDuoL3Page[512] = {};
 static uint64_t *ptPage(uint32_t) { return gDuoL3Page; }
 static uint64_t pteLeafRo(uint64_t pa) { return pa | 1ULL; }
 static void cleanDcacheRange(const void *, size_t) {}
-static opd2515_dispgate::Gate gMdss = {};
-struct MdssUse : opd2515_dispgate::Use { MdssUse() : Use(gMdss) {} };
 static volatile uint32_t native_ufs_dpu_state = 0u;
 static bool gPanelAsleep = false;
 static volatile uint32_t gUlpsActive = 0u;

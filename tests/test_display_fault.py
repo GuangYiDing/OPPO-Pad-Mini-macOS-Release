@@ -116,7 +116,7 @@ template <class... Args> static void sm8845_usbcon_printf(const char *format, Ar
     const size_t at = std::strlen(gLog);
     std::snprintf(gLog + at, sizeof(gLog) - at, format, args...);
 }
-static bool opd2515_dpu_direct_undo(void) { CHECK(!gLockMemory.held); ++gUndone; gDir.live = false; gUndoState = static_cast<uint32_t>(opd2515_disp::DirectUndoState::Complete); return true; }   // for the rest of the boot
+static bool opd2515_dpu_direct_undo(void) { CHECK(!gLockMemory.held); CHECK(opd2515_dispgate::isEmpty(gMdss)); ++gUndone; gDir.live = false; gUndoState = static_cast<uint32_t>(opd2515_disp::DirectUndoState::Complete); return true; }   // for the rest of the boot
 
 static void cbTlbAll(bool = false) {}
 

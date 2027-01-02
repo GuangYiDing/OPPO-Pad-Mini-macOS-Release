@@ -97,7 +97,7 @@ static void mmioWr32(volatile uint8_t *base, uint32_t off, uint32_t v) {
 static void arefSet(bool) { point(); }
 [[maybe_unused]] static void noteFlip() {}   // a driver that counts the pictures for the refresh rate calls it here
 static int sm8845_usbcon_printf(const char *, ...) { return 0; }
-static bool opd2515_dpu_direct_undo(void) { CHECK(!gLockMemory.held); gStopRequested = true; gDir.live = false; gUndoState = static_cast<uint8_t>(opd2515_disp::DirectUndoState::Complete); return true; }
+static bool opd2515_dpu_direct_undo(void) { CHECK(!gLockMemory.held); if (!gInside) CHECK(opd2515_dispgate::isEmpty(gMdss)); gStopRequested = true; gDir.live = false; gUndoState = static_cast<uint8_t>(opd2515_disp::DirectUndoState::Complete); return true; }
 static bool bankTranslates(void) { return false; }
 static bool colourWrite(uint32_t) { point(); return true; }
 static void panelMaskBack(void) { point(); }
@@ -300,6 +300,24 @@ int main() {
     CHECK(opd2515_dpu_flip(kNew, kPanelStride) && gShown[0] == kOld && gDir.faultCount == 0u && gDir.lastIova == kNew);
     gFlipHold = 0u;
     CHECK(opd2515_dpu_flip(kNewest, kPanelStride) && gDir.live && gFault == 0u && gDir.faultCount == 1u && gShown[0] == kNewest && !gLockMemory.held);
+
+    gCase = "pending direct undo retry releases MdssUse first";
+    begin();
+    gStopRequested = true;
+    gUndoState = static_cast<uint8_t>(opd2515_disp::DirectUndoState::Pending);
+    CHECK(!opd2515_dpu_flip(kNew, kPanelStride) && !gDir.live &&
+          gUndoState == static_cast<uint8_t>(opd2515_disp::DirectUndoState::Complete) &&
+          opd2515_dispgate::isEmpty(gMdss));
+
+    gCase = "fault-over direct undo releases MdssUse first";
+    begin();
+    gFaultRun = {};
+    gFaultRun.over = true;
+    CHECK(!opd2515_dpu_flip(kNew, kPanelStride) && !gDir.live &&
+          gUndoState == static_cast<uint8_t>(opd2515_disp::DirectUndoState::Complete) &&
+          opd2515_dispgate::isEmpty(gMdss));
+    gFaultRun = {};
+
     for (bool lostPower : {false, true}) for (bool lostFrame : {false, true}) checkSleep(lostPower, lostFrame);
     std::puts("panel: ok");
     return 0;

@@ -2284,7 +2284,6 @@ static bool faultsRun(uint32_t *found = nullptr) {
 }
 
 bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
-    const MdssUse use;
     if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) return false;
     if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {
         if (__atomic_load_n(&gUndoState, __ATOMIC_ACQUIRE) ==
@@ -2293,7 +2292,12 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
         }
         return false;
     }
-    if (use.ok && !flipsHeld() && faultsRun()) {   // held: nothing goes to the pipes, the next one that does looks
+    bool faultOver = false;
+    {
+        const MdssUse use;
+        if (use.ok && !flipsHeld()) faultOver = faultsRun();   // held: nothing goes to the pipes, the next one that does looks
+    }
+    if (faultOver) {
         sm8845_usbcon_printf("\r\n[dpu] DIRECT FAULT on flip #%u: too many faults, %u since the start -> rolling back to CPU copy\r\n",
                              gDir.flipCount, gDir.faultCount);
         const bool done = opd2515_dpu_direct_undo();
