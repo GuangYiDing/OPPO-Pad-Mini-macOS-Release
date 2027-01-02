@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The battery is empty: files are written and the tablet goes off before the voltage does it by itself. s6 tune battery.empty, off unless it is asked
-// for. Kernel-free: Opd2515Battery.cpp decides by it, awake and for the last core asleep; tests/low_battery_host_test.cpp compiles the same code.
+// The battery is empty: files are written and the tablet goes off before the voltage does it by itself. s6 tune battery.empty, on unless it is switched
+// off. Kernel-free: Opd2515Battery.cpp decides by it, awake and for the last core asleep; tests/low_battery_host_test.cpp compiles the same code.
 //
 // The stock driver (oplus_chg_comm.c:3639-3661 and 4096-4240, live.dts:38322-38324): below "vbat_uv_thr_mv" = 3300 mV, with a charger below
 // "vbat_charging_uv_thr_mv" = 3200, for 20 s without a break (60 s with a charger), looked at every five seconds, the shown charge level falls by one

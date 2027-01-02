@@ -58,7 +58,7 @@ extern kmod_info_t g_kernel_kmod_info;
 static uint32_t gBatterySleepPollMs = 0u;
 // Opd2515LowBattery.h: s6 tune battery.empty, 0 or 1; and a trial, s6 pm lowbatt <mV>.
 extern "C" volatile uint32_t opd2515_battery_empty;
-volatile uint32_t opd2515_battery_empty = 0u;
+volatile uint32_t opd2515_battery_empty = 1u;
 static uint64_t gLowTrial;
 
 extern "C" uint32_t opd2515_battery_get_sleep_poll_ms(void) {

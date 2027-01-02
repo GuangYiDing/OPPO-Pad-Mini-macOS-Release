@@ -2732,7 +2732,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.wall",   kWallMinC, kWallMaxC, nullptr, tuneWall },     // C, the limiter in hardware (stock 95)
     { "cpu.off",    kDieOffMinC, kDieOffMaxC, nullptr, tuneOff },  // C, where the tablet switches itself off (120)
     { "case.more",  1u,    kCaseMoreMaxC, &gTuneCaseC, nullptr },  // C, how much hotter the case may get before it slows the tablet down
-    { "battery.empty", 1u, 1u,     &opd2515_battery_empty, nullptr },   // 0 (default) = nothing, 1 = off in order when the battery is empty (Opd2515LowBattery.h)
+    { "battery.empty", 1u, 1u,     &opd2515_battery_empty, nullptr },   // 1 (default) = off in order when the battery is empty (Opd2515LowBattery.h), 0 = nothing
     { "cpu.ahead",  1u,    1u,     &gTuneAhead,   nullptr },       // 1 (default) = where the heat goes is judged from averages, 0 = from two single readings
     { "cpu.ramp",   105u,  160u,   &gTuneRamp,    tuneRamp },      // percent of the measured need
     { "cpu.bg",     1u,    3322u,  &gTuneBgMhz,   tuneBg },        // MHz for pure background work, 1 = no limit

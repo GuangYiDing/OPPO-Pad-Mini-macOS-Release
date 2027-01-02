@@ -45,7 +45,7 @@ static const OpdKnob knobs[] = {
     { "cpu.temp",        0, 101, 0,  "s6 tune cpu.temp %ld" },
     { "cpu.off",         0, 125, 0,  "s6 tune cpu.off %ld" },        // where the tablet switches itself off, 0 = 120 C
     { "case.more",       0, 5, 0,    "s6 tune case.more %ld" },      // C the case may get hotter before it slows the tablet down
-    { "battery.empty",   0, 1, 0,    "s6 tune battery.empty %ld" },  // 1 = the tablet goes off in order when the battery is empty
+    { "battery.empty",   0, 1, 1,    "s6 tune battery.empty %ld" },  // 1 = the tablet goes off in order when the battery is empty
     { "cpu.ahead",       0, 1, 1,    "s6 tune cpu.ahead %ld" },
     { "cpu.ramp",        0, 160, 0,  "s6 tune cpu.ramp %ld" },
     { "cpu.bg",          0, 3322, 0, "s6 tune cpu.bg %ld" },

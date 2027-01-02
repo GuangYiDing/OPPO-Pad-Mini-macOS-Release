@@ -465,7 +465,7 @@ struct OPDTuneSettingsView: View {
             }
 
             Section(OPDL10n.s(en: "Empty Battery", zh: "电池放空")) {
-                Toggle(OPDL10n.s(en: "Shut down in order when the battery is empty (experimental)", zh: "电池放空时有序关机（试验）"), isOn: Binding(get: { tune[.batteryEmpty] == 1 }, set: { tune.set(.batteryEmpty, $0 ? 1 : 0) }))
+                Toggle(OPDL10n.s(en: "Shut down in order when the battery is empty", zh: "电池放空时有序关机"), isOn: Binding(get: { tune[.batteryEmpty] == 1 }, set: { tune.set(.batteryEmpty, $0 ? 1 : 0) }))
                 note(OPDL10n.s(
                     en: "Without a charger, at 10 % or less and below 3.3 V for 20 seconds, the tablet goes to sleep (with more charge shown it waits longer). If the battery is still empty then, programs are told to quit, files are written and the tablet switches off, instead of losing power at some point. Documents you have not saved are not saved for you.",
                     zh: "没接充电器、电量不高于 10 %、电压低于 3.3 V 满 20 秒，平板先睡眠（显示的电量更高时会等更久）。如果电池还是空的，就让程序退出、写完文件再关机，而不是用到突然断电。没保存的文稿不会替你保存。"
