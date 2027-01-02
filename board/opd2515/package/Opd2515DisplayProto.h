@@ -970,4 +970,93 @@ inline void faultNone(FaultRun &run) {
     if (run.row != 0u && ++run.clean >= kFaultClean) run.row = 0u;
 }
 
+// ============================================================================
+// 10. Blank-Swap & Boot-Splash Direct-Scanout State Machine
+// ============================================================================
+// When noblank=1 suppresses a primary-display blank swap, keep the current direct
+// scanout slot live instead of flipping scanout back to the UEFI boot buffer.
+// On unsuppressed blank swaps or first direct->boot fallback, fill the boot buffer
+// to opaque black strictly before flipping DPU scanout to 0xfc800000.
+inline bool shouldSkipBlankDirectToBoot(bool dpout, uint32_t noblank) {
+    return !dpout && noblank != 0u;
+}
+
+enum class BlankScanNote : uint8_t {
+    kNone      = 0u,
+    kUnchanged = 1u,
+    kBlank     = 2u,
+};
+
+struct DirectToBootSplashOps {
+    void *ctx;
+    bool (*fillBlack)(void *ctx);
+    void (*barrier)(void *ctx);
+    void (*invalidateShadow)(void *ctx);
+    void (*flipBoot)(void *ctx);
+    void (*onClearFail)(void *ctx);
+};
+
+// Primary-display directToBoot() one-shot boot-splash clear:
+// Ensures the UEFI splash in 0xfc800000 is cleared to black before the first
+// flip back to bootMapping, invalidates shadowValid, retries if a prior clear
+// failed, and skips redundant clears once bootSplashCleared is true.
+inline bool runPrimaryDirectToBoot(bool *bootSplashCleared, const DirectToBootSplashOps &ops) {
+    bool clearedNow = false;
+    if (bootSplashCleared && !*bootSplashCleared) {
+        if (ops.fillBlack && ops.fillBlack(ops.ctx)) {
+            if (ops.barrier) ops.barrier(ops.ctx);
+            if (ops.invalidateShadow) ops.invalidateShadow(ops.ctx);
+            *bootSplashCleared = true;
+            clearedNow = true;
+        } else if (ops.onClearFail) {
+            ops.onClearFail(ops.ctx);
+        }
+    }
+    if (ops.flipBoot) ops.flipBoot(ops.ctx);
+    return clearedNow;
+}
+
+struct BlankSwapOps {
+    void *ctx;
+    bool (*fillBlack)(void *ctx);
+    void (*cleanDpOut)(void *ctx);
+    void (*barrier)(void *ctx);
+    void (*invalidateShadow)(void *ctx);
+    void (*directToBoot)(void *ctx);
+    void (*noteScan)(void *ctx, BlankScanNote note);
+    void (*onSuppressed)(void *ctx);
+    void (*onFillError)(void *ctx);
+};
+
+// Blank-swap sequencing for primary (!dpout) and external DP-out (dpout):
+//   - Suppressed primary blank (!dpout && noblank != 0): skips fillBlack and
+//     directToBoot(), records ScanReturn::kUnchanged, and notifies onSuppressed.
+//   - Unsuppressed primary blank (!dpout && noblank == 0): fills bootMapping black
+//     strictly before directToBoot(), invalidates shadowValid, marks
+//     bootSplashCleared = true, flips to boot, and records ScanReturn::kBlank.
+//     Aborts before flipping/marking/noting if fillBlack fails.
+//   - External DP-out (dpout): always fills black + cleans cache + directToBoot(),
+//     and never touches primary bootSplashCleared, shadowValid, or ScanReturn.
+inline bool runBlankSwap(bool dpout, uint32_t noblank, bool *bootSplashCleared,
+                         const BlankSwapOps &ops) {
+    if (shouldSkipBlankDirectToBoot(dpout, noblank)) {
+        if (ops.noteScan) ops.noteScan(ops.ctx, BlankScanNote::kUnchanged);
+        if (ops.onSuppressed) ops.onSuppressed(ops.ctx);
+        return true;
+    }
+    if (!ops.fillBlack || !ops.fillBlack(ops.ctx)) {
+        if (!dpout && ops.onFillError) ops.onFillError(ops.ctx);
+        return false;
+    }
+    if (ops.cleanDpOut) ops.cleanDpOut(ops.ctx);
+    if (!dpout) {
+        if (ops.barrier) ops.barrier(ops.ctx);
+        if (ops.invalidateShadow) ops.invalidateShadow(ops.ctx);
+        if (bootSplashCleared) *bootSplashCleared = true;
+    }
+    if (ops.directToBoot) ops.directToBoot(ops.ctx);
+    if (!dpout && ops.noteScan) ops.noteScan(ops.ctx, BlankScanNote::kBlank);
+    return true;
+}
+
 } // namespace opd2515_disp
