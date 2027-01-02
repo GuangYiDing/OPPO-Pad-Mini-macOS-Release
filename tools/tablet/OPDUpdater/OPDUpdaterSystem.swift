@@ -140,6 +140,22 @@ public enum OPDSystemProbe {
     }
 
     public static func writeSysctlInt(_ name: String, value: Int32) -> Int32 {
+        let env = ProcessInfo.processInfo.environment
+        let isMockEsp = !(env["OPD_OTA_MOCK_ESP_DIR"] ?? "").isEmpty || !(env["OPD_OTA_MOCK_ESP_IMG"] ?? "").isEmpty
+        if isMockEsp && env["OPD_OTA_ALLOW_ADHOC_TEST"] == "1",
+           let logPath = env["OPD_OTA_MOCK_SYSCTL_LOG"], !logPath.isEmpty {
+            let bytes = Array("\(name)=\(value)\n".utf8)
+            let fd = open(logPath, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0o600)
+            if fd >= 0 {
+                defer { close(fd) }
+                bytes.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        _ = Darwin.write(fd, base, raw.count)
+                    }
+                }
+            }
+            return 0
+        }
         var v = value
         if sysctlbyname(name, nil, nil, &v, MemoryLayout<Int32>.size) != 0 {
             return errno
@@ -3312,20 +3328,41 @@ public final class OPDUpdaterEngine {
     public static func commitPending(onInstalled: (Set<String>) throws -> Void = reloadCompanions) throws -> (action: String, status: OPDUpdaterStatus) {
         let buildInfo = OPDSystemProbe.readBuildInfo()
         let bootGuard = OPDSystemProbe.readBootGuardInfo()
+        let bootSession = OPDSystemProbe.bootSession()
+        let bootTime = OPDSystemProbe.bootTime()
         var state = OPDSystemProbe.loadState()
 
-        var decision = OPDCommitDecision.evaluate(
-            pending: state.pendingCommit,
-            buildInfo: buildInfo,
-            bootGuard: bootGuard,
-            rollbackSnapshot: state.companionRollbackSnapshot,
-            pendingPromotion: state.pendingPromotion
-        )
-        // Restarting the daemon on Next cannot prove a reboot, even if the
-        // staged kernel shares the running revision. Prefer the boot UUID.
-        if let pending = state.pendingCommit,
-           pending.stagedDuringBoot(session: OPDSystemProbe.bootSession(), bootTime: OPDSystemProbe.bootTime()) {
-            decision = .deferUntilTargetBoot
+        func evaluateDecision() -> OPDCommitDecision {
+            let stagedNow = state.pendingCommit?.stagedDuringBoot(session: bootSession, bootTime: bootTime) ?? false
+            return OPDCommitDecision.evaluate(
+                pending: state.pendingCommit,
+                buildInfo: buildInfo,
+                bootGuard: bootGuard,
+                rollbackSnapshot: state.companionRollbackSnapshot,
+                pendingPromotion: state.pendingPromotion,
+                stagedDuringCurrentBoot: stagedNow
+            )
+        }
+
+        var decision = evaluateDecision()
+        if decision == .completePromotion {
+            let oldDir = state.companionRollbackSnapshot?.snapshotDir
+            state.companionRollbackSnapshot = nil
+            state.pendingPromotion = nil
+            try OPDSystemProbe.saveState(state)
+            if let oldDir, let safeDir = try? validateRollbackSnapshotDir(oldDir) {
+                try? FileManager.default.removeItem(at: safeDir)
+            }
+            if state.pendingCommit == nil {
+                _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
+                if state.pendingReload != nil {
+                    try activateCommitted(state, onInstalled: onInstalled)
+                }
+                return ("promotion_completed", status())
+            }
+            // A coexisting pendingCommit remains: keep SDAM Boot Guard intact and continue
+            // settling pendingCommit in this same commitPending() pass.
+            decision = evaluateDecision()
         }
         switch decision {
         case .noPending:
@@ -3339,17 +3376,7 @@ public final class OPDUpdaterEngine {
             try activateCommitted(state, onInstalled: onInstalled)
             return ("deferred", status())
         case .completePromotion:
-            let oldDir = state.companionRollbackSnapshot?.snapshotDir
-            state.companionRollbackSnapshot = nil
-            state.pendingPromotion = nil
-            try OPDSystemProbe.saveState(state)
-            if let oldDir, let safeDir = try? validateRollbackSnapshotDir(oldDir) {
-                try? FileManager.default.removeItem(at: safeDir)
-            }
-            _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
-            if state.pendingReload != nil {
-                try activateCommitted(state, onInstalled: onInstalled)
-            }
+            // Settled above before re-evaluating coexisting pendingCommit.
             return ("promotion_completed", status())
         case .restoreSnapshotOnStableRollback(let reason):
             if let snap = state.companionRollbackSnapshot {
@@ -3411,7 +3438,7 @@ public final class OPDUpdaterEngine {
                 if let snapPath = snapshotDirToClean, let safeDir = try? validateRollbackSnapshotDir(snapPath) {
                     try? FileManager.default.removeItem(at: safeDir)
                 }
-                if !restoredIds.isEmpty {
+                if !restoredIds.isEmpty || state.pendingReload != nil {
                     try activateCommitted(state, onInstalled: onInstalled)
                 }
             }
