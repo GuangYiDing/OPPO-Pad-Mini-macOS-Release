@@ -54,7 +54,8 @@ static double run(uint64_t before, uint64_t us) {       /* wakeups a second, cou
 CONSOLE = COMMON + r"""
 #define os_atomic_load(p, order) (*(p))
 #define os_atomic_store(p, v, order) (*(p) = (v))
-#define os_atomic_xchg(p, v, order) take(p)
+#define os_atomic_xchg(p, v, order) __atomic_exchange_n(p, v, __ATOMIC_RELAXED)
+#define os_atomic_cmpxchg(p, old, v, order) __sync_bool_compare_and_swap(p, old, v)
 #define SYSCTL_INT(...) struct unused_sysctl
 #define SYSCTL_QUAD(...) struct unused_sysctl
 #define PE_parse_boot_argn(name, value, size) ((void)(value), 0)
@@ -66,12 +67,19 @@ CONSOLE = COMMON + r"""
 #endif
 #define DWC(reg) (reg)
 #define DSTS 0u
+#define DEVCTRLHLT (1u << 22)
 enum { S_RUN = 2, S_HOST = 4, REBOOT_REASON_GBL, REBOOT_REASON_ANDROID };
 typedef int wait_result_t;
-static struct { uint32_t state, configured, setups, sdam_obs, sdam_chn; int sdam_apid; bool sdam_wr_ok; } u;
+static struct {
+    uint32_t state, configured, setups, sdam_obs, sdam_chn, dwc, ecm_alt;
+    int sdam_apid;
+    bool sdam_wr_ok;
+    uint64_t configured_session;
+    void *dma;
+} u;
 static uint32_t in_op, usbcon_sysctl_req;
 static uint64_t usbcon_quiet_until;
-static uint32_t take(uint32_t *p) { uint32_t v = *p; *p = 0; return v; }
+static void bus_reset(bool rearm) { (void)rearm; abort(); }   /* no detach in these timing cases */
 static uint64_t now_us(void) { return clock_us; }
 static uint64_t mach_absolute_time(void) { return clock_us; }
 static uint32_t rd(uint32_t reg) { (void)reg; return (uint32_t)((clock_us / 125u) & 0x3fffu) << 3; }     /* the frame number goes on */
@@ -82,7 +90,7 @@ static void run_monitor_cmd(void) {}
 static void flush_tx_before_reset(void) {}
 static void psci_system_reset(void) { abort(); }
 static void reboot_with_sdam_reason(int reason, const char *label) { (void)reason; (void)label; abort(); }
-static void note(const char *text) { (void)text; }
+static void note(const char *text, ...) { (void)text; }
 static int current_thread(void) { return 0; }
 static void thread_terminate(int thread) { (void)thread; abort(); }
 static bool sends;                              /* what comes is output for the host, not an event from it */
@@ -173,8 +181,15 @@ static int opd2515_lpm_is_sleeping() { return sleeping; }
 static uint32_t opd2515_quiet_delay_ms(uint32_t mult) { return quiet ? 16u * mult : 0u; }
 static int mbuf_copyback(mbuf_t, int, uint32_t, const void *, int) { return 0; }
 static void IOSleep(uint32_t ms) { pass(ms); }
+enum { kMillisecondScale = 1000000, THREAD_UNINT = 0 };
+static void clock_interval_to_deadline(uint32_t ms, int, uint64_t *deadline) { *deadline = clock_us + ms * 1000u; }
+static void IOLockLock(void *) {}
+static void IOLockUnlock(void *) {}
+static void IOLockSleepDeadline(void *, void *, uint64_t deadline, int) { pass((deadline - clock_us) / 1000u); }
 struct Interface { void inputPacket(mbuf_t, uint32_t) {} };
 struct Opd2515UsbNet {
+    void *fLinkLock = this, *fRxLock = this;
+    void applyLinkLocked(bool, bool) {}
     Interface card, *fInterface = &card;
     uint8_t buffer[kUsbNetFrameCap] = {}, *fRxBuf = buffer;
     volatile uint32_t fEnabled = 1u, fStopping = 0u;
@@ -276,6 +291,8 @@ class UsbIdleWaitsTests(unittest.TestCase):
         source = console_source(self.dir)
         code = source[source.index('soft-reconnect trigger (1=reconnect)");') :]
         code = code[code.index("\n") : code.index("\n}\n", code.index("\nusbcon_thread(")) + 3]
+        detach = source[source.index("static uint64_t usbcon_detach_req;") : source.index("\nvoid\nsm8845_usbcon_set_quiet(")]
+        code = detach + code
         # Without the change there is no switch: the numbers have to fail then, not the compiler.
         switch = "" if "int opd2515_usb_idle" in code else "int opd2515_usb_idle;"
         self.build_and_run("console.c", CONSOLE.replace("@SWITCH@", switch).replace("@THREAD@", code),
@@ -290,7 +307,10 @@ class UsbIdleWaitsTests(unittest.TestCase):
 
     def test_network_thread(self) -> None:
         text = NET.read_text(encoding="utf-8")
-        loop = text[text.index("    void rxLoop() {") : text.index("\npublic:", text.index("    void rxLoop() {"))]
+        start = text.index("    bool refreshLink(")
+        refresh = text[start : text.index("\n    }\n", start) + len("\n    }\n")]
+        start = text.index("    void rxWait(")
+        loop = refresh + text[start : text.index("\npublic:", start)]
         self.build_and_run("network.cpp", NETWORK.replace("@LOOP@", loop), [os.environ.get("CXX") or shutil.which("clang++") or "c++", "-std=c++17"])
 
 

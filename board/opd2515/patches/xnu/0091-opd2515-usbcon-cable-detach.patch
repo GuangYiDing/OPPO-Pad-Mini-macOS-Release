@@ -1,0 +1,325 @@
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -251,6 +251,7 @@
+ 	uint32_t snpsid;
+ 	uint8_t phase, data_phys, status_phys, three_stage;
+ 	uint8_t configured, address, high_speed, pend_addr, pend_cfg;
++	uint64_t configured_session;
+ 	uint8_t new_addr, new_cfg, out_line_coding, out_ignore;
+ 	uint8_t ecm_enabled, ecm_alt, ecm_notify_step;
+ 	uint16_t ecm_filter;
+@@ -284,7 +285,37 @@
+ 	int64_t psci_rst2_32;
+ 	int64_t psci_rst2_64;
+ } u;
++
++static uint64_t usbcon_session_seq;
++
++static uint64_t
++usbcon_allocate_session(void)
++{
++	uint64_t old = os_atomic_load(&usbcon_session_seq, relaxed);
++
++	for (;;) {
++		uint64_t next = old + 1u;
++		if (next == 0u) {
++			next = 1u;
++		}
++		if (os_atomic_cmpxchg(&usbcon_session_seq, old, next, acq_rel)) {
++			return next;
++		}
++		old = os_atomic_load(&usbcon_session_seq, relaxed);
++	}
++}
+ 
++static void
++usbcon_commit_configuration(uint8_t cfg)
++{
++	u.configured = cfg;
++	if (cfg != 0u) {
++		os_atomic_store(&u.configured_session, usbcon_allocate_session(), release);
++	} else {
++		os_atomic_store(&u.configured_session, 0ull, release);
++	}
++}
++
+ /* ---- Console ring tap (called from osfmk/console/serial_console.c:_cnputc) ---- */
+ static bool
+ ring_lock_acquire(boolean_t *istate)
+@@ -1118,6 +1149,7 @@
+ 	}
+ 	wr(DWC(DALEPENA), 3);
+ 	u.configured = 0;
++	os_atomic_store(&u.configured_session, 0ull, release);
+ 	u.ecm_alt = 0;
+ 	u.ecm_notify_step = 0;
+ }
+@@ -1716,7 +1748,7 @@
+ 					u.address = u.new_addr;
+ 				}
+ 				if (u.pend_cfg) {
+-					u.configured = u.new_cfg;
++					usbcon_commit_configuration(u.new_cfg);
+ 				}
+ 				u.pend_addr = u.pend_cfg = 0;
+ 				arm_setup();
+@@ -1754,6 +1786,7 @@
+ bus_reset(bool rearm)
+ {
+ 	unconfigure();
++	os_atomic_store(&u.configured_session, 0ull, release);
+ 	xfer_end(0);
+ 	xfer_end(1);
+ 	wr(DWC(DCFG), rd(DWC(DCFG)) & ~(0x7fu << 3));
+@@ -1846,6 +1879,9 @@
+ device_core_init(bool dwc31)
+ {
+ 	uint32_t waited = 0, v, nump, ram;
++
++	u.configured = 0;
++	os_atomic_store(&u.configured_session, 0ull, release);
+ 
+ 	/* Route UTMI clock as PIPE clock (high-speed USB2 CDC-ACM, no QMP PHY needed). */
+ 	set_bits(QS(QS_GENERAL), 0, 1u << 8);
+@@ -1989,7 +2025,36 @@
+ 
+ static uint64_t usbcon_quiet_until;
+ static uint32_t usbcon_sysctl_req; /* 1=reboot gbl, 2=reboot plain, 3=soft reconnect */
++static uint64_t usbcon_detach_req;
++/* Polls normally run at 1-4 ms; bound worker-local link-state confirmation. */
++#define USBCON_DETACH_CONFIRM_US 100000ULL
+ 
++static bool
++usbcon_detach_link_inactive(uint32_t dsts)
++{
++	const uint32_t link = (dsts >> 18) & 0xfu;
++
++	/* USB2 high-speed (CONNECTSPD=0): after a real cable pull QSCRATCH may
++	 * keep VBUS_VALID=1 while DWC3 remains in USB2 HS Suspend/L2 (3) instead
++	 * of reaching Disconnected (4). This predicate is consumed only after a
++	 * matching UCSI present=0 detach request for the configured session, so a
++	 * normal host Suspend cannot trigger a reset. Early Suspend (5), Reset (6),
++	 * U0 (0), non-USB2-high-speed, and a halted controller remain excluded. */
++	return (dsts & 0x7u) == 0u &&
++	    (dsts & DEVCTRLHLT) == 0u &&
++	    (link == 3u || link == 4u);
++}
++
++static uint32_t
++usbcon_detach_delay_cap(uint32_t ms, bool watch_valid,
++    uint64_t watch_until, uint64_t now)
++{
++	if (watch_valid && watch_until != 0u && now < watch_until && ms > 4u) {
++		return 4u;
++	}
++	return ms;
++}
++
+ void
+ sm8845_usbcon_set_quiet(uint32_t sec)
+ {
+@@ -2008,6 +2073,8 @@
+ }
+ 
+ int sm8845_usbcon_is_configured(void);
++uint64_t sm8845_usbcon_configured_session(void);
++void sm8845_usbcon_notify_detach(uint64_t session);
+ int sm8845_usbcon_suspend_for_host(void);
+ int sm8845_usbcon_resume_from_host(void);
+ 
+@@ -2015,6 +2082,33 @@
+ sm8845_usbcon_is_configured(void)
+ {
+ 	return (os_atomic_load(&u.state, acquire) == S_RUN && u.configured) ? 1 : 0;
++}
++
++uint64_t
++sm8845_usbcon_configured_session(void)
++{
++	return os_atomic_load(&u.configured_session, acquire);
++}
++
++void
++sm8845_usbcon_notify_detach(uint64_t session)
++{
++	uint64_t pending;
++
++	if (session == 0u) {
++		return;
++	}
++	pending = os_atomic_load(&usbcon_detach_req, acquire);
++	for (;;) {
++		/* A late publisher for an older session must not replace a newer pending one. */
++		if (pending >= session) {
++			return;
++		}
++		if (os_atomic_cmpxchg(&usbcon_detach_req, pending, session, acq_rel)) {
++			return;
++		}
++		pending = os_atomic_load(&usbcon_detach_req, acquire);
++	}
+ }
+ 
+ int
+@@ -2039,10 +2133,13 @@
+ 		os_atomic_store(&u.state, S_RUN, release);
+ 		return -16;
+ 	}
++	/* Host mode starts from a clean session: any pending cable-detach is stale. */
++	os_atomic_store(&usbcon_detach_req, 0ull, release);
+ 	set_bits(DWC(DCTL), RUN_STOP, 0);
+ 	(void)wait_bits(DWC(DSTS), DEVCTRLHLT, DEVCTRLHLT, 100000, 100);
+ 	wr(DWC(DEVTEN), 0);
+ 	u.configured = 0;
++	os_atomic_store(&u.configured_session, 0ull, release);
+ 	dsb();
+ 	return 0;
+ }
+@@ -2059,12 +2156,14 @@
+ 	bzero(u.ep, sizeof(u.ep));
+ 	u.phase = PH_IDLE;
+ 	u.configured = 0;
++	os_atomic_store(&u.configured_session, 0ull, release);
+ 	u.pend_addr = 0;
+ 	u.pend_cfg = 0;
+ 	u.ev_pos = 0;
+ 	bzero(u.dma, DMA_BYTES);
+ 	dma_sync(0, DMA_BYTES);
+ 	bool ok = device_core_init((u.snpsid >> 16) != 0x5533);
++	os_atomic_store(&usbcon_detach_req, 0ull, release);
+ 	os_atomic_store(&u.state, ok ? S_RUN : S_FAIL, release);
+ 	return ok ? 0 : -5;
+ }
+@@ -2263,10 +2362,16 @@
+ 	uint64_t last_reconn_us = 0;
+ 	uint32_t reconn_vain = 0, reconn_setups = 0;
+ 	uint32_t last_soffn = 0;
++	/* Worker-local detach confirmation; a zero deadline means no active watch. */
++	uint64_t detach_seen_session = 0;
++	uint64_t detach_watch_until = 0;
+ 
+ 	while (os_atomic_load(&u.state, acquire) == S_RUN ||
+ 	    os_atomic_load(&u.state, acquire) == S_HOST) {
+ 		if (os_atomic_load(&u.state, acquire) == S_HOST) {
++			os_atomic_store(&usbcon_detach_req, 0ull, release);
++			detach_seen_session = 0u;
++			detach_watch_until = 0u;
+ 			uint32_t sreq = os_atomic_xchg(&usbcon_sysctl_req, 0u, acq_rel);
+ 			if (sreq == 1u) {
+ 				delay_for_interval(80, NSEC_PER_MSEC);
+@@ -2289,7 +2394,85 @@
+ 			delay_for_interval(20, NSEC_PER_MSEC);
+ 			continue;
+ 		}
+-		os_atomic_store(&in_op, 1, release);
++		if (!os_atomic_cmpxchg(&in_op, 0u, 1u, acq_rel)) {
++			delay_for_interval(1, NSEC_PER_MSEC);
++			continue;
++		}
++		if (os_atomic_load(&u.state, acquire) != S_RUN) {
++			detach_seen_session = 0u;
++			detach_watch_until = 0u;
++			os_atomic_store(&in_op, 0u, release);
++			continue;
++		}
++		/* Consume a pending cable-detach before polling DWC3 events.  A stale or
++		 * ambiguous controller state must preserve the configured session. */
++		const uint64_t detach_session = os_atomic_xchg(&usbcon_detach_req, 0ull, acq_rel);
++		const uint64_t configured_session = os_atomic_load(&u.configured_session, acquire);
++		bool detach_watch_armed = false;
++
++		/* The worker-local watch is valid only for the current configured session
++		 * and a mapped controller.  Role/session changes, invalid controllers, and
++		 * expiry clear both the deadline and its session identity. */
++		if (detach_watch_until != 0u &&
++		    (u.dwc == 0u || u.dma == NULL ||
++		     os_atomic_load(&u.state, acquire) != S_RUN ||
++		     !u.configured || configured_session == 0ull ||
++		     detach_seen_session != configured_session)) {
++			detach_seen_session = 0u;
++			detach_watch_until = 0u;
++		} else if (detach_watch_until != 0u &&
++		    now_us() >= detach_watch_until) {
++			detach_seen_session = 0u;
++			detach_watch_until = 0u;
++		}
++
++		/* A matching token during an active watch cannot extend its deadline.
++		 * After expiry, a fresh UCSI edge may arm the same configured session again. */
++		if (detach_session != 0u &&
++		    u.dwc != 0u && u.dma != NULL &&
++		    os_atomic_load(&u.state, acquire) == S_RUN &&
++		    u.configured && configured_session != 0ull &&
++		    detach_session == configured_session &&
++		    detach_session > detach_seen_session) {
++			detach_seen_session = detach_session;
++			detach_watch_until = 0u;
++			detach_watch_armed = true;
++		}
++
++		if (detach_watch_until != 0u || detach_watch_armed) {
++			const bool watch_valid = detach_seen_session != 0u &&
++			    u.dwc != 0u && u.dma != NULL &&
++			    os_atomic_load(&u.state, acquire) == S_RUN &&
++			    u.configured &&
++			    os_atomic_load(&u.configured_session, acquire) == detach_seen_session;
++			if (!watch_valid) {
++				detach_seen_session = 0u;
++				detach_watch_until = 0u;
++			} else {
++				const uint64_t session = detach_seen_session;
++				const uint32_t ecm_alt = os_atomic_load(&u.ecm_alt, acquire);
++				const uint32_t dsts = rd(DWC(DSTS));
++				if (usbcon_detach_link_inactive(dsts)) {
++					bus_reset(true);
++					note("\r\n[usbcon] cable-detach: clearing configured session %llu (ecm_alt=%u, dsts=%08x)\r\n",
++					    (unsigned long long)session, ecm_alt, dsts);
++					os_atomic_store(&usbcon_quiet_until, 0ull, release);
++					uncfg_since = 0;
++					susp_since = 0;
++					still_since = 0;
++					detach_seen_session = 0u;
++					detach_watch_until = 0u;
++				} else if ((dsts & 0x7u) != 0u ||
++				    (dsts & DEVCTRLHLT) != 0u) {
++					detach_seen_session = 0u;
++					detach_watch_until = 0u;
++				} else if (detach_watch_armed) {
++					/* First ambiguous running high-speed USB2 sample starts the
++					 * bounded confirmation window; later polls keep this deadline. */
++					detach_watch_until = now_us() + USBCON_DETACH_CONFIRM_US;
++				}
++			}
++		}
+ 		uint32_t n = poll_events();
+ 		ep0_watchdog();
+ 		uint32_t moved = pump();
+@@ -2328,19 +2511,27 @@
+ 		uint32_t ms = (n || moved) ? 1u : usbcon_idle_ms();
+ 		usbcon_rounds++;
+ 		if (n || moved) {
+ 			usbcon_last_io = now_us();
+ 			if (os_atomic_load(&usbcon_quiet_until, relaxed) != 0) {
+ 				os_atomic_store(&usbcon_quiet_until, 0ull, release);
+ 			}
+ 		} else {
+ 			uint64_t q = os_atomic_load(&usbcon_quiet_until, acquire);
+ 			if (q != 0) {
+ 				if (mach_absolute_time() < q) {
+ 					ms = 250u;
+ 				} else {
+ 					os_atomic_store(&usbcon_quiet_until, 0ull, release);
+ 				}
+ 			}
+ 		}
+ 
++		const bool detach_watch_active = detach_watch_until != 0u &&
++		    detach_seen_session != 0u &&
++		    u.dwc != 0u && u.dma != NULL &&
++		    os_atomic_load(&u.state, acquire) == S_RUN &&
++		    u.configured &&
++		    os_atomic_load(&u.configured_session, acquire) == detach_seen_session;
++		ms = usbcon_detach_delay_cap(ms, detach_watch_active,
++		    detach_watch_until, now_us());
+ 		/* Auto soft-reconnect on sustained disconnect or host U3 suspend (disabled during sleep quiet). */

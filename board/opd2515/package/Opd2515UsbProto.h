@@ -395,6 +395,12 @@ struct UcsiSm {
     uint8_t   restarts;       // restarts since the status last held for kUcsiStableMs, up to kUcsiRestartMaxShift + 1
     uint32_t  budgetPolls;    // quiet ticks of the init or of the rereads, see ucsiSharedBudget
     uint64_t  validSinceMs;   // when statusValid was first seen, 0 while it is false
+    uint64_t  statusSession;  // configured session captured for this GET_CONNECTOR_STATUS
+    uint64_t  detachReportedSession;   // nonzero session whose disconnect edge was already emitted
+    bool      disconnectTransitionObserved; // a valid connected -> disconnected transition was observed
+    bool      statusFresh;    // a new GET_CONNECTOR_STATUS transaction was issued
+    bool      statusWriteUnaccepted; // fresh GET_CONNECTOR_STATUS write not yet accepted by GLINK
+    bool      sampleAccepted; // the last receive accepted a complete connector sample
     UcsiConnectorStatus conn;
 };
 
@@ -611,6 +617,7 @@ static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *o
         break;
     case kUcsiAckCap:
         if (r.cci & kCciAckComp) {
+            u->statusFresh = true;
             return ucsiIssue(u, kUcsiAskStatus, out, kUcsiCmdGetConnStat);
         }
         break;
@@ -657,6 +664,7 @@ static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *o
             u->connectChangeLatched = cs.connectChange;
             u->conn        = cs;
             u->statusValid = true;
+            u->sampleAccepted = true;
             u->statusRetries = 0u;
             return ucsiIssue(u, kUcsiAckStatus, out, kUcsiCmdAckCommand);
         }
@@ -675,6 +683,7 @@ static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *o
             if (u->changePending) {
                 u->changePending = false;
                 u->changeRead    = true;
+                u->statusFresh   = true;
                 return ucsiIssue(u, kUcsiAskStatus, out, kUcsiCmdGetConnStat);
             }
             u->connectChangeLatched = false;
@@ -689,6 +698,7 @@ static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *o
             if (u->changePending) {
                 u->changePending = false;
                 u->changeRead    = true;
+                u->statusFresh   = true;
                 return ucsiIssue(u, kUcsiAskStatus, out, kUcsiCmdGetConnStat);
             }
             u->state   = kUcsiReady;
@@ -714,6 +724,7 @@ static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *o
                 const bool hadChange = u->changePending;
                 u->changePending = false;
                 u->changeRead    = hadChange;
+                u->statusFresh   = true;
                 return ucsiIssue(u, kUcsiAskStatus, out, kUcsiCmdGetConnStat);
             }
             u->connectChangeLatched = false;
@@ -726,6 +737,7 @@ static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *o
         if (u->changePending) {
             u->changePending = false;
             u->changeRead    = true;
+            u->statusFresh   = true;
             return ucsiIssue(u, kUcsiAskStatus, out, kUcsiCmdGetConnStat);
         }
         u->polling = false;
@@ -754,6 +766,8 @@ static inline bool ucsiDidConnectorChange(bool prevValid, uint32_t prevRaw,
 
 static inline uint32_t ucsiReceive(UcsiSm *u, const uint8_t *msg, uint32_t len, uint8_t *out) {
     if (!u || !msg) return 0u;
+    u->statusFresh = false;
+    u->sampleAccepted = false;
     if (u->retryWrite) return 0u; // a rejected command cannot own a completion
     const bool strictReply = (u->state == kUcsiAskStatus || ucsiRoleCmdOutstanding(*u) || u->notifyReadPending);
     if (len < kPmicGlinkHdrBytes) return strictReply ? ucsiBadReply(u) : 0u;
@@ -816,6 +830,8 @@ static inline uint32_t ucsiRestart(UcsiSm *u, uint8_t *out, bool bumpBackoff) {
     const uint32_t uorSucceeded = u->uorSucceeded;
     const uint32_t uorRejected  = u->uorRejected;
     const uint8_t restarts      = u->restarts;
+    const uint64_t detachReported = u->detachReportedSession;
+    const bool disconnectTransition = u->disconnectTransitionObserved;
     const uint32_t n            = ucsiStart(u, out);
     u->generation                   = generation;
     u->attachSeq                    = attachSeq;
@@ -825,12 +841,98 @@ static inline uint32_t ucsiRestart(UcsiSm *u, uint8_t *out, bool bumpBackoff) {
     u->uorAttempts                  = uorAttempts;
     u->uorSucceeded                 = uorSucceeded;
     u->uorRejected                  = uorRejected;
+    u->detachReportedSession        = detachReported;
+    u->disconnectTransitionObserved = disconnectTransition;
     if (bumpBackoff) {
         u->restarts = (restarts <= kUcsiRestartMaxShift)
             ? static_cast<uint8_t>(restarts + 1u)
             : restarts;
     }
     return n;
+}
+
+struct UcsiRxDecision {
+    uint32_t outLen;
+    uint64_t detachSession;
+    bool     freshStatus;
+    bool     sampleAccepted;
+};
+
+// Capture the configured-session snapshot before ucsiReceive can issue a fresh
+// GET_CONNECTOR_STATUS. Keep it across retries and emit only the request's own
+// session: on a direct connected -> disconnected edge, or when a fresh current
+// ConnectChange confirms a disconnect across invalidation or a stale completion.
+static inline UcsiRxDecision ucsiAcceptRx(
+    UcsiSm *u, const uint8_t *msg, uint32_t len, uint8_t *out,
+    uint64_t configuredSession, bool hostActive) {
+    UcsiRxDecision d = {};
+    if (!u) return d;
+    const bool prevValid = u->statusValid;
+    const bool prevConnected = prevValid && u->conn.connected;
+    // Invalidation clears conn. Snapshot the last accepted sample before
+    // ucsiReceive replaces it with the first complete reply after recovery.
+    const bool recoveringConnected = !prevValid && u->everSampledStatus && u->lastKnownConnected;
+    d.outLen = ucsiReceive(u, msg, len, out);
+    if (u->statusFresh) {
+        u->statusSession = configuredSession;
+        u->statusWriteUnaccepted = true;
+        u->statusFresh = false;
+        d.freshStatus = true;
+    }
+    if (!u->sampleAccepted) return d;
+
+    u->sampleAccepted = false;
+    d.sampleAccepted = true;
+    const uint64_t ownedSession = u->statusSession;
+    const bool currentSession = ownedSession != 0u && ownedSession == configuredSession;
+
+    if (u->statusValid && u->conn.connected) {
+        u->disconnectTransitionObserved = false;
+        if (ownedSession != 0u && u->detachReportedSession == ownedSession) {
+            u->detachReportedSession = 0u;
+        }
+        return d;
+    }
+    if (!u->statusValid || u->conn.connected) return d;
+
+    // A stale completion can overwrite the cache, and ConnectChange can lag
+    // the first disconnected sample after recovery. Remember the transition
+    // independently of the session and require confirmation below for recovery.
+    const bool directEdge = prevValid && prevConnected;
+    if (!hostActive && (directEdge || recoveringConnected)) {
+        u->disconnectTransitionObserved = true;
+    }
+
+    if (!hostActive && ownedSession != 0u && u->detachReportedSession != ownedSession) {
+        const bool freshChangedDisconnect = currentSession &&
+            u->disconnectTransitionObserved && u->conn.connectChange;
+        if (directEdge || freshChangedDisconnect) {
+            d.detachSession = ownedSession;
+            u->detachReportedSession = ownedSession;
+        }
+    }
+    return d;
+}
+
+static inline bool ucsiIsGetConnectorStatusWrite(const UcsiSm &u, uint32_t outLen) {
+    return (outLen == kUcsiV1MsgBytes || outLen == kUcsiV2MsgBytes) &&
+           u.state == kUcsiAskStatus && u.control == kUcsiCmdGetConnStat;
+}
+
+// A GLINK-rejected fresh status write was never submitted and has no in-flight
+// ownership. Retag it only when the timer actually resubmits that write; an
+// accepted transaction (including protocol-level retries) keeps its session.
+static inline void ucsiRetagRejectedStatusRetry(
+    UcsiSm *u, uint32_t outLen, uint64_t configuredSession, bool retrying) {
+    if (!u || !retrying || !u->statusWriteUnaccepted ||
+        !ucsiIsGetConnectorStatusWrite(*u, outLen)) return;
+    u->statusSession = configuredSession;
+}
+
+static inline void ucsiMarkStatusWriteAccepted(UcsiSm *u, uint32_t outLen) {
+    if (!u || !u->statusWriteUnaccepted ||
+        !ucsiIsGetConnectorStatusWrite(*u, outLen)) return;
+    u->statusWriteUnaccepted = false;
 }
 
 static inline uint32_t ucsiTick(UcsiSm *u, uint8_t *out) {

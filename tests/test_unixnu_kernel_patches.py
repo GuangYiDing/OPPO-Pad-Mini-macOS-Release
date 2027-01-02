@@ -1461,6 +1461,1085 @@ int main(void) {
             r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=30)
             self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
 
+    def test_usbcon_cable_detach_patch(self) -> None:
+        import tempfile
+
+        patch_name = "0091-opd2515-usbcon-cable-detach.patch"
+        entries = _parse_series(SERIES_FILE)
+        self.assertIn(patch_name, entries)
+        self.assertEqual(entries.index(patch_name), entries.index("0090-opd2515-usb-idle-waits.patch") + 1)
+        source_path = "bsd/dev/sm8845_usbcon.c"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env["GIT_CEILING_DIRECTORIES"] = str(Path(tmp).parent)
+            for name in entries[:entries.index(patch_name) + 1]:
+                apply_cmd = ["git", "apply", f"--include={source_path}"]
+                if name == patch_name:
+                    apply_cmd.append("--whitespace=error")
+                apply_cmd.append(str(XNU_DIR / name))
+                result = subprocess.run(
+                    apply_cmd, cwd=tmp, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
+            source = (Path(tmp) / source_path).read_text(encoding="utf-8")
+
+        def extract_func(sig: str) -> str:
+            i = source.index(sig)
+            j = source.index("\n}\n", i) + len("\n}\n")
+            return source[i:j].lstrip("\n")
+
+        self.assertIn("#define USBCON_DETACH_CONFIRM_US 100000ULL", source)
+        self.assertRegex(source, r"\nuint64_t\nsm8845_usbcon_configured_session\(void\)\n\{")
+        self.assertRegex(source, r"\nvoid\nsm8845_usbcon_notify_detach\(uint64_t session\)\n\{")
+        self.assertIn("return os_atomic_load(&u.configured_session, acquire);", source)
+        self.assertIn("usbcon_commit_configuration(u.new_cfg);", source)
+        self.assertIn("os_atomic_store(&u.configured_session, usbcon_allocate_session(), release);", source)
+
+        for sig in (
+            "\nstatic void\nunconfigure(void)\n{",
+            "\nstatic void\nbus_reset(bool rearm)\n{",
+            "\nstatic bool\ndevice_core_init(bool dwc31)\n{",
+            "\nint\nsm8845_usbcon_suspend_for_host(void)\n{",
+            "\nint\nsm8845_usbcon_resume_from_host(void)\n{",
+        ):
+            body = extract_func(sig)
+            self.assertIn("os_atomic_store(&u.configured_session, 0ull, release);", body, sig)
+
+        notify = extract_func("\nvoid\nsm8845_usbcon_notify_detach(uint64_t session)\n{")
+        self.assertIn("if (session == 0u)", notify)
+        self.assertIn("if (pending >= session)", notify)
+        self.assertIn("os_atomic_cmpxchg(&usbcon_detach_req, pending, session, acq_rel)", notify)
+        self.assertNotIn("usbcon_quiet_until", notify)
+
+        inactive = extract_func("\nstatic bool\nusbcon_detach_link_inactive(uint32_t dsts)\n{")
+        self.assertIn("(dsts & 0x7u) == 0u", inactive)
+        self.assertIn("(dsts & DEVCTRLHLT) == 0u", inactive)
+        self.assertIn("(link == 3u || link == 4u)", inactive)
+        for link in (0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
+            self.assertNotIn(f"link == {link}u", inactive)
+
+        delay_cap = extract_func(
+            "\nstatic uint32_t\nusbcon_detach_delay_cap(uint32_t ms, bool watch_valid,\n"
+            "    uint64_t watch_until, uint64_t now)\n{"
+        )
+        self.assertIn("watch_valid && watch_until != 0u && now < watch_until && ms > 4u", delay_cap)
+        self.assertIn("return 4u;", delay_cap)
+        self.assertIn("return ms;", delay_cap)
+        self.assertNotIn("delay_for_interval", delay_cap)
+        self.assertNotIn("for (", delay_cap)
+
+        thread_src = source[source.index("\nusbcon_thread("):source.index("\nvoid\nsm8845_usbcon_init(void)")]
+        self.assertIn("uint64_t detach_seen_session = 0;", thread_src)
+        self.assertIn("uint64_t detach_watch_until = 0;", thread_src)
+        cas = "os_atomic_cmpxchg(&in_op, 0u, 1u, acq_rel)"
+        self.assertIn(cas, thread_src)
+        self.assertNotIn("os_atomic_store(&in_op, 1", thread_src)
+        cas_pos = thread_src.index(cas)
+        recheck_pos = thread_src.index("os_atomic_load(&u.state, acquire) != S_RUN", cas_pos)
+        detach_pos = thread_src.index("os_atomic_xchg(&usbcon_detach_req, 0ull, acq_rel)", recheck_pos)
+        poll_pos = thread_src.index("uint32_t n = poll_events();", detach_pos)
+        self.assertLess(cas_pos, recheck_pos)
+        self.assertLess(recheck_pos, detach_pos)
+        self.assertLess(detach_pos, poll_pos)
+        busy_block = thread_src[cas_pos:recheck_pos]
+        self.assertIn("delay_for_interval(1, NSEC_PER_MSEC);", busy_block)
+        self.assertIn("continue;", busy_block)
+        recheck_block = thread_src[recheck_pos:detach_pos]
+        self.assertIn("detach_seen_session = 0u;", recheck_block)
+        self.assertIn("detach_watch_until = 0u;", recheck_block)
+        self.assertIn("os_atomic_store(&in_op, 0u, release);", recheck_block)
+        self.assertIn("continue;", recheck_block)
+        for needle in (
+            "u.dwc != 0u && u.dma != NULL",
+            "os_atomic_load(&u.state, acquire) == S_RUN",
+            "u.configured && configured_session != 0ull",
+            "detach_session == configured_session",
+            "detach_session > detach_seen_session",
+            "detach_seen_session != 0u",
+            "now_us() >= detach_watch_until",
+            "now_us() + USBCON_DETACH_CONFIRM_US",
+            "usbcon_detach_link_inactive(dsts)",
+            "detach_seen_session = 0u;",
+        ):
+            self.assertIn(needle, thread_src)
+        detach_block = thread_src[detach_pos:poll_pos]
+        self.assertNotIn("delay_for_interval", detach_block)
+        self.assertNotIn("os_atomic_store(&in_op, 0u, release);", detach_block)
+        expiry_pos = thread_src.index("now_us() >= detach_watch_until", detach_pos)
+        expiry_clear_pos = thread_src.index("detach_seen_session = 0u;", expiry_pos)
+        arm_pos = thread_src.index("detach_session > detach_seen_session", expiry_clear_pos)
+        self.assertLess(expiry_clear_pos, arm_pos)
+        watch_valid_pos = thread_src.index("const bool watch_valid =", detach_pos)
+        dsts_pos = thread_src.index("const uint32_t dsts = rd(DWC(DSTS));", watch_valid_pos)
+        accept_pos = thread_src.index("if (usbcon_detach_link_inactive(dsts))", dsts_pos)
+        reset_pos = thread_src.index("bus_reset(true);", accept_pos)
+        note_pos = thread_src.index("note(", reset_pos)
+        self.assertLess(watch_valid_pos, dsts_pos)
+        self.assertLess(dsts_pos, accept_pos)
+        self.assertLess(accept_pos, reset_pos)
+        self.assertLess(reset_pos, note_pos)
+        self.assertNotIn("note(", thread_src[accept_pos:reset_pos])
+        accepted = thread_src[accept_pos:]
+        self.assertLess(
+            accepted.index("bus_reset(true);"),
+            accepted.index("os_atomic_store(&usbcon_quiet_until, 0ull, release);"),
+            "quiet state must clear only after an accepted reset",
+        )
+        quiet_pos = thread_src.index("uint32_t ms = (n || moved) ? 1u : usbcon_idle_ms();", poll_pos)
+        watch_active_pos = thread_src.index("const bool detach_watch_active = detach_watch_until != 0u", quiet_pos)
+        cap_pos = thread_src.index("usbcon_detach_delay_cap(ms, detach_watch_active", watch_active_pos)
+        delay_pos = thread_src.index("delay_for_interval(ms, NSEC_PER_MSEC);", cap_pos)
+        self.assertLess(quiet_pos, watch_active_pos)
+        self.assertLess(watch_active_pos, cap_pos)
+        self.assertLess(cap_pos, delay_pos)
+        active_guard = thread_src[watch_active_pos:cap_pos]
+        self.assertIn("u.configured &&", active_guard)
+        self.assertIn("os_atomic_load(&u.configured_session, acquire) == detach_seen_session;", active_guard)
+        host_clear = "os_atomic_store(&usbcon_detach_req, 0ull, release);"
+        host_branch = thread_src[thread_src.index("== S_HOST) {"):]
+        host_prefix = host_branch[:host_branch.index("uint32_t sreq")]
+        self.assertIn(host_clear, host_prefix)
+        self.assertIn("detach_seen_session = 0u;", host_prefix)
+        self.assertIn("detach_watch_until = 0u;", host_prefix)
+        suspend_src = source[source.index("\nsm8845_usbcon_suspend_for_host(void)"):source.index("\nsm8845_usbcon_resume_from_host(void)")]
+        self.assertIn(host_clear, suspend_src)
+        self.assertIn(
+            "for (uint32_t i = 0; i < 100u && os_atomic_load(&in_op, acquire) != 0u; i++)",
+            suspend_src,
+        )
+
+    def test_usbcon_cable_detach_behavior(self) -> None:
+        """Compile the layered usbcon session token, producer/consumer and DWC veto logic.
+
+        The worker must consume a pending detach before poll_events(), preserve a
+        matching session through a bounded ambiguous-DSTS confirmation window, reject
+        stale/session-mismatched tokens and invalid controllers, and reset exactly
+        once when link 4 is confirmed. Quiet/timer state clears only after that reset.
+        """
+        import shutil
+        import tempfile
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc or not shutil.which("git"):
+            self.skipTest("No C compiler or git available for the usbcon detach behavior test")
+
+        source_path = "bsd/dev/sm8845_usbcon.c"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env["GIT_CEILING_DIRECTORIES"] = str(tmp_dir.parent)
+            for name in _parse_series(SERIES_FILE):
+                if f"+++ b/{source_path}" not in (XNU_DIR / name).read_text(encoding="utf-8"):
+                    continue
+                res = subprocess.run(
+                    ["git", "apply", f"--include={source_path}", str(XNU_DIR / name)],
+                    cwd=tmp_dir, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(res.returncode, 0, f"{name}: {res.stderr}")
+            source = (tmp_dir / source_path).read_text(encoding="utf-8")
+
+            def extract_func(sig: str) -> str:
+                i = source.index(sig)
+                j = source.index("\n}\n", i) + len("\n}\n")
+                return source[i:j].lstrip("\n")
+
+            confirm_timeout = re.search(r"#define USBCON_DETACH_CONFIRM_US (\d+ULL)", source)
+            self.assertIsNotNone(confirm_timeout)
+            confirm_us = confirm_timeout.group(1)
+            idle_ms = extract_func("\nstatic uint32_t\nusbcon_idle_ms(void)\n{")
+            allocate = extract_func("\nstatic uint64_t\nusbcon_allocate_session(void)\n{")
+            commit = extract_func("\nstatic void\nusbcon_commit_configuration(uint8_t cfg)\n{")
+            inactive = extract_func("\nstatic bool\nusbcon_detach_link_inactive(uint32_t dsts)\n{")
+            delay_cap = extract_func(
+                "\nstatic uint32_t\nusbcon_detach_delay_cap(uint32_t ms, bool watch_valid,\n"
+                "    uint64_t watch_until, uint64_t now)\n{"
+            )
+            notify = extract_func("\nvoid\nsm8845_usbcon_notify_detach(uint64_t session)\n{")
+            session_getter = extract_func("\nuint64_t\nsm8845_usbcon_configured_session(void)\n{")
+            suspend = extract_func("\nint\nsm8845_usbcon_suspend_for_host(void)\n{")
+            resume = extract_func("\nint\nsm8845_usbcon_resume_from_host(void)\n{")
+            unconfigure = extract_func("\nstatic void\nunconfigure(void)\n{")
+            bus_reset_impl = extract_func("\nstatic void\nbus_reset(bool rearm)\n{").replace(
+                "bus_reset(bool rearm)", "usbcon_bus_reset_impl(bool rearm)", 1
+            )
+            loop_start = source.index("\tuint64_t detach_seen_session = 0;")
+            loop_end = source.index("\t\trun_monitor_cmd();\n", loop_start) + len("\t\trun_monitor_cmd();\n")
+            delay_start = source.index("\t\tuint32_t ms = (n || moved) ? 1u : usbcon_idle_ms();", loop_start)
+            delay_end = source.index("\n\t\t/* Auto soft-reconnect", delay_start)
+            loop = (
+                source[loop_start:loop_end]
+                + source[delay_start:delay_end]
+                + "\n\t\tdelay_for_interval(ms, NSEC_PER_MSEC);\n\t}\n"
+            )
+            self.assertIn("uint64_t detach_seen_session = 0;", loop)
+            self.assertIn("uint64_t detach_watch_until = 0;", loop)
+            self.assertIn("usbcon_detach_delay_cap(ms, detach_watch_active", loop)
+
+            harness = r"""
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+
+#define acquire __ATOMIC_ACQUIRE
+#define release __ATOMIC_RELEASE
+#define relaxed __ATOMIC_RELAXED
+#define acq_rel __ATOMIC_ACQ_REL
+#define os_atomic_load(p, order) __atomic_load_n((p), (order))
+#define os_atomic_store(p, v, order) __atomic_store_n((p), (v), (order))
+#define os_atomic_xchg(p, v, order) __atomic_exchange_n((p), (v), (order))
+static uint32_t in_op;
+static void (*g_in_op_cas_hook)(void);
+static bool cmpxchg_u32(uint32_t *p, uint32_t o, uint32_t n) {
+    if (p == &in_op && g_in_op_cas_hook) {
+        void (*hook)(void) = g_in_op_cas_hook;
+        g_in_op_cas_hook = NULL;
+        hook();
+    }
+    return __atomic_compare_exchange_n(p, &o, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static bool cmpxchg_u64(uint64_t *p, uint64_t o, uint64_t n) {
+    return __atomic_compare_exchange_n(p, &o, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+#define os_atomic_cmpxchg(p, o, n, order) \
+    _Generic((p), uint32_t *: cmpxchg_u32, uint64_t *: cmpxchg_u64)((p), (o), (n))
+
+enum { S_OFF = 0, S_UP, S_RUN, S_FAIL, S_HOST };
+enum { PH_IDLE = 0, PH_SETUP };
+#define REBOOT_REASON_GBL 1
+#define REBOOT_REASON_ANDROID 2
+#define NSEC_PER_MSEC 1000000u
+#define USBCON_DETACH_CONFIRM_US @CONFIRM_US@
+#define DMA_BYTES 0x10000u
+#define NPHYS 10u
+#define DWC(reg) (reg)
+enum { DCTL = 0, DSTS = 1, DEVTEN = 2, DCFG = 3, DALEPENA = 4 };
+#define RUN_STOP (1u << 31)
+#define DEVCTRLHLT (1u << 22)
+
+static struct {
+    uint32_t state;
+    bool busy_wait;
+    uint32_t dwc, qs;
+    uint8_t *dma;
+    uint32_t snpsid;
+    uint8_t phase, configured, address, ecm_alt, ecm_notify_step;
+    uint64_t configured_session;
+    uint8_t pend_addr, pend_cfg;
+    uint16_t line_state;
+    uint32_t ev_pos;
+    struct { uint8_t busy, res, zlp; uint32_t posted; uint64_t since; } ep[NPHYS];
+    bool sdam_wr_ok;
+    int32_t sdam_apid;
+    uint32_t sdam_obs, sdam_chn;
+} u;
+static void host_changes_state_on_cas(void) { u.state = S_HOST; }
+static uint32_t usbcon_sysctl_req;
+static uint64_t usbcon_detach_req;
+static uint64_t usbcon_session_seq;
+static uint64_t usbcon_quiet_until;
+static int opd2515_usb_idle;
+static uint64_t usbcon_rounds, usbcon_last_io;
+static uint32_t regs[8];
+static uint8_t dma_buf[DMA_BYTES];
+
+static uint64_t clock_us;
+static int seq, bus_resets, poll_calls, reset_seq, poll_seq, poll_configured;
+static uint64_t reset_clock;
+static int xfer_ends, setup_rearms;
+static bool exit_after_one;
+static bool device_init_ok = true;
+static uint64_t seen_uncfg, seen_susp, seen_still;
+static int delay_calls;
+static uint32_t delay_last_interval, delay_last_scale;
+static uint32_t delay_history[8];
+static int delay_history_count;
+static uint32_t poll_result, pump_result;
+static int release_in_op_on_delay;
+static bool halt_while_in_op;
+static bool reset_saw_in_op, poll_saw_in_op;
+static int loop_iterations;
+static void (*g_between_polls_hook)(void);
+static bool return_to_run_after_host_delay;
+static int hook_stage;
+static uint64_t hook_session, hook_new_session;
+static bool hook_unmap_dma;
+static int invalid_dsts_reads;
+
+static void note(const char *fmt, ...) { (void)fmt; }
+static void dsb(void) {}
+static void delay_for_interval(uint32_t interval, uint32_t scale) {
+    delay_calls++;
+    delay_last_interval = interval;
+    delay_last_scale = scale;
+    if (delay_history_count < 8) delay_history[delay_history_count++] = interval;
+    if (release_in_op_on_delay > 0 && --release_in_op_on_delay == 0) {
+        os_atomic_store(&in_op, 0u, release);
+    }
+    if (return_to_run_after_host_delay &&
+        interval == 20u && scale == NSEC_PER_MSEC) {
+        return_to_run_after_host_delay = false;
+        u.state = S_RUN;
+    }
+    if (exit_after_one) { exit_after_one = false; u.state = S_FAIL; }
+}
+static uint32_t rd(uint32_t reg) {
+    if (reg == DSTS && (u.dwc == 0u || u.dma == NULL)) {
+        invalid_dsts_reads++;
+    }
+    return regs[reg];
+}
+static uint64_t now_us(void) { return clock_us; }
+static uint64_t mach_absolute_time(void) { return clock_us; }
+static void wr(uint32_t reg, uint32_t val) { regs[reg] = val; }
+static void set_bits(uint32_t reg, uint32_t clr, uint32_t set) {
+    if (reg == DCTL && (clr & RUN_STOP) != 0u && in_op != 0u) {
+        halt_while_in_op = true;
+    }
+    regs[reg] = (regs[reg] & ~clr) | set;
+}
+static int wait_bits(uint32_t reg, uint32_t mask, uint32_t val, uint32_t timeout, uint32_t step) {
+    (void)reg; (void)mask; (void)val; (void)timeout; (void)step; return 0;
+}
+static void flush_tx_before_reset(void) {}
+static void reboot_with_sdam_reason(uint32_t reason, const char *why) { (void)reason; (void)why; }
+static void psci_system_reset(void) {}
+static void dma_sync(uint32_t off, uint32_t len) { (void)off; (void)len; }
+static bool device_core_init(bool ss) { (void)ss; return device_init_ok; }
+static void xfer_end(uint32_t phys) { (void)phys; xfer_ends++; }
+static void arm_setup(void) { setup_rearms++; u.phase = PH_SETUP; }
+
+uint64_t sm8845_usbcon_configured_session(void);
+void sm8845_usbcon_notify_detach(uint64_t session);
+int sm8845_usbcon_suspend_for_host(void);
+int sm8845_usbcon_resume_from_host(void);
+
+@IDLE_MS@
+@ALLOCATE@
+@COMMIT@
+@INACTIVE@
+@DELAY_CAP@
+@UNCONFIGURE@
+@BUS_RESET_IMPL@
+@SESSION@
+@NOTIFY@
+@SUSPEND@
+@RESUME@
+
+static void hook_delayed_4(void) {
+    regs[DSTS] = 4u << 18;
+}
+static void hook_permanent(void) {
+    int stage = hook_stage++;
+    clock_us = (stage == 0) ? 60000u : 1000u + USBCON_DETACH_CONFIRM_US;
+}
+static void hook_expire_4(void) {
+    int stage = hook_stage++;
+    if (stage == 0) {
+        clock_us = 60000u;
+    } else {
+        clock_us = 1000u + USBCON_DETACH_CONFIRM_US;
+        regs[DSTS] = 4u << 18;
+    }
+}
+static void hook_repeat_token(void) {
+    int stage = hook_stage++;
+    if (stage == 0) {
+        sm8845_usbcon_notify_detach(hook_session);
+        clock_us = 60000u;
+        regs[DSTS] = 5u << 18;
+    } else if (stage == 1) {
+        clock_us = 1000u + USBCON_DETACH_CONFIRM_US;
+        regs[DSTS] = 4u << 18;
+    } else {
+        regs[DSTS] = 4u << 18;
+    }
+}
+static void hook_expire_then_rearm(void) {
+    int stage = hook_stage++;
+    if (stage == 0) {
+        clock_us = 1000u + USBCON_DETACH_CONFIRM_US;
+        regs[DSTS] = 4u << 18;
+    } else if (stage == 1) {
+        clock_us = 2000u + USBCON_DETACH_CONFIRM_US;
+        regs[DSTS] = 5u << 18;
+        sm8845_usbcon_notify_detach(hook_session);
+    } else if (stage == 2) {
+        regs[DSTS] = 4u << 18;
+    }
+}
+static void hook_reconfigure_stale(void) {
+    usbcon_commit_configuration(1u);
+    sm8845_usbcon_notify_detach(hook_session);
+    regs[DSTS] = 4u << 18;
+}
+static void hook_new_token(void) {
+    int stage = hook_stage++;
+    if (stage == 0) {
+        usbcon_commit_configuration(1u);
+        hook_new_session = sm8845_usbcon_configured_session();
+        sm8845_usbcon_notify_detach(hook_new_session);
+        regs[DSTS] = 5u << 18;
+        clock_us = 2000u;
+    } else {
+        regs[DSTS] = 4u << 18;
+    }
+}
+static void hook_role_change(void) {
+    u.state = S_HOST;
+    return_to_run_after_host_delay = true;
+    regs[DSTS] = 4u << 18;
+}
+static void hook_invalid_controller(void) {
+    int stage = hook_stage++;
+    if (stage == 0) {
+        if (hook_unmap_dma) {
+            u.dwc = 0x1000u;
+            u.dma = NULL;
+        } else {
+            u.dwc = 0u;
+            u.dma = dma_buf;
+        }
+    } else {
+        u.dwc = 0x1000u;
+        u.dma = dma_buf;
+    }
+    regs[DSTS] = 4u << 18;
+}
+static void hook_stale_token(void) {
+    sm8845_usbcon_notify_detach(hook_session);
+    regs[DSTS] = 4u << 18;
+}
+
+static void bus_reset(bool rearm) {
+    if (in_op != 0u) reset_saw_in_op = true;
+    bus_resets++;
+    reset_seq = ++seq;
+    reset_clock = clock_us;
+    usbcon_bus_reset_impl(rearm);
+}
+static uint32_t poll_events(void) {
+    if (in_op != 0u) poll_saw_in_op = true;
+    poll_calls++;
+    poll_seq = ++seq;
+    poll_configured = u.configured;
+    return poll_result;
+}
+static void ep0_watchdog(void) {}
+static uint32_t pump(void) { return pump_result; }
+static void run_monitor_cmd(void) {
+    if (exit_after_one) {
+        exit_after_one = false;
+        u.state = S_FAIL;
+        return;
+    }
+    if (loop_iterations > 0) {
+        loop_iterations--;
+        if (loop_iterations == 0) {
+            u.state = S_FAIL;
+        } else if (g_between_polls_hook) {
+            g_between_polls_hook();
+        }
+    }
+}
+
+static void run_loop(void) {
+    uint64_t uncfg_since = 111u, susp_since = 222u, still_since = 333u;
+@LOOP@
+    seen_uncfg = uncfg_since;
+    seen_susp = susp_since;
+    seen_still = still_since;
+    (void)uncfg_since; (void)susp_since; (void)still_since;
+}
+
+static void reset_state(void) {
+    memset(&u, 0, sizeof(u));
+    memset(regs, 0, sizeof(regs));
+    in_op = 0u; usbcon_sysctl_req = 0; usbcon_detach_req = 0;
+    usbcon_session_seq = 0; usbcon_quiet_until = 0;
+    opd2515_usb_idle = 0; usbcon_rounds = usbcon_last_io = 0;
+    seq = bus_resets = poll_calls = reset_seq = poll_seq = poll_configured = 0;
+    reset_clock = 0u;
+    xfer_ends = setup_rearms = 0;
+    exit_after_one = false; device_init_ok = true;
+    seen_uncfg = seen_susp = seen_still = 0;
+    delay_calls = 0; delay_last_interval = 0; delay_last_scale = 0;
+    memset(delay_history, 0, sizeof(delay_history));
+    delay_history_count = 0;
+    poll_result = pump_result = 0u;
+    release_in_op_on_delay = 0;
+    halt_while_in_op = reset_saw_in_op = poll_saw_in_op = false;
+    g_in_op_cas_hook = NULL;
+    clock_us = 0u;
+    loop_iterations = 0;
+    g_between_polls_hook = NULL;
+    return_to_run_after_host_delay = false;
+    hook_stage = 0;
+    hook_session = 0u;
+    hook_new_session = 0u;
+    hook_unmap_dma = false;
+    invalid_dsts_reads = 0;
+}
+
+#define CHECK(c) do { if (!(c)) { printf("FAIL %d: %s\n", __LINE__, #c); return 1; } } while (0)
+
+int main(void) {
+    /* Fresh identity on every nonzero commit, including same-value reconfiguration. */
+    reset_state();
+    usbcon_commit_configuration(1u);
+    uint64_t a = sm8845_usbcon_configured_session();
+    CHECK(a != 0u && u.configured == 1u);
+    usbcon_commit_configuration(1u);
+    uint64_t b = sm8845_usbcon_configured_session();
+    CHECK(b != 0u && b != a);
+    usbcon_commit_configuration(0u);
+    CHECK(u.configured == 0u && sm8845_usbcon_configured_session() == 0u);
+
+    /* Unconfigure and bus reset invalidate the session. */
+    reset_state();
+    usbcon_commit_configuration(1u);
+    CHECK(sm8845_usbcon_configured_session() != 0u);
+    unconfigure();
+    CHECK(u.configured == 0u && sm8845_usbcon_configured_session() == 0u);
+    usbcon_commit_configuration(1u);
+    CHECK(sm8845_usbcon_configured_session() != 0u);
+    usbcon_bus_reset_impl(true);
+    CHECK(u.configured == 0u && sm8845_usbcon_configured_session() == 0u);
+
+    /* Host transition invalidates identity and drops stale pending detach. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.qs = 0x3000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t host_session = sm8845_usbcon_configured_session();
+    CHECK(host_session != 0u);
+    usbcon_detach_req = host_session;
+    CHECK(sm8845_usbcon_suspend_for_host() == 0);
+    CHECK(u.state == S_HOST && u.configured == 0u);
+    CHECK(sm8845_usbcon_configured_session() == 0u && usbcon_detach_req == 0u);
+    CHECK(sm8845_usbcon_resume_from_host() == 0);
+    CHECK(u.state == S_RUN && sm8845_usbcon_configured_session() == 0u);
+
+    /* Capture -> same-value reconfiguration -> host roundtrip -> late publish:
+     * the old token must not clear the new configured session. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.qs = 0x3000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t captured = sm8845_usbcon_configured_session();
+    usbcon_commit_configuration(1u);
+    uint64_t reconfigured = sm8845_usbcon_configured_session();
+    CHECK(captured != 0u && reconfigured != 0u && reconfigured != captured);
+    CHECK(sm8845_usbcon_suspend_for_host() == 0);
+    CHECK(sm8845_usbcon_resume_from_host() == 0);
+    usbcon_commit_configuration(1u);
+    uint64_t current = sm8845_usbcon_configured_session();
+    CHECK(current != 0u && current != reconfigured && current != captured);
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    regs[DSTS] = 4u << 18;
+    sm8845_usbcon_notify_detach(captured);
+    usbcon_quiet_until = 0x1234u;
+    exit_after_one = true;
+    run_loop();
+    CHECK(bus_resets == 0 && poll_calls == 1 && poll_configured == 1);
+    CHECK(usbcon_quiet_until == 0x1234u);
+    CHECK(seen_uncfg == 111u && seen_susp == 222u && seen_still == 333u);
+    CHECK(usbcon_detach_req == 0u);
+
+    /* Active U0/ON DWC must preserve the matching configured session. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t active = sm8845_usbcon_configured_session();
+    sm8845_usbcon_notify_detach(active);
+    regs[DSTS] = 0u;
+    usbcon_quiet_until = 0x1234u;
+    exit_after_one = true;
+    run_loop();
+    CHECK(bus_resets == 0 && poll_calls == 1 && poll_configured == 1);
+    CHECK(usbcon_quiet_until == 0x1234u && usbcon_detach_req == 0u);
+    CHECK(seen_uncfg == 111u && seen_susp == 222u && seen_still == 333u);
+
+    /* USB2 link states other than Suspend/L2 (3) and Disconnected (4) never
+     * reset; the bounded watch keeps normal polling and timer state unchanged. */
+    for (uint32_t link = 0u; link < 16u; link++) {
+        if (link == 3u || link == 4u) continue;
+        reset_state();
+        u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+        usbcon_commit_configuration(1u);
+        uint64_t s = sm8845_usbcon_configured_session();
+        sm8845_usbcon_notify_detach(s);
+        regs[DSTS] = link << 18;
+        usbcon_quiet_until = 0x1234u;
+        exit_after_one = true;
+        run_loop();
+        CHECK(bus_resets == 0 && poll_calls == 1 && poll_configured == 1);
+        CHECK(usbcon_quiet_until == 0x1234u && usbcon_detach_req == 0u);
+        CHECK(seen_uncfg == 111u && seen_susp == 222u && seen_still == 333u);
+        CHECK(u.configured == 1u && sm8845_usbcon_configured_session() == s);
+        CHECK(!reset_saw_in_op && poll_saw_in_op);
+    }
+
+    /* Halted, non-high-speed, and incomplete controller states veto reset and
+     * clear any active watch. */
+    {
+        const struct {
+            uint32_t dwc;
+            uint8_t *dma;
+            uint32_t dsts;
+        } bad[] = {
+            { 0x1000u, dma_buf, (4u << 18) | DEVCTRLHLT },
+            { 0x1000u, dma_buf, (4u << 18) | 1u },
+            { 0x1000u, dma_buf, (4u << 18) | 2u },
+            { 0x1000u, dma_buf, 0xffffffffu },
+            { 0u, dma_buf, 4u << 18 },
+            { 0x1000u, NULL, 4u << 18 },
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            reset_state();
+            u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+            usbcon_commit_configuration(1u);
+            uint64_t s = sm8845_usbcon_configured_session();
+            sm8845_usbcon_notify_detach(s);
+            u.dwc = bad[i].dwc;
+            u.dma = bad[i].dma;
+            regs[DSTS] = bad[i].dsts;
+            usbcon_quiet_until = 0x1234u;
+            exit_after_one = true;
+            run_loop();
+            CHECK(bus_resets == 0 && poll_calls == 1 && poll_configured == 1);
+            CHECK(usbcon_quiet_until == 0x1234u && usbcon_detach_req == 0u);
+            CHECK(seen_uncfg == 111u && seen_susp == 222u && seen_still == 333u);
+            CHECK(u.configured == 1u && sm8845_usbcon_configured_session() == s);
+            CHECK(!reset_saw_in_op && poll_saw_in_op);
+            CHECK(invalid_dsts_reads == 0);
+        }
+    }
+
+    /* A matching USB2 Disconnected link (4) resets exactly once before poll_events. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t matching = sm8845_usbcon_configured_session();
+    sm8845_usbcon_notify_detach(matching);
+    regs[DSTS] = (4u << 18) | (0x1234u << 3);
+    usbcon_quiet_until = 0x1234u;
+    exit_after_one = true;
+    run_loop();
+    CHECK(bus_resets == 1 && poll_calls == 1);
+    CHECK(reset_saw_in_op && poll_saw_in_op);
+    CHECK(reset_seq > 0 && reset_seq < poll_seq);
+    CHECK(poll_configured == 0);
+    CHECK(usbcon_detach_req == 0u && usbcon_quiet_until == 0u);
+    CHECK(seen_uncfg == 0u && seen_susp == 0u && seen_still == 0u);
+    CHECK(sm8845_usbcon_configured_session() == 0u && u.configured == 0u);
+    CHECK(in_op == 0u);
+
+    /* Real-device cable-detach DSTS samples stay in USB2 HS Suspend/L2 (3)
+     * while QSCRATCH keeps VBUS_VALID=1. A matching UCSI detach_session must
+     * therefore reset for each observed vector. */
+    {
+        const uint32_t real_dsts[] = {
+            0x008ffb58u, 0x008e13e8u, 0x008eed40u, 0x000f0518u,
+        };
+        for (size_t i = 0; i < sizeof(real_dsts) / sizeof(real_dsts[0]); i++) {
+            reset_state();
+            u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+            usbcon_commit_configuration(1u);
+            uint64_t matching_suspend = sm8845_usbcon_configured_session();
+            sm8845_usbcon_notify_detach(matching_suspend);
+            regs[DSTS] = real_dsts[i];
+            usbcon_quiet_until = 0x1234u;
+            exit_after_one = true;
+            run_loop();
+            CHECK(bus_resets == 1 && poll_calls == 1);
+            CHECK(reset_saw_in_op && poll_saw_in_op);
+            CHECK(reset_seq > 0 && reset_seq < poll_seq);
+            CHECK(poll_configured == 0);
+            CHECK(usbcon_detach_req == 0u && usbcon_quiet_until == 0u);
+            CHECK(sm8845_usbcon_configured_session() == 0u && u.configured == 0u);
+            CHECK(in_op == 0u);
+        }
+    }
+
+    /* An older publisher must not overwrite a newer pending request. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t older = sm8845_usbcon_configured_session();
+    usbcon_commit_configuration(1u);
+    uint64_t newer = sm8845_usbcon_configured_session();
+    CHECK(newer > older);
+    sm8845_usbcon_notify_detach(newer);
+    sm8845_usbcon_notify_detach(older);
+    CHECK(usbcon_detach_req == newer);
+    regs[DSTS] = 4u << 18;
+    usbcon_quiet_until = 0x1234u;
+    exit_after_one = true;
+    run_loop();
+    CHECK(bus_resets == 1 && poll_calls == 1 && poll_configured == 0);
+    CHECK(usbcon_quiet_until == 0u);
+
+    /* Foreign in_op owner (host suspend flush): skip this iteration without
+     * clearing in_op or consuming the pending detach.  exit_after_one breaks
+     * the busy-defer branch in delay_for_interval() so the test stays bounded. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t foreign_owner = sm8845_usbcon_configured_session();
+    sm8845_usbcon_notify_detach(foreign_owner);
+    regs[DSTS] = 4u << 18;
+    in_op = 1u;
+    usbcon_quiet_until = 0x1234u;
+    exit_after_one = true;
+    run_loop();
+    CHECK(delay_calls == 1 && delay_last_interval == 1u && delay_last_scale == NSEC_PER_MSEC);
+    CHECK(in_op == 1u);
+    CHECK(bus_resets == 0 && poll_calls == 0 && !reset_saw_in_op && !poll_saw_in_op);
+    CHECK(usbcon_detach_req == foreign_owner);
+    CHECK(u.configured == 1u && sm8845_usbcon_configured_session() == foreign_owner);
+    CHECK(usbcon_quiet_until == 0x1234u);
+    CHECK(seen_uncfg == 111u && seen_susp == 222u && seen_still == 333u);
+
+    /* Host changes to S_HOST after the loop observes S_RUN but before CAS.
+     * The worker acquires in_op, rechecks S_RUN, releases, and touches no DWC state. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t host_changed = sm8845_usbcon_configured_session();
+    sm8845_usbcon_notify_detach(host_changed);
+    regs[DSTS] = 4u << 18;
+    g_in_op_cas_hook = host_changes_state_on_cas;
+    exit_after_one = true;
+    run_loop();
+    CHECK(in_op == 0u);
+    CHECK(bus_resets == 0 && poll_calls == 0 && !reset_saw_in_op && !poll_saw_in_op);
+    CHECK(u.state == S_FAIL);
+    CHECK(u.configured == 1u && sm8845_usbcon_configured_session() == host_changed);
+    CHECK(usbcon_detach_req == 0u);
+    CHECK(delay_calls == 1 && delay_last_interval == 20u && delay_last_scale == NSEC_PER_MSEC);
+
+    /* Host suspend CAS with a foreign owner must preserve the 100 ms timeout,
+     * state, pending detach, and avoid halting DWC while in_op is held. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.qs = 0x3000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t held_session = sm8845_usbcon_configured_session();
+    usbcon_detach_req = held_session;
+    in_op = 1u;
+    CHECK(sm8845_usbcon_suspend_for_host() == -16);
+    CHECK(u.state == S_RUN && in_op == 1u);
+    CHECK(delay_calls == 100 && delay_last_interval == 1u && delay_last_scale == NSEC_PER_MSEC);
+    CHECK(usbcon_detach_req == held_session && u.configured == 1u);
+    CHECK(sm8845_usbcon_configured_session() == held_session);
+    CHECK(!halt_while_in_op);
+
+    /* Once the foreign owner releases, suspend may clear stale detach and halt. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.qs = 0x3000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t wait_session = sm8845_usbcon_configured_session();
+    usbcon_detach_req = wait_session;
+    in_op = 1u;
+    release_in_op_on_delay = 1;
+    CHECK(sm8845_usbcon_suspend_for_host() == 0);
+    CHECK(delay_calls == 1 && delay_last_interval == 1u && delay_last_scale == NSEC_PER_MSEC);
+    CHECK(u.state == S_HOST && in_op == 0u);
+    CHECK(usbcon_detach_req == 0u && u.configured == 0u);
+    CHECK(sm8845_usbcon_configured_session() == 0u);
+    CHECK(!halt_while_in_op);
+
+    /* Zero is unavailable; duplicate publication is harmless. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t s = sm8845_usbcon_configured_session();
+    sm8845_usbcon_notify_detach(0u);
+    CHECK(usbcon_detach_req == 0u);
+    sm8845_usbcon_notify_detach(s);
+    sm8845_usbcon_notify_detach(s);
+    CHECK(usbcon_detach_req == s);
+
+    /* Quiet polling is capped to 4 ms only while a valid detach watch is
+     * unexpired, so the 100 ms confirmation window is not skipped. */
+    for (int idle = 0; idle <= 1; ++idle) {
+        reset_state();
+        u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+        usbcon_commit_configuration(1u);
+        uint64_t quiet_watch_s = sm8845_usbcon_configured_session();
+        sm8845_usbcon_notify_detach(quiet_watch_s);
+        regs[DSTS] = 5u << 18;
+        opd2515_usb_idle = idle;
+        clock_us = 3200000u; /* Aligned to the 16 ms grid, past the idle threshold. */
+        usbcon_quiet_until = clock_us + 1000000u;
+        loop_iterations = 2;
+        g_between_polls_hook = hook_delayed_4;
+        run_loop();
+        CHECK(bus_resets == 1 && poll_calls == 2);
+        CHECK(delay_history_count == 2 && delay_history[0] == 4u);
+        CHECK(delay_history[1] == (idle ? 16u : 4u));
+        CHECK(usbcon_rounds == 2u);
+        CHECK(usbcon_quiet_until == 0u);
+    }
+
+    /* Outside a pending watch, quiet mode stays at 250 ms and event-driven
+     * polling stays at 1 ms. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    regs[DSTS] = 5u << 18;
+    clock_us = 1000u;
+    usbcon_quiet_until = clock_us + 1000000u;
+    exit_after_one = true;
+    run_loop();
+    CHECK(delay_calls == 1 && delay_history[0] == 250u);
+    CHECK(bus_resets == 0 && usbcon_quiet_until == clock_us + 1000000u);
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    clock_us = 1000u;
+    usbcon_quiet_until = clock_us + 1000000u;
+    poll_result = 1u;
+    exit_after_one = true;
+    run_loop();
+    CHECK(delay_calls == 1 && delay_history[0] == 1u);
+    CHECK(usbcon_quiet_until == 0u);
+
+    /* A first ambiguous running high-speed USB2 DSTS (Early Suspend or U0) is
+     * confirmed by link 4 on the next poll within the bounded worker window. */
+    {
+        const uint32_t first_dsts[] = { 5u << 18, 0u << 18 };
+        for (size_t i = 0; i < sizeof(first_dsts) / sizeof(first_dsts[0]); i++) {
+            reset_state();
+            u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+            usbcon_commit_configuration(1u);
+            uint64_t delayed_s = sm8845_usbcon_configured_session();
+            sm8845_usbcon_notify_detach(delayed_s);
+            regs[DSTS] = first_dsts[i];
+            clock_us = 1000u;
+            usbcon_quiet_until = 0x1234u;
+            loop_iterations = 2;
+            g_between_polls_hook = hook_delayed_4;
+            run_loop();
+            CHECK(bus_resets == 1 && poll_calls == 2);
+            CHECK(reset_saw_in_op && poll_saw_in_op);
+            CHECK(reset_seq > 0 && reset_seq < poll_seq);
+            CHECK(poll_configured == 0);
+            CHECK(usbcon_detach_req == 0u && usbcon_quiet_until == 0u);
+            CHECK(seen_uncfg == 0u && seen_susp == 0u && seen_still == 0u);
+            CHECK(sm8845_usbcon_configured_session() == 0u && u.configured == 0u);
+            CHECK(in_op == 0u);
+        }
+    }
+
+    /* Permanent Early Suspend (5), Reset (6), or U0 must never reset; the
+     * bounded watch expires without touching the configured session. */
+    {
+        const uint32_t links[] = { 5u, 6u, 0u };
+        for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++) {
+            reset_state();
+            u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+            usbcon_commit_configuration(1u);
+            uint64_t permanent_s = sm8845_usbcon_configured_session();
+            sm8845_usbcon_notify_detach(permanent_s);
+            regs[DSTS] = links[i] << 18;
+            clock_us = 1000u;
+            loop_iterations = 3;
+            g_between_polls_hook = hook_permanent;
+            run_loop();
+            CHECK(bus_resets == 0 && poll_calls == 3);
+            CHECK(usbcon_detach_req == 0u);
+            CHECK(u.configured == 1u && sm8845_usbcon_configured_session() == permanent_s);
+            CHECK(in_op == 0u);
+        }
+    }
+
+    /* A link-4 sample after the deadline expires cannot reset. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t expired_s = sm8845_usbcon_configured_session();
+    sm8845_usbcon_notify_detach(expired_s);
+    regs[DSTS] = 5u << 18;
+    clock_us = 1000u;
+    loop_iterations = 3;
+    g_between_polls_hook = hook_expire_4;
+    run_loop();
+    CHECK(bus_resets == 0 && poll_calls == 3);
+    CHECK(usbcon_detach_req == 0u);
+    CHECK(u.configured == 1u && sm8845_usbcon_configured_session() == expired_s);
+
+    /* Re-publishing the same token during an active watch cannot extend its
+     * deadline; expiry alone with DSTS link 4 must not reset. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t repeat_s = sm8845_usbcon_configured_session();
+    sm8845_usbcon_notify_detach(repeat_s);
+    regs[DSTS] = 5u << 18;
+    clock_us = 1000u;
+    hook_session = repeat_s;
+    loop_iterations = 4;
+    g_between_polls_hook = hook_repeat_token;
+    run_loop();
+    CHECK(bus_resets == 0 && poll_calls == 4);
+    CHECK(usbcon_detach_req == 0u);
+    CHECK(u.configured == 1u && sm8845_usbcon_configured_session() == repeat_s);
+
+    /* Expiry clears the watch identity without resetting.  A later fresh UCSI
+     * edge for the same configured session must arm a new watch and confirm. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    hook_session = sm8845_usbcon_configured_session();
+    sm8845_usbcon_notify_detach(hook_session);
+    regs[DSTS] = 5u << 18;
+    clock_us = 1000u;
+    loop_iterations = 4;
+    g_between_polls_hook = hook_expire_then_rearm;
+    run_loop();
+    CHECK(bus_resets == 1 && poll_calls == 4);
+    CHECK(reset_seq == poll_calls);
+    CHECK(reset_clock == 2000u + USBCON_DETACH_CONFIRM_US);
+    CHECK(usbcon_detach_req == 0u);
+    CHECK(sm8845_usbcon_configured_session() == 0u && u.configured == 0u);
+
+    /* A reconfigure and stale callback for the old session clear the watch
+     * and cannot reset the new configured session. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t stale_s = sm8845_usbcon_configured_session();
+    sm8845_usbcon_notify_detach(stale_s);
+    regs[DSTS] = 5u << 18;
+    clock_us = 1000u;
+    hook_session = stale_s;
+    loop_iterations = 2;
+    g_between_polls_hook = hook_reconfigure_stale;
+    run_loop();
+    uint64_t reconfigured_s = sm8845_usbcon_configured_session();
+    CHECK(bus_resets == 0 && poll_calls == 2);
+    CHECK(reconfigured_s != 0u && reconfigured_s != stale_s);
+    CHECK(u.configured == 1u && usbcon_detach_req == 0u);
+
+    /* A role change clears the watch; returning to S_RUN with the same
+     * configured session must not reset from the old token. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t role_s = sm8845_usbcon_configured_session();
+    sm8845_usbcon_notify_detach(role_s);
+    regs[DSTS] = 5u << 18;
+    clock_us = 1000u;
+    loop_iterations = 2;
+    g_between_polls_hook = hook_role_change;
+    run_loop();
+    CHECK(bus_resets == 0 && poll_calls == 2);
+    CHECK(u.configured == 1u && sm8845_usbcon_configured_session() == role_s);
+    CHECK(usbcon_detach_req == 0u);
+
+    /* Losing the mapped controller clears the watch; restoring it must not
+     * reset the preserved session from the old token. */
+    {
+        const bool unmap_dma[] = { false, true };
+        for (size_t i = 0; i < sizeof(unmap_dma) / sizeof(unmap_dma[0]); i++) {
+            reset_state();
+            u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+            usbcon_commit_configuration(1u);
+            uint64_t invalid_s = sm8845_usbcon_configured_session();
+            sm8845_usbcon_notify_detach(invalid_s);
+            regs[DSTS] = 5u << 18;
+            clock_us = 1000u;
+            hook_unmap_dma = unmap_dma[i];
+            loop_iterations = 3;
+            g_between_polls_hook = hook_invalid_controller;
+            run_loop();
+            CHECK(bus_resets == 0 && poll_calls == 3);
+            CHECK(invalid_dsts_reads == 0);
+            CHECK(u.configured == 1u && sm8845_usbcon_configured_session() == invalid_s);
+            CHECK(in_op == 0u);
+        }
+    }
+
+    /* A new active token supersedes the old watch and can confirm/reset the
+     * new configured session exactly once. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t old_s = sm8845_usbcon_configured_session();
+    sm8845_usbcon_notify_detach(old_s);
+    regs[DSTS] = 5u << 18;
+    clock_us = 1000u;
+    loop_iterations = 3;
+    g_between_polls_hook = hook_new_token;
+    run_loop();
+    CHECK(bus_resets == 1 && poll_calls == 3);
+    CHECK(reset_seq > 0 && reset_seq < poll_seq);
+    CHECK(hook_new_session != 0u && hook_new_session > old_s);
+    CHECK(usbcon_detach_req == 0u);
+    CHECK(u.configured == 0u && sm8845_usbcon_configured_session() == 0u);
+
+    /* A late stale token must not evict a valid watched request. */
+    reset_state();
+    u.state = S_RUN; u.dwc = 0x1000u; u.dma = dma_buf;
+    usbcon_commit_configuration(1u);
+    uint64_t late_old = sm8845_usbcon_configured_session();
+    usbcon_commit_configuration(1u);
+    uint64_t late_new = sm8845_usbcon_configured_session();
+    CHECK(late_new > late_old);
+    sm8845_usbcon_notify_detach(late_new);
+    regs[DSTS] = 5u << 18;
+    usbcon_quiet_until = 0x1234u;
+    clock_us = 1000u;
+    hook_session = late_old;
+    loop_iterations = 2;
+    g_between_polls_hook = hook_stale_token;
+    run_loop();
+    CHECK(bus_resets == 1 && poll_calls == 2 && poll_configured == 0);
+    CHECK(usbcon_detach_req == 0u && usbcon_quiet_until == 0u);
+    CHECK(sm8845_usbcon_configured_session() == 0u && u.configured == 0u);
+
+    /* Explicit predicate matrix: only high-speed USB2 Suspend/L2 (3) or
+     * Disconnected (4), and never a halted controller. */
+    CHECK(usbcon_detach_link_inactive(3u << 18));
+    CHECK(usbcon_detach_link_inactive(4u << 18));
+    CHECK(usbcon_detach_link_inactive((4u << 18) | (0x1234u << 3)));
+    for (uint32_t link = 0u; link < 16u; link++) {
+        if (link == 3u || link == 4u) continue;
+        CHECK(!usbcon_detach_link_inactive(link << 18));
+    }
+    CHECK(!usbcon_detach_link_inactive((4u << 18) | DEVCTRLHLT));
+    CHECK(!usbcon_detach_link_inactive((4u << 18) | 1u));
+    CHECK(!usbcon_detach_link_inactive((4u << 18) | 2u));
+    CHECK(!usbcon_detach_link_inactive(0xffffffffu));
+
+    puts("usbcon detach behavior: all passed");
+    return 0;
+}
+""".replace("@IDLE_MS@", idle_ms).replace("@ALLOCATE@", allocate).replace("@COMMIT@", commit).replace("@INACTIVE@", inactive).replace(
+                "@UNCONFIGURE@", unconfigure
+            ).replace("@DELAY_CAP@", delay_cap).replace("@BUS_RESET_IMPL@", bus_reset_impl).replace(
+                "@SESSION@", session_getter
+            ).replace(
+                "@NOTIFY@", notify
+            ).replace("@SUSPEND@", suspend).replace("@RESUME@", resume).replace("@LOOP@", loop).replace(
+                "@CONFIRM_US@", confirm_us
+            )
+
+            c_file = tmp_dir / "usbcon_detach_behavior.c"
+            bin_file = tmp_dir / "usbcon_detach_behavior"
+            c_file.write_text(harness, encoding="utf-8")
+            c_res = subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes",
+                 "-Wmissing-prototypes", "-Wcast-qual", "-fsanitize=address,undefined",
+                 str(c_file), "-o", str(bin_file)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
+            r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+            self.assertIn("all passed", r_res.stdout)
+
     def test_usbcon_reconnect_backoff_same_source_host_behavior(self) -> None:
         """Run the self-heal block of usbcon_thread() as the patch series leaves it, on a simulated clock.
 
@@ -1523,6 +2602,7 @@ static void run(uint64_t end) {
     memset(&u, 0, sizeof(u));
     clock_us = S; dsts = 0; count = 0; manual = 0;
     @LOCALS@
+    (void)detach_seen_session; (void)detach_watch_until;
     for (; clock_us < end; clock_us += 4000u) { /* the thread's idle step */
         host_side();
         if (manual) { /* sysctl kern.opd2515_usbcon_reconnect=1 */
@@ -1588,6 +2668,930 @@ int main(void) {
             self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
             r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
             self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+
+    def test_usbnet_update_link_and_stop_barrier_behavior(self) -> None:
+        """Exercise actual link, RX and callback shutdown code with host mocks."""
+        import shutil
+        import tempfile
+
+        cxx = shutil.which("clang++") or shutil.which("c++")
+        if not cxx:
+            self.skipTest("No C++ compiler available for the usbnet behavior test")
+
+        source = (BOARD_DIR / "package" / "Opd2515UsbNet.cpp").read_text(encoding="utf-8")
+        start = source.index("\n", source.index("    OSDeclareDefaultStructors(Opd2515UsbNet)"))
+        end = source.index("\npublic:\n", start)
+        methods = source[start:end].replace("Opd2515UsbNet", "TestUsbNet")
+
+        def extract_func(sig: str) -> str:
+            i = source.index(sig)
+            j = source.index("\n}\n", i) + len("\n}\n")
+            return source[i:j]
+
+        stop_fn = extract_func("void Opd2515UsbNet::stop(IOService *provider) {")
+        stop_fn = stop_fn.replace("void Opd2515UsbNet::stop", "void stop", 1)
+        stop_fn = stop_fn.replace("IOEthernetController::stop(provider);", "baseStop(provider);", 1)
+        free_fn = extract_func("void Opd2515UsbNet::free() {")
+        free_fn = free_fn.replace("void Opd2515UsbNet::free()", "void free()", 1)
+        free_fn = free_fn.replace("IOEthernetController::free();", "baseFree();", 1)
+        output_start = source.index("    UInt32 outputPacket(mbuf_t packet, void *) override {")
+        output_end = source.index("\n    void printStatus()", output_start)
+        output_fn = source[output_start:output_end]
+        output_fn = output_fn.replace("    UInt32 outputPacket(mbuf_t packet, void *) override", "    UInt32 outputPacket(mbuf_t packet, void *)", 1)
+        lifecycle_start = source.index("static bool ensureUsbNetLifecycleLock() {")
+        lifecycle_end = source.index("\n\nstatic int opd2515UsbNetCmd", lifecycle_start)
+        lifecycle = source[lifecycle_start:lifecycle_end].replace("Opd2515UsbNet", "TestUsbNet")
+        start_fn = extract_func("bool Opd2515UsbNet::start(IOService *provider) {")
+        self.assertIn("updateLink(false);", start_fn)
+        self.assertNotIn("updateLink(sm8845_usbnet_active() != 0", start_fn)
+        self.assertIn("fLinkUp = published ? want : kLinkUnknown;", methods)
+        open_admission = start_fn.index("__atomic_store_n(&fAdmission, 0u, __ATOMIC_RELEASE);")
+        self.assertLess(start_fn.rindex("return false;"), open_admission)
+        self.assertLess(open_admission, start_fn.index("fInterface->registerService();"))
+
+        harness = r"""
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+using uint8_t = std::uint8_t;
+using uint16_t = std::uint16_t;
+using uint32_t = std::uint32_t;
+using uint64_t = std::uint64_t;
+using UInt32 = uint32_t;
+using wait_result_t = int;
+
+constexpr uint32_t kUsbNetFrameCap = 1536u;
+constexpr uint32_t kLinkUnknown = 2u;
+constexpr uint64_t kUsbNetLinkSpeedBps = 480ULL * 1000 * 1000;
+constexpr uint32_t kIONetworkLinkValid = 1u;
+constexpr uint32_t kIONetworkLinkActive = 2u;
+constexpr int MBUF_DONTWAIT = 0;
+constexpr int THREAD_UNINT = 0;
+constexpr int THREAD_TIMED_OUT = 1;
+constexpr uint32_t kMillisecondScale = 1000u;
+
+struct IONetworkMedium {};
+struct IOService {};
+struct mbuf {
+    size_t len = 60u;
+    uint8_t bytes[kUsbNetFrameCap] = {};
+};
+using mbuf_t = mbuf *;
+
+struct IOLock {
+    std::mutex m;
+    std::condition_variable cv;
+    std::unordered_map<void *, uint64_t> epochs;
+    std::atomic<int> waiters{0};
+};
+
+static std::mutex g_link_mu;
+static std::condition_variable g_link_cv;
+
+static IOLock *g_parked_lock = nullptr;
+static thread_local bool g_park_before_lock = false;
+static std::atomic<int> g_parked_lock_waiters{0};
+static bool g_release_parked_lock = false;
+
+static std::atomic<int> g_blocked_sleepers{0};
+static std::atomic<int> g_sleep_timed_out{0};
+static std::atomic<int> g_sleep_entered{0};
+
+static IOLock *IOLockAlloc() { return new IOLock(); }
+static void IOLockFree(IOLock *l) { delete l; }
+static void IOLockLock(IOLock *l) {
+    l->waiters.fetch_add(1);
+    if (l == g_parked_lock && g_park_before_lock) {
+        g_parked_lock_waiters.fetch_add(1);
+        std::unique_lock<std::mutex> lk(g_link_mu);
+        g_link_cv.wait(lk, [] { return g_release_parked_lock; });
+        g_parked_lock_waiters.fetch_sub(1);
+    }
+    l->m.lock();
+    l->waiters.fetch_sub(1);
+}
+static void IOLockUnlock(IOLock *l) { l->m.unlock(); }
+
+static int IOLockSleep(IOLock *l, void *event, int interruptible) {
+    (void)interruptible;
+    uint64_t start = l->epochs[event];
+    std::unique_lock<std::mutex> lk(l->m, std::adopt_lock);
+    g_blocked_sleepers.fetch_add(1);
+    l->cv.wait(lk, [&] { return l->epochs[event] != start; });
+    g_blocked_sleepers.fetch_sub(1);
+    lk.release();
+    return 0;
+}
+
+static void clock_interval_to_deadline(uint32_t ms, uint32_t scale, uint64_t *out) {
+    (void)scale;
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    *out = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count()) + ms;
+}
+
+static int IOLockSleepDeadline(IOLock *l, void *event, uint64_t deadline, int interruptible) {
+    (void)interruptible;
+    g_sleep_entered.store(1);
+    uint64_t start = l->epochs[event];
+    std::unique_lock<std::mutex> lk(l->m, std::adopt_lock);
+    const auto tp = std::chrono::steady_clock::time_point(std::chrono::milliseconds(deadline));
+    const bool woke = l->cv.wait_until(lk, tp, [&] { return l->epochs[event] != start; });
+    lk.release();
+    if (!woke) {
+        g_sleep_timed_out.store(1);
+        return THREAD_TIMED_OUT;
+    }
+    return 0;
+}
+
+static void IOLockWakeup(IOLock *l, void *event, bool oneThread) {
+    (void)oneThread;
+    l->epochs[event]++;
+    l->cv.notify_all();
+}
+
+static void IOSleep(uint32_t ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
+static void *current_thread() { return nullptr; }
+static std::atomic<int> g_thread_terminated{0};
+static void thread_terminate(void *) { g_thread_terminated.store(1); }
+
+static std::atomic<int> g_active{0};
+static int opd2515_usb_idle;
+static uint64_t opd2515_usbnet_rounds;
+static std::atomic<int> g_lpm_sleeping{0};
+static std::atomic<uint32_t> g_quiet_delay_ms{0};
+static int sm8845_usbnet_active(void) { return g_active.load(); }
+static int opd2515_lpm_is_sleeping(void) { return g_lpm_sleeping.load(); }
+static uint32_t opd2515_quiet_delay_ms(uint32_t) { return g_quiet_delay_ms.load(); }
+
+static std::function<uint32_t(void *, uint32_t)> g_rx_hook;
+static uint32_t sm8845_usbnet_rx(void *buf, uint32_t cap) {
+    return g_rx_hook ? g_rx_hook(buf, cap) : 0u;
+}
+static std::function<int(const void *, uint32_t)> g_tx_hook;
+static std::atomic<int> g_tx_calls{0};
+static std::atomic<int> g_tx_inflight{0};
+static std::atomic<int> g_tx_entered{0};
+static int sm8845_usbnet_tx(const void *buf, uint32_t len) {
+    (void)buf;
+    (void)len;
+    g_tx_calls.fetch_add(1);
+    g_tx_inflight.fetch_add(1);
+    g_tx_entered.store(1);
+    const int result = g_tx_hook ? g_tx_hook(buf, len) : 1;
+    g_tx_inflight.fetch_sub(1);
+    return result;
+}
+static mbuf *allocatePacket(uint32_t) { return reinterpret_cast<mbuf *>(0x1); }
+static int mbuf_copyback(mbuf_t, size_t, size_t, const void *, int) { return 0; }
+static size_t mbuf_pkthdr_len(mbuf_t packet) { return packet->len; }
+static int mbuf_copydata(mbuf_t packet, size_t offset, size_t len, void *out) {
+    std::memcpy(out, packet->bytes + offset, len);
+    return 0;
+}
+static std::atomic<int> g_freed_packets{0};
+static void freePacket(mbuf_t) { g_freed_packets.fetch_add(1); }
+
+static std::atomic<int> g_in_input{0};
+static std::atomic<int> g_uaf_detected{0};
+static std::atomic<int> g_detach_during_input{0};
+static std::atomic<int> g_detach_calls{0};
+static std::atomic<int> g_detach_saw_exited{0};
+static std::atomic<int> g_detach_saw_link_down{0};
+static std::atomic<int> g_detach_saw_tx_idle{0};
+
+struct IOEthernetInterface {
+    bool detached = false;
+    std::function<void(uint32_t)> input_hook;
+    int inputPacket(mbuf_t, uint32_t len) {
+        g_in_input.fetch_add(1);
+        if (detached) g_uaf_detected.store(1);
+        if (input_hook) input_hook(len);
+        if (detached) g_uaf_detected.store(1);
+        g_in_input.fetch_sub(1);
+        return 0;
+    }
+};
+
+struct TestUsbNet;
+static TestUsbNet *volatile gUsbNetController = nullptr;
+static IOLock *gUsbNetLifecycleLock = nullptr;
+static void clearUsbNetController(TestUsbNet *controller);
+#define OSSafeReleaseNULL(p) do { (p) = nullptr; } while (0)
+#define IOFreeData(p, n) std::free(p)
+
+static int g_link_calls = 0;
+static bool g_link_paused = false;
+static int g_pause_on_link_call = 0;
+static int g_release_link_call = 0;
+static int g_fail_on_link_call = 0;
+static uint32_t g_last_link_flags = 0;
+static const IONetworkMedium *g_last_link_medium = nullptr;
+static uint64_t g_last_link_speed = 0;
+static std::vector<bool> g_link_seq;
+static std::vector<bool> g_link_ok;
+
+struct TestUsbNet {
+    std::atomic<int> refs{1};
+    void retain() { refs.fetch_add(1); }
+    void release() { refs.fetch_sub(1); }
+@METHODS@
+@OUTPUT@
+
+    void baseStop(IOService *) {}
+    void baseFree() {}
+
+    void detachInterface(IOEthernetInterface *iface) {
+        if (g_in_input.load() > 0) g_detach_during_input.store(1);
+        if (__atomic_load_n(&fRxExited, __ATOMIC_ACQUIRE) != 0u) g_detach_saw_exited.store(1);
+        if (g_tx_inflight.load() == 0) g_detach_saw_tx_idle.store(1);
+        {
+            std::lock_guard<std::mutex> lk(g_link_mu);
+            if (!g_link_seq.empty() && !g_link_seq.back()) {
+                g_detach_saw_link_down.store(1);
+            }
+        }
+        g_detach_calls.fetch_add(1);
+        if (iface) iface->detached = true;
+    }
+
+    bool setLinkStatus(uint32_t flags, const IONetworkMedium *medium, uint64_t speed = 0) {
+        std::unique_lock<std::mutex> lk(g_link_mu);
+        g_link_calls++;
+        const int call = g_link_calls;
+        const bool ok = call != g_fail_on_link_call;
+        g_link_seq.push_back((flags & kIONetworkLinkActive) != 0u);
+        g_link_ok.push_back(ok);
+        g_last_link_flags = flags;
+        g_last_link_medium = medium;
+        g_last_link_speed = speed;
+        if (g_pause_on_link_call == call) {
+            g_link_paused = true;
+            g_link_cv.notify_all();
+            g_link_cv.wait(lk, [&] { return g_release_link_call >= call; });
+        }
+        return ok;
+    }
+
+@STOP@
+@FREE@
+};
+
+@LIFECYCLE@
+
+static TestUsbNet *make_net() {
+    TestUsbNet *n = new TestUsbNet();
+    if (!ensureUsbNetLifecycleLock()) std::abort();
+    n->fMedium = new IONetworkMedium();
+    n->fTxLock = IOLockAlloc();
+    n->fLinkLock = IOLockAlloc();
+    n->fRxLock = IOLockAlloc();
+    n->fTxBuf = static_cast<uint8_t *>(std::malloc(kUsbNetFrameCap));
+    n->fRxBuf = static_cast<uint8_t *>(std::malloc(kUsbNetFrameCap));
+    n->fInterface = new IOEthernetInterface();
+    n->fEnabled = 1;
+    n->fAdmission = 0u;
+    return n;
+}
+
+static void reset_link_state(TestUsbNet *n) {
+    std::lock_guard<std::mutex> lk(g_link_mu);
+    g_link_calls = 0;
+    g_link_paused = false;
+    g_pause_on_link_call = 0;
+    g_release_link_call = 0;
+    g_fail_on_link_call = 0;
+    g_last_link_flags = 0;
+    g_last_link_medium = nullptr;
+    g_last_link_speed = 0;
+    g_link_seq.clear();
+    g_link_ok.clear();
+    g_detach_saw_link_down.store(0);
+    n->fLinkUp = kLinkUnknown;
+    n->fEnabled = 1;
+    g_active.store(1);
+}
+
+static bool wait_until(const std::function<bool()> &pred, int ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return pred();
+}
+
+#define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #c); std::exit(1); } } while (0)
+
+int main() {
+    /* Before a successful start, callbacks can reject without allocated resources. */
+    {
+        TestUsbNet n;
+        mbuf packet;
+        n.setEnabledAndRefresh(true);
+        CHECK(n.outputPacket(&packet, nullptr) == static_cast<UInt32>(ENOBUFS));
+        CHECK(n.fEnabled == 0u && g_link_calls == 0 && g_tx_calls.load() == 0);
+        n.free();
+    }
+
+    /* 1: updateLink serializes fLinkUp transitions and setLinkStatus side effects. */
+    {
+        TestUsbNet *n = make_net();
+        reset_link_state(n);
+        g_pause_on_link_call = 1;
+        std::thread a([&] { n->updateLink(true); });
+        {
+            std::unique_lock<std::mutex> lk(g_link_mu);
+            g_link_cv.wait(lk, [&] { return g_link_paused; });
+        }
+        std::thread b([&] { n->updateLink(false); });
+        CHECK(wait_until([&] { return n->fLinkLock->waiters.load() > 0; }, 1000));
+        CHECK(g_link_calls == 1);
+        {
+            std::lock_guard<std::mutex> lk(g_link_mu);
+            g_release_link_call = 1;
+        }
+        g_link_cv.notify_all();
+        a.join();
+        b.join();
+        CHECK(g_link_calls == 2);
+        CHECK(g_link_seq.size() == 2 && g_link_seq[0] && !g_link_seq[1]);
+        CHECK(n->fLinkUp == 0u);
+        CHECK((g_last_link_flags & kIONetworkLinkActive) == 0u);
+        n->free();
+        delete n->fInterface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 2: refreshLink evaluates fEnabled under fLinkLock; disable wins over an in-flight enable. */
+    {
+        TestUsbNet *n = make_net();
+        reset_link_state(n);
+        n->fEnabled = 1;
+        g_active.store(1);
+        g_pause_on_link_call = 1;
+        std::thread a([&] { (void)n->refreshLink(); });
+        {
+            std::unique_lock<std::mutex> lk(g_link_mu);
+            g_link_cv.wait(lk, [&] { return g_link_paused; });
+        }
+        __atomic_store_n(&n->fEnabled, 0u, __ATOMIC_RELEASE);
+        std::thread b([&] { (void)n->refreshLink(true); });
+        CHECK(wait_until([&] { return n->fLinkLock->waiters.load() > 0; }, 1000));
+        CHECK(g_link_calls == 1);
+        {
+            std::lock_guard<std::mutex> lk(g_link_mu);
+            g_release_link_call = 1;
+        }
+        g_link_cv.notify_all();
+        a.join();
+        b.join();
+        CHECK(g_link_calls == 2);
+        CHECK(g_link_seq.size() == 2 && g_link_seq[0] && !g_link_seq[1]);
+        CHECK(n->fLinkUp == 0u);
+        CHECK((g_last_link_flags & kIONetworkLinkActive) == 0u);
+        n->free();
+        delete n->fInterface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 3: coalescing and force semantics. */
+    {
+        TestUsbNet *n = make_net();
+        reset_link_state(n);
+        (void)n->refreshLink();
+        (void)n->refreshLink();
+        CHECK(g_link_calls == 1);
+        g_active.store(0);
+        (void)n->refreshLink();
+        CHECK(g_link_calls == 2);
+        (void)n->refreshLink(true);
+        CHECK(g_link_calls == 3);
+        n->free();
+        delete n->fInterface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 4: failed up publication is not cached; the next poll retries and USB stays live. */
+    {
+        TestUsbNet *n = make_net();
+        reset_link_state(n);
+        n->fEnabled = 1;
+        g_active.store(1);
+        g_fail_on_link_call = 1;
+        CHECK(n->refreshLink());
+        CHECK(g_link_calls == 1);
+        CHECK(g_link_seq.size() == 1 && g_link_seq[0]);
+        CHECK(g_link_ok.size() == 1 && !g_link_ok[0]);
+        CHECK(n->fLinkUp == kLinkUnknown);
+        CHECK(n->refreshLink());
+        CHECK(g_link_calls == 2);
+        CHECK(g_link_seq.size() == 2 && g_link_seq[0] && g_link_seq[1]);
+        CHECK(g_link_ok.size() == 2 && !g_link_ok[0] && g_link_ok[1]);
+        CHECK(n->fLinkUp == 1u);
+        n->free();
+        delete n->fInterface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 5: failed down publication is not cached and retries even while disabled. */
+    {
+        TestUsbNet *n = make_net();
+        reset_link_state(n);
+        n->fEnabled = 0;
+        g_active.store(1);
+        g_fail_on_link_call = 1;
+        CHECK(!n->refreshLink());
+        CHECK(g_link_calls == 1);
+        CHECK(g_link_seq.size() == 1 && !g_link_seq[0]);
+        CHECK(g_link_ok.size() == 1 && !g_link_ok[0]);
+        CHECK(n->fLinkUp == kLinkUnknown);
+        CHECK(!n->refreshLink());
+        CHECK(g_link_calls == 2);
+        CHECK(g_link_seq.size() == 2 && !g_link_seq[0] && !g_link_seq[1]);
+        CHECK(g_link_ok.size() == 2 && !g_link_ok[0] && g_link_ok[1]);
+        CHECK(n->fLinkUp == 0u);
+        n->free();
+        delete n->fInterface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 6: disabling after active never publishes active again and retries failed down. */
+    {
+        TestUsbNet *n = make_net();
+        reset_link_state(n);
+        n->fEnabled = 1;
+        g_active.store(1);
+        CHECK(n->refreshLink());
+        CHECK(n->fLinkUp == 1u);
+        n->fEnabled = 0;
+        g_fail_on_link_call = 2;
+        CHECK(!n->refreshLink(true));
+        CHECK(g_link_calls == 2);
+        CHECK(g_link_seq.size() == 2 && g_link_seq[0] && !g_link_seq[1]);
+        CHECK(g_link_ok.size() == 2 && g_link_ok[0] && !g_link_ok[1]);
+        CHECK(n->fLinkUp == kLinkUnknown);
+        CHECK(!n->refreshLink());
+        CHECK(g_link_calls == 3);
+        CHECK(g_link_seq.size() == 3 && !g_link_seq[1] && !g_link_seq[2]);
+        CHECK(g_link_ok.size() == 3 && g_link_ok[2]);
+        CHECK(n->fLinkUp == 0u);
+        n->free();
+        delete n->fInterface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 7: a forced same-state failure invalidates the cache and the next poll retries. */
+    {
+        TestUsbNet *n = make_net();
+        reset_link_state(n);
+        n->fEnabled = 1;
+        g_active.store(1);
+        CHECK(n->refreshLink());
+        g_fail_on_link_call = 2;
+        CHECK(n->refreshLink(true));
+        CHECK(g_link_calls == 2);
+        CHECK(g_link_seq.size() == 2 && g_link_seq[0] && g_link_seq[1]);
+        CHECK(g_link_ok.size() == 2 && g_link_ok[0] && !g_link_ok[1]);
+        CHECK(n->fLinkUp == kLinkUnknown);
+        CHECK(n->refreshLink());
+        CHECK(g_link_calls == 3);
+        CHECK(g_link_ok.size() == 3 && g_link_ok[2]);
+        CHECK(n->fLinkUp == 1u);
+        n->free();
+        delete n->fInterface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 8: forced same-state down failure also invalidates and retries. */
+    {
+        TestUsbNet *n = make_net();
+        reset_link_state(n);
+        n->fEnabled = 0;
+        g_active.store(1);
+        CHECK(!n->refreshLink());
+        g_fail_on_link_call = 2;
+        CHECK(!n->refreshLink(true));
+        CHECK(g_link_calls == 2);
+        CHECK(g_link_seq.size() == 2 && !g_link_seq[0] && !g_link_seq[1]);
+        CHECK(g_link_ok.size() == 2 && g_link_ok[0] && !g_link_ok[1]);
+        CHECK(n->fLinkUp == kLinkUnknown);
+        CHECK(!n->refreshLink());
+        CHECK(g_link_calls == 3);
+        CHECK(g_link_ok.size() == 3 && g_link_ok[2]);
+        CHECK(n->fLinkUp == 0u);
+        n->free();
+        delete n->fInterface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 9: updateLink cannot publish active while disabled (start-time invariant). */
+    {
+        TestUsbNet *n = make_net();
+        reset_link_state(n);
+        n->fEnabled = 0;
+        g_active.store(1);
+        n->updateLink(true);
+        CHECK(g_link_calls == 1);
+        CHECK(g_link_seq.size() == 1 && !g_link_seq[0]);
+        CHECK(n->fLinkUp == 0u);
+        n->free();
+        delete n->fInterface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 10: stop() waits for an in-flight rxLoop inputPacket before detach/free. */
+    {
+        TestUsbNet *n = make_net();
+        IOEthernetInterface *iface = n->fInterface;
+        g_active.store(1);
+        n->fEnabled = 1;
+        n->fStopping = 0;
+        n->fRxStarted = 1;
+        n->fRxExited = 0;
+        g_in_input.store(0);
+        g_uaf_detected.store(0);
+        g_detach_during_input.store(0);
+        g_detach_calls.store(0);
+        g_detach_saw_exited.store(0);
+        g_thread_terminated.store(0);
+
+        std::mutex input_mu;
+        std::condition_variable input_cv;
+        bool input_entered = false;
+        bool release_input = false;
+        n->fInterface->input_hook = [&](uint32_t) {
+            std::unique_lock<std::mutex> lk(input_mu);
+            input_entered = true;
+            input_cv.notify_all();
+            input_cv.wait(lk, [&] { return release_input; });
+        };
+        g_rx_hook = [](void *buf, uint32_t) -> uint32_t {
+            std::memset(buf, 0, 64);
+            return 60u;
+        };
+
+        std::thread worker([&] { TestUsbNet::rxWorkerEntry(n, 0); });
+        {
+            std::unique_lock<std::mutex> lk(input_mu);
+            input_cv.wait(lk, [&] { return input_entered; });
+        }
+        std::atomic<bool> stop_done{false};
+        std::thread stopper([&] { n->stop(nullptr); stop_done.store(true); });
+        CHECK(wait_until([] { return g_blocked_sleepers.load() > 0; }, 1000));
+        CHECK(g_detach_calls.load() == 0);
+        CHECK(!stop_done.load());
+        {
+            std::lock_guard<std::mutex> lk(input_mu);
+            release_input = true;
+        }
+        input_cv.notify_all();
+        stopper.join();
+        CHECK(stop_done);
+        CHECK(g_detach_calls.load() == 1);
+        CHECK(g_detach_during_input.load() == 0);
+        CHECK(g_detach_saw_exited.load() == 1);
+        CHECK(g_uaf_detected.load() == 0);
+        CHECK(__atomic_load_n(&n->fRxExited, __ATOMIC_ACQUIRE) == 1u);
+        n->free();
+        worker.join();
+        CHECK(g_thread_terminated.load() == 1);
+        delete iface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 11: stop() wakes a sleeping rxLoop via fStopping without waiting for the full timeout. */
+    {
+        TestUsbNet *n = make_net();
+        IOEthernetInterface *iface = n->fInterface;
+        g_active.store(0);
+        n->fEnabled = 1;
+        n->fStopping = 0;
+        n->fRxStarted = 1;
+        n->fRxExited = 0;
+        g_lpm_sleeping.store(1);
+        g_sleep_timed_out.store(0);
+        g_sleep_entered.store(0);
+        g_detach_calls.store(0);
+        g_detach_during_input.store(0);
+        g_detach_saw_exited.store(0);
+        g_rx_hook = nullptr;
+
+        std::thread worker([&] { TestUsbNet::rxWorkerEntry(n, 0); });
+        CHECK(wait_until([] { return g_sleep_entered.load() == 1; }, 1000));
+        n->stop(nullptr);
+        worker.join();
+        CHECK(g_sleep_timed_out.load() == 0);
+        CHECK(g_detach_calls.load() == 1);
+        CHECK(g_detach_saw_exited.load() == 1);
+        n->free();
+        delete iface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 12: stop drains RX and an enable parked before fLinkLock, then retries final down. */
+    {
+        TestUsbNet *n = make_net();
+        IOEthernetInterface *iface = n->fInterface;
+        reset_link_state(n);
+        n->fStopping = 0;
+        n->fRxStarted = 1;
+        n->fRxExited = 0;
+        g_in_input.store(0);
+        g_uaf_detected.store(0);
+        g_detach_during_input.store(0);
+        g_detach_calls.store(0);
+        g_detach_saw_exited.store(0);
+        g_detach_saw_link_down.store(0);
+        g_thread_terminated.store(0);
+        g_blocked_sleepers.store(0);
+        g_fail_on_link_call = 2; /* first final-down publication fails; stop retries */
+        g_pause_on_link_call = 1;
+        g_rx_hook = nullptr;
+        g_parked_lock = n->fLinkLock;
+
+        std::thread worker([&] { TestUsbNet::rxWorkerEntry(n, 0); });
+        CHECK(wait_until([] {
+            std::lock_guard<std::mutex> lk(g_link_mu);
+            return g_link_paused;
+        }, 1000));
+
+        std::thread queued_enable([&] {
+            g_park_before_lock = true;
+            n->setEnabledAndRefresh(true);
+        });
+        CHECK(wait_until([] { return g_parked_lock_waiters.load() == 1; }, 1000));
+
+        std::atomic<bool> stop_done{false};
+        std::thread stopper([&] { n->stop(nullptr); stop_done.store(true); });
+        CHECK(wait_until([] { return g_blocked_sleepers.load() == 1; }, 1000));
+        std::atomic<bool> late_done{false};
+        std::thread late_link([&] {
+            n->setEnabledAndRefresh(false);
+            n->setEnabledAndRefresh(true);
+            late_done.store(true);
+        });
+        CHECK(wait_until([&] { return late_done.load(); }, 1000));
+        late_link.join();
+        CHECK(g_link_calls == 1);
+        CHECK(!stop_done.load());
+        CHECK(g_detach_calls.load() == 0);
+
+        {
+            std::lock_guard<std::mutex> lk(g_link_mu);
+            g_release_link_call = 1;
+        }
+        g_link_cv.notify_all();
+        CHECK(wait_until([&] { return __atomic_load_n(&n->fRxExited, __ATOMIC_ACQUIRE) == 1u; }, 1000));
+        CHECK(!wait_until([&] { return stop_done.load(); }, 100));
+        CHECK(g_detach_calls.load() == 0);
+        {
+            std::lock_guard<std::mutex> lk(g_link_mu);
+            g_release_parked_lock = true;
+        }
+        g_link_cv.notify_all();
+        CHECK(wait_until([&] { return stop_done.load(); }, 1000));
+        worker.join();
+        queued_enable.join();
+        stopper.join();
+        g_parked_lock = nullptr;
+
+        CHECK(stop_done.load());
+        CHECK(__atomic_load_n(&n->fStopping, __ATOMIC_ACQUIRE) == 1u &&
+              __atomic_load_n(&n->fEnabled, __ATOMIC_ACQUIRE) == 0u && n->fLinkUp == 0u);
+        CHECK(g_detach_calls.load() == 1);
+        CHECK(g_detach_saw_exited.load() == 1);
+        CHECK(g_detach_saw_link_down.load() == 1);
+        CHECK(g_link_calls == 3);
+        CHECK(g_link_seq.size() == 3 && g_link_seq[0] && !g_link_seq[1] && !g_link_seq[2]);
+        CHECK(g_link_ok.size() == 3 && g_link_ok[0] && !g_link_ok[1] && g_link_ok[2]);
+        CHECK((g_last_link_flags & kIONetworkLinkActive) == 0u);
+
+        n->setEnabledAndRefresh(true);
+        CHECK(n->fEnabled == 0u && n->fLinkUp == 0u && g_link_calls == 3);
+
+        n->free();
+        delete iface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 13: stop waits for TX parked before fTxLock even after the active send returns. */
+    {
+        TestUsbNet *n = make_net();
+        IOEthernetInterface *iface = n->fInterface;
+        reset_link_state(n);
+        n->fRxStarted = 0;
+        n->fRxExited = 1;
+        g_detach_calls.store(0);
+        g_detach_saw_tx_idle.store(0);
+        g_freed_packets.store(0);
+        g_tx_calls.store(0);
+        g_tx_entered.store(0);
+        g_tx_inflight.store(0);
+        g_parked_lock_waiters.store(0);
+        {
+            std::lock_guard<std::mutex> lk(g_link_mu);
+            g_release_parked_lock = false;
+        }
+        g_parked_lock = n->fTxLock;
+
+        std::mutex tx_mu;
+        std::condition_variable tx_cv;
+        bool release_tx = false;
+        g_tx_hook = [&](const void *, uint32_t) {
+            std::unique_lock<std::mutex> lk(tx_mu);
+            tx_cv.wait(lk, [&] { return release_tx; });
+            return 1;
+        };
+
+        mbuf first;
+        mbuf queued;
+        std::atomic<UInt32> first_result{EINVAL};
+        std::atomic<UInt32> queued_result{EINVAL};
+        std::atomic<bool> first_done{false};
+        std::atomic<bool> queued_done{false};
+        std::thread first_sender([&] {
+            first_result.store(n->outputPacket(&first, nullptr));
+            first_done.store(true);
+        });
+        CHECK(wait_until([] { return g_tx_inflight.load() == 1 && g_tx_entered.load() == 1; }, 1000));
+        CHECK(__atomic_load_n(&n->fTxCalls, __ATOMIC_ACQUIRE) == 1u);
+
+        std::thread queued_sender([&] {
+            g_park_before_lock = true;
+            queued_result.store(n->outputPacket(&queued, nullptr));
+            g_park_before_lock = false;
+            queued_done.store(true);
+        });
+        CHECK(wait_until([] { return g_parked_lock_waiters.load() == 1; }, 1000));
+        CHECK(__atomic_load_n(&n->fTxCalls, __ATOMIC_ACQUIRE) == 2u);
+
+        std::atomic<bool> stop_done{false};
+        std::thread stopper([&] { n->stop(nullptr); stop_done.store(true); });
+        CHECK(wait_until([&] {
+            return __atomic_load_n(&n->fStopping, __ATOMIC_ACQUIRE) == 1u &&
+                   (g_blocked_sleepers.load() == 1 || n->fTxLock->waiters.load() == 2);
+        }, 1000));
+        CHECK(!stop_done.load());
+        CHECK(g_detach_calls.load() == 0);
+        CHECK(g_tx_inflight.load() == 1);
+        CHECK(g_parked_lock_waiters.load() == 1);
+
+        mbuf late;
+        std::atomic<UInt32> late_result{EINVAL};
+        std::atomic<bool> late_done{false};
+        std::thread late_sender([&] {
+            late_result.store(n->outputPacket(&late, nullptr));
+            late_done.store(true);
+        });
+        CHECK(wait_until([&] { return late_done.load(); }, 1000));
+        late_sender.join();
+        CHECK(late_result.load() == static_cast<UInt32>(ENOBUFS));
+        CHECK(g_tx_calls.load() == 1);
+
+        {
+            std::lock_guard<std::mutex> lk(tx_mu);
+            release_tx = true;
+        }
+        tx_cv.notify_all();
+        CHECK(wait_until([&] { return first_done.load() && g_tx_inflight.load() == 0; }, 1000));
+        CHECK(!wait_until([&] { return stop_done.load(); }, 100));
+        CHECK(g_detach_calls.load() == 0);
+        CHECK(g_detach_saw_tx_idle.load() == 0);
+        CHECK(g_tx_calls.load() == 1);
+
+        {
+            std::lock_guard<std::mutex> lk(g_link_mu);
+            g_release_parked_lock = true;
+        }
+        g_link_cv.notify_all();
+        CHECK(wait_until([&] { return queued_done.load(); }, 1000));
+        CHECK(wait_until([&] { return stop_done.load(); }, 1000));
+        first_sender.join();
+        queued_sender.join();
+        stopper.join();
+
+        CHECK(first_result.load() == 0u);
+        CHECK(queued_result.load() == static_cast<UInt32>(ENOBUFS));
+        CHECK(g_tx_calls.load() == 1);
+        CHECK(g_freed_packets.load() == 3);
+        CHECK(__atomic_load_n(&n->fTxCalls, __ATOMIC_ACQUIRE) == 3u);
+        CHECK(g_detach_calls.load() == 1);
+        CHECK(g_detach_saw_tx_idle.load() == 1);
+        CHECK(g_detach_saw_link_down.load() == 1);
+        CHECK(iface->detached);
+
+        n->free();
+        g_tx_hook = nullptr;
+        g_parked_lock = nullptr;
+        delete iface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 14: status lookup retains the controller across stop and clears the global safely. */
+    {
+        TestUsbNet *n = make_net();
+        IOEthernetInterface *iface = n->fInterface;
+        reset_link_state(n);
+        n->fRxStarted = 0;
+        n->fRxExited = 1;
+        g_detach_calls.store(0);
+        publishUsbNetController(n);
+        TestUsbNet *held = retainUsbNetForStatus();
+        CHECK(held == n && n->refs.load() == 2);
+        n->stop(nullptr);
+        CHECK(gUsbNetController == nullptr);
+        CHECK(retainUsbNetForStatus() == nullptr);
+        CHECK(n->refs.load() == 2);
+        held->release();
+        CHECK(n->refs.load() == 1);
+        n->free();
+        delete iface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    /* 15: lookup and pointer clear serialize, so a late status caller cannot revive the pointer. */
+    {
+        TestUsbNet *n = make_net();
+        publishUsbNetController(n);
+        std::atomic<bool> go{false};
+        TestUsbNet *held = nullptr;
+        std::thread lookup([&] {
+            while (!go.load()) {}
+            held = retainUsbNetForStatus();
+        });
+        std::thread clear([&] {
+            while (!go.load()) {}
+            clearUsbNetController(n);
+        });
+        go.store(true);
+        lookup.join();
+        clear.join();
+        CHECK(gUsbNetController == nullptr);
+        CHECK(retainUsbNetForStatus() == nullptr);
+        if (held) held->release();
+        n->free();
+        delete n->fInterface;
+        delete n->fMedium;
+        delete n;
+    }
+
+    if (gUsbNetLifecycleLock) {
+        IOLockFree(gUsbNetLifecycleLock);
+        gUsbNetLifecycleLock = nullptr;
+    }
+    std::puts("usbnet updateLink/stop barrier: all passed");
+    return 0;
+}
+"""
+        harness = (
+            harness.replace("@METHODS@", methods)
+            .replace("@OUTPUT@", output_fn)
+            .replace("@STOP@", stop_fn)
+            .replace("@FREE@", free_fn)
+            .replace("@LIFECYCLE@", lifecycle)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            c_file = tmp_dir / "usbnet_behavior.cpp"
+            exe = tmp_dir / "usbnet_behavior"
+            c_file.write_text(harness, encoding="utf-8")
+            c_res = subprocess.run(
+                [cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+                 "-fsanitize=address,undefined", "-pthread", str(c_file), "-o", str(exe)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
+            r_res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+            self.assertIn("all passed", r_res.stdout)
 
 
 if __name__ == "__main__":

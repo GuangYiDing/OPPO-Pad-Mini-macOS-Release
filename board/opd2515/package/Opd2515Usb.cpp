@@ -266,9 +266,13 @@ int sendUcsiPacket(uint32_t len) {
 // deadline or bypass the quiet interval after the shared queue filled.
 void sendAndArmUcsi(uint32_t outLen, bool tickArmed) {
     if (tickArmed && gUsb.ucsi.txBackoff) return;
-    if (outLen && sendUcsiPacket(outLen) != 0) {
-        ucsiSendRejected(gUsb.ucsi, outLen);
-        tickArmed = false;
+    if (outLen) {
+        if (sendUcsiPacket(outLen) != 0) {
+            ucsiSendRejected(gUsb.ucsi, outLen);
+            tickArmed = false;
+        } else {
+            ucsiMarkStatusWriteAccepted(&gUsb.ucsi, outLen);
+        }
     }
     if (!tickArmed && ucsiNeedsTick(gUsb.ucsi))
         armCallMs(gUsb.tickCall, ucsiPollDelayMs(gUsb.ucsi));
@@ -880,6 +884,8 @@ void onUcsiRx(void *, const uint8_t *data, uint32_t len) {
     const uint32_t op = getLe32(data + 8);
     bool wakeOtg    = false;
     bool wakeOtgNow = false;
+    bool notifyDetach = false;
+    uint64_t detachSession = 0u;
 
     IOLockLock(gUsb.lock);
     const uint64_t now = nowMs(); // under the lock, so ucsiTrackStable never sees time go back
@@ -905,14 +911,21 @@ void onUcsiRx(void *, const uint8_t *data, uint32_t len) {
         ucsiTrackStable(&gUsb.ucsi, now);
         const bool wasPolling = ucsiNeedsTick(gUsb.ucsi);
         const bool wasSilentInit = ucsiInitSilent(gUsb.ucsi);
-        const uint32_t outLen  = ucsiReceive(&gUsb.ucsi, data, len, gUsb.txBuf);
+        const uint64_t configuredSession = sm8845_usbcon_configured_session();
+        const UcsiRxDecision rx = ucsiAcceptRx(
+            &gUsb.ucsi, data, len, gUsb.txBuf, configuredSession,
+            __atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE) != 0u);
         ucsiTrackStable(&gUsb.ucsi, now);
         if (ucsiShouldSyncDpAlt(prev, prevValid, gUsb.ucsi, wasRefreshPending)) {
             syncDpAltWithUcsi(&gUsb.dpAltAttach, gUsb.ucsi);
         }
         // An incomplete init answer moves the 250 ms silence timer up to the 20 ms reread.
         const bool keepTimer = wasPolling && prev == gUsb.ucsi.state && !(wasSilentInit && gUsb.ucsi.polling);
-        sendAndArmUcsi(outLen, keepTimer);
+        sendAndArmUcsi(rx.outLen, keepTimer);
+        if (rx.detachSession != 0u) {
+            detachSession = rx.detachSession;
+            notifyDetach = true;
+        }
         if (sm8845_usbcon_is_configured() != 0 &&
             (!gUsb.ucsi.statusValid || !gUsb.ucsi.conn.connected ||
              (!prevValid && gUsb.ucsi.statusValid) ||
@@ -945,6 +958,7 @@ void onUcsiRx(void *, const uint8_t *data, uint32_t len) {
         }
     }
     IOLockUnlock(gUsb.lock);
+    if (notifyDetach) sm8845_usbcon_notify_detach(detachSession);
     if (wakeOtgNow)    armCallMs(gUsb.otgCall, 0u);
     else if (wakeOtg)  armCallMs(gUsb.otgCall, 100u);
 }
@@ -999,8 +1013,13 @@ void onTick(thread_call_param_t, thread_call_param_t) {
     ucsiTrackStable(&gUsb.ucsi, now);
     const bool wasValid = gUsb.ucsi.statusValid;
     const bool wasFailed = gUsb.ucsi.state == kUcsiFailed;
+    const bool wasRetryWrite = gUsb.ucsi.retryWrite;
     const uint32_t outLen = ucsiTick(&gUsb.ucsi, gUsb.txBuf);
     ucsiTrackStable(&gUsb.ucsi, now);
+    if (wasRetryWrite) {
+        ucsiRetagRejectedStatusRetry(
+            &gUsb.ucsi, outLen, sm8845_usbcon_configured_session(), true);
+    }
     const bool lostPartner = wasValid && !gUsb.ucsi.statusValid;
     if (lostPartner && sm8845_usbcon_is_configured() != 0) {
         noteUsbconUnplug(&gUsb.unplugLatch);

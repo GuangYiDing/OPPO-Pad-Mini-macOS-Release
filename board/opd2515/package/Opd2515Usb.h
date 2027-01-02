@@ -58,7 +58,9 @@ uint32_t opd2515_xhci_get_dev_count(void);
 // XNU patch 0032 hooks (bsd/dev/sm8845_usbcon.c & iokit/Kernel/IOServicePM.cpp).
 int  sm8845_usbcon_suspend_for_host(void);
 int  sm8845_usbcon_resume_from_host(void);
-int  sm8845_usbcon_is_configured(void);
+int      sm8845_usbcon_is_configured(void);
+uint64_t sm8845_usbcon_configured_session(void);
+void     sm8845_usbcon_notify_detach(uint64_t session);
 void opd2515_pm_set_usb_host_active(int active);
 
 // Platform sleep: 1 stops and disconnects the serial console's USB device, 0 brings it back. Nothing happens in host mode.
