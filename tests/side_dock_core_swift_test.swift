@@ -9,6 +9,18 @@ import ApplicationServices
 
 private var failures = 0
 
+private extension Result where Success == Void, Failure == Error {
+    var isCancelled: Bool {
+        if case .failure(is CancellationError) = self { return true }
+        return false
+    }
+
+    var succeeded: Bool {
+        if case .success = self { return true }
+        return false
+    }
+}
+
 private func check(_ cond: Bool, _ msg: String, file: StaticString = #file, line: UInt = #line) {
     if !cond {
         fputs("FAIL [\(file):\(line)]: \(msg)\n", stderr)
@@ -21,7 +33,11 @@ struct SideDockCoreTest {
     static func main() async throws {
         testImport()
         testRetiredFloatingPreferences()
+        testLandscapeAndWifiHelpers()
+        await testSerialLatestTaskGate()
+        testDisplayTopology()
         testCoveragePolicy()
+        testSystemMenus()
         testFreshBuiltInPins()
         testShortcutOrderAndIndicators()
         try testLegacyIdentity()
@@ -32,6 +48,19 @@ struct SideDockCoreTest {
             exit(1)
         }
         print("PASS: SideDockCoreTest (all checks passed)")
+    }
+
+    private static func testLandscapeAndWifiHelpers() {
+        check(duoIsLandscapeRotation(90) && duoIsLandscapeRotation(270)
+              && duoIsLandscapeRotation(-90) && !duoIsLandscapeRotation(0) && !duoIsLandscapeRotation(180),
+              "landscape rotation classifier matches 90/270 only")
+
+        check(duoWifiSignalBars(connected: false, rssiDbm: -40) == 0, "disconnected Wi-Fi -> level 0")
+        check(duoWifiSignalBars(connected: true, rssiDbm: 0) == 4, "connected fallback 0 dBm -> level 4")
+        check(duoWifiSignalBars(connected: true, rssiDbm: -42) == 4, "-42 dBm -> level 4")
+        check(duoWifiSignalBars(connected: true, rssiDbm: -62) == 3, "-62 dBm -> level 3")
+        check(duoWifiSignalBars(connected: true, rssiDbm: -74) == 2, "-74 dBm -> level 2")
+        check(duoWifiSignalBars(connected: true, rssiDbm: -86) == 1, "-86 dBm -> level 1")
     }
 
     private static func testCoveragePolicy() {
@@ -170,6 +199,18 @@ struct SideDockCoreTest {
               !files.fileExists(atPath: item.path), "retry cleans up the recovered login item and marks completion")
     }
 
+    private static func testSystemMenus() {
+        #if canImport(ApplicationServices)
+        check(!opdMenuActionFailed(.success), "successful menu press needs no alert")
+        check(!opdMenuActionFailed(.cannotComplete), "menu tracking may outlive the AX reply deadline")
+        check(opdMenuActionFailed(.invalidUIElement), "a stale item still reports failure")
+        check(opdMenuActionFailed(.actionUnsupported), "an unsupported action still reports failure")
+        #endif
+        check(DuoSystemMenu(rawValue: "com.apple.menuextra.wifi") == .wifi, "Wi-Fi is a native system extra")
+        check(DuoSystemMenu(rawValue: "com.apple.menuextra.battery") == .battery, "battery is a native system extra")
+        check(DuoSystemMenu(rawValue: "com.apple.menuextra.volume") == nil, "no other extra is allowed")
+    }
+
     private static func testFreshBuiltInPins() {
         let domain = "org.unixnu.test.built-in-pins." + UUID().uuidString
         let defaults = UserDefaults(suiteName: domain)!
@@ -225,6 +266,150 @@ struct SideDockCoreTest {
             check(OPDDockIndicators.load(from: defaults) == indicators, "persist each indicator independently")
             check(indicators.showsGauge == (indicators.wifi || indicators.battery), "showsGauge reflects wifi/battery")
         }
+    }
+
+    private static func testSerialLatestTaskGate() async {
+        actor Latch {
+            private var continuation: CheckedContinuation<Void, Never>?
+            private var released = false
+
+            func wait() async {
+                if released { return }
+                await withCheckedContinuation { continuation = $0 }
+            }
+
+            func release() {
+                released = true
+                continuation?.resume()
+                continuation = nil
+            }
+        }
+
+        actor Trace {
+            private(set) var events: [String] = []
+            func record(_ event: String) { events.append(event) }
+        }
+
+        let gate = OPDSerialLatestTaskGate()
+        // Hold the first operation in non-cancellable cleanup across subsequent taps.
+        for triple in [false, true] {
+            let trace = Trace()
+            let entered = Latch()
+            let cleanup = Latch()
+            let first = Task {
+                try await gate.run {
+                    await trace.record("A")
+                    await entered.release()
+                    await cleanup.wait()
+                    await trace.record("cleanup")
+                    try Task.checkCancellation()
+                }
+            }
+            await entered.wait()
+            let secondTicket = gate.reserve()
+            let second = Task {
+                try await gate.run(ticket: secondTicket) { await trace.record("B") }
+            }
+            let thirdTicket = triple ? gate.reserve() : nil
+            let third = Task {
+                if let thirdTicket {
+                    try await gate.run(ticket: thirdTicket) { await trace.record("C") }
+                }
+            }
+            await cleanup.release()
+            let a = await first.result
+            let b = await second.result
+            let c = await third.result
+            let events = await trace.events
+            check(a.isCancelled, "superseded tap must report cancellation")
+            check(triple ? b.isCancelled : b.succeeded, "middle tap runs only in a double tap")
+            check(c.succeeded && events == ["A", "cleanup", triple ? "C" : "B"],
+                  "only the newest tap may run after cleanup: \(events)")
+        }
+
+        // A delayed main-actor task must not resurrect a tap after rotation, sleep or lock.
+        let stale = gate.reserve()
+        gate.cancelAll()
+        let newer = gate.reserve()
+        let trace = Trace()
+        let delayed = Task {
+            try await gate.run(ticket: stale) { await trace.record("stale") }
+        }
+        let rejected = await delayed.result
+        check(rejected.isCancelled, "reject a tap cancelled before its task was scheduled")
+        try? await gate.run(ticket: newer) { await trace.record("newer") }
+        let replay = Task {
+            try await gate.run(ticket: newer) { await trace.record("replay") }
+        }
+        let replayResult = await replay.result
+        let events = await trace.events
+        check(replayResult.isCancelled && events == ["newer"], "consume a reservation exactly once")
+
+        // The inner operation can start on another executor before the creating
+        // thread returns from Task.init. Cancel as soon as it signals entry.
+        for attempt in 0..<64 {
+            let external = attempt.isMultiple(of: 2)
+            let entered = Latch()
+            let finish = Latch()
+            let active = Task {
+                try await gate.run {
+                    await entered.release()
+                    await finish.wait()
+                    try Task.checkCancellation()
+                    await trace.record("late action")
+                }
+            }
+            await entered.wait()
+            if external { active.cancel() } else { gate.cancelAll() }
+            await finish.release()
+            let result = await active.result
+            check(result.isCancelled, "propagate \(external ? "caller" : "gate") cancellation")
+        }
+        check(await trace.events == events, "cancelled operations must stop before any late UI action")
+
+        let started = Latch()
+        let finish = Latch()
+        let healthy = Task {
+            try await gate.run {
+                await started.release()
+                await finish.wait()
+                try Task.checkCancellation()
+            }
+        }
+        await started.wait()
+        let startCancelled = Latch()
+        let cancelled = Task {
+            await startCancelled.wait()
+            try await gate.run { await trace.record("pre-cancelled") }
+        }
+        cancelled.cancel()
+        await startCancelled.release()
+        let result = await cancelled.result
+        await finish.release()
+        let healthyResult = await healthy.result
+        check(result.isCancelled && healthyResult.succeeded,
+              "a pre-cancelled caller must not supersede an active tap")
+    }
+
+    private static func testDisplayTopology() {
+        let landscape = CGRect(x: 0, y: 0, width: 960, height: 672)
+        // Display topology change predicate: visibleFrame-only shifts (menu bar auto-hide) or
+        // touch cancellations never cancel in-flight menu bar presses; real topology changes do.
+        let topo270 = DuoDisplayTopologySignature(displayID: 1, bounds: landscape, rotationDeg: 270)
+        let topo270Same = DuoDisplayTopologySignature(displayID: 1, bounds: landscape, rotationDeg: 268)
+        let topo90 = DuoDisplayTopologySignature(displayID: 1, bounds: landscape, rotationDeg: 90)
+        let topoResized = DuoDisplayTopologySignature(displayID: 1, bounds: CGRect(x: 0, y: 0, width: 1200, height: 800), rotationDeg: 270)
+        let topoOtherID = DuoDisplayTopologySignature(displayID: 2, bounds: landscape, rotationDeg: 270)
+        check(!DuoDisplayTopologySignature.shouldCancelMenuBarOperation(previous: nil, current: topo270),
+              "initial display observation never cancels")
+        check(!DuoDisplayTopologySignature.shouldCancelMenuBarOperation(previous: topo270, current: topo270Same),
+              "unchanged display topology (e.g. menu-bar reveal visibleFrame shift or touch cancel) never self-cancels")
+        check(DuoDisplayTopologySignature.shouldCancelMenuBarOperation(previous: topo270, current: topo90),
+              "rotation quadrant change cancels in-flight menu bar operation")
+        check(DuoDisplayTopologySignature.shouldCancelMenuBarOperation(previous: topo270, current: topoResized),
+              "display bounds change cancels in-flight menu bar operation")
+        check(DuoDisplayTopologySignature.shouldCancelMenuBarOperation(previous: topo270, current: topoOtherID),
+              "built-in display ID change cancels in-flight menu bar operation")
     }
 
     private static func testRetiredFloatingPreferences() {

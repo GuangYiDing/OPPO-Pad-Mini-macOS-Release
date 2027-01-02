@@ -7,6 +7,122 @@ import Foundation
 import CoreGraphics
 #endif
 
+// MARK: - Shortcuts & Menu Item Matching
+
+#if canImport(ApplicationServices)
+import ApplicationServices
+
+// After dispatch, AX cannot distinguish a tracking menu from a lost reply.
+// Never retry the press or report a definite failure for that case.
+func opdMenuActionFailed(_ result: AXError) -> Bool {
+    result != .success && result != .cannotComplete
+}
+#endif
+
+/// Reserve taps in event order, before creating a Task. A later tap or a lock,
+/// rotation or sleep invalidates even work that has not started running yet.
+final class OPDSerialLatestTaskGate: @unchecked Sendable {
+    final class Ticket: Sendable {
+        fileprivate init() {}
+    }
+
+    private let lock = NSLock()
+    private var pending: Ticket?
+    private var active: (ticket: Ticket, task: Task<Void, Error>)?
+
+    func reserve() -> Ticket {
+        let ticket = Ticket()
+        replacePending(with: ticket)
+        return ticket
+    }
+
+    func cancelAll() {
+        replacePending(with: nil)
+    }
+
+    private func replacePending(with ticket: Ticket?) {
+        let previous = lock.withLock {
+            pending = ticket
+            return active?.task
+        }
+        // Cancellation handlers may re-enter the gate.
+        previous?.cancel()
+    }
+
+    func run(ticket: Ticket? = nil, _ operation: @escaping @Sendable () async throws -> Void) async throws {
+        try Task.checkCancellation()
+        let request = ticket ?? reserve()
+        let previous = try lock.withLock {
+            guard pending === request else { throw CancellationError() }
+            return active?.task
+        }
+
+        // Only the pending ticket can install a task. Wait for cursor, overflow
+        // and auto-hide cleanup, then re-check ownership after the suspension.
+        _ = await previous?.result
+        // Register cancellation before creating the child. It can begin work
+        // immediately, even while the creator is still publishing its handle.
+        try await withTaskCancellationHandler {
+            let task = try lock.withLock {
+                try Task.checkCancellation()
+                guard pending === request else { throw CancellationError() }
+                pending = nil
+                let task = Task<Void, Error> { [weak self] in
+                    defer { self?.clearActive() }
+                    try Task.checkCancellation()
+                    try await operation()
+                }
+                active = (request, task)
+                return task
+            }
+            try await task.value
+        } onCancel: {
+            let task = self.lock.withLock {
+                self.active?.ticket === request ? self.active?.task : nil
+            }
+            task?.cancel()
+        }
+    }
+
+    private func clearActive() {
+        lock.withLock { active = nil }
+    }
+}
+
+struct DuoDisplayTopologySignature: Equatable, Sendable {
+    let displayID: UInt32
+    let bounds: CGRect
+    let rotationDeg: Int
+
+    init(displayID: UInt32, bounds: CGRect, rotationDeg: Int) {
+        self.displayID = displayID
+        self.bounds = bounds
+        self.rotationDeg = DuoDisplayTopologySignature.normalizeQuadrant(rotationDeg)
+    }
+
+    static func normalizeQuadrant(_ rotationDeg: Int) -> Int {
+        let mod = ((rotationDeg % 360) + 360) % 360
+        return (((mod + 45) / 90) % 4) * 90
+    }
+
+    /// Returns `true` only when the built-in display identity, full display bounds, or
+    /// rotation actually changed — NOT when `visibleFrame` shifts from toggling menu-bar
+    /// auto-hide or when an unrelated touch gesture cancels.
+    static func shouldCancelMenuBarOperation(
+        previous: DuoDisplayTopologySignature?,
+        current: DuoDisplayTopologySignature
+    ) -> Bool {
+        guard let previous else { return false }
+        return previous != current
+    }
+}
+
+enum DuoSystemMenu: String, Sendable {
+    case clock = "com.apple.menuextra.clock"
+    case wifi = "com.apple.menuextra.wifi"
+    case battery = "com.apple.menuextra.battery"
+}
+
 enum DuoDesktopButton: String, CaseIterable, Hashable, Sendable {
     case keyboard, touchMode, layouts, controlCenter, notifications, systemSettings, spotlight
     case missionControl, showDesktop, switchApp, dock, menuBar, previousSpace, nextSpace
@@ -118,6 +234,53 @@ struct OPDSideDockCoverage: Equatable {
 
     func showKeyboard(external: Bool) -> Bool {
         !external && !keyboard
+    }
+}
+
+// MARK: - Hardware Duo Bar Helpers & Menu Bar Auto-Hide State
+
+func duoIsLandscapeRotation(_ rotationDeg: Int) -> Bool {
+    let norm = DuoDisplayTopologySignature.normalizeQuadrant(rotationDeg)
+    return norm == 90 || norm == 270
+}
+
+/// Returns 0 when disconnected, or a Wi-Fi signal level from 1 to 4 based on CoreWLAN RSSI.
+func duoWifiSignalBars(connected: Bool, rssiDbm: Int) -> Int {
+    guard connected else { return 0 }
+    // If CoreWLAN momentarily reports 0 while NWPathMonitor confirms Wi-Fi is up, default to full bars.
+    if rssiDbm == 0 { return 4 }
+    switch rssiDbm {
+    case (-55)...:    return 4
+    case (-68)..<(-55): return 3
+    case (-78)..<(-68): return 2
+    default:          return 1
+    }
+}
+
+/// Pure lifecycle state machine for temporarily enabling system menu bar auto-hide
+/// while the landscape hardware Duo bar is active, restoring the user's original
+/// preference cleanly on portrait rotation, disable, or app shutdown.
+struct DuoMenuBarAutoHideState: Equatable, Sendable {
+    private(set) var isManaging = false
+    private var savedUserAutoHide = false
+
+    mutating func reconcile(shouldAutoHide: Bool, currentSystemAutoHide: Bool) -> Bool? {
+        guard shouldAutoHide != isManaging else { return nil }
+        isManaging = shouldAutoHide
+        if shouldAutoHide { savedUserAutoHide = currentSystemAutoHide }
+        let target = shouldAutoHide || savedUserAutoHide
+        return currentSystemAutoHide == target ? nil : target
+    }
+
+    mutating func apply(shouldAutoHide: Bool, current: Bool, write: (Bool) -> Bool) {
+        var next = self
+        if let target = next.reconcile(shouldAutoHide: shouldAutoHide, currentSystemAutoHide: current),
+           !write(target) { return }
+        self = next
+    }
+
+    mutating func restoreOnShutdown(currentSystemAutoHide: Bool) -> Bool? {
+        reconcile(shouldAutoHide: false, currentSystemAutoHide: currentSystemAutoHide)
     }
 }
 
