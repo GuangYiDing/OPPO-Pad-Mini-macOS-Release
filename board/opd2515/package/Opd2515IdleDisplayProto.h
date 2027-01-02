@@ -7,7 +7,9 @@
 
 namespace opd_idle {
 
-constexpr uint32_t kDefaultMode = 0; // opt in via btn idle, sysctl or OPDTouchControl
+// On unless it was switched off (OPDTouchControl, btn idle, sysctl). macOS cannot do it here: the display driver drops its blank picture and a
+// keepalive answers its idle timer. An OLED that shows the same menu bar, Dock or clock for hours keeps a mark of it.
+constexpr uint32_t kDefaultMode = 2;
 inline uint64_t nextModeToken(uint64_t previous, uint32_t mode) {
     if (mode > 2 || (previous & 3u) == mode) return previous;
     return ((previous + 4ull) & ~3ull) | mode;

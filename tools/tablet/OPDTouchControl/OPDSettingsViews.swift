@@ -373,7 +373,9 @@ extension Notification.Name {
 
 @available(macOS 26.0, *)
 private struct OPDIdleDisplaySection: View {
+    let bridge: OPDTelemetryBridge
     @State private var mode: Int?
+    @State private var never: (battery: Bool, adapter: Bool) = (false, false)
     @State private var busy = false
     @State private var refreshPending = false
     @State private var feedback: String?
@@ -386,9 +388,19 @@ private struct OPDIdleDisplaySection: View {
             ))
             .disabled(busy || mode == nil)
 
-            Text("默认关闭。开启后，屏幕会按「系统设置 → 锁定屏幕」设定的时间进入 OLED 5-lane ULPS 息屏。远控或视频播放要求保持亮屏、外接显示器或使用摄像头时会自动延后。按电源键即可唤醒。")
+            Text("没有自己选过时是开着的，防止静止画面长时间亮着造成烧屏。屏幕会按「系统设置 → 锁定屏幕」设定的时间进入 OLED 5-lane ULPS 息屏。远控或视频播放要求保持亮屏、外接显示器或使用摄像头时会自动延后。幕布锁屏没人碰时约 12 秒就熄，不看这个时间，也不看播放器的要求；系统自带的锁屏仍按上面的时间。按电源键即可唤醒。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            // Older versions wrote "never" into macOS at every start, and it stays there after an update.
+            if mode == 2, never.battery || never.adapter {
+                HStack {
+                    Text(neverText).font(.caption).foregroundStyle(.orange)
+                    Spacer()
+                    Button(OPDL10n.s(en: "Open System Settings", zh: "打开系统设置")) {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension") { NSWorkspace.shared.open(url) }
+                    }
+                }
+            }
             if mode == 1 {
                 Text("当前为观察模式，只记录闲置事件，不会自动息屏。")
                     .font(.caption)
@@ -406,9 +418,25 @@ private struct OPDIdleDisplaySection: View {
         .onReceive(NotificationCenter.default.publisher(for: .opdRefreshIdleDisplay)) { _ in
             if busy { refreshPending = true } else { update() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in readNever() }
+    }
+
+    private var neverText: String {
+        if never.battery && never.adapter {
+            return OPDL10n.s(en: "macOS is set to never turn the display off, so the screen stays on. Older versions set this at every start. Choose a time under Lock Screen.",
+                             zh: "系统里现在设的是「永不」，所以屏幕会一直亮着。旧版本每次开机都会改成「永不」，请在「锁定屏幕」里选一个时间。")
+        }
+        return never.battery
+            ? OPDL10n.s(en: "On battery, macOS is set to never turn the display off.", zh: "用电池时，系统里设的是「永不」，屏幕会一直亮着。")
+            : OPDL10n.s(en: "On the power adapter, macOS is set to never turn the display off.", zh: "插电时，系统里设的是「永不」，屏幕会一直亮着。")
+    }
+
+    private func readNever() {
+        never = (bridge.readDisplaySleepMinutes(forAdapter: false) == 0, bridge.readDisplaySleepMinutes(forAdapter: true) == 0)
     }
 
     private func update(enabled: Bool? = nil) {
+        readNever()
         guard !busy else { return }
         let previous = mode
         if let enabled { mode = enabled ? 2 : 0 }
@@ -821,7 +849,7 @@ struct OPDDisplaySensorsSettingsView: View {
                 ))
             }
 
-            OPDIdleDisplaySection()
+            OPDIdleDisplaySection(bridge: telemetry.bridge)
             OPDAutoSleepSection()
         }
         .formStyle(.grouped)

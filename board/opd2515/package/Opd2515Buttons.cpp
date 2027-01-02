@@ -808,7 +808,7 @@ int opd2515BtnUsbconCmd(const char *line) {
     if (strcmp(arg, "help") == 0) {
         sm8845_usbcon_printf(
             "\r\n[btn] SPMI v8.0 physical button commands (Power / Vol+ / Vol-):\r\n"
-            "  btn idle off|observe|on|status - idle display policy (default off)\r\n"
+            "  btn idle off|observe|on|status - idle display policy (default on)\r\n"
             "  btn status       - show discovered APIDs & press counters (0 writes)\r\n"
             "  btn scan         - list SID0/SID1 PON & GPIO APIDs in chnl_map (0 writes)\r\n"
             "  btn probe        - read TYPE/SUBTYPE/RT_STS via SPMI v8 Observer\r\n"
