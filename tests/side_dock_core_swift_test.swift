@@ -353,6 +353,43 @@ struct SideDockCoreTest {
         check(stopped(), "workspace wake cannot clear hardware sleep")
         state.hardwareScreenOff = false
         check(DuoSideDockLifecyclePolicy.evaluate(state).shouldPresentOverlay, "resume after both are awake")
+
+        // Aqua native lock screen: willSleep -> screensDidSleep -> physical panel wake
+        // without screensDidWake clears the lock-screen host suspension even while
+        // the workspace screensAsleep latch is still true.
+        var aquaLock = DuoSideDockLifecycleInput(
+            desktopRunning: true,
+            lockScreenHosted: true,
+            lockScreenEnabled: true,
+            lockScreenSuspended: true,
+            lockScreenShowKeyboardButton: true,
+            isLoginWindowSession: false,
+            hardwareConnected: true,
+            screensAsleep: true,
+            hardwareScreenOff: true
+        )
+        let sleepingLock = DuoSideDockLifecyclePolicy.evaluate(aquaLock)
+        check(sleepingLock.activeMode == .lockScreen && sleepingLock.wantsHardwareConnection
+              && !sleepingLock.shouldPresentOverlay && !sleepingLock.allowMouseEdgeBridge,
+              "sleeping Aqua native lock stays armed without presenting overlay")
+
+        // Physical panel wake edge clears lockScreenSuspended (via OPDLockHardwareBarSuspendState)
+        // while screensDidWake has not arrived yet (screensAsleep remains true).
+        aquaLock.hardwareScreenOff = false
+        aquaLock.lockScreenSuspended = false
+        let wokenLock = DuoSideDockLifecyclePolicy.evaluate(aquaLock)
+        check(wokenLock.activeMode == .lockScreen && wokenLock.wantsHardwareConnection
+              && wokenLock.shouldPresentOverlay && wokenLock.suppressesFloatingLockToggle
+              && !wokenLock.allowMouseEdgeBridge && !wokenLock.allowDesktopIntegrations,
+              "physical panel wake restores Aqua native lock hardware bar even if screensDidWake is missed")
+
+        // Leaving lock screen back to desktop while screensAsleep is still true
+        // strictly preserves desktop workspace-sleep protection.
+        aquaLock.lockScreenHosted = false
+        let desktopStillAsleep = DuoSideDockLifecyclePolicy.evaluate(aquaLock)
+        check(desktopStillAsleep.activeMode == nil && !desktopStillAsleep.wantsHardwareConnection
+              && !desktopStillAsleep.shouldPresentOverlay && !desktopStillAsleep.allowMouseEdgeBridge,
+              "desktop mode strictly retains independent workspace sleep gate")
     }
 
     private static func testNativeUnlockWatch() {

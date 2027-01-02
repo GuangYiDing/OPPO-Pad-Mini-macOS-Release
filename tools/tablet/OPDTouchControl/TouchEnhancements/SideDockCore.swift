@@ -446,7 +446,7 @@ struct DuoSideDockLifecyclePlan: Equatable, Sendable {
 ///   present failure, guaranteeing automatic fallback whenever DPU overlay is unavailable.
 enum DuoSideDockLifecyclePolicy {
     static func evaluate(_ input: DuoSideDockLifecycleInput) -> DuoSideDockLifecyclePlan {
-        guard input.barEnabled, input.onConsoleSession, !input.screensAsleep else {
+        guard input.barEnabled, input.onConsoleSession else {
             return DuoSideDockLifecyclePlan(
                 activeMode: nil,
                 wantsHardwareConnection: false,
@@ -485,8 +485,10 @@ enum DuoSideDockLifecyclePolicy {
             )
         }
 
-        // Native and curtain hosts handle panel edges via their own suspension state.
-        guard !input.isLoginWindowSession, input.desktopRunning, !input.hardwareScreenOff else {
+        // Native and curtain hosts reconcile workspace/panel sleep via their own suspension state.
+        // Desktop mode keeps independent gates on both workspace sleep and hardware panel power.
+        guard !input.isLoginWindowSession, input.desktopRunning,
+              !input.screensAsleep, !input.hardwareScreenOff else {
             return DuoSideDockLifecyclePlan(
                 activeMode: nil,
                 wantsHardwareConnection: false,

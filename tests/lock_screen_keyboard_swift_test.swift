@@ -740,11 +740,15 @@ struct LockScreenKeyboardSwiftTest {
         s.onHardwareScreenEdge(screenOff: true)
         check(s.isSuspended, "physical panel screen-off edge suspends rendering")
 
-        // 5. Physical wake clears any stale workspace display/system sleep latches.
+        // 5. Physical wake clears any stale workspace display/system sleep latches,
+        //    including when already hosted in Aqua native lock without screensDidWake.
+        s.onEnterNativeLock(hardwareScreenOff: false)
         s.onWillSleep()
         s.onScreensDidSleep()
+        check(s.isSuspended, "willSleep + screensDidSleep suspends active native lock bar")
         s.onHardwareScreenEdge(screenOff: false)
-        check(!s.isSuspended, "physical panel wake overrides stale workspace sleep latches")
+        check(!s.isSuspended && !s.workspaceSystemAsleep && !s.workspaceDisplayAsleep && !s.hardwareScreenOff,
+              "physical panel wake overrides stale workspace sleep latches")
 
         // 6. Leaving native lock resets all latches cleanly.
         s.onWillSleep()

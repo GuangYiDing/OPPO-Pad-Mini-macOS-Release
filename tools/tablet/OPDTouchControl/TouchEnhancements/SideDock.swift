@@ -374,7 +374,7 @@ final class OPDSideDockController: ObservableObject {
     func setScreensAsleep(_ asleep: Bool) {
         guard screensAsleep != asleep else { return }
         screensAsleep = asleep
-        reconcile()
+        if !lockScreenHosted { reconcile() }
     }
 
     private func handleHardwarePresentFailure(notify: Bool = true) {
