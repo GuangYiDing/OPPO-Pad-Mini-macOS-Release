@@ -80,6 +80,7 @@ uint32_t sm8845_ufs_get_inflight(void);
 void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
 int  sm8845_ufs_ah8_status(uint32_t out[9]);
 int  sm8845_ufs_ah8_set(uint32_t req_ms, uint32_t out[9]);
+int  sm8845_ufs_ah8_start(uint32_t req_ms);
 int  opd2515_battery_chg_suspend(uint32_t sec);
 void opd2515_battery_chg_resume(void);
 void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
@@ -1973,8 +1974,8 @@ static void runUfsAh8(bool doSet, uint32_t reqMs) {
                 reqMs, d[5], d[4], sm8845_ufs_get_inflight());
         } else {
             sm8845_usbcon_printf(
-                "\r\n[ufs-ah8] REFUSED rc=%d cap=0x%08x hclkdiv=0x%08x req_ms=%u\r\n",
-                rc, d[0], d[7], reqMs);
+                "\r\n[ufs-ah8] REFUSED rc=%d%s cap=0x%08x hclkdiv=0x%08x req_ms=%u\r\n",
+                rc, rc == -4 ? " (the link has failed since the start)" : "", d[0], d[7], reqMs);
         }
         return;
     }
@@ -2993,6 +2994,14 @@ static void stage7AutoEnableThread(void *, wait_result_t) {
                 (void)ensureGovThreadStarted();   // its thread lowers the memory clock again
             }
         }
+    }
+    // Last, because it waits for a quiet moment of the disk. The link to the storage rests after 100 ms without a request (stock: 5). The first
+    // request after a rest waits about 1 ms longer, so it stays awake between requests that follow each other closely.
+    uint32_t restMs = 100u;
+    (void)PE_parse_boot_argn("opd-ufs-rest", &restMs, sizeof(restMs));
+    if (restMs != 0u) {
+        const int rc = sm8845_ufs_ah8_start(restMs);
+        sm8845_usbcon_printf("[s7] the storage link rests after %u ms without a request: %s (%d)\r\n", restMs, rc == 0 ? "on" : "NOT on", rc);
     }
     thread_terminate(current_thread());
 }
