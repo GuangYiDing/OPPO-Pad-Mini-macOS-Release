@@ -642,7 +642,7 @@ struct WifiCtrlState {
         uint64_t enqMs;
         uint8_t  frame[1600];
     };
-    PendingAwdlDeferTx awdlDeferQ[kAwdlDeferQSize] = {};
+    PendingAwdlDeferTx *awdlDeferQ = nullptr;   // 404 KB: from wifiEnsureLocks(), not in the drivers' static data, which is nearly full
     uint32_t          awdlDeferHead = 0u;
     uint32_t          awdlDeferTail = 0u;
     uint32_t          awdlDeferCount = 0u;
@@ -1073,6 +1073,18 @@ void wifiEnsureLocks() {
             if (buf) {
                 memset(buf, 0, kBytes);
                 __atomic_store_n(&gWifi.aps, buf, __ATOMIC_RELEASE);
+            }
+        }
+        IOLockUnlock(gWifi.lock);
+    }
+    if (gWifi.lock && !__atomic_load_n(&gWifi.awdlDeferQ, __ATOMIC_ACQUIRE)) {
+        IOLockLock(gWifi.lock);
+        if (!gWifi.awdlDeferQ) {
+            constexpr size_t kBytes = static_cast<size_t>(WifiCtrlState::kAwdlDeferQSize) * sizeof(WifiCtrlState::PendingAwdlDeferTx);
+            auto *buf = static_cast<WifiCtrlState::PendingAwdlDeferTx *>(IOMallocData(kBytes));
+            if (buf) {
+                memset(buf, 0, kBytes);
+                __atomic_store_n(&gWifi.awdlDeferQ, buf, __ATOMIC_RELEASE);
             }
         }
         IOLockUnlock(gWifi.lock);
@@ -8937,7 +8949,7 @@ extern "C" int opd2515_wifi_awdl_tx_eth(const uint8_t *eth, size_t len) {
                 uint64_t nowTsf = gWifi.awdl.clock.calibrated ? gWifi.awdl.clock.nowTsfUs(cntvct) : (txNowMs * 1000ULL);
                 bool onChan = gWifi.awdl.isPeerOnChanNow(eth, nowTsf, curCh);
                 if (!onChan || gWifi.awdlDeferCount > 0u) {
-                    if (gWifi.awdlDeferCount < WifiCtrlState::kAwdlDeferQSize) {
+                    if (gWifi.awdlDeferQ && gWifi.awdlDeferCount < WifiCtrlState::kAwdlDeferQSize) {
                         auto &q = gWifi.awdlDeferQ[gWifi.awdlDeferTail];
                         memcpy(q.dst, eth, 6u);
                         q.len = static_cast<uint16_t>(rawLen);
