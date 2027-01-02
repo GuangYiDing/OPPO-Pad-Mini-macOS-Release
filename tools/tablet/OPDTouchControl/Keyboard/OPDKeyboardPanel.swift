@@ -1676,12 +1676,20 @@ private final class OPDComposeBarController: NSObject, NSTextViewDelegate {
         let axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(axApp, 0.04)
         var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+        var rc = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef)
+        if rc != .success || focusedRef == nil {
+            // Electron/Chromium apps lazily expose their internal webview AX tree only after
+            // AXManualAccessibility is enabled on the AXApplication element.
+            _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            rc = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef)
+        }
+        guard rc == .success,
               let fr = focusedRef,
               CFGetTypeID(fr) == AXUIElementGetTypeID() else {
             return
         }
-        savedFocusedAX = (pid, fr as! AXUIElement)
+        let el = fr as! AXUIElement
+        savedFocusedAX = (pid, el)
     }
 
     private struct UncheckedSendableAX: @unchecked Sendable {
@@ -1694,24 +1702,22 @@ private final class OPDComposeBarController: NSObject, NSTextViewDelegate {
         let box = UncheckedSendableAX(element: saved.element)
         axFocusQueue.async {
             let el = box.element
-            let axApp = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(axApp, 0.05)
             AXUIElementSetMessagingTimeout(el, 0.05)
-            // Raise the owning window so Electron/WebView apps become key even after
+            // Raise & promote the owning window so Electron/WebView apps become key even after
             // timer-driven reactivation (macOS 27 Cooperative Activation).
             var winRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &winRef) == .success,
                let wr = winRef, CFGetTypeID(wr) == AXUIElementGetTypeID() {
                 let win = wr as! AXUIElement
                 AXUIElementSetMessagingTimeout(win, 0.05)
+                _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
                 _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
             }
-            var curRef: CFTypeRef?
-            let curOK = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &curRef) == .success
-            if !curOK || curRef == nil || !CFEqual(curRef!, el) {
-                let rc = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                opdKbdPerfLog("[kbd-compose] ax-refocus pid=\(pid) rc=\(rc.rawValue)")
-            }
+            // Unconditionally re-assert kAXFocusedAttribute on the saved element because
+            // Chromium/Electron's AX cache can still report the element as focused even after
+            // the inner DOM <textarea> dropped its blinking caret on window blur.
+            let rc = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            opdKbdPerfLog("[kbd-compose] ax-refocus pid=\(pid) rc=\(rc.rawValue)")
         }
     }
 
