@@ -27,6 +27,7 @@ final class OPDUpdaterDaemonClient {
     static func sendStreaming(
         _ payload: [String: Any],
         timeoutSec: Int = 300,
+        authorization: OPDBarAuthorization? = nil,
         onProgress: ((OPDProgressEvent) -> Void)? = nil
     ) -> Data? {
         guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
@@ -67,7 +68,13 @@ final class OPDUpdaterDaemonClient {
         var off = 0
         while off < sendBytes.count {
             let w = sendBytes.withUnsafeBytes { raw in
-                Darwin.write(fd, raw.baseAddress!.advanced(by: off), sendBytes.count - off)
+                let start = raw.baseAddress!.advanced(by: off)
+                if let authorization {
+                    return authorization.sendIfActive {
+                        Darwin.send(fd, start, sendBytes.count - off, MSG_DONTWAIT)
+                    }
+                }
+                return Darwin.write(fd, start, sendBytes.count - off)
             }
             if w <= 0 { return nil }
             off += w
@@ -97,6 +104,43 @@ final class OPDUpdaterDaemonClient {
             finalLine = lineBuf
         }
         return finalLine
+    }
+
+    static func requestDuoBar(change: OPDDuoBarChange?, authorization: OPDBarAuthorization? = nil) -> OPDCommandEnvelope<OPDDuoBarStatus>? {
+        func decode(_ data: Data?) -> OPDCommandEnvelope<OPDDuoBarStatus>? {
+            guard let data else { return nil }
+            return try? JSONDecoder().decode(OPDCommandEnvelope<OPDDuoBarStatus>.self, from: data)
+        }
+        guard let change else { return decode(sendStreaming(["cmd": "duo-bar-get"], timeoutSec: 30)) }
+        let request: [String: Any] = ["cmd": "duo-bar-set", "enabled": change.enabled,
+                                      "slot": change.slot.rawValue, "deadline": change.deadline]
+        guard let authorization else { return nil }
+        let reply = decode(sendStreaming(request, timeoutSec: 30, authorization: authorization))
+        guard reply?.error == "unauthorized" else { return reply }
+
+        // Local ad-hoc builds have no trusted Team ID. Ask macOS to authorize just this
+        // slot-bound request, keeping the daemon's peer check, operation lock and ESP lease.
+        let script = """
+        on run argv
+            set requestText to quoted form of (item 1 of argv)
+            return do shell script ("echo " & requestText & " | /usr/bin/nc -w 30 -U \(sockPath)") with administrator privileges
+        end run
+        """
+        guard let data = try? JSONSerialization.data(withJSONObject: request) else { return reply }
+        let proc = Process()
+        let output = Pipe()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", script, String(decoding: data, as: UTF8.self)]
+        proc.standardOutput = output
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try authorization.start(proc)
+            let response = output.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            return proc.terminationStatus == 0 ? decode(response) : reply
+        } catch {
+            return reply
+        }
     }
 
     static func runCLI(_ args: [String]) -> Data? {
