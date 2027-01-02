@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // OPPO Pad Mini (OPD2515): GOP framebuffer (IOMobileFramebufferLegacy) & late driver bring-up probe.
+#include "Opd2515DuoBarProto.h"
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -602,7 +603,8 @@ static void fbSnapWorker(void *, wait_result_t) {
     }
     const uint32_t flips = native_legacy_direct[0] + native_legacy_transfer_calls;
 
-    if (!fb || !fbW || !fbH || fbBytes < static_cast<uint64_t>(stride) * fbH) {
+    const uint64_t offset = opd2515_duo::snapshotOffset(fbW, fbH, stride);
+    if (!fb || !fbW || !fbH || offset > fbBytes || fbBytes - offset < static_cast<uint64_t>(stride) * fbH) {
         sm8845_usbcon_printf("\r\n[%s] ERR framebuffer not mapped (va=%p %ux%u bytes=%llu)\r\n",
                              req.isSnap ? "fb-snap" : "fb-hash", fb, fbW, fbH,
                              (unsigned long long)fbBytes);
@@ -610,6 +612,7 @@ static void fbSnapWorker(void *, wait_result_t) {
         thread_terminate(current_thread());
     }
 
+    fb += offset;
     if (!req.isSnap) {
         uint32_t rx = req.x, ry = req.y, rw = req.w, rh = req.h;
         if (!rw || !rh) { rx = 0u; ry = 0u; rw = fbW; rh = fbH; }
@@ -1114,8 +1117,11 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     unsigned phase = 0;
     PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
     PE_Video video = {};
+    unsigned duoBarPx = 0;
+    PE_parse_boot_argn("duo-bar-px", &duoBarPx, sizeof(duoBarPx));
+    duoBarPx = opd2515_duo::sanitizeDuoBarPx(duoBarPx, opd2515_duo::kPanelFullW, opd2515_duo::kPanelFullH);
     if (enabled < 1 || enabled > 3 || phase != 4 || unitScaleChosen || PE_current_console(&video) ||
-        video.v_width != width || video.v_height != height || video.v_rotate ||
+        video.v_width != width || (video.v_height != height && video.v_height != height + duoBarPx) || video.v_rotate ||
         mapping->getPhysicalAddress() != video.v_baseAddr) {
         return false;
     }

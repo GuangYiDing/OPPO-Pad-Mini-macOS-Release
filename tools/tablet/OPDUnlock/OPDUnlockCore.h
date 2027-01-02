@@ -1637,7 +1637,8 @@ inline bool refreshRateInBand(double hz, double preferredHz, double minDelta = 0
 // Rank backing before refresh rate, preserving the first index on equal rates.
 inline int chooseDisplayScaleTarget(const std::vector<DisplayModeCandidate> &modes, const DisplayScaleTarget &target) {
     if (!target.width || !target.height) return -1;
-    const auto [shortSide, longSide] = std::minmax(target.width, target.height);
+    const auto shortSide = std::min(target.width, target.height);
+    const auto longSide = std::max(target.width, target.height);
     if (target.explicitOneX && (shortSide != 1680 || longSide != 2520)) return -1;
     const bool landscape = target.width > target.height;
     const bool preset = (shortSide == 840 && longSide == 1260) ||
@@ -1645,14 +1646,30 @@ inline int chooseDisplayScaleTarget(const std::vector<DisplayModeCandidate> &mod
                         (shortSide == 640 && longSide == 960);
     const double preferred = validRefreshRate(target.refreshRate);
     auto tier = [&](const DisplayModeCandidate &mode) {
-        if (mode.width != target.width || mode.height != target.height) return 0;
+        const bool exact = mode.width == target.width && mode.height == target.height;
         if (target.explicitOneX) {
-            return mode.pixelWidth == target.width && mode.pixelHeight == target.height ? 2 : 0;
+            return exact && mode.pixelWidth == target.width && mode.pixelHeight == target.height ? 2 : 0;
         }
-        if (preset && mode.pixelWidth == (landscape ? 2520u : 1680u) &&
-            mode.pixelHeight == (landscape ? 1680u : 2520u)) return 2;
-        if (mode.pixelWidth == target.width * 2 && mode.pixelHeight == target.height * 2) return 1;
-        return 0;
+        // Match OPDDisplayScaleCore: prefer exact dimensions, then the corresponding
+        // camera-strip mode when the saved full-panel preset is unavailable.
+        const auto logicalShort = landscape ? mode.height : mode.width;
+        const auto logicalLong = landscape ? mode.width : mode.height;
+        if (logicalShort != shortSide || (!exact && !preset)) return 0;
+        size_t backingLong = exact && preset ? 2520u : 0u;
+        if (shortSide == 840 || shortSide == 672 || shortSide == 640) {
+            for (size_t height = 2456; height >= 2368; height -= 8) {
+                if ((height * shortSide + 840) / 1680 == logicalLong) {
+                    backingLong = height;
+                    break;
+                }
+            }
+        }
+        if (!exact && !backingLong) return 0;
+        const bool native = backingLong && mode.pixelWidth == (landscape ? backingLong : 1680u) &&
+                            mode.pixelHeight == (landscape ? 1680u : backingLong);
+        const bool legacy = mode.pixelWidth == mode.width * 2 && mode.pixelHeight == mode.height * 2;
+        if (!native && !legacy) return 0;
+        return (exact ? 2 : 0) + (native ? 2 : 1);
     };
 
     int winningTier = 0;

@@ -22,6 +22,15 @@ enum TouchMode : uint32_t {
     kModeTrackpad = 4u, // Virtual Relative Trackpad (full macOS Trackpad gesture suite)
 };
 
+// A mode switch can drain mouse buttons while an older touch sample is waiting on the IOCommandGate.
+static inline void advanceMouseMode(volatile uint32_t &generation, uint32_t previous, uint32_t mode) {
+    if (previous != mode) __atomic_add_fetch(&generation, 1u, __ATOMIC_ACQ_REL);
+}
+
+static inline bool currentMouseFrame(uint32_t capturedSeq, uint32_t activeSeq, uint32_t mode) {
+    return capturedSeq == activeSeq && (mode & kModeMouse) != 0u;
+}
+
 constexpr uint8_t  kTrackpadReportId   = 0x05u;
 constexpr uint32_t kTrackpadReportLen  = 8u;  // [id=5, buttons, dx_lo, dx_hi, dy_lo, dy_hi, wheel, pan]
 constexpr uint8_t  kTouchCtrlReportId  = 0x06u;
@@ -731,10 +740,12 @@ inline void initGestureEngine(TouchGestureEngine &g) {
 // it lands: only for the first finger, once per touch, and not when the frame is kept from macOS (`given`
 // false: called all the same, or a finger that lifts meanwhile would count as down for ever).
 struct PointerFirst { bool down; };
-inline bool pointerFirst(PointerFirst &p, uint32_t count, bool given) {
+inline bool pointerFirst(PointerFirst &p, uint32_t count, bool given, bool duoVisible = false) {
     const bool lands = count == 1u && !p.down;
     p.down = count > 0u;
-    return lands && given;
+    // With the hardware bar visible, the extra absolute mouse move can
+    // swallow the desktop tap. Let macOS move the pointer with the click.
+    return lands && given && !duoVisible;
 }
 
 inline void resetGestureCandidates(TouchGestureEngine &g) {

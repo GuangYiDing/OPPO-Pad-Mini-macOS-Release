@@ -28,6 +28,7 @@ constexpr uint32_t kHbpMaxTaxels     = 32u * 48u; // 1536
 constexpr uint32_t kHbpMaxPeaks      = 12u;
 constexpr uint32_t kHbpInternalSlots = 10u; // tracks fingers + palms + edge grips simultaneously
 constexpr uint32_t kHbpPalmHistCap   = 8u;
+constexpr uint32_t kDefaultCmrMode   = 3u; // Remove scan stripes before palm and satellite classification.
 constexpr int32_t  kHbpPitch01Mm     = 38;  // 3.8 mm physical taxel pitch in 0.1 mm (0.01 cm)
 
 enum ContactRole : uint8_t {
@@ -44,7 +45,7 @@ struct HbpConfig {
     int32_t  hystNum;           // local hysteresis numerator (default 70 -> 0.70 * thresh)
     int32_t  hystDen;           // local hysteresis denominator (default 100)
     int32_t  subThreshDiv;      // centroid/watershed floor = thresh / subThreshDiv (default 3)
-    uint32_t cmrMode;           // 0=off, 1=masked row, 2=masked row+col (default), 3=2 with the shape of a line (Opd2515TouchLine.h)
+    uint32_t cmrMode;           // 0=off, 1=masked row, 2=masked row+col, 3=2 with the shape of a line (Opd2515TouchLine.h)
     uint32_t smoothLevel;       // 1-Euro strength (0=raw, 2=balanced iPadOS feel)
     bool     palmRejectEnable;  // enable multi-feature palm + satellite rejection
     bool     edgeGuardEnable;   // enable per-contact logical L/R bezel guard band
@@ -75,7 +76,7 @@ inline HbpConfig defaultHbpConfig() {
     c.hystNum           = 70;
     c.hystDen           = 100;
     c.subThreshDiv      = 3;
-    c.cmrMode           = 2u;
+    c.cmrMode           = kDefaultCmrMode;
     c.smoothLevel       = 2u;
     c.palmRejectEnable  = true;
     c.edgeGuardEnable   = true;

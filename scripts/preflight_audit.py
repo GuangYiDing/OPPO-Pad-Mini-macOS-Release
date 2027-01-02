@@ -65,6 +65,7 @@ KBD_HOST_TEST_CPP = ROOT / "tests/kbd_host_test.cpp"
 UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
 FACE_HOST_TEST_CPP = ROOT / "tests/face_host_test.cpp"
 ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
+DUO_BAR_HOST_TEST_CPP = ROOT / "tests/duo_bar_host_test.cpp"
 OWN_PANEL_HOST_TEST_CPP = ROOT / "tests/own_panel_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
 UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
@@ -831,6 +832,35 @@ sys.exit(0 if result.testsRun and result.wasSuccessful() else 1)
     return label, "PASS", out, False
 
 
+def _dpu_rollback_watched_files(root: Path = ROOT) -> list[Path]:
+    """Return every file read or included by tests/test_dpu_rollback.py for Gate C cache invalidation."""
+    pkg = root / "board/opd2515/package"
+    return [
+        root / "tests/dpu_rollback_host_test.cpp",
+        pkg / "Opd2515DpuProbe.cpp",
+        pkg / "Opd2515DispGate.h",
+        pkg / "Opd2515DisplayProto.h",
+        pkg / "Opd2515DuoBarProto.h",
+        pkg / "Opd2515DpWide.h",
+        pkg / "Opd2515Dp.h",
+        pkg / "Opd2515DpProto.h",
+    ]
+
+
+def _display_flips_watched_files(root: Path = ROOT) -> list[Path]:
+    """Return every file read or included by tests/test_display_flips.py for Gate C cache invalidation."""
+    pkg = root / "board/opd2515/package"
+    return [
+        pkg / "Opd2515DpuProbe.cpp",
+        pkg / "Opd2515DispCold.cpp",
+        root / "tests/aod_host_test.cpp",
+        pkg / "Opd2515AodProto.h",
+        pkg / "Opd2515DispGate.h",
+        pkg / "Opd2515DisplayProto.h",
+        pkg / "Opd2515DuoBarProto.h",
+    ]
+
+
 def _kpatch_watched_files(root: Path = ROOT) -> list[Path]:
     """Return every workspace/submodule file read by tests/test_unixnu_kernel_patches.py for Gate C cache invalidation."""
     watched = [
@@ -858,6 +888,7 @@ def _kpatch_watched_files(root: Path = ROOT) -> list[Path]:
         root / "work/UniXNU/.gitmodules",
         root / "work/UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml",
         root / "work/UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp",
+        root / "work/UniXNU/drivers/GopFramebuffer/NativeLegacyRequest.h",
         root / "work/UniXNU/drivers/RamBlock/NativeRamBlock.cpp",
     ]
     xnu_patch_dir = root / "board/opd2515/patches/xnu"
@@ -941,6 +972,7 @@ def gate_c_host_unit_test(
         ("pon_log_host_test", PON_LOG_HOST_TEST_CPP),
         ("touch_tap_host_test", TOUCH_TAP_HOST_TEST_CPP),
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
+        ("duo_bar_host_test", DUO_BAR_HOST_TEST_CPP),
         ("awdl_host_test", AWDL_HOST_TEST_CPP),
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),
         ("esp_block_map_host_test", ESP_BLOCK_MAP_HOST_TEST_CPP),
@@ -1891,7 +1923,7 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_dpu_rollback",
                 dpu_rollback_test,
-                [ROOT / "tests/dpu_rollback_host_test.cpp", PKG_DIR / "Opd2515DpuProbe.cpp", PKG_DIR / "Opd2515DispGate.h"],
+                _dpu_rollback_watched_files(ROOT),
             )
         )
 
@@ -2214,6 +2246,7 @@ def gate_c_host_unit_test(
             "test_display_fault",
             "tests/test_display_fault.py",
             [
+                "board/opd2515/package/Opd2515DuoBarProto.h",
                 "board/opd2515/package/Opd2515DpuProbe.cpp",
                 "board/opd2515/package/Opd2515DisplayProto.h",
                 "board/opd2515/package/Opd2515DispGate.h",
@@ -2238,7 +2271,16 @@ def gate_c_host_unit_test(
         (
             "test_display_flips",
             "tests/test_display_flips.py",
-            ["board/opd2515/package/Opd2515DpuProbe.cpp", "board/opd2515/package/Opd2515DispGate.h"],
+            [str(p.relative_to(ROOT).as_posix()) for p in _display_flips_watched_files(ROOT)],
+        ),
+        (
+            "test_duo_bar_service",
+            "tests/test_duo_bar_service.py",
+            [
+                "board/opd2515/package/Opd2515DuoBarService.cpp",
+                "board/opd2515/package/Opd2515DuoBarProto.h",
+                "board/opd2515/package/Opd2515DpuProbe.cpp",
+            ],
         ),
         (
             "test_sync_ai_model_policy",

@@ -126,7 +126,10 @@ inline bool fitLine(const int32_t *d, int32_t *scratch, LineFit &out) {
     const int64_t slope = (best.n * best.sv - best.s * best.v) * 65536 / (best.n * best.ss - best.s * best.s);   // counts for one step of the shape, 16 bits
     out.height = slope * 1024;
     out.offset = static_cast<int32_t>(((best.v * 65536 - slope * best.s) / best.n + (1 << 15)) >> 16);
-    if (best.n < kLineFew && (out.offset > kLineTurn || out.offset < -kLineTurn)) return false;
+    // Lifting a hand after calibration leaves a positive patch. Subtracting it from
+    // the rest of the line creates a false palm, so require a majority for this sign.
+    if (out.offset > kLineTurn && best.n <= kLineHalf) return false;
+    if (out.offset < -kLineTurn && best.n < kLineFew) return false;
     return !lineTurns(out, kLineTurn);
 }
 
@@ -136,8 +139,23 @@ enum class BlockShows : uint8_t { kNothing, kBothWays, kShape };
 // `fit`: what to take from each of `lines` lines. A line without a good fit gives its median.
 inline BlockShows fitBlock(const int32_t *d, uint32_t lines, int32_t *scratch, LineFit *fit) {
     bool fullUp = false, fullDown = false;
+    bool highPatch = false, strongLine = false;
     int32_t way = 0, changes = 0;       // direction of the last line that shows interference: 1 up, -1 down
     for (uint32_t r = 0u; r < lines; ++r, d += kLineCells) {
+        // A lifted hand can leave a high patch on top of weak interference.
+        // Count each polarity separately so a finger beside the patch cannot
+        // make it look like a strong common signal across most of the line.
+        if (!strongLine) {
+            uint32_t high = 0, positive = 0, negative = 0;
+            for (uint32_t c = 0u; c < kLineCells; ++c) {
+                high += d[c] > 2 * kLineTurn + kLineQuiet;
+                positive += d[c] > 2 * kLineTurn;
+                negative += d[c] < -2 * kLineTurn;
+            }
+            // Only a patch large enough to supply a fit can masquerade as a line.
+            highPatch |= high >= kLineCells / 3u;
+            strongLine = positive > kLineHalf || negative > kLineHalf;
+        }
         LineFit &f = fit[r];
         if (!fitLine(d, scratch, f)) {
             for (uint32_t c = 0u; c < kLineCells; ++c) scratch[c] = d[c];
@@ -150,7 +168,7 @@ inline BlockShows fitBlock(const int32_t *d, uint32_t lines, int32_t *scratch, L
         way = isUp ? 1 : -1;
         if (q.n >= kLineProof) (isUp ? fullUp : fullDown) = true;
     }
-    if (changes < 2) return BlockShows::kNothing;
+    if (changes < 2 || (highPatch && !strongLine)) return BlockShows::kNothing;
     return fullUp && fullDown ? BlockShows::kShape : BlockShows::kBothWays;
 }
 
