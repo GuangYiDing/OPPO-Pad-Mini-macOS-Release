@@ -126,10 +126,11 @@ struct TuneCoreSwiftTest {
         check(OPDTunePolicy.parseSettings("battery.empty 2\n").isEmpty, "battery.empty is 0 or 1")
         let interiorSpaces = OPDTunePolicy.parseSettings("cpu.temp  90\n")
         check(interiorSpaces[.cpuTemp] == 90, "accepts interior spaces after separator (matches strtol)")
-        let stockOmitted = OPDTunePolicy.parseSettings("memory.auto 1\ncpu.ahead 1\ncpu.dark 1\nsensors.macos 1\nthermal.macos 0\ntouch.wake 1\ntorch.dark 0\n")
+        let stockOmitted = OPDTunePolicy.parseSettings("memory.auto 1\ncpu.ahead 1\ncpu.dark 1\nsensors.macos 1\nthermal.macos 0\ntouch.wake 1\ntorch.dark 0\nwifi.eht 1\n")
         check(stockOmitted.isEmpty, "stock defaults omitted on parse")
         let touchWakeOff = OPDTunePolicy.parseSettings("touch.wake 0\n")
         check(touchWakeOff[.touchWake] == 0, "touch.wake=0 preserved as non-stock override")
+        check(OPDTuneKey.wifiSeven.stock == 1 && OPDTunePolicy.parseSettings("wifi.eht 0\n")[.wifiSeven] == 0, "Wi-Fi 7 is on unless the file says 0")
         let heatOn = OPDTunePolicy.parseSettings("thermal.macos 1\n")
         check(heatOn[.thermalSystem] == 1, "thermal.macos=1 preserved as non-stock override")
 

@@ -555,6 +555,8 @@ struct OPDTuneSettingsView: View {
 
             Section(OPDL10n.s(en: "Wi-Fi", zh: "Wi-Fi")) {
                 Toggle(OPDL10n.s(en: "Stay connected when the router changes its channel", zh: "路由器换信道时保持连接"), isOn: Binding(get: { tune[.wifiFollow] == 1 }, set: { tune.set(.wifiFollow, $0 ? 1 : 0) }))
+                Toggle(OPDL10n.s(en: "Use Wi-Fi 7 where the router offers it", zh: "路由器支持时使用 Wi-Fi 7"), isOn: Binding(get: { tune[.wifiSeven] == 1 }, set: { tune.set(.wifiSeven, $0 ? 1 : 0) }))
+                note(OPDL10n.s(en: "Counts from the next connection on.", zh: "下次连接时生效。"))
             }
 
             Section(OPDL10n.s(en: "Flashlight", zh: "手电筒")) {

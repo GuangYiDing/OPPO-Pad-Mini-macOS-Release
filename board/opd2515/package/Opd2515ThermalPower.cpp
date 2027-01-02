@@ -2760,7 +2760,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "screen.aodto", 1u,  1439u,  nullptr,       opd2515_aod_to },    // to this one, both the same = all day
     { "screen.aodsleep", 1u, 1u,   nullptr,       opd2515_aod_in_sleep },   // and it goes on while the tablet sleeps
     { "wifi.follow", 1u,   1u,     nullptr,       opd2515_wifi_tune_follow },   // 1 = along with the access point to another channel, 0 (default) = off
-    { "wifi.eht",   1u,    1u,     nullptr,       opd2515_wifi_tune_eht },     // Wi-Fi 7 (802.11be) on one link, from the next connection on
+    { "wifi.eht",   1u,    1u,     nullptr,       opd2515_wifi_tune_eht },     // 1 (default) = Wi-Fi 7 (802.11be) on one link, 0 = Wi-Fi 6 at most, from the next connection on
     { "sound.rest", 1u,    1u,     nullptr,       opd2515_audio_tune_rest },   // 1 = the sound chain is off while nobody plays or records, 0 (default) = always on
     { "power.macos", 1u,   1u,     nullptr,       opd2515_power_report_set },   // 1 (default) = powermetrics can read the clocks, 0 = not (Opd2515PowerReport.cpp)
     { "thermal.macos", 1u, 1u,     nullptr,       opd2515_thermal_mac_set },   // 1 = macOS and its programs learn how hot the tablet is, 0 (default) = off

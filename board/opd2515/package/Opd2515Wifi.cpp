@@ -467,7 +467,7 @@ struct WifiCtrlState {
     opd2515_eht::EhtChip ehtChip = {};   // what the firmware reported at start-up
     opd2515_eht::EhtApInfo ehtShow = {}; // `s6 wifi eht` only: too big for a kernel stack frame
     // 802.11be (Wi-Fi 7), off unless `s6 wifi eht on`. Everything below stays zero while it is off.
-    volatile bool ehtEnabled = false;
+    volatile bool ehtEnabled = true;
     volatile bool ehtForget = false;     // the worker clears ehtRefusals before the next join
     bool     connEht = false;            // this join uses it
     uint8_t  ehtWhy = opd2515_eht::kEhtOff;
@@ -1934,7 +1934,7 @@ bool wmiSetVdevParam(uint32_t paramId, uint32_t val, uint32_t vdevId = 0u) {
 
 uint32_t wmiDrainEvents(uint32_t maxBurst, bool verbose);
 
-// ---- 802.11be (Wi-Fi 7) for the station: one link, off by default. Worker thread only, except for the switch itself. ----
+// ---- 802.11be (Wi-Fi 7) for the station: one link, on by default. Worker thread only, except for the switch itself. ----
 
 void noteJoinTx(uint32_t descId, uint32_t status) {
     if ((descId & 0x8000u) == 0u && (gWifi.staState == OPD_STA_AUTH || gWifi.staState == OPD_STA_ASSOC)) gWifi.joinTxEnd[status & 3u]++;
