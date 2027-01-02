@@ -32,8 +32,11 @@ private func check(_ cond: Bool, _ msg: String, file: StaticString = #file, line
 struct SideDockCoreTest {
     static func main() async throws {
         testImport()
+        testHardwareBarRotation()
+        testScenePress()
         testRetiredFloatingPreferences()
         testLandscapeAndWifiHelpers()
+        testPointerRelease()
         await testSerialLatestTaskGate()
         testDisplayTopology()
         testCoveragePolicy()
@@ -48,6 +51,172 @@ struct SideDockCoreTest {
             exit(1)
         }
         print("PASS: SideDockCoreTest (all checks passed)")
+    }
+
+    private static func testHardwareBarRotation() {
+        // The panel-to-desktop edge must also work with small, high-DPI deltas.
+        for (angle, x, y, dx, dy) in [(0, 40, 112, 0, 1), (90, 8, 40, -1, 0),
+                                      (180, 40, 8, 0, -1), (270, 112, 40, 1, 0)] {
+            var point = CGPoint(x: x, y: y)
+            let size = DuoHardwareOrientation.logicalSize(panelW: 1680, barPx: 120, rotationDeg: angle)
+            var exited = false
+            for _ in 0..<24 {
+                let next = DuoHardwareOrientation.movePointer(
+                    point, delta: CGPoint(x: CGFloat(dx) * 0.5, y: CGFloat(dy) * 0.5),
+                    width: size.width, height: size.height, rotationDeg: angle)
+                point = next.position
+                if next.exited { exited = true; break }
+            }
+            check(exited, "small steps return the pointer to the desktop at \(angle) degrees")
+        }
+
+        // Native panel is 3 x 2 here. Label the upright canvas in reading order.
+        // Camera edges follow Opd2515DuoBarProto.h and the touch driver's axes.
+        let pixels: [UInt32] = [1, 2, 3, 4, 5, 6]
+        let cases: [(Int, Int, Int, [UInt32])] = [
+            (0,   3, 2, [1, 2, 3, 4, 5, 6]),
+            (90,  2, 3, [2, 4, 6, 1, 3, 5]),
+            (270, 2, 3, [5, 3, 1, 6, 4, 2]),
+            (180, 3, 2, [6, 5, 4, 3, 2, 1])
+        ]
+        for (deg, width, height, expected) in cases {
+            let size = DuoHardwareOrientation.logicalSize(panelW: 3, barPx: 2, rotationDeg: deg)
+            check(size == (width, height), "upright canvas at \(deg)°")
+            var panel = [UInt32](repeating: 0, count: pixels.count)
+            pixels.withUnsafeBufferPointer { src in
+                panel.withUnsafeMutableBufferPointer { dst in
+                    DuoHardwareOrientation.blitLogicalToPhysical(
+                        src: src.baseAddress!, dst: dst.baseAddress!, panelW: 3, barPx: 2, rotationDeg: deg)
+                }
+            }
+            check(panel == expected, "component reading order at \(deg)°")
+            for (index, label) in expected.enumerated() {
+                let hit = DuoHardwareOrientation.physicalToLogical(
+                    px: index % 3, py: index / 3, panelW: 3, barPx: 2, rotationDeg: deg)
+                let offset = Int(label) - 1
+                check(hit == CGPoint(x: offset % width, y: offset / width), "tap \(label) at \(deg)°")
+            }
+        }
+
+        var press = DuoBarTouchPress()
+        check(press.update(id: 7, hit: .statusWifi), "Wi-Fi press before rotation")
+        press.cancelForLayoutChange(contactDown: true)
+        check(press.action == nil, "remove the old highlight on rotation")
+        check(!press.update(id: 7, hit: .shortcut(.keyboard)), "held finger cannot select the new button")
+        check(press.lift() == nil, "lifting across a rotation performs no action")
+        check(press.update(id: 7, hit: .statusBattery), "finger ID can be reused after lifting")
+        check(press.lift() == .statusBattery, "new tap fires in the rotated layout")
+        press.cancelForLayoutChange(contactDown: false)
+        check(press.update(id: 8, hit: .statusClock), "rotating without a contact accepts the first tap")
+        check(press.update(id: 9, hit: .statusWifi) && press.action == nil, "a replacement finger clears the old press")
+        check(!press.update(id: 8, hit: .statusClock) && press.lift() == nil, "a changed ID requires a full lift")
+        check(press.update(id: 8, hit: .statusClock), "a fresh touch after replacement is accepted")
+        check(press.update(id: 8, hit: .statusWifi) && press.lift() == .statusWifi,
+              "sliding to another button within one orientation still works")
+    }
+
+    private static func testScenePress() {
+        var hold = DuoBarTouchPress()
+        for (key, held) in [(DuoDesktopButton.keyboard, DuoDesktopButton.modifiers), (.escape, .showDesktop)] {
+            _ = hold.update(id: 1, hit: .shortcut(key), now: 1)
+            check(hold.lift(allowHold: true, now: 1.49) == .shortcut(key), "tap fires only primary action")
+            _ = hold.update(id: 1, hit: .shortcut(key), now: 2)
+            check(hold.lift(allowHold: true, now: 2.5) == .shortcut(held) && hold.lift() == nil, "hold fires once")
+            _ = hold.update(id: 1, hit: .shortcut(key), now: 4)
+            check(hold.lift(allowHold: false, now: 5) == .shortcut(key), "no secondary action on lock screen")
+        }
+        let old = DuoHardwareBarAction.scene(index: 0, revision: 4)
+        let next = DuoHardwareBarAction.scene(index: 0, revision: 5)
+        var press = DuoBarTouchPress()
+        check(press.update(id: 5, hit: old), "scene press begins")
+        check(press.update(id: 5, hit: next) && press.lift() == nil, "a held finger cannot pick a new revision")
+        check(press.update(id: 6, hit: old), "second scene press begins")
+        check(press.update(id: 6, hit: .scene(index: 1, revision: 4)) && press.lift() == nil,
+              "a drag cannot substitute another scene command")
+        check(press.update(id: 6, hit: .shortcut(.keyboard)), "fixed press begins")
+        press.cancelForLayoutChange(contactDown: true)
+        check(!press.update(id: 6, hit: next) && press.lift() == nil, "focus change cancels all old touches")
+        check(press.update(id: 6, hit: next) && press.lift() == next, "fresh contact takes new revision")
+        check(press.update(id: 6, hit: next), "one finger presses a scene button")
+        check(press.update(id: 6, hit: next, contactCount: 2) && press.action == nil,
+              "a second finger cancels the command even when the first contact is unchanged")
+        check(!press.update(id: 6, hit: next) && press.lift() == nil, "the remaining finger cannot fire the command")
+        check(!press.update(id: 8, hit: next, contactCount: 2) && !press.update(id: 9, hit: next),
+              "a two-finger landing cannot turn into a single tap")
+        check(press.lift() == nil && press.update(id: 9, hit: next) && press.lift() == next,
+              "a new tap works after both fingers lift")
+        check(press.update(id: 7, hit: .shortcut(.more), revision: 6) && press.lift(revision: 7) == nil,
+              "a focus change without scene keys still cancels a held fixed action")
+        check(press.update(id: 7, hit: .statusWifi, revision: 7) && press.lift(revision: 7) == .statusWifi,
+              "a new status tap remains available at the same focus revision")
+        testHoldElapsed()
+    }
+
+    private static func testHoldElapsed() {
+        // Hold-to-secondary fires while the finger is still down; the later lift must not fire again.
+        for (key, held) in [(DuoDesktopButton.keyboard, DuoDesktopButton.modifiers), (.escape, .showDesktop)] {
+            var hold = DuoBarTouchPress()
+            _ = hold.update(id: 1, hit: .shortcut(key), now: 10)
+            check(hold.holdElapsed(allowHold: true, now: 10.49) == nil, "hold has not elapsed before 0.5s")
+            check(hold.holdElapsed(allowHold: true, now: 10.5) == .shortcut(held), "hold fires without lifting")
+            check(hold.holdElapsed(allowHold: true, now: 11) == nil, "hold fires exactly once per contact")
+            check(hold.lift(allowHold: true, now: 11) == nil, "lifting after the hold fired does not fire again")
+            check(hold.lift() == nil, "a finished press stays finished")
+
+            // The hold deadline lets the host arm a timer for the earliest possible fire.
+            _ = hold.update(id: 1, hit: .shortcut(key), now: 20)
+            if let deadline = hold.holdDeadline {
+                check(deadline == 20.5, "hold deadline is 0.5s after the press")
+                check(hold.holdElapsed(allowHold: true, now: deadline) == .shortcut(held), "deadline meets the hold threshold")
+                check(hold.lift(allowHold: true) == nil, "lift stays quiet after deadline fire")
+            } else {
+                check(false, "hold deadline is exposed")
+            }
+            _ = hold.update(id: 1, hit: .shortcut(key), now: 30)
+            check(hold.holdElapsed(allowHold: false, now: 31) == nil, "lock screen never fires the hold action")
+            check(hold.lift(allowHold: false, now: 31) == .shortcut(key), "lock screen lift still fires the primary action")
+
+            // Sliding to a hold-capable slot restarts the hold clock.
+            _ = hold.update(id: 1, hit: .shortcut(.more), now: 40)
+            check(hold.holdDeadline == nil, "buttons without a hold action expose no deadline")
+            check(hold.holdElapsed(allowHold: true, now: 41) == nil, "buttons without a hold action never fire")
+            _ = hold.update(id: 1, hit: .shortcut(key), now: 42)
+            check(hold.holdDeadline == 42.5, "sliding back to a hold-capable button restarts the hold clock")
+            check(hold.holdElapsed(allowHold: true, now: 42.49) == nil, "restarted hold waits the full interval")
+            check(hold.holdElapsed(allowHold: true, now: 42.5) == .shortcut(held), "restarted hold fires at its own deadline")
+            check(hold.lift(allowHold: true, now: 43) == nil, "lift stays quiet after the restarted hold fired")
+
+            // Sliding off a hold-capable button clears the deadline.
+            var slide = DuoBarTouchPress()
+            _ = slide.update(id: 1, hit: .shortcut(key), now: 50)
+            check(slide.holdDeadline == 50.5, "deadline tracks the newest slot")
+            _ = slide.update(id: 1, hit: .shortcut(.more), now: 50.4)
+            check(slide.holdDeadline == nil, "sliding to a plain button clears the deadline")
+            check(slide.holdElapsed(allowHold: true, now: 51) == nil, "buttons without a hold action never fire")
+            check(slide.lift(allowHold: true, now: 51) == .shortcut(.more), "slide-then-lift fires the newest primary action")
+
+            // Layout changes cancel a pending hold.
+            _ = slide.update(id: 1, hit: .shortcut(key), now: 60)
+            slide.cancelForLayoutChange(contactDown: true)
+            check(slide.holdElapsed(allowHold: true, now: 61) == nil, "a layout change cancels the pending hold")
+            check(slide.lift(allowHold: true, now: 61) == nil, "a layout change keeps the lift quiet")
+            _ = slide.update(id: 1, hit: .shortcut(key), now: 70)
+            check(slide.holdElapsed(allowHold: true, now: 70.5) == .shortcut(held),
+                  "a fresh press after the cancellation holds again")
+        }
+
+        // Scene presses and status taps never expose a hold deadline.
+        let sceneAction = DuoHardwareBarAction.scene(index: 0, revision: 9)
+        var scene = DuoBarTouchPress()
+        _ = scene.update(id: 3, hit: sceneAction, now: 70)
+        check(scene.holdElapsed(allowHold: true, now: 71) == nil, "scene presses never fire a hold action")
+        check(scene.holdDeadline == nil, "scene presses expose no hold deadline")
+        var status = DuoBarTouchPress()
+        _ = status.update(id: 3, hit: .statusClock, now: 80)
+        check(status.holdDeadline == nil, "status taps expose no hold deadline")
+        var idle = DuoBarTouchPress()
+        check(idle.holdDeadline == nil, "an idle press exposes no hold deadline")
+        check(idle.holdElapsed(allowHold: true, now: 1) == nil, "an idle press never fires")
     }
 
     private static func testLandscapeAndWifiHelpers() {
@@ -266,6 +435,18 @@ struct SideDockCoreTest {
             check(OPDDockIndicators.load(from: defaults) == indicators, "persist each indicator independently")
             check(indicators.showsGauge == (indicators.wifi || indicators.battery), "showsGauge reflects wifi/battery")
         }
+    }
+
+    private static func testPointerRelease() {
+        check(DuoHardwareBarAction.shortcut(.more).exitsMousePointerModeOnDesktop,
+              "More releases the pointer for native panel interaction")
+        check(DuoHardwareBarAction.statusWifi.exitsMousePointerModeOnDesktop
+              && DuoHardwareBarAction.statusBattery.exitsMousePointerModeOnDesktop
+              && DuoHardwareBarAction.statusClock.exitsMousePointerModeOnDesktop,
+              "status popups release virtual pointer to desktop")
+        check(!DuoHardwareBarAction.shortcut(.keyboard).exitsMousePointerModeOnDesktop
+              && !DuoHardwareBarAction.shortcut(.touchMode).exitsMousePointerModeOnDesktop,
+              "in-bar toggles keep virtual pointer inside the bar")
     }
 
     private static func testSerialLatestTaskGate() async {

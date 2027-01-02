@@ -143,6 +143,41 @@ enum DuoDesktopButton: String, CaseIterable, Hashable, Sendable {
     }
 }
 
+/// A frame binds each symbol to a slot and a single focus revision. The controller
+/// alone owns the actual commands and revalidates the revision at dispatch.
+struct DuoBarScene: Equatable, Sendable {
+    static let maxActions = 3
+    let revision: UInt64
+    let symbols: [String]
+
+    var actions: [DuoHardwareBarAction] {
+        symbols.indices.prefix(Self.maxActions).map { .scene(index: $0, revision: revision) }
+    }
+}
+
+enum DuoHardwareBarAction: Hashable, Sendable {
+    case scene(index: Int, revision: UInt64)
+    case shortcut(DuoDesktopButton)
+    case statusClock
+    case statusWifi
+    case statusBattery
+
+    /// Popup-opening desktop actions release the virtual pointer back to the main screen
+    /// so the user can interact with the newly opened menu or popover immediately.
+    var exitsMousePointerModeOnDesktop: Bool {
+        switch self {
+        case .scene, .statusClock, .statusWifi, .statusBattery:
+            return true
+        case .shortcut(let btn):
+            switch btn {
+            case .keyboard, .touchMode:
+                return false
+            default: return true
+            }
+        }
+    }
+}
+
 /// Cancel the local authorization prompt if its console session ends.
 final class OPDBarAuthorization: @unchecked Sendable {
     private let lock = NSLock()
@@ -200,6 +235,215 @@ struct DuoBarRequestState {
     mutating func readFailed() -> Int {
         retryDelay = min(30, max(2, retryDelay * 2))
         return retryDelay
+    }
+}
+
+/// Only the current presentation window may release a pending redraw.
+struct DuoPresentationQueue {
+    private(set) var generation: UInt64 = 0
+    private(set) var scheduled = false
+    private(set) var layoutChanged = false
+    private var busyRetries = 0
+    private(set) var waitingForLatch = false
+
+    mutating func submitted() {
+        busyRetries = 0
+        waitingForLatch = layoutChanged
+    }
+
+    mutating func retryBusyFrame() -> Bool {
+        guard busyRetries < 4 else { return false }
+        busyRetries += 1
+        return true
+    }
+
+    mutating func enqueue(layoutChanged: Bool) {
+        if layoutChanged { waitingForLatch = false }
+        self.layoutChanged = self.layoutChanged || layoutChanged
+    }
+
+    mutating func schedule() -> UInt64 {
+        scheduled = true
+        return generation
+    }
+
+    mutating func dequeue(_ ticket: UInt64) -> Bool {
+        guard scheduled, ticket == generation else { return false }
+        scheduled = false
+        return true
+    }
+
+    mutating func invalidate() {
+        generation &+= 1
+        scheduled = false
+        busyRetries = 0
+        waitingForLatch = false
+        layoutChanged = false
+    }
+}
+
+/// Only one uninterrupted contact on a stable layout can issue a command.
+struct DuoBarTouchPress {
+    private var id: Int32?
+    private var waitingForLift = false
+    private var pressedRevision: UInt64 = 0
+    private var pressedAt: TimeInterval = 0
+    private(set) var action: DuoHardwareBarAction?
+
+    var hasContact: Bool { id != nil || waitingForLift }
+
+    static let holdInterval: TimeInterval = 0.5
+
+    /// Earliest time at which `holdElapsed(allowHold:now:)` could fire if the contact
+    /// stays put, so the host can arm one timer per press instead of polling.
+    var holdDeadline: TimeInterval? {
+        guard id != nil, !waitingForLift,
+              case .shortcut(let key)? = action, key.holdAction != nil else { return nil }
+        return pressedAt + Self.holdInterval
+    }
+
+    /// Fire the secondary action of a hold-capable button while the finger is still down.
+    /// Marks the press as consumed so the later `lift()` stays quiet (fires exactly once).
+    mutating func cancelIfDraggedOutside(_ hit: DuoHardwareBarAction?) {
+        if hasContact && action != hit { cancelForLayoutChange(contactDown: true) }
+    }
+
+    mutating func holdElapsed(allowHold: Bool, revision: UInt64 = 0,
+                              now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> DuoHardwareBarAction? {
+        guard allowHold, revision == pressedRevision, let deadline = holdDeadline, now >= deadline,
+              case .shortcut(let key) = action, let held = key.holdAction else { return nil }
+        waitingForLift = true
+        return .shortcut(held)
+    }
+
+    /// Return true when the pressed highlight needs to be redrawn.
+    mutating func update(id: Int32, hit: DuoHardwareBarAction?, revision: UInt64 = 0,
+                         contactCount: UInt32 = 1, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard !waitingForLift else { return false }
+        // A replacement finger can appear without an intervening empty frame.
+        guard contactCount == 1, self.id == nil || self.id == id else {
+            let wasPressed = action != nil
+            cancelForLayoutChange(contactDown: true)
+            return wasPressed
+        }
+        let started = self.id != nil
+        if !started { pressedRevision = revision }
+        self.id = id
+        guard action != hit else { return false }
+        // Sliding between fixed controls remains supported. A scene command
+        // must be pressed and released on the same slot and revision.
+        if started {
+            switch (action, hit) {
+            case (.scene?, _), (_, .scene?):
+                cancelForLayoutChange(contactDown: true)
+                return true
+            default: break
+            }
+        }
+        pressedAt = now
+        action = hit
+        return true
+    }
+
+    mutating func cancelForLayoutChange(contactDown: Bool) {
+        id = nil
+        action = nil
+        waitingForLift = contactDown
+    }
+
+    mutating func lift(revision: UInt64 = 0, allowHold: Bool = false,
+                      now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> DuoHardwareBarAction? {
+        defer { self = Self() }
+        guard pressedRevision == revision, !waitingForLift else { return nil }
+        if allowHold, now - pressedAt >= Self.holdInterval, case .shortcut(let key) = action, let held = key.holdAction {
+            return .shortcut(held)
+        }
+        return action
+    }
+}
+
+/// Pure orientation math shared by renderer and touch hit-testing.
+enum DuoHardwareOrientation {
+    /// Physical (1680 x barPx) -> logical bar canvas size in pixels.
+    static func logicalSize(panelW: Int, barPx: Int, rotationDeg: Int) -> (width: Int, height: Int) {
+        if duoIsLandscapeRotation(rotationDeg) {
+            return (barPx, panelW) // vertical bar on left (270) or right (90)
+        }
+        return (panelW, barPx) // horizontal bar on top (0) or bottom (180)
+    }
+
+    static func movePointer(_ point: CGPoint, delta: CGPoint, width: Int, height: Int,
+                            rotationDeg: Int) -> (position: CGPoint, exited: Bool) {
+        let x = point.x + delta.x
+        let y = point.y + delta.y
+        let maxX = CGFloat(width - 1)
+        let maxY = CGFloat(height - 1)
+        // Exit at the edge we clamp to. Even a sub-pixel step can cross it.
+        let exit: Bool
+        switch rotationDeg {
+        case 270: exit = x > maxX
+        case 90:  exit = x < 0
+        case 180: exit = y < 0
+        default:  exit = y > maxY
+        }
+        return (CGPoint(x: min(max(x, 0), maxX), y: min(max(y, 0), maxY)), exit)
+    }
+
+    /// Physical panel (px, py) inside y < barPx -> logical bar coordinates (lx, ly) with top-left origin.
+    static func physicalToLogical(px: Int, py: Int, panelW: Int, barPx: Int, rotationDeg: Int) -> CGPoint {
+        switch DuoDisplayTopologySignature.normalizeQuadrant(rotationDeg) {
+        case 270: // Landscape CCW: camera on LEFT (lx = py, ly = panelW - 1 - px)
+            return CGPoint(x: py, y: (panelW - 1) - px)
+        case 90:  // Landscape CW: camera on RIGHT (lx = barPx - 1 - py, ly = px)
+            return CGPoint(x: (barPx - 1) - py, y: px)
+        case 180: // Portrait upside-down: camera on BOTTOM
+            return CGPoint(x: (panelW - 1) - px, y: (barPx - 1) - py)
+        default:  // Portrait 0: camera on TOP
+            return CGPoint(x: px, y: py)
+        }
+    }
+
+    /// Rotate-copy a top-left-origin BGRA logical canvas into the physical (panelW x barPx) BGRA buffer.
+    static func blitLogicalToPhysical(
+        src: UnsafePointer<UInt32>,
+        dst: UnsafeMutablePointer<UInt32>,
+        panelW: Int,
+        barPx: Int,
+        rotationDeg: Int
+    ) {
+        switch DuoDisplayTopologySignature.normalizeQuadrant(rotationDeg) {
+        case 270:
+            // logical (lx in 0..<barPx, ly in 0..<panelW) -> physical px = panelW-1-ly, py = lx
+            let maxX = panelW - 1
+            for ly in 0..<panelW {
+                let srcRow = src.advanced(by: ly * barPx)
+                let px = maxX - ly
+                for lx in 0..<barPx {
+                    dst[lx * panelW + px] = srcRow[lx]
+                }
+            }
+        case 90:
+            // logical (lx in 0..<barPx, ly in 0..<panelW) -> physical px = ly, py = barPx-1-lx
+            let maxY = barPx - 1
+            for ly in 0..<panelW {
+                let srcRow = src.advanced(by: ly * barPx)
+                for lx in 0..<barPx {
+                    dst[(maxY - lx) * panelW + ly] = srcRow[lx]
+                }
+            }
+        case 180:
+            let maxX = panelW - 1
+            let maxY = barPx - 1
+            for ly in 0..<barPx {
+                let srcRow = src.advanced(by: ly * panelW)
+                let dstRow = dst.advanced(by: (maxY - ly) * panelW)
+                for lx in 0..<panelW {
+                    dstRow[maxX - lx] = srcRow[lx]
+                }
+            }
+        default:
+            dst.update(from: src, count: panelW * barPx)
+        }
     }
 }
 
