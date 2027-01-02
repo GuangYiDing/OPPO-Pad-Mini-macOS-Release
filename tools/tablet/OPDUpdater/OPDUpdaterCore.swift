@@ -12,7 +12,7 @@ public enum OPDUpdaterConstants {
     public static let githubRepo = "GuangYiDing/OPPO-Pad-Mini-macOS-Release"
     public static let githubReleasesAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases"
     public static let githubCommitsAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commits"
-    public static let updaterVersion = "2.3.0"
+    public static let updaterVersion = "2.4.0"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "NCZGHKR266"
