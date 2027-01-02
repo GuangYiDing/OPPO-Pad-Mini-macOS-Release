@@ -546,20 +546,41 @@ inline GoodixHbpHeader parseGoodixHbpHeader(
 
 // A reset cancels HID slots without sampling the panel. A real sample can
 // carry the same cancellation mask, so the mask alone cannot identify it.
-enum class TouchDelivery : uint8_t { Idle, Sample, CancelOnly };
+// When a reset/sleep occurs while the HID sink is disabled, cancelPending
+// defers cancellation so the first sample after re-enable cancels the old
+// gesture before handling the new frame.
+enum class TouchDelivery : uint8_t { Idle, Sample, CancelOnly, CancelThenSample };
 using TouchSink = void (*)(void *, TouchDelivery);
 
 struct TouchPublisher {
     uint32_t prevCount = 0;
     bool awaitingLift = false;
+    bool cancelPending = false;
 
-    TouchDelivery reset() {
+    TouchDelivery reset(bool sinkReady = true) {
         prevCount = 0;
         awaitingLift = true;
+        if (!sinkReady) {
+            cancelPending = true;
+            return TouchDelivery::Idle;
+        }
+        cancelPending = false;
         return TouchDelivery::CancelOnly;
     }
 
     TouchDelivery sample(uint32_t count, uint32_t cancelMask, uint32_t tracked, bool sinkReady = true) {
+        if (cancelPending) {
+            prevCount = count;
+            if (!sinkReady) return TouchDelivery::Idle;
+            cancelPending = false;
+            if (!count && (tracked || cancelMask)) {
+                return TouchDelivery::CancelOnly;
+            }
+            if (!count) {
+                awaitingLift = false;
+            }
+            return TouchDelivery::CancelThenSample;
+        }
         const bool publish = count || prevCount || cancelMask;
         prevCount = count;
         if (awaitingLift && !count && sinkReady) {

@@ -145,9 +145,12 @@ constexpr uint32_t kCancelTouch = 0xffffffffu;
 
 // A sampled frame may cancel individual slots and still report other fingers.
 // A reset has no second event, in particular no zero-contact release.
+// cancelBefore handles a deferred reset/sleep cancellation right before the
+// first sample after recovery.
 template <typename Push>
-static inline void dispatchBarTouch(uint32_t contacts, uint32_t cancelMask, bool cancelOnly, Push push) {
-    if (cancelOnly || cancelMask) push(kCancelTouch);
+static inline void dispatchBarTouch(uint32_t contacts, uint32_t cancelMask, bool cancelOnly,
+                                    Push push, bool cancelBefore = false) {
+    if (cancelOnly || cancelBefore || cancelMask) push(kCancelTouch);
     if (!cancelOnly) push(contacts);
 }
 
@@ -260,10 +263,30 @@ static inline uint32_t filterTouchFrameForMainScreen(
 }
 
 // A cancelled stream cannot become a tap. Ignore all contacts until a clean
-// lift, even if the user client is replaced during the gesture.
+// lift, even if the user client is replaced, hidden, or suspended with zero
+// samples in between.
 struct TouchStream {
     bool down = false;
     bool cancelled = false;
+    uint32_t seenHideGen = 0u;
+
+    // Record a sleep or visibility-loss edge even when zero touch samples arrive.
+    // Returns true if an active uncancelled press must emit a cancellation frame.
+    bool noteHidden(uint32_t hideGen) {
+        seenHideGen = hideGen;
+        if (down && !cancelled) {
+            cancelled = true;
+            return true;
+        }
+        return false;
+    }
+
+    // Check whether the hardware bar became invisible at least once since the
+    // last observed frame; if so, cancel any active press before handling input.
+    bool syncHideGen(uint32_t hideGen) {
+        if (hideGen == seenHideGen) return false;
+        return noteHidden(hideGen);
+    }
 
     bool advance(uint32_t &count, bool visible = true) {
         if (count == kCancelTouch && !down) return false;
@@ -284,6 +307,19 @@ struct TouchStream {
         return !cancelled;
     }
 };
+
+// Synchronize visibility-loss edges before advancing the stream so a same-client
+// resume after zero samples during sleep/hide never emits an ordinary lift.
+template <typename Emit>
+static inline void pushStreamFrame(TouchStream &stream, uint32_t count, bool visible,
+                                   uint32_t hideGen, Emit emit) {
+    if (stream.syncHideGen(hideGen)) emit(kCancelTouch);
+    const bool wasPressed = stream.down && !stream.cancelled;
+    if (stream.advance(count, visible)) {
+        if (!visible && wasPressed) count = kCancelTouch;
+        emit(count);
+    }
+}
 
 // Called with the ring locked. A gap discards the entire ambiguous batch.
 static inline bool nextTouch(const DuoBarTouchRing &ring, uint64_t cursor, DuoBarTouchFrame &frame) {
@@ -360,7 +396,9 @@ static inline uint32_t writeTouchRingFrame(
     return nextSeq;
 }
 
-static inline void resumeTouch(TouchStream &stream, DuoBarTouchRing &ring, uint32_t barPx) {
+static inline void resumeTouch(TouchStream &stream, DuoBarTouchRing &ring, uint32_t barPx,
+                               uint32_t hideGen = 0u) {
+    stream.seenHideGen = hideGen;
     stream.cancelled = stream.down;
     writeTouchRingFrame(&ring, stream.down ? kCancelTouch : 0u, nullptr, nullptr, nullptr, barPx, 0);
 }

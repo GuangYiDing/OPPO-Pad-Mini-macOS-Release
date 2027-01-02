@@ -65,6 +65,7 @@ extern volatile uint32_t vt_host_frames_decoded;   // qcom_iris/kernel/VtHost.cp
 void     opd2515_duobar_service_start(void);
 uint32_t opd2515_dpu_duo_bar_px(void);
 bool opd2515_dpu_duo_active(void);
+uint32_t opd2515_dpu_duo_hide_gen(void);
 bool     opd2515_dpu_duo_map_buffer(const uint64_t *pages, uint32_t count);
 bool     opd2515_dpu_duo_present(uint32_t bufIdx, bool enable);
 bool     opd2515_dpu_duo_buffer_ready(void);
@@ -302,6 +303,7 @@ struct DuoOverlayState {
     uint32_t curBufIdx = 0u;
     uint32_t flips = 0u;
     uint32_t faults = 0u;
+    uint32_t hideGen = 0u;
     uint32_t origCtlFetch = 0u;
     uint32_t origCtlPipe = 0u;
     uint32_t lmStageOff = 0x40u;
@@ -2095,9 +2097,15 @@ static void desktopGeometry() {
     gDir.duoGeomApplied = true;
 }
 
+static void duoMarkHiddenLocked(void) {
+    if (__atomic_exchange_n(&gDuo.hwActive, false, __ATOMIC_ACQ_REL)) {
+        __atomic_fetch_add(&gDuo.hideGen, 1u, __ATOMIC_RELEASE);
+    }
+}
+
 static void duoDisableOverlayLocked(void) {
     if ((!opd2515_dpu_duo_active() && !gDuo.restorePending) || !gDir.mdss) {
-        __atomic_store_n(&gDuo.hwActive, false, __ATOMIC_RELAXED);
+        duoMarkHiddenLocked();
         return;
     }
     const MdssUse use;
@@ -2112,7 +2120,7 @@ static void duoDisableOverlayLocked(void) {
         mmioWr32(gDir.mdss, kCtl0FlushOff, kDuoFlushAll);
         gDuo.savedOrig = false;
     }
-    __atomic_store_n(&gDuo.hwActive, false, __ATOMIC_RELAXED);
+    duoMarkHiddenLocked();
 }
 
 static bool duoApplyOverlayLocked(uint32_t bufIdx) {
@@ -2318,8 +2326,10 @@ static void flipsBack(const uint32_t *seen = nullptr) {
     }
     if (directSubmissionsOpen() && gDir.lastIova && (!seen || gDir.flipCount != *seen)) flipLocked(gDir.lastIova, gDir.lastStride);
     if (directSubmissionsOpen() && gDuo.wantEnabled && gDuo.mapped) {
-        if (gDuo.hwActive) gDuo.restorePending = true;
-        __atomic_store_n(&gDuo.hwActive, false, __ATOMIC_RELAXED);
+        if (__atomic_exchange_n(&gDuo.hwActive, false, __ATOMIC_ACQ_REL)) {
+            __atomic_fetch_add(&gDuo.hideGen, 1u, __ATOMIC_RELEASE);
+            gDuo.restorePending = true;
+        }
         (void)duoApplyOverlayLocked(gDuo.curBufIdx);
     } else if (directSubmissionsOpen() && gDuo.restorePending) {
         duoDisableOverlayLocked();
@@ -3235,6 +3245,10 @@ bool opd2515_dpu_duo_present(uint32_t bufIdx, bool enable) {
 // HID needs only the live overlay flag, without a display lock or MMIO.
 bool opd2515_dpu_duo_active(void) {
     return __atomic_load_n(&gDuo.hwActive, __ATOMIC_RELAXED);
+}
+
+uint32_t opd2515_dpu_duo_hide_gen(void) {
+    return __atomic_load_n(&gDuo.hideGen, __ATOMIC_ACQUIRE);
 }
 
 void opd2515_dpu_duo_get_stats(uint32_t outStats[6]) {

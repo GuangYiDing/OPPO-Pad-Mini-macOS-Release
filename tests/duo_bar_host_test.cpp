@@ -51,6 +51,148 @@ static void testResetWhileHeld() {
     deliver(publisher.reset(), 0, 0x1f);
     deliver(publisher.sample(1, 0, 1), 1, 0);
     CHECK(ring.writeSeq == 6 && ring.frames[6].count == 1, "an idle reset cannot swallow a new press");
+
+    // Regression 1: GT9966 reset while HID sink is disabled (sinkReady=false).
+    // Must retain cancelPending across disabled frames, cancel the old press
+    // before the first enabled frame, and only re-arm after a true clean zero.
+    {
+        // 1a. First enabled frame after HID-off reset is a clean zero contact.
+        opd2515_touch::TouchPublisher pub;
+        TouchStream st;
+        DuoBarTouchRing r = {};
+        initTouchRing(&r);
+        auto push = [&](TouchDelivery d, uint32_t c, uint32_t cm) {
+            if (d == TouchDelivery::Idle) return;
+            const bool cancelOnly = (d == TouchDelivery::CancelOnly);
+            const bool cancelBefore = (d == TouchDelivery::CancelThenSample);
+            dispatchBarTouch(c, cm, cancelOnly, [&](uint32_t n) {
+                if (st.advance(n)) writeTouchRingFrame(&r, n, nullptr, nullptr, nullptr, 120, 0);
+            }, cancelBefore);
+        };
+        push(pub.sample(1, 0, 1, true), 1, 0);
+        CHECK(r.writeSeq == 1 && r.frames[1].count == 1 && !r.frames[1].contacts[0].reserved, "press before HID off");
+        CHECK(pub.reset(false) == TouchDelivery::Idle && pub.cancelPending, "HID-off reset defers cancellation");
+        CHECK(pub.sample(0, 0, 0, false) == TouchDelivery::Idle && pub.cancelPending,
+              "disabled zero sample must not consume deferred cancellation");
+        push(pub.sample(0, 0, 0, true), 0, 0);
+        CHECK(r.writeSeq == 3 && r.frames[2].contacts[0].reserved == 1u &&
+              r.frames[3].count == 0u && !r.frames[3].contacts[0].reserved && !st.down,
+              "HID-off reset emits cancellation before zero-contact lift and re-arms");
+        push(pub.sample(1, 0, 1, true), 1, 0);
+        CHECK(r.writeSeq == 4 && r.frames[4].count == 1u, "fresh press works after clean zero re-arm");
+
+        // 1b. First enabled frame after HID-off reset is finger still held down.
+        opd2515_touch::TouchPublisher pubHeld;
+        TouchStream stHeld;
+        DuoBarTouchRing rHeld = {};
+        initTouchRing(&rHeld);
+        auto pushHeld = [&](TouchDelivery d, uint32_t c, uint32_t cm) {
+            if (d == TouchDelivery::Idle) return;
+            const bool cancelOnly = (d == TouchDelivery::CancelOnly);
+            const bool cancelBefore = (d == TouchDelivery::CancelThenSample);
+            dispatchBarTouch(c, cm, cancelOnly, [&](uint32_t n) {
+                if (stHeld.advance(n)) writeTouchRingFrame(&rHeld, n, nullptr, nullptr, nullptr, 120, 0);
+            }, cancelBefore);
+        };
+        pushHeld(pubHeld.sample(1, 0, 1, true), 1, 0);
+        CHECK(pubHeld.reset(false) == TouchDelivery::Idle, "HID-off reset while held defers cancel");
+        pushHeld(pubHeld.sample(1, 0, 1, true), 1, 0);
+        CHECK(rHeld.writeSeq == 2 && rHeld.frames[2].contacts[0].reserved == 1u && stHeld.down && stHeld.cancelled,
+              "HID-off reset cancels held press on first enabled frame and inhibits contact");
+        pushHeld(pubHeld.sample(0, 0, 1, true), 0, 0);
+        CHECK(rHeld.writeSeq == 2 && stHeld.cancelled,
+              "debouncing/tracked finger after HID-off reset cannot re-arm");
+        pushHeld(pubHeld.sample(0, 0, 0, true), 0, 0);
+        CHECK(rHeld.writeSeq == 3 && rHeld.frames[3].count == 0u && !stHeld.down,
+              "true zero sample re-arms after HID-off held reset");
+        pushHeld(pubHeld.sample(1, 0, 1, true), 1, 0);
+        CHECK(rHeld.writeSeq == 4 && rHeld.frames[4].count == 1u, "next press succeeds after true zero");
+
+        // 1c. First enabled frame after HID-off reset has count=0 but tracked=1.
+        opd2515_touch::TouchPublisher pubDeb;
+        TouchStream stDeb;
+        DuoBarTouchRing rDeb = {};
+        initTouchRing(&rDeb);
+        auto pushDeb = [&](TouchDelivery d, uint32_t c, uint32_t cm) {
+            if (d == TouchDelivery::Idle) return;
+            const bool cancelOnly = (d == TouchDelivery::CancelOnly);
+            const bool cancelBefore = (d == TouchDelivery::CancelThenSample);
+            dispatchBarTouch(c, cm, cancelOnly, [&](uint32_t n) {
+                if (stDeb.advance(n)) writeTouchRingFrame(&rDeb, n, nullptr, nullptr, nullptr, 120, 0);
+            }, cancelBefore);
+        };
+        pushDeb(pubDeb.sample(1, 0, 1, true), 1, 0);
+        (void)pubDeb.reset(false);
+        pushDeb(pubDeb.sample(0, 0, 1, true), 0, 0);
+        CHECK(rDeb.writeSeq == 2 && rDeb.frames[2].contacts[0].reserved == 1u && stDeb.down && stDeb.cancelled,
+              "tracked zero after HID-off reset cancels press without re-arming");
+        pushDeb(pubDeb.sample(1, 0, 1, true), 1, 0);
+        CHECK(rDeb.writeSeq == 2 && stDeb.cancelled, "still inhibited until clean zero");
+        pushDeb(pubDeb.sample(0, 0, 0, true), 0, 0);
+        CHECK(rDeb.writeSeq == 3 && rDeb.frames[3].count == 0u && !stDeb.down, "clean zero re-arms");
+    }
+
+    // Regression 2: Zero touch samples while Duo bar is hidden/faulted or asleep,
+    // followed by same-client recovery (first sample zero-contact vs still held).
+    {
+        // 2a. Hidden/faulted (hideGen increments) with zero samples, same client resumes, first sample is 0.
+        TouchStream st;
+        DuoBarTouchRing r = {};
+        initTouchRing(&r);
+        auto emit = [&](uint32_t n) { writeTouchRingFrame(&r, n, nullptr, nullptr, nullptr, 120, 0); };
+        uint32_t hideGen = 0u;
+        pushStreamFrame(st, 1u, true, hideGen, emit);
+        CHECK(r.writeSeq == 1u && r.frames[1].count == 1u && !r.frames[1].contacts[0].reserved,
+              "initial Duo bar press before hide");
+        // Hardware overlay drops out (e.g. DPU fault or panel sleep) and recovers with zero touch samples in between.
+        ++hideGen;
+        // Same client receives first valid sample = 0 while bar is visible again.
+        pushStreamFrame(st, 0u, true, hideGen, emit);
+        CHECK(r.writeSeq == 3u && r.frames[2].contacts[0].reserved == 1u &&
+              r.frames[3].count == 0u && !r.frames[3].contacts[0].reserved && !st.down,
+              "same-client resume with zero sample cancels pre-hide press before lifting");
+        pushStreamFrame(st, 1u, true, hideGen, emit);
+        CHECK(r.writeSeq == 4u && r.frames[4].count == 1u, "next tap allowed after true zero sample");
+
+        // 2b. Hidden/faulted with zero samples, same client resumes, finger is still held down (count=1).
+        TouchStream stHeld;
+        DuoBarTouchRing rHeld = {};
+        initTouchRing(&rHeld);
+        auto emitHeld = [&](uint32_t n) { writeTouchRingFrame(&rHeld, n, nullptr, nullptr, nullptr, 120, 0); };
+        hideGen = 0u;
+        pushStreamFrame(stHeld, 1u, true, hideGen, emitHeld);
+        ++hideGen; // invisible -> visible with zero samples
+        pushStreamFrame(stHeld, 1u, true, hideGen, emitHeld);
+        CHECK(rHeld.writeSeq == 2u && rHeld.frames[2].contacts[0].reserved == 1u &&
+              stHeld.down && stHeld.cancelled,
+              "same-client resume while still held cancels old press and suppresses held frame");
+        pushStreamFrame(stHeld, 1u, true, hideGen, emitHeld);
+        CHECK(rHeld.writeSeq == 2u && stHeld.cancelled, "continued hold stays suppressed");
+        pushStreamFrame(stHeld, 0u, true, hideGen, emitHeld);
+        CHECK(rHeld.writeSeq == 3u && rHeld.frames[3].count == 0u && !stHeld.down,
+              "true zero sample after held resume re-arms stream");
+        pushStreamFrame(stHeld, 1u, true, hideGen, emitHeld);
+        CHECK(rHeld.writeSeq == 4u && rHeld.frames[4].count == 1u, "new press works after lift");
+
+        // 2c. Explicit sleep edge notification (noteHidden) with zero samples, same client resumes.
+        TouchStream stSleep;
+        DuoBarTouchRing rSleep = {};
+        initTouchRing(&rSleep);
+        auto emitSleep = [&](uint32_t n) { writeTouchRingFrame(&rSleep, n, nullptr, nullptr, nullptr, 120, 0); };
+        hideGen = 5u;
+        stSleep.seenHideGen = hideGen;
+        pushStreamFrame(stSleep, 1u, true, hideGen, emitSleep);
+        CHECK(stSleep.noteHidden(hideGen), "sleep edge cancels active uncancelled press immediately");
+        emitSleep(kCancelTouch);
+        CHECK(!stSleep.noteHidden(hideGen), "duplicate sleep cancel is idempotent");
+        // Wake with zero samples during sleep; first sample is 0 -> ends cancelled gesture, no tap.
+        pushStreamFrame(stSleep, 0u, true, hideGen, emitSleep);
+        CHECK(rSleep.writeSeq == 3u && rSleep.frames[2].contacts[0].reserved == 1u &&
+              rSleep.frames[3].count == 0u && !stSleep.down,
+              "wake after sleep cancel finishes cancelled press cleanly");
+        pushStreamFrame(stSleep, 1u, true, hideGen, emitSleep);
+        CHECK(rSleep.writeSeq == 4u && rSleep.frames[4].count == 1u, "new press after sleep+lift works");
+    }
 }
 
 int main() {

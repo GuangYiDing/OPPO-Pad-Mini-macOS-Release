@@ -89,6 +89,7 @@ volatile uint64_t opd2515_touch_capture_abs = 0;
 volatile uint32_t opd2515_touch_max_x = 1680;
 volatile uint32_t opd2515_touch_max_y = 2520;
 static volatile uint32_t gTouchSleeping = 0;
+static volatile uint32_t gTouchSleepCancel = 0;
 // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen (Opd2515TouchTap.h).
 volatile uint32_t opd2515_touch_tap_wake = 1u;   // s6 tune touch.wake
 // Without that the controller sleeps while the screen is dark; 0 = it is only not read.
@@ -102,6 +103,9 @@ static void tapLineFell(void) {                  // primary interrupt, arm or re
 // The last core asks before it waits: the line fell, but the touch thread did not get to run any more.
 int opd2515_touch_tap_pending(void) { return __atomic_load_n(&gTapLine, __ATOMIC_ACQUIRE) != __atomic_load_n(&gTapDone, __ATOMIC_ACQUIRE) ? 1 : 0; }
 void opd2515_touch_set_sleep(int sleep) {
+    if (sleep) {
+        __atomic_store_n(&gTouchSleepCancel, 1u, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
     if (!sleep) thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)));   // tapWait()
 }
@@ -2286,6 +2290,7 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
             opd2515_touch_hid_stylus(0u, lastPenX, lastPenY, 0u, 0, 0, resetAbs);
         }
         // Cancel any active HID touch slots immediately so an IC/WDT reset never leaves a stuck finger.
+        // If HID is currently closed, TouchPublisher retains cancelPending until the first sample after re-enable.
         opd2515_touch_seq = opd2515_touch_seq + 1u;
         __asm__ volatile("dmb ish" ::: "memory");
         opd2515_touch_capture_abs = resetAbs;
@@ -2294,11 +2299,11 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
         __asm__ volatile("dmb ish" ::: "memory");
         opd2515_touch_seq = opd2515_touch_seq + 1u;
         gLastCnt = 0u;
-        const auto delivery = s->publisher.reset();
-        if (gHidEnable && native_legacy_retirement_calls > 0) {
-            if (auto sink = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
-                sink(gTouchHidCtx, delivery);
-            }
+        const bool hidEnabled = gHidEnable && native_legacy_retirement_calls > 0;
+        const auto sink = hidEnabled ? __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE) : nullptr;
+        const auto delivery = s->publisher.reset(sink != nullptr);
+        if (sink && delivery != opd2515_touch::TouchDelivery::Idle) {
+            sink(gTouchHidCtx, delivery);
         }
         return true;
     }
@@ -2571,8 +2576,38 @@ void touchBringupThread(void *, wait_result_t) {
     // SPI thread. Keep console and stylus scratch off the main stack frame.
     uint32_t moveSeq = 0;
     bool desktopRecalDone = false;
+    auto cancelPendingSleepTouch = [s]() {
+        if (__atomic_exchange_n(&gTouchSleepCancel, 0u, __ATOMIC_ACQ_REL) == 0u) return;
+        const uint64_t cancelAbs = mach_absolute_time();
+        const bool hadStylus = gStylusFilter.active || gStylusLastInR != 0u || gStylusLastTip != 0u;
+        const uint16_t lastPenX = static_cast<uint16_t>(gStylusLastX);
+        const uint16_t lastPenY = static_cast<uint16_t>(gStylusLastY);
+        opd2515_touch::resetHbpTracks(s->hbp);
+        gStylusFilter.reset();
+        gStylusLastInR = 0u;
+        gStylusLastTip = 0u;
+        const bool hidEnabled = gHidEnable && native_legacy_retirement_calls > 0;
+        if (hadStylus && hidEnabled) {
+            gStylusEmitCnt = gStylusEmitCnt + 1u;
+            opd2515_touch_hid_stylus(0u, lastPenX, lastPenY, 0u, 0, 0, cancelAbs);
+        }
+        opd2515_touch_seq = opd2515_touch_seq + 1u;
+        __asm__ volatile("dmb ish" ::: "memory");
+        opd2515_touch_capture_abs = cancelAbs;
+        opd2515_touch_count = 0u;
+        opd2515_touch_cancel_mask = 0x1fu;
+        __asm__ volatile("dmb ish" ::: "memory");
+        opd2515_touch_seq = opd2515_touch_seq + 1u;
+        gLastCnt = 0u;
+        const auto sink = hidEnabled ? __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE) : nullptr;
+        const auto delivery = s->publisher.reset(sink != nullptr);
+        if (sink && delivery != opd2515_touch::TouchDelivery::Idle) {
+            sink(gTouchHidCtx, delivery);
+        }
+    };
     for (;;) {
         if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
+            cancelPendingSleepTouch();
             if (opd2515_touch_tap_wake == 0u && opd2515_touch_dark_sleep == 0u && s->tap.is == opd2515_touch::kRunning) {
                 IOSleep(200);
                 continue;
@@ -2581,6 +2616,7 @@ void touchBringupThread(void *, wait_result_t) {
             tapWait(*s);
             continue;
         }
+        cancelPendingSleepTouch();
         tapLit(*s);
         if (s->tap.is != opd2515_touch::kRunning) {   // it does not answer: nothing to read, the next look resets it again
             IOSleep(4);

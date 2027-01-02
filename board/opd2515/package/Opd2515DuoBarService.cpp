@@ -32,10 +32,18 @@ extern uint32_t opd2515_dpu_duo_bar_px(void);
 extern bool opd2515_dpu_duo_map_buffer(const uint64_t *pages, uint32_t count);
 extern bool opd2515_dpu_duo_buffer_ready(void);
 extern bool opd2515_dpu_duo_active(void);
+extern uint32_t opd2515_dpu_duo_hide_gen(void);
 extern bool opd2515_dpu_duo_present(uint32_t bufIdx, bool enable);
 extern void opd2515_dpu_duo_get_stats(uint32_t outStats[6]);
 extern void opd2515_duobar_service_start(void);
-extern void opd2515_duobar_push_touch(uint32_t count, const int32_t *xs, const int32_t *ys,
+extern void opd2515_duobar_cancel_touch(void);
+extern void opd2515_duobar_cancel_touch(void) {
+    Opd2515DuoBarService *svc = __atomic_load_n(&gDuoSvc, __ATOMIC_ACQUIRE);
+    if (!svc) return;
+    svc->cancelTouch();
+}
+
+void opd2515_duobar_push_touch(uint32_t count, const int32_t *xs, const int32_t *ys,
                                       const int32_t *ids, uint64_t timestampUs);
 extern void __GLOBAL__sub_I_Opd2515DuoBarService_cpp(void)
     __asm__("__GLOBAL__sub_I_Opd2515DuoBarService.cpp");
@@ -81,6 +89,7 @@ public:
     void free() override;
     bool ensureSmmuMappedLocked();
     IOReturn presentLocked(Opd2515DuoBarUserClient *client, uint32_t bufIdx, bool enable);
+    void cancelTouch();
     void pushTouch(uint32_t count, const int32_t *xs, const int32_t *ys,
                    const int32_t *ids, uint64_t timestampUs);
 };
@@ -186,8 +195,14 @@ bool Opd2515DuoBarService::ensureSmmuMappedLocked() {
 IOReturn Opd2515DuoBarService::presentLocked(Opd2515DuoBarUserClient *client, uint32_t bufIdx, bool enable) {
     if (!enable) {
         if (activeClient != client) return kIOReturnNotPermitted;
+        if (stream.noteHidden(opd2515_dpu_duo_hide_gen())) {
+            const uint32_t seq = opd2515_duo::writeTouchRingFrame(
+                client->touchRing, opd2515_duo::kCancelTouch, nullptr, nullptr, nullptr, barPx, 0);
+            client->sendTouchNotify(seq, opd2515_duo::kCancelTouch);
+        }
         activeClient = nullptr;
         (void)opd2515_dpu_duo_present(0u, false);
+        stream.seenHideGen = opd2515_dpu_duo_hide_gen();
         return kIOReturnSuccess;
     }
     if (!opd2515_dpu_duo_buffer_ready()) return kIOReturnBusy;
@@ -202,27 +217,44 @@ IOReturn Opd2515DuoBarService::presentLocked(Opd2515DuoBarUserClient *client, ui
     cleanDcache(dst, bytes);
     if (!opd2515_dpu_duo_present(slot, true)) return kIOReturnNotReady;
     scanSlot = slot;
+    const uint32_t hideGen = opd2515_dpu_duo_hide_gen();
     if (activeClient != client) {
-        opd2515_duo::resumeTouch(stream, *client->touchRing, barPx);
+        opd2515_duo::resumeTouch(stream, *client->touchRing, barPx, hideGen);
         if (activeClient) activeClient->closed = true;
         activeClient = client;
+    } else if (stream.syncHideGen(hideGen)) {
+        const uint32_t seq = opd2515_duo::writeTouchRingFrame(
+            client->touchRing, opd2515_duo::kCancelTouch, nullptr, nullptr, nullptr, barPx, 0);
+        client->sendTouchNotify(seq, opd2515_duo::kCancelTouch);
     }
     return kIOReturnSuccess;
+}
+
+void Opd2515DuoBarService::cancelTouch() {
+    IOLockLock(lock);
+    if (stream.noteHidden(opd2515_dpu_duo_hide_gen()) && activeClient) {
+        const uint32_t seq = opd2515_duo::writeTouchRingFrame(
+            activeClient->touchRing, opd2515_duo::kCancelTouch, nullptr, nullptr, nullptr, barPx, 0);
+        activeClient->sendTouchNotify(seq, opd2515_duo::kCancelTouch);
+    }
+    IOLockUnlock(lock);
 }
 
 void Opd2515DuoBarService::pushTouch(uint32_t count, const int32_t *xs, const int32_t *ys,
                                      const int32_t *ids, uint64_t timestampUs) {
     IOLockLock(lock);
     const bool visible = opd2515_dpu_duo_active();
-    const bool wasPressed = stream.down && !stream.cancelled;
-    if (stream.advance(count, visible) && activeClient) {
-        if (!visible && wasPressed) count = opd2515_duo::kCancelTouch;
+    const uint32_t hideGen = opd2515_dpu_duo_hide_gen();
+    opd2515_duo::pushStreamFrame(stream, count, visible, hideGen, [&](uint32_t emitted) {
+        if (!activeClient) return;
+        const bool isCancel = (emitted == opd2515_duo::kCancelTouch);
         const uint32_t seq = opd2515_duo::writeTouchRingFrame(
-            activeClient->touchRing, count, xs, ys, ids, barPx, timestampUs);
+            activeClient->touchRing, emitted, isCancel ? nullptr : xs, isCancel ? nullptr : ys,
+            isCancel ? nullptr : ids, barPx, isCancel ? 0u : timestampUs);
         // Zero-timeout send. Port replacement and close use the same lock, so
         // this send right remains live through the Mach copy-send operation.
-        activeClient->sendTouchNotify(seq, count);
-    }
+        activeClient->sendTouchNotify(seq, emitted);
+    });
     IOLockUnlock(lock);
 }
 
@@ -492,6 +524,12 @@ void opd2515_duobar_service_start(void) {
         __atomic_store_n(&gDuoSvcStarted, 0u, __ATOMIC_RELEASE);
         sm8845_usbcon_printf("[duobar] cannot start worker\r\n");
     }
+}
+
+void opd2515_duobar_cancel_touch(void) {
+    Opd2515DuoBarService *svc = __atomic_load_n(&gDuoSvc, __ATOMIC_ACQUIRE);
+    if (!svc) return;
+    svc->cancelTouch();
 }
 
 void opd2515_duobar_push_touch(uint32_t count, const int32_t *xs, const int32_t *ys,

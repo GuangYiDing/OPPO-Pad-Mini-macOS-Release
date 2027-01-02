@@ -1790,6 +1790,7 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
 
 void dispatchTouchSink(void *, opd2515_touch::TouchDelivery delivery) {
     const bool cancelOnly = delivery == opd2515_touch::TouchDelivery::CancelOnly;
+    const bool cancelBefore = delivery == opd2515_touch::TouchDelivery::CancelThenSample;
     uint32_t count = 0;
     uint32_t cancelMask = 0u;
     uint64_t captureAbs = 0ULL;
@@ -1848,7 +1849,7 @@ void dispatchTouchSink(void *, opd2515_touch::TouchDelivery delivery) {
                 regions.reject(rejected);
                 opd2515_duo::dispatchBarTouch(count ? 2u : 0u, 0u, cancelOnly, [](uint32_t n) {
                     opd2515_duobar_push_touch(n, nullptr, nullptr, nullptr, 0);
-                });
+                }, cancelBefore);
             }
             (void)opd2515_touch::pointerFirst(gPointerFirst, count, false);   // the finger may lift meanwhile
             return;
@@ -1859,6 +1860,10 @@ void dispatchTouchSink(void *, opd2515_touch::TouchDelivery delivery) {
     // Partition physical samples once, before keyboard rects, gestures, pointer
     // or trackpad dispatch. The output compacts in place, always toward index 0.
     const bool hadContacts = count != 0u;
+    if (cancelBefore) {
+        regions.reject(0u);
+        dispatchTouchFrameInternal(0u, nullptr, nullptr, nullptr, nullptr, hidNowMs(), captureAbs, nullptr, nullptr, 0x1fu);
+    }
     const uint32_t bar = opd2515_dpu_duo_bar_px();
     if (bar != 0u) {
         uint32_t desktop = 0, strip = 0;
@@ -1880,7 +1885,7 @@ void dispatchTouchSink(void *, opd2515_touch::TouchDelivery delivery) {
         const uint32_t contacts = (desktop || regions.blocked) ? 2u : n;
         opd2515_duo::dispatchBarTouch(contacts, cancelMask, cancelOnly, [&](uint32_t emitted) {
             opd2515_duobar_push_touch(emitted, bx, by, bid, ns / 1000u);
-        });
+        }, cancelBefore);
     }
     dispatchTouchFrameInternal(count, xs, ys, ids, ws, hidNowMs(), captureAbs, ew, eh, cancelMask);
     if (hadContacts) {
