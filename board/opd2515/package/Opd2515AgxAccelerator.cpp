@@ -210,6 +210,7 @@ bool
 AGXAccelerator::start(IOService * provider)
 {
 	OSString * plugin, * pluginClass;
+	OSObject * vendor;
 	const OSMetaClass * base = gMeta->getSuperClass();
 	const OSSymbol * kext = base != NULL ? base->getKmodName() : NULL;
 
@@ -222,6 +223,11 @@ AGXAccelerator::start(IOService * provider)
 	/* Read without a look whether it is there (PyTorch crashed: yzddmr6's OnePlus Pad port, fafeaa676). Four colour caches in two
 	 * slices (Mesa, freedreno_devices.py), and as many shader processors as colour caches (freedreno_dev_info.py). */
 	setProperty("gpu-core-count", 4, 32);
+	/* A Mac's own GPU names its maker on this entry itself, and only its maker (ANGLE, SystemInfo_macos.mm; ioreg of an M1 Max).
+	 * A program that does not ask the parents too found none here. The provider's value; iceagx_pciid=0 leaves both out. */
+	if ((vendor = provider->getProperty("vendor-id")) != NULL) {
+		setProperty("vendor-id", vendor);
+	}
 	plugin = OSDynamicCast(OSString, getProperty("MetalPluginName"));
 	pluginClass = OSDynamicCast(OSString, getProperty("MetalPluginClassName"));
 	registerService();
@@ -5188,6 +5194,7 @@ agx_accelerator_publish(const char * why)
 		 * (hakios_iceland_gpu.c chip_id, 0x44050a31 here; Dawn's mask 0xff000000: 0x44, Adreno 8xx), left out while it is 0
 		 * (no GPU: iceagx=1). Set before registerService, so the accelerator never exists without them; no Apple identity.
 		 * iceagx_pciid=0 leaves both out (default 1, as piano ships it).
+		 * AGXAccelerator::start() copies the vendor to the accelerator itself.
 		 */
 		uint32_t pciid = 1, chip = 0;
 		uint64_t gmem, trap, start, size;
