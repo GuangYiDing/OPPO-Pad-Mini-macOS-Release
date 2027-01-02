@@ -22,11 +22,13 @@ import json
 import os
 import plistlib
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -233,8 +235,11 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
             busy = subprocess.run(cmd, env=env, capture_output=True, timeout=15)
             self.assertNotEqual(busy.returncode, 0)
             self.assertIn("Updater busy", json.loads(busy.stdout)["detail"])
-            for command in ("status", "check"):
-                # Both commands can mount the ESP. Reject before probing it.
+            commands = ["status", "check"]
+            if os.geteuid() != 0:  # A broken lock must never install into the test host.
+                commands.append("install-daemon")
+            for command in commands:
+                # Reject before probing the ESP or replacing a busy service.
                 rc, result = self._run_updater([command, "--json"], dict(
                     env, OPD_OTA_MOCK_ESP_DIR=str(self.td), OPD_OTA_GITHUB_API="http://127.0.0.1:1"))
                 self.assertNotEqual(rc, 0)
@@ -400,6 +405,68 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         self.assertEqual(res["data"]["maxFailures"], 2)
         self.assertIsNotNone(res["data"]["pendingCommit"])
 
+        # A daemon restart on the staging boot must leave the pending kit intact.
+        pending = res["data"]["pendingCommit"]
+        rc, resumed = self._run_updater(["commit-pending", "--json"], base_env)
+        self.assertEqual(rc, 0, resumed)
+        self.assertEqual(resumed["data"]["action"], "deferred")
+        self.assertTrue(Path(pending["pendingDir"]).is_dir())
+        rc, current = self._run_updater(["status", "--json"], base_env)
+        self.assertEqual(rc, 0, current)
+        self.assertEqual(current["data"]["pendingCommit"], pending)
+
+        # A previous activation can still be outstanding when the new kit is staged.
+        state_path = support_dir / "state.json"
+        state = json.loads(state_path.read_text())
+        state["pendingReload"] = ["OPDTouchControl"]
+        state_path.write_text(json.dumps(state))
+        with tempfile.TemporaryDirectory(dir="/tmp") as ipc_dir:
+            socket_path = Path(ipc_dir) / "test.sock"
+            with (support_dir / "mutation.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                daemon = subprocess.Popen(
+                    [str(self.bin_path), "daemon", "--socket", str(socket_path)],
+                    env=dict(os.environ, **base_env), stderr=subprocess.PIPE, text=True,
+                )
+                try:
+                    time.sleep(0.5)
+                    self.assertIsNone(daemon.poll())
+                    self.assertFalse(socket_path.exists())
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    deadline = time.monotonic() + 20
+                    while True:
+                        self.assertIsNone(daemon.poll())
+                        try:
+                            with socket.socket(socket.AF_UNIX) as client:
+                                client.settimeout(5)
+                                client.connect(str(socket_path))
+                            break
+                        except (FileNotFoundError, ConnectionRefusedError):
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.05)
+                finally:
+                    daemon.terminate()
+                    _, log = daemon.communicate(timeout=10)
+                self.assertIn("startup commit-pending -> deferred", log)
+                resumed_state = json.loads(state_path.read_text())
+                self.assertFalse(resumed_state.get("pendingReload"))
+                self.assertEqual(resumed_state["pendingCommit"], pending)
+
+        # A previous trip or a cleared boot guard can persist through staging.
+        legacy = json.loads(state_path.read_text())
+        legacy["pendingCommit"].pop("stagedBootSession", None)
+        state_path.write_text(json.dumps(legacy))
+        for guard_state in ("state=valid slot=stable tripped=1", "state=empty slot=none tripped=0"):
+            env = dict(base_env, OPD_OTA_MOCK_BOOT_GUARD="sdam=1 pending=0 " + guard_state)
+            if "slot=none" in guard_state:
+                env["OPD_OTA_MOCK_BUILD_INFO"] = "release=v0.3.3 git=cafe1234 abi=v1 boot=esp esp_found=1"
+            rc, resumed = self._run_updater(["commit-pending", "--json"], env)
+            self.assertEqual(rc, 0, resumed)
+            self.assertEqual(resumed["data"]["action"], "deferred")
+            self.assertTrue(Path(pending["pendingDir"]).is_dir())
+        state_path.write_text(json.dumps(resumed_state))
+
         # Verify untouched invariants on FAT32 image
         self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/IDENTITY.BIN"), identity_bin)
         self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/scratch-data.img"), scratch_img)
@@ -422,6 +489,11 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         # 10. Re-stage, simulate healthy canary boot into v0.3.3 next (confirmed=1) -> commit-pending swaps app!
         rc, _ = self._run_updater(["stage-next", "--local", str(opdpkg), "--json"], base_env)
         self.assertEqual(rc, 0)
+        # A 2.3 receipt predates the session ID. Wall time may move backwards on reboot.
+        state = json.loads(state_path.read_text())
+        state["pendingCommit"].pop("stagedBootSession", None)
+        state["pendingCommit"]["stagedAt"] = "2099-01-01T00:00:00Z"
+        state_path.write_text(json.dumps(state))
         canary_env = dict(base_env)
         canary_env["OPD_OTA_MOCK_BUILD_INFO"] = f"release=v0.3.3 git=cafe1234 sha=cafe1234 abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0"
         canary_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=next pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=1 raw=0x0"
@@ -1468,6 +1540,15 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         self.assertEqual((live_cam_ext / "Contents/version.txt").read_text(), "v2.0-canary")
         rc, res = self._run_updater(["stage-next", "--local", str(pkg_v4_trip), "--json"], canary_v2_env)
         self.assertEqual(rc, 0, res)
+        # A legacy receipt can appear to be from the future after the clock resets.
+        staged_path = support_dir / "state.json"
+        staged = json.loads(staged_path.read_text())
+        staged["pendingCommit"].pop("stagedBootSession", None)
+        staged["pendingCommit"]["stagedAt"] = "2099-01-01T00:00:00Z"
+        # A local package can use the Stable kernel revision with different companions.
+        staged["pendingCommit"]["release"] = "v0.6.0"
+        staged["pendingCommit"]["gitSha"] = "11110000"
+        staged_path.write_text(json.dumps(staged))
         trip_env = dict(base_env)
         trip_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=2 tripped=1 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0"
         rc, res = self._run_updater(["commit-pending", "--json"], trip_env)

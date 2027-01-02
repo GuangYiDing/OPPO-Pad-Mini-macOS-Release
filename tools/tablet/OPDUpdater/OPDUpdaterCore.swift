@@ -628,12 +628,13 @@ public struct OPDPendingCommitRecord: Codable, Equatable, Sendable {
     public var release: String
     public var gitSha: String
     public var stagedAt: String
+    public var stagedBootSession: String?
     public var pendingDir: String
     public var companions: [OPDOtaCompanion]
     public var companionTrustBindings: [String: String]
 
     enum CodingKeys: String, CodingKey {
-        case release, gitSha, stagedAt, pendingDir, companions, companionTrustBindings
+        case release, gitSha, stagedAt, stagedBootSession, pendingDir, companions, companionTrustBindings
     }
 
     public init(from decoder: Decoder) throws {
@@ -641,6 +642,7 @@ public struct OPDPendingCommitRecord: Codable, Equatable, Sendable {
         release = try c.decode(String.self, forKey: .release)
         gitSha = try c.decode(String.self, forKey: .gitSha)
         stagedAt = try c.decode(String.self, forKey: .stagedAt)
+        stagedBootSession = try c.decodeIfPresent(String.self, forKey: .stagedBootSession)
         pendingDir = try c.decode(String.self, forKey: .pendingDir)
         companions = try c.decode([OPDOtaCompanion].self, forKey: .companions)
         companionTrustBindings = try c.decodeIfPresent([String: String].self, forKey: .companionTrustBindings) ?? [:]
@@ -650,6 +652,7 @@ public struct OPDPendingCommitRecord: Codable, Equatable, Sendable {
         release: String,
         gitSha: String,
         stagedAt: String,
+        stagedBootSession: String? = nil,
         pendingDir: String,
         companions: [OPDOtaCompanion],
         companionTrustBindings: [String: String] = [:]
@@ -657,9 +660,17 @@ public struct OPDPendingCommitRecord: Codable, Equatable, Sendable {
         self.release = release
         self.gitSha = gitSha
         self.stagedAt = stagedAt
+        self.stagedBootSession = stagedBootSession
         self.pendingDir = pendingDir
         self.companions = companions
         self.companionTrustBindings = companionTrustBindings
+    }
+
+    func stagedDuringBoot(session: String?, bootTime: Date) -> Bool {
+        if let stagedBootSession, let session { return stagedBootSession == session }
+        // A 2.3 daemon recorded a whole-second ISO timestamp, without a boot ID.
+        guard let date = ISO8601DateFormatter().date(from: stagedAt) else { return false }
+        return date.timeIntervalSince1970 >= floor(bootTime.timeIntervalSince1970)
     }
 }
 
@@ -2078,7 +2089,8 @@ public enum OPDCommitDecision: Equatable, Sendable {
         }
         let releaseMatch = !p.release.isEmpty && buildInfo.release == p.release
         let gitMatch = p.gitSha.isEmpty || buildInfo.git.hasPrefix(p.gitSha) || p.gitSha.hasPrefix(buildInfo.git)
-        if releaseMatch && gitMatch {
+        // A failed canary may share the Stable kernel revision but carry a different kit.
+        if releaseMatch && gitMatch && !bootGuard.tripped {
             return .commitNow
         }
         if bootGuard.tripped {
